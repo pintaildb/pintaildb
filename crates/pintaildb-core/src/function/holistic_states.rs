@@ -483,6 +483,93 @@ enum State {
     KahanAvg(u64, f64, f64),
 }
 
+/// Gives numbers of a state to `visit` as 8 bytes each, which it reads or replaces.
+trait Numbers {
+    fn each(&mut self, visit: &mut impl FnMut(&mut u64));
+}
+
+impl Numbers for u64 {
+    fn each(&mut self, visit: &mut impl FnMut(&mut u64)) {
+        visit(self);
+    }
+}
+
+impl Numbers for f64 {
+    fn each(&mut self, visit: &mut impl FnMut(&mut u64)) {
+        let mut bits = self.to_bits();
+        visit(&mut bits);
+        *self = Self::from_bits(bits);
+    }
+}
+
+impl Numbers for Dev {
+    fn each(&mut self, visit: &mut impl FnMut(&mut u64)) {
+        self.count.each(visit);
+        self.mean.each(visit);
+        self.dsquared.each(visit);
+    }
+}
+
+impl Numbers for Covar {
+    fn each(&mut self, visit: &mut impl FnMut(&mut u64)) {
+        self.count.each(visit);
+        self.meanx.each(visit);
+        self.meany.each(visit);
+        self.co_moment.each(visit);
+    }
+}
+
+impl Numbers for Moments {
+    fn each(&mut self, visit: &mut impl FnMut(&mut u64)) {
+        self.n.each(visit);
+        self.mean.each(visit);
+        self.m2.each(visit);
+        self.m3.each(visit);
+        self.m4.each(visit);
+    }
+}
+
+impl State {
+    /// [`Numbers::each`] of a state that is a fixed number of numbers; false, and none, for the others.
+    fn each_number(&mut self, visit: &mut impl FnMut(&mut u64)) -> bool {
+        macro_rules! each {
+            ($($number:expr),*) => {{ $($number.each(visit);)* }};
+        }
+        match self {
+            Self::Dev(a) => each!(a),
+            Self::Covar(a) => each!(a),
+            Self::Corr(a, b, c) => each!(a, b, c),
+            Self::RegrCount(a) => each!(a),
+            Self::RegrAvg(a, b) => each!(a, b),
+            Self::RegrS(a, b) => each!(a, b),
+            Self::RegrSxy(a, b) => each!(a, b),
+            Self::RegrSlope(a, b) => each!(a, b),
+            Self::RegrIntercept(a, b, c, d, e) => each!(a, b, c, d, e),
+            Self::RegrR2(a, b, c, d, e) => each!(a, b, c, d, e),
+            Self::Moments(a, _) => each!(a),
+            Self::KahanAvg(a, b, c) => each!(a, b, c),
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl Dev {
+    pub(super) fn to_bytes(self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(24);
+        let mut dev = self;
+        dev.each(&mut |number| bytes.extend_from_slice(&number.to_le_bytes()));
+        bytes
+    }
+
+    pub(super) fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let mut dev = Self::default();
+        let mut numbers = bytes.as_chunks::<8>().0.iter();
+        dev.each(&mut |number| *number = numbers.next().map_or(0, |bytes| u64::from_le_bytes(*bytes)));
+        (bytes.len() == 24).then_some(dev).ok_or_else(failure)
+    }
+}
+
 /// `BitAndOperation`, `BitOrOperation` and `BitXorOperation` of two values.
 fn bits(kind: Holistic, current: i128, input: i128) -> i128 {
     match kind {
@@ -1374,8 +1461,15 @@ pub(crate) fn folds(kind: Holistic) -> bool {
     )
 }
 
-/// How many rows a state that folds them gathers before it does.
-pub(crate) const FOLD_ROWS: usize = 256;
+/// How many rows a state that folds them gathers before it does, where there are `groups` of them: with many, the rows
+/// would take more than what they fold to, unless that is a sketch or a digest.
+pub(crate) fn fold_rows(kind: Holistic, groups: usize) -> usize {
+    match kind {
+        Holistic::ApproxCountDistinct | Holistic::ApproxQuantile => 256,
+        _ if groups >= 1024 => 1,
+        _ => 256,
+    }
+}
 
 /// The state of an aggregate that [`folds`] once it had many rows: those before folded, and the last ones as they are.
 /// Folded in their order, they give the state they give when folded all at once, to the last bit.
@@ -1408,12 +1502,19 @@ impl Folding {
         let state = std::mem::replace(&mut self.state, State::RegrCount(0));
         self.state = fold_more(self.kind, state, &self.rows)?;
         self.rows.clear();
+        self.rows.shrink_to(256);
         Ok(())
     }
 
-    pub fn push(&mut self, row: Value) -> Result<()> {
+    /// Takes a row, and folds those it has once they are `fold_rows` ([`fold_rows`]).
+    pub fn push(&mut self, row: Value, fold_rows: usize) -> Result<()> {
+        if fold_rows == 1 && self.rows.is_empty() {
+            let state = std::mem::replace(&mut self.state, State::RegrCount(0));
+            self.state = fold_more(self.kind, state, std::slice::from_ref(&row))?;
+            return Ok(());
+        }
         self.rows.push(row);
-        if self.rows.len() >= FOLD_ROWS {
+        if self.rows.len() >= fold_rows {
             self.fold()?;
         }
         Ok(())
@@ -1444,6 +1545,33 @@ impl Folding {
             fields.push((format!("a{at}"), constant.clone().unwrap_or_else(Value::sql_null)));
         }
         Ok(Value::struct_value(fields))
+    }
+
+    /// The state as bytes, for [`Self::from_bytes`]; `None` for one that is not a fixed number of numbers.
+    pub fn to_bytes(&self) -> Result<Option<Vec<u8>>> {
+        let mut state = fold_more(self.kind, self.state.clone(), &self.rows)?;
+        let mut bytes = Vec::new();
+        let written = state.each_number(&mut |number| bytes.extend_from_slice(&number.to_le_bytes()));
+        Ok(written.then_some(bytes))
+    }
+
+    pub fn from_bytes(kind: Holistic, bytes: &[u8]) -> Result<Self> {
+        let mut state = empty(kind);
+        let mut numbers = bytes.as_chunks::<8>().0.iter();
+        let mut read = 0;
+        let fixed = state.each_number(&mut |number| {
+            *number = numbers.next().map_or(0, |bytes| u64::from_le_bytes(*bytes));
+            read += 8;
+        });
+        if !fixed || read != bytes.len() {
+            return Err(failure());
+        }
+        Ok(Self {
+            kind,
+            state,
+            constants: Vec::new(),
+            rows: Vec::new(),
+        })
     }
 
     pub fn from_value(kind: Holistic, value: &Value) -> Result<Self> {

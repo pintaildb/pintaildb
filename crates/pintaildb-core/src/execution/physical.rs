@@ -5631,16 +5631,16 @@ struct FoldingRows {
 }
 
 impl FoldingRows {
-    /// What they take more once `rows` came, of `row_bytes` each, into a state that has `groups` now.
-    fn add(&mut self, rows: usize, row_bytes: usize, groups: usize) -> usize {
+    /// What they take more once `rows` came, of `row_bytes` each, into a state that has `groups` now, of no more than
+    /// `group_bytes` each.
+    fn add(&mut self, rows: usize, row_bytes: usize, groups: usize, group_bytes: usize) -> usize {
         if groups < self.groups {
             // the state gave its groups away
             *self = Self::default();
         }
         self.groups = groups;
         self.rows += rows;
-        let most = groups.max(1) * crate::function::aggregates::FOLD_ROWS;
-        let bytes = (self.rows.min(most) * row_bytes).max(self.bytes);
+        let bytes = (self.rows * row_bytes).min(groups * group_bytes).max(self.bytes);
         bytes - std::mem::replace(&mut self.bytes, bytes)
     }
 }
@@ -5990,17 +5990,19 @@ impl PhysicalAggregate {
 
     /// What `rows` rows add to those that states of `state` have yet to fold.
     fn folding_bytes(&self, state: &mut AggregateSinkState, rows: usize) -> usize {
-        let row_bytes: usize = self
-            .aggregates
-            .iter()
-            .filter(|a| !a.distinct && a.order_by.is_empty())
-            .filter_map(|a| Some(a.function.folding_bytes(&a.children.first()?.return_type)))
-            .sum();
-        if row_bytes == 0 {
-            return 0;
-        }
         let groups = state.states.first().map_or(1, StateList::len);
-        state.folding.add(rows, row_bytes, groups)
+        let (mut row_bytes, mut group_bytes) = (0, 0);
+        for aggregate in self.aggregates.iter().filter(|a| !a.distinct && a.order_by.is_empty()) {
+            let input = aggregate.children.first().map(|child| &child.return_type);
+            if let Some((row, group)) = input.and_then(|input| aggregate.function.folding_bytes(input, groups)) {
+                row_bytes += row;
+                group_bytes += group;
+            }
+        }
+        match row_bytes {
+            0 => 0,
+            _ => state.folding.add(rows, row_bytes, groups, group_bytes),
+        }
     }
 
     /// Sinks `chunk` into `states`. Past the memory limit, the rows of groups the state does not

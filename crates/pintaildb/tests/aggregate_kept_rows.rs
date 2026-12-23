@@ -66,7 +66,7 @@ const AGGREGATES: &[&str] = &[
     "list(v), list(s)",
     "list([i, NULL])",
     "string_agg(s, '-' ORDER BY v DESC, i), list(i ORDER BY s, i), list('c' ORDER BY v)",
-    "median(v), round(corr(v, i), 9), bit_xor(i), first(i), arg_max(s, i)",
+    "median(v), bit_xor(i), first(i), arg_max(s, i)",
     FEW_ONLY,
 ];
 
@@ -100,12 +100,7 @@ fn a_limit_gives_the_same_groups() {
     let mut db = Spilling::new("limit");
     let c = &mut db.connection;
     run(c, TABLE);
-    for aggregates in [
-        "median(v)",
-        "string_agg(s)",
-        "list(s ORDER BY v, i)",
-        "round(corr(v, i), 9)",
-    ] {
+    for aggregates in ["median(v)", "string_agg(s)", "list(s ORDER BY v, i)"] {
         let query = format!("SELECT count(*), sum(hash(x)) FROM (SELECT many, {aggregates} FROM t GROUP BY many) x");
         for threads in [1, 4] {
             run(c, &format!("SET threads = {threads}"));
@@ -114,6 +109,56 @@ fn a_limit_gives_the_same_groups() {
             run(c, "SET memory_limit = '30MB'");
             assert_eq!(one(c, &query), unlimited, "{query} on {threads} threads");
         }
+    }
+}
+
+/// Statistics whose parts are put together from files are those worked out in memory, but for the last digits, which
+/// depend on the order of the additions.
+#[test]
+fn statistics_are_the_same_but_for_the_last_digits() {
+    let mut db = Spilling::new("statistics");
+    let c = &mut db.connection;
+    run(c, TABLE);
+    let statistics = [
+        "corr(v, i)",
+        "regr_r2(v, i)",
+        "regr_intercept(v, i)",
+        "regr_slope(v, i)",
+        "regr_count(v, i)",
+        "regr_avgx(v, i)",
+        "regr_sxx(v, i)",
+        "regr_sxy(v, i)",
+        "covar_pop(v, i)",
+        "kurtosis(v)",
+        "skewness(v)",
+        "stddev(v)",
+        "favg(v)",
+        "fsum(v)",
+        "product(1 + v / 1e12)",
+    ];
+    let columns = |of: &dyn Fn(usize, &str) -> String| {
+        let columns = statistics.iter().enumerate().map(|(at, f)| of(at, f));
+        columns.collect::<Vec<_>>().join(", ")
+    };
+    let query = format!(
+        "SELECT many, median(v) AS m, {} FROM t GROUP BY many",
+        columns(&|at, f| format!("{f} AS a{at}"))
+    );
+    run(c, &format!("CREATE TABLE unlimited AS {query}"));
+    let far = columns(&|at, _| {
+        format!(
+            "count(*) FILTER (abs(a.a{at} - b.a{at}) > 1e-11 * greatest(abs(a.a{at}), 1) OR (a.a{at} IS NULL) <> (b.a{at} IS NULL))"
+        )
+    });
+    run(c, "SET debug_force_external = true");
+    run(c, &format!("CREATE TABLE spilled AS {query}"));
+    let differ = one(
+        c,
+        &format!("SELECT count(*), {far} FROM unlimited a JOIN spilled b ON a.many = b.many AND a.m = b.m"),
+    );
+    assert_eq!(differ[0], "5000");
+    for (statistic, differ) in statistics.iter().zip(&differ[1..]) {
+        assert_eq!(differ, "0", "{statistic}");
     }
 }
 

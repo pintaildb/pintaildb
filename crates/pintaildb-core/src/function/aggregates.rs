@@ -484,7 +484,7 @@ impl AggregateState {
             Self::Quantile(kept) => Some(kept.len()),
             Self::Listed(column) => Some(column.len()),
             Self::Joined(joined) => Some(joined.len() / 16 + 1),
-            Self::Folding(_) => Some(FOLD_ROWS),
+            Self::Folding(_) => Some(256),
             Self::User(_) => None,
             _ => Some(1),
         }
@@ -3639,7 +3639,7 @@ pub fn combine_states(kind: AggregateKind, left: AggregateState, right: Aggregat
         }
         (S::Folding(mut a), S::Rows(b)) => {
             for row in b {
-                a.push(row)?;
+                a.push(row, 256)?;
             }
             S::Folding(a)
         }
@@ -5457,13 +5457,11 @@ enum KeptForm {
     Listed,
     /// [`AggregateState::Joined`]
     Joined,
-    /// not at all, or no more than [`FOLD_ROWS`] of them
+    /// not at all, or no more than [`super::holistic_states::fold_rows`] of them
     Folded,
     /// a [`Value`] each
     Values,
 }
-
-pub(crate) use super::holistic_states::FOLD_ROWS;
 
 /// Whether a state of the aggregate is that of one row with its result so far.
 fn reduces(kind: super::holistic::Holistic) -> bool {
@@ -5519,6 +5517,10 @@ impl AggregateFunction {
         if self.export.is_some() {
             return Some(KeptForm::Values);
         }
+        // (its state is [`AggregateState::Deviation`])
+        if is_deviation(kind) && input.physical_type() == PhysicalType::Double {
+            return None;
+        }
         let arguments = match input.id() {
             LogicalTypeId::Struct => input.struct_children(),
             _ => &[],
@@ -5546,16 +5548,19 @@ impl AggregateFunction {
         self.kept_form(input).is_some()
     }
 
-    /// What a row of an `input` of this type takes until its state folds it; 0 for the aggregates that fold none.
-    pub fn folding_bytes(&self, input: &LogicalType) -> usize {
+    /// What a row of an `input` of this type takes until its state folds it, and what the state of one of `groups` groups
+    /// takes at most, with the rows it has yet to fold. None for the aggregates that fold none.
+    pub fn folding_bytes(&self, input: &LogicalType, groups: usize) -> Option<(usize, usize)> {
+        let (Some(KeptForm::Folded), AggregateKind::Holistic(kind)) = (self.kept_form(input), self.kind) else {
+            return None;
+        };
         let values = match input.id() {
             LogicalTypeId::Struct => 1 + input.struct_children().len(),
             _ => 1,
         };
-        match self.kept_form(input) {
-            Some(KeptForm::Folded) => values * std::mem::size_of::<Value>(),
-            _ => 0,
-        }
+        let row = values * std::mem::size_of::<Value>();
+        let state = std::mem::size_of::<super::holistic_states::Folding>() + 16;
+        Some((row, state + (super::holistic_states::fold_rows(kind, groups) - 1) * row))
     }
 
     /// About what a state takes that [`SpilledStates`] wrote as `bytes` bytes.
@@ -5816,8 +5821,19 @@ impl SpilledStates {
                 out.push(3);
                 (column.put(&mut out, from), column.len())
             }
-            S::Deviation(dev) => return Ok((serialize(4, &dev.value()), None)),
-            S::Folding(folding) => return Ok((serialize(5, &folding.to_value()?), None)),
+            S::Deviation(dev) => {
+                out.push(4);
+                out.extend(dev.to_bytes());
+                return Ok((out, None));
+            }
+            S::Folding(folding) => {
+                let Some(bytes) = folding.to_bytes()? else {
+                    return Ok((serialize(5, &folding.to_value()?), None));
+                };
+                out.push(11);
+                out.extend(bytes);
+                return Ok((out, None));
+            }
             S::Exported(value) => return Ok((serialize(6, value), None)),
             S::Best(best) => {
                 let key = best.0.clone().map_or_else(Value::sql_null, Value::blob);
@@ -5888,15 +5904,16 @@ impl SpilledStates {
                 let physical = input.ok_or_else(state_failure)?.physical_type();
                 S::Listed(Box::new(KeptColumn::take(physical, &mut bytes)?))
             }
-            4 => S::Deviation(Dev::read(&value(bytes)?)?),
-            5 => {
+            4 => S::Deviation(Dev::from_bytes(bytes)?),
+            5 | 11 => {
                 let AggregateKind::Holistic(kind) = kind else {
                     return Err(state_failure());
                 };
-                S::Folding(Box::new(super::holistic_states::Folding::from_value(
-                    kind,
-                    &value(bytes)?,
-                )?))
+                use super::holistic_states::Folding;
+                S::Folding(Box::new(match tag {
+                    5 => Folding::from_value(kind, &value(bytes)?)?,
+                    _ => Folding::from_bytes(kind, bytes)?,
+                }))
             }
             6 => S::Exported(Box::new(value(bytes)?)),
             7 => {
@@ -6951,19 +6968,22 @@ impl AggregateFunction {
             Holistic(super::holistic::Holistic::CombineAggr) if self.add_states(input, count, rows, states)? => {}
             Holistic(_) if self.update_best_rows(input, count, rows, states)? => {}
             Holistic(holistic) => {
-                let folds = self.kept_form(input.logical_type()) == Some(KeptForm::Folded);
+                let fold_rows = match self.kept_form(input.logical_type()) {
+                    Some(KeptForm::Folded) => super::holistic_states::fold_rows(holistic, states.len()),
+                    _ => usize::MAX,
+                };
                 for &(row, group) in rows {
                     let state = &mut states[group];
                     let kept = match state {
                         AggregateState::Rows(kept) => kept,
                         AggregateState::Folding(folding) => {
-                            folding.push(input.get_value(row))?;
+                            folding.push(input.get_value(row), fold_rows)?;
                             continue;
                         }
                         _ => unreachable!("a holistic state"),
                     };
                     kept.push(input.get_value(row));
-                    if folds && kept.len() >= FOLD_ROWS {
+                    if kept.len() >= fold_rows {
                         let kept = std::mem::take(kept);
                         *state = if reduces(holistic) {
                             AggregateState::Rows(vec![super::holistic::finish(holistic, &kept, input.logical_type())?])
