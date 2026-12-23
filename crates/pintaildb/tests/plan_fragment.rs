@@ -5,7 +5,7 @@
 use pintaildb::{Connection, Database, Error, ErrorKind};
 use pintaildb_common::interrupt::InterruptState;
 use pintaildb_core::execution::exchange::forced::{JoinStrategy, with_forced_join_strategy, with_forced_partitions};
-use pintaildb_core::execution::exchange::workers::{LocalWorkers, Work, Workers};
+use pintaildb_core::execution::exchange::workers::{LocalWorkers, Ran, Work, Workers};
 use pintaildb_core::execution::exchange::{ExchangeId, ExchangeTransport};
 use pintaildb_core::planner::fragment::{take_counts, with_verification};
 use pintaildb_core::planner::logical::{ExchangePartitioning, LogicalOperator};
@@ -357,7 +357,7 @@ impl Losing {
         })
     }
 
-    fn lose(&self, work: &Work) -> pintaildb::Result<()> {
+    fn lose(&self, work: &Work) -> Error {
         let gather = ExchangeId {
             query: work.query,
             exchange: work.gather,
@@ -368,7 +368,7 @@ impl Losing {
         for (id, _) in &work.exchanges {
             self.transport().fail(*id, "a worker was lost");
         }
-        Err(Error::new(ErrorKind::Connection, "a worker was lost"))
+        Error::new(ErrorKind::Connection, "a worker was lost")
     }
 }
 
@@ -385,7 +385,7 @@ impl Workers for Losing {
         self.workers.byte_cap(partitioning)
     }
 
-    fn run(&self, work: &Work, interrupt: InterruptState) -> pintaildb::Result<()> {
+    fn run(&self, work: &Work, interrupt: InterruptState) -> pintaildb::Result<Ran> {
         let loses = {
             let mut lost = self.lost.lock().unwrap();
             let lost = lost.entry(work.query).or_default();
@@ -394,10 +394,10 @@ impl Workers for Losing {
             loses
         };
         if loses && !self.late {
-            return self.lose(work);
+            return Err(self.lose(work));
         }
-        self.workers.run(work, interrupt)?;
-        if loses { self.lose(work) } else { Ok(()) }
+        let ran = self.workers.run(work, interrupt)?;
+        if loses { Err(self.lose(work)) } else { Ok(ran) }
     }
 }
 
@@ -426,6 +426,109 @@ fn a_cut_that_loses_a_worker_runs_again_once() {
     let once = workers.envelopes_sent() - sent;
     with(Losing::new(&workers, 1), wrong).unwrap_err();
     assert_eq!(workers.envelopes_sent() - sent, 2 * once, "it ran once after the loss");
+}
+
+/// Workers that are all gone when a cut comes to run.
+#[derive(Debug)]
+struct Gone {
+    workers: LocalWorkers,
+    asked: Mutex<usize>,
+}
+
+impl Workers for Gone {
+    fn transport(&self) -> Arc<dyn ExchangeTransport> {
+        self.workers.transport()
+    }
+
+    fn can_run(&self, plan: &LogicalOperator) -> bool {
+        self.workers.can_run(plan)
+    }
+
+    fn run(&self, _work: &Work, _interrupt: InterruptState) -> pintaildb::Result<Ran> {
+        *self.asked.lock().unwrap() += 1;
+        Ok(Ran::Nowhere)
+    }
+}
+
+/// What no worker is left for runs in the coordinator's process: with the rows and errors, the memory limit, the time
+/// zone, the files and the deadline of the query.
+#[test]
+fn a_cut_without_workers_runs_in_the_coordinators_process() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let file = std::env::temp_dir().join(format!("pintaildb-no-workers-{}.parquet", std::process::id()));
+    let at = file.display();
+    connection
+        .query(&format!(
+            "COPY (SELECT i, i % 7 AS g, to_timestamp(1699999200 + i * 3600) AS ts FROM range(50000) r(i)) \
+             TO '{at}' (ROW_GROUP_SIZE 5000)"
+        ))
+        .unwrap();
+    connection
+        .query("LOAD icu; SET TimeZone = 'Asia/Kolkata'; CREATE TABLE t (g BIGINT, c BIGINT)")
+        .unwrap();
+    let gone = Arc::new(Gone {
+        workers: database.local_workers(2, 1),
+        asked: Mutex::default(),
+    });
+    let mut run = |sql: &str, without: bool| {
+        connection.set_workers(without.then(|| Arc::clone(&gone) as Arc<dyn Workers>));
+        let before = *gone.asked.lock().unwrap();
+        let result = match without {
+            true => with_forced_partitions(Some(3), || connection.query(sql)),
+            false => connection.query(sql),
+        };
+        let rows = result.map(|result| {
+            let row = |row| (0..result.column_count()).map(move |column| (row, column));
+            let mut rows: Vec<String> = (0..result.row_count())
+                .map(|at| {
+                    row(at)
+                        .map(|(row, column)| {
+                            result
+                                .value(column, row)
+                                .try_to_string()
+                                .unwrap_or_else(|_| "NULL".into())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect();
+            rows.sort();
+            rows
+        });
+        assert_eq!(*gone.asked.lock().unwrap() > before, without, "{sql}");
+        rows
+    };
+    for sql in [
+        format!("SELECT g, count(*), sum(i) FROM '{at}' GROUP BY g"),
+        format!("SELECT minute(ts), hour(ts), count(*) FROM '{at}' GROUP BY ALL"),
+        // more rows than the gather holds at once
+        "SELECT i, count(*), 'a text of some length ' || i FROM range(200000) r(i) GROUP BY i".to_string(),
+        format!("SELECT a.g, count(*) FROM '{at}' a JOIN '{at}' b USING (i) GROUP BY a.g"),
+    ] {
+        assert!(
+            run(&sql, true).unwrap() == run(&sql, false).unwrap(),
+            "{sql}: other rows"
+        );
+    }
+    // what writes its rows writes them once
+    let groups = format!("SELECT g, count(*) FROM '{at}' GROUP BY g");
+    run(&format!("INSERT INTO t {groups}"), true).unwrap();
+    assert_eq!(run("FROM t", false), run(&groups, false));
+    let wrong = "SELECT i % 3 AS g, sum(CAST('x' || i AS INTEGER)) FROM range(3000) r(i) GROUP BY g";
+    assert_eq!(run(wrong, true).unwrap_err().kind, ErrorKind::Conversion);
+    // the limits of the session hold
+    run("SET memory_limit = '20MB'; SET temp_directory = ''", false).unwrap();
+    let large =
+        "SELECT i, max('a long text that fills the memory of the query ' || i) FROM range(2000000) r(i) GROUP BY i";
+    assert_eq!(run(large, false).unwrap_err().kind, ErrorKind::OutOfMemory);
+    assert_eq!(run(large, true).unwrap_err().kind, ErrorKind::OutOfMemory);
+    run("RESET memory_limit; SET max_execution_time = 500", false).unwrap();
+    let started = std::time::Instant::now();
+    let long = "SELECT i % 7 AS g, count(*) FROM range(1000000000000) t(i) GROUP BY g";
+    assert_eq!(run(long, true).unwrap_err().kind, ErrorKind::Interrupt);
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    std::fs::remove_file(&file).ok();
 }
 
 /// Rows that were handed on can't be taken back, and a second run would give them again, in another order.

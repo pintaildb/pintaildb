@@ -1,6 +1,6 @@
 //! A cluster of worker processes (`pintaildb-server worker`): the fragments of a query run on them with the rows and
 //! the errors the query has in one process, a query that is interrupted stops on them, one that dies is
-//! replaced by those left, and with TLS only the cluster's own processes take part.
+//! replaced by those left, or by this process, and with TLS only the cluster's own processes take part.
 
 use pintaildb::{Connection, Database};
 use pintaildb_cluster::{Cluster, SecurityOptions, TlsFiles};
@@ -336,7 +336,13 @@ fn an_interrupted_query_stops_on_the_workers() {
 /// fragments therefore can't end without it, and killed once they were sent.
 #[cfg(unix)]
 fn with_a_worker_lost<T>(cluster: &Cluster, dies: WorkerProcess, run: impl FnOnce() -> T) -> T {
-    dies.signal("-STOP");
+    with_workers_lost(cluster, vec![dies], run)
+}
+
+/// [`with_a_worker_lost`], where several die together.
+#[cfg(unix)]
+fn with_workers_lost<T>(cluster: &Cluster, dies: Vec<WorkerProcess>, run: impl FnOnce() -> T) -> T {
+    dies.iter().for_each(|worker| worker.signal("-STOP"));
     let sent = cluster.fragments_sent();
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -480,16 +486,53 @@ fn a_worker_that_was_given_up_comes_back() {
     assert_eq!(distributed(&mut connection, sql).unwrap(), expected);
 }
 
+/// With no worker left, the coordinator runs what was for them, as a query that no worker takes: with the files, the
+/// credentials and the deadline of its session.
 #[cfg(unix)]
 #[test]
-fn a_query_fails_when_the_last_worker_dies() {
-    let (cluster, mut processes) = cluster(1);
+fn a_query_whose_workers_all_die_runs_in_the_coordinators_process() {
+    let folder = Folder::new("all-lost");
+    let server = object_store();
+    for part in 0..3 {
+        let name = format!("bucket/t/{part}.parquet");
+        server.put(&name, folder.parquet(part * 10_000, 10_000));
+    }
+    let sql = "SELECT g, count(*) AS c, sum(i) AS s FROM 's3://bucket/t/*.parquet' GROUP BY g";
+    // the only one; and two at once, of which only the first is known to be lost when the query fails
+    for workers in [1, 2] {
+        let (cluster, processes) = cluster(workers);
+        let mut connection = connection(&cluster);
+        connection.query(&s3_secret("s", &server, "")).unwrap();
+        connection
+            .query("CREATE TABLE t (g BIGINT, c BIGINT, s HUGEINT)")
+            .unwrap();
+        let expected = run(&mut connection, sql).unwrap();
+        assert_eq!(distributed(&mut connection, sql).unwrap(), expected);
+        let once = cluster.fragments_sent();
+        assert!(once > 0);
+        let started = Instant::now();
+        with_workers_lost(&cluster, processes, || {
+            distributed(&mut connection, &format!("INSERT INTO t {sql}")).unwrap()
+        });
+        assert!(started.elapsed() < Duration::from_secs(60));
+        assert_eq!(run(&mut connection, "FROM t").unwrap(), expected, "written once");
+        assert_eq!(cluster.fragments_sent(), 2 * once, "nothing was sent again");
+        assert_eq!(cluster.worker_count(), 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_query_that_the_coordinator_took_over_can_be_stopped() {
+    let (cluster, processes) = cluster(1);
     let mut connection = connection(&cluster);
+    connection.query("SET max_execution_time = 5000").unwrap();
     let started = Instant::now();
-    let error = with_a_worker_lost(&cluster, processes.pop().unwrap(), || {
+    let error = with_workers_lost(&cluster, processes, || {
         distributed(&mut connection, LONG_QUERY).unwrap_err()
     });
-    assert_eq!(error.kind, pintaildb::ErrorKind::Connection, "{error}");
+    assert_eq!(error.kind, pintaildb::ErrorKind::Interrupt, "{error}");
+    assert!(started.elapsed() >= Duration::from_secs(4), "it ran on without workers");
     assert!(started.elapsed() < Duration::from_secs(30));
     assert_eq!(cluster.worker_count(), 0);
 }
