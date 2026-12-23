@@ -6,7 +6,7 @@
 
 - Saving tables is faster: `CREATE TABLE AS` and `COPY FROM` of a wide table with numbers, dates and texts take about half the
   time with one thread and about 0.6 of it with eight, and columns of DOUBLEs are saved 4 to 13 times as fast. The files stay
-  the same ([#NN](https://github.com/pintaildb/pintaildb/pull/NN)).
+  the same ([#46](https://github.com/pintaildb/pintaildb/pull/46)).
 - A filter `column NOT IN (...)` with many constants no longer takes longer with each constant
   ([#45](https://github.com/pintaildb/pintaildb/pull/45)).
 - Filters that compare two columns of dates, timestamps or integers with each other, such as `shipped < received`, are faster
