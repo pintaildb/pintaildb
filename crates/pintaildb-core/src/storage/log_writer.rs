@@ -138,19 +138,22 @@ impl Durable {
 
 /// The records of one commit, as the version of the file has them.
 /// The bytes of some log records, the version they are in, how many there are, and how the file is encrypted.
-/// The bytes, the version they are in, how many records, the encryption, and whether a record updates, deletes or
-/// drops (`UndoBufferProperties::has_updates` / `has_dropped_entries`).
+/// The bytes, the version they are in, how many records, the encryption, whether a record updates, deletes or
+/// drops (`UndoBufferProperties::has_updates` / `has_dropped_entries`), and whether one names row groups in blocks of the
+/// database file (`HasRowGroupData`).
 struct Records(
     Vec<u8>,
     StorageVersion,
     u64,
     Option<super::encryption::FileEncryption>,
     bool,
+    bool,
 );
 
 impl Records {
     fn entry(&mut self, wal: u64, body: impl FnOnce(&mut BinarySerializer)) {
         use wal_type as w;
+        self.5 |= wal == w::ROW_GROUP_DATA;
         self.4 |= matches!(
             wal,
             w::DELETE_TUPLE
@@ -956,7 +959,7 @@ impl WriteAheadLog {
         block_size: usize,
         ahead: Option<WriteAhead>,
     ) -> Result<Records> {
-        let mut records = Records(Vec::new(), self.version, 0, self.encryption.clone(), false);
+        let mut records = Records(Vec::new(), self.version, 0, self.encryption.clone(), false, false);
         let schema_of = |key: &Key| -> Result<Arc<SchemaCatalogEntry>> { catalog.schema_for(Some(&key.0)) };
         let gone = |old_same: bool, new_exists: bool| !new_exists || !old_same;
         // before the tables they are on go
@@ -1174,7 +1177,8 @@ impl WriteAheadLog {
         Ok(records)
     }
 
-    /// Makes what `catalog` holds durable: whether there was anything to do.
+    /// Makes what `catalog` holds durable: whether there was anything to do. `before_write` is called with whether the
+    /// entries name blocks of the database file, which the disk then has to have before the log gets them.
     #[allow(clippy::too_many_arguments)]
     pub fn commit(
         &mut self,
@@ -1186,7 +1190,7 @@ impl WriteAheadLog {
         block_size: usize,
         ahead: Option<WriteAhead>,
         flush: bool,
-        before_write: &mut dyn FnMut(),
+        before_write: &mut dyn FnMut(bool) -> Result<()>,
     ) -> Result<bool> {
         let current = Durable::of(catalog);
         let version = self.version;
@@ -1196,7 +1200,7 @@ impl WriteAheadLog {
         })?;
         self.durable = current;
         self.last_commit_updates = records.4;
-        before_write();
+        before_write(records.5)?;
         if records.0.is_empty() {
             return Ok(false);
         }
@@ -1243,7 +1247,7 @@ impl WriteAheadLog {
             let mut second = path.as_os_str().to_owned();
             second.push(".wal.checkpoint");
             super::remove_if_there(Path::new(&second))?;
-            let mut records = Records(Vec::new(), self.version, 0, self.encryption.clone(), false);
+            let mut records = Records(Vec::new(), self.version, 0, self.encryption.clone(), false, false);
             records.entry(wal_type::CHECKPOINT, |s| s.write_property(101, "meta_block", &root));
             records.entry(wal_type::WAL_FLUSH, |_| {});
             self.append(path, &records.0)?;
