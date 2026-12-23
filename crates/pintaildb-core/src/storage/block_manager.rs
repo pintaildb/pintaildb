@@ -10,7 +10,7 @@ use super::encryption::{Cipher, ENCRYPTED_BLOCK_HEADER_SIZE, EncryptionRequest, 
 use parking_lot::Mutex;
 use pintaildb_common::serializer::StorageVersion;
 use pintaildb_common::{Error, ErrorKind, Result};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -35,6 +35,21 @@ const DEPRECATED_VERSION_NUMBER: u64 = 999;
 const STANDARD_VECTOR_SIZE: u64 = 2048;
 /// `INVALID_BLOCK`.
 pub const INVALID_BLOCK: u64 = u64::MAX;
+
+/// What tells the copy of a block ([`SingleFileBlockManager::write_over`]) from other blocks. It ends in a trailer: this,
+/// the id of the block it is of, the iteration of the header it was made under, and the identifier of the database. The
+/// 64 sub-blocks of a metadata block leave more than 450 bytes at its end free, which are zeros in the block itself.
+const COPY_MAGIC: [u8; 16] = *b"PintailBlockCopy";
+const COPY_TRAILER_SIZE: usize = COPY_MAGIC.len() + 8 + 8 + DB_IDENTIFIER_LEN;
+
+/// What was done to a database file, as tests record it ([`SingleFileBlockManager::record_changes`]).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileChange {
+    Write { location: u64, bytes: Vec<u8> },
+    Sync,
+    SetLength(u64),
+}
 
 /// What the main header of a file in `version` says (`MainHeader::Write`): from v2.0.0 on it gives up the
 /// version for the one in the database headers.
@@ -346,6 +361,8 @@ pub struct SingleFileBlockManager {
     log_close: bool,
     /// of a remote file: where its blocks are cached on local disk (`remote_block_cache_directory`)
     disk_cache: std::sync::OnceLock<super::remote_block_cache::RemoteBlockFile>,
+    /// see [`Self::record_changes`]
+    recorded: Mutex<Option<Vec<FileChange>>>,
 }
 
 thread_local! {
@@ -371,7 +388,10 @@ struct State {
     /// `multi_use_blocks`: blocks that several segments or tables share.
     multi_use_blocks: HashMap<u64, u32>,
     /// `MetadataManager::blocks`: the metadata blocks, with which of their sub-blocks are free.
-    metadata_blocks: std::collections::BTreeMap<u64, u64>,
+    metadata_blocks: BTreeMap<u64, u64>,
+    /// Of blocks that a checkpoint may have stopped in the middle of writing over: where in the file, past its other
+    /// blocks, there are copies of them ([`SingleFileBlockManager::write_over`]).
+    copies: BTreeMap<u64, Vec<u64>>,
 }
 
 impl SingleFileBlockManager {
@@ -450,7 +470,7 @@ impl SingleFileBlockManager {
         if log_open && file.is_some() {
             crate::logging::log_file_system_to(logger.as_ref(), &text, "OPEN", None);
         }
-        Ok(Self {
+        let blocks = Self {
             path: path.to_path_buf(),
             file,
             reader,
@@ -461,14 +481,21 @@ impl SingleFileBlockManager {
                 header,
                 free_list: BTreeSet::new(),
                 multi_use_blocks: HashMap::new(),
-                metadata_blocks: std::collections::BTreeMap::new(),
+                metadata_blocks: BTreeMap::new(),
+                copies: BTreeMap::new(),
             }),
             encryption,
             _lock: lock,
             logger,
             log_close,
             disk_cache: std::sync::OnceLock::new(),
-        })
+            recorded: Mutex::new(None),
+        };
+        blocks.find_copies(size);
+        if !read_only {
+            blocks.finish_writing_over()?;
+        }
+        Ok(blocks)
     }
 
     /// `PINTAILDB_LOG_FILE_SYSTEM` of `op` on the file, with the logger of the statement that opened it.
@@ -616,6 +643,7 @@ impl SingleFileBlockManager {
         let size = file.metadata().map_err(|error| io_error(&self.path, error))?.len();
         if size > new_size {
             file.set_len(new_size).map_err(|error| io_error(&self.path, error))?;
+            self.record(|| FileChange::SetLength(new_size));
         }
         Ok(())
     }
@@ -648,11 +676,19 @@ impl SingleFileBlockManager {
     }
 
     /// The metadata blocks and the free sub-blocks of each, as a mask.
-    pub fn metadata_blocks(&self) -> std::collections::BTreeMap<u64, u64> {
+    pub fn metadata_blocks(&self) -> BTreeMap<u64, u64> {
         self.state.lock().metadata_blocks.clone()
     }
 
-    pub fn set_metadata_blocks(&self, blocks: std::collections::BTreeMap<u64, u64>) {
+    /// Whether the last checkpoint says that nothing is in the sub-block at `pointer`. Files from before v0.9 don't say.
+    pub fn is_free_sub_block(&self, pointer: super::metadata::MetaBlockPointer) -> bool {
+        let blocks = &self.state.lock().metadata_blocks;
+        let free = blocks.get(&pointer.block_id());
+        !blocks.is_empty()
+            && free.is_none_or(|free| free.checked_shr(pointer.block_index() as u32).unwrap_or(1) & 1 == 1)
+    }
+
+    pub fn set_metadata_blocks(&self, blocks: BTreeMap<u64, u64>) {
         self.state.lock().metadata_blocks = blocks;
     }
 
@@ -678,9 +714,18 @@ impl SingleFileBlockManager {
         Ok(BLOCK_START + block_id * state.header.block_alloc_size)
     }
 
-    /// `Read`: the block without its checksum, which is verified.
+    /// `Read`: the block without its checksum, which is verified. Of a block that a checkpoint stopped in the middle of
+    /// writing over, in a file opened to be read, that is what its copy holds.
     pub fn read_block(&self, block_id: u64) -> Result<Vec<u8>> {
-        let location = self.location(block_id)?;
+        self.read_in_place(block_id)
+            .or_else(|error| self.read_copy(block_id).ok_or(error))
+    }
+
+    fn read_in_place(&self, block_id: u64) -> Result<Vec<u8>> {
+        self.read_block_at(block_id, self.location(block_id)?)
+    }
+
+    fn read_block_at(&self, block_id: u64, location: u64) -> Result<Vec<u8>> {
         if self.is_remote() {
             // one range request for the block, not two, or the disk cache
             let mut blocks = self.read_remote_blocks(block_id, 1, location)?;
@@ -834,9 +879,141 @@ impl SingleFileBlockManager {
             self.encryption.as_ref(),
         )?;
         self.log("WRITE", Some((buffer.len() as i64, location)));
+        self.record(|| FileChange::Write {
+            location,
+            bytes: buffer.clone(),
+        });
         let mut state = self.state.lock();
         state.header.block_count = state.header.block_count.max(block_id + 1);
         Ok(())
+    }
+
+    /// Writes over metadata blocks that the last header needs, each as (its id, what it holds now): that has all of what
+    /// the last header needs of the block, and more. A crash in the middle of that would leave a block that is neither,
+    /// so first a copy of each goes to the end of the file, from block `end` on, which no header and no log knows of, and
+    /// to the disk. The next open puts right what the crash left from it ([`Self::finish_writing_over`]). After the
+    /// checkpoint the copies are past the blocks its header counts, so that [`Self::truncate`] takes them off the file.
+    pub fn write_over(&self, blocks: &[(u64, &[u8])], end: u64) -> Result<()> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let iteration = self.header().iteration;
+        let mut copies = BTreeMap::new();
+        for (at, (block, data)) in (end..).zip(blocks) {
+            let mut copy = data.to_vec();
+            let trailer_at = copy.len() - COPY_TRAILER_SIZE;
+            copy[trailer_at..].copy_from_slice(&self.copy_trailer(*block, iteration));
+            self.write_block(at, &copy)?;
+            copies.insert(*block, vec![at]);
+        }
+        // the disk may take what follows before what came first, unless it is told to have that by now
+        self.sync()?;
+        self.state.lock().copies = copies;
+        for (block, data) in blocks {
+            self.write_block(*block, data)?;
+        }
+        Ok(())
+    }
+
+    fn copy_trailer(&self, block: u64, iteration: u64) -> [u8; COPY_TRAILER_SIZE] {
+        let mut trailer = [0; COPY_TRAILER_SIZE];
+        trailer[..16].copy_from_slice(&COPY_MAGIC);
+        trailer[16..24].copy_from_slice(&block.to_le_bytes());
+        trailer[24..32].copy_from_slice(&iteration.to_le_bytes());
+        trailer[32..].copy_from_slice(&self.main_header.db_identifier);
+        trailer
+    }
+
+    /// The copies a checkpoint that stopped left in a file of `size` bytes: past the blocks that the header counts, where
+    /// a file that was closed has nothing. Only those made under this header count, as others can lack what it needs.
+    /// Just their ends are read here, and nothing of a remote file.
+    fn find_copies(&self, size: u64) {
+        if self.is_remote() {
+            return;
+        }
+        let header = self.header();
+        let mut copies: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for at in header.block_count..size.saturating_sub(BLOCK_START) / header.block_alloc_size {
+            // one that can't be read is none
+            let Ok(trailer) = self.read_trailer(at) else { continue };
+            let block = u64_at(&trailer, 16);
+            if block < header.block_count && trailer == self.copy_trailer(block, header.iteration) {
+                copies.entry(block).or_default().push(at);
+            }
+        }
+        self.state.lock().copies = copies;
+    }
+
+    /// The end of the block at `at`, where a copy has its trailer. Nothing is verified.
+    fn read_trailer(&self, at: u64) -> Result<[u8; COPY_TRAILER_SIZE]> {
+        let size = self.block_alloc_size();
+        let location = BLOCK_START + at * size as u64;
+        let mut trailer = [0; COPY_TRAILER_SIZE];
+        self.read_at(location + (size - COPY_TRAILER_SIZE) as u64, &mut trailer)?;
+        if let Some(encryption) = &self.encryption {
+            let mut header = [0; ENCRYPTED_BLOCK_HEADER_SIZE];
+            self.read_at(location, &mut header)?;
+            encryption.decrypt_block_end(&header, size, &mut trailer);
+        }
+        Ok(trailer)
+    }
+
+    /// What block `block_id` holds by a copy of it that is whole, if there is one.
+    fn read_copy(&self, block_id: u64) -> Option<Vec<u8>> {
+        let (copies, iteration, size) = {
+            let state = self.state.lock();
+            let copies = state.copies.get(&block_id)?.clone();
+            (copies, state.header.iteration, state.header.block_alloc_size)
+        };
+        copies.into_iter().rev().find_map(|at| {
+            let mut data = self.read_block_at(at, BLOCK_START + at * size).ok()?;
+            let trailer_at = data.len() - COPY_TRAILER_SIZE;
+            if data[trailer_at..] != self.copy_trailer(block_id, iteration) {
+                return None;
+            }
+            data[trailer_at..].fill(0);
+            Some(data)
+        })
+    }
+
+    /// Before anything else is written to a file that a checkpoint stopped in the middle of: blocks that it didn't write
+    /// over whole are written again from their copies. This can't wait until one is read, as the next blocks written may
+    /// go to where the copies are; for the same reason the disk has to have the blocks first, also those that are whole.
+    fn finish_writing_over(&self) -> Result<()> {
+        let blocks: Vec<u64> = self.state.lock().copies.keys().copied().collect();
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        for block in blocks {
+            // without a copy that is whole, the block is as it was: reading it says if it is damaged
+            if self.read_in_place(block).is_err()
+                && let Some(data) = self.read_copy(block)
+            {
+                self.write_block(block, &data)?;
+            }
+        }
+        self.sync()?;
+        self.state.lock().copies.clear();
+        Ok(())
+    }
+
+    /// `FileSync`.
+    fn sync(&self) -> Result<()> {
+        self.writer()?.sync_all().map_err(|e| io_error(&self.path, e))?;
+        self.record(|| FileChange::Sync);
+        Ok(())
+    }
+
+    /// For tests: records what is done to the file from now on, and gives what was since the last call.
+    #[doc(hidden)]
+    pub fn record_changes(&self) -> Vec<FileChange> {
+        self.recorded.lock().replace(Vec::new()).unwrap_or_default()
+    }
+
+    fn record(&self, change: impl FnOnce() -> FileChange) {
+        if let Some(changes) = &mut *self.recorded.lock() {
+            changes.push(change());
+        }
     }
 
     /// `WriteHeader`: makes `header` the current one. The blocks it needs must be on disk, and they
@@ -874,14 +1051,18 @@ impl SingleFileBlockManager {
         buffer[BLOCK_HEADER_SIZE + 4..BLOCK_HEADER_SIZE + 12].copy_from_slice(&number.to_le_bytes());
         write_checked(&mut file, &self.path, 0, &mut buffer, None)?;
         self.log("WRITE", Some((buffer.len() as i64, 0)));
+        self.record(|| FileChange::Write {
+            location: 0,
+            bytes: buffer.clone(),
+        });
         drop(file);
         self.main_version.store(number, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 
     pub fn write_header(&self, mut header: DatabaseHeader) -> Result<()> {
+        self.sync()?;
         let mut file = self.writer()?;
-        file.sync_all().map_err(|e| io_error(&self.path, e))?;
         let mut state = self.state.lock();
         header.iteration = state.header.iteration + 1;
         let slot = 1 - state.active_header;
@@ -890,9 +1071,16 @@ impl SingleFileBlockManager {
         let location = FILE_HEADER_SIZE as u64 * (slot as u64 + 1);
         write_checked(&mut file, &self.path, location, &mut buffer, self.encryption.as_ref())?;
         self.log("WRITE", Some((buffer.len() as i64, location)));
+        self.record(|| FileChange::Write {
+            location,
+            bytes: buffer.clone(),
+        });
         file.sync_all().map_err(|e| io_error(&self.path, e))?;
+        self.record(|| FileChange::Sync);
         state.active_header = slot;
         state.header = header;
+        // they were of the last header's blocks
+        state.copies.clear();
         Ok(())
     }
 }

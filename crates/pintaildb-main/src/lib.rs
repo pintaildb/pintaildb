@@ -1406,6 +1406,15 @@ impl DatabaseInstance {
         }
     }
 
+    /// For tests: what was done to the file of the attached `database` since the last call, which starts recording it.
+    #[doc(hidden)]
+    pub fn record_file_changes(&self, database: &str) -> Vec<storage::block_manager::FileChange> {
+        let attached = self.attached.read();
+        let file = attached.get(database).and_then(|database| database.file.as_ref());
+        file.map(|file| file.buffer.block_manager().record_changes())
+            .unwrap_or_default()
+    }
+
     /// Makes a commit durable, in the log of the file, and checkpoints if the log has grown past
     /// `threshold` bytes and nobody is in the middle of a transaction. A checkpoint that fails is the error it
     /// returns, with whether the commit is durable anyway, being in the log (`DuckTransactionManager::CommitTransaction`).

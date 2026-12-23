@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixes
+
+- A process that is killed, or a power cut, in the middle of a checkpoint no longer can leave a database file that doesn't open
+  ("computed checksum ... does not match stored checksum"). Such a file now opens with everything that was committed.
+
 ### Performance
 
 - A filter `column NOT IN (...)` with many constants no longer takes longer with each constant
