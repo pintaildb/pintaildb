@@ -441,8 +441,9 @@ PINTAILDB_CLUSTER_SECRET="$(cat cluster-secret)" pintaildb-server worker \
 - **Limits.** A worker's memory and `--threads` are shared by the queries it runs; the limits of `[limits]` and
   `[tenants]` on memory hold on the server only. `statement_timeout_ms` and cancel requests stop a query on the
   workers too.
-- **When a worker dies**, the queries it ran fail, and the next run on those left, or on the server when fewer than two
-  are.
+- **When a worker dies**, what it ran of a query runs again, once, on the workers that are left. The query fails if none
+  is left, if rows of that part were already passed on (as in a query that only filters a large file), or if another
+  worker dies too. The next queries run on the workers left, or on the server when fewer than two are.
 
 `/metrics` has the workers (`pintaildb_cluster_workers`) and the query parts sent to them
 (`pintaildb_cluster_fragments_total`).

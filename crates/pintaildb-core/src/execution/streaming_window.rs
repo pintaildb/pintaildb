@@ -8,6 +8,7 @@
 
 use super::expression_executor::{evaluate_scalar, execute};
 use super::physical::{OperatorResult, OperatorState, PhysicalOperator};
+use super::window::Work;
 use crate::function::aggregates::{AggregateKind, AggregateState, value_key_buffer};
 use crate::function::holistic::Holistic;
 use crate::planner::expression::{BoundExpr, BoundWindow, WindowFunction};
@@ -327,6 +328,7 @@ impl PhysicalStreamingWindow {
                     };
                     let input_type = window.children.first().map(|c| &c.return_type);
                     let mut states = [std::mem::replace(aggregate, function.kind.initial_state())];
+                    let mut work = Work::default();
                     for row in 0..count {
                         let mut add = filtered[row];
                         if add
@@ -338,6 +340,7 @@ impl PhysicalStreamingWindow {
                         if add {
                             function.update_keyed(argument.as_ref(), count, &[(row, 0)], &mut states, keys.as_ref())?;
                         }
+                        work.add_result(&states[0])?;
                         column.push(Some(function.finalize(&states[0], &window.return_type, input_type)?));
                     }
                     *aggregate = std::mem::replace(&mut states[0], function.kind.initial_state());

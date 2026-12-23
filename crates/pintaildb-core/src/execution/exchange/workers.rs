@@ -55,6 +55,9 @@ pub trait Workers: Send + Sync + std::fmt::Debug {
     /// Runs the fragments of `work` at once, each on a worker, until each has ended. When one fails, the others stop,
     /// as do the readers of the gather; the first error is the result. `interrupt` is the query's deadline and
     /// interrupt flag, which stop the workers' fragments as they stop the coordinator's.
+    ///
+    /// An error of the kind [`Connection`](pintaildb_common::ErrorKind::Connection) says that a worker was lost, not that
+    /// the query is wrong: the same work, whose exchanges are opened anew, may then be run again on those left.
     fn run(&self, work: &Work, interrupt: InterruptState) -> Result<()>;
 }
 

@@ -1,0 +1,33 @@
+name: Docker Hub page
+
+# Puts the description of the server's image on Docker Hub, from crates/pintaildb-server/docker/DOCKERHUB.md. Every
+# release calls it once its image is published (release.yml). Run by hand on main, it changes the page without a release.
+# A pull request that changes the page only checks it against Docker Hub's limits.
+#
+# It needs the repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN; the token's scope must be "Read, Write, Delete".
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - crates/pintaildb-server/docker/DOCKERHUB.md
+      - crates/pintaildb-server/docker/publish-page.sh
+      - .github/workflows/dockerhub-page.yml
+
+permissions:
+  contents: read
+
+jobs:
+  page:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the page
+        run: crates/pintaildb-server/docker/publish-page.sh --check
+      - name: Publish the page
+        if: github.event_name != 'pull_request'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          IMAGE: ${{ vars.DOCKERHUB_IMAGE || 'pintaildb/pintaildb-server' }}
+        run: crates/pintaildb-server/docker/publish-page.sh "$IMAGE"

@@ -3,11 +3,12 @@ name: Release
 # Builds the shell `pintaildb` (with the notebook's web app in it) and the C library for Linux, macOS and Windows, and
 # the image of pintaildb-server (with the notebook) for linux/amd64 and linux/arm64. A tag like v0.1.0 attaches the
 # archives to a GitHub release of that tag, with the release notes of its section of CHANGELOG.md, and pushes the image
-# to Docker Hub as <image>:0.1.0 and <image>:latest. Run by hand (workflow_dispatch), it only builds them, keeps the
-# archives as artifacts of the run and smoke tests the images.
+# to Docker Hub as <image>:0.1.0 and <image>:latest, with its description there (dockerhub-page.yml). Run by hand
+# (workflow_dispatch), it only builds them, keeps the archives as artifacts of the run and smoke tests the images.
 #
-# Docker Hub needs the repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (an access token that may push), and
-# the image is pintaildb/pintaildb-server unless the repository variable DOCKERHUB_IMAGE names another.
+# Docker Hub needs the repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (an access token with the scope "Read,
+# Write, Delete": pushing needs less, but changing the description needs all three), and the image is
+# pintaildb/pintaildb-server unless the repository variable DOCKERHUB_IMAGE names another.
 #
 # The macOS and Windows binaries are not signed with a developer certificate: macOS binaries carry the linker's
 # ad-hoc signature, and the notes say how to open them past Gatekeeper and SmartScreen.
@@ -277,3 +278,13 @@ jobs:
           case "$version" in *-*) ;; *) tags+=(-t "docker.io/$IMAGE:latest") ;; esac
           docker buildx imagetools create "${tags[@]}" $(printf "docker.io/$IMAGE@sha256:%s " *)
           docker buildx imagetools inspect "docker.io/$IMAGE:$version"
+
+  # The image's description on Docker Hub, which tells users how to run it. A job of its own, so that it can be run again
+  # without the rest; a pre-release leaves the page as it is, like `latest`.
+  docker-page:
+    if: ${{ !contains(github.ref_name, '-') }}
+    needs: docker-publish
+    permissions:
+      contents: read
+    uses: ./.github/workflows/dockerhub-page.yml
+    secrets: inherit
