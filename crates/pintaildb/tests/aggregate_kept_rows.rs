@@ -100,7 +100,12 @@ fn a_limit_gives_the_same_groups() {
     let mut db = Spilling::new("limit");
     let c = &mut db.connection;
     run(c, TABLE);
-    for aggregates in ["median(v)", "string_agg(s)", "list(s ORDER BY v, i)"] {
+    for aggregates in [
+        "median(v)",
+        "string_agg(s)",
+        "list(s ORDER BY v, i)",
+        "round(corr(v, i), 9)",
+    ] {
         let query = format!("SELECT count(*), sum(hash(x)) FROM (SELECT many, {aggregates} FROM t GROUP BY many) x");
         for threads in [1, 4] {
             run(c, &format!("SET threads = {threads}"));
@@ -110,6 +115,30 @@ fn a_limit_gives_the_same_groups() {
             assert_eq!(one(c, &query), unlimited, "{query} on {threads} threads");
         }
     }
+}
+
+/// States that fold their rows count those they have yet to: many groups of few rows are written to files at the limit.
+#[test]
+fn rows_not_yet_folded_count() {
+    let mut db = Spilling::new("folding");
+    let c = &mut db.connection;
+    let query = "SELECT count(k) FROM (SELECT kurtosis(i) AS k FROM range(600000) r(i) GROUP BY i % 100000)";
+    run(c, "SET memory_limit = '30MB'");
+    run(c, "SET max_temp_directory_size = '1KB'");
+    let error = c.query(query).expect_err("rows to write to files").to_string();
+    assert!(error.contains("max_temp_directory_size"), "{error}");
+    run(c, "RESET max_temp_directory_size");
+    assert_eq!(one(c, query), ["100000"]);
+}
+
+/// The ordered rows of the one group without GROUP BY need no more than about 40 bytes each for a number.
+#[test]
+fn ordered_rows_of_one_group_are_small() {
+    let mut db = Spilling::new("ordered");
+    let c = &mut db.connection;
+    run(c, "SET memory_limit = '50MB'");
+    let sorted = "SELECT len(l), l[1], l[1000000] FROM (SELECT list(i ORDER BY -i) AS l FROM range(1000000) r(i))";
+    assert_eq!(one(c, sorted), ["1000000", "999999", "0"]);
 }
 
 /// One group whose values do not fit fails, rather than take memory past the limit; the connection goes on.

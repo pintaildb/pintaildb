@@ -484,7 +484,7 @@ impl AggregateState {
             Self::Quantile(kept) => Some(kept.len()),
             Self::Listed(column) => Some(column.len()),
             Self::Joined(joined) => Some(joined.len() / 16 + 1),
-            Self::Folding(_) => Some(super::holistic_states::FOLD_ROWS),
+            Self::Folding(_) => Some(FOLD_ROWS),
             Self::User(_) => None,
             _ => Some(1),
         }
@@ -5457,11 +5457,13 @@ enum KeptForm {
     Listed,
     /// [`AggregateState::Joined`]
     Joined,
-    /// not at all, or no more than [`super::holistic_states::FOLD_ROWS`] of them
+    /// not at all, or no more than [`FOLD_ROWS`] of them
     Folded,
     /// a [`Value`] each
     Values,
 }
+
+pub(crate) use super::holistic_states::FOLD_ROWS;
 
 /// Whether a state of the aggregate is that of one row with its result so far.
 fn reduces(kind: super::holistic::Holistic) -> bool {
@@ -5541,7 +5543,27 @@ impl AggregateFunction {
 
     /// Whether its states grow with the rows of an `input` of this type, whose values they keep.
     pub fn keeps_values(&self, input: &LogicalType) -> bool {
-        !matches!(self.kept_form(input), None | Some(KeptForm::Folded))
+        self.kept_form(input).is_some()
+    }
+
+    /// What a row of an `input` of this type takes until its state folds it; 0 for the aggregates that fold none.
+    pub fn folding_bytes(&self, input: &LogicalType) -> usize {
+        let values = match input.id() {
+            LogicalTypeId::Struct => 1 + input.struct_children().len(),
+            _ => 1,
+        };
+        match self.kept_form(input) {
+            Some(KeptForm::Folded) => values * std::mem::size_of::<Value>(),
+            _ => 0,
+        }
+    }
+
+    /// About what a state takes that [`SpilledStates`] wrote as `bytes` bytes.
+    pub fn read_bytes(&self, input: &LogicalType, bytes: usize) -> usize {
+        match self.kept_form(input) {
+            Some(KeptForm::Folded | KeptForm::Values) => bytes * 3,
+            _ => bytes * 3 / 2,
+        }
     }
 
     /// Whether [`SpilledStates`] writes its states: not those of a user-defined aggregate, nor of `combine_aggr`, whose
@@ -6941,7 +6963,7 @@ impl AggregateFunction {
                         _ => unreachable!("a holistic state"),
                     };
                     kept.push(input.get_value(row));
-                    if folds && kept.len() >= super::holistic_states::FOLD_ROWS {
+                    if folds && kept.len() >= FOLD_ROWS {
                         let kept = std::mem::take(kept);
                         *state = if reduces(holistic) {
                             AggregateState::Rows(vec![super::holistic::finish(holistic, &kept, input.logical_type())?])

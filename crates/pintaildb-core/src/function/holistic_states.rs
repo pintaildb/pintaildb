@@ -1375,7 +1375,7 @@ pub(crate) fn folds(kind: Holistic) -> bool {
 }
 
 /// How many rows a state that folds them gathers before it does.
-pub(crate) const FOLD_ROWS: usize = 1024;
+pub(crate) const FOLD_ROWS: usize = 256;
 
 /// The state of an aggregate that [`folds`] once it had many rows: those before folded, and the last ones as they are.
 /// Folded in their order, they give the state they give when folded all at once, to the last bit.
