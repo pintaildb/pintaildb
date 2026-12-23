@@ -4229,35 +4229,197 @@ pub fn encode_ahead(
         .map(|start| (start, (start + size).min(total)))
         .collect();
     let threads = crate::execution::temporary::current().threads();
+    let rows = Arc::new(rows.clone());
     let batches = bounds
         .chunks(WRITE_BUFFER_ROW_GROUP_COUNT)
         .map(|batch| {
-            let tasks: Vec<(usize, (usize, usize))> = (0..types.len())
-                .flat_map(|column| batch.iter().map(move |&bounds| (column, bounds)))
-                .collect();
-            let prepare = |(column, (start, end)): (usize, (usize, usize))| {
-                let parts = parts_of(rows, column, start, end);
-                let distinct = parts_distinct(&parts, &types[column]);
-                EncodedColumn {
-                    encoded: None,
-                    parts,
-                    distinct,
-                }
-            };
-            let threads = threads.min(tasks.len());
+            let job = EncodingJob::new(rows.clone(), &types, batch.to_vec());
+            let threads = threads.min(job.tasks.len());
             // one thread encodes them on the writer of the file, which has to hold nothing back
-            let columns = if threads < 2 {
-                tasks.into_iter().map(prepare).collect()
-            } else {
-                encode_deferred(threads, buffer, catalog, table, options, &tasks, &prepare)
-            };
-            EncodedBatch {
-                bounds: batch.to_vec(),
-                columns,
+            if threads < 2 {
+                return job.unencoded();
             }
+            job.run_on(threads, buffer, catalog, table, options);
+            job.encoded()
         })
         .collect();
     EncodedAhead { first, batches }
+}
+
+/// Row groups to encode, `WRITE_BUFFER_ROW_GROUP_COUNT` at most: each column of each is a task, which any thread can
+/// take. What a task would place is held back, so the row groups are placed in order when all tasks are done.
+#[derive(Debug)]
+pub struct EncodingJob {
+    rows: Arc<ColumnDataCollection>,
+    types: Vec<LogicalType>,
+    bounds: Vec<(usize, usize)>,
+    /// a column of all the row groups and then the next, as they are placed
+    tasks: Vec<EncodingTask>,
+    /// the tasks as they are taken, the longest first, so that no thread is left alone with a long one at the end
+    order: Vec<usize>,
+    next: std::sync::atomic::AtomicUsize,
+    finished: std::sync::atomic::AtomicUsize,
+    results: Vec<parking_lot::Mutex<Option<EncodedColumn>>>,
+}
+
+/// A column of the rows [start, end) of a row group to encode.
+#[derive(Debug, Clone, Copy)]
+struct EncodingTask {
+    column: usize,
+    bounds: (usize, usize),
+}
+
+impl EncodingJob {
+    /// The row groups of all of `rows`, which are as many as are written at once.
+    pub fn of_rows(rows: ColumnDataCollection, table: &TableCatalogEntry) -> Self {
+        let (size, total) = (table.row_group_size(), rows.len());
+        let bounds: Vec<(usize, usize)> = (0..total)
+            .step_by(size)
+            .map(|start| (start, (start + size).min(total)))
+            .collect();
+        debug_assert!(bounds.len() <= WRITE_BUFFER_ROW_GROUP_COUNT);
+        Self::new(Arc::new(rows), &table.types(), bounds)
+    }
+
+    fn new(rows: Arc<ColumnDataCollection>, types: &[LogicalType], bounds: Vec<(usize, usize)>) -> Self {
+        let tasks: Vec<EncodingTask> = (0..types.len())
+            .flat_map(|column| bounds.iter().map(move |&bounds| EncodingTask { column, bounds }))
+            .collect();
+        let costs: Vec<usize> = tasks
+            .iter()
+            .map(|task| encoding_cost(&rows, task.column, task.bounds))
+            .collect();
+        let mut order: Vec<usize> = (0..tasks.len()).collect();
+        order.sort_by_key(|&index| std::cmp::Reverse(costs[index]));
+        Self {
+            rows,
+            types: types.to_vec(),
+            bounds,
+            order,
+            next: Default::default(),
+            finished: Default::default(),
+            results: tasks.iter().map(|_| parking_lot::Mutex::new(None)).collect(),
+            tasks,
+        }
+    }
+
+    /// Whether there are tasks that no thread has taken.
+    pub fn has_tasks(&self) -> bool {
+        self.next.load(std::sync::atomic::Ordering::Relaxed) < self.tasks.len()
+    }
+
+    /// Whether every task is done.
+    pub fn is_done(&self) -> bool {
+        self.finished.load(std::sync::atomic::Ordering::Acquire) == self.tasks.len()
+    }
+
+    /// The values a task encodes, with their distinct count.
+    fn prepare(&self, task: EncodingTask) -> EncodedColumn {
+        let parts = parts_of(&self.rows, task.column, task.bounds.0, task.bounds.1);
+        let distinct = parts_distinct(&parts, &self.types[task.column]);
+        EncodedColumn {
+            encoded: None,
+            parts,
+            distinct,
+        }
+    }
+
+    /// Encodes on this thread as long as there are tasks. A column whose encoding failed, or needs blocks of its own,
+    /// keeps its values, for the writer of the file to encode.
+    pub fn run(
+        &self,
+        buffer: &BufferManager,
+        catalog: &Catalog,
+        table: &TableCatalogEntry,
+        options: CheckpointOptions,
+    ) {
+        use std::sync::atomic::Ordering;
+        /// Counts the task also where it panics, so that nobody waits for it.
+        struct Finished<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Finished<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+        let mut writer = Writer::new(buffer, catalog, String::new(), options);
+        writer.append = true;
+        while let Some(&index) = self.order.get(self.next.fetch_add(1, Ordering::Relaxed)) {
+            let _finished = Finished(&self.finished);
+            let task = self.tasks[index];
+            let mut column = self.prepare(task);
+            writer.deferred = Some(Deferred::default());
+            let out = writer.encode_column(table, task.column, &column.parts);
+            let held = writer.deferred.take().expect("just set");
+            if let Ok(out) = out
+                && !held.failed
+            {
+                column.encoded = Some((out, held));
+                column.parts = Vec::new();
+            }
+            *self.results[index].lock() = Some(column);
+        }
+    }
+
+    /// [`Self::run`] on `threads` threads of its own, until all is done.
+    pub fn run_on(
+        &self,
+        threads: usize,
+        buffer: &BufferManager,
+        catalog: &Catalog,
+        table: &TableCatalogEntry,
+        options: CheckpointOptions,
+    ) {
+        std::thread::scope(|scope| {
+            for _ in 0..threads.min(self.tasks.len()) {
+                scope.spawn(|| self.run(buffer, catalog, table, options));
+            }
+        });
+    }
+
+    /// The row groups, for [`place_ahead`], once every task is done.
+    pub fn finish(&self) -> EncodedAhead {
+        EncodedAhead {
+            first: 0,
+            batches: vec![self.encoded()],
+        }
+    }
+
+    fn encoded(&self) -> EncodedBatch {
+        let columns = self
+            .results
+            .iter()
+            .map(|result| result.lock().take().expect("every task is done"));
+        EncodedBatch {
+            bounds: self.bounds.clone(),
+            columns: columns.collect(),
+        }
+    }
+
+    fn unencoded(&self) -> EncodedBatch {
+        EncodedBatch {
+            bounds: self.bounds.clone(),
+            columns: self.tasks.iter().map(|&task| self.prepare(task)).collect(),
+        }
+    }
+}
+
+/// Roughly what encoding rows [start, end) of `column` takes, compared with others: texts by their length, which the
+/// first chunk tells, and most for nested values.
+fn encoding_cost(rows: &ColumnDataCollection, column: usize, (start, end): (usize, usize)) -> usize {
+    const FIXED: usize = 4;
+    const TEXT: usize = 8;
+    const NESTED: usize = 64;
+    let chunk = rows.chunk(start / STANDARD_VECTOR_SIZE);
+    let vector = chunk.column(column);
+    let each = match vector.logical_type().physical_type() {
+        PhysicalType::Varchar => {
+            let texts = (0..chunk.len()).filter_map(|row| vector.str_at(row));
+            TEXT + texts.map(<[u8]>::len).sum::<usize>() / chunk.len().max(1)
+        }
+        PhysicalType::List | PhysicalType::Array | PhysicalType::Struct => NESTED,
+        _ => FIXED,
+    };
+    each * (end - start)
 }
 
 /// The values of `column` in rows [start, end).
@@ -4345,53 +4507,6 @@ pub fn place_ahead(
             group.distinct = distinct;
             Ok(group)
         })
-        .collect()
-}
-
-/// The columns `tasks` (a column and the rows of a row group each) made ready by `prepare` and encoded, on `threads`
-/// threads at once, each with what it would place held back. One whose encoding failed, or needs blocks of its own,
-/// keeps its values, for the writer of the file to encode.
-fn encode_deferred(
-    threads: usize,
-    buffer: &BufferManager,
-    catalog: &Catalog,
-    table: &TableCatalogEntry,
-    options: CheckpointOptions,
-    tasks: &[(usize, (usize, usize))],
-    prepare: &(dyn Fn((usize, (usize, usize))) -> EncodedColumn + Sync),
-) -> Vec<EncodedColumn> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let results: Vec<parking_lot::Mutex<Option<EncodedColumn>>> =
-        tasks.iter().map(|_| parking_lot::Mutex::new(None)).collect();
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                let mut writer = Writer::new(buffer, catalog, String::new(), options);
-                writer.append = true;
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(&task) = tasks.get(index) else {
-                        break;
-                    };
-                    let mut column = prepare(task);
-                    writer.deferred = Some(Deferred::default());
-                    let out = writer.encode_column(table, task.0, &column.parts);
-                    let held = writer.deferred.take().expect("just set");
-                    if let Ok(out) = out
-                        && !held.failed
-                    {
-                        column.encoded = Some((out, held));
-                        column.parts = Vec::new();
-                    }
-                    *results[index].lock() = Some(column);
-                }
-            });
-        }
-    });
-    results
-        .into_iter()
-        .map(|result| result.into_inner().expect("every task was taken"))
         .collect()
 }
 

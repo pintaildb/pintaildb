@@ -10861,8 +10861,8 @@ impl InsertBatches {
     }
 
     /// Morsel `batch` of a thread that finished it, appended to `table` by `append` as in [`Self::finish`], and the row
-    /// groups that are full by now written. With more rows in memory than keep the threads busy, the thread waits for
-    /// some to be written before it goes on to read more.
+    /// groups that are full by now written. The thread encodes what is claimed before it goes on to read more, and with
+    /// too many rows in memory, it waits for some to be written.
     fn save(
         &self,
         table: &TableCatalogEntry,
@@ -10872,20 +10872,18 @@ impl InsertBatches {
     ) -> Result<()> {
         let most = most_held(table);
         let to_file = table.written_to_file();
-        let full = to_file && table.row_bytes_in_memory() > most;
-        self.finish(batch, chunks, full, &|chunk| {
+        self.finish(batch, chunks, &|chunk| {
             if table.row_bytes_in_memory() > most {
-                write_claimed(table)?;
-                table.wait_for_room(most);
+                write_claimed(table, 1)?;
+                table.wait_for_room(most)?;
             }
             append(chunk)
         })?;
         if to_file {
             self.count(table);
         }
-        write_claimed(table)?;
-        table.wait_for_room(most);
-        Ok(())
+        write_claimed(table, 1)?;
+        table.wait_for_room(most)
     }
 
     /// Counts the rows of `table` in memory, for the other operators and queries to see.
@@ -10903,21 +10901,15 @@ impl InsertBatches {
     }
 
     /// Morsel `batch` of a thread that finished it, and with it those that are next, appended in order by `append`,
-    /// each chunk of them. The rows wait for another thread that appends now where many wait already or with `wait`,
-    /// and are left to it otherwise.
-    fn finish(
-        &self,
-        batch: usize,
-        chunks: Vec<DataChunk>,
-        wait: bool,
-        append: &dyn Fn(&DataChunk) -> Result<()>,
-    ) -> Result<()> {
+    /// each chunk of them. The rows wait for another thread that appends now where many wait already, and are left to
+    /// it otherwise.
+    fn finish(&self, batch: usize, chunks: Vec<DataChunk>, append: &dyn Fn(&DataChunk) -> Result<()>) -> Result<()> {
         let waiting = {
             let mut waiting = self.waiting.lock();
             waiting.1.insert(batch, chunks);
             waiting.1.len()
         };
-        self.append_waiting(wait || waiting > WAITING_BATCHES, append)
+        self.append_waiting(waiting > WAITING_BATCHES, append)
     }
 
     /// The morsels that are next, appended in order; `wait` for another thread that appends them now, or leave
@@ -10989,9 +10981,10 @@ fn most_held(table: &TableCatalogEntry) -> usize {
 
 /// The row groups that threads appended to `table` in full, each claimed by one thread, encoded on it, and placed in
 /// order.
-fn write_claimed(table: &TableCatalogEntry) -> Result<()> {
+/// `threads` is 1 where the threads of the append help, and their number where this thread is alone.
+fn write_claimed(table: &TableCatalogEntry, threads: usize) -> Result<()> {
     let budget = most_held(table);
-    while table.write_claimed_row_groups(crate::storage::writer::WRITE_BUFFER_ROW_GROUP_COUNT, budget)? {}
+    while table.write_claimed_row_groups(crate::storage::writer::WRITE_BUFFER_ROW_GROUP_COUNT, budget, threads)? {}
     Ok(())
 }
 
@@ -11034,11 +11027,6 @@ impl PhysicalInsert {
         }
         Ok(())
     }
-
-    /// The row groups that threads appended in full, each claimed by one thread, encoded on it, and placed in order.
-    fn write_claimed(&self) -> Result<()> {
-        write_claimed(&self.table)
-    }
 }
 
 impl PhysicalOperator for PhysicalInsert {
@@ -11075,11 +11063,12 @@ impl PhysicalOperator for PhysicalInsert {
         })
     }
     fn combine_local(&self, _local: LocalSinkState) -> Result<()> {
-        Ok(())
+        // it has read all, and others may still have row groups to encode
+        self.table.wait_for_room(0)
     }
     fn finalize(&self) -> Result<()> {
         self.batches.append_waiting(true, &|chunk| self.append(chunk, false))?;
-        self.write_claimed()?;
+        write_claimed(&self.table, temporary::current().threads())?;
         self.table.end_claims();
         self.batches.count_no_more();
         if let Some(action) = &self.on_conflict {
@@ -11385,6 +11374,8 @@ impl PhysicalOperator for PhysicalCreateTableAs {
     }
     fn combine_local(&self, mut local: LocalSinkState) -> Result<()> {
         if local.is::<Vec<DataChunk>>() {
+            // it has read all, and others may still have row groups to encode
+            self.unlisted().wait_for_room(0)?;
             let mut ordered = self.ordered.lock();
             ordered.active -= 1;
             if ordered.active == 0 {
@@ -11409,7 +11400,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
             let unlisted = self.unlisted();
             self.batches
                 .append_waiting(true, &|chunk| self.append_unlisted(chunk))?;
-            write_claimed(unlisted)?;
+            write_claimed(unlisted, temporary::current().threads())?;
             unlisted.end_claims();
             self.batches.count_no_more();
         }

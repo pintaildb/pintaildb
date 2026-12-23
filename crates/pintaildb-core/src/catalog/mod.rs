@@ -327,13 +327,15 @@ pub trait AheadWriter: Send + Sync + std::fmt::Debug {
         first_id: u64,
         final_flush: bool,
     ) -> Result<Vec<crate::storage::writer::WrittenGroup>>;
-    /// [`Self::write`] in two: the encoding, which threads do at once, and the placing, in order after; `None` where
-    /// nothing is written ahead.
+    /// [`Self::write`] in two: the encoding, which threads do at once (`run`), and the placing, in order after; `None`
+    /// where nothing is written ahead.
     fn encode(
         &self,
         table: &TableCatalogEntry,
-        rows: &ColumnDataCollection,
-    ) -> Result<Option<crate::storage::writer::EncodedAhead>>;
+        rows: ColumnDataCollection,
+    ) -> Result<Option<crate::storage::writer::EncodingJob>>;
+    /// The tasks of `job` that nobody took, on this thread, or on `threads` threads until all of it is done.
+    fn run(&self, table: &TableCatalogEntry, job: &crate::storage::writer::EncodingJob, threads: usize) -> Result<()>;
     fn place(
         &self,
         table: &TableCatalogEntry,
@@ -347,7 +349,8 @@ pub trait AheadWriter: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Default)]
 struct AheadClaims {
     state: Mutex<ClaimState>,
-    placed: parking_lot::Condvar,
+    /// a turn is over, or there is a job, or the tasks of one are done
+    changed: parking_lot::Condvar,
 }
 
 #[derive(Debug, Default)]
@@ -357,6 +360,8 @@ struct ClaimState {
     next_turn: u64,
     /// the turn that places now
     placing: u64,
+    /// what the claims have to encode, the first first, whose tasks any thread of the append takes
+    jobs: Vec<Arc<crate::storage::writer::EncodingJob>>,
 }
 
 /// Where the [`AheadWriter`] of a database is, which its schemas and tables share; empty in memory and in the copies
@@ -1557,8 +1562,9 @@ impl TableCatalogEntry {
     /// [`Self::write_full_row_groups`] of `count` row groups, for threads that append at once: the rows are claimed,
     /// encoded with no lock held, and placed in the order of their rows, so that the blocks are those one thread
     /// writes. Whether there were rows to claim. Where the claims not placed yet hold `budget` bytes of rows, roughly,
-    /// it waits for one of them first.
-    pub fn write_claimed_row_groups(&self, count: usize, budget: usize) -> Result<bool> {
+    /// it waits for one of them first. The thread encodes with those that come to help ([`Self::wait_for_room`]), or, for
+    /// a thread that is alone, on `threads` threads.
+    pub fn write_claimed_row_groups(&self, count: usize, budget: usize, threads: usize) -> Result<bool> {
         use crate::storage::appended::{AppendedPart, AppendedTable, collection_between};
         let slot = self.ahead.read().clone();
         let Some(writer) = slot.and_then(|slot| slot.read().clone()) else {
@@ -1585,7 +1591,7 @@ impl TableCatalogEntry {
                 if claims.next_turn - claims.placing < allowed {
                     break (total, first);
                 }
-                self.ahead_claims.placed.wait(&mut claims);
+                self.encode_or_wait(&*writer, &mut claims)?;
             };
             let ids = self.row_ids(total);
             if ids.id(first + flushed - 1) - ids.id(first) != (flushed - 1) as u64 {
@@ -1602,13 +1608,15 @@ impl TableCatalogEntry {
             claims.next_turn += 1;
             (claims.next_turn - 1, first, rows)
         };
-        let encoded = writer.encode(self, &rows);
-        drop(rows);
+        let encoded = self.encode_claim(&*writer, rows, threads);
         // the turns of the claims before this one first, and the next after this one even where it fails
         {
             let mut claims = self.ahead_claims.state.lock();
             while claims.placing != turn {
-                self.ahead_claims.placed.wait(&mut claims);
+                // an error of what another claim encodes is that claim's
+                if self.encode_or_wait(&*writer, &mut claims).is_err() {
+                    self.ahead_claims.changed.wait(&mut claims);
+                }
             }
         }
         let placed = (|| -> Result<()> {
@@ -1647,30 +1655,77 @@ impl TableCatalogEntry {
         })();
         let mut claims = self.ahead_claims.state.lock();
         claims.placing += 1;
-        self.ahead_claims.placed.notify_all();
+        self.ahead_claims.changed.notify_all();
         placed.map(|()| true)
     }
 
-    /// Waits until the row groups claimed so far are placed, and out of memory.
-    pub fn wait_for_claims(&self) {
+    /// The rows of a claim encoded, by this thread and those that help; `None` where nothing is written.
+    fn encode_claim(
+        &self,
+        writer: &dyn AheadWriter,
+        rows: ColumnDataCollection,
+        threads: usize,
+    ) -> Result<Option<crate::storage::writer::EncodedAhead>> {
+        let Some(job) = writer.encode(self, rows)? else {
+            return Ok(None);
+        };
+        let job = Arc::new(job);
+        self.ahead_claims.state.lock().jobs.push(job.clone());
+        self.ahead_claims.changed.notify_all();
+        let run = writer.run(self, &job, threads);
         let mut claims = self.ahead_claims.state.lock();
-        let turns = claims.next_turn;
-        while claims.placing < turns {
-            self.ahead_claims.placed.wait(&mut claims);
+        // the tasks others took
+        while run.is_ok() && !job.is_done() {
+            self.ahead_claims.changed.wait(&mut claims);
         }
+        claims.jobs.retain(|other| !Arc::ptr_eq(other, &job));
+        drop(claims);
+        run.map(|()| Some(job.finish()))
     }
 
-    /// Waits while its rows in memory take more than `most` bytes and row groups that were claimed will still leave it.
-    pub fn wait_for_room(&self, most: usize) {
-        let mut claims = self.ahead_claims.state.lock();
-        while claims.placing < claims.next_turn && self.row_bytes_in_memory() > most {
-            self.ahead_claims.placed.wait(&mut claims);
+    /// Tasks of the first claim that has any, encoded with `claims` unlocked, or if there are none, waits for a change.
+    fn encode_or_wait(
+        &self,
+        writer: &dyn AheadWriter,
+        claims: &mut parking_lot::MutexGuard<'_, ClaimState>,
+    ) -> Result<()> {
+        let Some(job) = claims.jobs.iter().find(|job| job.has_tasks()).cloned() else {
+            self.ahead_claims.changed.wait(claims);
+            return Ok(());
+        };
+        /// The claim of the job waits for its last task, also where that panics.
+        struct Changed<'a>(&'a AheadClaims);
+        impl Drop for Changed<'_> {
+            fn drop(&mut self) {
+                let _claims = self.0.state.lock();
+                self.0.changed.notify_all();
+            }
         }
+        parking_lot::MutexGuard::unlocked(claims, || {
+            let _changed = Changed(&self.ahead_claims);
+            writer.run(self, &job, 1)
+        })
+    }
+
+    /// Encodes what threads have claimed, as long as there are tasks, and then waits while its rows in memory take more
+    /// than `most` bytes and claimed row groups will still leave it.
+    pub fn wait_for_room(&self, most: usize) -> Result<()> {
+        let slot = self.ahead.read().clone();
+        let Some(writer) = slot.and_then(|slot| slot.read().clone()) else {
+            return Ok(());
+        };
+        let mut claims = self.ahead_claims.state.lock();
+        while claims.placing < claims.next_turn
+            && (claims.jobs.iter().any(|job| job.has_tasks()) || self.row_bytes_in_memory() > most)
+        {
+            self.encode_or_wait(&*writer, &mut claims)?;
+        }
+        Ok(())
     }
 
     /// The end of an append whose threads claimed row groups: all are placed, and the next starts over.
     pub fn end_claims(&self) {
-        self.wait_for_claims();
+        let _ = self.wait_for_room(0);
         self.ahead_claims.state.lock().claimed = 0;
     }
 
