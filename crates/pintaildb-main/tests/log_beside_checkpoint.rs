@@ -434,6 +434,12 @@ fn a_killed_process_leaves_what_it_confirmed() {
             .spawn()
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(400 + round * 73));
+        // a slow machine takes longer to confirm enough
+        let started = std::time::Instant::now();
+        let confirmed = || std::fs::read_to_string(&output).unwrap().matches('+').count();
+        while confirmed() <= 11 && started.elapsed().as_secs() < 60 && child.try_wait().unwrap().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         assert!(
             child.try_wait().unwrap().is_none(),
             "{}",
