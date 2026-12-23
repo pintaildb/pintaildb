@@ -5276,7 +5276,11 @@ impl ClientContext {
             .parse()
             .unwrap_or(0);
         let valid = || self.check_valid(database);
-        match database.log_commit(held, self.checkpoint_threshold(), entry_limit, &abort, &valid)? {
+        // the row groups that go to blocks with the commit are encoded on threads, as those of the statement were
+        let committed = pintaildb_core::execution::temporary::with_threads(self.thread_count(), || {
+            database.log_commit(held, self.checkpoint_threshold(), entry_limit, &abort, &valid)
+        })?;
+        match committed {
             None => Ok(()),
             Some((error, true)) => Err(self.autocheckpoint_error(database, error)),
             // `error.Merge`: with nothing in the log, the commit failed (`TransactionContext::Commit`)
