@@ -8,6 +8,8 @@
   ("computed checksum ... does not match stored checksum"). Such a file now opens with everything that was committed.
 - After a crash, opening a database whose log has a large insert behind smaller ones could write over the rows of that insert:
   a second crash during that opening then lost them, or gave an error.
+- A power cut right after a large `INSERT`, `COPY` or `CREATE TABLE AS` was confirmed could lose its rows or leave a file with
+  damaged blocks. Such a commit now waits until its rows are on the disk.
 
 ### Performance
 

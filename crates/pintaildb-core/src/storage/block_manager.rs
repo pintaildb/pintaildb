@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const FILE_HEADER_SIZE: usize = 4096;
 /// `sizeof(idx_t)`: the checksum in front of a block.
@@ -361,8 +362,14 @@ pub struct SingleFileBlockManager {
     log_close: bool,
     /// of a remote file: where its blocks are cached on local disk (`remote_block_cache_directory`)
     disk_cache: std::sync::OnceLock<super::remote_block_cache::RemoteBlockFile>,
+    /// whether blocks were written that the disk may not have yet
+    unsynced: AtomicBool,
+    /// held during a sync, so that who finds nothing to sync does not go on before it is done
+    syncing: Mutex<()>,
     /// see [`Self::record_changes`]
     recorded: Mutex<Option<Vec<FileChange>>>,
+    /// see [`Self::fail_next_sync`]
+    failing: AtomicBool,
 }
 
 thread_local! {
@@ -489,7 +496,10 @@ impl SingleFileBlockManager {
             logger,
             log_close,
             disk_cache: std::sync::OnceLock::new(),
+            unsynced: AtomicBool::new(false),
+            syncing: Mutex::new(()),
             recorded: Mutex::new(None),
+            failing: AtomicBool::new(false),
         };
         blocks.find_copies(size);
         if !read_only {
@@ -878,6 +888,7 @@ impl SingleFileBlockManager {
             &mut buffer,
             self.encryption.as_ref(),
         )?;
+        self.unsynced.store(true, Ordering::SeqCst);
         self.log("WRITE", Some((buffer.len() as i64, location)));
         self.record(|| FileChange::Write {
             location,
@@ -997,11 +1008,44 @@ impl SingleFileBlockManager {
         Ok(())
     }
 
-    /// `FileSync`.
+    /// `FileSync`, during which others can go on writing blocks. After one that failed, the blocks may never get to the
+    /// disk, even if the next one succeeds.
     fn sync(&self) -> Result<()> {
-        self.writer()?.sync_all().map_err(|e| io_error(&self.path, e))?;
+        self.sync_held(&self.syncing.lock())
+    }
+
+    fn sync_held(&self, _syncing: &parking_lot::MutexGuard<'_, ()>) -> Result<()> {
+        let Source::Local(file) = &self.reader else {
+            return self.writer().map(drop);
+        };
+        // first, so that a block written meanwhile waits for the next one
+        self.unsynced.store(false, Ordering::SeqCst);
+        let result = if self.failing.swap(false, Ordering::SeqCst) {
+            Err(std::io::Error::other("a test has this sync fail"))
+        } else {
+            file.sync_all()
+        };
+        result.map_err(|e| {
+            self.unsynced.store(true, Ordering::SeqCst);
+            io_error(&self.path, e)
+        })?;
         self.record(|| FileChange::Sync);
         Ok(())
+    }
+
+    /// `FlushBulkAppendBlocksAndSync`: has the blocks written until now on the disk, before a log names them.
+    pub fn sync_blocks(&self) -> Result<()> {
+        let syncing = self.syncing.lock();
+        if self.unsynced.load(Ordering::SeqCst) {
+            self.sync_held(&syncing)?;
+        }
+        Ok(())
+    }
+
+    /// For tests: the next sync of the file fails.
+    #[doc(hidden)]
+    pub fn fail_next_sync(&self) {
+        self.failing.store(true, Ordering::SeqCst);
     }
 
     /// For tests: records what is done to the file from now on, and gives what was since the last call.
@@ -1021,7 +1065,7 @@ impl SingleFileBlockManager {
     /// `DatabaseHeader::SetStorageVersionInDatabaseHeader`: the version the file is in.
     pub fn storage_version(&self) -> Result<StorageVersion> {
         let read = self.header().storage_compatibility;
-        let main = self.main_version.load(std::sync::atomic::Ordering::SeqCst);
+        let main = self.main_version.load(Ordering::SeqCst);
         if main == DEPRECATED_VERSION_NUMBER || read >= StorageVersion::V2_0_0.0 {
             return match read {
                 69 | 70 => Ok(StorageVersion(read)),
@@ -1042,7 +1086,7 @@ impl SingleFileBlockManager {
     /// `RewriteMainHeader`: the main header of a file whose version changes, to say the new one.
     pub fn rewrite_main_header(&self, version: StorageVersion) -> Result<()> {
         let number = main_header_version_number(version);
-        if self.main_version.load(std::sync::atomic::Ordering::SeqCst) == number {
+        if self.main_version.load(Ordering::SeqCst) == number {
             return Ok(());
         }
         let mut file = self.writer()?;
@@ -1056,7 +1100,7 @@ impl SingleFileBlockManager {
             bytes: buffer.clone(),
         });
         drop(file);
-        self.main_version.store(number, std::sync::atomic::Ordering::SeqCst);
+        self.main_version.store(number, Ordering::SeqCst);
         Ok(())
     }
 

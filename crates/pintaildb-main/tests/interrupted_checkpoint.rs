@@ -1,5 +1,5 @@
 //! A checkpoint that stops at any point, as a killed process and a power cut stop it, leaves a file that opens with all
-//! that was confirmed. What is done to the file is recorded, and put
+//! that was confirmed, and so does a power cut after a large commit. What is done to the file is recorded, and put
 //! together again up to each point: whole writes, a part of one, and, for a power cut, any of the writes that came after
 //! the last sync.
 
@@ -346,6 +346,7 @@ fn every_point_of_every_kind() {
     put_right(&KINDS, true);
     damaged(&KINDS);
     recovered(&KINDS);
+    large_commits(&KINDS, 8);
 }
 
 #[test]
@@ -549,6 +550,110 @@ fn recovered(kinds: &[Kind]) {
                 .attach(&path, read_only)
                 .unwrap_or_else(|error| panic!("{kind:?}: {error}"));
             assert_eq!(contents(&db).unwrap(), expected, "{kind:?}, read-only: {read_only}");
+        }
+    }
+}
+
+/// The rows of a large commit are in blocks of the file, which the disk has before the log names them.
+#[test]
+fn a_power_cut_after_a_large_commit_loses_nothing() {
+    large_commits(&FEW_KINDS, 3);
+}
+
+fn large_commits(kinds: &[Kind], rounds: usize) {
+    const ROWS: &str = "SELECT i, repeat('x', i % 300) AS s, i / 3 AS d FROM range";
+    for &kind in kinds {
+        let name = format!("large_{}_{}", kind.block_size, kind.cipher.unwrap_or("plain"));
+        let (path, cut, csv) = (file(&name), file(&format!("{name}_cut")), file(&format!("{name}_csv")));
+        let db = kind.attach(&path, false).unwrap();
+        run(
+            &db,
+            &format!("COPY ({ROWS}(9000) r(i)) TO '{}' (FORMAT csv)", csv.display()),
+        );
+        run(
+            &db,
+            &format!("CREATE TABLE m.gone AS {ROWS}(9000) r(i); CREATE TABLE m.t AS {ROWS}(10) r(i)"),
+        );
+        // some of the rows go to blocks that are free, and others to new ones
+        run(&db, "CHECKPOINT m; DROP TABLE m.gone; CHECKPOINT m");
+        let commits = [
+            (true, format!("INSERT INTO m.t {ROWS}(5000) r(i)")),
+            (false, "INSERT INTO m.t VALUES (-1, 'one row', 0.5)".to_string()),
+            (true, format!("CREATE TABLE m.u AS {ROWS}(7000) r(i)")),
+            (true, format!("COPY m.t FROM '{}' (FORMAT csv)", csv.display())),
+            (
+                true,
+                format!("BEGIN; INSERT INTO m.t {ROWS}(3000) r(i); INSERT INTO m.u {ROWS}(4096) r(i); COMMIT"),
+            ),
+            (false, "UPDATE m.t SET d = 1 WHERE i < 5".to_string()),
+            (true, format!("CREATE OR REPLACE TABLE m.u AS {ROWS}(6000) r(i)")),
+        ];
+        let mut random = Random::new();
+        for (large, sql) in &commits {
+            let before = std::fs::read(&path).unwrap();
+            db.record_file_changes("m");
+            run(&db, sql);
+            let changes = db.record_file_changes("m");
+            let expected = contents(&db).unwrap();
+            let log = std::fs::read(with(&path, ".wal")).unwrap();
+            for round in 0..if *large { rounds } else { 1 } {
+                let synced = changes.iter().rposition(|change| *change == FileChange::Sync);
+                let (synced, unsynced) = changes.split_at(synced.map_or(0, |at| at + 1));
+                let mut bytes = before.clone();
+                apply_all(&mut bytes, synced);
+                random.lose_some(&mut bytes, unsynced);
+                remove(&cut);
+                std::fs::write(&cut, &bytes).unwrap();
+                std::fs::write(with(&cut, ".wal"), &log).unwrap();
+                for read_only in [true, false, true] {
+                    let found = kind.attach(&cut, read_only).and_then(|db| contents(&db));
+                    let found = found.unwrap_or_else(|error| panic!("{kind:?}, {sql}, round {round}: {error}"));
+                    assert_eq!(found, expected, "{kind:?}, {sql}, round {round}");
+                }
+            }
+            // once, and only where the log names blocks
+            let syncs = changes.iter().filter(|change| **change == FileChange::Sync).count();
+            assert_eq!(syncs, usize::from(*large), "{kind:?}: {sql}");
+        }
+    }
+}
+
+/// A commit whose blocks may not be on the disk is none, and nothing tries again.
+#[test]
+fn a_commit_whose_sync_fails_is_not_confirmed() {
+    let kind = KINDS[0];
+    let path = file("sync_fails");
+    for logged in [false, true] {
+        remove(&path);
+        let db = kind.attach(&path, false).unwrap();
+        run(
+            &db,
+            "CREATE TABLE m.t AS SELECT i, 'x' AS s FROM range(10) r(i); CHECKPOINT m",
+        );
+        if logged {
+            run(&db, "INSERT INTO m.t VALUES (-1, 'in the log')");
+        }
+        let expected = contents(&db).unwrap();
+        let log = std::fs::read(with(&path, ".wal")).ok();
+        assert_eq!(log.is_some(), logged);
+        db.fail_next_sync("m");
+        let mut connection = ClientContext::new(db.clone());
+        let error = connection
+            .query("INSERT INTO m.t SELECT i, 'new' FROM range(5000) r(i)")
+            .err();
+        let error = error.expect("its blocks are not on the disk").message;
+        assert!(error.contains("This change is not confirmed"), "{error}");
+        for sql in ["FROM m.t", "INSERT INTO m.t VALUES (1, 'y')", "CHECKPOINT m"] {
+            assert!(connection.query(sql).is_err(), "{sql}");
+        }
+        assert!(std::fs::read(with(&path, ".wal")).ok() == log, "the log changed");
+        drop((connection, db));
+        assert!(
+            std::fs::read(with(&path, ".wal")).ok() == log,
+            "the log changed as the database closed"
+        );
+        for read_only in [true, false, true] {
+            assert_eq!(contents(&kind.attach(&path, read_only).unwrap()).unwrap(), expected);
         }
     }
 }
