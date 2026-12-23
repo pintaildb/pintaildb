@@ -4,6 +4,8 @@
 
 ### Performance
 
+- A filter `column NOT IN (...)` with many constants no longer takes longer with each constant
+  ([#45](https://github.com/pintaildb/pintaildb/pull/45)).
 - Filters that compare two columns of dates, timestamps or integers with each other, such as `shipped < received`, are faster
   ([#44](https://github.com/pintaildb/pintaildb/pull/44)).
 - DOUBLE and FLOAT columns of evenly spaced decimals, such as prices in steps of 0.05, take much less space in a database file: a

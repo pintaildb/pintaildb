@@ -33,6 +33,7 @@ pub mod match_recognize;
 pub mod metric_catalog;
 mod morsel_order;
 pub mod multi_file;
+pub mod not_in_list;
 mod ordered_rows;
 pub mod parquet;
 pub mod parquet_copy;
@@ -935,6 +936,8 @@ fn physical_of(
             extracts,
             ..
         } => {
+            // the zones of each vector are checked against a NOT IN list as well
+            let filters: Vec<_> = filters.into_iter().map(not_in_list::with_lookup).collect();
             // a Top-N's filter, whose boundary moves while the scan runs, skips no row groups here
             let all: Vec<_> = filters
                 .iter()
@@ -962,7 +965,9 @@ fn physical_of(
         LogicalOperatorKind::JsonScan { scan, .. } => Box::new(json_scan::PhysicalJsonScan { types, scan }),
         LogicalOperatorKind::ParquetScan { scan, .. } => {
             // an optional filter only skips row groups (`OptionalFilter`): the rows are filtered elsewhere
-            let filter = (!scan.filters.is_empty()).then(|| crate::optimizer::conjunction_of(scan.filters.clone()));
+            let filter = (!scan.filters.is_empty()).then(|| {
+                crate::optimizer::conjunction_of(scan.filters.iter().cloned().map(not_in_list::with_lookup).collect())
+            });
             // the join filters, which have no values yet, skip no row groups here
             let all: Vec<_> = scan
                 .filters
