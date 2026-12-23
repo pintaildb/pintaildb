@@ -55,6 +55,12 @@
   ([#12](https://github.com/pintaildb/pintaildb/pull/12)).
 - With `[tls]` on, browsers can open the server's notebook. In 0.1.5 and earlier, the TLS handshake failed
   ([#23](https://github.com/pintaildb/pintaildb/pull/23)).
+- `dbgen` and `dsdgen` leave nothing behind when they fail or are stopped outside a transaction: new tables go, and tables
+  that were there keep their old rows. Before, the tables and part of the rows stayed
+  ([#29](https://github.com/pintaildb/pintaildb/pull/29)).
+- `CALL dbgen(catalog = 'a')`, and `dsdgen` too, writes to the attached database as other statements do: a `ROLLBACK` undoes
+  it, and its rows are in the file's log at once. Before, neither was so
+  ([#29](https://github.com/pintaildb/pintaildb/pull/29)).
 
 ### Performance
 
