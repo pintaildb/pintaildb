@@ -2695,6 +2695,8 @@ pub struct ClientContext {
     /// what the tables of the `dbgen` and `dsdgen` calls of the statement that runs were before, for it to undo them
     /// if it fails
     generated: pintaildb_core::catalog::GeneratedTables,
+    /// of a statement that has the lock to read only: set when binding it finds that it calls `dbgen` or `dsdgen`
+    reading_only: Option<Arc<AtomicBool>>,
     /// what a call wants of the result of its last statement other than all its rows, until that statement starts
     result_request: Option<ResultRequest>,
     /// what is wanted of the result of the SELECT running now, until its result collector takes it
@@ -3064,6 +3066,7 @@ impl ClientContext {
             connection_secrets: Arc::default(),
             nested: false,
             generated: Arc::default(),
+            reading_only: None,
             result_request: None,
             result_target: None,
             used: Arc::default(),
@@ -3738,6 +3741,7 @@ impl ClientContext {
                     Some(FileAccess::ReadOnly(name)) => Some(name.clone()),
                     _ => None,
                 },
+                reading_only: self.reading_only.clone(),
                 scan: {
                     let generated = self.generated.clone();
                     Box::new(move |generation| {
@@ -4186,8 +4190,7 @@ impl ClientContext {
     /// statement drops it, and its result is gathered.
     fn arm_result_request(&mut self, statement: &Statement) {
         let request = self.result_request.take();
-        self.result_target =
-            request.filter(|_| matches!(statement, Statement::Select(_)) && !tpc::generates(statement));
+        self.result_target = request.filter(|_| matches!(statement, Statement::Select(_)));
         // its rows may be read long after it began, and it changes nothing a watch tells
         if self.result_target.is_some() {
             self.publish_session();
@@ -5605,6 +5608,43 @@ impl ClientContext {
         }
     }
 
+    /// Runs a statement that needs the lock of `db` to read only. `None` of any other, and of a query that turns out to
+    /// call `dbgen` or `dsdgen`, maybe in a view, once it is bound: nothing of it ran, and it needs the lock to write.
+    fn run_reading(
+        &mut self,
+        db: &Arc<DatabaseInstance>,
+        statement: &Statement,
+    ) -> Option<Result<MaterializedQueryResult>> {
+        // a setting or a session variable is no part of a database, and its value only reads one
+        // (`PhysicalSet` and `PhysicalSetVariable` modify no database), so it doesn't wait on another
+        // connection's open result, whose reader may be waiting for this one
+        if !matches!(statement, Statement::Select(_)) && !sets_variable(statement) {
+            return None;
+        }
+        let generates = Arc::new(AtomicBool::new(false));
+        let outer = self.reading_only.replace(generates.clone());
+        let result = if let Some(ResultRequest::Stream(sender)) = &mut self.result_target {
+            // its reader may take its time, or wait for a statement of another connection
+            let reading = statement_lock::StreamedRead::start(db, self.id, sender);
+            self.snapshot = Some(reading.snapshot());
+            let result = self.check_valid(db).and_then(|()| self.execute_statement(statement));
+            self.snapshot = None;
+            drop(reading);
+            // the last to use a database that was detached meanwhile
+            result.and_then(|result| self.close_detached_home().map(|()| result))
+        } else {
+            let _reading = db.statements.read();
+            self.check_valid(db).and_then(|()| self.execute_statement(statement))
+        };
+        self.reading_only = outer;
+        if generates.load(AtomicOrdering::SeqCst) {
+            // it gives no rows worth a stream, whose reader could keep the lock to write
+            self.result_target = None;
+            return None;
+        }
+        Some(result)
+    }
+
     /// Runs one statement within the current transaction, or as a transaction of its own
     /// (`ClientContext::PendingStatementOrPreparedStatementInternal` + `CleanupInternal`).
     fn run_statement(&mut self, statement: &Statement) -> Result<MaterializedQueryResult> {
@@ -5924,24 +5964,8 @@ impl ClientContext {
             }
         } else if self.nested {
             self.execute_statement(statement)
-        } else if (matches!(statement, Statement::Select(_)) && !tpc::generates(statement)) || sets_variable(statement)
-        {
-            // a setting or a session variable is no part of a database, and its value only reads one
-            // (`PhysicalSet` and `PhysicalSetVariable` modify no database), so it doesn't wait on another
-            // connection's open result, whose reader may be waiting for this one
-            if let Some(ResultRequest::Stream(sender)) = &mut self.result_target {
-                // its reader may take its time, or wait for a statement of another connection
-                let reading = statement_lock::StreamedRead::start(&db, self.id, sender);
-                self.snapshot = Some(reading.snapshot());
-                let result = self.check_valid(&db).and_then(|()| self.execute_statement(statement));
-                self.snapshot = None;
-                drop(reading);
-                // the last to use a database that was detached meanwhile
-                result.and_then(|result| self.close_detached_home().map(|()| result))
-            } else {
-                let _reading = db.statements.read();
-                self.check_valid(&db).and_then(|()| self.execute_statement(statement))
-            }
+        } else if let Some(result) = self.run_reading(&db, statement) {
+            result
         } else if matches!(statement, Statement::Call(function) if checkpoint_call(function).is_some()) {
             // which takes the lock of the database that it is about
             self.execute_statement(statement)

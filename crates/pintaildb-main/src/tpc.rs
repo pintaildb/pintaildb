@@ -16,8 +16,7 @@ use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_core::execution::expression_executor::evaluate_scalar;
 use pintaildb_core::planner::binder::tpc::TpcBenchmark;
 use pintaildb_core::planner::binder::{bind_constant_expression, named_argument};
-use pintaildb_parser::ast::{Expr, ExprKind, FunctionArgument, Literal, QueryNode, Statement, sql_quoted_identifier};
-use pintaildb_parser::transformer::visit_all_query_node_exprs_mut;
+use pintaildb_parser::ast::{Expr, ExprKind, FunctionArgument, Literal, Statement, sql_quoted_identifier};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -86,21 +85,6 @@ pub(super) fn generator_call(function: &Expr) -> Option<Benchmark> {
     [Benchmark::Tpch, Benchmark::Tpcds]
         .into_iter()
         .find(|benchmark| call.name.name.eq_ignore_ascii_case(benchmark.generator()))
-}
-
-/// Whether `statement` is a query that calls `dbgen(...)` or `dsdgen(...)`: it writes, unlike other queries.
-pub(super) fn generates(statement: &Statement) -> bool {
-    fn in_query(node: &mut QueryNode) -> bool {
-        let mut found = false;
-        visit_all_query_node_exprs_mut(node, &mut |expr: &mut Expr| {
-            found |= generator_call(expr).is_some();
-            if let ExprKind::Subquery { subquery, .. } = &mut expr.kind {
-                found |= in_query(&mut subquery.node);
-            }
-        });
-        found
-    }
-    matches!(statement, Statement::Select(select) if in_query(&mut select.node.clone()))
 }
 
 /// The benchmark whose pragma `statement` is, if it is `PRAGMA tpch(...)` or `PRAGMA tpcds(...)`.

@@ -288,6 +288,8 @@ pub struct TpcGeneration {
 pub struct TpcGenerator {
     /// the name of the database if it is read-only (`RegisterDBModify` refuses it)
     pub read_only: Option<String>,
+    /// of a query that runs with the lock to read only: it is bound no further, and this says why
+    pub reading_only: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub scan: Box<dyn Fn(TpcGeneration) -> std::sync::Arc<dyn crate::function::udf::TableUdfScan> + Send + Sync>,
 }
 
@@ -356,6 +358,13 @@ impl Binder<'_> {
             ));
         }
         let schema = self.catalog.schema_for(schema.as_deref())?;
+        if let Some(generates) = &generator.reading_only {
+            generates.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(Error::new(
+                ErrorKind::Internal,
+                format!("{function} needs the lock to write"),
+            ));
+        }
         let scan = (generator.scan)(TpcGeneration {
             benchmark,
             schema,

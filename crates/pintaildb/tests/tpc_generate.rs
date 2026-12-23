@@ -128,6 +128,7 @@ fn a_failed_dbgen_leaves_nothing() {
         "CALL dbgen(sf = 0.01)",
         "SELECT * FROM dbgen(sf = 0.01)",
         "CREATE TABLE made AS SELECT * FROM dbgen(sf = 0.01)",
+        "CREATE VIEW made AS SELECT * FROM dbgen(sf = 0.01); SELECT * FROM made; ",
         "PREPARE p AS SELECT * FROM dbgen(sf = 0.01); EXECUTE p",
     ] {
         let db = Database::open_in_memory().unwrap();
@@ -136,6 +137,7 @@ fn a_failed_dbgen_leaves_nothing() {
         connection.query(REGION_ROW).unwrap();
         let error = connection.query(call).unwrap_err();
         assert!(error.message.contains("CHECK constraint"), "{call}: {error}");
+        connection.query("DROP VIEW IF EXISTS made").unwrap();
         only_region_is_left(&mut connection);
         only_region_is_left(&mut db.connect().unwrap());
         // nothing is in the way of the next one
@@ -334,4 +336,70 @@ fn dbgen_in_an_attached_database_is_a_statement_of_that_database() {
     drop(connection);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failed_dbgen_leaves_nothing_in_a_file() {
+    let dir = folder("file");
+    let file = dir.join("f.db");
+    let copy_to = |name: &str| {
+        let copy = dir.join(name);
+        std::fs::copy(&file, &copy).unwrap();
+        let log = dir.join("f.db.wal");
+        if log.exists() {
+            std::fs::copy(&log, dir.join(format!("{name}.wal"))).unwrap();
+        }
+        copy
+    };
+    let mut copies = Vec::new();
+    {
+        let db = Database::open_in_memory().unwrap();
+        let mut connection = db.connect().unwrap();
+        // small row groups, so that rows go to the file while the tables are filled
+        connection
+            .query(&format!("ATTACH '{}' AS f (ROW_GROUP_SIZE 2048)", file.display()))
+            .unwrap();
+        connection.query("USE f").unwrap();
+        connection.query(REGION).unwrap();
+        connection.query(REGION_ROW).unwrap();
+        for (i, call) in ["CALL dbgen(sf = 0.01)", "SELECT * FROM dbgen(sf = 0.01)"]
+            .iter()
+            .enumerate()
+        {
+            connection.query(call).unwrap_err();
+            only_region_is_left(&mut connection);
+            copies.push(copy_to(&format!("failed{i}.db")));
+            // nor does a commit after it write them
+            connection.query("CREATE TABLE after (i INTEGER)").unwrap();
+            connection.query("DROP TABLE after").unwrap();
+            copies.push(copy_to(&format!("later{i}.db")));
+        }
+        connection.query("USE memory").unwrap();
+        connection.query("DETACH f").unwrap();
+    }
+    copies.push(file);
+    for file in copies {
+        let db = Database::open(&file, false).unwrap();
+        only_region_is_left(&mut db.connect().unwrap());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_streamed_query_runs_dbgen_once() {
+    let db = Database::open_in_memory().unwrap();
+    let mut connection = db.connect().unwrap();
+    connection
+        .query("CREATE VIEW made AS SELECT count(*) AS rows FROM dbgen(sf = 0)")
+        .unwrap();
+    for (runs, query) in ["SELECT * FROM dbgen(sf = 0.01)", "SELECT * FROM dbgen(sf = 0.01), made"]
+        .iter()
+        .enumerate()
+    {
+        connection.query_stream(query, |_| Ok(())).unwrap();
+        assert_eq!(
+            count(&mut connection, "SELECT count(*) FROM region"),
+            Value::bigint(5 * (runs as i64 + 1))
+        );
+    }
 }
