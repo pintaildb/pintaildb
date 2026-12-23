@@ -10854,6 +10854,9 @@ pub struct InsertBatches {
     appending: Mutex<()>,
     /// the rows of the table in memory while threads save them, against `memory_limit`
     memory: Mutex<Option<Offloadable>>,
+    /// One thread reads all morsels, so in their order: its rows go to the table as they come (`append_alone`). Set
+    /// before the threads start, as `memory_limit` can change while they run.
+    alone: AtomicBool,
 }
 
 impl InsertBatches {
@@ -10862,6 +10865,25 @@ impl InsertBatches {
         let mut waiting = self.waiting.lock();
         debug_assert!(waiting.1.is_empty(), "a morsel before those that wait is missing");
         waiting.0 = 0;
+    }
+
+    /// How many of `threads` sink the rows to save in `table`.
+    fn sink_threads(&self, table: &TableCatalogEntry, threads: usize) -> usize {
+        let readers = readers(table, threads);
+        self.alone.store(readers == 1, Ordering::Relaxed);
+        readers
+    }
+
+    /// Whether the only thread that reads appended a chunk by `append`; else it is one of its morsel.
+    fn append_alone(&self, table: &TableCatalogEntry, append: impl FnOnce() -> Result<()>) -> Result<bool> {
+        if !self.alone.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        append()?;
+        if table.row_bytes_in_memory() > most_held(table) {
+            write_claimed(table, temporary::current().threads())?;
+        }
+        Ok(true)
     }
 
     /// Morsel `batch` of a thread that finished it, appended to `table` by `append` as in [`Self::finish`], and the row
@@ -11086,7 +11108,7 @@ impl PhysicalOperator for PhysicalInsert {
     }
     fn sink_threads(&self, threads: usize) -> usize {
         if self.table.written_to_file() {
-            return readers(&self.table, threads);
+            return self.batches.sink_threads(&self.table, threads);
         }
         threads
     }
@@ -11095,7 +11117,9 @@ impl PhysicalOperator for PhysicalInsert {
     }
     fn sink_local(&self, local: &mut LocalSinkState, _batch: usize, chunk: &DataChunk) -> Result<()> {
         let local: &mut Vec<DataChunk> = local.downcast_mut().expect("insert local state");
-        local.push(chunk.clone());
+        if !self.batches.append_alone(&self.table, || self.append(chunk, false))? {
+            local.push(chunk.clone());
+        }
         Ok(())
     }
     fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
@@ -11362,7 +11386,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
     }
     fn sink_threads(&self, threads: usize) -> usize {
         if self.in_file() {
-            return readers(self.unlisted(), threads);
+            return self.batches.sink_threads(self.unlisted(), threads);
         }
         threads
     }
@@ -11388,7 +11412,10 @@ impl PhysicalOperator for PhysicalCreateTableAs {
     }
     fn sink_local(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
         if let Some(chunks) = local.downcast_mut::<Vec<DataChunk>>() {
-            chunks.push(chunk.clone());
+            let unlisted = self.unlisted();
+            if !self.batches.append_alone(unlisted, || self.append_unlisted(chunk))? {
+                chunks.push(chunk.clone());
+            }
             return Ok(());
         }
         let local: &mut CreateTableLocal = local.downcast_mut().expect("create table local state");
