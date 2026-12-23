@@ -33,6 +33,7 @@ mod url_credentials;
 pub use log::NamedRedaction;
 mod retry;
 pub mod s3;
+mod stalled;
 mod status;
 #[cfg(any(test, feature = "test-server"))]
 pub mod test_server;

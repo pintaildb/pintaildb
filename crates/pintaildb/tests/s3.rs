@@ -3507,3 +3507,45 @@ fn files_of_a_pattern_are_read_further_ahead() {
         assert!(at_once > 8, "{at_once} at once: {sql}");
     }
 }
+
+/// A key that expires while a read is stuck: S3 refuses the repeat, the secret is refreshed, and the query goes on.
+#[test]
+fn a_stuck_read_whose_key_expires_is_signed_anew() {
+    let server = TestServer::start();
+    let accept = |key: &str| {
+        *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+            key_id: key.into(),
+            secret: "secret".into(),
+            region: "us-east-1".into(),
+        });
+    };
+    accept("old");
+    let numbers: String = (0..5000).map(|i| format!("{i}\n")).collect();
+    server.put("bucket/a.csv", format!("i\n{numbers}").into_bytes());
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    connection
+        .query(&format!(
+            "SET s3_endpoint = '127.0.0.1:{}'; SET s3_use_ssl = false; SET s3_url_style = 'path'; \
+             SET s3_region = 'us-east-1'; \
+             CREATE SECRET s (TYPE s3, KEY_ID 'old', SECRET 'secret', \
+             REFRESH_INFO MAP {{'KEY_ID': 'new', 'SECRET': 'secret'}})",
+            server.port
+        ))
+        .unwrap();
+    *server.behaviour.hang_next.lock().unwrap() = Some((Some(100), 1));
+    let start = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while server.behaviour.hanging.load(Ordering::SeqCst) == 0 {
+                assert!(start.elapsed().as_secs() < 25, "no read got stuck");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            accept("new");
+        });
+        assert_eq!(
+            text(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'"),
+            "12497500"
+        );
+    });
+    assert!(start.elapsed().as_secs() < 25, "{:?}", start.elapsed());
+}
