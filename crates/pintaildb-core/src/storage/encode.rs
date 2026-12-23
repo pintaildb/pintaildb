@@ -336,7 +336,9 @@ pub fn encode_old_fsst(
 
 /// `AlpConstants::ALP_VECTOR_SIZE`.
 const ALP_VECTOR_ROWS: usize = 1024;
-/// How many values of a vector decide which of the candidates it takes.
+/// `AlpConstants::RG_SAMPLES`: how many vectors of a row group its candidates come from.
+const ALP_SAMPLED_VECTORS: usize = 8;
+/// `AlpConstants::SAMPLES_PER_VECTOR`: how many values stand for a vector.
 const ALP_SAMPLES: usize = 32;
 /// How many pairs of exponent and factor a row group keeps.
 const ALP_CANDIDATES: usize = 5;
@@ -410,33 +412,68 @@ fn alp_cost<T: AlpFloat>(encoded: &[Option<i64>]) -> usize {
     bits * encoded.len() + exceptions * (T::WIDTH + 2) * 8
 }
 
-/// `AlpCompression::FindTopKCombinations`: over a sample of the values.
+/// Values that stand for a vector: one from each of `ALP_SAMPLES` equal parts of it, at places without a pattern. C++
+/// takes every 32nd value, but in a column such as `i / 4` those are all whole numbers, and nothing shows its decimals.
+/// `state` carries on from vector to vector, so that each has other places; the same data gives the same file.
+fn alp_sample<T: AlpFloat>(values: &[T], state: &mut u64) -> Vec<T> {
+    if values.len() <= ALP_SAMPLES {
+        return values.to_vec();
+    }
+    (0..ALP_SAMPLES)
+        .map(|part| {
+            let start = part * values.len() / ALP_SAMPLES;
+            let end = (part + 1) * values.len() / ALP_SAMPLES;
+            // Knuth's MMIX generator, whose high bits are the good ones
+            *state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            values[start + (*state >> 33) as usize % (end - start)]
+        })
+        .collect()
+}
+
+/// `AlpCompression::FindTopKCombinations`: the best pair of exponent and factor for each of some vectors spread over the
+/// row group, the most frequent first.
 fn alp_candidates<T: AlpFloat>(values: &[T]) -> Vec<(u8, u8)> {
-    let step = (values.len() / 512).max(1);
-    let sample: Vec<T> = values.iter().copied().step_by(step).collect();
-    let mut scored = Vec::new();
-    for exponent in 0..=T::MAX_EXPONENT {
-        for factor in 0..=exponent {
-            scored.push((alp_cost::<T>(&alp_try(&sample, exponent, factor)), exponent, factor));
+    let vectors: Vec<&[T]> = values.chunks(ALP_VECTOR_ROWS).collect();
+    let sampled = vectors.len().min(ALP_SAMPLED_VECTORS);
+    let mut state = 0;
+    let mut wins: Vec<((u8, u8), usize)> = Vec::new();
+    for index in 0..sampled {
+        let sample = alp_sample(vectors[index * vectors.len() / sampled], &mut state);
+        let best = (0..=T::MAX_EXPONENT)
+            .flat_map(|exponent| (0..=exponent).map(move |factor| (exponent, factor)))
+            .filter_map(|(exponent, factor)| {
+                let encoded = alp_try(&sample, exponent, factor);
+                // a pair that suits a single value does so by chance
+                let suits = encoded.iter().flatten().count() >= sample.len().min(2);
+                suits.then(|| (alp_cost::<T>(&encoded), std::cmp::Reverse((exponent, factor))))
+            })
+            // for the same cost the larger exponent and factor, as C++ prefers
+            .min()
+            .map_or((T::MAX_EXPONENT, T::MAX_EXPONENT), |(_, pair)| pair.0);
+        match wins.iter_mut().find(|(pair, _)| *pair == best) {
+            Some((_, count)) => *count += 1,
+            None => wins.push((best, 1)),
         }
     }
-    // for the same cost the larger exponent and factor, as C++ prefers
-    scored.sort_by_key(|&(cost, exponent, factor)| (cost, std::cmp::Reverse((exponent, factor))));
-    scored.truncate(ALP_CANDIDATES);
-    scored
-        .into_iter()
-        .map(|(_, exponent, factor)| (exponent, factor))
-        .collect()
+    wins.sort_by_key(|&(pair, count)| std::cmp::Reverse((count, pair)));
+    wins.truncate(ALP_CANDIDATES);
+    wins.into_iter().map(|(pair, _)| pair).collect()
 }
 
 fn alp_vector<T: AlpFloat>(values: &[T], raw: &[u8], candidates: &[(u8, u8)], fallback: bool) -> Vec<u8> {
     const UNCOMPRESSED: u8 = 255;
-    let step = (values.len() / ALP_SAMPLES).max(1);
-    let sample: Vec<T> = values.iter().copied().step_by(step).collect();
-    let &(exponent, factor) = candidates
-        .iter()
-        .min_by_key(|&&(exponent, factor)| alp_cost::<T>(&alp_try(&sample, exponent, factor)))
-        .expect("a row group has candidates");
+    let &(exponent, factor) = match candidates {
+        [only] => only,
+        _ => {
+            let sample = alp_sample(values, &mut 0);
+            candidates
+                .iter()
+                .min_by_key(|&&(exponent, factor)| alp_cost::<T>(&alp_try(&sample, exponent, factor)))
+                .expect("a row group has candidates")
+        }
+    };
     let encoded = alp_try(values, exponent, factor);
     let filler = encoded.iter().flatten().next().copied().unwrap_or(0);
     let low = encoded.iter().flatten().copied().min().unwrap_or(0);

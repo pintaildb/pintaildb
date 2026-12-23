@@ -71,6 +71,9 @@
   faster too ([#15](https://github.com/pintaildb/pintaildb/pull/15)).
 - `COPY ... TO` a CSV file, and casts to VARCHAR, write a DOUBLE with many digits in about half the time and a FLOAT in about two
   thirds ([#24](https://github.com/pintaildb/pintaildb/pull/24)).
+- DOUBLE and FLOAT columns of evenly spaced decimals, such as prices in steps of 0.05, take much less space in a database file: a
+  column with the numbers 0.0, 0.1, 0.2 and so on is about a quarter of its size before
+  ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
 
 ### Documentation
 
