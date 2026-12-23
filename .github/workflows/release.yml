@@ -83,7 +83,8 @@ jobs:
       - name: Package
         run: |
           out="target/${{ matrix.target }}/release"
-          name="pintaildb-${GITHUB_REF_NAME}-${{ matrix.archive || matrix.target }}"
+          # a branch, in a trial run, can have a slash in its name
+          name="pintaildb-${GITHUB_REF_NAME//\//-}-${{ matrix.archive || matrix.target }}"
           # The static library has an archive of its own, as large as the rest together: few need it
           static="$name-static"
           mkdir -p "$name/bin" "$name/lib" "$static/lib"
@@ -119,7 +120,7 @@ jobs:
           ls -l "$name".* "$static".*
       - name: Smoke test the packaged shell
         run: |
-          shell="pintaildb-${GITHUB_REF_NAME}-${{ matrix.archive || matrix.target }}/bin/pintaildb"
+          shell="pintaildb-${GITHUB_REF_NAME//\//-}-${{ matrix.archive || matrix.target }}/bin/pintaildb"
           result=$(echo "SELECT 40 + 2 AS answer;" | "$shell" -csv)
           echo "$result"
           echo "$result" | tr -d '\r' | grep -qx 42
