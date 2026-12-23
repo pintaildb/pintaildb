@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Performance
+
+- A filter `column NOT IN (...)` with many constants no longer takes longer with each constant
+  ([#45](https://github.com/pintaildb/pintaildb/pull/45)).
+
 ## 0.2.0
 
 ### Changes that may need attention
@@ -98,7 +103,6 @@
   faster too ([#15](https://github.com/pintaildb/pintaildb/pull/15)).
 - `COPY ... TO` a CSV file, and casts to VARCHAR, write a DOUBLE with many digits in about half the time and a FLOAT in about two
   thirds ([#24](https://github.com/pintaildb/pintaildb/pull/24)).
-- A filter `column NOT IN (...)` with many constants no longer takes longer with each constant.
 
 ### Documentation
 
