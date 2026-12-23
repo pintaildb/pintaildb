@@ -497,7 +497,7 @@ second run gave the same from 2^22 rows up, and at 2^18 was about three times sl
 - A kernel never seen before took 24 ms to compile, so compiled kernels have to be kept by the shape of the query, and
   compiling belongs in the threshold of `gpu = 'auto'`.
 
-In `pt_sf10.db`, written by the C++ baseline, `l_quantity`, `l_extendedprice`, `l_discount`, `l_tax` and `l_shipdate` are all
+In `pt_sf10.db`, `l_quantity`, `l_extendedprice`, `l_discount`, `l_tax` and `l_shipdate` are all
 `BitPacking`, with no NULLs. `l_returnflag` and `l_linestatus` are `DICT_FSST`: the prototype had them as bit-packed
 numbers, and G3 needs their dictionary codes read on the GPU and mapped to groups. The prototype also used one width per
 column, only the frame-of-reference mode, and memory the GPU had already read.
@@ -509,8 +509,8 @@ shipped library rather than only in `build.rs`; G4 did so, everywhere but on mac
 ### 12.5 G3: the GPU reads the blocks (2026-12-18)
 
 `PhysicalGpuScan` (`execution/gpu_scan.rs`, `GPU_SCAN_AGGREGATE` in a plan) takes the place of a scan, its filter,
-projections and aggregate. With `PINTAILDB_GPU=force`, on macOS, over `pt_sf10.db` (59,986,052 rows, written by the C++
-baseline, all of it in memory). Milliseconds, later runs in a shell, 8 rounds of a shell each way in turn, the first 3
+projections and aggregate. With `PINTAILDB_GPU=force`, on macOS, over `pt_sf10.db` (59,986,052 rows, all
+of it in memory). Milliseconds, later runs in a shell, 8 rounds of a shell each way in turn, the first 3
 runs of each left out; the results were the same in every run:
 
 | 8 threads, SF10 | CPU median (best) | GPU median (best) | CPU / GPU, means | per round |
@@ -1436,4 +1436,46 @@ shader of its own. The kernel now adds instead (`high + high + (low >> 63u)`, `l
 for `gpu = 'force'` only.
 
 **Checks.** Clippy is clean on Linux, and the tests of the kernels and `gpu_aggregate.rs` pass on the NVIDIA card, RADV and lavapipe, with §12.24 to
-§12.26 in them. The test of `auto` and of the default runs on macOS only, and has not run since §12.26.
+§12.26 in them. The test of `auto` and of the default runs on macOS only; it passed after the merge of
+§12.28.
+
+### 12.28 Against DuckDB 2.0.1 (2026-12-23)
+
+Main with the code of 0.2.0 merged in, 8 threads, Apple M1 Pro, official release of DuckDB 2.0.1. Tables of 30 million rows (one of 1 million) and
+TPC-H at scale 10, all in files that DuckDB 2.0.1 wrote, read before the timed runs. Medians of 3 rounds (TPC-H: 5), each with a new shell per
+engine in turn: the first run, then the median of 5 later ones. All results were the same.
+
+| 30M rows, ms | DuckDB | CPU | `auto` | `auto` used | first run: DuckDB | CPU | `auto` |
+|---|---:|---:|---:|---|---:|---:|---:|
+| TPC-H Q1 SF10 | 158 | 104 | 25 | GPU | 179 | 133 | 140 |
+| TPC-H Q6 SF10 | 41 | 17 | 13 | GPU | 67 | 51 | 58 |
+| sum, all rows | 4 | 5 | 4 | GPU | 8 | 7 | 8 |
+| sum by 8 groups | 22 | 20 | 10 | GPU | 30 | 29 | 32 |
+| 4 sums by 1,000 groups | 52 | 37 | 38 | CPU | 65 | 50 | 52 |
+| sum by 100,000 groups | 98 | 18 | 17 | CPU | 109 | 25 | 24 |
+| sum by 5M groups | 199 | 149 | 41 | GPU | 235 | 168 | 172 |
+| by text, 50 groups | 19 | 18 | 8 | GPU | 28 | 26 | 27 |
+| avg, NULLs, 8 groups | 24 | 39 | 7 | GPU | 32 | 45 | 48 |
+| min, max by 8 groups | 31 | 41 | 9 | GPU | 45 | 52 | 54 |
+| min, max of DOUBLE | 36 | 36 | 15 | GPU | 49 | 43 | 45 |
+| filter on DOUBLE | 24 | 14 | 9 | GPU | 35 | 22 | 24 |
+| range of dates | 16 | 9 | 5 | GPU | 24 | 23 | 22 |
+| by month | 98 | 82 | 6 | GPU | 105 | 81 | 94 |
+| IN, 6 values | 21 | 22 | 7 | GPU | 30 | 25 | 25 |
+| IN, 1,000 values | 31 | 85 | 21 | GPU | 40 | 95 | 91 |
+| NOT IN, 20 values | 50 | 254 | 14 | GPU | 59 | 261 | 272 |
+| 1M rows by 8 groups | 2 | 2 | 2 | CPU | 3 | 4 | 5 |
+| sum of DOUBLE | 28 | 17 | 17 | CPU | 37 | 25 | 25 |
+| join, then sum | 18 | 32 | 32 | CPU | 26 | 38 | 37 |
+
+- **Repeated queries:** where `auto` takes the GPU, it is level with DuckDB for the plain sum and 1.5 to 16 times as fast for the others.
+- **First runs** stay on the CPU while the kernel compiles, so they take what the CPU takes. Who runs each query once gains nothing.
+- **Slower than DuckDB:** the join, which the GPU doesn't take, 32 against 18 ms. On the CPU alone also long `IN` and `NOT IN` lists, `avg` and `min`
+  and `max` by 8 groups. Work on the CPU's long `NOT IN` lists is under way apart from this branch.
+
+The laptop was in use, with a load of about 4 at the start and other programs at work, so differences of a few milliseconds mean little. The TPC-H file
+of the older measurements, `pt_sf10.db`, turned out to be last written by PintailDB 0.1.3, not by the C++ baseline as §12.4 and §12.5 said; on
+DuckDB's own file both queries take the same time.
+
+**Checks.** On macOS after the merge: clippy, the Metal tests and the unit tests of core and main pass, and the corpus with the GPU forced fails in the
+same files as in §12.25. The Vulkan tests ran before the merge.
