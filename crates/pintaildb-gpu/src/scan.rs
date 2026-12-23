@@ -44,6 +44,8 @@ pub struct ScanQuery {
     /// per column, whether its values are `DOUBLE`s, which programs see as [`double_key`] gives them (none are where this is
     /// shorter)
     pub doubles: Vec<bool>,
+    /// what [`Op::In`] looks for a value in: each sorted, without duplicates, and not empty
+    pub lists: Vec<Vec<i64>>,
     pub filter: Option<Program>,
     /// each key's place among its values, from 0
     pub keys: Vec<Program>,
@@ -52,6 +54,9 @@ pub struct ScanQuery {
     /// what is kept the largest of per group
     pub largest: Vec<Largest>,
 }
+
+/// The most values the lists of a query have together.
+pub const MAX_LISTED: usize = 1 << 14;
 
 /// The largest value of a group's rows, of those that have one; 0 where none has. A row with a value that `size` has no
 /// room for is put in no group, as one whose key is outside its values.
@@ -513,15 +518,29 @@ impl ScanQuery {
         if self.largest.len() > 64 {
             return Err(format!("{} largest values", self.largest.len()));
         }
+        let unsorted = |list: &Vec<i64>| list.is_empty() || !list.is_sorted_by(|a, b| a < b);
+        if self.lists.iter().any(unsorted) || self.lists.iter().map(Vec::len).sum::<usize>() > MAX_LISTED {
+            return Err("a list that is empty, not sorted or too long".into());
+        }
         for program in self.programs() {
             program.check(self.columns)?;
+            let missing = |op: &Op| matches!(op, Op::In(list) if usize::from(*list) >= self.lists.len());
+            if program.0.iter().any(missing) {
+                return Err("a list that is not there".into());
+            }
         }
         Ok(())
     }
 
-    /// The constants of its programs, in the order the kernel numbers them: they are arguments, so that the same
-    /// query with other constants has the same kernel.
+    /// The constants of its programs, in the order the kernel numbers them, then its lists: they are arguments, so that the
+    /// same query with other constants, or with longer lists, has the same kernel.
     pub fn constants(&self) -> Vec<i64> {
+        let of_op = |op: &Op| match op {
+            Op::Constant(_) => 1,
+            Op::DivBy(_) | Op::In(_) => 2,
+            _ => 0,
+        };
+        let numbered: usize = self.programs().flat_map(|p| &p.0).map(of_op).sum();
         let mut constants: Vec<i64> = self
             .programs()
             .flat_map(|p| &p.0)
@@ -529,10 +548,20 @@ impl ScanQuery {
                 Op::Constant(k) => [Some(k), None],
                 // and 2^64 divided by it, for the GPU to multiply by: it takes far longer to divide
                 Op::DivBy(by) => [Some(by), Some((u64::MAX / by.max(1) as u64) as i64)],
+                // where its list starts and how long it is
+                Op::In(list) => {
+                    let list = usize::from(list);
+                    let start = numbered + self.lists.iter().take(list).map(Vec::len).sum::<usize>();
+                    [
+                        Some(start as i64),
+                        Some(self.lists.get(list).map_or(0, Vec::len) as i64),
+                    ]
+                }
                 _ => [None; 2],
             })
             .flatten()
             .collect();
+        constants.extend(self.lists.iter().flatten());
         if constants.is_empty() {
             // a buffer has to have something in it
             constants.push(0);
@@ -561,6 +590,15 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
             Op::Month => format!("month_of({})", stack.pop().ok_or("an op without operands")?),
             Op::DayOfMonth => format!("day_of_month({})", stack.pop().ok_or("an op without operands")?),
             Op::DayOfYear => format!("day_of_year({})", stack.pop().ok_or("an op without operands")?),
+            Op::In(_) => {
+                *constants += 2;
+                let of = stack.pop().ok_or("an op without operands")?;
+                format!(
+                    "one_of({of}, k, uint(k[{}]), uint(k[{}]))",
+                    *constants - 2,
+                    *constants - 1
+                )
+            }
             Op::Select => {
                 let mut pop = || stack.pop().ok_or("an op without operands");
                 let (chosen, then, otherwise) = (pop()?, pop()?, pop()?);
@@ -590,6 +628,7 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                     | Op::Month
                     | Op::DayOfMonth
                     | Op::DayOfYear
+                    | Op::In(_)
                     | Op::Select => {
                         unreachable!("handled above")
                     }
@@ -609,6 +648,15 @@ using namespace metal;
 struct Tile { device const uint *data; ulong base; ulong delta; uint bits; uint first; uint table; uint form;
     device const uint2 *runs; };
 // `x` / `by` rounded down, of signed numbers: what `inverse` gives is that or 1 less
+static inline ulong one_of(ulong x, constant ulong *k, uint at, uint count) {
+    // the last value that is not above x, of a sorted list
+    while (count > 1) {
+        uint half_of = count / 2;
+        at = as_type<long>(k[at + half_of]) <= as_type<long>(x) ? at + half_of : at;
+        count -= half_of;
+    }
+    return ulong(k[at] == x);
+}
 static inline ulong divided(ulong x, ulong by, ulong inverse) {
     ulong sign = as_type<ulong>(as_type<long>(x) >> 63), n = x ^ sign, q = mulhi(n, inverse);
     return (q + ulong(n - q * by >= by)) ^ sign;

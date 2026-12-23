@@ -31,7 +31,12 @@ pub const MAX_WORKGROUPS: u32 = 1024;
 /// however few its rows (Q1 over 2^18 rows on an M1 Pro: 2.0 ms at 1 row a thread, 0.63 ms at 16, 0.92 ms at 64).
 pub const ROWS_PER_THREAD: u32 = 16;
 /// The deepest a program's stack may be.
-pub const MAX_STACK: usize = 8;
+pub const MAX_STACK: usize = 16;
+/// The most ops of a program that are inside each other: each is two brackets of the kernel, and Metal's compiler takes no
+/// more than 256 in each other.
+pub const MAX_NESTED: usize = 64;
+/// The most ops of a program: the GPU's compiler takes longer for each.
+pub const MAX_OPS: usize = 1024;
 /// Groups times aggregates up to which each thread keeps its own sums (a handful of groups: TPC-H Q1 has 4 times 6).
 pub const MAX_PRIVATE_SLOTS: usize = 32;
 /// Groups times aggregates up to which a workgroup keeps one table of sums in its shared memory (8 KiB).
@@ -174,6 +179,8 @@ pub enum Op {
     DayOfMonth,
     /// of a day, as [`Op::Month`] takes it, which one of its year it is, from 1 ([`day_of_year`])
     DayOfYear,
+    /// 1 where the operand is in the list at this place of [`crate::scan::ScanQuery::lists`], else 0 (only in one of those)
+    In(u8),
 }
 
 impl Op {
@@ -199,6 +206,7 @@ impl Op {
             Op::Month => 18,
             Op::DayOfMonth => 19,
             Op::DayOfYear => 20,
+            Op::In(_) => 21,
         }
     }
 
@@ -206,7 +214,7 @@ impl Op {
     fn pops(self) -> usize {
         match self {
             Op::Column(_) | Op::Constant(_) => 0,
-            Op::Neg | Op::Not | Op::DivBy(_) | Op::Month | Op::DayOfMonth | Op::DayOfYear => 1,
+            Op::Neg | Op::Not | Op::DivBy(_) | Op::Month | Op::DayOfMonth | Op::DayOfYear | Op::In(_) => 1,
             Op::Select => 3,
             _ => 2,
         }
@@ -218,9 +226,14 @@ impl Op {
 pub struct Program(pub Vec<Op>);
 
 impl Program {
-    /// Checks that it leaves one value on a stack no deeper than [`MAX_STACK`] and reads columns that exist.
+    /// Checks that it leaves one value on a stack no deeper than [`MAX_STACK`], is within the other limits and reads columns
+    /// that exist.
     pub fn check(&self, columns: usize) -> Result<(), String> {
-        let mut depth = 0usize;
+        if self.0.len() > MAX_OPS {
+            return Err(format!("a program of {} ops", self.0.len()));
+        }
+        // of each value on the stack, how many ops are inside each other
+        let mut nested: Vec<usize> = Vec::with_capacity(MAX_STACK);
         for op in &self.0 {
             if let Op::Column(c) = op
                 && usize::from(*c) >= columns
@@ -232,22 +245,32 @@ impl Program {
             {
                 return Err(format!("a division by {by}"));
             }
-            depth = depth
+            let operands = nested
+                .len()
                 .checked_sub(op.pops())
-                .ok_or_else(|| format!("{op:?} has too few operands"))?
-                + 1;
-            if depth > MAX_STACK {
+                .ok_or_else(|| format!("{op:?} has too few operands"))?;
+            let of_operands = nested.drain(operands..).max();
+            nested.push(of_operands.map_or(0, |n| n + 1));
+            if nested.len() > MAX_STACK {
                 return Err(format!("a stack deeper than {MAX_STACK}"));
             }
+            if nested.last().is_some_and(|&n| n > MAX_NESTED) {
+                return Err(format!("more than {MAX_NESTED} ops inside each other"));
+            }
         }
-        if depth != 1 {
-            return Err(format!("a program leaves {depth} values"));
+        if nested.len() != 1 {
+            return Err(format!("a program leaves {} values", nested.len()));
         }
         Ok(())
     }
 
-    /// Its value on the CPU, from the row's column values.
+    /// Its value on the CPU, from the row's column values. It has no [`Op::In`].
     pub fn eval(&self, row: &[i64]) -> i64 {
+        self.eval_with(row, &[])
+    }
+
+    /// Its value on the CPU, from the row's column values and the query's sorted lists.
+    pub fn eval_with(&self, row: &[i64], lists: &[Vec<i64>]) -> i64 {
         let mut stack: Vec<i64> = Vec::with_capacity(MAX_STACK);
         for op in &self.0 {
             let value = match *op {
@@ -259,6 +282,14 @@ impl Program {
                 Op::Month => month_of(stack.pop().unwrap_or(0)),
                 Op::DayOfMonth => day_of_month(stack.pop().unwrap_or(0)),
                 Op::DayOfYear => day_of_year(stack.pop().unwrap_or(0)),
+                Op::In(list) => {
+                    let value = stack.pop().unwrap_or(0);
+                    i64::from(
+                        lists
+                            .get(usize::from(list))
+                            .is_some_and(|l| l.binary_search(&value).is_ok()),
+                    )
+                }
                 Op::Select => {
                     let mut pop = || stack.pop().unwrap_or(0);
                     let (chosen, then, otherwise) = (pop(), pop(), pop());
@@ -537,6 +568,19 @@ mod tests {
         assert!(Program(vec![Op::Constant(1), Op::Constant(2)]).check(1).is_err());
         let deep = Program((0..=MAX_STACK).map(|_| Op::Constant(1)).collect());
         assert!(deep.check(1).is_err());
+        let chain = |ops: usize| {
+            let more = (0..ops).flat_map(|_| [Op::Constant(1), Op::Add]);
+            Program([Op::Column(0)].into_iter().chain(more).collect())
+        };
+        assert!(chain(MAX_NESTED).check(1).is_ok());
+        assert!(chain(MAX_NESTED + 1).check(1).is_err());
+        let long = Program(
+            [Op::Column(0)]
+                .into_iter()
+                .chain([Op::Neg; 2].repeat(MAX_OPS))
+                .collect(),
+        );
+        assert!(long.check(1).is_err());
     }
 
     #[test]

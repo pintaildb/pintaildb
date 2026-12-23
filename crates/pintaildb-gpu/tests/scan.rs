@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use pintaildb_gpu::device::Gpu;
-use pintaildb_gpu::query::{Op, Program};
+use pintaildb_gpu::query::{MAX_NESTED, MAX_OPS, Op, Program};
 use pintaildb_gpu::scan::{
     COUNTS, DOUBLE_ROWS, Form, Largest, MAX_EXPONENT, ScanQuery, Scramble, Shape, Size, VECTOR_ROWS, decimal,
     double_key,
@@ -45,7 +45,11 @@ fn reference(query: &ScanQuery, dims: &[u64], rows: &[Vec<i64>]) -> Vec<i128> {
     let mut sums = vec![0i128; query.slots(groups)];
     let total = sums.len() - 1;
     for row in rows {
-        if query.filter.as_ref().is_some_and(|f| f.eval(row) == 0) {
+        if query
+            .filter
+            .as_ref()
+            .is_some_and(|f| f.eval_with(row, &query.lists) == 0)
+        {
             continue;
         }
         sums[total] += 1;
@@ -63,7 +67,7 @@ fn reference(query: &ScanQuery, dims: &[u64], rows: &[Vec<i64>]) -> Vec<i128> {
         let at = group * query.per_group();
         sums[at] += 1;
         for (a, sum) in query.sums.iter().enumerate() {
-            sums[at + 1 + a] += i128::from(sum.eval(row));
+            sums[at + 1 + a] += i128::from(sum.eval_with(row, &query.lists));
         }
         for (a, l) in query.largest.iter().enumerate() {
             let slot = &mut sums[at + 1 + query.sums.len() + a];
@@ -100,6 +104,7 @@ fn generated_kernels_give_the_cpus_sums() {
             columns: 4,
             lookup: vec![true, false, false, false],
             doubles: Vec::new(),
+            lists: Vec::new(),
             filter: (bits % 2 == 0)
                 .then(|| Program(vec![Column(3), Constant(5), Ge, Column(2), Constant(3000), Lt, And])),
             keys: dims.iter().map(|_| Program(vec![Column(0)])).collect(),
@@ -237,6 +242,7 @@ fn runs_give_each_row_the_value_of_its_run() {
                 columns: 3,
                 lookup: vec![false; 3],
                 doubles: Vec::new(),
+                lists: Vec::new(),
                 filter: Some(Program(vec![Column(1), Constant(200), Lt])),
                 keys: vec![Program(vec![Column(2)])],
                 sums: vec![Program(vec![Column(0)]), Program(vec![Column(0), Column(1), Mul])],
@@ -359,6 +365,7 @@ fn largest_values_match_the_cpus() {
                 columns: 3,
                 lookup: vec![false; 3],
                 doubles: Vec::new(),
+                lists: Vec::new(),
                 filter: Some(Program(vec![Column(0), Constant(5), Ge])),
                 keys: vec![Program(vec![Column(1)])],
                 sums: vec![Program(vec![Column(0)])],
@@ -445,6 +452,7 @@ fn doubles_are_the_cpus() {
             columns: 4,
             lookup: vec![false; 4],
             doubles: vec![true, false, true],
+            lists: Vec::new(),
             filter: (turn % 2 == 0).then(|| {
                 let outside = vec![Column(0), Constant(low), Ge, Column(0), Constant(high), Lt, And];
                 Program([outside, vec![Column(2), Constant(0), Ge, Or]].concat())
@@ -610,6 +618,7 @@ fn storage_blocks_are_read_where_they_are() {
         columns: 1,
         lookup: vec![false],
         doubles: Vec::new(),
+        lists: Vec::new(),
         sums: vec![Program(vec![Op::Column(0)])],
         ..ScanQuery::default()
     };
@@ -680,6 +689,7 @@ fn batches_add_into_one_table() {
             columns: 3,
             lookup: vec![false; 3],
             doubles: Vec::new(),
+            lists: Vec::new(),
             filter: Some(Program(vec![Column(1), Constant(60_000), Lt])),
             keys: vec![Program(vec![Column(0)])],
             // the first carries after a few rows of a group
@@ -781,6 +791,7 @@ fn a_table_is_not_read_while_the_gpu_has_it() {
         columns: 1,
         lookup: vec![false],
         doubles: Vec::new(),
+        lists: Vec::new(),
         keys: vec![Program(vec![Op::Column(0)])],
         ..ScanQuery::default()
     };
@@ -830,6 +841,7 @@ fn batches_add_into_a_hash_table() {
             columns: 3,
             lookup: vec![false; 3],
             doubles: Vec::new(),
+            lists: Vec::new(),
             filter: None,
             keys: vec![Program(vec![Column(0)]), Program(vec![Column(1)])],
             sums: vec![
@@ -979,6 +991,7 @@ fn select_takes_one_of_two() {
             columns: 1,
             lookup: vec![false],
             doubles: Vec::new(),
+            lists: Vec::new(),
             filter: Some(Program(vec![
                 Constant(1),
                 Column(0),
@@ -1023,6 +1036,7 @@ fn months_of_days() {
             columns: 1,
             lookup: vec![false],
             doubles: Vec::new(),
+            lists: Vec::new(),
             filter: None,
             keys: Vec::new(),
             sums: vec![
@@ -1043,6 +1057,128 @@ fn months_of_days() {
 }
 
 /// Division rounds down, below 0 too, as a group key and in a sum.
+/// Lists of every length up to a few, and long ones, with values at both ends of the numbers there are.
+#[test]
+fn lists_have_their_values() {
+    let Some(gpu) = Gpu::get() else { return };
+    let scanner = gpu.scanner();
+    let mut random = Random(0x0715_7EED);
+    use Op::{Column, In, Not, Or};
+    for (length, spread) in (1..=9)
+        .map(|n| (n, 12))
+        .chain([(100, 300), (5000, 8000), (16_000, 1 << 40)])
+    {
+        let mut list: Vec<i64> = (0..length).map(|_| (random.next() % spread) as i64 - 6).collect();
+        if length % 2 == 0 {
+            list[..2].copy_from_slice(&[i64::MIN, i64::MAX]);
+        }
+        list.sort_unstable();
+        list.dedup();
+        let query = ScanQuery {
+            columns: 1,
+            lookup: vec![false],
+            // the second starts where the first ends
+            lists: vec![list.clone(), vec![-6, 3]],
+            filter: Some(Program(vec![Column(0), In(0), Column(0), In(1), Not, Or])),
+            sums: vec![Program(vec![Column(0), In(0)]), Program(vec![Column(0), In(1)])],
+            ..ScanQuery::default()
+        };
+        let mut batch = Batch::of(&query);
+        let mut rows = Vec::new();
+        for count in [VECTOR_ROWS, 333] {
+            // half of them from the list, and others beside its values
+            let values: Vec<u64> = (0..count)
+                .map(|_| {
+                    let listed = list[random.next() as usize % list.len()];
+                    listed.wrapping_add([0, 0, 1, -1][random.next() as usize % 4]) as u64
+                })
+                .collect();
+            let block = Arc::new([pack(&values, 64), vec![0; 8]].concat());
+            let place = scanner.block(&mut batch, &block).unwrap();
+            batch.vector(count).unwrap();
+            batch.tile(Some(place), 0, 64, 0, 0, false, 0).unwrap();
+            rows.extend(values.iter().map(|&v| vec![v as i64]));
+        }
+        let mut expected = vec![0i128; 4];
+        for row in &rows {
+            let (first, second) = (list.contains(&row[0]), [-6, 3].contains(&row[0]));
+            if first || !second {
+                expected[0] += 1;
+                expected[1] += i128::from(first);
+                expected[2] += i128::from(second);
+                expected[3] += 1;
+            }
+        }
+        assert_eq!(reference(&query, &[], &rows), expected);
+        let mut shape = Shape::new(1);
+        let (got, _) = scanner.submit(&query, &mut shape, batch).unwrap().wait().unwrap();
+        assert_eq!(got, expected, "{length} values");
+    }
+    for lists in [vec![], vec![vec![]], vec![vec![2, 1]], vec![vec![1, 1]]] {
+        let query = ScanQuery {
+            columns: 1,
+            lookup: vec![false],
+            lists,
+            filter: Some(Program(vec![Column(0), In(0)])),
+            ..ScanQuery::default()
+        };
+        assert!(query.check().is_err());
+    }
+}
+
+/// The GPU's compiler takes the largest programs that pass the checks.
+#[test]
+fn the_largest_programs_run() {
+    use Op::{Add, And, Column, Constant, Ge, Lt, Mul, Ne, Not, Or, Select, Sub};
+    fn all(from: i64, to: i64, ops: &mut Vec<Op>) {
+        if to - from == 1 {
+            return ops.extend([Column(0), Constant(from * 3), Ne]);
+        }
+        all(from, from + (to - from) / 2, ops);
+        all(from + (to - from) / 2, to, ops);
+        ops.push(And);
+    }
+    let Some(gpu) = Gpu::get() else { return };
+    let scanner = gpu.scanner();
+    let mut wide = Vec::new();
+    all(0, (MAX_OPS / 4) as i64, &mut wide);
+    let nested = |ops: &[Op]| {
+        let more = (0..MAX_NESTED).flat_map(|at| [Constant(at as i64 % 3), ops[at % ops.len()]]);
+        Program([Column(0)].into_iter().chain(more).collect())
+    };
+    let mut sums = vec![
+        Program(wide),
+        nested(&[And, Or]),
+        nested(&[Lt, Ge]),
+        nested(&[Add, Sub, Mul, Ne]),
+    ];
+    sums.push(Program([vec![Column(0)], vec![Not; MAX_NESTED]].concat()));
+    let selects = (0..MAX_NESTED).flat_map(|at| [Constant(at as i64), Column(0), Select]);
+    sums.push(Program([Column(0)].into_iter().chain(selects).collect()));
+    for sum in sums {
+        let query = ScanQuery {
+            columns: 1,
+            lookup: vec![false],
+            sums: vec![sum],
+            ..ScanQuery::default()
+        };
+        query.check().unwrap();
+        let mut batch = Batch::of(&query);
+        let values: Vec<u64> = (0..VECTOR_ROWS as u64).collect();
+        let block = Arc::new([pack(&values, 64), vec![0; 8]].concat());
+        let place = scanner.block(&mut batch, &block).unwrap();
+        batch.vector(VECTOR_ROWS).unwrap();
+        batch.tile(Some(place), 0, 64, 0, 0, false, 0).unwrap();
+        let rows: Vec<Vec<i64>> = values.iter().map(|&v| vec![v as i64]).collect();
+        let (got, _) = scanner
+            .submit(&query, &mut Shape::new(1), batch)
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(got, reference(&query, &[], &rows));
+    }
+}
+
 #[test]
 fn division_rounds_down() {
     let Some(gpu) = Gpu::get() else { return };
@@ -1085,6 +1221,7 @@ fn division_rounds_down() {
             columns: 1,
             lookup: vec![false],
             doubles: Vec::new(),
+            lists: Vec::new(),
             filter: None,
             keys: (by_group.then(|| Program([&quotient[..], &[Constant(least.wrapping_neg()), Add]].concat())))
                 .into_iter()

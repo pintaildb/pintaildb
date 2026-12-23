@@ -43,6 +43,16 @@ fn mulhi(a: u64, b: u64) -> u64 {
     let two = (a & half) * (b >> 32u) + (one & half);
     return (a >> 32u) * (b >> 32u) + (one >> 32u) + (two >> 32u);
 }
+fn one_of(x: u64, first: u32, length: u32) -> u64 {
+    // the last value that is not above x, of a sorted list
+    var at = first; var count = length;
+    while (count > 1u) {
+        let half_of = count / 2u;
+        if (bitcast<i64>(k[at + half_of]) <= bitcast<i64>(x)) { at = at + half_of; }
+        count = count - half_of;
+    }
+    return select(0lu, 1lu, k[at] == x);
+}
 fn divided(x: u64, by: u64, inverse: u64) -> u64 {
     let below = bitcast<i64>(x) < 0li;
     let n = select(x, ~x, below);
@@ -175,6 +185,11 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
             Op::Month => format!("month_of({})", pop()?),
             Op::DayOfMonth => format!("day_of_month({})", pop()?),
             Op::DayOfYear => format!("day_of_year({})", pop()?),
+            Op::In(_) => {
+                *constants += 2;
+                let of = pop()?;
+                format!("one_of({of}, u32(k[{}]), u32(k[{}]))", *constants - 2, *constants - 1)
+            }
             Op::Select => {
                 let (chosen, then, otherwise) = (pop()?, pop()?, pop()?);
                 format!("select({otherwise}, {then}, {chosen} != 0lu)")
@@ -202,6 +217,7 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                     | Op::Month
                     | Op::DayOfMonth
                     | Op::DayOfYear
+                    | Op::In(_)
                     | Op::Select => {
                         unreachable!("handled above")
                     }
@@ -668,7 +684,7 @@ pub fn spirv(source: &str) -> Result<Vec<u32>, String> {
         .map_err(|e| wrong(e.emit_to_string(source)))?;
     let options = naga::back::spv::Options {
         lang_version: (1, 3),
-        // every loop counts up to a bound
+        // every loop counts up to a bound, or down to 1 by halves
         force_loop_bounding: false,
         ..Default::default()
     };
@@ -727,7 +743,7 @@ mod tests {
             filter.extend(compare(op));
             filter.push(join);
         }
-        filter.push(Not);
+        filter.extend([Column(1), Op::In(0), And, Not]);
         for (groups, shared, hashed) in [
             (1u64, false, None),
             (3, false, None),
@@ -743,6 +759,7 @@ mod tests {
                         columns: 4,
                         lookup: vec![true, false, false, false],
                         doubles: vec![false, false, false, rich],
+                        lists: vec![vec![-7, 5]],
                         filter: rich.then(|| Program(filter.clone())),
                         keys: vec![column(0)],
                         sums: vec![Program(vec![

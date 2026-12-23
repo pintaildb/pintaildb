@@ -1259,6 +1259,109 @@ fn gpu_compares_doubles_as_the_cpu() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// `IN` with more values than the binder makes comparisons of, which the optimizer joins with: of every type the GPU reads,
+/// with NULLs in the column and in the list.
+#[test]
+fn gpu_looks_values_up_in_lists() {
+    let path = std::env::temp_dir().join(format!("pintaildb-gpu-lists-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+        for sql in [
+            "CREATE TYPE color AS ENUM ('red', 'green', 'blue', 'white', 'black', 'grey', 'pink', 'gold')",
+            "CREATE TABLE t AS SELECT i, (hash(i) % 50)::INTEGER AS k, (hash(i, 1) % 100000)::BIGINT * 1000003 - 7 AS wide, \
+                 CASE WHEN hash(i, 2) % 6 > 0 THEN (hash(i, 3) % 40)::SMALLINT END AS n, \
+                 (hash(i, 4) % 2000)::DECIMAL(9, 2) / 100 AS p, (hash(i, 5) % 300)::DOUBLE / 10 AS x, \
+                 DATE '2020-01-01' + (hash(i, 6) % 400)::INTEGER AS d, \
+                 TIMESTAMP '2020-01-01' + to_hours((hash(i, 7) % 1000)::BIGINT) AS ts, \
+                 CASE WHEN hash(i, 8) % 9 > 0 THEN 'name' || (hash(i, 9) % 20) END AS s, \
+                 (enum_range(NULL::color))[1 + hash(i, 10) % 8] AS c \
+             FROM range(300123) r(i)",
+            "CHECKPOINT",
+        ] {
+            context.query(sql).unwrap();
+        }
+    }
+    let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+    let long: Vec<String> = (0..3000i64).map(|i| (i * 31 * 1_000_003 - 7).to_string()).collect();
+    let conditions = [
+        "k IN (1, 3, 5, 7, 9, 12)".to_string(),
+        "k NOT IN (1, 3, 5, 7, 9, 12, 49)".to_string(),
+        "k IN (1, 3, 5, 7, 9, 12) AND n > 5".to_string(),
+        "k IN (1, 3, 5, 7, 9, 12) AND n IN (2, 4, 8, 16, 32, 39, 1000)".to_string(),
+        "n IN (1, 3, 5, 7, 9, 12, 12, 12)".to_string(),
+        "n IN (1, 3, 5, 7, 9, 12, NULL)".to_string(),
+        "n NOT IN (1, 3, 5, 7, 9, 12)".to_string(),
+        "n NOT IN (1, 3, 5, 7, 9, 12, NULL)".to_string(),
+        "NOT (n IN (1, 3, 5, 7, 9, 12))".to_string(),
+        "k IN (1, 3, 5, 7, 9, 12) OR n = 2".to_string(),
+        format!("wide IN ({})", long.join(", ")),
+        format!("wide NOT IN ({})", long[..300].join(", ")),
+        "k < 20 AND NOT (n = 40 OR n = 5)".to_string(),
+        "NOT (n < 40 AND k < 20)".to_string(),
+        "n = NULL OR k = 3 OR n > 39".to_string(),
+        "n = 1 OR k = 4 OR n = 3 OR n = 5 OR n = 30 OR k = 6 OR n = 39 OR n = 40".to_string(),
+        "n <> 1 AND k <> 4 AND n <> 3 AND n <> 5 AND n <> 30 AND k <> 6 AND n <> 39 AND n <> 40".to_string(),
+        (0..40)
+            .map(|at| format!("(k = {} AND n <> {})", at % 50, at % 37))
+            .collect::<Vec<_>>()
+            .join(" OR "),
+        "p IN (1.25, 2.5, 3.75, 19.99, 0, 7.07)".to_string(),
+        "x IN (1.5, 2.5, 'nan', 'inf', 29.9, -0.0, 7.1)".to_string(),
+        "d IN ('2020-01-05', '2020-02-05', '2020-03-05', '2020-04-05', '2020-05-05', '2021-01-31')".to_string(),
+        "ts IN ('2020-01-01', '2020-01-02 05:00:00', '2020-01-03', '2020-01-04', '2020-01-05', '2020-01-06')"
+            .to_string(),
+        "s IN ('name1', 'name3', 'name5', 'name7', 'name9', 'name11', 'none')".to_string(),
+        "s NOT IN ('name1', 'name3', 'name5', 'name7', 'name9', 'name11')".to_string(),
+        "c IN ('red', 'blue', 'black', 'grey', 'pink', 'gold')".to_string(),
+    ];
+    let mut queries = Vec::new();
+    for condition in &conditions {
+        queries.push(format!(
+            "SELECT count(*), sum(k), min(d), max(n) FROM t WHERE {condition}"
+        ));
+        queries.push(format!(
+            "SELECT k, count(*), sum(n) FROM t WHERE {condition} GROUP BY k"
+        ));
+        queries.push(format!("SELECT i, count(*) FROM t WHERE {condition} GROUP BY i"));
+        queries.push(format!(
+            "SELECT k, count(*) FILTER (WHERE {condition}), sum(CASE WHEN {condition} THEN n ELSE 1 END) FROM t GROUP BY k"
+        ));
+    }
+    // a join with a table's rows is no list
+    let cpus = ["SELECT count(*) FROM t WHERE k IN (SELECT i FROM t WHERE i < 10)"];
+    let has_gpu = gpu_name().is_ok();
+    let mut not_on_gpu = Vec::new();
+    for changed in [false, true] {
+        if changed {
+            for sql in [
+                "UPDATE t SET k = 3, n = NULL WHERE i % 5000 = 7",
+                "DELETE FROM t WHERE i BETWEEN 200000 AND 210000",
+                "INSERT INTO t SELECT * FROM t WHERE i < 3000",
+            ] {
+                context.query(sql).unwrap();
+            }
+        }
+        for sql in queries.iter().map(String::as_str).chain(cpus) {
+            gpu(&mut context, "off");
+            let cpu = rows(&mut context, sql);
+            gpu(&mut context, "force");
+            assert!(rows(&mut context, sql) == cpu, "changed: {changed}: {sql:.300}");
+            if has_gpu && !changed {
+                let on_gpu = explain(&mut context, &format!("ANALYZE {sql}")).contains("GPU Time");
+                if cpus.contains(&sql) {
+                    assert!(!on_gpu, "{sql}");
+                } else if !on_gpu {
+                    not_on_gpu.push(format!("{sql:.300}"));
+                }
+            }
+        }
+    }
+    assert!(not_on_gpu.is_empty(), "{}", not_on_gpu.join("\n"));
+    drop(context);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A query whose result is streamed lets others change its tables while its reader waits. What the GPU adds up after that
 /// is still the rows there were when the query started. Here that is a subquery that stays an expression, as it is in a
 /// TRY: each new value of the outer row's plans and runs it again, the later ones after the change.
