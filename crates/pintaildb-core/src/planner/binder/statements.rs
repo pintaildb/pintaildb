@@ -28,6 +28,7 @@ use crate::planner::expression::{BoundExpr, BoundExprKind, ColumnBinding};
 use crate::planner::logical::{
     BoundOrderByNode, COLUMN_IDENTIFIER_ROW_ID, CteKey, LogicalOperator, LogicalOperatorKind,
 };
+use crate::stack;
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::sort_key::OrderModifiers;
@@ -351,10 +352,12 @@ impl Binder<'_> {
     /// (`FinishCTE`), whatever its materialization hint; one that reads the queries around it is
     /// bound again at each reference.
     pub(super) fn bind_query_node(&mut self, node: &QueryNode) -> Result<BoundStatement> {
-        self.bind_query_node_with(node, |binder| match &node.kind {
-            QueryNodeKind::Select(select) => binder.bind_select_node(select, &node.modifiers),
-            QueryNodeKind::SetOperation(operation) => binder.bind_set_operation(operation, &node.modifiers),
-            _ => Err(not_implemented("this kind of query")),
+        self.nested_query(|binder| {
+            binder.bind_query_node_with(node, |binder| match &node.kind {
+                QueryNodeKind::Select(select) => binder.bind_select_node(select, &node.modifiers),
+                QueryNodeKind::SetOperation(operation) => binder.bind_set_operation(operation, &node.modifiers),
+                _ => Err(not_implemented("this kind of query")),
+            })
         })
     }
 
@@ -615,7 +618,7 @@ impl Binder<'_> {
             // `recursive_cte_tables` has the CTE while its recursive part is planned
             let mut options = self.options.optimizer;
             options.range_joins.in_recursive_cte = true;
-            let mut recursive = optimize(recursive, options);
+            let mut recursive = stack::with_levels(self.levels_below(), || optimize(recursive, options));
             let unresolved = Box::new(recursive.clone());
             resolve_column_bindings(&mut recursive)?;
             LogicalOperator::new(
@@ -2842,7 +2845,7 @@ impl Binder<'_> {
             return Err(binder_error("column alias cannot be empty"));
         }
         let before = self.bind_context.bindings.len();
-        let plan = self.bind_unsampled_table_ref(table_ref)?;
+        let plan = self.nested(|binder| binder.bind_unsampled_table_ref(table_ref))?;
         self.apply_setof_alias(table_ref, before);
         match &table_ref.sample {
             Some(options) => bind_sample(options, plan),
@@ -3751,7 +3754,9 @@ impl Binder<'_> {
         binder.outer_contexts.clear();
         binder.bound_views.push(view.clone());
         binder.search_schema = Some(view.schema.clone());
-        let mut bound = binder.bind_select_statement(&view.query)?;
+        let mut bound = stack::with_text(view.text_length(), self.options.parser.max_expression_depth, || {
+            binder.bind_select_statement(&view.query)
+        })?;
         self.next_table_index = binder.next_table_index;
         if view.secure {
             // the boundary that keeps the optimizer out of the view

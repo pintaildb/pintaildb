@@ -11,6 +11,7 @@ use crate::function::json_serialize::{error_document, write_document};
 use crate::optimizer::optimize;
 use crate::planner::column_binding_resolver::resolve_column_bindings;
 use crate::planner::expression::BoundExpr;
+use crate::stack;
 use crate::storage::serialization::plan::{self, PlanJsonOptions};
 use pintaildb_common::types::LogicalTypeId;
 use pintaildb_common::value::{Value, ValueData};
@@ -109,7 +110,7 @@ impl Binder<'_> {
             }
             let mut logical = bound.plan;
             if optimize_plan {
-                logical = optimize(logical, self.options.optimizer);
+                logical = stack::with_levels(binder.levels_below(), || optimize(logical, self.options.optimizer));
                 crate::optimizer::join_order::take_error()?;
             }
             // what the C++ baseline's projection pushdown leaves of a scan of a collection

@@ -13,6 +13,7 @@ use crate::function::operators::DIVISION_BY_ZERO;
 use crate::planner::expression::{
     BoundExpr, BoundExprKind, BoundOperator, BoundSubquery, LambdaKind, SequenceOp, SubqueryKind, SubqueryResult,
 };
+use crate::stack;
 use pintaildb_common::comparison::{ComparisonType, DuckOrd};
 use pintaildb_common::executor;
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
@@ -721,6 +722,10 @@ fn subquery_result(subquery: &BoundSubquery, key: &[u8], values: &[Value]) -> Ar
 }
 
 fn run_subquery(subquery: &BoundSubquery, values: &[Value]) -> Result<SubqueryResult> {
+    stack::with_levels(subquery.levels, || run_subquery_inner(subquery, values))
+}
+
+fn run_subquery_inner(subquery: &BoundSubquery, values: &[Value]) -> Result<SubqueryResult> {
     let mut plan = subquery.plan.clone();
     if !values.is_empty() {
         let columns: Vec<_> = subquery
@@ -1146,6 +1151,15 @@ fn cast(expr: &BoundExpr, input: &DataChunk, mut result: Vector) -> Result<Vecto
 }
 
 pub fn execute(expr: &BoundExpr, input: &DataChunk) -> Result<Vector> {
+    match &expr.kind {
+        BoundExprKind::Constant(value) => Ok(Vector::constant(value)),
+        BoundExprKind::Reference(index) => Ok(input.column(*index).clone()),
+        _ => stack::ensure(|| execute_nested(expr, input)),
+    }
+}
+
+/// [`execute`] of an expression that can have others in it.
+fn execute_nested(expr: &BoundExpr, input: &DataChunk) -> Result<Vector> {
     let count = input.len();
     match &expr.kind {
         BoundExprKind::Constant(value) => Ok(Vector::constant(value)),

@@ -342,6 +342,7 @@ fn renew_cte_scans(
                     plan,
                     raw,
                     correlated: subquery.correlated.clone(),
+                    levels: subquery.levels,
                     volatile: subquery.volatile,
                     error_on_multiple_rows: subquery.error_on_multiple_rows,
                     row: subquery.row,

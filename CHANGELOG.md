@@ -65,6 +65,9 @@
 - `CALL dbgen(catalog = 'a')`, and `dsdgen` too, writes to the attached database as other statements do: a `ROLLBACK` undoes
   it, and its rows are in the file's log at once. Before, neither was so
   ([#29](https://github.com/pintaildb/pintaildb/pull/29)).
+- Deeply nested queries (subqueries, views over views, `UNION`s, `CASE`s) no longer end the process: they run, or past
+  `max_expression_depth` levels (1000 by default) they give an error, and so does a query with 100,000 parentheses
+  ([#35](https://github.com/pintaildb/pintaildb/pull/35)).
 
 ### Performance
 
