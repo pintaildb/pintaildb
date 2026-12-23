@@ -145,7 +145,14 @@ con.execute("SELECT sum(i) FROM range(10) t(i)").fetchone()
 
 ### Rust
 
-Add the `pintaildb` crate (by path or git for now):
+Add the [`pintaildb`](https://crates.io/crates/pintaildb) crate, with Rust 1.95 or later
+([the manual](https://pintaildb.github.io/pintaildb/interfaces/rust.html)):
+
+```bash
+cargo add pintaildb
+```
+
+Then run a query:
 
 ```rust
 let db = pintaildb::Database::open_in_memory()?;
