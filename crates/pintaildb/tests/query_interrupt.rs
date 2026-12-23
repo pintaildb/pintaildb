@@ -44,8 +44,7 @@ fn interrupt_stops_a_running_query_and_the_connection_runs_the_next() {
     let mut connection = worker.join().unwrap();
     assert_eq!(error.kind, ErrorKind::Interrupt);
     assert!(error.to_string().contains("Interrupted!"), "{error}");
-    // the failed statement cleared the flag
-    assert!(!handle.is_interrupted());
+    // the flag may be set again: the last interrupt can come between the end of the query and its report
     assert_eq!(scalar(&mut connection, "SELECT 42"), "42");
 }
 
@@ -65,11 +64,14 @@ fn interrupt_while_idle_in_a_transaction_stops_its_next_statement() {
     connection
         .query("CREATE TABLE t AS SELECT * FROM range(10) r(i)")
         .unwrap();
-    connection.interrupt_handle().interrupt();
+    let handle = connection.interrupt_handle();
+    handle.interrupt();
     let error = connection
         .query("SELECT sum(i) FROM t")
         .expect_err("the pending interrupt stops the statement");
     assert_eq!(error.kind, ErrorKind::Interrupt);
+    // the failed statement cleared the flag
+    assert!(!handle.is_interrupted());
     connection.query("ROLLBACK").unwrap();
     assert_eq!(scalar(&mut connection, "SELECT 3"), "3");
 }
