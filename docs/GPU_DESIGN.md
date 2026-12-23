@@ -1479,3 +1479,14 @@ DuckDB's own file both queries take the same time.
 
 **Checks.** On macOS after the merge: clippy, the Metal tests and the unit tests of core and main pass, and the corpus with the GPU forced fails in the
 same files as in §12.25. The Vulkan tests ran before the merge.
+
+### 12.29 With `gpu` off, against main (2026-12-23)
+
+Main at 0.2.0 against this branch, Apple M1 Pro, the 22 TPC-H queries at scale 1 and 5 scans of columns by codec (ALP with and without exceptions,
+NULLs in Roaring and uncompressed segments, uncompressed numbers), fastest of 3 runs, medians of 5 rounds. With 1 thread 877 and 880 ms in total,
+where main against itself is 0.5 % apart; with 8 threads 236 and 237 ms; the first query of a new process, over 5 queries, 78 and 79 ms. The shell is
+0.8 MB larger (93.6 MB).
+
+One scan is slower beyond the noise: `sum` and `count` of a column with scattered NULLs, 1 thread, 84.4 against 82.1 ms (2.8 %, 12 rounds). A profile
+has `scan_validity` level and the difference in `AggregateFunction::update_all`, whose code this branch doesn't change; probably the compiler
+placed it otherwise.
