@@ -15,6 +15,7 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::client::conn::http1::SendRequest;
 use parking_lot::Mutex;
+use pintaildb_common::file_system::RemoteAnswers;
 use pintaildb_common::interrupt;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -701,7 +702,13 @@ pub fn request_with_body(
     });
     loop {
         match receive.recv_timeout(STOP_CHECK) {
-            Ok(result) => return result,
+            Ok(result) => {
+                if let Ok(response) = &result {
+                    let throttled = response.throttled_retries > 0 || is_throttled(response);
+                    RemoteAnswers::count(response.body.len() as u64, throttled);
+                }
+                return result;
+            }
             Err(RecvTimeoutError::Disconnected) => return Err(RequestError("the HTTP runtime stopped".into())),
             Err(RecvTimeoutError::Timeout) => {}
         }

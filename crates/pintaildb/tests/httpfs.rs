@@ -781,12 +781,14 @@ fn parts_of_a_parquet_file_are_asked_for_once() {
 }
 
 /// Parquet over HTTP whose first row group is served, while the store throttles reads of the others (`Retry-After` of
-/// 20 seconds): its server, the query's URL, and a connection that reads ahead.
+/// 20 seconds): its server, its URL, and a database
+/// with a connection.
 fn throttled_after_the_first_row_group(
     times: usize,
     retry_after: &'static str,
-) -> (TestServer, String, pintaildb::Connection) {
-    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+) -> (TestServer, String, Database, pintaildb::Connection) {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
     let path = std::env::temp_dir().join(format!("pintaildb-throttled-{}-{times}.parquet", std::process::id()));
     let name = path.display().to_string();
     connection
@@ -808,12 +810,12 @@ fn throttled_after_the_first_row_group(
     *server.behaviour.throttle_range.lock().unwrap() = Some((first - 64..footer, retry_after, times));
     connection.query("LOAD httpfs; SET threads = 2").unwrap();
     let url = server.url("t.parquet");
-    (server, url, connection)
+    (server, url, database, connection)
 }
 
 #[test]
 fn a_throttled_scan_goes_on() {
-    let (server, url, mut connection) = throttled_after_the_first_row_group(6, "0");
+    let (server, url, _database, mut connection) = throttled_after_the_first_row_group(6, "0");
     connection
         .query("SET http_retry_wait_ms = 1; SET http_retry_backoff = 1")
         .unwrap();
@@ -828,7 +830,7 @@ fn a_throttled_scan_goes_on() {
 /// LIMIT has its rows.
 #[test]
 fn a_query_does_not_wait_for_a_throttled_store_once_it_ends() {
-    let (server, url, mut connection) = throttled_after_the_first_row_group(usize::MAX, "20");
+    let (server, url, _database, mut connection) = throttled_after_the_first_row_group(usize::MAX, "20");
     let throttled = || server.behaviour.throttled.load(Ordering::SeqCst);
     let all = format!("SELECT sum(i + h % 2 - h % 2) FROM '{url}'");
     let soon = std::time::Duration::from_secs(8);
@@ -858,4 +860,28 @@ fn a_query_does_not_wait_for_a_throttled_store_once_it_ends() {
     let limited = format!("SELECT count(*) FROM (SELECT h FROM '{url}' LIMIT 5)");
     assert_eq!(text(&mut connection, &limited), "5");
     assert!(start.elapsed() < soon, "{:?}", start.elapsed());
+}
+
+/// Two connections of a database scan the same throttled file: what ends one does not end the other's reads.
+#[test]
+fn a_scan_goes_on_when_another_of_the_same_file_ends() {
+    let (server, url, database, mut connection) = throttled_after_the_first_row_group(40, "1");
+    let mut other = database.connect().unwrap();
+    let all = format!("SELECT sum(i + h % 2 - h % 2) FROM '{url}'");
+    let handle = other.interrupt_handle();
+    std::thread::scope(|scope| {
+        let whole = scope.spawn(|| text(&mut connection, &all));
+        while server.behaviour.throttled.load(Ordering::SeqCst) == 0 && !whole.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let limited = format!("SELECT count(*) FROM (SELECT h FROM '{url}' LIMIT 5)");
+        assert_eq!(text(&mut other, &limited), "5");
+        let stopped = scope.spawn(|| other.query(&all).map(|_| ()));
+        while !stopped.is_finished() {
+            handle.interrupt();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(stopped.join().unwrap().is_err());
+        assert_eq!(whole.join().unwrap(), "79999800000");
+    });
 }

@@ -14,8 +14,14 @@
 //! The executor hands a parallel scan's morsels out by index, which is the batch index of the job, so a thread
 //! claims the job of its morsel ([`ScanReadAhead::acquire_job`]); C++'s threads claim the oldest job, which is that
 //! of the next morsel too.
+//!
+//! What a job is charged is made for local files. A read of a remote store waits tens of milliseconds, and one stream
+//! gives a small part of what the store can: how fast such a scan is depends on how many reads run at once. The best
+//! number is known to nobody, as it is another near the store than behind a slow line, so in the automatic mode a scan
+//! of remote files finds it out ([`Pace`]), beyond the jobs the charge admits and within the same reservation.
 
 use parking_lot::{Condvar, Mutex};
+use pintaildb_common::file_system::RemoteAnswers;
 use pintaildb_common::{Error, ErrorKind, Result};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -219,6 +225,11 @@ impl TaskExecutor {
         }
     }
 
+    /// The tasks that run now.
+    fn running(&self) -> usize {
+        self.inner.running.load(Ordering::Acquire)
+    }
+
     pub fn has_error(&self) -> bool {
         self.inner.has_error.load(Ordering::Acquire)
     }
@@ -357,6 +368,122 @@ impl Drop for MemoryGovernor {
     }
 }
 
+/// The share of its rate that a read has to keep when twice as many jobs are read ahead, for that to be worth it: half
+/// is what is left where a line or a store is full, and all of it where every read is served by itself.
+const KEPT_RATE: f64 = 0.7;
+/// The fewest reads a rate is taken from.
+const MIN_READS_TIMED: usize = 8;
+
+/// The most jobs a [`Pace`] reads ahead: as many as the budget of 8 threads admits at the least charge. A scan that has
+/// as many already is not widened, as only its next round would show that the line was full before.
+const MOST_JOBS_AHEAD: usize = 32;
+
+/// How many jobs a scan of remote files reads ahead: twice as many as before for as long as threads wait for reads,
+/// and the reads are not much slower for it. Once they are, it goes back to the number before and stays there.
+#[derive(Debug, Default)]
+struct Pace {
+    /// the jobs read ahead whatever they are charged; 0 for none beyond the budget
+    window: AtomicUsize,
+    /// changes with the window: only reads that started since say what it does
+    round: AtomicUsize,
+    /// the most jobs read ahead since the store asked for fewer requests; 0 before that
+    most: AtomicUsize,
+    /// whether a thread had to wait for the reads of its job in this round
+    waited: AtomicBool,
+    reads: Mutex<Timed>,
+}
+
+/// The reads of a round that are done.
+#[derive(Debug, Default)]
+struct Timed {
+    count: usize,
+    bytes: u64,
+    /// the time each took, added up
+    took: Duration,
+    /// how many to wait for: not only the fastest of those that started together
+    wanted: usize,
+    /// the bytes a read gave in a second, and the window, before the last change of it
+    before: Option<(f64, usize)>,
+    settled: bool,
+}
+
+impl Pace {
+    /// The store asked for fewer requests in answer to a read that started in `round`, with `jobs` jobs read ahead:
+    /// half of them from here on, once for all the reads that were under way.
+    fn throttled(&self, round: usize, jobs: usize) {
+        let mut reads = self.reads.lock();
+        if round != self.round.load(Ordering::Acquire) {
+            return;
+        }
+        let most = match self.most.load(Ordering::Acquire) {
+            0 => jobs,
+            most => most.min(jobs),
+        };
+        self.most.store((most / 2).max(1), Ordering::Release);
+        self.window.store(0, Ordering::Release);
+        self.round.fetch_add(1, Ordering::AcqRel);
+        *reads = Timed::default();
+    }
+
+    /// The most jobs the store lets the scan read ahead.
+    fn most(&self) -> usize {
+        match self.most.load(Ordering::Acquire) {
+            0 => usize::MAX,
+            most => most,
+        }
+    }
+
+    /// Counts a read of `bytes` that started in `round` and took `took`, with `running` reads of the scan at this
+    /// moment, on `async_threads`, and `jobs` jobs read ahead.
+    fn finished(&self, round: usize, bytes: u64, took: Duration, running: usize, async_threads: usize, jobs: usize) {
+        let mut reads = self.reads.lock();
+        if reads.settled || round != self.round.load(Ordering::Acquire) {
+            return;
+        }
+        reads.count += 1;
+        let most = self.most.load(Ordering::Acquire);
+        if most > 0 {
+            // one more at a time, as long as the store takes it
+            if reads.count >= MIN_READS_TIMED.max(running) {
+                reads.count = 0;
+                self.most.store(most + 1, Ordering::Release);
+            }
+            return;
+        }
+        reads.bytes += bytes;
+        reads.took += took;
+        if reads.count < reads.wanted.max(MIN_READS_TIMED) {
+            return;
+        }
+        let rate = reads.bytes as f64 / reads.took.as_secs_f64().max(1e-9);
+        let window = self.window.load(Ordering::Acquire);
+        if let Some((before, smaller)) = reads.before
+            && rate < before * KEPT_RATE
+        {
+            self.window.store(smaller, Ordering::Release);
+            reads.settled = true;
+            return;
+        }
+        // more jobs bring nothing where decoding is what takes the time, where no thread is left to read on, or where
+        // memory, or the end of the files, keeps the scan from the jobs it may have already
+        let more = self.waited.swap(false, Ordering::AcqRel)
+            && running < async_threads
+            && jobs * 2 >= window
+            && window.max(jobs) < MOST_JOBS_AHEAD;
+        let before = more.then_some((rate, window));
+        if more {
+            self.window
+                .store((window.max(jobs).max(1) * 2).min(MOST_JOBS_AHEAD), Ordering::Release);
+            self.round.fetch_add(1, Ordering::AcqRel);
+        }
+        *reads = Timed {
+            wanted: running * 2,
+            before,
+            ..Timed::default()
+        };
+    }
+}
+
 /// The files the scans of the process keep open: the file descriptor limit is the process's.
 static OPEN_FILES: AtomicUsize = AtomicUsize::new(0);
 
@@ -405,6 +532,8 @@ pub struct Job<J> {
     pub payload: J,
     completion: Arc<Completion>,
     io_bytes: usize,
+    /// what its reads read, which is less than it is charged where they are small
+    read_bytes: usize,
 }
 
 /// What the scan made of a claimed job, for [`ScanReadAhead::acquire_job`].
@@ -463,8 +592,15 @@ pub struct ScanReadAhead<J> {
     open_file_budget: usize,
     backlog_budget: AtomicUsize,
     queues: Mutex<Queues<J>>,
-    active_jobs: AtomicUsize,
+    active_jobs: Arc<AtomicUsize>,
     pending_io_bytes: AtomicUsize,
+    /// what the reads of the jobs not yet decoded read
+    pending_read_bytes: AtomicUsize,
+    /// what the reads of the last job read
+    last_read_bytes: AtomicUsize,
+    /// for remote files, in the automatic mode
+    pace: Option<Arc<Pace>>,
+    async_threads: usize,
     done: AtomicBool,
     active_producers: AtomicUsize,
     progress_epoch: AtomicUsize,
@@ -507,8 +643,9 @@ impl<J> Drop for Reservation<'_, J> {
 }
 
 impl<J> ScanReadAhead<J> {
-    /// `ScanReadAhead::Create`: none where read-ahead is off, or there are no async threads to read on.
-    pub fn create(config: ReadAheadConfig, logger: Option<Arc<LogTarget>>) -> Option<Self> {
+    /// `ScanReadAhead::Create`: none where read-ahead is off, or there are no async threads to read on. `remote` says
+    /// that the files are read over a network.
+    pub fn create(config: ReadAheadConfig, remote: bool, logger: Option<Arc<LogTarget>>) -> Option<Self> {
         if config.async_threads == 0 || config.depth == 0 {
             return None;
         }
@@ -529,6 +666,7 @@ impl<J> ScanReadAhead<J> {
             usize::try_from(file_limits::file_descriptor_share(limit)).unwrap_or(usize::MAX)
         });
         let backlog_budget = governor.as_ref().map_or(usize::MAX, MemoryGovernor::budget);
+        let pace = (remote && governor.is_some()).then(Arc::default);
         Some(Self {
             depth,
             governor,
@@ -540,8 +678,12 @@ impl<J> ScanReadAhead<J> {
                 held_back: BTreeMap::new(),
                 next_batch: 0,
             }),
-            active_jobs: AtomicUsize::new(0),
+            active_jobs: Arc::default(),
             pending_io_bytes: AtomicUsize::new(0),
+            pending_read_bytes: AtomicUsize::new(0),
+            last_read_bytes: AtomicUsize::new(0),
+            pace,
+            async_threads: config.async_threads,
             done: AtomicBool::new(false),
             active_producers: AtomicUsize::new(0),
             progress_epoch: AtomicUsize::new(0),
@@ -648,6 +790,11 @@ impl<J> ScanReadAhead<J> {
 
     /// `WaitForJob`: the job's reads are done, and what they charged the budget is given back.
     fn wait_for_job(&self, job: &mut Job<J>) -> Result<()> {
+        if let Some(pace) = &self.pace
+            && job.completion.pending.load(Ordering::Acquire) > 0
+        {
+            pace.waited.store(true, Ordering::Release);
+        }
         // `ReadAheadJobCompletion::WaitForIO`: the queued reads run here, any job's, they all make progress
         while job.completion.pending.load(Ordering::Acquire) > 0 {
             if self.executor.try_run_pending() {
@@ -662,24 +809,52 @@ impl<J> ScanReadAhead<J> {
             // no longer over budget, a waiting thread can produce
             self.signal_progress(false);
         }
-        job.io_bytes = 0;
+        self.pending_read_bytes.fetch_sub(job.read_bytes, Ordering::AcqRel);
+        (job.io_bytes, job.read_bytes) = (0, 0);
         self.throw_if_error()
+    }
+
+    /// The most jobs at once that the store lets the scan read, whatever the memory for reading ahead allows.
+    fn most_at_once(&self) -> usize {
+        self.pace.as_ref().map_or(usize::MAX, |pace| pace.most())
     }
 
     /// `ReservationDepth`: one job stays queued over budget.
     fn reservation_depth(&self) -> usize {
-        let over_budget = self.pending_io_bytes.load(Ordering::Acquire) >= self.backlog_budget.load(Ordering::Acquire)
-            || OpenFile::count() >= self.open_file_budget;
-        if over_budget { 1 } else { self.depth }
+        self.depth_at(self.pending_io_bytes.load(Ordering::Acquire))
+            .min(self.most_at_once())
+    }
+
+    /// The jobs that may be read ahead with `charged` bytes charged for those there are. Over budget that is one, or
+    /// for remote files as many as its [`Pace`] says, while what they read stays within the budget.
+    fn depth_at(&self, charged: usize) -> usize {
+        // queued jobs keep their files open, so the open file budget bounds the queue too
+        if OpenFile::count() >= self.open_file_budget {
+            return 1;
+        }
+        let budget = self.backlog_budget.load(Ordering::Acquire);
+        if charged < budget {
+            return self.depth;
+        }
+        let Some(pace) = &self.pace else {
+            return 1;
+        };
+        // jobs being made have not said what they read yet
+        let making = self.active_producers.load(Ordering::Acquire) + 1;
+        let read = self.pending_read_bytes.load(Ordering::Acquire)
+            + making.saturating_mul(self.last_read_bytes.load(Ordering::Acquire));
+        if read <= budget {
+            pace.window.load(Ordering::Acquire).max(1)
+        } else {
+            1
+        }
     }
 
     /// `TryReserveSlot`: the minimum charge is taken up front, so producers cannot all pass the check together.
     fn try_reserve_slot(&self) -> bool {
-        let over_memory_budget = self.pending_io_bytes.fetch_add(MINIMUM_JOB_IO_CHARGE, Ordering::AcqRel)
-            >= self.backlog_budget.load(Ordering::Acquire);
-        // queued jobs keep their files open, so the open file budget bounds the queue too
-        let over_budget = over_memory_budget || OpenFile::count() >= self.open_file_budget;
-        let depth = if over_budget { 1 } else { self.depth };
+        let depth = self
+            .depth_at(self.pending_io_bytes.fetch_add(MINIMUM_JOB_IO_CHARGE, Ordering::AcqRel))
+            .min(self.most_at_once());
         if self.active_jobs.fetch_add(1, Ordering::AcqRel) >= depth {
             self.active_jobs.fetch_sub(1, Ordering::AcqRel);
             self.pending_io_bytes.fetch_sub(MINIMUM_JOB_IO_CHARGE, Ordering::AcqRel);
@@ -696,8 +871,10 @@ impl<J> ScanReadAhead<J> {
     /// `PushJob`: schedules the job's reads and admits the job in the order of the batch indexes.
     fn push_job(&self, batch: usize, payload: J, io: Vec<IoTask>) -> Result<()> {
         let completion = Arc::new(Completion::default());
-        let mut io_bytes: usize = io.iter().map(|task| task.bytes as usize).sum();
-        io_bytes = io_bytes.max(MINIMUM_JOB_IO_CHARGE);
+        let read_bytes: usize = io.iter().map(|task| task.bytes as usize).sum();
+        let io_bytes = read_bytes.max(MINIMUM_JOB_IO_CHARGE);
+        self.pending_read_bytes.fetch_add(read_bytes, Ordering::AcqRel);
+        self.last_read_bytes.store(read_bytes, Ordering::Release);
         // the minimum charge was taken by `try_reserve_slot`
         self.pending_io_bytes
             .fetch_add(io_bytes - MINIMUM_JOB_IO_CHARGE, Ordering::AcqRel);
@@ -717,9 +894,27 @@ impl<J> ScanReadAhead<J> {
             let finish = Arc::clone(&completion);
             let executor = self.executor.clone();
             let work = task.work;
+            let pace = self.pace.clone();
+            let (jobs, async_threads) = (Arc::clone(&self.active_jobs), self.async_threads);
             self.executor.schedule(
                 Box::new(move || {
-                    if let Err(error) = work() {
+                    let started = pace
+                        .as_ref()
+                        .map(|pace| (pace.round.load(Ordering::Acquire), Instant::now()));
+                    let before = RemoteAnswers::of_this_thread();
+                    let done = work();
+                    if let (Some(pace), Some((round, at)), Ok(())) = (&pace, started, &done) {
+                        let (running, jobs) = (executor.running(), jobs.load(Ordering::Acquire));
+                        let after = RemoteAnswers::of_this_thread();
+                        // what a cache had says nothing of the store
+                        let bytes = after.bytes.wrapping_sub(before.bytes);
+                        if after.throttled != before.throttled {
+                            pace.throttled(round, jobs);
+                        } else if bytes > 0 {
+                            pace.finished(round, bytes, at.elapsed(), running, async_threads, jobs);
+                        }
+                    }
+                    if let Err(error) = done {
                         executor.push_error(error);
                     }
                     completion.pending.fetch_sub(1, Ordering::AcqRel);
@@ -734,6 +929,7 @@ impl<J> ScanReadAhead<J> {
             payload,
             completion,
             io_bytes,
+            read_bytes,
         };
         let mut queues = self.queues.lock();
         if let Some(governor) = &self.governor {
@@ -884,7 +1080,7 @@ mod tests {
 
     #[test]
     fn jobs_come_in_batch_order_with_their_reads_done() {
-        let read_ahead: ScanReadAhead<usize> = ScanReadAhead::create(config(3), None).expect("read-ahead");
+        let read_ahead: ScanReadAhead<usize> = ScanReadAhead::create(config(3), false, None).expect("read-ahead");
         let read = Arc::new(AtomicU64::new(0));
         let mut next = 0;
         let mut produce = || -> Result<Produced<usize>> {
@@ -914,7 +1110,7 @@ mod tests {
 
     #[test]
     fn a_failed_read_fails_the_scan() {
-        let read_ahead: ScanReadAhead<()> = ScanReadAhead::create(config(2), None).expect("read-ahead");
+        let read_ahead: ScanReadAhead<()> = ScanReadAhead::create(config(2), false, None).expect("read-ahead");
         let mut produced = false;
         let mut produce = || -> Result<Produced<()>> {
             if produced {
@@ -933,7 +1129,7 @@ mod tests {
 
     #[test]
     fn depth_bounds_the_jobs_ahead() {
-        let read_ahead: ScanReadAhead<usize> = ScanReadAhead::create(config(2), None).expect("read-ahead");
+        let read_ahead: ScanReadAhead<usize> = ScanReadAhead::create(config(2), false, None).expect("read-ahead");
         let mut produced = 0;
         let mut produce = || -> Result<Produced<usize>> {
             let batch = produced;
@@ -943,5 +1139,133 @@ mod tests {
         let _ = read_ahead.acquire_job(0, &mut produce).unwrap();
         // two produced before the first was claimed, then a slot for one more on the next acquire only
         assert_eq!(produced, 2);
+    }
+
+    /// The window after rounds in which each read gives `rates` bytes in a second, one rate after the other.
+    fn windows(rates: &[u64]) -> Vec<usize> {
+        let pace = Pace::default();
+        let windows = rates.iter().map(|&rate| {
+            pace.waited.store(true, Ordering::Release);
+            let round = pace.round.load(Ordering::Acquire);
+            let jobs = pace.window.load(Ordering::Acquire).max(4);
+            for _ in 0..MIN_READS_TIMED.max(jobs * 2) {
+                pace.finished(round, rate, Duration::from_secs(1), jobs, 64, jobs);
+            }
+            pace.window.load(Ordering::Acquire)
+        });
+        windows.collect()
+    }
+
+    #[test]
+    fn remote_scans_read_further_ahead_while_that_is_faster() {
+        // every read is served by itself
+        assert_eq!(windows(&[100, 100, 95, 100, 100]), [8, 16, 32, 32, 32]);
+        // the line was full from the start: back to what the budget admits, for good
+        assert_eq!(windows(&[100, 50, 100, 100]), [8, 0, 0, 0]);
+        // it is full with 16 jobs
+        assert_eq!(windows(&[100, 100, 90, 50, 100]), [8, 16, 32, 16, 16]);
+    }
+
+    #[test]
+    fn remote_scans_read_no_further_ahead_where_nothing_waits_for_it() {
+        let pace = Pace::default();
+        let round = |waited: bool, running: usize, jobs: usize| {
+            pace.waited.store(waited, Ordering::Release);
+            let round = pace.round.load(Ordering::Acquire);
+            for _ in 0..200 {
+                pace.finished(round, 100, Duration::from_secs(1), running, 64, jobs);
+            }
+            pace.window.load(Ordering::Acquire)
+        };
+        assert_eq!(round(false, 4, 4), 0, "decoding takes the time");
+        assert_eq!(round(true, 64, 4), 0, "all threads read");
+        assert_eq!(round(true, 32, 32), 0, "as many as the budget of 8 threads admits");
+        assert_eq!(round(true, 4, 4), 8);
+        assert_eq!(round(true, 4, 3), 8, "the jobs there may be are not there");
+        // reads that started before the last change don't count
+        for _ in 0..200 {
+            pace.finished(0, 1, Duration::from_secs(1), 4, 64, 8);
+        }
+        assert_eq!(pace.window.load(Ordering::Acquire), 8);
+    }
+
+    #[test]
+    fn a_throttled_scan_reads_half_as_far_ahead_and_feels_its_way_back() {
+        let pace = Pace::default();
+        assert_eq!(pace.most(), usize::MAX);
+        pace.window.store(32, Ordering::Release);
+        // the reads that were under way together count once
+        for _ in 0..20 {
+            pace.throttled(0, 40);
+        }
+        assert_eq!((pace.most(), pace.window.load(Ordering::Acquire)), (20, 0));
+        pace.throttled(1, 20);
+        assert_eq!(pace.most(), 10);
+        for more in 11..15 {
+            for _ in 0..12 {
+                pace.finished(2, 100, Duration::from_secs(1), 12, 64, 10);
+            }
+            assert_eq!(pace.most(), more);
+        }
+        for round in 2..9 {
+            pace.throttled(round, 2);
+        }
+        assert_eq!(pace.most(), 1, "never none");
+    }
+
+    /// The most jobs read at once of a scan of 300 jobs that read `bytes` each, from a store that takes 4 ms a read.
+    /// The first `cached` of them take no time and ask no store.
+    fn most_reads(remote: bool, bytes: u64, cached: usize) -> usize {
+        let config = ReadAheadConfig {
+            async_threads: 48,
+            ..config(-1)
+        };
+        let read_ahead: ScanReadAhead<()> = ScanReadAhead::create(config, remote, None).expect("read-ahead");
+        let (reading, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let mut next = 0;
+        let mut produce = || -> Result<Produced<()>> {
+            if next == 300 {
+                return Ok(Produced::Done);
+            }
+            next += 1;
+            let (reading, most) = (Arc::clone(&reading), Arc::clone(&most));
+            let asks = next > cached;
+            let work = Box::new(move || {
+                if !asks {
+                    return Ok(());
+                }
+                most.fetch_max(reading.fetch_add(1, Ordering::AcqRel) + 1, Ordering::AcqRel);
+                std::thread::sleep(Duration::from_millis(4));
+                reading.fetch_sub(1, Ordering::AcqRel);
+                RemoteAnswers::count(bytes, false);
+                Ok(())
+            });
+            Ok(Produced::Job(next - 1, (), vec![IoTask { bytes, work }]))
+        };
+        for batch in 0..300 {
+            read_ahead.acquire_job(batch, &mut produce).unwrap().expect("a job");
+        }
+        assert_eq!(read_ahead.pending_read_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(read_ahead.pending_io_bytes.load(Ordering::Acquire), 0);
+        most.load(Ordering::Acquire)
+    }
+
+    #[test]
+    fn only_remote_scans_read_more_than_the_charge_admits_and_within_the_budget() {
+        // a thread's budget is 64 MiB, and a job is charged at least 16
+        assert!(most_reads(false, 1 << 20, 0) <= 5);
+        let remote = most_reads(true, 1 << 20, 0);
+        assert!(remote >= 12, "{remote} at once");
+        let large = most_reads(true, 12 << 20, 0);
+        assert!(large <= 6, "{large} at once are over the budget");
+    }
+
+    #[test]
+    fn what_a_cache_had_does_not_count_as_a_fast_store() {
+        // a few of the first round, and half of the scan
+        for cached in [6, 150] {
+            let most = most_reads(true, 1 << 20, cached);
+            assert!(most >= 12, "{most} at once with {cached} cached");
+        }
     }
 }

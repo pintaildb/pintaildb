@@ -529,7 +529,10 @@ parameters. One S3 GET delivers about 25–95 MiB/s (median 55–60), with about
   split chunks over 16 MiB, floor about 2 MiB.
 - **Requests in flight from the formula, not a constant:**
   `in_flight = throughput × (30 ms + size × 20 ms/MiB) ÷ size`: about 210 at 80 Gbit/s with 16 MiB
-  requests (the paper measured 200–250), about 65 at 25 Gbit.
+  requests (the paper measured 200–250), about 65 at 25 Gbit. Done in part, by measuring instead of the formula, which
+  needs the throughput: a scan of remote files doubles the row groups it reads ahead while threads wait for reads and each
+  read keeps at least 70% of its rate (`Pace` in `scan_read_ahead.rs`), within the memory for reading ahead.
+  When the store asks for fewer requests, it halves them, and adds one at a time again.
 - **Hedge slow requests:** re-issue a request past about the p95 first-byte latency; it adds no
   significant cost, and some requests are lost silently.
 - Many requests per thread on the async I/O runtime; morsel workers take the downloaded ranges when their
@@ -638,8 +641,9 @@ which nobody else reads.
     (`Ran::Nowhere`, also when all were gone before its first run), the coordinator reads the envelopes itself and runs
     all of its fragments in its own process (`run_here`): with the query's memory limit, threads, deadline and
     interrupt, and with the files and credentials of its session rather than signed URLs. A query that brought down
-    two workers in turn fails, and is not tried in the server's process. The next query runs on
-    those left. Each run has a number of its own, which its requests,
+    two workers in turn fails, and is not tried in the server's process. One that brings down all of them in its first run
+    does run there: the server's own limits apply, and it would run such a query itself with fewer than two workers. The
+    next query runs on those left. Each run has a number of its own, which its requests,
     streams and exchanges on the workers go by, so nothing left of the first run reaches the second; a worker that is
     cut off gives up its share once its coordinator does not answer for 15 s, and registers again when it can. The
     second run signs the URLs of remote files anew and reads every file from its start; as with a first run, a file
