@@ -10938,9 +10938,11 @@ fn write_claimed(table: &TableCatalogEntry) -> Result<()> {
 }
 
 /// Before threads append more to `table`: with many rows in memory, those of full row groups go to blocks first, so
-/// that wide rows keep within `MAX_BUFFERED_BYTES` whatever the number of threads.
+/// that wide rows keep within `MAX_BUFFERED_BYTES` whatever the number of threads, and all rows within a part of a small
+/// `memory_limit`, as far as row groups are full.
 fn make_room(table: &TableCatalogEntry) -> Result<()> {
-    if table.row_bytes_in_memory() > MAX_BUFFERED_BYTES / 2 {
+    let most = (MAX_BUFFERED_BYTES / 2).min(temporary::current().limit() / 4);
+    if table.row_bytes_in_memory() > most {
         write_claimed(table)?;
         table.wait_for_claims();
     }
