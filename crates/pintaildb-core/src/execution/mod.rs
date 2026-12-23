@@ -34,6 +34,7 @@ pub mod match_recognize;
 pub mod metric_catalog;
 mod morsel_order;
 pub mod multi_file;
+mod or_filter;
 mod ordered_rows;
 pub mod parquet;
 pub mod parquet_copy;
@@ -1094,7 +1095,7 @@ fn physical_of(
             Box::new(PhysicalExpressionScan { types, expressions })
         }
         LogicalOperatorKind::Filter { expressions } => {
-            let mut expressions: Vec<_> = expressions.into_iter().map(in_list::equals_with_lookup).collect();
+            let mut expressions = expressions;
             // several conditions all have to hold
             let condition = if expressions.len() == 1 {
                 expressions.pop().unwrap()
@@ -1109,6 +1110,7 @@ fn physical_of(
             };
             Box::new(PhysicalFilter {
                 types,
+                test: in_list::equals_with_lookup(condition.clone()),
                 condition,
                 children,
             })

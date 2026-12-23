@@ -2627,7 +2627,10 @@ impl PhysicalOperator for PhysicalExpressionScan {
 #[derive(Debug)]
 pub struct PhysicalFilter {
     pub types: Vec<LogicalType>,
+    /// the condition as the query has it, for its text
     pub condition: BoundExpr,
+    /// the condition as it is evaluated, with lookups for its lists of constants
+    pub test: BoundExpr,
     pub children: Vec<Box<dyn PhysicalOperator>>,
 }
 
@@ -2655,7 +2658,7 @@ impl PhysicalOperator for PhysicalFilter {
         parallel_expression(&self.condition)
     }
     fn execute(&self, mut input: DataChunk) -> Result<DataChunk> {
-        let (sel, count) = select(&self.condition, &input)?;
+        let (sel, count) = select(&self.test, &input)?;
         if count != input.len() {
             input.slice(&sel, count);
         }
