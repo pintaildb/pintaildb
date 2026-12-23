@@ -162,12 +162,12 @@ impl Random {
                     let how = self.next() % 4;
                     // the disk writes a header, which is one page, whole
                     for (page, data) in bytes.chunks(PAGE).enumerate() {
-                        if how == 0 || (how > 1 && (bytes.len() == PAGE || self.next() % 2 == 0)) {
+                        if how == 0 || (how > 1 && (bytes.len() == PAGE || self.next().is_multiple_of(2))) {
                             apply(file, *location as usize + page * PAGE, data);
                         }
                     }
                 }
-                FileChange::SetLength(length) if self.next() % 2 == 0 => file.truncate(*length as usize),
+                FileChange::SetLength(length) if self.next().is_multiple_of(2) => file.truncate(*length as usize),
                 _ => {}
             }
         }
