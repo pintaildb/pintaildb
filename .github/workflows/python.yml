@@ -18,6 +18,8 @@ env:
   CARGO_TERM_COLOR: always
   PACKAGE: crates/pintaildb-python
   WEB_DIST: crates/pintaildb-notebook/web/dist
+  # 1.17.0 packs the source distribution that it is writing into itself, until the disk is full
+  MATURIN: v1.16.0
   # the notebook's web app must be in the wheels: build.rs fails without it rather than serve the fallback page
   PINTAILDB_NOTEBOOK_REQUIRE_WEB: "1"
   # sccache's server ends after 10 minutes without a request, and pintaildb-core alone compiles for longer on Windows
@@ -83,6 +85,7 @@ jobs:
       - name: Build the wheel
         uses: PyO3/maturin-action@v1
         with:
+          maturin-version: ${{ env.MATURIN }}
           working-directory: ${{ env.PACKAGE }}
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux || 'auto' }}
@@ -99,6 +102,7 @@ jobs:
         env:
           RUSTFLAGS: -C target-cpu=x86-64-v3
         with:
+          maturin-version: ${{ env.MATURIN }}
           working-directory: ${{ env.PACKAGE }}
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
@@ -141,6 +145,7 @@ jobs:
           path: ${{ env.WEB_DIST }}
       - uses: PyO3/maturin-action@v1
         with:
+          maturin-version: ${{ env.MATURIN }}
           working-directory: ${{ env.PACKAGE }}
           command: sdist
           args: --out dist
