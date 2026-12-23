@@ -6,6 +6,9 @@ use pintaildb::{Connection, Database};
 
 const ROWS: i64 = 10_000;
 
+/// A comparison as SQL writes it, and what it says about two values.
+type Operator = (&'static str, fn(i64, i64) -> bool);
+
 fn count(connection: &mut Connection, sql: &str) -> i64 {
     let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     assert_eq!((result.row_count(), result.column_count()), (1, 1), "{sql}");
@@ -48,7 +51,7 @@ fn table(connection: &mut Connection, ty: &str) {
 fn two_columns_compare_as_their_values() {
     let database = Database::open_in_memory().unwrap();
     let mut connection = database.connect().unwrap();
-    let ops: [(&str, fn(i64, i64) -> bool); 6] = [
+    let ops: [Operator; 6] = [
         ("=", |x, y| x == y),
         ("<>", |x, y| x != y),
         ("<", |x, y| x < y),
@@ -116,7 +119,7 @@ fn doubles_order_nan_last_and_zeros_as_equal() {
              (SELECT ['-0.0'::DOUBLE, 0.0::DOUBLE, -1.5::DOUBLE, 2.5::DOUBLE, 'nan'::DOUBLE, NULL::DOUBLE] AS x) v",
         )
         .unwrap();
-    let ops: [(&str, fn(i64, i64) -> bool); 6] = [
+    let ops: [Operator; 6] = [
         ("=", |x, y| x == y),
         ("<>", |x, y| x != y),
         ("<", |x, y| x < y),
