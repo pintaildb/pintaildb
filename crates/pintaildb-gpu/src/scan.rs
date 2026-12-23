@@ -41,6 +41,9 @@ pub struct ScanQuery {
     pub columns: usize,
     /// per column, whether its packed values are looked up in a table (dictionary codes)
     pub lookup: Vec<bool>,
+    /// per column, whether its values are `DOUBLE`s, which programs see as [`double_key`] gives them (none are where this is
+    /// shorter)
+    pub doubles: Vec<bool>,
     pub filter: Option<Program>,
     /// each key's place among its values, from 0
     pub keys: Vec<Program>,
@@ -50,14 +53,115 @@ pub struct ScanQuery {
     pub largest: Vec<Largest>,
 }
 
-/// The largest value of a group's rows, of those that have one; 0 where none has. Values are 1 to 2^32 - 1, or 2^62 - 1 where
-/// they are `wide`: a row with another is put in no group, as one whose key is outside its values.
+/// The largest value of a group's rows, of those that have one; 0 where none has. A row with a value that `size` has no
+/// room for is put in no group, as one whose key is outside its values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Largest {
     pub value: Program,
     /// whether the row has a value (not 0), if not all have
     pub valid: Option<Program>,
-    pub wide: bool,
+    pub size: Size,
+}
+
+/// What the values of a [`Largest`] are between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Size {
+    /// 1 to 2^32 - 1
+    Narrow,
+    /// 1 to 2^62 - 1
+    Wide,
+    /// 2^32 to 2^64 - 1, without a sign
+    Full,
+}
+
+impl Size {
+    /// Whether the values take two words.
+    pub fn is_wide(self) -> bool {
+        self != Size::Narrow
+    }
+
+    /// The largest value.
+    pub fn most(self) -> u64 {
+        match self {
+            Size::Narrow => u32::MAX.into(),
+            Size::Wide => (1 << 62) - 1,
+            Size::Full => u64::MAX,
+        }
+    }
+}
+
+/// Rows of a [`Tile`] of `DOUBLE`s: each vector has two, as the storage compresses so many together.
+pub const DOUBLE_ROWS: usize = 1024;
+
+/// The key of every NaN, which are all equal and larger than any other number.
+const NAN_KEY: i64 = 0x7FF8 << 48;
+
+/// A `DOUBLE` as an integer, which compare as the numbers do: its bits, without the sign, negated where it has one. So both
+/// zeros are 0. `i64::MIN` is no number's.
+pub fn double_key(value: f64) -> i64 {
+    if value.is_nan() {
+        return NAN_KEY;
+    }
+    let bits = value.to_bits() as i64;
+    if bits < 0 { -(bits & i64::MAX) } else { bits }
+}
+
+/// The number that [`double_key`] made `key` of; of the zeros, the one without a sign.
+pub fn double_of_key(key: i64) -> f64 {
+    let magnitude = f64::from_bits(key.unsigned_abs());
+    if key < 0 { -magnitude } else { magnitude }
+}
+
+/// How a tile's packed values are `DOUBLE`s. The numbers are those of [`Tile::form`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// as [`double_key`] gives them
+    Keys,
+    /// as integers, of which each is 10^`factor` times, then 10^-`exponent` times as large, rounded after each step (ALP);
+    /// both at most [`MAX_EXPONENT`]
+    Decimals { factor: u8, exponent: u8 },
+    /// as they are in memory
+    Bits,
+}
+
+impl Form {
+    pub(crate) fn number(self) -> u32 {
+        match self {
+            Form::Keys => 0,
+            Form::Decimals { .. } => 1,
+            Form::Bits => 2,
+        }
+    }
+}
+
+pub const MAX_EXPONENT: u8 = 18;
+
+/// 10^-0 to 10^-18.
+const TENTHS: [f64; MAX_EXPONENT as usize + 1] = [
+    1e0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14, 1e-15, 1e-16, 1e-17,
+    1e-18,
+];
+
+/// The number that [`Form::Decimals`] has as `encoded`, as the kernels compute it.
+pub fn decimal(encoded: i64, factor: u8, exponent: u8) -> f64 {
+    encoded as f64 * 10u64.pow(factor.into()) as f64 * TENTHS[usize::from(exponent)]
+}
+
+/// Arrays of a kernel, each with an element for every exponent of ten up to [`MAX_EXPONENT`]: the bits of 10^e and of 10^-e as
+/// `DOUBLE`s, 10^e as an integer, and up to which integer the product with that is of 64 bits and the integer itself is a
+/// `DOUBLE`, so that rounding only the product gives the same.
+pub(crate) fn powers_of_ten(suffix: &str) -> [(&'static str, String); 4] {
+    let list = |value: &dyn Fn(u8) -> u64| {
+        let all = (0..=MAX_EXPONENT).map(|e| format!("{}{suffix}", value(e)));
+        all.collect::<Vec<_>>().join(", ")
+    };
+    let ten = |e: u8| 10u64.pow(e.into());
+    [
+        ("TENS", list(&|e| (ten(e) as f64).to_bits())),
+        ("TENTHS", list(&|e| TENTHS[usize::from(e)].to_bits())),
+        ("WHOLE", list(&ten)),
+        ("FITTING", list(&|e| (u64::MAX / ten(e)).min(1 << f64::MANTISSA_DIGITS))),
+    ]
 }
 
 /// Whether a kernel adds up the packed values of a column before it uses them, for tiles stored as differences. Then each
@@ -165,6 +269,9 @@ impl Shape {
                 // their tile has one place for where the table starts and how many runs there are
                 return Err("codes stored as runs".into());
             }
+        }
+        if (0..n).any(|c| query.is_double(c) && (self.running[c] != Running::No || self.delta[c])) {
+            return Err("numbers stored as differences".into());
         }
         if let Some(bits) = self.hashed
             && (!self.shared || !Scramble::BITS.contains(&bits) || self.groups() > 1 << bits)
@@ -281,7 +388,8 @@ impl Scramble {
 pub const COUNTS: usize = 3;
 
 /// A column of a vector: value `row` is `base + row * delta + packed[row]`, wrapping, where `packed[row]` is the `bits`
-/// bits from bit `first + row * bits` at `address`; with `running`, all of `packed[0..=row]` added up.
+/// bits from bit `first + row * bits` at `address`; with `running` (`form` 1), all of `packed[0..=row]` added up. A column of `DOUBLE`s has two tiles
+/// of [`DOUBLE_ROWS`] rows, one after the other.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Tile {
@@ -290,12 +398,14 @@ pub(crate) struct Tile {
     pub delta: i64,
     pub bits: u32,
     pub first: u32,
-    /// of a lookup, where its table starts; with `runs`, the last of the packed values
+    /// of a lookup, where its table starts; with `runs`, the last of the packed values; of [`Form::Decimals`], the factor, and
+    /// from bit 8 on the exponent
     pub table: u32,
-    /// 0 or 1
-    pub running: u32,
+    /// 0 or 1; of `DOUBLE`s, their [`Form`]
+    pub form: u32,
     /// 0, or where words say which run each row is in, whose packed value it has: two for every 32 rows, a bit for each
-    /// that starts a run and how many runs start before them
+    /// that starts a run and how many runs start before them. Of [`Form::Decimals`] the bits are for rows with another value
+    /// than the packed one, and those values come after the words, as keys
     pub runs: u64,
 }
 
@@ -307,6 +417,30 @@ pub(crate) fn largest_word(wide: u64, at: usize) -> usize {
 }
 
 impl ScanQuery {
+    /// Whether column `c` is of `DOUBLE`s.
+    pub fn is_double(&self, c: usize) -> bool {
+        self.doubles.get(c) == Some(&true)
+    }
+
+    /// Where the tiles of column `c` start among those of a vector.
+    pub(crate) fn tile_of(&self, c: usize) -> usize {
+        c + (0..c).filter(|&c| self.is_double(c)).count()
+    }
+
+    /// How many tiles a vector has.
+    pub(crate) fn tiles(&self) -> usize {
+        self.tile_of(self.columns)
+    }
+
+    /// The value of slot `slot` of a group that a kernel wrote as `value`.
+    pub(crate) fn value_of(&self, slot: usize, value: u64) -> i128 {
+        if slot > self.sums.len() {
+            value.into()
+        } else {
+            (value as i64).into()
+        }
+    }
+
     /// Slots of a group: its rows, then its sums, then its largest values.
     pub fn per_group(&self) -> usize {
         1 + self.sums.len() + self.largest.len()
@@ -337,7 +471,7 @@ impl ScanQuery {
     /// Which of its largest values are wide, a bit for each.
     pub(crate) fn wide(&self) -> u64 {
         let bits = self.largest.iter().take(64).enumerate();
-        bits.fold(0, |wide, (at, l)| wide | u64::from(l.wide) << at)
+        bits.fold(0, |wide, (at, l)| wide | u64::from(l.size.is_wide()) << at)
     }
 
     /// Whether the rows have to be read again where threads share a group's values, for the low words of wide ones.
@@ -372,6 +506,9 @@ impl ScanQuery {
     pub fn check(&self) -> Result<(), String> {
         if self.columns == 0 || self.columns > 64 || self.lookup.len() != self.columns {
             return Err(format!("{} columns", self.columns));
+        }
+        if self.doubles.len() > self.columns || (0..self.columns).any(|c| self.is_double(c) && self.lookup[c]) {
+            return Err("codes that are numbers".into());
         }
         if self.largest.len() > 64 {
             return Err(format!("{} largest values", self.largest.len()));
@@ -469,7 +606,7 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
 
 const HEAD: &str = "#include <metal_stdlib>
 using namespace metal;
-struct Tile { device const uint *data; ulong base; ulong delta; uint bits; uint first; uint table; uint running;
+struct Tile { device const uint *data; ulong base; ulong delta; uint bits; uint first; uint table; uint form;
     device const uint2 *runs; };
 // `x` / `by` rounded down, of signed numbers: what `inverse` gives is that or 1 less
 static inline ulong divided(ulong x, ulong by, ulong inverse) {
@@ -523,6 +660,52 @@ static inline ulong upto(ulong x) {
 }
 ";
 
+/// What a kernel with `DOUBLE`s has too: they are made of their stored form in integers, as Metal has no `double`. Every step
+/// rounds to the nearest, and to the even one of two, as the CPU does. No number here is 0, infinite, NaN or too small for
+/// 53 bits, but for the integer 0.
+const DOUBLES: &str = "static inline ulong rounded(ulong exponent, ulong x, bool more) {
+    ulong rest = x & 0x7FFul, q = x >> 11;
+    return (exponent << 52) + q + ulong(rest > 0x400ul || (rest == 0x400ul && (more || (q & 1) != 0)));
+}
+static inline ulong times(ulong a, ulong b) {
+    ulong x = (a << 11) | (1ul << 63), y = (b << 11) | (1ul << 63), high = mulhi(x, y), low = x * y;
+    ulong exponent = (a >> 52) + (b >> 52) - 1023;
+    if ((high >> 63) == 0) { high = (high << 1) | (low >> 63); low <<= 1; exponent -= 1; }
+    return rounded(exponent, high, low != 0);
+}
+static inline ulong decimal(ulong x, uint powers) {
+    if (x == 0) return 0;
+    bool below = (x >> 63) != 0;
+    ulong of = below ? 0ul - x : x;
+    // most products fit 64 bits, and are then rounded once
+    bool fits = of <= FITTING[powers & 0xFF];
+    if (fits) of *= WHOLE[powers & 0xFF];
+    ulong zeros = clz(of), y = rounded(1085 - zeros, of << zeros, false);
+    if (!fits) y = times(y, TENS[powers & 0xFF]);
+    y = times(y, TENTHS[powers >> 8]);
+    return below ? 0ul - y : y;
+}
+static inline ulong key_of(ulong bits) {
+    ulong of = bits & ~(1ul << 63);
+    if (of > 0x7FF0000000000000ul) return 0x7FF8000000000000ul;
+    return (bits >> 63) != 0 ? 0ul - of : of;
+}
+static inline ulong number(Tile t, uint i) {
+    if (t.form == 1) {
+        if (t.runs != nullptr) {
+            uint2 word = t.runs[i >> 5];
+            if ((word.x >> (i & 31) & 1) != 0) {
+                uint2 key = t.runs[32 + word.y + popcount(word.x << (31 - (i & 31))) - 1];
+                return ulong(key.x) | ulong(key.y) << 32;
+            }
+        }
+        return decimal(t.base + UNPACK(t, i), t.table);
+    }
+    ulong x = t.base + UNPACK(t, run(t, i));
+    return t.form == 2 ? key_of(x) : x;
+}
+";
+
 /// Which of the packed values of column `c` row `i` has.
 fn place_of_row(shape: &Shape, c: usize) -> String {
     if shape.runs[c] {
@@ -569,15 +752,21 @@ fn running_head(s: &mut String, shape: &Shape, running: &[usize]) {
             s,
             "            {0} d{c} = live ? {0}({unpack}(t{c}, {1})) : 0;
             {0} sum{c} = carry{c} + {prefix}(d{c}); carry{c} = {last};
-            ulong r{c} = t{c}.running ? ulong(sum{c}) : ulong(d{c});",
+            ulong r{c} = t{c}.form ? ulong(sum{c}) : ulong(d{c});",
             word(c),
             place_of_row(shape, c)
         );
     }
 }
 
-fn word_of(wide: bool) -> &'static str {
-    if wide { "ulong" } else { "uint" }
+/// The function that unpacks the values of `DOUBLE`s in a kernel for `shape`, all of them with the same.
+pub(crate) fn unpack_doubles(query: &ScanQuery, shape: &Shape) -> &'static str {
+    let wide = (0..query.columns).any(|c| query.is_double(c) && shape.wide[c]);
+    if wide { "wide" } else { "narrow" }
+}
+
+fn word_of(size: Size) -> &'static str {
+    if size.is_wide() { "ulong" } else { "uint" }
 }
 
 /// Which of a group's words is the (low) one of largest value `at`: in a `shared` table, or in a threadgroup's, whose slots are
@@ -594,7 +783,7 @@ pub(crate) fn largest_at(query: &ScanQuery, shared: bool, at: usize) -> usize {
 /// largest, its low word counts.
 fn refined(s: &mut String, query: &ScanQuery, shared: bool) {
     s.push_str("            if (refine != 0) {\n");
-    for a in (0..query.largest.len()).filter(|&a| query.largest[a].wide) {
+    for a in (0..query.largest.len()).filter(|&a| query.largest[a].size.is_wide()) {
         let low = largest_at(query, shared, a);
         let _ = writeln!(
             s,
@@ -655,10 +844,16 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     for l in &query.largest {
         let value = expression(&l.value, &mut constants)?;
         let valid = l.valid.as_ref().map(|v| expression(v, &mut constants)).transpose()?;
-        largest.push((value, valid, l.wide));
+        largest.push((value, valid, l.size));
     }
 
     let mut s = String::from(HEAD);
+    if (0..n).any(|c| query.is_double(c)) {
+        for (name, values) in powers_of_ten("ul") {
+            let _ = writeln!(s, "constant ulong {name}[{}] = {{{values}}};", MAX_EXPONENT + 1);
+        }
+        s.push_str(&DOUBLES.replace("UNPACK", unpack_doubles(query, shape)));
+    }
     if shape.hashed.is_some() {
         let _ = write!(
             s,
@@ -707,8 +902,8 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
             for a in 0..sums.len() {
                 let _ = writeln!(s, "    ulong s{g}_{a} = 0;");
             }
-            for (a, (.., wide)) in largest.iter().enumerate() {
-                let _ = writeln!(s, "    {} m{g}_{a} = 0;", word_of(*wide));
+            for (a, (.., size)) in largest.iter().enumerate() {
+                let _ = writeln!(s, "    {} m{g}_{a} = 0;", word_of(*size));
             }
         }
     } else if shape.shared {
@@ -742,8 +937,13 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
         );
     }
     s.push_str("        uint count = rows[v];\n");
+    let per_vector = query.tiles();
     for c in 0..n {
-        let _ = writeln!(s, "        Tile t{c} = tiles[v * {n} + {c}];");
+        let at = query.tile_of(c);
+        let _ = writeln!(s, "        Tile t{c} = tiles[v * {per_vector} + {at}];");
+        if query.is_double(c) {
+            let _ = writeln!(s, "        Tile u{c} = tiles[v * {per_vector} + {}];", at + 1);
+        }
     }
     if running.is_empty() {
         let _ = writeln!(s, "        for (uint i = tid; i < count; i += {THREADS}) {{");
@@ -751,6 +951,14 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
         running_head(&mut s, shape, &running);
     }
     for c in 0..n {
+        if query.is_double(c) {
+            let _ = writeln!(
+                s,
+                "            ulong c{c} = number(i < {DOUBLE_ROWS} ? t{c} : u{c}, i & {});",
+                DOUBLE_ROWS - 1
+            );
+            continue;
+        }
         let unpack = if shape.wide[c] { "wide" } else { "narrow" };
         let at = place_of_row(shape, c);
         if query.lookup[c] {
@@ -792,16 +1000,15 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
         };
         let _ = write!(inside, " && key{at} < {dim}ul");
     }
-    for (a, (value, valid, wide)) in largest.iter().enumerate() {
+    for (a, (value, valid, size)) in largest.iter().enumerate() {
         let valid = valid.as_ref().map_or("true".into(), |v| format!("{v} != 0"));
         // 0 wraps to far outside
         let _ = writeln!(
             s,
             "            ulong x{a} = {value}; bool has{a} = {valid}; {0} m{a} = has{a} ? {0}(x{a}) : 0;",
-            word_of(*wide)
+            word_of(*size)
         );
-        let end = if *wide { "0x3FFFFFFFFFFFFFFFul" } else { "0xFFFFFFFFul" };
-        let _ = write!(inside, " && !(has{a} && x{a} - 1 >= {end})");
+        let _ = write!(inside, " && !(has{a} && x{a} - 1 >= {}ul)", size.most());
     }
     s.push_str(if refines {
         "            passed += uint(pass && refine == 0);\n"
@@ -824,8 +1031,8 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
             for a in 0..sums.len() {
                 let _ = writeln!(s, "              s{g}_{a} += v{a} & mask;");
             }
-            for (a, (.., wide)) in largest.iter().enumerate() {
-                let word = word_of(*wide);
+            for (a, (.., size)) in largest.iter().enumerate() {
+                let word = word_of(*size);
                 let _ = writeln!(s, "              m{g}_{a} = max(m{g}_{a}, m{a} & {word}(mask));");
             }
             s.push_str("            }\n");
@@ -877,10 +1084,10 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
                 low + 1
             );
         }
-        for (a, (.., wide)) in largest.iter().enumerate() {
+        for (a, (.., size)) in largest.iter().enumerate() {
             let low = largest_at(query, true, a);
             // a batch before this one may have left the low word of a smaller value
-            let _ = match wide {
+            let _ = match size.is_wide() {
                 true => writeln!(
                     s,
                     "            {{ uint high = uint(m{a} >> 32);
@@ -915,9 +1122,9 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
                 low + 1
             );
         }
-        for (a, (.., wide)) in largest.iter().enumerate() {
+        for (a, (.., size)) in largest.iter().enumerate() {
             let low = largest_at(query, false, a);
-            let (value, at) = match wide {
+            let (value, at) = match size.is_wide() {
                 true => (format!("uint(m{a} >> 32)"), low + 1),
                 false => (format!("m{a}"), low),
             };
@@ -956,9 +1163,9 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
       if (lane == 0) sums[simd * {slots} + {slot}] = ulong(p) + (ulong(q) << 22) + (ulong(r) << 43); }}"
                 );
             }
-            for (a, (.., wide)) in largest.iter().enumerate() {
+            for (a, (.., size)) in largest.iter().enumerate() {
                 let slot = g * per_group + 1 + sums.len() + a;
-                let x = match wide {
+                let x = match size.is_wide() {
                     true => format!(
                         "uint own = uint(m{g}_{a} >> 32), high = simd_max(own);
       ulong x = ulong(high) << 32 | simd_max(own == high ? uint(m{g}_{a}) : 0u);"

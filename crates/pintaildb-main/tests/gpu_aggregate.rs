@@ -1147,6 +1147,112 @@ fn gpu_groups_by_the_calendar() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// `DOUBLE` columns in conditions, `count`, `min` and `max`, however the file has them: as decimals (ALP), with values among
+/// them that are none, in runs, as one value, and as they are.
+#[test]
+fn gpu_compares_doubles_as_the_cpu() {
+    let path = std::env::temp_dir().join(format!("pintaildb-gpu-doubles-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+        for sql in [
+            "CREATE TABLE t AS SELECT i, (hash(i) % 7)::INTEGER AS k, (hash(i, 1) % 4000)::INTEGER AS many, \
+                 (hash(i, 2) % 1000000)::DOUBLE / 100 AS price, ((hash(i, 3) % 2000001)::BIGINT - 1000000)::DOUBLE / 1000 AS d, \
+                 CASE WHEN hash(i, 4) % 5 > 0 THEN (hash(i, 5) % 5000)::DOUBLE / 10 - 100 END AS n, \
+                 CASE hash(i, 6) % 3000 WHEN 0 THEN 'nan'::DOUBLE WHEN 1 THEN 'inf'::DOUBLE WHEN 2 THEN '-inf'::DOUBLE \
+                     WHEN 3 THEN sqrt((hash(i, 7) % 1000)::DOUBLE) ELSE (hash(i, 8) % 100000)::DOUBLE / 100 END AS odd, \
+                 (i // 3000)::DOUBLE + 0.25 AS run, 1.5::DOUBLE AS same, i::DOUBLE AS whole, \
+                 sqrt((hash(i, 9) % 1000000)::DOUBLE) AS root, NULL::DOUBLE AS none, \
+                 CASE WHEN i % 100000 = 7 THEN '-0.0'::DOUBLE ELSE (hash(i, 10) % 100)::DOUBLE / 10 END AS zero \
+             FROM range(300123) r(i)",
+            "CHECKPOINT",
+        ] {
+            context.query(sql).unwrap();
+        }
+    }
+    let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+    let mut queries: Vec<String> = Vec::new();
+    for column in ["price", "d", "n", "odd", "run", "same", "whole", "root", "none"] {
+        for aggregates in [
+            "SELECT min({c}), max({c}), count({c}), count(*) FROM t",
+            "SELECT k, min({c}), max({c}), count({c}) FROM t GROUP BY k",
+            "SELECT many, min({c}), max({c}) FROM t GROUP BY many",
+            "SELECT i, max({c}) FROM t WHERE i % 2 = 0 OR k = 3 GROUP BY i",
+            "SELECT count(*), sum(k) FROM t WHERE {c} > 100.25",
+            "SELECT k, count(*) FROM t WHERE {c} >= -1.5 AND {c} < 512 GROUP BY k",
+            "SELECT count(*) FROM t WHERE {c} BETWEEN 1.5 AND 31.7",
+            "SELECT count(*) FROM t WHERE {c} IN (1.5, 10.25, 'nan')",
+            "SELECT count(*) FROM t WHERE {c} NOT IN (1.5, 7, 'inf')",
+            "SELECT count(*) FROM t WHERE NOT ({c} <= 20 OR {c} = 'inf') AND k < 5",
+            "SELECT count(*) FROM t WHERE {c} IS NULL OR {c} = 'nan'::DOUBLE",
+            "SELECT count(*) FROM t WHERE {c} <> price AND {c} < d",
+            "SELECT k, max({c}) FILTER (WHERE price > 5000), min({c}) FILTER (WHERE d < 0) FROM t GROUP BY k",
+            "SELECT k, min(CASE WHEN price > 9990 THEN {c} ELSE 17.5 END) FROM t GROUP BY k",
+        ] {
+            queries.push(aggregates.replace("{c}", column));
+        }
+    }
+    // zeros of both kinds compare as equal
+    for value in ["0", "'-0.0'::DOUBLE", "3.3"] {
+        queries.push(format!(
+            "SELECT k, count(*), count(zero) FROM t WHERE zero <= {value} GROUP BY k"
+        ));
+        queries.push(format!("SELECT count(*) FROM t WHERE zero = {value}"));
+    }
+    let cpus = [
+        // which of the zeros comes first depends on the threads
+        "SELECT min(zero) = 0, max(zero) FROM t",
+        // without groups: the last digits of a group's sum depend on which thread adds what
+        "SELECT sum(price) FROM t",
+        "SELECT avg(price), max(price) FROM t",
+        "SELECT price, count(*) FROM t GROUP BY price",
+        "SELECT count(*) FROM t WHERE price * 2 > 100",
+        "SELECT k, max(price + 1) FROM t GROUP BY k",
+        "SELECT min(CASE WHEN k = 3 THEN price ELSE '-0.0'::DOUBLE END) FROM t",
+        "SELECT count(*) FROM t WHERE k::DOUBLE < price",
+    ];
+    let has_gpu = gpu_name().is_ok();
+    let (mut on_gpu, mut not_on_gpu) = (0, Vec::new());
+    for changed in [false, true] {
+        if changed {
+            for sql in [
+                "UPDATE t SET price = 'nan', d = NULL WHERE i % 5000 = 7",
+                "DELETE FROM t WHERE i BETWEEN 200000 AND 210000",
+                "INSERT INTO t SELECT * FROM t WHERE i < 3000",
+            ] {
+                context.query(sql).unwrap();
+            }
+        }
+        for sql in queries.iter().map(String::as_str).chain(cpus) {
+            gpu(&mut context, "off");
+            let cpu = rows(&mut context, sql);
+            gpu(&mut context, "force");
+            let got = rows(&mut context, sql);
+            assert!(
+                got == cpu,
+                "changed: {changed}: {sql}: {:?}",
+                got.iter().zip(&cpu).find(|(a, b)| a != b)
+            );
+            if has_gpu && !changed {
+                let analyzed = explain(&mut context, &format!("ANALYZE {sql}"));
+                let gpu_time = analyzed.contains("GPU Time");
+                if cpus.contains(&sql) {
+                    assert!(!gpu_time, "{sql}");
+                } else if gpu_time {
+                    on_gpu += 1;
+                } else if analyzed.contains("Seq Scan") && !sql.contains("i % 2") {
+                    // others the statistics answer, without a scan; a modulo is the CPU's
+                    not_on_gpu.push(sql);
+                }
+            }
+        }
+    }
+    assert!(!has_gpu || on_gpu > 80, "{on_gpu} queries on the GPU");
+    assert!(not_on_gpu.is_empty(), "{}", not_on_gpu.join("\n"));
+    drop(context);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A query whose result is streamed lets others change its tables while its reader waits. What the GPU adds up after that
 /// is still the rows there were when the query started. Here that is a subquery that stays an expression, as it is in a
 /// TRY: each new value of the outer row's plans and runs it again, the later ones after the change.

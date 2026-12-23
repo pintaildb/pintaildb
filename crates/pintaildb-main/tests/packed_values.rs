@@ -2,6 +2,8 @@
 //! scan gives, however the column is stored.
 
 use pintaildb_common::STANDARD_VECTOR_SIZE;
+use pintaildb_common::types::LogicalTypeId;
+use pintaildb_gpu::scan::{DOUBLE_ROWS, double_key};
 use pintaildb_main::{ClientContext, DatabaseInstance};
 
 #[test]
@@ -21,6 +23,11 @@ fn packed_values_are_the_columns() {
         "42::SMALLINT",
         "CASE WHEN hash(i, 4) % 5 > 0 THEN (hash(i, 5) % 100)::TINYINT END",
         "(hash(i, 6) % 2 = 0)",
+        // numbers: decimals, among them some that are none, runs of one, and one value
+        "((hash(i, 7) % 2000001)::BIGINT - 1000000)::DOUBLE / 1000",
+        "CASE hash(i, 8) % 3000 WHEN 0 THEN 'nan'::DOUBLE WHEN 1 THEN '-inf'::DOUBLE WHEN 2 THEN sqrt(i) ELSE (hash(i, 9) % 1000000)::DOUBLE / 10 END",
+        "(i // 700)::DOUBLE + 0.1",
+        "2.75::DOUBLE",
     ];
     {
         let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
@@ -51,10 +58,13 @@ fn packed_values_are_the_columns() {
             };
             let rows = source.group_rows(group);
             let expected = source.read_group(group, &[c]).unwrap();
+            // of numbers, half as many are together
+            let double = expected.column(0).logical_type().id() == LogicalTypeId::Double;
+            let size = if double { DOUBLE_ROWS } else { STANDARD_VECTOR_SIZE };
             for vector in 0..packed.vectors.len() {
-                let first = vector * STANDARD_VECTOR_SIZE;
+                let first = vector * size;
                 // a part of a vector as well as all of it
-                let count = STANDARD_VECTOR_SIZE.min(rows - first);
+                let count = size.min(rows - first);
                 let count = if vector % 2 == 0 { count } else { count.min(300) };
                 let values = packed.values(vector, count).expect("values in the blocks");
                 assert_eq!(values.len(), count);
@@ -65,6 +75,7 @@ fn packed_values_are_the_columns() {
                         let expected = match expected.try_to_string().unwrap().as_str() {
                             "true" => 1,
                             "false" => 0,
+                            number if double => double_key(number.parse().unwrap()),
                             number => number.parse::<i64>().unwrap(),
                         };
                         assert_eq!(value, expected, "{sql}: row {}", first + at);

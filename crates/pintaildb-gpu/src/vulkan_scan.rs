@@ -156,9 +156,10 @@ impl Pending<'_> {
         let mut sums = vec![0i128; self.slots];
         for partial in out[..2 * self.slots * self.workgroups].chunks_exact((2 * self.slots).max(1)) {
             for (at, (sum, words)) in sums.iter_mut().zip(partial.chunks_exact(2)).enumerate() {
-                let value = i128::from((u64::from(words[0]) | u64::from(words[1]) << 32) as i64);
                 // the last slot is of the rows that passed, and is added up as the first of a group is
-                *sum = self.query.combine(at % self.query.per_group(), *sum, value);
+                let slot = at % self.query.per_group();
+                let value = u64::from(words[0]) | u64::from(words[1]) << 32;
+                *sum = self.query.combine(slot, *sum, self.query.value_of(slot, value));
             }
         }
         Ok((sums, seconds))
@@ -500,7 +501,7 @@ impl Scanner {
             return Err("a table of other groups".into());
         }
         let vectors = batch.rows.len();
-        if vectors == 0 || batch.columns() != query.columns || batch.tiles.len() != vectors * query.columns {
+        if vectors == 0 || !batch.is_of(query) {
             return Err(format!("{vectors} vectors with {} tiles", batch.tiles.len()));
         }
         shape.add(&batch.shape);

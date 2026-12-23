@@ -2542,6 +2542,7 @@ dependencies = [
  "pintaildb-ext-host",
  "pintaildb-extension-abi",
  "pintaildb-fts",
+ "pintaildb-gpu",
  "pintaildb-httpfs",
  "pintaildb-iceberg",
  "pintaildb-inet",

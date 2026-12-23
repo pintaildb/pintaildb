@@ -37,12 +37,12 @@ use pintaildb_common::types::{
     Date, DatePart, LogicalType, LogicalTypeId, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SEC,
     PhysicalType,
 };
-use pintaildb_common::value::Value;
+use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE, interrupt};
 use pintaildb_gpu::device::Gpu;
 use pintaildb_gpu::query::{Op, Program};
-use pintaildb_gpu::scan::{self, Largest, ScanQuery, Scramble, Shape};
+use pintaildb_gpu::scan::{self, DOUBLE_ROWS, Form, Largest, ScanQuery, Scramble, Shape, Size};
 use pintaildb_gpu::scanner::{Batch, FilledTable, GroupTable, Pending, Place};
 use pintaildb_parser::ast::ComparisonOp;
 
@@ -54,7 +54,7 @@ use super::physical::{PhysicalOperator, PhysicalResultCollector, SharedSourceSta
 use super::snapshot::ScannedTable;
 use super::temporary::{GpuMode, Held};
 use super::{execute_plan_with, profiler, temporary, workers, zone_map};
-use crate::catalog::{ColumnPlace, ColumnStatistics, PackedColumn, PackedVector, TableCursor, TableSource};
+use crate::catalog::{ColumnPlace, ColumnStatistics, PackedColumn, PackedForm, PackedVector, TableCursor, TableSource};
 use crate::function::aggregates::AggregateKind;
 use crate::function::cast::int_to_double;
 use crate::optimizer::rewriter::expressions_equal;
@@ -155,6 +155,11 @@ struct Input {
     of_entry: Option<BoundExpr>,
     /// whether that is a condition, and what the GPU looks up 1 where it holds, not a group
     test: bool,
+    /// whether its values are `DOUBLE`s
+    double: bool,
+    /// and one of them is given out, as a `min` or `max`: then the CPU has to do it where there is a -0.0, as it gives the zero it
+    /// meets first, and the GPU does not tell them apart
+    shown: bool,
 }
 
 /// A group column.
@@ -757,6 +762,13 @@ fn bounds_of(expr: &BoundExpr, statistics: Option<&[ColumnStatistics]>) -> Optio
     })
 }
 
+/// Whether a constant in `expr` is -0.0, which its key does not tell.
+fn has_negative_zero(expr: &BoundExpr) -> bool {
+    let negative = |value: &Value| matches!(value.data(), ValueData::Double(v) if *v == 0.0 && v.is_sign_negative());
+    matches!(&expr.kind, BoundExprKind::Constant(value) if negative(value))
+        || expr.children().into_iter().any(has_negative_zero)
+}
+
 /// What to keep the largest of for the `min` or `max` of `expr` in the rows `filter` holds for, if `statistics` say what its
 /// values are between. The kernel tells where one is not.
 fn extreme(
@@ -768,14 +780,32 @@ fn extreme(
     strings: &mut Strings,
     inputs: &mut Vec<usize>,
 ) -> Option<(Largest, Distance)> {
-    let (least, most) = bounds_of(expr, statistics)??;
+    // keys of numbers need all the 64 bits there are
+    let double = expr.return_type.id() == LogicalTypeId::Double;
+    if double && has_negative_zero(expr) {
+        return None;
+    }
+    let (least, most) = if double {
+        (i64::MIN, i64::MAX)
+    } else {
+        bounds_of(expr, statistics)??
+    };
     // The GPU subtracts modulo 2^64. A value past `least` or `most`, which it has to tell, must not come out as a distance below
     // 2^62: `-infinity` less a timestamp after 1970 would, with a higher limit than that.
     const MOST: i64 = 1 << 62;
-    let range = most.checked_sub(least).filter(|&range| range < MOST - 1)?;
-    if least > MOST || most < -MOST {
-        return None;
-    }
+    let size = if double {
+        Size::Full
+    } else {
+        let range = most.checked_sub(least).filter(|&range| range < MOST - 1)?;
+        if least > MOST || most < -MOST {
+            return None;
+        }
+        if range >= i64::from(u32::MAX) {
+            Size::Wide
+        } else {
+            Size::Narrow
+        }
+    };
     let Valued { value: mut ops, valid } = valued(expr, nullable, strings, inputs)?;
     let valid = both(valid, filter);
     let distance = if max {
@@ -790,7 +820,7 @@ fn extreme(
     let largest = Largest {
         value: Program(ops),
         valid: (!valid.is_empty()).then_some(Program(valid)),
-        wide: range >= i64::from(u32::MAX),
+        size,
     };
     Some((largest, distance))
 }
@@ -860,7 +890,9 @@ fn integer_key(expr: &BoundExpr, most: Option<i128>, inputs: &mut Vec<usize>, op
         ops.push(Op::Sub);
         return Some(());
     }
-    matches!(expr.kind, BoundExprKind::Reference(_)).then_some(())?;
+    // the CPU groups by a number
+    let number = expr.return_type.id() == LogicalTypeId::Double;
+    (matches!(expr.kind, BoundExprKind::Reference(_)) && !number).then_some(())?;
     operand(expr, inputs, ops)
 }
 
@@ -1363,6 +1395,8 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
                 nullable: nullable[column],
                 of_entry: Some(expr),
                 test: true,
+                double: false,
+                shown: false,
             });
             continue;
         }
@@ -1373,6 +1407,8 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
             nullable: input & VALIDITY == 0 && *nullable.get(column)?,
             of_entry: None,
             test: false,
+            double: input & VALIDITY == 0 && table.columns.get(column)?.ty.id() == LogicalTypeId::Double,
+            shown: false,
         });
     }
     for (at, expr) in entries {
@@ -1392,15 +1428,22 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
             nullable: nullable[column],
             of_entry: Some(of_first(expr)),
             test: false,
+            double: false,
+            shown: false,
         });
     }
     if all.is_empty() || !all.iter().all(|input| is_column(input.column)) {
         return None;
     }
+    for (at, input) in all.iter_mut().enumerate().filter(|(_, input)| input.double) {
+        let mut shown = query.largest.iter().flat_map(|l| &l.value.0);
+        input.shown = shown.any(|op| matches!(op, Op::Column(c) if usize::from(*c) == at));
+    }
     let (keys, programs): (Vec<Key>, Vec<Program>) = keys.into_iter().collect::<Option<Vec<_>>>()?.into_iter().unzip();
     query.keys = programs;
     query.columns = all.len();
     query.lookup = all.iter().map(|input| input.of_entry.is_some()).collect();
+    query.doubles = all.iter().map(|input| input.double).collect();
     query.check().ok()?;
     let known = keys.iter().map(|key| match key {
         Key::Range { count, nullable, .. } => (*count as usize).saturating_add(usize::from(*nullable)),
@@ -1574,6 +1617,9 @@ impl Scan {
                     }
                     continue;
                 };
+                if input.shown && column.negative_zero {
+                    return Ok(None);
+                }
                 for vector in &column.vectors {
                     start.shape.add_tile(c, vector.bits, vector.delta, vector.running);
                 }
@@ -1582,6 +1628,7 @@ impl Scan {
                     tables.push(lookup_table(dictionary, input, column.nulls, &mut start.entries[c])?);
                 }
                 if reads(c) {
+                    let vector = if input.double { 2 * vector } else { vector };
                     columns[c] = column.values(vector, rows);
                     if input.of_entry.is_some() {
                         let table = column.vectors.get(vector).and_then(|v| tables.get(v.dictionary));
@@ -1625,7 +1672,12 @@ impl Scan {
 
     /// The column of `input` in a row group as it is stored, where the GPU can read it.
     fn packed(&self, source: &dyn TableSource, group: usize, input: &Input) -> Result<Option<PackedColumn>> {
-        let vectors = source.group_rows(group).div_ceil(STANDARD_VECTOR_SIZE);
+        let rows = if input.double {
+            DOUBLE_ROWS
+        } else {
+            STANDARD_VECTOR_SIZE
+        };
+        let vectors = source.group_rows(group).div_ceil(rows);
         let column = source.packed_column(group, input.column, MAX_ENTRIES)?;
         Ok(column.filter(|column| {
             column.vectors.len() == vectors
@@ -1747,7 +1799,7 @@ impl From<Error> for Stop {
 
 type Scanned<T> = std::result::Result<T, Stop>;
 
-const NOT_FOR_GPU: &str = "a string column without a small dictionary, or a NULL the statistics do not know of";
+const NOT_FOR_GPU: &str = "a string column without a small dictionary, a NULL the statistics do not know of, or a -0.0";
 const NO_PLACE: &str = "rows in no group the GPU knows";
 const MOSTLY_GROUPS: &str = "nearly every row is a group of its own";
 const NO_MEMORY: &str = "no memory for the table of its groups";
@@ -1819,6 +1871,9 @@ impl Scan {
                 continue;
             }
             if let Some(column) = self.packed(source, group, input)? {
+                if input.shown && column.negative_zero {
+                    return Ok(None);
+                }
                 columns.push(Found::Packed(column));
                 continue;
             }
@@ -1829,6 +1884,13 @@ impl Scan {
             let format = chunk.column(0).to_unified(rows);
             if !input.nullable && !format.validity.all_valid() && (0..rows).any(|row| !format.is_valid(row)) {
                 return Ok(None);
+            }
+            if input.shown {
+                let values = format.data::<f64>();
+                let negative = |row| values[format.sel.get(row)].to_bits() == (-0.0f64).to_bits();
+                if (0..rows).any(|row| format.is_valid(row) && negative(row)) {
+                    return Ok(None);
+                }
             }
             let mut values = vec![0i64; rows];
             copy_i64s(&format, rows, &mut values)?;
@@ -2129,7 +2191,7 @@ impl GpuScanPlan {
             // where the values are is in the blocks, so finding it reads a little of each: on all threads, as it takes
             // the CPU longer than adding up takes the GPU
             let found = workers::parts(threads, groups.len(), |at| scan.find(&*source, groups[at]))?;
-            let mut batch = Batch::new(scan.inputs.len());
+            let mut batch = Batch::of(&scan.query);
             for (&group, found) in groups.iter().zip(found) {
                 let found = found.ok_or(Stop::Unfit(NOT_FOR_GPU))?;
                 self.add_group(source.group_rows(group), found, &mut batch, &mut entries)?;
@@ -2276,7 +2338,11 @@ impl GpuScanPlan {
             batch
                 .vector(STANDARD_VECTOR_SIZE.min(rows - first))
                 .map_err(Stop::Gpu)?;
-            for column in &columns {
+            for (input, column) in self.scan.inputs.iter().zip(&columns) {
+                if input.double {
+                    add_doubles(column, v, rows - first, batch)?;
+                    continue;
+                }
                 match column {
                     Placed::Packed {
                         column,
@@ -2337,6 +2403,49 @@ impl GpuScanPlan {
             tables,
         })
     }
+}
+
+/// Adds the two halves of vector `v` of a `DOUBLE` column to `batch`, where the row group has `rows` rows from it on.
+fn add_doubles(column: &Placed, v: usize, rows: usize, batch: &mut Batch) -> Scanned<()> {
+    for half in 0..2 {
+        let first = 2 * v + half;
+        let added = match column {
+            _ if rows <= half * DOUBLE_ROWS => batch.tile(None, 0, 0, 0, 0, false, 0),
+            Placed::Values(place) => batch.tile(Some(*place), first * DOUBLE_ROWS * 8, 64, 0, 0, false, 0),
+            Placed::Packed {
+                column, places, made, ..
+            } => {
+                let at = column.vectors[first];
+                let place = match at.block {
+                    _ if at.bits == 0 => None,
+                    PackedVector::MADE => *made,
+                    block => Some(places[block]),
+                };
+                let nowhere = || internal("numbers that are nowhere");
+                if let Some(runs) = at.runs {
+                    let values = (place.ok_or_else(nowhere)?, at.byte);
+                    batch.runs(values, at.bits, runs.values, (made.ok_or_else(nowhere)?, runs.byte))
+                } else {
+                    let (form, exceptions) = match at.form {
+                        PackedForm::Values => (Form::Keys, None),
+                        PackedForm::Bits => (Form::Bits, None),
+                        PackedForm::Decimals {
+                            factor,
+                            exponent,
+                            exceptions,
+                        } => (Form::Decimals { factor, exponent }, exceptions),
+                    };
+                    let exceptions = match exceptions {
+                        Some(of) => Some((made.ok_or_else(nowhere)?, of.byte, of.values)),
+                        None => None,
+                    };
+                    batch.double((place, at.byte), at.bits, at.base, form, exceptions)
+                }
+            }
+        };
+        added.map_err(|_| Stop::Unfit("a block is not as its header says"))?;
+    }
+    Ok(())
 }
 
 /// Which rows of a column of a row group are not NULL, as 1 and 0: as the storage has it, or as the CPU reads it.

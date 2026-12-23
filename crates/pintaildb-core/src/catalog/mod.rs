@@ -14,6 +14,7 @@ use pintaildb_common::string_util::similarity_rating;
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
+use pintaildb_gpu::scan::{DOUBLE_ROWS, decimal, double_key};
 use pintaildb_parser::ast::{Expr, MacroFunction, SelectStatement, sql_identifier, sql_quoted_identifier};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
@@ -225,6 +226,8 @@ pub struct PackedColumn {
     pub nulls: bool,
     /// values no block has as they are here, which the vectors of block [`PackedVector::MADE`] are in
     pub made: Vec<i64>,
+    /// of a `DOUBLE` column, whether a value can be -0.0, which its keys do not tell from 0.0
+    pub negative_zero: bool,
 }
 
 /// Where the blocks of a column of a row group are ([`TableSource::column_place`]).
@@ -239,6 +242,9 @@ pub enum ColumnPlace {
 /// Value `row` of a vector of a [`PackedColumn`]: `base + row * delta` and the `bits` bits of it packed from byte
 /// `byte` of block `block` on, lowest bit first; added up in 64 bits, wrapping. If it is `running`, the bits of all rows
 /// of the vector up to `row` are added, as each is the difference to the value before.
+///
+/// Of a `DOUBLE` column, there is one for every [`pintaildb_gpu::scan::DOUBLE_ROWS`] rows, half a vector, and that sum is a
+/// number as `form` says, which is read as its [`pintaildb_gpu::scan::double_key`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PackedVector {
     pub block: usize,
@@ -252,6 +258,32 @@ pub struct PackedVector {
     /// of values stored once for a run of rows: where each run starts. Then what is packed are the runs' values, and the
     /// value of a row is that of its run
     pub runs: Option<PackedRuns>,
+    pub form: PackedForm,
+}
+
+/// What the integers of a [`PackedVector`] are.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum PackedForm {
+    /// the values, or keys of `DOUBLE`s
+    #[default]
+    Values,
+    /// `DOUBLE`s by their bits
+    Bits,
+    /// `DOUBLE`s as ALP has them: times 10^`factor`, then times 10^-`exponent`
+    Decimals {
+        factor: u8,
+        exponent: u8,
+        exceptions: Option<PackedExceptions>,
+    },
+}
+
+/// The rows of a [`PackedVector`] whose value is another than the packed one. From byte `byte` of [`PackedColumn::made`] on, a
+/// word for every 32 rows as [`PackedRuns`] has them, with a bit for each such row; after the words of all
+/// [`pintaildb_gpu::scan::DOUBLE_ROWS`] rows, the keys of those `values` rows.
+#[derive(Debug, Clone, Copy)]
+pub struct PackedExceptions {
+    pub byte: usize,
+    pub values: usize,
 }
 
 /// Which run each row of a vector is in: for every 32 rows, from byte `byte` of [`PackedColumn::made`] on, a word whose
@@ -307,7 +339,27 @@ impl PackedColumn {
                 value = sum;
             }
             let line = at.base.wrapping_add(at.delta.wrapping_mul(row as i64));
-            Some(line.wrapping_add(value as i64))
+            let value = line.wrapping_add(value as i64);
+            match at.form {
+                PackedForm::Values => Some(value),
+                PackedForm::Bits => Some(double_key(f64::from_bits(value as u64))),
+                PackedForm::Decimals {
+                    factor,
+                    exponent,
+                    exceptions,
+                } => {
+                    if let Some(exceptions) = exceptions {
+                        let word = word(exceptions.byte + row / 32 * 8)?;
+                        if word >> (row % 32) & 1 == 1 {
+                            let before =
+                                (word >> 32) as usize + ((word as u32) << (31 - row % 32)).count_ones() as usize;
+                            let at = exceptions.byte / 8 + DOUBLE_ROWS / 32 + before - 1;
+                            return self.made.get(at).copied();
+                        }
+                    }
+                    Some(double_key(decimal(value, factor, exponent)))
+                }
+            }
         };
         (0..rows).map(value).collect()
     }

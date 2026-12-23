@@ -22,6 +22,7 @@ fn main() {
     let q1 = ScanQuery {
         columns: 7,
         lookup: vec![false, false, false, false, false, true, true],
+        doubles: Vec::new(),
         filter: Some(Program(vec![Column(0), Constant(2400), Le])),
         keys: vec![Program(vec![Column(5)]), Program(vec![Column(6)])],
         largest: Vec::new(),
@@ -39,6 +40,7 @@ fn main() {
     let q6 = ScanQuery {
         columns: 4,
         lookup: vec![false; 4],
+        doubles: Vec::new(),
         filter: Some(Program(q6_filter)),
         keys: Vec::new(),
         largest: Vec::new(),

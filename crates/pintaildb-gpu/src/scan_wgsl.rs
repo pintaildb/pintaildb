@@ -10,7 +10,10 @@
 use std::fmt::Write;
 
 use crate::query::{Op, Program};
-use crate::scan::{MAX_SLOTS, Running, ScanQuery, Scramble, Shape, THREADS, VECTOR_ROWS, largest_at};
+use crate::scan::{
+    DOUBLE_ROWS, MAX_EXPONENT, MAX_SLOTS, Running, ScanQuery, Scramble, Shape, THREADS, VECTOR_ROWS, largest_at,
+    powers_of_ten, unpack_doubles,
+};
 
 /// The bindings: the tiles (vector by vector, a tile a column); how many vectors there are, then the rows of each; the
 /// constants; the lookup tables; the partial sums it writes (per workgroup its slots, each as two words), or the table all
@@ -28,7 +31,7 @@ pub const BUFFERS: u32 = 6;
 const ROWS_PER_THREAD: usize = VECTOR_ROWS / THREADS;
 
 const HEAD: &str = "struct Tile { at: u32, buffer: u32, base: u64, delta: u64, bits: u32, first: u32, lookup: u32,
-    running: u32, runs_at: u32, runs_buffer: u32, }
+    form: u32, runs_at: u32, runs_buffer: u32, }
 struct Words { w: array<u32>, }
 @group(0) @binding(0) var<storage, read> tiles: array<Tile>;
 @group(0) @binding(1) var<storage, read> rows: array<u32>;
@@ -97,6 +100,57 @@ fn add(at: u32, x: u64) {
         high = high + select(0u, 1u, old + low < old);
     }
     if (high != 0u) { atomicAdd(&table[at + 1u], high); }
+}
+";
+
+/// As `DOUBLES` of [`crate::scan`].
+const DOUBLES: &str = "fn rounded(exponent: u64, x: u64, more: bool) -> u64 {
+    let rest = x & 0x7FFlu; let q = x >> 11u;
+    return (exponent << 52u) + q + select(0lu, 1lu, rest > 0x400lu || (rest == 0x400lu && (more || (q & 1lu) != 0lu)));
+}
+fn times(a: u64, b: u64) -> u64 {
+    let x = (a << 11u) | (1lu << 63u); let y = (b << 11u) | (1lu << 63u);
+    var high = mulhi(x, y); var low = x * y;
+    var exponent = (a >> 52u) + (b >> 52u) - 1023lu;
+    if ((high >> 63u) == 0lu) { high = (high << 1u) | (low >> 63u); low = low << 1u; exponent = exponent - 1lu; }
+    return rounded(exponent, high, low != 0lu);
+}
+fn zeros_of(x: u64) -> u32 {
+    let high = u32(x >> 32u);
+    if (high != 0u) { return countLeadingZeros(high); }
+    return 32u + countLeadingZeros(u32(x & 0xfffffffflu));
+}
+fn decimal(x: u64, powers: u32) -> u64 {
+    if (x == 0lu) { return 0lu; }
+    let below = (x >> 63u) != 0lu;
+    var size = select(x, 0lu - x, below);
+    let fits = size <= FITTING[powers & 0xFFu];
+    if (fits) { size = size * WHOLE[powers & 0xFFu]; }
+    let zeros = zeros_of(size);
+    var y = rounded(1085lu - u64(zeros), size << zeros, false);
+    if (!fits) { y = times(y, TENS[powers & 0xFFu]); }
+    y = times(y, TENTHS[powers >> 8u]);
+    return select(y, 0lu - y, below);
+}
+fn key_of(bits: u64) -> u64 {
+    let size = (bits << 1u) >> 1u;
+    if (size > 0x7FF0000000000000lu) { return 0x7FF8000000000000lu; }
+    return select(size, 0lu - size, (bits >> 63u) != 0lu);
+}
+fn number(t: Tile, i: u32) -> u64 {
+    if (t.form == 1u) {
+        if (t.runs_buffer != 0u) {
+            let p = t.runs_at >> 2u; let word = buffers[t.runs_buffer].w[p + 2u * (i >> 5u)];
+            if ((word >> (i & 31u) & 1u) != 0u) {
+                let before = buffers[t.runs_buffer].w[p + 2u * (i >> 5u) + 1u];
+                let at = p + 2u * (31u + before + countOneBits(word << (31u - (i & 31u))));
+                return u64(buffers[t.runs_buffer].w[at]) | (u64(buffers[t.runs_buffer].w[at + 1u]) << 32u);
+            }
+        }
+        return decimal(t.base + UNPACK(t, i), t.lookup);
+    }
+    let x = t.base + UNPACK(t, run_of(t, i));
+    return select(x, key_of(x), t.form == 2u);
 }
 ";
 
@@ -214,7 +268,7 @@ pub fn source(query: &ScanQuery, shape: &Shape, buffers: usize, again: bool) -> 
     let mut largest = Vec::new();
     for l in &query.largest {
         let value = expressions(std::slice::from_ref(&l.value))?.remove(0);
-        largest.push((value, expressions(l.valid.as_slice())?.pop(), l.wide));
+        largest.push((value, expressions(l.valid.as_slice())?.pop(), l.size));
     }
 
     let mut s = format!(
@@ -232,6 +286,16 @@ var<workgroup> table: array<atomic<u32>, {}>;",
             )
         }
     );
+    if (0..n).any(|c| query.is_double(c)) {
+        let count = MAX_EXPONENT + 1;
+        for (name, values) in powers_of_ten("lu") {
+            let _ = writeln!(
+                s,
+                "var<private> {name}: array<u64, {count}> = array<u64, {count}>({values});"
+            );
+        }
+        s.push_str(&DOUBLES.replace("UNPACK", unpack_doubles(query, shape)));
+    }
     if shape.hashed.is_some() {
         let _ = write!(
             s,
@@ -282,8 +346,8 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
             for a in 0..sums.len() {
                 let _ = writeln!(s, "    var s{g}_{a} = 0lu;");
             }
-            for (a, (.., wide)) in largest.iter().enumerate() {
-                let _ = writeln!(s, "    var m{g}_{a} = {};", if *wide { "0lu" } else { "0u" });
+            for (a, (.., size)) in largest.iter().enumerate() {
+                let _ = writeln!(s, "    var m{g}_{a} = {};", if size.is_wide() { "0lu" } else { "0u" });
             }
         }
     }
@@ -298,8 +362,13 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
         "    for (var v = group_id.x; v < rows[0]; v = v + group_count.x) {
         let count = rows[v + 1u];\n",
     );
+    let per_vector = query.tiles();
     for c in 0..n {
-        let _ = writeln!(s, "        let t{c} = tiles[v * {n}u + {c}u];");
+        let at = query.tile_of(c);
+        let _ = writeln!(s, "        let t{c} = tiles[v * {per_vector}u + {at}u];");
+        if query.is_double(c) {
+            let _ = writeln!(s, "        let u{c} = tiles[v * {per_vector}u + {}u];", at + 1);
+        }
     }
     let unpacked = |c: usize| {
         let unpack = if shape.wide[c] { "wide" } else { "narrow" };
@@ -352,6 +421,15 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
         s.push_str(&rows);
     }
     for c in 0..n {
+        if query.is_double(c) {
+            let _ = writeln!(
+                s,
+                // a branch, not a choice of tiles: `spirv` counts on all threads in it to read the same one
+                "            var c{c}: u64;
+            if (i < {DOUBLE_ROWS}u) {{ c{c} = number(t{c}, i); }} else {{ c{c} = number(u{c}, i - {DOUBLE_ROWS}u); }}"
+            );
+            continue;
+        }
         let packed = unpacked(c);
         if query.lookup[c] {
             let _ = writeln!(s, "            let c{c} = u64(lookups[t{c}.lookup + u32({packed})]);");
@@ -365,7 +443,7 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
                 "            let d{c} = {0}({packed}); sum{c} = sum{c} + d{c};",
                 word(c)
             );
-            format!("u64(select(d{c}, sum{c}, t{c}.running != 0u))")
+            format!("u64(select(d{c}, sum{c}, t{c}.form != 0u))")
         };
         let delta = if shape.delta[c] {
             format!(" + t{c}.delta * u64(i)")
@@ -393,18 +471,18 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
         };
         let _ = write!(inside, " && key{at} < {dim}lu");
     }
-    for (a, (value, valid, wide)) in largest.iter().enumerate() {
+    for (a, (value, valid, size)) in largest.iter().enumerate() {
         let valid = valid.as_ref().map_or("true".into(), |v| format!("{v} != 0lu"));
-        let (m, end) = match wide {
-            true => (format!("select(0lu, l{a}, has{a})"), "0x3FFFFFFFFFFFFFFFlu"),
-            false => (format!("select(0u, u32(l{a}), has{a})"), "0xFFFFFFFFlu"),
+        let m = match size.is_wide() {
+            true => format!("select(0lu, l{a}, has{a})"),
+            false => format!("select(0u, u32(l{a}), has{a})"),
         };
         // 0 wraps to far outside
         let _ = writeln!(
             s,
             "            let l{a} = {value}; let has{a} = {valid}; let m{a} = {m};"
         );
-        let _ = write!(inside, " && !(has{a} && l{a} - 1lu >= {end})");
+        let _ = write!(inside, " && !(has{a} && l{a} - 1lu >= {}lu)", size.most());
     }
     let first = if refines { " && refine == 0u" } else { "" };
     let _ = writeln!(
@@ -425,8 +503,8 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
             for a in 0..sums.len() {
                 let _ = writeln!(s, "              s{g}_{a} = s{g}_{a} + select(0lu, v{a}, m);");
             }
-            for (a, (.., wide)) in largest.iter().enumerate() {
-                let _ = match wide {
+            for (a, (.., size)) in largest.iter().enumerate() {
+                let _ = match size.is_wide() {
                     true => writeln!(
                         s,
                         "              m{g}_{a} = select(m{g}_{a}, m{a}, m && m{a} > m{g}_{a});"
@@ -469,7 +547,7 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
         if refines {
             // where a row's value has the high word that is the group's largest, its low word counts
             s.push_str("            if (refine != 0u) {\n");
-            for a in (0..largest.len()).filter(|&a| largest[a].2) {
+            for a in (0..largest.len()).filter(|&a| largest[a].2.is_wide()) {
                 let low = largest_at(query, shape.shared, a);
                 let _ = writeln!(
                     s,
@@ -484,9 +562,9 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
         for (a, sum) in sums.iter().enumerate() {
             let _ = writeln!(s, "            add(at + {}u, {sum});", first + 2 * a);
         }
-        for (a, (.., wide)) in largest.iter().enumerate() {
+        for (a, (.., size)) in largest.iter().enumerate() {
             let low = largest_at(query, shape.shared, a);
-            let _ = match wide {
+            let _ = match size.is_wide() {
                 // a batch before this one may have left the low word of a smaller value
                 true => writeln!(
                     s,
@@ -509,9 +587,9 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
             for a in 0..sums.len() {
                 let _ = writeln!(s, "    add({}u, s{g}_{a});", at + 2 * (1 + a));
             }
-            for (a, (.., wide)) in largest.iter().enumerate() {
+            for (a, (.., size)) in largest.iter().enumerate() {
                 let low = at + largest_at(query, false, a);
-                let _ = match wide {
+                let _ = match size.is_wide() {
                     true => writeln!(s, "    atomicMax(&table[{}], u32(m{g}_{a} >> 32u));", low + 1),
                     false => writeln!(s, "    atomicMax(&table[{low}], m{g}_{a});"),
                 };
@@ -521,7 +599,7 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
             s.push_str("    workgroupBarrier();\n");
         }
         for g in 0..groups {
-            for a in (0..largest.len()).filter(|&a| largest[a].2) {
+            for a in (0..largest.len()).filter(|&a| largest[a].2.is_wide()) {
                 let low = 2 * g * per_group + largest_at(query, false, a);
                 let _ = writeln!(
                     s,
@@ -568,7 +646,8 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
 ///
 /// A thread that chooses among buffers has to say so where the threads of a workgroup may choose differently
 /// (`NonUniform`), which makes drivers test each lane's choice. Here they never do: the buffer is a tile's, and the threads
-/// of a workgroup are always at the same vector, whose tiles they all read. naga cannot see that, as the loop over
+/// of a workgroup are always at the same vector, whose tiles they all read (of the two of a `DOUBLE` column, each in a branch
+/// of its own). naga cannot see that, as the loop over
 /// vectors is a variable, so what it says of it is taken out again.
 #[cfg(any(test, not(target_os = "macos")))]
 pub fn spirv(source: &str) -> Result<Vec<u32>, String> {
@@ -635,7 +714,7 @@ fn without_non_uniform(words: &[u32]) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scan::Largest;
+    use crate::scan::{Largest, Size};
 
     /// Every shape of kernel compiles, on any platform: what they compute is `tests/scan.rs`'s.
     #[test]
@@ -663,6 +742,7 @@ mod tests {
                     let query = ScanQuery {
                         columns: 4,
                         lookup: vec![true, false, false, false],
+                        doubles: vec![false, false, false, rich],
                         filter: rich.then(|| Program(filter.clone())),
                         keys: vec![column(0)],
                         sums: vec![Program(vec![
@@ -677,7 +757,7 @@ mod tests {
                         largest: Vec::from_iter(rich.then(|| Largest {
                             value: Program(vec![Column(2), Constant(1), Sub]),
                             valid: Some(column(3)),
-                            wide,
+                            size: if wide { Size::Wide } else { Size::Narrow },
                         })),
                     };
                     let mut shape = Shape::new(4);

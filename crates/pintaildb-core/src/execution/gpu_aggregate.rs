@@ -25,6 +25,7 @@ use pintaildb_common::vector::{DataChunk, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_gpu::device::{Gpu, Region};
 use pintaildb_gpu::query::{self as gpu, Aggregate as GpuAggregate, Column, Op, Program, Query, Source, Type};
+use pintaildb_gpu::scan::{double_key, double_of_key};
 
 use super::expression_executor::execute;
 use super::physical::{LocalSinkState, PhysicalOperator, SourceState};
@@ -108,16 +109,18 @@ pub(super) fn scale(ty: &LogicalType) -> u32 {
 }
 
 /// Whether the GPU can read a column of `ty` as 64-bit integers that compare as its values do: dates as their days, times
-/// as what they count, an `ENUM` as the place of its value and a `BOOLEAN` as 0 or 1.
+/// as what they count, an `ENUM` as the place of its value, a `BOOLEAN` as 0 or 1 and a `DOUBLE` as its [`double_key`].
 pub(super) fn readable(ty: &LogicalType) -> bool {
     use LogicalTypeId::{
-        Boolean, Date, Enum, Time, Timestamp, TimestampMs, TimestampNs, TimestampSec, TimestampTz, TimestampTzNs,
+        Boolean, Date, Double, Enum, Time, Timestamp, TimestampMs, TimestampNs, TimestampSec, TimestampTz,
+        TimestampTzNs,
     };
     magnitude(ty).is_some()
         || matches!(
             ty.id(),
             Boolean
                 | Date
+                | Double
                 | Enum
                 | Time
                 | Timestamp
@@ -133,6 +136,7 @@ pub(super) fn readable(ty: &LogicalType) -> bool {
 pub(super) fn integer_of(value: &Value) -> Option<i64> {
     match value.data() {
         ValueData::Bool(value) => Some((*value).into()),
+        ValueData::Double(value) => Some(double_key(*value)),
         _ => i64::try_from(value.as_i128()?).ok(),
     }
 }
@@ -442,6 +446,13 @@ macro_rules! add_keys {
 
 /// The `count` values of `format` into `out` as 64-bit integers.
 pub(super) fn copy_i64s(format: &pintaildb_common::vector::UnifiedFormat, count: usize, out: &mut [i64]) -> Result<()> {
+    if format.physical_type() == PhysicalType::Double {
+        let data = format.data::<f64>();
+        for (i, out) in out.iter_mut().enumerate().take(count) {
+            *out = double_key(data[format.sel.get(i)]);
+        }
+        return Ok(());
+    }
     copy_values!(format, count, out,
         Bool => bool, UInt8 => u8, Int8 => i8, UInt16 => u16, Int16 => i16, UInt32 => u32, Int32 => i32, Int64 => i64);
     Ok(())
@@ -735,7 +746,7 @@ impl PhysicalGpuAggregate {
     }
 }
 
-/// A vector of `ty` with the integer `value` gives for each of `count` rows.
+/// A vector of `ty` with the integer `value` gives for each of `count` rows, which of a `DOUBLE` is its [`double_key`].
 pub(super) fn vector_of(ty: &LogicalType, count: usize, value: impl Fn(usize) -> Option<i128>) -> Result<Vector> {
     let mut vector = Vector::new(ty.clone(), count.max(1));
     let mut nulls = Vec::new();
@@ -754,6 +765,14 @@ pub(super) fn vector_of(ty: &LogicalType, count: usize, value: impl Fn(usize) ->
                     for (row, out) in vector.data_mut::<bool>()[..count].iter_mut().enumerate() {
                         match value(row) {
                             Some(value) => *out = value != 0,
+                            None => nulls.push(row),
+                        }
+                    }
+                }
+                PhysicalType::Double => {
+                    for (row, out) in vector.data_mut::<f64>()[..count].iter_mut().enumerate() {
+                        match value(row) {
+                            Some(value) => *out = double_of_key(value as i64),
                             None => nulls.push(row),
                         }
                     }

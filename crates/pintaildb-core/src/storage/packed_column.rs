@@ -6,15 +6,16 @@ use std::sync::Arc;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::vector::{DataChunk, Vector};
 use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
+use pintaildb_gpu::scan::{DOUBLE_ROWS, double_key};
 
 use super::buffer_manager::BufferManager;
 use super::compression::{
-    COMPRESSION_BITPACKING, COMPRESSION_CONSTANT, COMPRESSION_DICT_FSST, COMPRESSION_EMPTY, COMPRESSION_RLE,
-    COMPRESSION_ROARING, COMPRESSION_UNCOMPRESSED, ValidityBits, ValidityRows, dict_fsst_codes, packed_vectors,
-    rle_runs, scan_roaring, uncompressed_values, validity_words,
+    ALP_VECTOR_SIZE, AlpDoubles, COMPRESSION_ALP, COMPRESSION_BITPACKING, COMPRESSION_CONSTANT, COMPRESSION_DICT_FSST,
+    COMPRESSION_EMPTY, COMPRESSION_RLE, COMPRESSION_ROARING, COMPRESSION_UNCOMPRESSED, ValidityBits, ValidityRows,
+    alp_doubles, dict_fsst_codes, packed_vectors, rle_runs, scan_roaring, uncompressed_values, validity_words,
 };
 use super::table_data::{DataPointer, PersistentColumn, scan_validity_column, segment};
-use crate::catalog::{PackedColumn, PackedRuns, PackedVector};
+use crate::catalog::{PackedColumn, PackedExceptions, PackedForm, PackedRuns, PackedVector};
 
 /// The width of integers of `physical` in bytes, and whether they have a sign; `None` for other types, and for those
 /// whose values do not fit 64 bits with a sign.
@@ -44,10 +45,10 @@ fn bound(bytes: &[u8; 16], width: usize, signed: bool) -> i64 {
     }
 }
 
-/// Whether each segment but the last ends where a vector does.
-fn in_vectors(column: &PersistentColumn) -> bool {
+/// Whether each segment but the last ends where a vector of `rows` rows does.
+fn in_vectors(column: &PersistentColumn, rows: usize) -> bool {
     let last = column.pointers.len().saturating_sub(1);
-    let whole = |(at, p): (usize, &DataPointer)| at == last || p.tuple_count.is_multiple_of(STANDARD_VECTOR_SIZE);
+    let whole = |(at, p): (usize, &DataPointer)| at == last || p.tuple_count.is_multiple_of(rows);
     column.pointers.iter().enumerate().all(whole)
 }
 
@@ -65,7 +66,7 @@ pub(super) fn packed_validity(buffer: &BufferManager, column: &PersistentColumn)
             ..PackedVector::default()
         })
     };
-    if !in_vectors(validity) {
+    if !in_vectors(validity, STANDARD_VECTOR_SIZE) {
         let rows = validity.pointers.iter().map(|p| p.tuple_count).sum();
         let mut made = ValidityBits::default();
         made.grow(rows, true);
@@ -126,12 +127,15 @@ pub(super) fn packed_column(
     max_entries: usize,
 ) -> Result<Option<PackedColumn>> {
     let physical = ty.physical_type();
+    if physical == PhysicalType::Double {
+        return packed_doubles(buffer, column);
+    }
     let strings = ty.id() == LogicalTypeId::Varchar;
     let integer = integer(physical);
     let Some(validity) = column.validity.as_deref() else {
         return Ok(None);
     };
-    if (!strings && integer.is_none()) || !in_vectors(column) {
+    if (!strings && integer.is_none()) || !in_vectors(column, STANDARD_VECTOR_SIZE) {
         return Ok(None);
     }
     // strings: the dictionaries have the NULLs (the validity is empty), or all are NULL
@@ -289,7 +293,164 @@ pub(super) fn packed_column(
     Ok(Some(packed))
 }
 
+// a vector of the storage's is one of the kernel's
+const _: () = assert!(ALP_VECTOR_SIZE == DOUBLE_ROWS && STANDARD_VECTOR_SIZE == 2 * DOUBLE_ROWS);
+
+/// [`packed_column`] of a `DOUBLE` column.
+fn packed_doubles(buffer: &BufferManager, column: &PersistentColumn) -> Result<Option<PackedColumn>> {
+    let Some(validity) = column.validity.as_deref() else {
+        return Ok(None);
+    };
+    if !in_vectors(column, DOUBLE_ROWS) {
+        return Ok(None);
+    }
+    let read = |bytes: &[u8]| f64::from_le_bytes(bytes.try_into().expect("8 bytes"));
+    let negative_zero = |value: f64| value == 0.0 && value.is_sign_negative();
+    let mut packed = PackedColumn {
+        nulls: column
+            .pointers
+            .iter()
+            .chain(&validity.pointers)
+            .any(|p| p.statistics.has_null),
+        ..PackedColumn::default()
+    };
+    for pointer in &column.pointers {
+        let vectors = pointer.tuple_count.div_ceil(DOUBLE_ROWS);
+        match pointer.compression {
+            COMPRESSION_CONSTANT => {
+                let value = match &pointer.statistics.min {
+                    Some(value) => read(&value[..8]),
+                    // no row has a value
+                    None if !pointer.statistics.has_no_null => 0.0,
+                    None => return Ok(None),
+                };
+                packed.negative_zero |= negative_zero(value);
+                let vector = PackedVector {
+                    base: double_key(value),
+                    ..PackedVector::default()
+                };
+                packed.vectors.extend(std::iter::repeat_n(vector, vectors));
+            }
+            COMPRESSION_UNCOMPRESSED => {
+                let data = segment(buffer, pointer)?;
+                let stored = data.get(pointer.offset..).unwrap_or_default();
+                let values = uncompressed_values(stored, pointer.tuple_count, 8)?;
+                packed.negative_zero |= values.chunks_exact(8).any(|value| negative_zero(read(value)));
+                let block = packed.hold(data);
+                packed.vectors.extend((0..vectors).map(|v| PackedVector {
+                    block,
+                    byte: pointer.offset + v * DOUBLE_ROWS * 8,
+                    bits: 64,
+                    form: PackedForm::Bits,
+                    ..PackedVector::default()
+                }));
+            }
+            COMPRESSION_RLE => {
+                let data = segment(buffer, pointer)?;
+                let stored = data.get(pointer.offset..).unwrap_or_default();
+                let Some((values, words)) = rle_runs(stored, pointer.tuple_count, 8)? else {
+                    return Ok(None);
+                };
+                let runs = (values.len() / 8) as u32;
+                let starts = packed.made.len() * 8;
+                packed.made.extend(words);
+                // few, as there is one a run
+                let byte = packed.made.len() * 8;
+                for value in stored[values].chunks_exact(8).map(read) {
+                    packed.negative_zero |= negative_zero(value);
+                    packed.made.push(double_key(value));
+                }
+                packed.vectors.extend((0..vectors).map(|v| PackedVector {
+                    block: PackedVector::MADE,
+                    byte,
+                    bits: 64,
+                    runs: Some(PackedRuns {
+                        byte: starts + v * DOUBLE_ROWS / 32 * 8,
+                        values: runs,
+                    }),
+                    ..PackedVector::default()
+                }));
+            }
+            COMPRESSION_ALP => {
+                let data = segment(buffer, pointer)?;
+                let stored = data.get(pointer.offset..).unwrap_or_default();
+                let found = alp_doubles(stored, pointer.tuple_count)?;
+                let block = packed.blocks.len();
+                for (v, vector) in found.into_iter().enumerate() {
+                    let vector = match vector {
+                        AlpDoubles::Bits(byte) => {
+                            let rows = DOUBLE_ROWS.min(pointer.tuple_count - v * DOUBLE_ROWS);
+                            let mut values = stored[byte..byte + rows * 8].chunks_exact(8);
+                            packed.negative_zero |= values.any(|value| negative_zero(read(value)));
+                            PackedVector {
+                                block,
+                                byte: pointer.offset + byte,
+                                bits: 64,
+                                form: PackedForm::Bits,
+                                ..PackedVector::default()
+                            }
+                        }
+                        AlpDoubles::Decimals {
+                            byte,
+                            bits,
+                            frame,
+                            factor,
+                            exponent,
+                            exceptions,
+                        } => {
+                            packed.negative_zero |= exceptions.iter().any(|&(_, value)| negative_zero(value));
+                            PackedVector {
+                                block,
+                                byte: pointer.offset + byte,
+                                bits: bits as u32,
+                                base: frame as i64,
+                                form: PackedForm::Decimals {
+                                    factor,
+                                    exponent,
+                                    exceptions: packed.exceptions(exceptions),
+                                },
+                                ..PackedVector::default()
+                            }
+                        }
+                    };
+                    packed.vectors.push(vector);
+                }
+                packed.hold(data);
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(packed))
+}
+
 impl PackedColumn {
+    /// Keeps the values of `rows` that the packed ones are not. If a row is there twice, the last counts, as for a scan.
+    fn exceptions(&mut self, mut rows: Vec<(usize, f64)>) -> Option<PackedExceptions> {
+        if rows.is_empty() {
+            return None;
+        }
+        rows.reverse();
+        rows.sort_by_key(|&(row, _)| row);
+        rows.dedup_by_key(|&mut (row, _)| row);
+        let byte = self.made.len() * 8;
+        let mut words = [0i64; DOUBLE_ROWS / 32];
+        for &(row, _) in &rows {
+            words[row / 32] |= 1 << (row % 32);
+        }
+        let mut before = 0;
+        for word in &mut words {
+            let marked = i64::from(word.count_ones());
+            *word |= before << 32;
+            before += marked;
+        }
+        self.made.extend(words);
+        self.made.extend(rows.iter().map(|&(_, value)| double_key(value)));
+        Some(PackedExceptions {
+            byte,
+            values: rows.len(),
+        })
+    }
+
     /// Keeps `block`, and gives its place.
     fn hold(&mut self, block: Arc<Vec<u8>>) -> usize {
         self.blocks.push(block);

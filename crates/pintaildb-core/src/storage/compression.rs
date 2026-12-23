@@ -2955,6 +2955,9 @@ pub(crate) const ALP_VECTOR_SIZE: usize = 1024;
 pub(crate) const ALP_VECTOR_BYTES: usize = ALP_VECTOR_SIZE * 8;
 /// `AlpConstants::MAX_BIT_WIDTH`: the encoded values are 64 bits wide.
 const ALP_MAX_BIT_WIDTH: usize = 64;
+/// What is reported of a damaged vector.
+const ALP_CODEC: &str = "ALP";
+const ALP_VECTOR: &str = "ALP vector";
 
 /// The table at the end of an ALP or ALPRD segment: where each vector starts, last vector first.
 /// Yields the bytes of each vector. `codec` names it in what's reported, as the C++ baseline does.
@@ -3230,6 +3233,102 @@ impl AlpFloat for f32 {
     }
 }
 
+/// What a vector of an ALP segment starts with, unless its values are stored as they are.
+struct AlpHeader {
+    exponent: u8,
+    factor: u8,
+    exceptions: usize,
+    frame: u64,
+    bit_width: usize,
+}
+
+/// Takes the header off a vector of `rows` rows; `None` where its values, as they are, are what follows.
+#[inline]
+fn alp_header<F: AlpFloat>(vector: &mut &[u8], rows: usize) -> Result<Option<AlpHeader>> {
+    const UNCOMPRESSED_MODE: u8 = 255;
+    let exponent = advance(vector, 1, ALP_VECTOR)?[0];
+    if exponent == UNCOMPRESSED_MODE {
+        return Ok(None);
+    }
+    if exponent > F::MAX_EXPONENT {
+        return Err(alp_corrupt(
+            ALP_CODEC,
+            &format!("exponent {exponent} exceeds the maximum {}", F::MAX_EXPONENT),
+        ));
+    }
+    let factor = advance(vector, 1, ALP_VECTOR)?[0];
+    let exceptions = u16::from_le_bytes(advance(vector, 2, ALP_VECTOR)?.try_into().expect("2 bytes"));
+    if usize::from(exceptions) > rows {
+        return Err(alp_corrupt(
+            ALP_CODEC,
+            &format!("exception count {exceptions} exceeds vector size {rows}"),
+        ));
+    }
+    if factor > exponent {
+        return Err(alp_corrupt(
+            ALP_CODEC,
+            &format!("factor {factor} exceeds exponent {exponent}"),
+        ));
+    }
+    let frame = u64::from_le_bytes(advance(vector, 8, ALP_VECTOR)?.try_into().expect("8 bytes"));
+    let bit_width = usize::from(advance(vector, 1, ALP_VECTOR)?[0]);
+    if bit_width > ALP_MAX_BIT_WIDTH {
+        return Err(alp_corrupt(
+            ALP_CODEC,
+            &format!("bit width {bit_width} exceeds {ALP_MAX_BIT_WIDTH}"),
+        ));
+    }
+    Ok(Some(AlpHeader {
+        exponent,
+        factor,
+        exceptions: exceptions.into(),
+        frame,
+        bit_width,
+    }))
+}
+
+/// Where the `DOUBLE`s of a vector of an ALP segment are.
+pub(crate) enum AlpDoubles {
+    /// as they are, from this byte of the segment on
+    Bits(usize),
+    Decimals {
+        /// where the packed integers start
+        byte: usize,
+        bits: usize,
+        frame: u64,
+        factor: u8,
+        exponent: u8,
+        /// rows with another value, and that
+        exceptions: Vec<(usize, f64)>,
+    },
+}
+
+/// Where the values of each vector of [`ALP_VECTOR_SIZE`] rows of an ALP segment of `count` `DOUBLE`s are, checked to be in the
+/// segment.
+pub(crate) fn alp_doubles(segment: &[u8], count: usize) -> Result<Vec<AlpDoubles>> {
+    let vectors = alp_vector_ranges(segment, count)?.into_iter().map(|(rows, range)| {
+        let mut vector = &segment[range.clone()];
+        let at = |rest: &[u8]| range.end - rest.len();
+        let Some(header) = alp_header::<f64>(&mut vector, rows)? else {
+            let byte = at(vector);
+            advance(&mut vector, rows * 8, ALP_VECTOR)?;
+            return Ok(AlpDoubles::Bits(byte));
+        };
+        let byte = at(vector);
+        advance(&mut vector, packed_size(rows, header.bit_width), ALP_VECTOR)?;
+        let (values, positions) = alp_exceptions(&mut vector, header.exceptions, 8, rows, ALP_CODEC, ALP_VECTOR)?;
+        Ok(AlpDoubles::Decimals {
+            byte,
+            bits: header.bit_width,
+            frame: header.frame,
+            factor: header.factor,
+            exponent: header.exponent,
+            exceptions: positions.zip(values.chunks_exact(8).map(f64::from_le)).collect(),
+        })
+    });
+    vectors.collect()
+}
+
 /// One vector of an ALP segment (`AlpScanState::LoadVector`, `AlpDecompression::Decompress`): its values into `out`,
 /// which has room for exactly its rows. The integers are unpacked first, frame added, into `encoded` (8 bytes each,
 /// [`ALP_VECTOR_BYTES`] in all), and then turned into floats in a loop of nothing else.
@@ -3251,54 +3350,29 @@ fn decode_alp_vector_runs<F: AlpFloat>(
     encoded: &mut [u8],
     runs: bool,
 ) -> Result<()> {
-    const UNCOMPRESSED_MODE: u8 = 255;
-    const CODEC: &str = "ALP";
-    const VECTOR: &str = "ALP vector";
     if out.len() != rows || rows > ALP_VECTOR_SIZE || encoded.len() < rows * 8 {
-        return Err(alp_corrupt(CODEC, &format!("vector of {rows} rows")));
+        return Err(alp_corrupt(ALP_CODEC, &format!("vector of {rows} rows")));
     }
     let width = F::WIDTH;
-    let exponent = advance(&mut vector, 1, VECTOR)?[0];
-    if exponent == UNCOMPRESSED_MODE {
-        let values = advance(&mut vector, rows * width, VECTOR)?;
+    let Some(header) = alp_header::<F>(&mut vector, rows)? else {
+        let values = advance(&mut vector, rows * width, ALP_VECTOR)?;
         for (value, bytes) in out.iter_mut().zip(values.chunks_exact(width)) {
             *value = F::from_le(bytes);
         }
         return Ok(());
-    }
-    if exponent > F::MAX_EXPONENT {
-        return Err(alp_corrupt(
-            CODEC,
-            &format!("exponent {exponent} exceeds the maximum {}", F::MAX_EXPONENT),
-        ));
-    }
-    let factor = advance(&mut vector, 1, VECTOR)?[0];
-    let exceptions = u16::from_le_bytes(advance(&mut vector, 2, VECTOR)?.try_into().expect("2 bytes"));
-    if usize::from(exceptions) > rows {
-        return Err(alp_corrupt(
-            CODEC,
-            &format!("exception count {exceptions} exceeds vector size {rows}"),
-        ));
-    }
-    if factor > exponent {
-        return Err(alp_corrupt(
-            CODEC,
-            &format!("factor {factor} exceeds exponent {exponent}"),
-        ));
-    }
-    let frame = u64::from_le_bytes(advance(&mut vector, 8, VECTOR)?.try_into().expect("8 bytes"));
-    let bit_width = usize::from(advance(&mut vector, 1, VECTOR)?[0]);
-    if bit_width > ALP_MAX_BIT_WIDTH {
-        return Err(alp_corrupt(
-            CODEC,
-            &format!("bit width {bit_width} exceeds {ALP_MAX_BIT_WIDTH}"),
-        ));
-    }
+    };
+    let AlpHeader {
+        exponent,
+        factor,
+        exceptions,
+        frame,
+        bit_width,
+    } = header;
     // the packed integers and what follows them in the vector: the runs of 32 with room to read past them are
     // unpacked with the frame added in one pass, where they go
     let after = vector;
-    let packed = advance(&mut vector, packed_size(rows, bit_width), VECTOR)?;
-    let (values, positions) = alp_exceptions(&mut vector, usize::from(exceptions), width, rows, CODEC, VECTOR)?;
+    let packed = advance(&mut vector, packed_size(rows, bit_width), ALP_VECTOR)?;
+    let (values, positions) = alp_exceptions(&mut vector, exceptions, width, rows, ALP_CODEC, ALP_VECTOR)?;
 
     let encoded = &mut encoded[..rows * 8];
     let direct = if runs {

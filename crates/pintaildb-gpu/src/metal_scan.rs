@@ -115,9 +115,10 @@ impl Pending<'_> {
         let mut sums = vec![0i128; self.slots];
         for partial in out[..2 * self.slots * self.threadgroups].chunks_exact((2 * self.slots).max(1)) {
             for (at, (sum, words)) in sums.iter_mut().zip(partial.chunks_exact(2)).enumerate() {
-                let value = i128::from((u64::from(words[0]) | u64::from(words[1]) << 32) as i64);
                 // the last slot is of the rows that passed, and is added up as the first of a group is
-                *sum = self.query.combine(at % self.query.per_group(), *sum, value);
+                let slot = at % self.query.per_group();
+                let value = u64::from(words[0]) | u64::from(words[1]) << 32;
+                *sum = self.query.combine(slot, *sum, self.query.value_of(slot, value));
             }
         }
         Ok((sums, self.commands.GPUEndTime() - self.commands.GPUStartTime()))
@@ -316,7 +317,7 @@ impl Scanner {
             return Err("a table of other groups".into());
         }
         let vectors = batch.rows.len();
-        if vectors == 0 || batch.columns() != query.columns || batch.tiles.len() != vectors * query.columns {
+        if vectors == 0 || !batch.is_of(query) {
             return Err(format!("{vectors} vectors with {} tiles", batch.tiles.len()));
         }
         shape.add(&batch.shape);
@@ -430,17 +431,17 @@ fn passes(query: &ScanQuery, shape: &Shape, batch: &Batch, bytes: usize) -> usiz
         _ => None,
     });
     let spread = match (columns.next(), columns.next()) {
-        (Some(c), None) if !query.lookup[c] => {
+        (Some(c), None) if !query.lookup[c] && !query.is_double(c) => {
             let of_vector = |tile: &Tile| {
                 // differences to the value before are small, or the storage would not have kept those
-                let span = if tile.running != 0 {
+                let span = if tile.form != 0 {
                     0.0
                 } else {
                     (f64::from(tile.bits)).exp2()
                 };
                 (span / dim as f64).min(1.0)
             };
-            let tiles = batch.tiles[c..].iter().step_by(query.columns);
+            let tiles = batch.tiles[query.tile_of(c)..].iter().step_by(query.tiles());
             tiles.map(of_vector).sum::<f64>() / batch.rows.len() as f64
         }
         _ => 1.0,

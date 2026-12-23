@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::metal::Shared;
 #[cfg(target_os = "macos")]
 use crate::metal_scan::Held;
-use crate::scan::{ScanQuery, Scramble, Shape, Tile, VECTOR_ROWS, largest_word};
+use crate::scan::{DOUBLE_ROWS, Form, MAX_EXPONENT, ScanQuery, Scramble, Shape, Tile, VECTOR_ROWS, largest_word};
 #[cfg(not(target_os = "macos"))]
 use crate::vulkan::Shared;
 #[cfg(not(target_os = "macos"))]
@@ -24,12 +24,14 @@ pub struct Place {
     pub(crate) bytes: usize,
 }
 
-/// Rows for one run of the kernel: per vector its rows, then a tile for each column.
+/// Rows for one run of the kernel: per vector its rows, then a tile for each column, and two for one of `DOUBLE`s.
 #[derive(Default)]
 pub struct Batch {
     pub(crate) rows: Vec<u32>,
     pub(crate) tiles: Vec<Tile>,
     pub(crate) tables: Vec<u32>,
+    /// per tile of a vector, its column, and which of two it is where that has two
+    slots: Vec<(usize, Option<usize>)>,
     /// what its tiles need of the kernel
     pub(crate) shape: Shape,
     /// the blocks its tiles point into, which nobody can write or free meanwhile
@@ -39,15 +41,42 @@ pub struct Batch {
 }
 
 impl Batch {
+    /// For a query of so many columns, none of `DOUBLE`s.
     pub fn new(columns: usize) -> Self {
         Self {
+            slots: (0..columns).map(|c| (c, None)).collect(),
             shape: Shape::new(columns),
             ..Self::default()
         }
     }
 
-    pub(crate) fn columns(&self) -> usize {
-        self.shape.wide.len()
+    pub fn of(query: &ScanQuery) -> Self {
+        let slots = |c| match query.is_double(c) {
+            true => vec![(c, Some(0)), (c, Some(1))],
+            false => vec![(c, None)],
+        };
+        Self {
+            slots: (0..query.columns).flat_map(slots).collect(),
+            ..Self::new(query.columns)
+        }
+    }
+
+    /// Whether it has all the tiles of vectors of `query`.
+    pub(crate) fn is_of(&self, query: &ScanQuery) -> bool {
+        let doubles = self.slots.iter().filter(|(_, half)| *half == Some(0)).map(|(c, _)| *c);
+        self.shape.wide.len() == query.columns
+            && doubles.eq((0..query.columns).filter(|&c| query.is_double(c)))
+            && self.tiles.len() == self.rows.len() * self.slots.len()
+    }
+
+    /// The column of the vector's next tile, which of its two tiles that is if it is of `DOUBLE`s, and the rows it has.
+    fn next(&self) -> Result<(usize, Option<usize>, usize)> {
+        let rows = *self.rows.last().ok_or("a tile before any vector")? as usize;
+        let before = (self.rows.len() - 1) * self.slots.len();
+        let slot = self.tiles.len().checked_sub(before).and_then(|at| self.slots.get(at));
+        let &(column, half) = slot.ok_or_else(|| format!("a tile after {} of a vector", self.slots.len()))?;
+        let rows = half.map_or(rows, |half| rows.saturating_sub(half * DOUBLE_ROWS).min(DOUBLE_ROWS));
+        Ok((column, half, rows))
     }
 
     /// How many vectors it has.
@@ -57,7 +86,7 @@ impl Batch {
 
     /// Starts a vector of `rows` rows, whose tiles (one a column, in order) come next.
     pub fn vector(&mut self, rows: usize) -> Result<()> {
-        if rows == 0 || rows > VECTOR_ROWS || self.tiles.len() != self.rows.len() * self.columns() {
+        if rows == 0 || rows > VECTOR_ROWS || self.tiles.len() != self.rows.len() * self.slots.len() {
             return Err(format!("a vector of {rows} rows after {} tiles", self.tiles.len()));
         }
         self.rows.push(rows as u32);
@@ -66,7 +95,8 @@ impl Batch {
 
     /// The next column of the vector: `bits` bits a value, packed one after another from byte `byte` of `place` (none
     /// for no bits), to which `base` and `delta` times the row are added; if they are `running`, each is the difference to
-    /// the value before and they are added up first; of a lookup, codes of the table at `table`.
+    /// the value before and they are added up first; of a lookup, codes of the table at `table`. Of `DOUBLE`s, [`Form::Keys`] of
+    /// half of the vector.
     #[allow(clippy::too_many_arguments, reason = "the parts of a tile")]
     pub fn tile(
         &mut self,
@@ -78,14 +108,9 @@ impl Batch {
         running: bool,
         table: u32,
     ) -> Result<()> {
-        let columns = self.columns();
-        let column = self.tiles.len() % columns;
-        let rows = *self.rows.last().ok_or("a tile before any vector")? as usize;
-        if self.tiles.len() >= self.rows.len() * columns || bits > 64 {
-            return Err(format!(
-                "a tile of {bits} bits after {} of {columns} columns",
-                self.tiles.len()
-            ));
+        let (column, half, rows) = self.next()?;
+        if bits > 64 || (half.is_some() && (delta != 0 || running)) {
+            return Err(format!("a tile of {bits} bits"));
         }
         // the kernel reads whole words: from the one the first byte is in, to the one the last bit is in
         let (address, first) = match place {
@@ -109,7 +134,7 @@ impl Batch {
             bits,
             first,
             table,
-            running: u32::from(running),
+            form: u32::from(running),
             runs: 0,
         });
         Ok(())
@@ -126,7 +151,7 @@ impl Batch {
         values: u32,
         (runs, runs_byte): (Place, usize),
     ) -> Result<()> {
-        let rows = *self.rows.last().ok_or("a tile before any vector")? as usize;
+        let (column, half, rows) = self.next()?;
         let end = byte + (values as usize * bits as usize).div_ceil(8);
         if values == 0 || bits == 0 || end > place.bytes {
             return Err(format!("{values} values of runs to byte {end} of {}", place.bytes));
@@ -135,7 +160,6 @@ impl Batch {
         if end > runs.bytes || !runs_byte.is_multiple_of(8) {
             return Err(format!("runs to byte {end} of {}", runs.bytes));
         }
-        let column = self.tiles.len() % self.columns();
         self.tile(None, 0, 0, 0, 0, false, values - 1)?;
         let tile = self.tiles.last_mut().ok_or("no tile")?;
         let address = place.address + byte as u64;
@@ -143,7 +167,48 @@ impl Batch {
         tile.bits = bits;
         tile.runs = runs.address + runs_byte as u64;
         self.shape.add_tile(column, bits, 0, false);
-        self.shape.runs[column] = true;
+        // a kernel looks for them in every tile of `DOUBLE`s
+        self.shape.runs[column] |= half.is_none();
+        Ok(())
+    }
+
+    /// The next tile of a column of `DOUBLE`s, as [`Self::tile`], stored in `form`. `exceptions` of [`Form::Decimals`] are the
+    /// rows whose value is another than the packed one: from that byte of that place on, 8 bytes for every 32 of
+    /// [`DOUBLE_ROWS`] rows, a bit for each such row, then as 32 bits how many come before them; then so many values, as
+    /// [`crate::scan::double_key`] gives them.
+    pub fn double(
+        &mut self,
+        (place, byte): (Option<Place>, usize),
+        bits: u32,
+        base: i64,
+        form: Form,
+        exceptions: Option<(Place, usize, usize)>,
+    ) -> Result<()> {
+        if self.next()?.1.is_none() {
+            return Err("numbers in a column of integers".into());
+        }
+        let mut powers = 0;
+        if let Form::Decimals { factor, exponent } = form {
+            if factor.max(exponent) > MAX_EXPONENT {
+                return Err(format!("10^{factor} and 10^-{exponent}"));
+            }
+            powers = u32::from(factor) | u32::from(exponent) << 8;
+        } else if exceptions.is_some() {
+            return Err("exceptions of no decimals".into());
+        }
+        let runs = match exceptions {
+            None => 0,
+            Some((place, byte, count)) => {
+                let end = byte + DOUBLE_ROWS / 32 * 8 + count * 8;
+                if end > place.bytes || !byte.is_multiple_of(8) {
+                    return Err(format!("exceptions to byte {end} of {}", place.bytes));
+                }
+                place.address + byte as u64
+            }
+        };
+        self.tile(place, byte, bits, base, 0, false, powers)?;
+        let tile = self.tiles.last_mut().ok_or("no tile")?;
+        (tile.form, tile.runs) = (form.number(), runs);
         Ok(())
     }
 

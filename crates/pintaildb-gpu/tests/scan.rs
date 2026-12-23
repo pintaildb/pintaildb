@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use pintaildb_gpu::device::Gpu;
 use pintaildb_gpu::query::{Op, Program};
-use pintaildb_gpu::scan::{COUNTS, Largest, ScanQuery, Scramble, Shape, VECTOR_ROWS};
+use pintaildb_gpu::scan::{
+    COUNTS, DOUBLE_ROWS, Form, Largest, MAX_EXPONENT, ScanQuery, Scramble, Shape, Size, VECTOR_ROWS, decimal,
+    double_key,
+};
 use pintaildb_gpu::scanner::{Batch, GroupTable};
 
 /// On Linux, has storage blocks where the GPU can read them, as in the shell.
@@ -52,8 +55,8 @@ fn reference(query: &ScanQuery, dims: &[u64], rows: &[Vec<i64>]) -> Vec<i128> {
             group = group.zip(k).map(|(g, k)| g * dim as usize + k);
         }
         let Some(group) = group else { continue };
-        let of = |l: &Largest| (l.valid.as_ref().is_none_or(|v| v.eval(row) != 0)).then(|| l.value.eval(row));
-        let outside = |l: &Largest| of(l).is_some_and(|v| !(1..if l.wide { 1 << 62 } else { 1 << 32 }).contains(&v));
+        let of = |l: &Largest| (l.valid.as_ref().is_none_or(|v| v.eval(row) != 0)).then(|| l.value.eval(row) as u64);
+        let outside = |l: &Largest| of(l).is_some_and(|v| !(1..=l.size.most()).contains(&v));
         if query.largest.iter().any(outside) {
             continue;
         }
@@ -96,6 +99,7 @@ fn generated_kernels_give_the_cpus_sums() {
         let query = ScanQuery {
             columns: 4,
             lookup: vec![true, false, false, false],
+            doubles: Vec::new(),
             filter: (bits % 2 == 0)
                 .then(|| Program(vec![Column(3), Constant(5), Ge, Column(2), Constant(3000), Lt, And])),
             keys: dims.iter().map(|_| Program(vec![Column(0)])).collect(),
@@ -232,6 +236,7 @@ fn runs_give_each_row_the_value_of_its_run() {
             let query = ScanQuery {
                 columns: 3,
                 lookup: vec![false; 3],
+                doubles: Vec::new(),
                 filter: Some(Program(vec![Column(1), Constant(200), Lt])),
                 keys: vec![Program(vec![Column(2)])],
                 sums: vec![Program(vec![Column(0)]), Program(vec![Column(0), Column(1), Mul])],
@@ -349,9 +354,11 @@ fn largest_values_match_the_cpus() {
                 ("too far", _) => (1 << 62) + highest / 2,
                 _ => highest,
             };
+            let size = if wide { Size::Wide } else { Size::Narrow };
             let query = ScanQuery {
                 columns: 3,
                 lookup: vec![false; 3],
+                doubles: Vec::new(),
                 filter: Some(Program(vec![Column(0), Constant(5), Ge])),
                 keys: vec![Program(vec![Column(1)])],
                 sums: vec![Program(vec![Column(0)])],
@@ -359,13 +366,13 @@ fn largest_values_match_the_cpus() {
                     Largest {
                         value: Program(vec![Column(0)]),
                         valid: None,
-                        wide,
+                        size,
                     },
                     // the smallest of column 0, and only of the rows that have one
                     Largest {
                         value: Program(vec![Constant(below as i64), Column(0), Sub, Constant(1), Add]),
                         valid: Some(Program(vec![Column(2)])),
-                        wide,
+                        size,
                     },
                 ],
             };
@@ -402,6 +409,195 @@ fn largest_values_match_the_cpus() {
     }
 }
 
+/// Numbers as the storage has them, in every form: what the kernel makes of them in integers is the CPU's `DOUBLE` to the last
+/// bit, and orders them as the CPU does.
+#[test]
+fn doubles_are_the_cpus() {
+    let Some(gpu) = Gpu::get() else { return };
+    let scanner = gpu.scanner();
+    let mut random = Random(0x0DDB_1A5E_5BAD_5EED);
+    use Op::{And, Column, Constant, Ge, Lt, Or, Sub};
+    let special = [
+        f64::NAN,
+        -f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        0.0,
+        -0.0,
+        5e-324,
+        -f64::MIN_POSITIVE,
+        f64::MAX,
+        f64::MIN,
+        1.0,
+    ];
+    for turn in 0..60u32 {
+        // masked, in the threadgroup's table, and in one all batches share
+        let (groups, shared) = [(2u64, false), (90, false), (90, true)][turn as usize % 3];
+        // a column of integers comes between two of numbers, and in some turns one of differences does
+        let differences = turn % 5 == 0;
+        let (low, high) = (double_key(-3.25), double_key(1e9));
+        let largest = |ops: Vec<Op>| Largest {
+            value: Program(ops),
+            valid: Some(Program(vec![Column(1), Constant(0), Op::Ne])),
+            size: Size::Full,
+        };
+        let query = ScanQuery {
+            columns: 4,
+            lookup: vec![false; 4],
+            doubles: vec![true, false, true],
+            filter: (turn % 2 == 0).then(|| {
+                let outside = vec![Column(0), Constant(low), Ge, Column(0), Constant(high), Lt, And];
+                Program([outside, vec![Column(2), Constant(0), Ge, Or]].concat())
+            }),
+            keys: vec![Program(vec![Column(1)])],
+            // of the keys, so that one that is off by a bit tells
+            sums: vec![
+                Program(vec![Column(0)]),
+                Program(vec![Column(2)]),
+                Program(vec![Column(3)]),
+            ],
+            largest: vec![
+                largest(vec![Column(0), Constant(i64::MIN), Sub]),
+                largest(vec![Constant(i64::MIN), Column(2), Sub]),
+            ],
+        };
+        let mut batch = Batch::of(&query);
+        let mut rows: Vec<Vec<i64>> = Vec::new();
+        for count in [VECTOR_ROWS, 1, 1024, 1025, VECTOR_ROWS, 700] {
+            let keys: Vec<u64> = (0..count).map(|_| random.next() % groups).collect();
+            let steps: Vec<u64> = (0..count).map(|_| random.next() % 8).collect();
+            batch.vector(count).unwrap();
+            let mut columns = Vec::new();
+            for c in 0..4 {
+                if c == 1 || c == 3 {
+                    let values = if c == 1 { &keys } else { &steps };
+                    let place = scanner.block(&mut batch, &Arc::new(pack(values, 7))).unwrap();
+                    let running = c == 3 && differences;
+                    batch.tile(Some(place), 0, 7, 0, 0, running, 0).unwrap();
+                    let mut sum = 0;
+                    let value = |&v: &u64| {
+                        sum += v as i64;
+                        if running { sum } else { v as i64 }
+                    };
+                    columns.push(values.iter().map(value).collect::<Vec<i64>>());
+                    continue;
+                }
+                let mut column = Vec::new();
+                for half in 0..2 {
+                    let rows = count.saturating_sub(half * DOUBLE_ROWS).min(DOUBLE_ROWS);
+                    if rows == 0 {
+                        batch.tile(None, 0, 0, 0, 0, false, 0).unwrap();
+                        continue;
+                    }
+                    let any = |random: &mut Random| match random.next() % 4 {
+                        0 => special[random.next() as usize % special.len()],
+                        1 => (random.next() % 10_000) as f64 / 100.0,
+                        _ => f64::from_bits(random.next()),
+                    };
+                    let mut block = vec![0xA5u8; (random.next() % 9) as usize];
+                    let byte = block.len();
+                    match random.next() % 6 {
+                        // bits as they are, or their keys
+                        form @ 0..2 => {
+                            let values: Vec<f64> = (0..rows).map(|_| any(&mut random)).collect();
+                            let word = |v: &f64| if form == 0 { v.to_bits() } else { double_key(*v) as u64 };
+                            block.extend(values.iter().flat_map(|v| word(v).to_le_bytes()));
+                            let place = scanner.block(&mut batch, &Arc::new(block)).unwrap();
+                            let form = if form == 0 { Form::Bits } else { Form::Keys };
+                            batch.double((Some(place), byte), 64, 0, form, None).unwrap();
+                            column.extend(values.into_iter().map(double_key));
+                        }
+                        // runs of keys
+                        2 => {
+                            let runs = 1 + random.next() as usize % rows;
+                            let values: Vec<i64> = (0..runs).map(|_| double_key(any(&mut random))).collect();
+                            let mut words = vec![0i64; rows.div_ceil(32)];
+                            for start in 0..runs {
+                                words[start / 32] |= 1 << (start % 32);
+                            }
+                            let mut before = 0;
+                            for word in &mut words {
+                                let starts = i64::from(word.count_ones());
+                                *word |= before << 32;
+                                before += starts;
+                            }
+                            let values_at = scanner.values(&mut batch, &values).unwrap();
+                            let words_at = scanner.values(&mut batch, &words).unwrap();
+                            batch.runs((values_at, 0), 64, runs as u32, (words_at, 0)).unwrap();
+                            column.extend((0..rows).map(|row| values[row.min(runs - 1)]));
+                        }
+                        // decimals, up to all the 64 bits, with exceptions in some
+                        _ => {
+                            let bits = [0, 1, 13, 24, 32, 33, 52, 53, 54, 60, 63, 64][random.next() as usize % 12];
+                            let exponent = random.next() as u8 % (MAX_EXPONENT + 1);
+                            let factor = random.next() as u8 % (exponent + 1);
+                            let base = match random.next() % 3 {
+                                0 => 0,
+                                1 => -(random.next() as i64 >> (64 - bits.clamp(1, 60))).abs() / 2,
+                                _ => random.next() as i64,
+                            };
+                            let mask = u64::MAX.checked_shr(64 - bits).unwrap_or(0);
+                            let packed: Vec<u64> = (0..rows).map(|_| random.next() & mask).collect();
+                            let number = |&v: &u64| double_key(decimal(base.wrapping_add(v as i64), factor, exponent));
+                            let mut values: Vec<i64> = packed.iter().map(number).collect();
+                            block.extend(pack(&packed, bits));
+                            block.push(0x5A);
+                            let place = scanner.block(&mut batch, &Arc::new(block)).unwrap();
+                            let mut words = vec![0i64; DOUBLE_ROWS / 32];
+                            let mut others = Vec::new();
+                            let rare = 1 + random.next() % 50;
+                            let some = random.next().is_multiple_of(2);
+                            for (row, value) in values.iter_mut().enumerate() {
+                                if row % 32 == 0 {
+                                    words[row / 32] = (others.len() as i64) << 32;
+                                }
+                                if some && random.next().is_multiple_of(rare) {
+                                    words[row / 32] |= 1 << (row % 32);
+                                    *value = double_key(any(&mut random));
+                                    others.push(*value);
+                                }
+                            }
+                            let count = others.len();
+                            words.append(&mut others);
+                            let exceptions =
+                                (count > 0).then(|| (scanner.values(&mut batch, &words).unwrap(), 0, count));
+                            let form = Form::Decimals { factor, exponent };
+                            let place = (bits > 0).then_some(place);
+                            batch.double((place, byte), bits, base, form, exceptions).unwrap();
+                            column.append(&mut values);
+                        }
+                    }
+                }
+                columns.push(column);
+            }
+            rows.extend((0..count).map(|row| columns.iter().map(|c| c[row]).collect()));
+        }
+        let expected = reference(&query, &[groups], &rows);
+        let mut shape = Shape::new(4);
+        shape.dims = vec![groups];
+        shape.shared = shared;
+        // sums of keys wrap
+        let low = |sums: &[i128]| sums.iter().map(|&s| s as i64).collect::<Vec<_>>();
+        if !shared {
+            let (got, _) = scanner.submit(&query, &mut shape, batch).unwrap().wait().unwrap();
+            assert_eq!(low(&got), low(&expected), "turn {turn}");
+            continue;
+        }
+        let table = scanner.table(&query, &shape, 0).unwrap();
+        let pending = scanner.submit_into(&query, &mut shape, batch, Some(&table)).unwrap();
+        pending.wait().unwrap();
+        let filled = table.filled().unwrap();
+        let view = filled.view();
+        assert_eq!(filled.lost(), 0);
+        for (group, expected) in expected[..expected.len() - 1].chunks(query.per_group()).enumerate() {
+            let mut got = vec![i128::from(view.rows(group))];
+            got.extend((0..3).map(|sum| i128::from(view.sum(group, sum))));
+            got.extend((0..2).map(|at| i128::from(view.largest(group, at))));
+            assert_eq!(low(&got), low(expected), "turn {turn}, group {group}");
+        }
+    }
+}
+
 /// On Linux, blocks of the storage's size are in regions that the GPU imports once and reads where they are: as blocks come
 /// and go, it reads what each holds now, from more regions than one, and beside blocks it gets as copies.
 #[cfg(target_os = "linux")]
@@ -413,6 +609,7 @@ fn storage_blocks_are_read_where_they_are() {
     let query = ScanQuery {
         columns: 1,
         lookup: vec![false],
+        doubles: Vec::new(),
         sums: vec![Program(vec![Op::Column(0)])],
         ..ScanQuery::default()
     };
@@ -482,6 +679,7 @@ fn batches_add_into_one_table() {
         let query = ScanQuery {
             columns: 3,
             lookup: vec![false; 3],
+            doubles: Vec::new(),
             filter: Some(Program(vec![Column(1), Constant(60_000), Lt])),
             keys: vec![Program(vec![Column(0)])],
             // the first carries after a few rows of a group
@@ -493,12 +691,12 @@ fn batches_add_into_one_table() {
                 Largest {
                     value: wide_of(1),
                     valid: None,
-                    wide: true,
+                    size: Size::Wide,
                 },
                 Largest {
                     value: Program(vec![Column(1), Constant(1), Add]),
                     valid: None,
-                    wide: false,
+                    size: Size::Narrow,
                 },
             ],
         };
@@ -582,6 +780,7 @@ fn a_table_is_not_read_while_the_gpu_has_it() {
     let query = ScanQuery {
         columns: 1,
         lookup: vec![false],
+        doubles: Vec::new(),
         keys: vec![Program(vec![Op::Column(0)])],
         ..ScanQuery::default()
     };
@@ -630,6 +829,7 @@ fn batches_add_into_a_hash_table() {
         let query = ScanQuery {
             columns: 3,
             lookup: vec![false; 3],
+            doubles: Vec::new(),
             filter: None,
             keys: vec![Program(vec![Column(0)]), Program(vec![Column(1)])],
             sums: vec![
@@ -640,12 +840,12 @@ fn batches_add_into_a_hash_table() {
                 Largest {
                     value: Program(vec![Column(2), Constant(1), Add]),
                     valid: None,
-                    wide: false,
+                    size: Size::Narrow,
                 },
                 Largest {
                     value: wide_of(2),
                     valid: None,
-                    wide: true,
+                    size: Size::Wide,
                 },
             ],
         };
@@ -778,6 +978,7 @@ fn select_takes_one_of_two() {
         let query = ScanQuery {
             columns: 1,
             lookup: vec![false],
+            doubles: Vec::new(),
             filter: Some(Program(vec![
                 Constant(1),
                 Column(0),
@@ -821,6 +1022,7 @@ fn months_of_days() {
         let query = ScanQuery {
             columns: 1,
             lookup: vec![false],
+            doubles: Vec::new(),
             filter: None,
             keys: Vec::new(),
             sums: vec![
@@ -882,6 +1084,7 @@ fn division_rounds_down() {
         let query = ScanQuery {
             columns: 1,
             lookup: vec![false],
+            doubles: Vec::new(),
             filter: None,
             keys: (by_group.then(|| Program([&quotient[..], &[Constant(least.wrapping_neg()), Add]].concat())))
                 .into_iter()
