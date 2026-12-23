@@ -211,6 +211,30 @@ fn ordered_rows_of_one_group_are_small() {
     assert_eq!(one(c, sorted), ["1000000", "999999", "0"]);
 }
 
+/// `count_if` keeps no rows, and `approx_top_k` one per value: neither runs out of memory over many rows.
+#[test]
+fn counts_of_values_take_no_room_per_row() {
+    let mut db = Spilling::new("counts");
+    let c = &mut db.connection;
+    let top = "SELECT approx_top_k(CASE WHEN i % 10 < 4 THEN 7 WHEN i % 10 < 7 THEN NULL ELSE i % 1000 END, 2) \
+         FROM range(1000000) r(i)";
+    let by_group = "SELECT list(t ORDER BY g) FROM (SELECT g, approx_top_k(v, 2) AS t FROM (SELECT i % 3 AS g, 'text ' || \
+         (CASE WHEN i % 2 = 0 THEN i % 3 ELSE i % 500 END) AS v FROM range(600000) r(i)) GROUP BY g)";
+    let top_of_group = one(c, by_group);
+    assert_eq!(one(c, top)[0].split(',').next(), Some("[7"));
+    let free = one(c, top);
+    run(c, "SET memory_limit = '16MB'");
+    assert_eq!(one(c, top), free);
+    assert_eq!(one(c, by_group), top_of_group);
+    assert_eq!(
+        one(
+            c,
+            "SELECT count_if(i % 4 = 0), count_if(NULL), count_if(i < 0) FROM range(3000000) r(i)"
+        ),
+        ["750000", "NULL", "0"]
+    );
+}
+
 /// One group whose values do not fit fails, rather than take memory past the limit; the connection goes on.
 #[test]
 fn one_group_past_the_memory_limit_fails() {

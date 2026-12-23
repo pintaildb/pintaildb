@@ -394,7 +394,8 @@ fn holistic_functions() -> Vec<AggregateFunctionSet> {
         ),
         of(
             &["count_if", "countif"],
-            vec![(vec![b.clone()], L::HUGEINT, kind(CountIf))],
+            // (`GetSumAggregate(PhysicalType::BOOL)`)
+            vec![(vec![b.clone()], L::HUGEINT, AggregateKind::SumInteger)],
         ),
         of(
             &["histogram"],
@@ -5564,6 +5565,34 @@ impl AggregateFunction {
         Some((row, state + (super::holistic_states::fold_rows(kind, groups) - 1) * row))
     }
 
+    /// Whether its states keep a row per value rather than one per row, so that they take less than
+    /// [`Self::kept_bytes`] says, about as much as [`Self::condensed_bytes`].
+    pub fn condenses(&self) -> bool {
+        self.kind == AggregateKind::Holistic(super::holistic::Holistic::ApproxTopK) && self.export.is_none()
+    }
+
+    /// About what the rows in `states` take, counted as [`Self::kept_bytes`] counts them.
+    pub fn condensed_bytes(states: &StateList) -> usize {
+        let StateList::States(states) = states else {
+            return 0;
+        };
+        let row_bytes = |row: &Value| match row.data() {
+            ValueData::Struct(values) => {
+                let text = match values[0].data() {
+                    ValueData::Bytes(bytes) => bytes.len(),
+                    _ => 0,
+                };
+                (1 + values.len()) * std::mem::size_of::<Value>() + text
+            }
+            _ => std::mem::size_of::<Value>(),
+        };
+        let rows = states.iter().filter_map(|state| match state {
+            AggregateState::Rows(rows) => Some(rows.iter().map(row_bytes).sum::<usize>()),
+            _ => None,
+        });
+        2 * rows.sum::<usize>()
+    }
+
     /// About what a state takes that [`SpilledStates`] wrote as `bytes` bytes.
     pub fn read_bytes(&self, input: &LogicalType, bytes: usize) -> usize {
         match self.kept_form(input) {
@@ -5607,7 +5636,8 @@ impl AggregateFunction {
             Some(KeptForm::Values) => {
                 let arguments = arguments(input);
                 let texts: usize = arguments.iter().map(|input| text_bytes(input, rows, count)).sum();
-                2 * (taken * (1 + arguments.len()) * std::mem::size_of::<Value>() + texts)
+                let values = 1 + arguments.len() + usize::from(self.condenses());
+                2 * (taken * values * std::mem::size_of::<Value>() + texts)
             }
         }
     }
@@ -6968,6 +6998,15 @@ impl AggregateFunction {
             Holistic(_) | List if self.keep_rows(input, count, rows, states)? => {}
             Holistic(super::holistic::Holistic::CombineAggr) if self.add_states(input, count, rows, states)? => {}
             Holistic(_) if self.update_best_rows(input, count, rows, states)? => {}
+            Holistic(super::holistic::Holistic::ApproxTopK) if self.export.is_none() => {
+                let counted = super::holistic::counted_type(input.logical_type());
+                for &(row, group) in rows {
+                    let AggregateState::Rows(kept) = &mut states[group] else {
+                        unreachable!("the state of approx_top_k");
+                    };
+                    super::holistic::keep_counted(kept, &input.get_value(row), &counted)?;
+                }
+            }
             Holistic(holistic) => {
                 let fold_rows = match self.kept_form(input.logical_type()) {
                     Some(KeptForm::Folded) => super::holistic_states::fold_rows(holistic, states.len()),

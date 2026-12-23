@@ -5132,6 +5132,8 @@ struct AggregateSinkState {
     ordered: Vec<HeldRows>,
     /// what of `bytes` is for rows that wait to be folded
     folding: FoldingRows,
+    /// what of `bytes` is for states that keep a row per value ([`PhysicalAggregate::recount_condensed`])
+    condensed: CondensedRows,
     /// roughly what the groups and states hold, and what of that the memory limit gave them
     bytes: usize,
     reserved: usize,
@@ -5371,6 +5373,7 @@ impl AggregateSinkState {
             distinct_seen: vec![HashSet::new(); aggregates.len()],
             ordered: aggregates.iter().map(|_| HeldRows { rows: None, grouped }).collect(),
             folding: FoldingRows::default(),
+            condensed: CondensedRows::default(),
             bytes: 0,
             reserved: 0,
             full: false,
@@ -5643,6 +5646,19 @@ impl FoldingRows {
         let bytes = (self.rows * row_bytes).min(groups * group_bytes).max(self.bytes);
         bytes - std::mem::replace(&mut self.bytes, bytes)
     }
+}
+
+/// How much the states that keep a row per value are counted to take before it is looked up what they do take.
+const RECOUNT_BYTES: usize = 1 << 20;
+
+/// What the states that keep a row per value ([`crate::function::aggregates::AggregateFunction::condenses`]) were counted
+/// to take, by the rows they saw, since what they do take was last looked up.
+#[derive(Debug, Default)]
+struct CondensedRows {
+    groups: usize,
+    bytes: usize,
+    /// at how many `bytes` to look again
+    look_at: usize,
 }
 
 /// A chunk of an aggregate's input for each group: the input, and the group of each row.
@@ -5988,8 +6004,47 @@ impl PhysicalAggregate {
         bytes
     }
 
+    /// Takes off what `state` was counted to take for states that keep a row per value, not one per row, once that has
+    /// doubled. The bytes of the last chunk, whose inputs are `inputs`, are not part of `state.bytes` yet.
+    fn recount_condensed(&self, state: &mut AggregateSinkState, inputs: &[AggregateInput], rows: usize) {
+        let condenses = |aggregate: &BoundAggregate| {
+            aggregate.function.condenses() && !aggregate.distinct && aggregate.order_by.is_empty()
+        };
+        if !self.aggregates.iter().any(condenses) {
+            return;
+        }
+        let groups = state.states.first().map_or(1, StateList::len);
+        if groups < state.condensed.groups || state.bytes < state.condensed.bytes {
+            // the state gave its groups away
+            state.condensed = CondensedRows::default();
+        }
+        state.condensed.groups = groups;
+        let of = || {
+            self.aggregates
+                .iter()
+                .enumerate()
+                .filter(|(_, aggregate)| condenses(aggregate))
+        };
+        for (i, aggregate) in of() {
+            if let Some(vector) = &inputs[i].input {
+                let filtered = inputs[i].filtered.as_deref();
+                state.condensed.bytes += aggregate.function.kept_bytes(vector, filtered, rows);
+            }
+        }
+        if state.condensed.bytes < state.condensed.look_at.max(RECOUNT_BYTES) {
+            return;
+        }
+        let taken: usize = of()
+            .map(|(i, _)| crate::function::aggregates::AggregateFunction::condensed_bytes(&state.states[i]))
+            .sum();
+        let counted = std::mem::replace(&mut state.condensed.bytes, taken);
+        state.condensed.look_at = taken * 2;
+        state.bytes = state.bytes.saturating_sub(counted.saturating_sub(taken));
+    }
+
     /// What `rows` rows add to those that states of `state` have yet to fold.
     fn folding_bytes(&self, state: &mut AggregateSinkState, inputs: &[AggregateInput], rows: usize) -> usize {
+        self.recount_condensed(state, inputs, rows);
         let groups = state.states.first().map_or(1, StateList::len);
         let (mut row_bytes, mut group_bytes) = (0, 0);
         for (aggregate, input) in self.aggregates.iter().zip(inputs) {
