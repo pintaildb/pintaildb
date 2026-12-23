@@ -47,9 +47,10 @@ reuses them (`http_keep_alive`). An idempotent request that fails to connect, or
 than 501, 505 and 511 (or S3's `RequestTimeout` 400), is sent again up to `http_retries` times, after a
 random wait of up to `http_retry_wait_ms × http_retry_backoff^attempt` (capped at 20 seconds). After a 429, a 503 or
 S3's `SlowDown` it is sent up to five times more, and waits at least as long as `Retry-After` says (`retry.rs`). A query
-that is stopped does not wait for either. POST is never retried. A GET or HEAD of which nothing comes for 5 seconds is
-sent again on a new connection beside the first, at most `http_retries` times; the one that moves first is used, and
-only the bytes that did not arrive are asked for again where the ETag and the range allow it (`stalled.rs`). Requests go through
+that is stopped does not wait for either. POST is never retried. A GET or HEAD of which nothing comes for 5 seconds, and
+a GET that gets less than a tenth of what others get from the server, is sent again on a new connection beside the
+first, at most `http_retries` times. The one that is done or clearly ahead first is used, and only the bytes that did
+not arrive are asked for again where the ETag and the range allow it (`stalled.rs`). Requests go through
 `http_proxy` where one is set: plain HTTP in absolute form, HTTPS through `CONNECT`, with Basic authentication when
 a user name is given. TLS uses the Mozilla roots or `ca_cert_file`. Each attempt can be written to the `HTTP` log
 with secrets redacted (`log.rs`).
