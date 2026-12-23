@@ -5,7 +5,7 @@ integrated GPUs with Vulkan), reading the engine's data where it is, without a c
 [`docs/GPU_DESIGN.md`](../../docs/GPU_DESIGN.md). Steps G0 to G4: the Metal and Vulkan backends, their
 measurements, a scan, filter and grouped sums that both run, and kernels generated for a query that read the
 storage's blocks themselves. The engine's `GPU_AGGREGATE` and `GPU_SCAN_AGGREGATE` operators use them (only where
-the setting `gpu` allows it). The crate is not published.
+the setting `gpu`, off by default, allows it). `CRATES.md` is the crate's page on crates.io.
 
 Of PintailDB's crates it depends on `pintaildb-common` only, for where the allocator puts storage blocks. `unsafe` is allowed here at the FFI boundary only (Metal and Vulkan calls,
 buffers over memory the process has, reading what the GPU wrote); see `CLAUDE.md` §3.

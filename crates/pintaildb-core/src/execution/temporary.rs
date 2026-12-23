@@ -137,17 +137,16 @@ pub enum GpuMode {
 }
 
 impl GpuMode {
-    /// The mode `gpu` is set to. The environment's `PINTAILDB_GPU`, of the same values, stands in for `auto`, the
-    /// default.
-    pub fn of_setting(text: &str) -> Self {
+    /// The mode `gpu` was SET to, or where nobody did, that of the environment's `PINTAILDB_GPU`, of the same values, or
+    /// else the default, off.
+    pub fn of_setting(text: Option<&str>) -> Self {
         static ENVIRONMENT: std::sync::OnceLock<GpuMode> = std::sync::OnceLock::new();
-        match Self::parse(text) {
-            Some(GpuMode::Auto) | None => *ENVIRONMENT.get_or_init(|| {
+        text.and_then(Self::parse).unwrap_or_else(|| {
+            *ENVIRONMENT.get_or_init(|| {
                 let value = std::env::var("PINTAILDB_GPU").ok();
-                value.and_then(|v| Self::parse(v.trim())).unwrap_or(GpuMode::Auto)
-            }),
-            Some(mode) => mode,
-        }
+                value.and_then(|v| Self::parse(v.trim())).unwrap_or_default()
+            })
+        })
     }
 
     fn parse(text: &str) -> Option<Self> {

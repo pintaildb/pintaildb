@@ -3611,7 +3611,9 @@ impl ClientContext {
 
     /// The `gpu` setting.
     fn gpu_mode(&self) -> pintaildb_core::execution::temporary::GpuMode {
-        pintaildb_core::execution::temporary::GpuMode::of_setting(&self.setting_text("gpu"))
+        let set = settings::user_setting("gpu", &self.home.settings.read(), &self.settings);
+        let text = set.and_then(|value| value.try_to_string().ok());
+        pintaildb_core::execution::temporary::GpuMode::of_setting(text.as_deref())
     }
 
     /// The `threads` setting: all the machine has, unless someone said otherwise.

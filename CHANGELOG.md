@@ -16,9 +16,10 @@
 
 ### New features
 
-- On Apple silicon, large aggregates over a table in a database file run on the GPU where that is expected to be faster:
-  TPC-H Q1 at scale 10 takes 24 instead of 105 ms. `SET gpu = 'off'` turns it off; on Linux and Windows, `'force'` tries
-  a GPU that shares the processor's memory (experimental) ([#2](https://github.com/pintaildb/pintaildb/pull/2)).
+- Experimental: on Apple silicon, `SET gpu = 'auto'` runs large aggregates over a table in a database file on the GPU
+  where that is expected to be faster: TPC-H Q1 at scale 10 takes 24 instead of 105 ms. The default is `'off'`; on Linux
+  and Windows, `'force'` tries a GPU that shares the processor's memory
+  ([#2](https://github.com/pintaildb/pintaildb/pull/2)).
 - Workers (experimental): when a worker dies, the part of a query that it ran runs again on the workers left, or in the
   server when none is left, where the query failed before. It still fails if rows of that part were already passed on
   ([#16](https://github.com/pintaildb/pintaildb/pull/16), [#31](https://github.com/pintaildb/pintaildb/pull/31)).

@@ -1,13 +1,12 @@
 [package]
 name = "pintaildb-gpu"
-description = "GPU kernels of PintailDB for GPUs that share memory with the CPU"
+description = "GPU kernels of PintailDB, a Rust port of DuckDB, for GPUs that share memory with the CPU"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+readme = "CRATES.md"
 license.workspace = true
-# not published until the engine uses it without being forced to (docs/GPU_DESIGN.md §7)
-publish = false
 
 [dependencies]
 # which storage blocks are in memory that is never given back (`alloc::regions`)
@@ -25,8 +24,9 @@ naga = { version = "31", default-features = false, features = ["wgsl-in", "spv-o
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 
 [dev-dependencies]
-# the tests write bit-packed columns with the storage's own writer
-pintaildb-core.workspace = true
+# the tests write bit-packed columns with the storage's own writer; without a version, as that crate depends on this one
+# and is published after it
+pintaildb-core = { path = "../pintaildb-core" }
 # the Vulkan kernels are generated and checked on every platform
 naga = { version = "31", default-features = false, features = ["wgsl-in", "spv-out"] }
 

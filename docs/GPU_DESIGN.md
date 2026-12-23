@@ -1,7 +1,7 @@
 # GPUs that share memory with the CPU: design draft
 
 Status, 2026-12-22: the steps G0 to G4 of §6 are done, and of G5 what §12.12 to §12.21 describe. On Apple silicon (Metal) the GPU decodes
-the storage's blocks itself, with kernels generated for the query, and `gpu = 'auto'`, the default, sends a query there where it is expected to be
+the storage's blocks itself, with kernels generated for the query, and `gpu = 'auto'` sends a query there where it is expected to be
 faster (§12.6, §12.21). TPC-H Q1 at scale 10 runs 4.8 times and Q6 1.8 times as fast as on the CPU's 8 threads (§12.5). The same scan runs on Vulkan,
 with the CPU's results on every device at hand, for `gpu = 'force'` only (§12.11). §12 has the results of each step, in the order they were made.
 The design covers
@@ -231,9 +231,10 @@ Each step has a measurement at the end that decides whether the next one starts.
 
 ## 7. Settings and how a user sees it
 
-- `SET gpu = 'auto' | 'off' | 'force'`, built in §12.6. `auto`, the default, uses the GPU for a scan and its
-  aggregate by the rule of §12.6. `force` uses it wherever it can, for tests. The environment variable `PINTAILDB_GPU`,
-  of the same values, stands in for `auto`.
+- `SET gpu = 'auto' | 'off' | 'force'`, built in §12.6. `off` is the default for the first release that has it (decided
+  2026-12-23; `auto` was until then). `auto` uses the GPU for a scan and its aggregate by the rules of §12.6 and §12.21.
+  `force` uses it wherever it can, for tests. The environment variable `PINTAILDB_GPU`, of the same values, applies
+  where `gpu` is not set.
 - Not built: `pintaildb_gpus()` lists the devices found: name, API, shared memory or not, and whether PintailDB would use it.
 - `EXPLAIN` shows `GPU_AGGREGATE` with the scan, filters and aggregates it covers; `EXPLAIN ANALYZE` adds GPU time and
   batches.
@@ -1408,3 +1409,31 @@ The CPU is this slow with `NOT IN` because it compares each row with each value.
 **Checks.** `gpu_looks_values_up_in_lists` runs 25 conditions, each in four queries, before and after changes to the table, and compares them
 with the CPU's results. Kernel tests look values up in lists of 1 to 16,000 values and run the largest programs the limits allow. All tests
 pass on Metal, and the corpus with the GPU forced has the same 297 files that fail and 1 error as in §12.24.
+
+### 12.26 Off by default, and ready to publish (2026-12-23)
+
+`gpu` is `'off'` unless someone sets it, for the first release that has it: the change is large, and CI has no Mac with a GPU to test it on.
+`PINTAILDB_GPU` applies where `gpu` is not set. `pintaildb-core` depends on `pintaildb-gpu`, so that crate is now published with the others,
+before it (§12.3 left that open). Its tests use `pintaildb-core` by its path only, as the two would otherwise wait for each other.
+
+### 12.27 A wrong result from a shader compiler (2026-12-23)
+
+On an NVIDIA RTX 5060 Ti (driver 595.112.07, Linux), the kernels of §12.24 gave wrong `DOUBLE`s for nearly every decimal; Metal, RADV and
+lavapipe were right. A discrete GPU is never chosen (§10), so only a test that asks for it by `PINTAILDB_GPU_DEVICE` met this. The line that
+doubles a product of 128 bits, in `times`, gave 0 for `high`:
+
+```wgsl
+// high = 0x4000000000000000, low = 0: high should become 0x8000000000000000
+if ((high >> 63u) == 0lu) { high = (high << 1u) | (low >> 63u); low = low << 1u; }
+```
+
+Printing `high` right before the line gave the right value, right after it 0. That was seen in the whole kernel; the line has not been tried in a
+shader of its own. The kernel now adds instead (`high + high + (low >> 63u)`, `low + low`), which this compiler gets right.
+`each_decimal_is_the_cpus` gives each decimal a group of its own, so that such an error is told by its number.
+
+**Before `auto` may use Vulkan:** a check when a device is opened, which runs values with known results through the kernel's `DOUBLE` and
+64-bit code and leaves to the CPU what comes out wrong. No test here sees the compilers of other cards and drivers. Until then Vulkan runs
+for `gpu = 'force'` only.
+
+**Checks.** Clippy is clean on Linux, and the tests of the kernels and `gpu_aggregate.rs` pass on the NVIDIA card, RADV and lavapipe, with §12.24 to
+§12.26 in them. The test of `auto` and of the default runs on macOS only, and has not run since §12.26.

@@ -242,9 +242,15 @@ fn auto_picks_the_gpu_where_it_is_faster() {
         rows(&mut context, sql)
     };
     assert!(!planned(&mut context, sql));
+    // which is the default
     context.query("RESET gpu").unwrap();
     let mode = context.query("SELECT current_setting('gpu')").unwrap();
-    assert_eq!(mode.value(0, 0).try_to_string().unwrap(), "auto");
+    assert_eq!(mode.value(0, 0).try_to_string().unwrap(), "off");
+    for _ in 0..5 {
+        assert!(!planned(&mut context, sql));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    gpu(&mut context, "auto");
     // the first time nothing is compiled; some time after that it is
     assert!(!planned(&mut context, sql), "no query waits for its kernel");
     let mut tries = 0;
@@ -284,7 +290,7 @@ fn auto_picks_the_gpu_where_it_is_faster() {
         let auto = rows(&mut context, sql);
         gpu(&mut context, "off");
         assert_eq!(auto, rows(&mut context, sql), "{sql}");
-        context.query("RESET gpu").unwrap();
+        gpu(&mut context, "auto");
     }
     // groups for a table that all batches share, whose kernel is ready some time after too
     // and for a hash table; the last one's groups are nearly as many as the rows, which is the CPU's after all
