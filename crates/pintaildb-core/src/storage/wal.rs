@@ -18,6 +18,7 @@ use super::serialization::generated::enums::{vector_type, wal_type};
 use super::serialization::generated::{self as g};
 use super::serialization::not_ported;
 use super::table_data::{self, DiskTable, PersistentRowGroup, fill_vector, fixed_width};
+use super::unverified::LogRead;
 use crate::catalog::{Catalog, OnCreateConflict, RowIds, SequenceData, TableCatalogEntry};
 use crate::planner::binder::Binder;
 use crate::planner::logical::LogicalOperatorKind;
@@ -844,8 +845,11 @@ fn replay_log(
     file: &FileState,
     kind: LogKind,
     abort: bool,
+    read: &mut LogRead,
 ) -> Result<Vec<Record>> {
     let scanned = scan(data, file, kind, abort)?;
+    read.bytes += data.len() as u64;
+    read.left_out += (data.len() - scanned.committed_end) as u64;
     if let Some(entries) = scanned.entries {
         crate::execution::profiler::add_counter("storage.wal_replay_entry_count", entries);
     }
@@ -863,7 +867,7 @@ fn replay_log(
                 return Err(corrupt("WAL checkpoint marker must be at the end of the WAL"));
             }
             (None, false) => {}
-            (Some(log), true) => return replay_log(&log, path, buffer, file, LogKind::Checkpoint, abort),
+            (Some(log), true) => return replay_log(&log, path, buffer, file, LogKind::Checkpoint, abort, read),
             (Some(log), false) => after = Some(log),
         }
     }
@@ -872,7 +876,7 @@ fn replay_log(
     }
     let mut records = scanned.records;
     if let Some(log) = after {
-        records.extend(replay_log(&log, path, buffer, file, LogKind::Checkpoint, abort)?);
+        records.extend(replay_log(&log, path, buffer, file, LogKind::Checkpoint, abort, read)?);
     }
     Ok(records)
 }
@@ -891,14 +895,28 @@ fn behind_marker(mut scanned: Scan) -> Result<Vec<Record>> {
 }
 
 /// `WriteAheadLog::Replay`: the committed records of the log of the file at `path`. With `abort`
-/// (`abort_on_wal_failure`), a torn log is an error rather than what a crash left.
-pub(super) fn read_records(path: &Path, buffer: &BufferManager, abort: bool) -> Result<Vec<Record>> {
+/// (`abort_on_wal_failure`), a torn log is an error rather than what a crash left. `read` gets how much there was.
+pub(super) fn read_records(
+    path: &Path,
+    buffer: &BufferManager,
+    abort: bool,
+    read: &mut Option<LogRead>,
+) -> Result<Vec<Record>> {
     let wal = with_suffix(path, ".wal");
     let Some(data) = read_log(path, ".wal", buffer)? else {
         return Ok(Vec::new());
     };
     let file = FileState::of(buffer);
-    replay_log(&data, path, buffer, &file, LogKind::Main, abort).map_err(|error| {
+    replay_log(
+        &data,
+        path,
+        buffer,
+        &file,
+        LogKind::Main,
+        abort,
+        read.insert(LogRead::default()),
+    )
+    .map_err(|error| {
         if abort && error.kind == ErrorKind::Serialization {
             let message = format!(
                 "Failure while replaying WAL file \"{}\": {}",

@@ -58,11 +58,11 @@ fn changed_rows_unless_returning(returning: &[pintaildb_parser::ast::Expr]) -> S
     }
 }
 
-/// Whether an `ATTACH` has the option `SKIP_DAMAGED_ROWS`, whatever its value.
-pub(crate) fn skips_damaged_rows(info: &pintaildb_parser::ast::AttachInfo) -> bool {
+/// Whether an `ATTACH` has the option `option`, whatever its value.
+pub(crate) fn has_option(info: &pintaildb_parser::ast::AttachInfo, option: &str) -> bool {
     let parsed = info.parsed_options.iter().map(|(name, _)| name);
     let mut names = parsed.chain(info.options.iter().map(|(name, _)| name));
-    names.any(|name| name.eq_ignore_ascii_case("skip_damaged_rows"))
+    names.any(|name| name.eq_ignore_ascii_case(option))
 }
 
 /// The type and the return type the binder gives `statement`. `prepared` finds the statement an EXECUTE runs.
@@ -98,7 +98,12 @@ pub(crate) fn statement_properties(
         Statement::CopyDatabase { .. } => (T::CopyDatabase, Nothing),
         Statement::Export { .. } => (T::Export, Nothing),
         // it gives the rows it leaves out
-        Statement::Attach(info) if skips_damaged_rows(info) => (T::Attach, QueryResult),
+        Statement::Attach(info)
+            if has_option(info, "skip_damaged_rows")
+                || has_option(info, pintaildb_core::storage::unverified::OPTION) =>
+        {
+            (T::Attach, QueryResult)
+        }
         Statement::Attach(_) => (T::Attach, Nothing),
         Statement::Vacuum { analyze: true, .. } => (T::Analyze, Nothing),
         Statement::Vacuum { .. } => (T::Vacuum, Nothing),

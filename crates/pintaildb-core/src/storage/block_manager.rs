@@ -7,6 +7,7 @@
 
 use super::checksum::checksum;
 use super::encryption::{Cipher, ENCRYPTED_BLOCK_HEADER_SIZE, EncryptionRequest, FileEncryption, Version};
+use super::unverified::{MANUAL_PAGE, OPTION, UnverifiedBlock};
 use parking_lot::Mutex;
 use pintaildb_common::serializer::StorageVersion;
 use pintaildb_common::{Error, ErrorKind, Result};
@@ -366,6 +367,8 @@ pub struct SingleFileBlockManager {
     unsynced: AtomicBool,
     /// held during a sync, so that who finds nothing to sync does not go on before it is done
     syncing: Mutex<()>,
+    /// of a file attached with `IGNORE_METADATA_CHECKSUMS`: the metadata blocks read although theirs is wrong
+    unverified: std::sync::OnceLock<Mutex<BTreeMap<u64, UnverifiedBlock>>>,
     /// see [`Self::record_changes`]
     recorded: Mutex<Option<Vec<FileChange>>>,
     /// see [`Self::fail_next_sync`]
@@ -498,6 +501,7 @@ impl SingleFileBlockManager {
             disk_cache: std::sync::OnceLock::new(),
             unsynced: AtomicBool::new(false),
             syncing: Mutex::new(()),
+            unverified: std::sync::OnceLock::new(),
             recorded: Mutex::new(None),
             failing: AtomicBool::new(false),
         };
@@ -729,6 +733,75 @@ impl SingleFileBlockManager {
     pub fn read_block(&self, block_id: u64) -> Result<Vec<u8>> {
         self.read_in_place(block_id)
             .or_else(|error| self.read_copy(block_id).ok_or(error))
+    }
+
+    /// [`Self::read_block`] of a metadata block. Under `IGNORE_METADATA_CHECKSUMS` one whose checksum is wrong is read
+    /// too, and noted; otherwise the error says how it may be. Not in an encrypted file: what a checkpoint wrote over a
+    /// part of a block, its nonce included, leaves the rest of it without what it takes to decrypt it.
+    pub fn read_metadata_block(&self, block_id: u64) -> Result<Vec<u8>> {
+        let mut error = match self.read_block(block_id) {
+            Ok(block) => return Ok(block),
+            Err(error) => error,
+        };
+        // blocks that can't be read at all are none of this
+        let Ok((found, data)) = self.read_unverified(block_id) else {
+            return Err(error);
+        };
+        match (self.unverified.get(), &self.encryption) {
+            (Some(unverified), None) => {
+                unverified.lock().insert(block_id, found);
+                return Ok(data);
+            }
+            (Some(_), Some(_)) => {
+                error.message += &format!(
+                    "\n{OPTION} can't help here: the database is encrypted, and a block that was written over in part \
+                     can't be decrypted. See {MANUAL_PAGE}"
+                );
+            }
+            (None, None) => {
+                error.message += &format!(
+                    "\nThis block holds metadata. If the damage is from a crash during a checkpoint, the data may all be \
+                     there: ATTACH the file with (READ_ONLY, {OPTION}) to read it. See {MANUAL_PAGE}"
+                );
+            }
+            (None, Some(_)) => error.message += &format!("\nSee {MANUAL_PAGE}"),
+        }
+        Err(error)
+    }
+
+    /// Block `block_id` as it is in the file, with both its checksums.
+    fn read_unverified(&self, block_id: u64) -> Result<(UnverifiedBlock, Vec<u8>)> {
+        let location = self.location(block_id)?;
+        let mut block = vec![0; self.block_alloc_size()];
+        self.read_at(location, &mut block)?;
+        let data = block.split_off(BLOCK_HEADER_SIZE);
+        let found = UnverifiedBlock {
+            block: block_id,
+            location,
+            stored: u64_at(&block, 0),
+            computed: checksum(&data),
+        };
+        Ok((found, data))
+    }
+
+    /// `IGNORE_METADATA_CHECKSUMS`, of a file that is only read.
+    pub fn ignore_metadata_checksums(&self) {
+        self.unverified.get_or_init(Mutex::default);
+    }
+
+    pub fn ignores_metadata_checksums(&self) -> bool {
+        self.unverified.get().is_some()
+    }
+
+    /// The metadata blocks read although their checksum is wrong.
+    pub fn unverified_blocks(&self) -> Vec<UnverifiedBlock> {
+        let unverified = self.unverified.get();
+        unverified.map_or_else(Vec::new, |blocks| blocks.lock().values().copied().collect())
+    }
+
+    /// Fails for a block that the file doesn't have.
+    pub(super) fn check_in_file(&self, block_id: u64) -> Result<()> {
+        self.location(block_id).map(drop)
     }
 
     fn read_in_place(&self, block_id: u64) -> Result<Vec<u8>> {

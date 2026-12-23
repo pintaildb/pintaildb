@@ -117,7 +117,17 @@ impl MetadataChains {
         let mut past_end = false;
         while next != INVALID_BLOCK {
             let pointer = MetaBlockPointer::new(next, 0);
-            past_end |= next != first && buffer.block_manager().is_free_sub_block(pointer);
+            let free = buffer.block_manager().is_free_sub_block(pointer);
+            past_end |= next != first && free;
+            // where checksums are passed over, what the last checkpoint left free is no part of the file
+            if free && buffer.block_manager().ignores_metadata_checksums() {
+                if past_end {
+                    break;
+                }
+                return Err(corrupt(format!(
+                    "metadata sub-block {next} is free, and yet pointed to"
+                )));
+            }
             let read = if seen.insert(next) {
                 read_sub_block(buffer, pointer)
             } else {
@@ -192,5 +202,12 @@ pub fn load_free_list(buffer: &BufferManager) -> Result<()> {
     }
     blocks.set_free_list(free_list, multi_use_blocks);
     blocks.set_metadata_blocks(metadata_blocks);
+    // the list was read before it could say whether its own places are in use
+    let own = |&next: &u64| MetaBlockPointer::new(next, 0);
+    if blocks.ignores_metadata_checksums()
+        && (blocks.metadata_blocks().is_empty() || chains.starts.keys().any(|next| blocks.is_free_sub_block(own(next))))
+    {
+        return Err(corrupt("the file doesn't say which of its metadata is in use"));
+    }
     Ok(())
 }
