@@ -73,7 +73,7 @@
   thirds ([#24](https://github.com/pintaildb/pintaildb/pull/24)).
 - DOUBLE and FLOAT columns of evenly spaced decimals, such as prices in steps of 0.05, take much less space in a database file: a
   column with the numbers 0.0, 0.1, 0.2 and so on is about a quarter of its size before
-  ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
+  ([#37](https://github.com/pintaildb/pintaildb/pull/37)).
 
 ### Documentation
 
