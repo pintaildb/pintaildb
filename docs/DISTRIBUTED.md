@@ -529,7 +529,10 @@ parameters. One S3 GET delivers about 25–95 MiB/s (median 55–60), with about
   split chunks over 16 MiB, floor about 2 MiB.
 - **Requests in flight from the formula, not a constant:**
   `in_flight = throughput × (30 ms + size × 20 ms/MiB) ÷ size`: about 210 at 80 Gbit/s with 16 MiB
-  requests (the paper measured 200–250), about 65 at 25 Gbit.
+  requests (the paper measured 200–250), about 65 at 25 Gbit. Done in part, by measuring instead of the formula, which
+  needs the throughput: a scan of remote files doubles the row groups it reads ahead while threads wait for reads and each
+  read keeps at least 70% of its rate (`Pace` in `scan_read_ahead.rs`), within the memory for reading ahead.
+  When the store asks for fewer requests, it halves them, and adds one at a time again.
 - **Hedge slow requests:** re-issue a request past about the p95 first-byte latency; it adds no
   significant cost, and some requests are lost silently.
 - Many requests per thread on the async I/O runtime; morsel workers take the downloaded ranges when their
@@ -638,8 +641,9 @@ which nobody else reads.
     (`Ran::Nowhere`, also when all were gone before its first run), the coordinator reads the envelopes itself and runs
     all of its fragments in its own process (`run_here`): with the query's memory limit, threads, deadline and
     interrupt, and with the files and credentials of its session rather than signed URLs. A query that brought down
-    two workers in turn fails, and is not tried in the server's process. The next query runs on
-    those left. Each run has a number of its own, which its requests,
+    two workers in turn fails, and is not tried in the server's process. One that brings down all of them in its first run
+    does run there: the server's own limits apply, and it would run such a query itself with fewer than two workers. The
+    next query runs on those left. Each run has a number of its own, which its requests,
     streams and exchanges on the workers go by, so nothing left of the first run reaches the second; a worker that is
     cut off gives up its share once its coordinator does not answer for 15 s, and registers again when it can. The
     second run signs the URLs of remote files anew and reads every file from its start; as with a first run, a file
@@ -1244,9 +1248,17 @@ for always one node and 5.0 s for the best N of each query. So the rate is now a
 a network of 10 Gbit/s, S3, and data that one machine cannot hold. The builds had no LTO and 64 codegen units, so these
 times compare with each other only.
 
-**What comes next**, the first one first:
+**Reading from S3, 2026-12-23.** Files of a remote store have a rate of their own in the cost model: 200 MB/s for each
+thread, in the model's unit (the widths of the columns' types times the rows), against 1 GB/s for local files, and
+no more for a node than the store sends it (`storage_gbps`, 10 Gbit/s if not set). It comes from `lineitem` at SF1 on
+a simulated S3 (30 ms to the first byte, 20 ms per MB) with the read-ahead of
+[#34](https://github.com/pintaildb/pintaildb/pull/34): with 8 threads each got 100 MB/s in a scan of three columns, 106 in
+one of four, and 259 in one of all; a single thread got 355, 414 and 596. A constant part of each query, for opening
+the files, weighs much at this size, so larger tables should be read faster than that. Not measured: S3 itself, and
+workers that read from it on several machines.
 
-- The rates of S3 in the cost model.
+**What comes next**:
+
 - Queries 17, 20 and 21 of TPC-H, where a delim join is below an exchange: the gathers in it go to workers, the cut around
   it does not.
 - Send workers the version of each file, so that one replaced after the query was planned is an error (§7).

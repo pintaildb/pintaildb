@@ -24,6 +24,43 @@ pub use virtual_fs::VirtualFileSystem;
 use crate::value::Value;
 use crate::{Error, ErrorKind, Result};
 
+/// What remote servers sent in answer to the requests of this thread, since it started: who times a read compares it
+/// before and after, as a read that a cache serves asks no server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemoteAnswers {
+    /// the bytes of their bodies
+    pub bytes: u64,
+    /// the answers before which, or with which, a server asked for fewer requests
+    pub throttled: u64,
+}
+
+thread_local! {
+    static REMOTE_ANSWERS: std::cell::Cell<RemoteAnswers> = const {
+        std::cell::Cell::new(RemoteAnswers { bytes: 0, throttled: 0 })
+    };
+}
+
+impl RemoteAnswers {
+    /// Those of this thread so far.
+    pub fn of_this_thread() -> Self {
+        REMOTE_ANSWERS.with(std::cell::Cell::get)
+    }
+
+    /// Counts an answer with a body of `bytes`, which this thread waited for.
+    pub fn count(bytes: u64, throttled: bool) {
+        REMOTE_ANSWERS.with(|answers| {
+            let Self {
+                bytes: all,
+                throttled: times,
+            } = answers.get();
+            answers.set(Self {
+                bytes: all.wrapping_add(bytes),
+                throttled: times.wrapping_add(u64::from(throttled)),
+            });
+        });
+    }
+}
+
 /// `FileOpenFlags`: what an open is for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OpenFlags {

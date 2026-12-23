@@ -131,17 +131,22 @@ fn reads_s3_files_with_signed_requests() {
     connection
         .query(&secret("s", "secret", "eu-west-1", ", SCOPE 's3://elsewhere'"))
         .unwrap();
-    assert!(
-        error(&mut connection, "SELECT count(*) FROM 's3://bucket/dir/a.csv'").contains(
-            "Authentication Failure - this is usually caused by invalid or missing credentials.\n* No \
-                       credentials are provided."
-        )
-    );
+    // (the endpoint comes first, or the request would go to Amazon's)
     connection
         .query(&format!(
-            "SET s3_access_key_id = 'key'; SET s3_secret_access_key = 'secret'; SET s3_region = 'eu-west-1'; \
-             SET s3_endpoint = 'http://127.0.0.1:{port}'; SET s3_url_style = 'path'"
+            "SET s3_endpoint = 'http://127.0.0.1:{port}'; SET s3_url_style = 'path'"
         ))
+        .unwrap();
+    let refused = error(&mut connection, "SELECT count(*) FROM 's3://bucket/dir/a.csv'");
+    assert!(
+        refused.contains(
+            "Authentication Failure - this is usually caused by invalid or missing credentials.\n* No \
+             credentials are provided."
+        ),
+        "{refused}"
+    );
+    connection
+        .query("SET s3_access_key_id = 'key'; SET s3_secret_access_key = 'secret'; SET s3_region = 'eu-west-1'")
         .unwrap();
     assert_eq!(
         text(&mut connection, "SELECT count(*) FROM 's3://bucket/dir/a.csv'"),
@@ -3454,4 +3459,51 @@ fn a_partition_filter_lists_only_the_directories_it_allows() {
     b.ignore_start_after.store(true, Ordering::SeqCst);
     let (result, lists) = run(&format!("SELECT {sums} FROM {csv} WHERE y = 2005"));
     assert_eq!((result.unwrap().as_str(), lists), ("300 1500 1799", 31));
+}
+
+/// Remote files are read further ahead than their charge admits, however a query names them: by a pattern, through a
+/// view and as a prepared statement.
+#[test]
+fn files_of_a_pattern_are_read_further_ahead() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    let server = TestServer::start();
+    for part in 0..2 {
+        let path = std::env::temp_dir().join(format!("pintaildb-ahead-{}-{part}.parquet", std::process::id()));
+        let name = path.display();
+        connection
+            .query(&format!(
+                "COPY (SELECT i, hash(i) AS h FROM range(200000) r(i)) TO '{name}' (FORMAT parquet, ROW_GROUP_SIZE 4096)"
+            ))
+            .unwrap();
+        server.put(&format!("bucket/ahead/{part}.parquet"), std::fs::read(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+    }
+    let address = server.url("");
+    let address = address.trim_start_matches("http://").trim_end_matches('/');
+    // an eighth of the limit is for reading ahead: three row groups at their least charge of 16 MiB
+    connection
+        .query(&format!(
+            "SET s3_endpoint = '{address}'; SET s3_use_ssl = false; SET s3_url_style = 'path'; \
+             SET enable_external_file_cache = false; SET threads = 1; SET async_threads = 64; SET memory_limit = '400MB'; \
+             CREATE VIEW ahead AS FROM 's3://bucket/ahead/*.parquet'; \
+             PREPARE ahead AS SELECT sum(h % 2 + i) FROM 's3://bucket/ahead/*.parquet'"
+        ))
+        .unwrap();
+    // long against what a busy machine adds to a request, as a scan reads no further ahead once its reads get slower,
+    // and against the decoding of a row group, as it does so only where it waits for reads
+    server.behaviour.get_delay_ms.store(100, Ordering::SeqCst);
+    let mut most = |sql: &str| {
+        server.behaviour.most_gets_in_flight.store(0, Ordering::SeqCst);
+        connection.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        server.behaviour.most_gets_in_flight.load(Ordering::SeqCst)
+    };
+    for sql in [
+        "SELECT sum(h % 2 + i) FROM 's3://bucket/ahead/*.parquet'",
+        "SELECT sum(h % 2 + i) FROM ahead",
+        "EXECUTE ahead",
+    ] {
+        let at_once = most(sql);
+        // the charge alone gives four: those three, and the one the scan waits for
+        assert!(at_once > 8, "{at_once} at once: {sql}");
+    }
 }

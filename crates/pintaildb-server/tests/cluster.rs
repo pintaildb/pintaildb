@@ -1044,7 +1044,7 @@ async fn a_server_sends_large_queries_to_its_workers_with_the_rights_of_its_user
     // on a machine that is so slow and small that the query misses the target, the workers run it
     ask(&one, "SET threads = 1").await.unwrap();
     let slow = pintaildb_cluster::ClusterProfile {
-        scan_bytes_per_second: 1e4,
+        remote_scan_bytes_per_second: 1e4,
         target_seconds: 0.1,
         ..Default::default()
     };
@@ -1131,9 +1131,9 @@ async fn workers_read_the_listed_folders_with_the_keys_of_the_server() {
     let waiting = cluster.clone();
     let registered = tokio::task::spawn_blocking(move || waiting.wait_for_workers(2, Duration::from_secs(60)));
     assert!(registered.await.unwrap());
-    // on a machine so slow and small (`limits.threads`) that the query misses the target
+    // on a machine that gets so little from the store that the query misses the target
     cluster.set_profile(Some(pintaildb_cluster::ClusterProfile {
-        scan_bytes_per_second: 1e4,
+        storage_bytes_per_second: 1e4,
         target_seconds: 0.1,
         ..Default::default()
     }));

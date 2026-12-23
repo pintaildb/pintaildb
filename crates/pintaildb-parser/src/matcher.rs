@@ -337,7 +337,9 @@ impl<'a> Matcher<'a> {
         if memoized && let Some(cached) = self.memo.get(&(rule, pos)) {
             return cached.clone();
         }
-        if self.stack_base.abs_diff(stack_position()) > self.stack_budget {
+        // once it was too deep the whole match fails: trying the other ways to match every level above takes time that
+        // doubles with each
+        if self.depth_exceeded || self.stack_base.abs_diff(stack_position()) > self.stack_budget {
             self.depth_exceeded = true;
             return None;
         }

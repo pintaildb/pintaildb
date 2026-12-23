@@ -10,6 +10,8 @@ pub mod optimizer;
 pub mod planner;
 pub mod storage;
 
+pub use pintaildb_parser::stack;
+
 /// `NotImplementedException` with the C++ baseline's own wording.
 pub(crate) fn error_not_implemented(message: &str) -> pintaildb_common::Error {
     pintaildb_common::Error::not_implemented(message)

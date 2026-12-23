@@ -50,6 +50,14 @@ fn the_cost_model_chooses_the_nodes() {
     );
     assert!(!plan.contains("Exchange"), "{plan}");
 
+    // what a remote store takes is nothing to a query that reads none of its files
+    let far = ClusterProfile {
+        remote_scan_bytes_per_second: 1.0,
+        storage_bytes_per_second: 1.0,
+        ..ClusterProfile::default()
+    };
+    assert_eq!(explain(&mut connection, far, AGGREGATE), plan);
+
     // a target no single node meets: the fewest nodes that do
     let slow = ClusterProfile {
         threads: 1,
