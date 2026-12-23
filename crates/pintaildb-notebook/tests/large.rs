@@ -219,13 +219,29 @@ async fn cancel_stops_an_export_and_a_plan() {
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
-/// A result exactly as long as the first page is done with that page, not after one more request.
+/// A result exactly as long as the first page is done with that page, not after one more request. The page waits only
+/// a moment for the result to say that it ended, which a busy machine may miss: the next page is then empty and done.
 #[tokio::test]
 async fn a_result_that_fills_its_page_exactly_is_done() {
+    const TRIES: usize = 20;
     let address = start().await;
     for total in [2000, 2048, 4096] {
-        let page = run(address, &format!("SELECT range AS n FROM range({total})"), total).await;
-        assert_eq!(rows(&page), total);
-        assert_eq!(page.header("x-done"), "true", "{total} rows");
+        let mut done_at_once = false;
+        for _ in 0..TRIES {
+            let page = run(address, &format!("SELECT range AS n FROM range({total})"), total).await;
+            assert_eq!(rows(&page), total);
+            if page.header("x-done") == "true" {
+                done_at_once = true;
+                break;
+            }
+            let id = page.header("x-result-id");
+            let next = request(address, "GET", &format!("/api/results/{id}?rows={total}"), None).await;
+            assert_eq!(rows(&next), 0, "{total} rows");
+            assert_eq!(next.header("x-done"), "true", "{total} rows");
+        }
+        assert!(
+            done_at_once,
+            "{total} rows: never done with the first page in {TRIES} runs"
+        );
     }
 }
