@@ -52,6 +52,7 @@ use pintaildb_core::planner::binder::{
 use pintaildb_core::planner::binder::{SessionValues, ShowBehavior, enum_type_from, is_builtin_type};
 use pintaildb_core::planner::column_binding_resolver::resolve_column_bindings;
 use pintaildb_core::planner::statement_names::for_each_table_name;
+use pintaildb_core::stack;
 use pintaildb_core::storage;
 use pintaildb_core::storage::buffer_manager::BufferManager;
 use pintaildb_core::storage::log_writer::WriteAheadLog;
@@ -2957,6 +2958,8 @@ fn statement_type_name(statement: &Statement) -> &'static str {
 #[derive(Debug)]
 pub struct PreparedStatementData {
     statement: Statement,
+    /// how many levels to make room for on the stack to run it ([`stack::with_levels`])
+    levels: usize,
     /// the parameters, lowercase, in order of appearance
     parameters: Vec<String>,
     /// the type of each parameter that binding found (`value_map` with `TryGetType`), by name; one that has no
@@ -4352,7 +4355,17 @@ impl ClientContext {
     }
 
     pub fn query(&mut self, sql: &str) -> Result<MaterializedQueryResult> {
-        self.query_text(sql).map_err(|error| self.process_error(&error, sql))
+        self.with_room_for(sql, |context| {
+            context
+                .query_text(sql)
+                .map_err(|error| context.process_error(&error, sql))
+        })
+    }
+
+    /// Runs `work` with room on the stack for the syntax tree of `sql`, which it makes and drops.
+    fn with_room_for<R>(&mut self, sql: &str, work: impl FnOnce(&mut Self) -> R) -> R {
+        let levels = stack::levels_of_text(sql, self.parser_options().max_expression_depth);
+        stack::with_levels(levels, || work(self))
     }
 
     /// `ClientContext::ProcessError`: the error as JSON with `errors_as_json`, or else with the line it is at.
@@ -4394,9 +4407,12 @@ impl ClientContext {
     /// Runs a statement that [`Self::parse_with_text`] gave, with its `text`, as [`Self::query`] runs `text`; nothing
     /// parses it again.
     pub fn query_parsed(&mut self, statement: Statement, text: &str) -> Result<MaterializedQueryResult> {
-        let _temp = SessionTemp::enter(&self.temp);
-        self.run_statements(vec![(statement, text.to_string())], text)
-            .map_err(|error| self.process_error(&error, text))
+        self.with_room_for(text, |context| {
+            let _temp = SessionTemp::enter(&context.temp);
+            context
+                .run_statements(vec![(statement, text.to_string())], text)
+                .map_err(|error| context.process_error(&error, text))
+        })
     }
 
     /// [`Self::query_parsed`] with what [`Self::query_ends`] asks for: of a SELECT, the first and last `keep` rows.
@@ -4423,12 +4439,10 @@ impl ClientContext {
     /// logs, profiles, `current_query()` and error locations, is the statement printed as SQL.
     pub fn query_statement(&mut self, statement: Statement) -> Result<MaterializedQueryResult> {
         let text = statement.to_string();
-        let _temp = SessionTemp::enter(&self.temp);
         // nothing is parsed: the parser's span is empty, so its timing metrics are 0 with bounds, as for text
         let now = std::time::Instant::now();
         self.parse_span = Some((now, now));
-        self.run_statements(vec![(statement, text.clone())], &text)
-            .map_err(|error| self.process_error(&error, &text))
+        self.query_parsed(statement, &text)
     }
 
     /// [`Self::query_stream`] for a statement already parsed (or built).
@@ -4723,6 +4737,10 @@ impl ClientContext {
 
     /// `ClientContext::Prepare`: checks one statement and keeps it to run later.
     pub fn prepare(&mut self, sql: &str) -> Result<Arc<PreparedStatementData>> {
+        self.with_room_for(sql, |context| context.prepare_text(sql))
+    }
+
+    fn prepare_text(&mut self, sql: &str) -> Result<Arc<PreparedStatementData>> {
         let _temp = SessionTemp::enter(&self.temp);
         // `QueryProfiler::StartQuery`: preparing starts a query, which has no profile until it runs
         self.last_profile = None;
@@ -4775,7 +4793,9 @@ impl ClientContext {
         {
             return Err(error);
         }
-        let declared = parameter_names(&statement.to_string());
+        let text = statement.to_string();
+        let levels = stack::levels_of_text(&text, self.parser_options().max_expression_depth);
+        let declared = parameter_names(&text);
         // `BindingMode::PREPARE`: parameters bind as `BoundParameterExpression`s, which take the types their uses
         // give them
         let mut parameters = Arc::new(ParameterValues::inferring(declared.clone()));
@@ -4867,6 +4887,7 @@ impl ClientContext {
         }
         Ok(Arc::new(PreparedStatementData {
             statement,
+            levels,
             parameters: seen,
             parameter_types,
             result_types,
@@ -4895,27 +4916,31 @@ impl ClientContext {
         binder.parameters = Some(parameters.clone());
         binder.session = Some(self.session_values());
         let bound = pintaildb_core::function::binder::while_preparing(|| binder.bind(statement))?;
-        if bound
-            .types
-            .iter()
-            .any(|ty| ty.contains_id(pintaildb_common::types::LogicalTypeId::Unknown))
-        {
-            return Err(Error::new(
-                ErrorKind::ParameterNotResolved,
-                "Could not determine the types of the prepared statement parameters",
-            ));
-        }
-        use pintaildb_core::planner::binder::StatementReturnType;
-        // `PintailDBPreparedStatementsFunction`: the types of a plan that was kept, which one that reads the data of the
-        // database is not (the statistics it was planned with could change)
-        let result_types = match bound.return_type {
-            StatementReturnType::ChangedRows => Some(vec!["BIGINT".to_string()]),
-            StatementReturnType::QueryResult if !reads_database(&bound.plan) => {
-                Some(bound.types.iter().map(ToString::to_string).collect())
+        stack::with_levels(binder.levels_below(), || {
+            // the whole of it moves in, so that its plan is dropped in here
+            let bound = bound;
+            if bound
+                .types
+                .iter()
+                .any(|ty| ty.contains_id(pintaildb_common::types::LogicalTypeId::Unknown))
+            {
+                return Err(Error::new(
+                    ErrorKind::ParameterNotResolved,
+                    "Could not determine the types of the prepared statement parameters",
+                ));
             }
-            _ => None,
-        };
-        Ok((Some((bound.names, bound.types)), result_types))
+            use pintaildb_core::planner::binder::StatementReturnType;
+            // `PintailDBPreparedStatementsFunction`: the types of a plan that was kept, which one that reads the data of
+            // the database is not (the statistics it was planned with could change)
+            let result_types = match bound.return_type {
+                StatementReturnType::ChangedRows => Some(vec!["BIGINT".to_string()]),
+                StatementReturnType::QueryResult if !reads_database(&bound.plan) => {
+                    Some(bound.types.iter().map(ToString::to_string).collect())
+                }
+                _ => None,
+            };
+            Ok((Some((bound.names, bound.types)), result_types))
+        })
     }
 
     /// `ClientContext::GetTableNames`: the tables the single statement of `sql` reads, bound in
@@ -4931,7 +4956,10 @@ impl ClientContext {
         binder.session = Some(self.session_values());
         let names = binder.extract_table_names(qualified);
         // binding reads files, as in `prepare_with_files`
-        pintaildb_core::execution::file_system::with_file_system(Some(self.start_files()), || binder.bind(statement))?;
+        let bound = pintaildb_core::execution::file_system::with_file_system(Some(self.start_files()), || {
+            binder.bind(statement)
+        })?;
+        stack::with_levels(binder.levels_below(), || drop(bound));
         Ok(names.names())
     }
 
@@ -5054,7 +5082,7 @@ impl ClientContext {
         let profiler = profiled.map(|_| Arc::new(pintaildb_core::execution::profiler::OperatorProfiler::default()));
         self.arm_result_request(&prepared.statement);
         let result = pintaildb_core::execution::profiler::with_profiler(profiler.clone(), || {
-            self.run_statement(&prepared.statement)
+            stack::with_levels(prepared.levels, || self.run_statement(&prepared.statement))
         });
         self.result_target = None;
         self.prepared_collation = collation;
@@ -7331,6 +7359,7 @@ impl ClientContext {
         binder.session = Some(self.session_values());
         let bound = binder.bind(&Statement::Select(view.query.clone()))?;
         let mut names = bound.names;
+        stack::with_levels(binder.levels_below(), || drop(bound.plan));
         for (name, alias) in names.iter_mut().zip(&view.aliases) {
             name.clone_from(alias);
         }
@@ -7375,6 +7404,12 @@ impl ClientContext {
     /// The SQL of the optimized plan of `statement` (`LogicalPlanSQLExporter::Export`), or `None` for a
     /// plan without one when `allow_unsupported`.
     fn export_sql(&mut self, statement: &Statement, allow_unsupported: bool) -> Result<Option<String>> {
+        stack::with_levels(stack::MAX_LEVELS, || {
+            self.export_sql_inner(statement, allow_unsupported)
+        })
+    }
+
+    fn export_sql_inner(&mut self, statement: &Statement, allow_unsupported: bool) -> Result<Option<String>> {
         if let Some((database, routed)) = self.route_to_database(statement)? {
             let previous = std::mem::replace(&mut self.db, database);
             let result = self.export_sql(&routed, allow_unsupported);
@@ -7620,6 +7655,18 @@ impl ClientContext {
     }
 
     fn explain(
+        &mut self,
+        statement: &Statement,
+        explain_type: ExplainType,
+        format: &str,
+    ) -> Result<MaterializedQueryResult> {
+        // the plan, its trees and what draws them recurse for each level, and how many there are shows only on the way
+        stack::with_levels(stack::MAX_LEVELS, || {
+            self.explain_inner(statement, explain_type, format)
+        })
+    }
+
+    fn explain_inner(
         &mut self,
         statement: &Statement,
         explain_type: ExplainType,
@@ -8802,6 +8849,17 @@ impl ClientContext {
         binder.parameters = self.parameters.clone();
         binder.session = Some(self.session_values());
         let bound = binder.bind(statement)?;
+        // all that is left recurses over the plan: optimizing it, planning and running it, and dropping it
+        stack::with_levels(binder.levels_below(), || self.run_bound(statement, bound, profiling))
+    }
+
+    /// Optimizes, plans and runs what `statement` bound to.
+    fn run_bound(
+        &mut self,
+        statement: &Statement,
+        bound: pintaildb_core::planner::binder::BoundStatement,
+        profiling: Option<std::time::Instant>,
+    ) -> Result<MaterializedQueryResult> {
         let planned = profiling.map(|_| std::time::Instant::now());
         let mut optimizers = Vec::new();
         let options = self.optimizer_options();

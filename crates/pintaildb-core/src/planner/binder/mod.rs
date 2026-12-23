@@ -66,6 +66,7 @@ pub use table_functions::named_argument;
 mod window;
 
 use crate::optimizer::OptimizerOptions;
+use crate::stack;
 pub use alter::{BoundAlter, BoundTableAlter};
 pub use expression::{enum_type_from, is_builtin_type};
 pub(crate) use statements::range_parameters;
@@ -85,7 +86,7 @@ use pintaildb_parser::ast;
 use pintaildb_parser::ast::Statement;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// What a statement returns to the client (`StatementReturnType`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1262,6 +1263,12 @@ pub struct Binder<'a> {
     macro_arguments: Vec<(String, ast::Expr)>,
     /// How many scalar macros the expression being bound is nested in.
     macro_depth: usize,
+    /// how many queries what is being bound is inside, itself included (`Binder::depth`)
+    query_depth: usize,
+    /// how many levels of anything nested what is being bound is inside: queries, FROM clauses and expressions
+    levels: usize,
+    /// the most [`Self::levels`] has been, in the binders of the queries inside of this one too
+    deepest: Arc<AtomicUsize>,
     /// how many UNNESTs a user wrote the expression being bound is inside (`UnnestBinder::unnest_level`)
     unnest_level: usize,
     /// The parameters of the prepared statement being bound, if it is one.
@@ -1390,6 +1397,9 @@ impl<'a> Binder<'a> {
             bound_macros: Vec::new(),
             macro_arguments: Vec::new(),
             macro_depth: 0,
+            query_depth: 0,
+            levels: 0,
+            deepest: Arc::default(),
             unnest_level: 0,
             parameters: None,
             ctes: Vec::new(),
@@ -1448,7 +1458,9 @@ impl<'a> Binder<'a> {
         self.search_schema = Some(schema.to_string());
         self.defining = true;
         let bound = self.bind_select_statement(query)?;
-        if aliases.len() > bound.names.len() {
+        let columns = bound.names.len();
+        stack::with_levels(self.levels_below(), || drop(bound));
+        if aliases.len() > columns {
             return Err(binder_error("More VIEW aliases than columns in query result"));
         }
         let mut read = self.read_entries.lock().expect("not poisoned").clone();
@@ -1488,6 +1500,9 @@ impl<'a> Binder<'a> {
     fn child_binder(&self) -> Binder<'a> {
         let mut binder = Binder::with_options(self.catalog, self.options.clone());
         binder.next_table_index = self.next_table_index;
+        binder.query_depth = self.query_depth;
+        binder.levels = self.levels;
+        binder.deepest = self.deepest.clone();
         binder.bound_views = self.bound_views.clone();
         binder.bound_macros = self.bound_macros.clone();
         binder.macro_arguments = self.macro_arguments.clone();
@@ -1529,11 +1544,49 @@ impl<'a> Binder<'a> {
     /// `Planner::CreatePlan`: binds and plans one statement.
     pub fn bind(&mut self, statement: &Statement) -> Result<BoundStatement> {
         let mut bound = self.bind_statement(statement)?;
-        crate::planner::subquery::flatten_subqueries(&mut bound.plan, &mut self.next_table_index);
-        if self.options.delim_join_as_cte {
-            crate::planner::delim_join_cte::rewrite_delim_joins(&mut bound.plan, &mut self.next_table_index);
-        }
+        stack::with_levels(self.levels_below(), || {
+            crate::planner::subquery::flatten_subqueries(&mut bound.plan, &mut self.next_table_index);
+            if self.options.delim_join_as_cte {
+                crate::planner::delim_join_cte::rewrite_delim_joins(&mut bound.plan, &mut self.next_table_index);
+            }
+        });
         Ok(bound)
+    }
+
+    /// How many levels what this binder bound nests, for [`stack::with_levels`]: what goes over its plan, or drops it,
+    /// recurses for each.
+    pub fn levels_below(&self) -> usize {
+        self.deepest.load(Ordering::Relaxed).saturating_sub(self.levels)
+    }
+
+    /// Binds something one level further inside, with room on the stack for it.
+    fn nested<R>(&mut self, bind: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        if self.levels >= stack::MAX_LEVELS {
+            return Err(binder_error(format!(
+                "The query nests more than {} levels deep",
+                stack::MAX_LEVELS
+            )));
+        }
+        self.levels += 1;
+        self.deepest.fetch_max(self.levels, Ordering::Relaxed);
+        let result = stack::ensure(|| bind(self));
+        self.levels -= 1;
+        result
+    }
+
+    /// `Binder::IncreaseDepth`: [`Self::nested`] for a query, of which `max_expression_depth` can be in each other.
+    fn nested_query<R>(&mut self, bind: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        let limit = self.options.parser.max_expression_depth;
+        if self.query_depth >= limit {
+            return Err(binder_error(format!(
+                "Max expression depth limit of {limit} exceeded. Use \"SET max_expression_depth TO x\" to increase the \
+                 maximum expression depth."
+            )));
+        }
+        self.query_depth += 1;
+        let result = self.nested(bind);
+        self.query_depth -= 1;
+        result
     }
 
     fn bind_statement(&mut self, statement: &Statement) -> Result<BoundStatement> {

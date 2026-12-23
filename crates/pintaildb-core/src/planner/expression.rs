@@ -92,6 +92,8 @@ pub struct BoundSubquery {
     pub raw: Option<LogicalOperator>,
     /// the correlated columns, as the plan refers to them
     pub correlated: Vec<ColumnBinding>,
+    /// how many levels the plan nests, for the stack that running it takes ([`crate::stack::with_levels`])
+    pub levels: usize,
     /// a volatile plan runs for every row, and not per combination of correlated values
     pub volatile: bool,
     /// `scalar_subquery_error_on_multiple_rows`
@@ -668,6 +670,7 @@ impl BoundExpr {
                     plan,
                     raw: None,
                     correlated: subquery.correlated.clone(),
+                    levels: subquery.levels,
                     volatile: subquery.volatile,
                     error_on_multiple_rows: subquery.error_on_multiple_rows,
                     row: subquery.row,

@@ -47,6 +47,8 @@ pintaildb-tpch = { path = "crates/pintaildb-tpch", version = "=0.1.5" }
 pintaildb-tpcds = { path = "crates/pintaildb-tpcds", version = "=0.1.5" }
 parking_lot = "0.13.0"
 rayon = "1.12.0"
+# room on the stack for deeply nested queries
+stacker = "0.1.25"
 proptest = "1.12.0"
 criterion = "0.8.2"
 clap = { version = "4.6.10", features = ["derive"] }
