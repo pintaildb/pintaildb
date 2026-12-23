@@ -43,7 +43,6 @@
 - The server's Docker image, started without a configuration, says how to make one and start with it. Before, it only said
   "No such file or directory"
   ([#21](https://github.com/pintaildb/pintaildb/pull/21)).
-
 - `dbgen` and `dsdgen` leave nothing behind when they fail or are stopped outside a transaction: new tables go, and tables
   that were there keep their old rows. Before, the tables and part of the rows stayed
   ([#29](https://github.com/pintaildb/pintaildb/pull/29)).
