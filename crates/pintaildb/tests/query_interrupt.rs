@@ -17,12 +17,10 @@ fn scalar(connection: &mut pintaildb::Connection, sql: &str) -> String {
 
 /// Interrupts through `handle` until the query on the other thread reports back. Interrupting more than once covers
 /// an interrupt that lands before the query starts, which the start of its auto-commit transaction clears.
-/// Long enough apart that the next one doesn't come between the end of the query and its report, where it would stay
-/// for the statement after.
 fn interrupt_until_done<T>(handle: &InterruptHandle, done: &mpsc::Receiver<T>) -> T {
     loop {
         handle.interrupt();
-        match done.recv_timeout(Duration::from_secs(1)) {
+        match done.recv_timeout(Duration::from_millis(20)) {
             Ok(value) => return value,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the query thread panicked"),
@@ -46,8 +44,7 @@ fn interrupt_stops_a_running_query_and_the_connection_runs_the_next() {
     let mut connection = worker.join().unwrap();
     assert_eq!(error.kind, ErrorKind::Interrupt);
     assert!(error.to_string().contains("Interrupted!"), "{error}");
-    // the failed statement cleared the flag
-    assert!(!handle.is_interrupted());
+    // the flag may be set again: the last interrupt can come between the end of the query and its report
     assert_eq!(scalar(&mut connection, "SELECT 42"), "42");
 }
 
@@ -67,11 +64,14 @@ fn interrupt_while_idle_in_a_transaction_stops_its_next_statement() {
     connection
         .query("CREATE TABLE t AS SELECT * FROM range(10) r(i)")
         .unwrap();
-    connection.interrupt_handle().interrupt();
+    let handle = connection.interrupt_handle();
+    handle.interrupt();
     let error = connection
         .query("SELECT sum(i) FROM t")
         .expect_err("the pending interrupt stops the statement");
     assert_eq!(error.kind, ErrorKind::Interrupt);
+    // the failed statement cleared the flag
+    assert!(!handle.is_interrupted());
     connection.query("ROLLBACK").unwrap();
     assert_eq!(scalar(&mut connection, "SELECT 3"), "3");
 }
