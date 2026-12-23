@@ -5594,6 +5594,20 @@ impl AggregateFunction {
         states: &mut [AggregateState],
     ) -> Result<bool> {
         let ty = input.logical_type();
+        // of arguments that do not lie as they are, only the rows asked for are made so: a window asks for a few rows of
+        // the same vector many times
+        if ty.id() == LogicalTypeId::Struct
+            && input.vector_type() != VectorType::Flat
+            && rows.len() < count
+            && matches!(self.kept_form(ty), Some(KeptForm::Quantile | KeptForm::Joined))
+        {
+            let mut taken = input.clone();
+            let of = rows.iter().map(|&(row, _)| row as u32).collect();
+            taken.slice(&SelectionVector::from_vec(of), rows.len());
+            taken.flatten(rows.len());
+            let rows: Vec<(usize, usize)> = rows.iter().map(|&(_, group)| group).enumerate().collect();
+            return self.keep_rows(&taken, rows.len(), &rows, states);
+        }
         let packed = |input: &Vector| match ty.id() {
             LogicalTypeId::Struct => packed_arguments(input, count),
             _ => vec![input.clone()],
