@@ -17,10 +17,12 @@ fn scalar(connection: &mut pintaildb::Connection, sql: &str) -> String {
 
 /// Interrupts through `handle` until the query on the other thread reports back. Interrupting more than once covers
 /// an interrupt that lands before the query starts, which the start of its auto-commit transaction clears.
+/// Long enough apart that the next one doesn't come between the end of the query and its report, where it would stay
+/// for the statement after.
 fn interrupt_until_done<T>(handle: &InterruptHandle, done: &mpsc::Receiver<T>) -> T {
     loop {
         handle.interrupt();
-        match done.recv_timeout(Duration::from_millis(20)) {
+        match done.recv_timeout(Duration::from_secs(1)) {
             Ok(value) => return value,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the query thread panicked"),
