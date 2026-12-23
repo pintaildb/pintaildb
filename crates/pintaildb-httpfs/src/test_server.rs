@@ -103,6 +103,9 @@ pub struct Behaviour {
     pub short_ranges: AtomicBool,
     /// each GET of a file waits this long before it is answered
     pub get_delay_ms: AtomicUsize,
+    /// the GETs of files being answered, and the most there were at once
+    pub gets_in_flight: AtomicUsize,
+    pub most_gets_in_flight: AtomicUsize,
     /// the requests with a signature in the URL (presigned) that were let through
     pub presigned: AtomicUsize,
     /// the next this many requests get 503
@@ -352,10 +355,16 @@ impl TestServer {
                             version_id,
                         };
                         if !head {
+                            let at_once = self.behaviour.gets_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            self.behaviour.most_gets_in_flight.fetch_max(at_once, Ordering::SeqCst);
                             let delay = self.behaviour.get_delay_ms.load(Ordering::SeqCst);
                             std::thread::sleep(std::time::Duration::from_millis(delay as u64));
                         }
-                        self.answer(head, &percent_decode(file), range, &conditions)
+                        let answer = self.answer(head, &percent_decode(file), range, &conditions);
+                        if !head {
+                            self.behaviour.gets_in_flight.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        answer
                     }
                 },
             };

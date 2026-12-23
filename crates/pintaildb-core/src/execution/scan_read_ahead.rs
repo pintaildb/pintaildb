@@ -21,7 +21,7 @@
 //! of remote files finds it out ([`Pace`]), beyond the jobs the charge admits and within the same reservation.
 
 use parking_lot::{Condvar, Mutex};
-use pintaildb_common::file_system::times_throttled;
+use pintaildb_common::file_system::RemoteAnswers;
 use pintaildb_common::{Error, ErrorKind, Result};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -806,12 +806,12 @@ impl<J> ScanReadAhead<J> {
         self.throw_if_error()
     }
 
-    /// `ReservationDepth`: one job stays queued over budget.
-    /// The most jobs at once that the store takes, of the memory's no matter.
+    /// The most jobs at once that the store lets the scan read, whatever the memory for reading ahead allows.
     fn most_at_once(&self) -> usize {
         self.pace.as_ref().map_or(usize::MAX, |pace| pace.most())
     }
 
+    /// `ReservationDepth`: one job stays queued over budget.
     fn reservation_depth(&self) -> usize {
         self.depth_at(self.pending_io_bytes.load(Ordering::Acquire))
             .min(self.most_at_once())
@@ -886,7 +886,6 @@ impl<J> ScanReadAhead<J> {
             let finish = Arc::clone(&completion);
             let executor = self.executor.clone();
             let work = task.work;
-            let bytes = task.bytes;
             let pace = self.pace.clone();
             let (jobs, async_threads) = (Arc::clone(&self.active_jobs), self.async_threads);
             self.executor.schedule(
@@ -894,14 +893,17 @@ impl<J> ScanReadAhead<J> {
                     let started = pace
                         .as_ref()
                         .map(|pace| (pace.round.load(Ordering::Acquire), Instant::now()));
-                    let before = times_throttled();
+                    let before = RemoteAnswers::of_this_thread();
                     let done = work();
                     if let (Some(pace), Some((round, at)), Ok(())) = (&pace, started, &done) {
                         let (running, jobs) = (executor.running(), jobs.load(Ordering::Acquire));
-                        if times_throttled() == before {
-                            pace.finished(round, bytes, at.elapsed(), running, async_threads, jobs);
-                        } else {
+                        let after = RemoteAnswers::of_this_thread();
+                        // what a cache had says nothing of the store
+                        let bytes = after.bytes.wrapping_sub(before.bytes);
+                        if after.throttled != before.throttled {
                             pace.throttled(round, jobs);
+                        } else if bytes > 0 {
+                            pace.finished(round, bytes, at.elapsed(), running, async_threads, jobs);
                         }
                     }
                     if let Err(error) = done {
@@ -1203,7 +1205,8 @@ mod tests {
     }
 
     /// The most jobs read at once of a scan of 300 jobs that read `bytes` each, from a store that takes 4 ms a read.
-    fn most_at_once(remote: bool, bytes: u64) -> usize {
+    /// The first `cached` of them take no time and ask no store.
+    fn most_reads(remote: bool, bytes: u64, cached: usize) -> usize {
         let config = ReadAheadConfig {
             async_threads: 48,
             ..config(-1)
@@ -1217,10 +1220,15 @@ mod tests {
             }
             next += 1;
             let (reading, most) = (Arc::clone(&reading), Arc::clone(&most));
+            let asks = next > cached;
             let work = Box::new(move || {
+                if !asks {
+                    return Ok(());
+                }
                 most.fetch_max(reading.fetch_add(1, Ordering::AcqRel) + 1, Ordering::AcqRel);
                 std::thread::sleep(Duration::from_millis(4));
                 reading.fetch_sub(1, Ordering::AcqRel);
+                RemoteAnswers::count(bytes, false);
                 Ok(())
             });
             Ok(Produced::Job(next - 1, (), vec![IoTask { bytes, work }]))
@@ -1236,10 +1244,19 @@ mod tests {
     #[test]
     fn only_remote_scans_read_more_than_the_charge_admits_and_within_the_budget() {
         // a thread's budget is 64 MiB, and a job is charged at least 16
-        assert!(most_at_once(false, 1 << 20) <= 5);
-        let remote = most_at_once(true, 1 << 20);
+        assert!(most_reads(false, 1 << 20, 0) <= 5);
+        let remote = most_reads(true, 1 << 20, 0);
         assert!(remote >= 12, "{remote} at once");
-        let large = most_at_once(true, 12 << 20);
+        let large = most_reads(true, 12 << 20, 0);
         assert!(large <= 6, "{large} at once are over the budget");
+    }
+
+    #[test]
+    fn what_a_cache_had_does_not_count_as_a_fast_store() {
+        // a few of the first round, and half of the scan
+        for cached in [6, 150] {
+            let most = most_reads(true, 1 << 20, cached);
+            assert!(most >= 12, "{most} at once with {cached} cached");
+        }
     }
 }
