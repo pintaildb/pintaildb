@@ -635,6 +635,82 @@ fn floats_take_the_codec_that_suits_them() {
     assert_eq!(compression(&mut connection, "[1]"), ["ALPRD"]);
 }
 
+/// Regular steps in the data don't hide its decimals from the samples that ALP takes: such columns are stored as ALP,
+/// in as few segments as their digits need, and all come back bit for bit.
+#[test]
+fn regular_decimals_take_alp() {
+    const ROWS: usize = 300_123;
+    // the column, its codec as a DOUBLE and the most segments of it, and its codec as a FLOAT, if that is one alone:
+    // ALP brings back fewer FLOATs, as it multiplies them with 24 bits
+    let columns = [
+        ("i / 10", "ALP", 3, Some("ALP")),
+        ("i / 100", "ALP", 3, Some("ALP")),
+        ("i / 4", "ALP", 3, Some("ALP")),
+        ("i / 8", "ALP", 5, None),
+        ("i * 0.05::DOUBLE", "ALP", 3, None),
+        ("(i % 4096) / 10", "ALP", 3, Some("ALP")),
+        ("(hash(i) % 100000)::BIGINT / 100", "ALP", 5, Some("ALPRD")),
+        ("CASE WHEN i % 7 = 0 THEN NULL ELSE i / 10 END", "ALP", 3, Some("ALP")),
+        ("sqrt(i)", "ALPRD", 10, None),
+        ("sin(i)", "ALPRD", 10, Some("ALPRD")),
+    ];
+    let special = "CASE i % 1000 WHEN 1 THEN 'NaN'::DOUBLE WHEN 2 THEN 'Infinity'::DOUBLE \
+                   WHEN 3 THEN '-Infinity'::DOUBLE WHEN 4 THEN -0.0::DOUBLE ELSE i / 10 END";
+    let file = path("regular_decimals.db");
+    let db = Database::open(&file, false).unwrap();
+    let mut connection = db.connect().unwrap();
+    let exprs = columns.iter().map(|column| column.0).chain([special]);
+    let doubles: Vec<String> = exprs
+        .enumerate()
+        .map(|(at, sql)| format!("({sql})::DOUBLE AS d{at}, ({sql})::FLOAT AS f{at}"))
+        .collect();
+    let query = format!("SELECT i, {} FROM range({ROWS}) r(i)", doubles.join(", "));
+    run(&mut connection, &format!("CREATE TABLE t AS {query}"));
+    run(&mut connection, "CHECKPOINT");
+    drop(connection);
+    drop(db);
+    // read from the file, not from what the writer had in memory
+    let db = Database::open(&file, false).unwrap();
+    let mut connection = db.connect().unwrap();
+    let segments = |connection: &mut Connection, name: &str| {
+        let sql = format!(
+            "SELECT string_agg(DISTINCT compression, ','), count(*) FROM pragma_storage_info('t') \
+             WHERE column_name = '{name}' AND segment_type IN ('DOUBLE', 'FLOAT')"
+        );
+        let row = rows(connection, &sql).remove(0);
+        let (codecs, count) = row.split_once('|').unwrap();
+        (codecs.to_string(), count.parse::<usize>().unwrap())
+    };
+    for (at, (sql, double, most, float)) in columns.into_iter().enumerate() {
+        let (codecs, count) = segments(&mut connection, &format!("d{at}"));
+        assert_eq!(codecs, double, "{sql} as DOUBLE");
+        assert!(count <= most, "{sql} takes {count} segments");
+        if let Some(float) = float {
+            assert_eq!(segments(&mut connection, &format!("f{at}")).0, float, "{sql} as FLOAT");
+        }
+    }
+    assert_eq!(
+        segments(&mut connection, &format!("d{}", columns.len())).0,
+        "ALP",
+        "with NaN"
+    );
+    // as text, so that -0.0 isn't 0.0 and NaN is NaN
+    for at in 0..=columns.len() {
+        let sql = format!(
+            "SELECT count(*) FROM t JOIN ({query}) q USING (i) \
+             WHERE t.d{at}::VARCHAR IS NOT DISTINCT FROM q.d{at}::VARCHAR \
+             AND t.f{at}::VARCHAR IS NOT DISTINCT FROM q.f{at}::VARCHAR"
+        );
+        assert_eq!(rows(&mut connection, &sql), [ROWS.to_string()], "column {at}");
+    }
+    // for `tools/check_written.py`
+    if let Some(target) = std::env::var_os("PINTAILDB_KEEP_FLOATS") {
+        drop(connection);
+        drop(db);
+        std::fs::copy(&file, std::path::Path::new(&target).join("regular.db")).unwrap();
+    }
+}
+
 /// Zeros of both signs are one value to the statistics, and two to the file.
 #[test]
 fn a_column_of_both_zeros_is_not_constant() {
