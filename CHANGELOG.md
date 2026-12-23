@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Performance
+
+- A filter `column NOT IN (...)` with many constants no longer takes longer with each constant
+  ([#45](https://github.com/pintaildb/pintaildb/pull/45)).
+- Filters that compare two columns of dates, timestamps or integers with each other, such as `shipped < received`, are faster
+  ([#44](https://github.com/pintaildb/pintaildb/pull/44)).
+- DOUBLE and FLOAT columns of evenly spaced decimals, such as prices in steps of 0.05, take much less space in a database file: a
+  column with the numbers 0.0, 0.1, 0.2 and so on is about a quarter of its size before
+  ([#37](https://github.com/pintaildb/pintaildb/pull/37)).
+
+## 0.2.0
+
+### Changes that may need attention
+
+- **Deeply nested queries could end the whole process, in 0.1.5 and earlier,** also a server's: a few hundred subqueries in each
+  other were enough. They run now, or give an error. Servers that run queries of users they don't trust should update. See
+  Fixes.
+- **Breaking:** `time_bucket` can give another type than before, a text as its third argument is no longer ignored, and an
+  infinite date with an infinite origin gives NULL. See Breaking changes.
+- **Remote files:** queries of S3 and other stores fail less often when the store asks for fewer requests, and read Parquet files
+  faster with few threads. See Fixes and Performance.
+- **Notebook:** browsers can open the server's notebook with `[tls]` on, which failed in every version before. See Fixes.
+
 ### Breaking changes
 
 - `time_bucket` with an origin of another type gives the type that both cast to, as in DuckDB: a DATE with a TIMESTAMP as

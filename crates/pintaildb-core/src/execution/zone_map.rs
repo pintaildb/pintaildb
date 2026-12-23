@@ -2038,9 +2038,35 @@ impl Group<'_> {
         }
     }
 
+    /// Whether every row of the group is NULL or in `list`, or `list` has a NULL, so that none passes
+    /// `child NOT IN (list)`.
+    fn all_in_list(&self, child: &BoundExpr, list: &super::not_in_list::NotInList) -> bool {
+        if list.has_null() {
+            return true;
+        }
+        let BoundExprKind::Reference(index) = child.kind else {
+            return self.never_true(&list.expression(child));
+        };
+        let Some(zone) = self.zone(index).filter(|zone| !zone.unknown && zone.elements.is_none()) else {
+            return false;
+        };
+        let (Some(min), Some(max)) = (&zone.min, &zone.max) else {
+            // no value but NULLs
+            return true;
+        };
+        if min.logical_type().is_integral()
+            && let (Some(min), Some(max)) = (min.as_i128(), max.as_i128())
+        {
+            return list.has_all(min, max);
+        }
+        // of other types only a group with a single value is known to be in the list
+        compare_values(ComparisonOp::Equal, min, max) == Some(true) && self.never_true(&list.expression(child))
+    }
+
     /// Whether no row of the group can make `expr` true.
     fn never_true(&self, expr: &BoundExpr) -> bool {
         match &expr.kind {
+            BoundExprKind::NotInList { child, list } => self.all_in_list(child, list),
             // `BarrierStats`: the statistics of what is in it
             BoundExprKind::Function { function, children, .. }
                 if function.name == "__internal_barrier" && children.len() == 1 =>

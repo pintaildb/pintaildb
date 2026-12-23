@@ -1750,7 +1750,8 @@ fn constant_range(conjunct: &BoundExpr, position: usize) -> Option<(i64, i64)> {
 /// The rows of the first `count` of `vector` whose values are in `lower..=upper`, if it holds integers.
 fn select_range(vector: &Vector, count: usize, (lower, upper): (i64, i64)) -> Option<Vec<u32>> {
     let unified = vector.to_unified(count);
-    let mut kept = Vec::with_capacity(count);
+    // room for the 64 rows past the last that `select_blocks` writes before it cuts them back
+    let mut kept = Vec::with_capacity(count + 64);
     macro_rules! keep {
         ($t:ty) => {{
             // the bounds in the column's type: no value lies past what that holds

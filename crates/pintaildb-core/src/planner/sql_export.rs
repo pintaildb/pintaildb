@@ -3191,6 +3191,9 @@ impl Exporter<'_> {
             BoundExprKind::JoinFilter { .. } | BoundExprKind::TopNFilter { .. } => {
                 return Err("A dynamic filter has no SQL export".into());
             }
+            BoundExprKind::NotInList { .. } => {
+                return Err("A filter of a physical scan has no SQL export".into());
+            }
             BoundExprKind::Reference(index) => {
                 let Some(expr) = self.lambdas.last().and_then(|l| l.get(*index)) else {
                     return Err("A bound reference has no SQL export".into());
