@@ -53,9 +53,11 @@ RUN useradd --system --uid 10001 --user-group --home-dir /var/lib/pintaildb pint
  && mkdir -p /var/lib/pintaildb/notebooks /var/backups/pintaildb /etc/pintaildb/tls \
  && chown -R pintaildb:pintaildb /var/lib/pintaildb /var/backups/pintaildb
 COPY --from=build /usr/local/lib/pintaildb/ /usr/local/lib/pintaildb/
-# picks the x86-64-v3 build where it runs (docker/pintaildb-server.sh)
+# picks the x86-64-v3 build where it runs, and makes the default configuration (docker/pintaildb-server.sh)
 COPY --chmod=755 crates/pintaildb-server/docker/pintaildb-server.sh /usr/local/bin/pintaildb-server
 COPY crates/pintaildb-server/docker/pintaildb-server.toml /etc/pintaildb/pintaildb-server.example.toml
+# what the server runs with when no configuration is mounted
+COPY --chmod=644 crates/pintaildb-server/docker/default.toml /usr/local/lib/pintaildb/default.toml
 USER pintaildb
 WORKDIR /var/lib/pintaildb
 VOLUME /var/lib/pintaildb

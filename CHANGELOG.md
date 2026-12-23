@@ -19,6 +19,13 @@
 - Workers (experimental): when a worker dies, the part of a query that it ran runs again on the workers left, or in the
   server when none is left, where the query failed before. It still fails if rows of that part were already passed on
   ([#16](https://github.com/pintaildb/pintaildb/pull/16), [#PRNUM](https://github.com/pintaildb/pintaildb/pull/PRNUM)).
+- Workers (experimental): `network_gbps` in `[cluster]` tells the server how fast the network between its workers is. On one
+  slower than the default of 10 Gbit/s, it then keeps queries that the workers would only make slower, as far as it can
+  estimate that
+  ([#27](https://github.com/pintaildb/pintaildb/pull/27)).
+- The server's Docker image starts without a configuration file: `docker run` gives a server with the notebook and the user
+  `pintaildb`, whose password is `PINTAILDB_PASSWORD` or a random one that the log shows
+  ([#25](https://github.com/pintaildb/pintaildb/pull/25)).
 
 ### Fixes
 
@@ -40,9 +47,6 @@
   ([#12](https://github.com/pintaildb/pintaildb/pull/12)).
 - With `[tls]` on, browsers can open the server's notebook. In 0.1.5 and earlier, the TLS handshake failed
   ([#23](https://github.com/pintaildb/pintaildb/pull/23)).
-- The server's Docker image, started without a configuration, says how to make one and start with it. Before, it only said
-  "No such file or directory"
-  ([#21](https://github.com/pintaildb/pintaildb/pull/21)).
 
 ### Performance
 

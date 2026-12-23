@@ -1,6 +1,6 @@
 //! The server's configuration: where it listens, where the databases live, and who may log in to which.
 
-use pintaildb_cluster::{SecurityOptions, TlsFiles};
+use pintaildb_cluster::{ClusterProfile, SecurityOptions, TlsFiles};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -583,6 +583,10 @@ pub struct Cluster {
     /// A query that the server expects to take longer than this on its own goes to the workers, in milliseconds.
     #[serde(default = "default_cluster_target_ms")]
     pub target_ms: u64,
+    /// The network between the processes of the cluster, in Gbit/s: the slower it is, the fewer queries are worth
+    /// sending to the workers.
+    #[serde(default = "default_cluster_network_gbps")]
+    pub network_gbps: f64,
 }
 
 /// The `[cluster.tls]` section, as PEM files: every process of the cluster has a certificate of the cluster's CA.
@@ -606,6 +610,10 @@ fn default_cluster_target_ms() -> u64 {
     1000
 }
 
+fn default_cluster_network_gbps() -> f64 {
+    ClusterProfile::default().network_bytes_per_second * 8.0 / 1e9
+}
+
 /// The environment variable with the secret of a cluster: arguments show in the list of processes.
 pub const CLUSTER_SECRET: &str = "PINTAILDB_CLUSTER_SECRET";
 
@@ -622,6 +630,15 @@ impl Cluster {
             .clone()
             .map(|ClusterTls { ca, cert, key, name }| TlsFiles { ca, cert, key, name });
         Ok(SecurityOptions { secret, tls })
+    }
+
+    /// What the cost model takes the cluster to be like; the workers and their threads it counts itself.
+    pub fn profile(&self) -> ClusterProfile {
+        ClusterProfile {
+            target_seconds: self.target_ms as f64 / 1e3,
+            network_bytes_per_second: self.network_gbps * 1e9 / 8.0,
+            ..ClusterProfile::default()
+        }
     }
 }
 
@@ -1025,6 +1042,11 @@ impl Config {
         if self.limits.threads == Some(0) {
             return Err("limits.threads must be at least 1".into());
         }
+        if let Some(cluster) = &self.cluster
+            && !(cluster.network_gbps.is_finite() && cluster.network_gbps > 0.0)
+        {
+            return Err("cluster.network_gbps must be a number above 0".into());
+        }
         if let Some(notebook) = &self.notebook {
             if notebook.state_dir(self.data_dir.as_deref()).is_none() {
                 return Err("[notebook] needs state_dir, as the server has no data_dir".into());
@@ -1345,6 +1367,26 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         assert_eq!(security.secret, "a-secret-of-a-cluster");
         assert_eq!(security.tls.unwrap().ca, PathBuf::from("ca.crt"));
+    }
+
+    #[test]
+    fn a_cluster_has_the_network_of_its_configuration() {
+        let config = |more: &str| toml::from_str::<Config>(&format!("plaintext = true\n[cluster]\n{more}")).unwrap();
+        let default = config("").cluster.unwrap().profile();
+        assert_eq!(default, ClusterProfile::default());
+        // 1 Gbit/s is 125 MB/s
+        for (text, bytes) in [("1", 1.25e8), ("2.5", 3.125e8), ("100", 1.25e10)] {
+            let config = config(&format!("network_gbps = {text}\ntarget_ms = 250"));
+            config.check().unwrap();
+            let profile = config.cluster.unwrap().profile();
+            assert_eq!(profile.network_bytes_per_second, bytes);
+            assert_eq!(profile.target_seconds, 0.25);
+            assert_eq!(profile.rows_per_second, default.rows_per_second);
+        }
+        for text in ["0", "0.0", "-1", "nan", "inf"] {
+            let error = config(&format!("network_gbps = {text}")).check().unwrap_err();
+            assert!(error.contains("cluster.network_gbps"), "{text}: {error}");
+        }
     }
 
     #[test]
