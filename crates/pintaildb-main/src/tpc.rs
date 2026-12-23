@@ -8,14 +8,16 @@
 //! `PRAGMA tpch(n)` and `PRAGMA tpcds(n)`, which run a query. Their text-only table functions
 //! (`tpch_queries`, `tpch_answers`, `tpcds_queries`, `tpcds_answers`) are in the binder.
 
-use super::{ClientContext, MaterializedQueryResult};
+use super::{ClientContext, DatabaseInstance, MaterializedQueryResult};
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::DataChunk;
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_core::execution::expression_executor::evaluate_scalar;
-use pintaildb_core::planner::binder::bind_constant_expression;
-use pintaildb_parser::ast::{Expr, ExprKind, FunctionArgument, Statement, sql_quoted_identifier};
+use pintaildb_core::planner::binder::tpc::TpcBenchmark;
+use pintaildb_core::planner::binder::{bind_constant_expression, named_argument};
+use pintaildb_parser::ast::{Expr, ExprKind, FunctionArgument, Literal, QueryNode, Statement, sql_quoted_identifier};
+use pintaildb_parser::transformer::visit_all_query_node_exprs_mut;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -35,6 +37,13 @@ impl Benchmark {
         match self {
             Benchmark::Tpch => "dbgen",
             Benchmark::Tpcds => "dsdgen",
+        }
+    }
+
+    fn of_binder(self) -> TpcBenchmark {
+        match self {
+            Benchmark::Tpch => TpcBenchmark::Tpch,
+            Benchmark::Tpcds => TpcBenchmark::Tpcds,
         }
     }
 
@@ -79,6 +88,21 @@ pub(super) fn generator_call(function: &Expr) -> Option<Benchmark> {
         .find(|benchmark| call.name.name.eq_ignore_ascii_case(benchmark.generator()))
 }
 
+/// Whether `statement` is a query that calls `dbgen(...)` or `dsdgen(...)`: it writes, unlike other queries.
+pub(super) fn generates(statement: &Statement) -> bool {
+    fn in_query(node: &mut QueryNode) -> bool {
+        let mut found = false;
+        visit_all_query_node_exprs_mut(node, &mut |expr: &mut Expr| {
+            found |= generator_call(expr).is_some();
+            if let ExprKind::Subquery { subquery, .. } = &mut expr.kind {
+                found |= in_query(&mut subquery.node);
+            }
+        });
+        found
+    }
+    matches!(statement, Statement::Select(select) if in_query(&mut select.node.clone()))
+}
+
 /// The benchmark whose pragma `statement` is, if it is `PRAGMA tpch(...)` or `PRAGMA tpcds(...)`.
 pub(super) fn query_pragma(statement: &Statement) -> Option<Benchmark> {
     let Statement::Pragma(info) = statement else {
@@ -95,7 +119,6 @@ type PendingTable = (Vec<String>, Vec<LogicalType>, Vec<DataChunk>);
 /// `DBGenFunctionData` and `DSDGenFunctionData`.
 struct GeneratorOptions {
     sf: f64,
-    catalog: Option<String>,
     schema: Option<String>,
     suffix: String,
     overwrite: bool,
@@ -113,27 +136,65 @@ struct TableSpec {
 }
 
 impl ClientContext {
+    /// A generator with the `catalog` option runs in that database, as other statements that name one do: with its
+    /// lock, its transaction and its log. The option goes, and without a schema it is `main` there.
+    pub(super) fn route_generator(&self, statement: &Statement) -> Result<Option<(Arc<DatabaseInstance>, Statement)>> {
+        let Statement::Call(function) = statement else {
+            return Ok(None);
+        };
+        if self.routed_from.is_some() || generator_call(function).is_none() {
+            return Ok(None);
+        }
+        let mut function = function.clone();
+        let ExprKind::Function(call) = &mut function.kind else {
+            unreachable!("checked by generator_call");
+        };
+        let is_named =
+            |argument: &FunctionArgument, name: &str| named_argument(argument).name.eq_ignore_ascii_case(name);
+        let Some(at) = call.args.iter().position(|argument| is_named(argument, "catalog")) else {
+            return Ok(None);
+        };
+        let option = named_argument(&call.args[at]);
+        let name = evaluate_scalar(&bind_constant_expression(&self.catalog(), &option.expr)?)?;
+        // (binding the options refuses NULL and the name of no database)
+        if name.is_null() {
+            return Ok(None);
+        }
+        let Some(database) = self.find_database(&name.try_to_string()?) else {
+            return Ok(None);
+        };
+        call.args.remove(at);
+        if !call.args.iter().any(|argument| is_named(argument, "schema")) {
+            let schema = Literal::string(pintaildb_core::catalog::DEFAULT_SCHEMA.to_string());
+            call.args.push(FunctionArgument {
+                name: "schema".to_string(),
+                expr: Expr::constant(schema),
+            });
+        }
+        Ok(Some((database, Statement::Call(function))))
+    }
+
     /// `CALL dbgen(...)` / `CALL dsdgen(...)`: the bind, then the function, which gives no rows.
     pub(super) fn run_generator(&mut self, benchmark: Benchmark, function: &Expr) -> Result<MaterializedQueryResult> {
         let options = self.bind_generator(benchmark, function)?;
         // `RegisterDBModify`: the database it writes takes writes
-        let database = match &options.catalog {
-            Some(name) => self
-                .find_database(name)
-                .ok_or_else(|| Error::new(ErrorKind::Catalog, format!("Catalog \"{name}\" does not exist!")))?,
-            None => self.db.clone(),
-        };
-        database.check_writable(&Statement::Call(Box::new(function.clone())))?;
+        self.db.check_writable(&Statement::Call(Box::new(function.clone())))?;
+        // the statement is undone as a whole when it fails, but the statements it runs are not: an INSERT that did not
+        // fail leaves its rows. Without a schema, those find temporary tables first
+        let catalog = self.catalog();
+        let mut schemas = vec![catalog.schema_for(options.schema.as_deref())?];
+        if options.schema.is_none() {
+            schemas.extend(catalog.get_schema(pintaildb_core::catalog::TEMP_SCHEMA));
+        }
+        let names = pintaildb_core::execution::tpc_generate::table_names(benchmark.of_binder(), &options.suffix);
+        self.generated
+            .lock()
+            .push(pintaildb_core::catalog::TablesBefore::of(&schemas, &names));
         let target = |table: &str| -> String {
             let table = sql_quoted_identifier(&format!("{table}{}", options.suffix));
-            match (&options.catalog, &options.schema) {
-                (Some(catalog), schema) => format!(
-                    "{}.{}.{table}",
-                    sql_quoted_identifier(catalog),
-                    sql_quoted_identifier(schema.as_deref().unwrap_or(pintaildb_core::catalog::DEFAULT_SCHEMA))
-                ),
-                (None, Some(schema)) => format!("{}.{table}", sql_quoted_identifier(schema)),
-                (None, None) => table,
+            match &options.schema {
+                Some(schema) => format!("{}.{table}", sql_quoted_identifier(schema)),
+                None => table,
             }
         };
         match benchmark {
@@ -261,13 +322,6 @@ impl ClientContext {
     /// One statement, run as part of the statement that runs it.
     fn run_sql(&mut self, sql: &str) -> Result<MaterializedQueryResult> {
         let statement = pintaildb_parser::parse_ast(sql)?.remove(0);
-        // a table of an attached database: the statement runs there
-        if let Some((database, routed)) = self.route_to_database(&statement)? {
-            let previous = std::mem::replace(&mut self.db, database);
-            let result = self.execute_statement(&routed);
-            self.db = previous;
-            return result;
-        }
         self.execute_statement(&statement)
     }
 
@@ -277,14 +331,9 @@ impl ClientContext {
             unreachable!("checked by generator_call");
         };
         let function_name = benchmark.generator();
-        let arguments: Vec<FunctionArgument> = call
-            .args
-            .iter()
-            .map(pintaildb_core::planner::binder::named_argument)
-            .collect();
+        let arguments: Vec<FunctionArgument> = call.args.iter().map(named_argument).collect();
         let mut options = GeneratorOptions {
             sf: 0.0,
-            catalog: None,
             schema: None,
             suffix: String::new(),
             overwrite: false,
@@ -318,7 +367,13 @@ impl ClientContext {
             let value = place_option(&value, &name, &ty)?;
             match (name.as_str(), value.data()) {
                 ("sf", ValueData::Double(sf)) => options.sf = *sf,
-                ("catalog", _) => options.catalog = Some(value.try_to_string()?),
+                // one that exists has the statement run there (`route_generator`)
+                ("catalog", _) => {
+                    return Err(Error::new(
+                        ErrorKind::Catalog,
+                        format!("Catalog \"{}\" does not exist!", value.try_to_string()?),
+                    ));
+                }
                 ("schema", _) => options.schema = Some(value.try_to_string()?),
                 ("suffix", _) => options.suffix = value.try_to_string()?,
                 ("overwrite", ValueData::Bool(b)) => options.overwrite = *b,

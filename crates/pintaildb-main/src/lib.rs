@@ -2692,6 +2692,9 @@ pub struct ClientContext {
     /// an internal connection an external resource callback runs on, within a statement of another connection,
     /// or the statements an extension's PRAGMA runs: that statement holds the locks of the database already
     nested: bool,
+    /// what the tables of the `dbgen` and `dsdgen` calls of the statement that runs were before, for it to undo them
+    /// if it fails
+    generated: pintaildb_core::catalog::GeneratedTables,
     /// what a call wants of the result of its last statement other than all its rows, until that statement starts
     result_request: Option<ResultRequest>,
     /// what is wanted of the result of the SELECT running now, until its result collector takes it
@@ -3060,6 +3063,7 @@ impl ClientContext {
             replacement_scans: Default::default(),
             connection_secrets: Arc::default(),
             nested: false,
+            generated: Arc::default(),
             result_request: None,
             result_target: None,
             used: Arc::default(),
@@ -3734,7 +3738,12 @@ impl ClientContext {
                     Some(FileAccess::ReadOnly(name)) => Some(name.clone()),
                     _ => None,
                 },
-                scan: Box::new(pintaildb_core::execution::tpc_generate::scan),
+                scan: {
+                    let generated = self.generated.clone();
+                    Box::new(move |generation| {
+                        pintaildb_core::execution::tpc_generate::scan(generation, generated.clone())
+                    })
+                },
             })),
             connection_count: self.home.connections.load(AtomicOrdering::SeqCst),
             // `DatabaseManager::ApproxDatabaseCount`: the system and temporary catalogs with the attached ones
@@ -4177,7 +4186,8 @@ impl ClientContext {
     /// statement drops it, and its result is gathered.
     fn arm_result_request(&mut self, statement: &Statement) {
         let request = self.result_request.take();
-        self.result_target = request.filter(|_| matches!(statement, Statement::Select(_)));
+        self.result_target =
+            request.filter(|_| matches!(statement, Statement::Select(_)) && !tpc::generates(statement));
         // its rows may be read long after it began, and it changes nothing a watch tells
         if self.result_target.is_some() {
             self.publish_session();
@@ -5693,7 +5703,11 @@ impl ClientContext {
                 return Err(Error::new(ErrorKind::Binder, "Cannot create entry in system catalog"));
             }
         }
-        if let Some((database, routed)) = self.route_to_database(statement)? {
+        let routed = match self.route_generator(statement)? {
+            Some(routed) => Some(routed),
+            None => self.route_to_database(statement)?,
+        };
+        if let Some((database, routed)) = routed {
             let previous = std::mem::replace(&mut self.db, database);
             let was_routed = self.routed_from.replace(previous.name.clone());
             let result = self.run_statement(&routed);
@@ -5910,7 +5924,8 @@ impl ClientContext {
             }
         } else if self.nested {
             self.execute_statement(statement)
-        } else if matches!(statement, Statement::Select(_)) || sets_variable(statement) {
+        } else if (matches!(statement, Statement::Select(_)) && !tpc::generates(statement)) || sets_variable(statement)
+        {
             // a setting or a session variable is no part of a database, and its value only reads one
             // (`PhysicalSet` and `PhysicalSetVariable` modify no database), so it doesn't wait on another
             // connection's open result, whose reader may be waiting for this one
@@ -5954,6 +5969,14 @@ impl ClientContext {
                 (result, _) => result,
             }
         };
+        // the tables that `dbgen` and `dsdgen` made or added to, and the rows, go with the statement that failed
+        let generated = std::mem::take(&mut *self.generated.lock());
+        if result.is_err() {
+            generated
+                .into_iter()
+                .rev()
+                .for_each(pintaildb_core::catalog::TablesBefore::restore);
+        }
         self.statement_writes = previous_writes;
         // `MetaTransaction::ModifyDatabase` of the database whose sequence the statement advanced
         let sequence_writes = std::mem::replace(
