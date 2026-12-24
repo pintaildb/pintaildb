@@ -306,3 +306,34 @@ fn two_transactions() {
     }
     assert!(found.is_empty(), "{} differ:\n{}", found.len(), found.join("\n"));
 }
+
+/// A statement whose commit a DEFERRED key refuses takes back what it did, and nothing that another connection
+/// committed while it waited for it.
+#[test]
+fn a_refused_statement_takes_back_nothing_of_others() {
+    for table in ["d", "t"] {
+        let db = DatabaseInstance::new();
+        let mut one = ClientContext::new(db.clone());
+        run(
+            &mut one,
+            "CREATE TABLE d (i BIGINT PRIMARY KEY DEFERRED); INSERT INTO d VALUES (-1)",
+        );
+        run(&mut one, "CREATE TABLE t (i BIGINT)");
+        let mut two = ClientContext::new(db.clone());
+        let waiting = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            two.query("INSERT INTO d VALUES (-1)")
+                .map(drop)
+                .map_err(|error| error.to_string())
+        });
+        run(
+            &mut one,
+            &format!("INSERT INTO {table} SELECT i FROM range(600000) r(i) ORDER BY hash(i)"),
+        );
+        assert!(waiting.join().unwrap().is_err());
+        let rows = one
+            .query(&format!("SELECT count(*) FROM {table} WHERE i >= 0"))
+            .unwrap();
+        assert_eq!(rows.value(0, 0).try_to_string().unwrap(), "600000", "{table}");
+    }
+}

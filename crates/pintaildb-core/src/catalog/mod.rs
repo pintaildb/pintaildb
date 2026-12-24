@@ -1615,7 +1615,9 @@ impl TableCatalogEntry {
         self.statistics.lock().changes()
     }
 
-    /// The rows are again as they were when there had been `changes`: others have nothing to notice.
+    /// The rows are again as they were when there had been `changes`: others have nothing to notice, however often the
+    /// statement that was undone wrote them, and also with a checkpoint in between. Only for who kept everybody else
+    /// from writing since then, as this would hide their changes too.
     pub fn changes_undone(&self, changes: u64) {
         let mut statistics = self.statistics.lock();
         statistics.undone += statistics.changes() - changes;
