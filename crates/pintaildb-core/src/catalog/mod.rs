@@ -655,6 +655,8 @@ pub struct TableCatalogEntry {
     pub append_blocks: Mutex<crate::storage::writer::AppendBlocks>,
     /// the row groups that threads of an append write ahead at once
     ahead_claims: AheadClaims,
+    /// what a row takes in memory, by the first rows seen ([`Self::measure_rows`])
+    measured_row_bytes: std::sync::OnceLock<usize>,
     /// made by CREATE TABLE AS, whose columns depend on no type (`BindCreateTableInfo` registers
     /// the types of the columns only when there is no query)
     pub from_query: std::sync::atomic::AtomicBool,
@@ -1123,6 +1125,7 @@ impl TableCatalogEntry {
             ahead: RwLock::default(),
             append_blocks: Mutex::default(),
             ahead_claims: AheadClaims::default(),
+            measured_row_bytes: Default::default(),
         }
     }
 
@@ -1503,16 +1506,15 @@ impl TableCatalogEntry {
         self.set_row_ids(ids);
     }
 
-    /// [`Self::write_full_row_groups`] of `WRITE_BUFFER_ROW_GROUP_COUNT` row groups, with the writer of the table's database.
-    pub fn write_ahead_when_full(&self) -> Result<()> {
+    /// [`Self::write_full_row_groups`] of `count` row groups, with the writer of the table's database.
+    pub fn write_ahead_when_full(&self, count: usize) -> Result<()> {
         let slot = self.ahead.read().clone();
         let Some(writer) = slot.and_then(|slot| slot.read().clone()) else {
             return Ok(());
         };
-        self.write_full_row_groups(
-            crate::storage::writer::WRITE_BUFFER_ROW_GROUP_COUNT,
-            &|table, rows, first, id| writer.write(table, rows, first, id, false),
-        )
+        self.write_full_row_groups(count, &|table, rows, first, id| {
+            writer.write(table, rows, first, id, false)
+        })
     }
 
     /// `OptimisticDataWriter::WriteNewRowGroup` during an append: once the rows appended to the table in memory have
@@ -1750,8 +1752,29 @@ impl TableCatalogEntry {
         self.ahead_claims.state.lock().claimed = 0;
     }
 
-    /// Roughly what a row takes in memory, without the texts and lists that are stored apart.
+    /// Roughly what a row takes in memory: without the texts and lists that are stored apart, until
+    /// [`Self::measure_rows`] has seen rows.
     pub fn row_bytes(&self) -> usize {
+        if let Some(measured) = self.measured_row_bytes.get() {
+            return *measured;
+        }
+        self.row_bytes_by_type()
+    }
+
+    /// Has [`Self::row_bytes`] count texts and lists as the first rows in memory have them, of which `measure` tells
+    /// what a row takes; once, so that all threads and statements that add rows go by the same number.
+    pub fn measure_rows(&self, measure: &dyn Fn(&DataChunk) -> usize) {
+        if self.measured_row_bytes.get().is_some() {
+            return;
+        }
+        let storage = self.storage.read();
+        if !storage.is_empty() {
+            let measured = measure(storage.chunk(0)).max(self.row_bytes_by_type());
+            let _ = self.measured_row_bytes.set(measured);
+        }
+    }
+
+    fn row_bytes_by_type(&self) -> usize {
         self.columns
             .iter()
             .map(|column| column.ty.physical_type().size().max(8))
