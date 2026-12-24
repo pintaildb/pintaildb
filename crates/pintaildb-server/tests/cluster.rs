@@ -622,6 +622,42 @@ fn a_worker_checks_its_addresses_and_its_tls_before_it_starts() {
 }
 
 #[test]
+fn a_worker_keeps_to_its_own_memory_and_disk() {
+    // 400,000 groups with texts, which take some 40 MB
+    const GROUPS: &str = "SELECT count(*), max(n), min(t) FROM (
+        SELECT 'a text of more than twelve bytes ' || i % 400000 AS t, count(*) AS n FROM range(800000) r(i) GROUP BY t)";
+    let folder = std::env::temp_dir().join(format!("pintaildb-worker's-limits-{}", std::process::id()));
+    let start = |more: &[&str]| {
+        let security = plain(&secret());
+        let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &security).unwrap();
+        let more = [
+            more,
+            &["--memory-limit", "12MB", "--temp-directory", folder.to_str().unwrap()],
+        ]
+        .concat();
+        let workers = [(); 2].map(|()| WorkerProcess::start(cluster.address(), &security, &more));
+        assert!(cluster.wait_for_workers(2, Duration::from_secs(60)));
+        (cluster, workers)
+    };
+    {
+        let (cluster, _workers) = start(&[]);
+        let rows = distributed(&mut connection(&cluster), GROUPS).unwrap();
+        assert_eq!(rows, [["400000", "2", "a text of more than twelve bytes 0"]]);
+        assert!(cluster.fragments_sent() > 0);
+        assert!(folder.is_dir(), "they spilled where they were told to");
+    }
+    // the coordinator has memory enough: what fails is the worker
+    let (cluster, _workers) = start(&["--max-temp-directory-size", "1MB"]);
+    let error = distributed(&mut connection(&cluster), GROUPS).unwrap_err();
+    assert!(error.message.contains("max_temp_directory_size"), "{error}");
+    let _ = std::fs::remove_dir_all(folder);
+
+    let nowhere: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let said = WorkerProcess::start(nowhere, &plain(&secret()), &["--memory-limit", "much"]).fails();
+    assert!(said.contains("the worker's memory_limit"), "{said}");
+}
+
+#[test]
 fn a_worker_that_cannot_be_called_is_not_taken() {
     let security = plain(&secret());
     let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &security).unwrap();

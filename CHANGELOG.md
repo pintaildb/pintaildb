@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### New features
+
+- **Workers:** `pintaildb-server worker` takes `--memory-limit`, `--temp-directory` and `--max-temp-directory-size`. Until now,
+  each worker on a shared machine took up to 80 % of its memory, whatever the others used
+  ([#0](https://github.com/pintaildb/pintaildb/pull/0)).
+
 ## 0.2.1
 
 ### Changes that may need attention

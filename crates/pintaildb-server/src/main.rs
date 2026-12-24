@@ -1,7 +1,7 @@
 //! `pintaildb-server`: serves PintailDB databases over the Postgres wire protocol.
 
 use clap::{Parser, Subcommand};
-use pintaildb_cluster::{SecurityOptions, TlsFiles};
+use pintaildb_cluster::{SecurityOptions, TlsFiles, WorkerLimits};
 use pintaildb_server::config::{CLUSTER_SECRET, LogFormat, LogLevel};
 use pintaildb_server::{Config, Server, config};
 use std::io::{BufRead, Read, Write};
@@ -66,6 +66,16 @@ enum Command {
         /// The most threads each fragment runs on (default: as many as the machine has cores).
         #[arg(long)]
         threads: Option<std::num::NonZeroUsize>,
+        /// The memory all queries on this worker may hold before they spill to disk, as 4GB or 50% of the machine's
+        /// (default: 80%). Workers that share a machine need one each.
+        #[arg(long, value_name = "SIZE")]
+        memory_limit: Option<String>,
+        /// The folder they spill to (default: .tmp in the working directory).
+        #[arg(long, value_name = "DIRECTORY")]
+        temp_directory: Option<PathBuf>,
+        /// The most they may spill, as 100GB; a query that needs more fails (default: what the disk has).
+        #[arg(long, value_name = "SIZE")]
+        max_temp_directory_size: Option<String>,
     },
     /// Reads a password from standard input and prints the `[[users]]` entry that lets `name` log in with it.
     HashPassword {
@@ -90,6 +100,9 @@ fn main() {
             tls_key,
             tls_name,
             threads,
+            memory_limit,
+            temp_directory,
+            max_temp_directory_size,
         } => {
             let tls = tls_ca.zip(tls_cert).zip(tls_key).map(|((ca, cert), key)| TlsFiles {
                 ca,
@@ -97,7 +110,12 @@ fn main() {
                 key,
                 name: tls_name,
             });
-            worker(coordinator, listen, advertise, tls, threads)
+            let limits = WorkerLimits {
+                memory_limit,
+                temp_directory,
+                max_temp_directory_size,
+            };
+            worker(coordinator, listen, advertise, tls, threads, limits)
         }
         Command::HashPassword { name, databases } => hash_password(&name, databases),
         Command::Healthcheck { config, address } => healthcheck(config.as_deref(), address),
@@ -114,6 +132,7 @@ fn worker(
     advertise: Option<SocketAddr>,
     tls: Option<TlsFiles>,
     threads: Option<std::num::NonZeroUsize>,
+    limits: WorkerLimits,
 ) -> Result<(), String> {
     init_logging(&config::Log::default());
     let secret = std::env::var(CLUSTER_SECRET).map_err(|_| format!("{CLUSTER_SECRET} is not set"))?;
@@ -125,6 +144,7 @@ fn worker(
         threads: threads
             .or_else(|| std::thread::available_parallelism().ok())
             .map_or(1, |threads| threads.get()),
+        limits,
     };
     pintaildb_cluster::run_worker(options, |address| tracing::info!("a worker, listening on {address}"))
         .map_err(|error| error.to_string())
