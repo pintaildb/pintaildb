@@ -1,5 +1,5 @@
-//! IN, NOT IN and EXISTS against a few keys (integers far apart, or strings of up to 7 bytes) are joins whose build
-//! keys a probe row compares its own key with, not looks up by hash. They must give the rows the data has: a row's
+//! IN, NOT IN and EXISTS against a few keys (integers far apart, or strings of up to 7 bytes) are joins whose probe
+//! rows only look up whether their key is one of the build keys. They must give the rows the data has: a row's
 //! key is in the list or not, NULL keys and NULLs in the list as SQL has them, and strings longer than 7 bytes never
 //! equal to a short one. The expected rows are worked out here from the formulas that fill the table.
 
@@ -115,4 +115,39 @@ fn few_integer_keys_far_apart() {
     let expected = numbers.iter().filter(|n| !n.is_some_and(|n| list.contains(&n))).count();
     let sql = "SELECT count(*) FROM t WHERE NOT EXISTS (SELECT 1 FROM few WHERE k = n)";
     assert_eq!(single(&mut connection, sql), expected.to_string(), "{sql}");
+}
+
+/// More keys than fit the lookup, and as many as do, far apart: both ways of the join give the same rows.
+#[test]
+fn many_integer_keys_far_apart() {
+    let mut connection = table();
+    connection
+        .query("CREATE TABLE wide AS SELECT CASE WHEN i % 19 = 0 THEN NULL ELSE i * 1000000007 END AS n FROM range(60000) r(i)")
+        .unwrap();
+    for keys in [17, 1000, 16_384, 16_385, 40_000] {
+        // every other key is one that no row has
+        connection
+            .query(&format!(
+                "CREATE OR REPLACE TABLE listed AS SELECT i * 1000000007 + (i % 2) AS k FROM range({keys}) r(i)"
+            ))
+            .unwrap();
+        let expected = (0..keys).filter(|i| i % 2 == 0 && i % 19 != 0).count();
+        let sql = "SELECT count(*) FROM wide WHERE n IN (FROM listed)";
+        assert_eq!(single(&mut connection, sql), expected.to_string(), "{keys} keys");
+        let valid = (0..60_000).filter(|i| i % 19 != 0).count();
+        let sql = "SELECT count(*) FROM wide WHERE n NOT IN (FROM listed)";
+        assert_eq!(
+            single(&mut connection, sql),
+            (valid - expected).to_string(),
+            "{keys} keys"
+        );
+        let sql = "SELECT count(*) FROM wide WHERE NOT EXISTS (FROM listed WHERE k = n)";
+        assert_eq!(
+            single(&mut connection, sql),
+            (60_000 - expected).to_string(),
+            "{keys} keys"
+        );
+        let sql = "SELECT count(*) FROM wide WHERE n NOT IN (SELECT k FROM listed UNION ALL SELECT NULL)";
+        assert_eq!(single(&mut connection, sql), "0", "{keys} keys");
+    }
 }

@@ -10,7 +10,7 @@
 //! the same; a dictionary that FSST encodes can be estimated a little differently from C++.
 
 use super::fsst::SymbolTable;
-use hashbrown::HashSet;
+use super::string_table::StringTable;
 
 /// `DictFSSTCompression::STRING_SIZE_LIMIT`.
 const STRING_SIZE_LIMIT: usize = 16384;
@@ -103,7 +103,7 @@ fn required_space(
     space
 }
 
-struct State {
+struct State<'a> {
     block_size: usize,
     string_size_limit: usize,
     fsst_string_size_limit: usize,
@@ -120,8 +120,8 @@ struct State {
     indices_width: usize,
     required: usize,
     max_set_size: usize,
-    set: HashSet<Vec<u8>>,
-    sample: Vec<Vec<u8>>,
+    set: StringTable<'a>,
+    sample: Vec<&'a [u8]>,
     sample_size: usize,
     fsst_ratio: usize,
     fsst_symbol_table_size: usize,
@@ -129,7 +129,7 @@ struct State {
     next_measurement: usize,
 }
 
-impl State {
+impl<'a> State<'a> {
     fn new(block_size: usize) -> Self {
         let mut state = Self {
             block_size,
@@ -148,7 +148,7 @@ impl State {
             indices_width: 0,
             required: 0,
             max_set_size: block_size / 2,
-            set: HashSet::new(),
+            set: StringTable::default(),
             sample: Vec::new(),
             sample_size: 0,
             fsst_ratio: FSST_RATIO_SCALE,
@@ -204,17 +204,15 @@ impl State {
     }
 
     fn measure_fsst(&mut self) {
-        let dictionary_size: usize = self.sample.iter().map(Vec::len).sum();
+        let dictionary_size: usize = self.sample.iter().map(|string| string.len()).sum();
         if dictionary_size == 0 {
             return;
         }
-        let strings: Vec<&[u8]> = self.sample.iter().map(Vec::as_slice).collect();
-        let (encoded_size, table_size) = match SymbolTable::train(&strings) {
+        let (encoded_size, table_size) = match SymbolTable::train(&self.sample) {
             Some(table) => {
                 let mut encoded = 0;
                 let mut out = Vec::new();
-                for string in &strings {
-                    out.clear();
+                for string in &self.sample {
                     table.compress(string, &mut out);
                     encoded += out.len();
                 }
@@ -297,7 +295,7 @@ impl State {
         }
     }
 
-    fn add_new_string(&mut self, string: &[u8]) {
+    fn add_new_string(&mut self, string: &'a [u8], hash: Option<u64>) {
         let length = string.len();
         let (stored, required) = loop {
             let stored = self.stored_length(length);
@@ -335,9 +333,10 @@ impl State {
         if self.mode == Mode::EncodedAllUnique {
             return;
         }
-        self.set.insert(string.to_vec());
+        let hash = hash.unwrap_or_else(|| self.set.hash(string));
+        self.set.insert(hash, string);
         if self.mode == Mode::Regular && self.sample_size < FSST_MEASURE_SIZE {
-            self.sample.push(string.to_vec());
+            self.sample.push(string);
             self.sample_size += length;
         }
     }
@@ -362,7 +361,7 @@ impl State {
     }
 
     /// `Analyze`; `false` where a string is too long for DICT_FSST.
-    fn analyze(&mut self, strings: &[&[u8]], valid: &[bool]) -> bool {
+    fn analyze(&mut self, strings: &[&'a [u8]], valid: &[bool]) -> bool {
         for (string, valid) in strings.iter().zip(valid) {
             if !*valid {
                 self.contains_nulls = true;
@@ -380,10 +379,12 @@ impl State {
                 self.disable_fsst = true;
             }
             if self.mode == Mode::EncodedAllUnique {
-                self.add_new_string(string);
+                // not looked up, so it needs no hash, unless a new block starts with it
+                self.add_new_string(string, None);
                 continue;
             }
-            if self.set.contains(*string) {
+            let hash = self.set.hash(string);
+            if self.set.find(hash, string).is_some() {
                 if self.try_add_index_only() {
                     continue;
                 }
@@ -391,7 +392,7 @@ impl State {
                     self.flush_block();
                 }
             }
-            self.add_new_string(string);
+            self.add_new_string(string, Some(hash));
         }
         self.total_count += strings.len();
         true

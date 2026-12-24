@@ -25,6 +25,12 @@ fn a_guard_keeps_a_cast_from_failing() {
         ("SELECT count(*) FROM t WHERE a = 3 OR n::INTEGER = 4 OR a = 5", 1200),
         ("SELECT count(*) FROM t WHERE a = 3 OR n::INTEGER IN (4, 5)", 2100),
         ("SELECT count(*) FROM t WHERE a = 3 OR n::INTEGER > 4", 5000),
+        ("SELECT count(*) FROM t WHERE a IN (3, 5) OR n::INTEGER = 4", 1200),
+        (
+            "SELECT count(*) FROM t WHERE a IN (3, 5, 9, 11, 13, 15) OR n::INTEGER = 4",
+            1600,
+        ),
+        ("SELECT count(*) FROM t WHERE a NOT IN (3, 5) AND n::INTEGER = 4", 1000),
         (
             "SELECT count(*) FROM t WHERE (a = 3 OR n::INTEGER = 4) AND i > 50",
             1094,
@@ -53,6 +59,7 @@ fn what_is_not_guarded_fails() {
         "SELECT count(*) FROM t WHERE n::INTEGER = 4 OR a = 3",
         "SELECT count(*) FROM t WHERE n::INTEGER IN (4, 5)",
         "SELECT count(*) FROM t WHERE a = 5 OR n::INTEGER = 4",
+        "SELECT count(*) FROM t WHERE a IN (5, 9) OR n::INTEGER = 4",
         "SELECT count(*) FROM t WHERE NOT (a = 3 OR n::INTEGER = 4)",
         "SELECT sum((a = 3 OR n::INTEGER = 4)::INTEGER) FROM t",
         "SELECT sum((a = 3 OR n::INTEGER > 4)::INTEGER) FROM t",
