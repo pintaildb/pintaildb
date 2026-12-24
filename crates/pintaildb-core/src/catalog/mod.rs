@@ -1543,8 +1543,7 @@ impl TableCatalogEntry {
         let total = self.row_count();
         let in_source = self.source_rows();
         // rows the log has stay in memory, in front of the row groups, as after a commit of a large append
-        let logged = self.log.lock().logged.len();
-        let first = in_source.max(logged);
+        let first = in_source.max(self.first_not_logged(total));
         if total <= first + count * group_rows {
             return Ok(());
         }
@@ -1583,6 +1582,12 @@ impl TableCatalogEntry {
         Ok(())
     }
 
+    /// Where the rows start, of `total`, that the log doesn't have: by their ids, as some that it has may be gone.
+    fn first_not_logged(&self, total: usize) -> usize {
+        let next = self.log.lock().logged.next();
+        self.row_ids(total).first_from(next)
+    }
+
     /// [`Self::write_full_row_groups`] of `count` row groups, for threads that append at once: the rows are claimed,
     /// encoded with no lock held, and placed in the order of their rows, so that the blocks are those one thread
     /// writes. Whether there were rows to claim. Where the claims not placed yet hold `budget` bytes of rows, roughly,
@@ -1603,7 +1608,7 @@ impl TableCatalogEntry {
             let mut claims = self.ahead_claims.state.lock();
             let (total, first) = loop {
                 let total = self.row_count();
-                let logged = self.log.lock().logged.len();
+                let logged = self.first_not_logged(total);
                 // a statement that failed may have left its claims past the rows that stayed
                 if claims.claimed > total {
                     claims.claimed = 0;
@@ -1975,15 +1980,15 @@ impl TableCatalogEntry {
         }
     }
 
-    /// Drops the rows from `rows` on, which a statement that failed added.
-    pub fn truncate(&self, rows: usize) {
+    /// Drops the rows from `rows` on, which a statement that failed added. The rows before them all stay, also where
+    /// they are in one part with some that go; the error is of reading those, and nothing changed then.
+    pub fn truncate(&self, rows: usize) -> Result<()> {
         // rows in a file stay; what the statement wrote to blocks of its own goes, and its rows in memory
-        self.drop_open_blocks();
         let source = self.source.read().clone();
         if let Some(source) = source {
             let in_source = source.row_count();
             if rows < in_source {
-                use crate::storage::appended::{AppendedPart, AppendedTable};
+                use crate::storage::appended::{AppendedPart, AppendedTable, collection_between};
                 let mut kept = Vec::new();
                 let mut end = 0;
                 for part in AppendedTable::parts_of(&source) {
@@ -1993,13 +1998,25 @@ impl TableCatalogEntry {
                         AppendedPart::Memory(memory) => memory.len(),
                     };
                     if end + part_rows > rows {
+                        if end < rows {
+                            let part = match part {
+                                AppendedPart::Memory(memory) => memory,
+                                part => {
+                                    let ids = RowIds::of_ranges([(0, part_rows)], part_rows as u64);
+                                    let one = AppendedTable::new(vec![part], ids, self.types(), self.row_group_size());
+                                    Arc::new(one.read_all()?)
+                                }
+                            };
+                            kept.push(AppendedPart::Memory(Arc::new(collection_between(&part, 0, rows - end))));
+                        }
                         break;
                     }
                     end += part_rows;
                     kept.push(part);
                 }
+                self.drop_open_blocks();
                 let mut ids = (*self.row_ids(self.row_count())).clone();
-                ids.truncate(end);
+                ids.truncate(rows);
                 let source: Arc<dyn TableSource> = match kept.as_slice() {
                     [AppendedPart::Source(source)] => source.clone(),
                     _ => Arc::new(AppendedTable::new(kept, ids, self.types(), self.row_group_size())),
@@ -2007,11 +2024,12 @@ impl TableCatalogEntry {
                 *self.source.write() = Some(source);
                 *self.storage.write() = ColumnDataCollection::new(self.types());
             } else {
+                self.drop_open_blocks();
                 self.storage.write().truncate(rows - in_source);
             }
             Arc::make_mut(&mut self.row_ids.lock()).truncate(rows);
             self.statistics.lock().forget();
-            return;
+            return Ok(());
         }
         self.rows_rewritten();
         {
@@ -2025,6 +2043,7 @@ impl TableCatalogEntry {
         }
         Arc::make_mut(&mut self.row_ids.lock()).truncate(rows);
         *self.unique_keys.lock() = None;
+        Ok(())
     }
 
     /// The column with this name (case-insensitive), by index.

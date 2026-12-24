@@ -5,7 +5,7 @@ use pintaildb::{Connection, Database};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const FOLDER: &str = "PINTAILDB_LOGGED_ROWS_FOLDER";
 /// The rows of an insert: 60 row groups of 2048 rows, and some.
@@ -74,10 +74,16 @@ fn check(connection: &mut Connection, n: u64, inserted: bool) {
         "first".to_string(),
     ];
     assert_eq!(row(connection, &sql), expected, "t{n}");
+    // by its key, where it has one
+    for i in [-1, 0, ROWS as i64 - 1] {
+        let found = if i < 0 || inserted { "1" } else { "0" };
+        let sql = format!("SELECT count(*) FROM t{n} WHERE i = {i}");
+        assert_eq!(row(connection, &sql)[0], found, "t{n}, {i}");
+    }
 }
 
-/// Tables of one row in the log and a large insert after it, for as long as it lives. Run by
-/// `a_killed_insert_leaves_the_rows_before_it`.
+/// Tables of one row in the log and a large insert after it, for as long as it lives; every fourth has a key, and a
+/// checkpoint comes after every third. Run by `a_killed_insert_leaves_the_rows_before_it`.
 #[test]
 #[ignore = "it never ends: a_killed_insert_leaves_the_rows_before_it runs it and kills it"]
 fn child() {
@@ -85,14 +91,13 @@ fn child() {
         return;
     };
     let mut connection = open(&folder);
-    let mut n: u64 = row(
-        &mut connection,
-        "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'f'",
-    )[0]
-    .parse()
-    .unwrap();
+    let mut n = tables(&mut connection);
     loop {
-        run(&mut connection, &format!("CREATE TABLE t{n} (i BIGINT, s VARCHAR)"));
+        let key = if n % 4 == 3 { "PRIMARY KEY" } else { "" };
+        run(
+            &mut connection,
+            &format!("CREATE TABLE t{n} (i BIGINT {key}, s VARCHAR)"),
+        );
         run(&mut connection, &format!("INSERT INTO t{n} VALUES (-1, 'first')"));
         println!("started {n}");
         run(
@@ -100,11 +105,23 @@ fn child() {
             &format!("INSERT INTO t{n} SELECT * FROM {}", source(&folder, n)),
         );
         println!("committed {n}");
-        if n % 5 == 4 {
+        if n % 3 == 2 {
+            println!("checkpointing {n}");
             run(&mut connection, "CHECKPOINT");
+            println!("checkpointed {n}");
         }
         n += 1;
     }
+}
+
+fn tables(connection: &mut Connection) -> u64 {
+    let sql = "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'f'";
+    row(connection, sql)[0].parse().unwrap()
+}
+
+/// The number at the end of `line`, if it says `what`; libtest can print in front of it.
+fn number(line: &str, what: &str) -> Option<u64> {
+    line.split_once(what)?.1.trim().parse().ok()
 }
 
 #[test]
@@ -119,11 +136,16 @@ fn a_killed_insert_leaves_the_rows_before_it() {
             source(&folder.0, 1)
         ),
     );
+    let log = folder.0.join("rows.db.wal");
+    let log_size = || std::fs::metadata(&log).map_or(0, |log| log.len());
     let mut delay = 37u64;
-    // inserts that were killed on their way, and those that were acknowledged
-    let (mut killed, mut committed) = (0, 0);
-    for round in 0..200 {
-        if round >= 25 && killed >= 10 && committed >= 10 {
+    // what was under way where the process was killed: an insert before its commit, a commit that had begun to write
+    // the log, and a checkpoint
+    let (mut inserts, mut commits, mut checkpoints) = (0, 0, 0);
+    // inserts of which nothing is there, and all is there
+    let (mut none, mut all) = (0, 0);
+    for round in 0..240 {
+        if round >= 30 && inserts >= 8 && commits >= 5 && checkpoints >= 5 {
             break;
         }
         let mut child = Command::new(std::env::current_exe().unwrap())
@@ -140,68 +162,97 @@ fn a_killed_insert_leaves_the_rows_before_it() {
                 let _ = sender.send(line);
             }
         });
-        // from its first insert on, so that a slow start is not what is tested
         let mut said = Vec::new();
-        if let Ok(line) = lines.recv_timeout(Duration::from_secs(60)) {
-            said.push(line);
-        }
+        let mut wait_for = |what: &str| {
+            while let Ok(line) = lines.recv_timeout(Duration::from_secs(120)) {
+                let found = number(&line, what).is_some();
+                said.push(line);
+                if found {
+                    return;
+                }
+            }
+            panic!("round {round}: the process didn't say {what}");
+        };
         delay = (delay * 31 + 17) % 251;
-        std::thread::sleep(Duration::from_millis(delay));
+        // from its first insert on, so that a slow start is not what is tested
+        wait_for("started ");
+        let mut logged = log_size();
+        match round % 3 {
+            0 => std::thread::sleep(Duration::from_millis(delay)),
+            // as soon as the commit writes the log
+            1 => {
+                let start = Instant::now();
+                while log_size() <= logged && start.elapsed() < Duration::from_secs(60) {
+                    std::thread::yield_now();
+                }
+            }
+            _ => {
+                wait_for("checkpointing ");
+                logged = u64::MAX;
+                std::thread::sleep(Duration::from_micros(delay * 80));
+            }
+        }
         child.kill().unwrap();
         child.wait().unwrap();
         reading.join().unwrap();
         said.extend(lines.try_iter());
-        let number = |what: &str| {
-            let numbers = said
-                .iter()
-                .filter_map(|line| line.split_once(what)?.1.trim().parse::<u64>().ok());
-            numbers.max()
-        };
-        let (started, acknowledged) = (number("started "), number("committed "));
+        let last = |what: &str| said.iter().filter_map(|line| number(line, what)).max();
+        let (started, acknowledged) = (last("started ").unwrap(), last("committed "));
+        if acknowledged == Some(started) {
+            checkpoints +=
+                usize::from(last("checkpointing ") == Some(started) && last("checkpointed ") != Some(started));
+        } else if round % 3 == 1 && log_size() > logged {
+            commits += 1;
+        } else {
+            inserts += 1;
+        }
 
         let mut connection = open(&folder.0);
-        let tables: u64 = row(
-            &mut connection,
-            "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'f'",
-        )[0]
-        .parse()
-        .unwrap();
+        let tables = tables(&mut connection);
+        assert!(tables > started, "round {round}: t{started} is gone");
         if let Some(acknowledged) = acknowledged {
-            assert!(tables > acknowledged, "round {round}: t{acknowledged} is gone");
             check(&mut connection, acknowledged, true);
-            committed += 1;
         }
         // the insert that was under way: all of it, where it was committed just before the end, or nothing
-        if let Some(started) = started.filter(|started| Some(*started) != acknowledged) {
+        if acknowledged != Some(started) {
             let count = &row(&mut connection, &format!("SELECT count(*) FROM t{started}"))[0];
             check(&mut connection, started, count != "1");
-            killed += usize::from(count == "1");
+            none += usize::from(count == "1");
+            all += usize::from(count != "1");
         }
-        // what an unfinished insert left is overwritten: earlier rows stay as they are, in the file as well
-        let last = started.or(acknowledged);
-        if let Some(last) = last.filter(|_| round % 3 == 0) {
-            let more = format!("INSERT INTO t{last} SELECT * FROM {}", source(&folder.0, last));
-            let before = row(&mut connection, &format!("SELECT count(*) FROM t{last}"))[0].clone();
-            if before == "1" {
-                run(&mut connection, &more);
+        // what an unfinished insert left is written over: rows from before it stay as they are, in the file as well
+        if round % 4 == 0 {
+            if row(&mut connection, &format!("SELECT count(*) FROM t{started}"))[0] == "1" {
+                let from = source(&folder.0, started);
+                run(&mut connection, &format!("INSERT INTO t{started} SELECT * FROM {from}"));
             }
             run(&mut connection, "CHECKPOINT");
             drop(connection);
             connection = open(&folder.0);
-            check(&mut connection, last, true);
+            check(&mut connection, started, true);
         }
-        // the table of a round that ended before its first row makes no difference to the next
-        for n in 0..tables.saturating_sub(1) {
+        // a round can end between the statements of a table: it has no row then
+        for n in 0..tables {
             let count = &row(&mut connection, &format!("SELECT count(*) FROM t{n}"))[0];
             if count != "0" {
                 check(&mut connection, n, count != "1");
             }
         }
+        // few enough tables to check each round
+        if tables > 12 {
+            drop(connection);
+            for file in ["rows.db", "rows.db.wal"] {
+                let _ = std::fs::remove_file(folder.0.join(file));
+            }
+        }
     }
-    println!("{killed} inserts were killed, {committed} rounds had one that was committed");
+    println!(
+        "killed in {inserts} inserts, {commits} commits and {checkpoints} checkpoints; of the inserts and commits, \
+         {none} left nothing and {all} are there"
+    );
     assert!(
-        killed >= 10 && committed >= 10,
-        "{killed} killed, {committed} committed"
+        inserts >= 8 && commits >= 5 && checkpoints >= 5,
+        "{inserts} inserts, {commits} commits, {checkpoints} checkpoints"
     );
 }
 
@@ -373,10 +424,12 @@ fn transactions_and_keys_with_rows_in_the_log() {
         );
         for end in ["ROLLBACK", "COMMIT"] {
             run(&mut connection, "BEGIN");
+            // rows that are neither in the log nor in blocks, before those of a large insert
+            run(&mut connection, &format!("INSERT INTO {name} VALUES (-7000, 'old')"));
             run(&mut connection, &format!("INSERT INTO {name} SELECT * FROM {from}"));
             run(
                 &mut connection,
-                &format!("DELETE FROM {name} WHERE i < 0 AND i % 2 = 0"),
+                &format!("DELETE FROM {name} WHERE i BETWEEN -5000 AND -1 AND i % 2 = 0"),
             );
             run(
                 &mut connection,
@@ -384,7 +437,7 @@ fn transactions_and_keys_with_rows_in_the_log() {
             );
             run(&mut connection, end);
             let count = row(&mut connection, &format!("SELECT count(*) FROM {name}"))[0].clone();
-            let expected = if end == "COMMIT" { 2 * ROWS + 2500 } else { 5000 };
+            let expected = if end == "COMMIT" { 2 * ROWS + 2501 } else { 5000 };
             assert_eq!(count, expected.to_string(), "{name}, {end}");
         }
         // and one that isn't in a transaction, after more rows that only the log has
@@ -403,7 +456,7 @@ fn transactions_and_keys_with_rows_in_the_log() {
         }
     }
     let all = 3 * ROWS;
-    let old: u64 = (1..=5000).step_by(2).sum::<u64>() + 6000;
+    let old: u64 = (1..=5000).step_by(2).sum::<u64>() + 6000 + 7000;
     for statement in ["SELECT 1", "SELECT 1", "CHECKPOINT"] {
         run(&mut connection, statement);
         drop(connection);
@@ -411,12 +464,93 @@ fn transactions_and_keys_with_rows_in_the_log() {
         for (name, _, _) in tables {
             let sql =
                 format!("SELECT count(*), sum(i), count(*) FILTER (s = 'old'), count(DISTINCT rowid) FROM {name}");
-            let rows = all + 2501;
+            let rows = all + 2502;
             let sum = all * (all - 1) / 2 - old;
-            let expected = [rows.to_string(), sum.to_string(), "2501".to_string(), rows.to_string()];
+            let expected = [rows.to_string(), sum.to_string(), "2502".to_string(), rows.to_string()];
             assert_eq!(row(&mut connection, &sql), expected, "{name} after {statement}");
             let one = format!("SELECT count(*) FROM {name} WHERE i = 200000");
             assert_eq!(row(&mut connection, &one)[0], "1", "{name} after {statement}");
         }
     }
+}
+
+/// A large insert that fails at its end leaves the rows from before it in the running process, whatever was done to them
+/// before, and so does what comes after: another insert, a checkpoint, and opening the file again.
+#[test]
+fn a_failed_insert_leaves_changed_rows_in_the_running_process() {
+    let folder = Folder::new("failed-after-changes");
+    let mut connection = open(&folder.0);
+    let changes = [
+        "SELECT 1",
+        "DELETE FROM t WHERE i % 3 = 0",
+        "DELETE FROM t WHERE i > 4000",
+        "UPDATE t SET s = 'new' WHERE i % 5 = 0",
+        "UPDATE t SET i = i + 10000 WHERE i < 100",
+        "TRUNCATE t; INSERT INTO t SELECT i, 'again' FROM range(70) r(i)",
+        "ALTER TABLE t ADD COLUMN more INTEGER DEFAULT 7; ALTER TABLE t DROP COLUMN more",
+        "DELETE FROM t WHERE i < 10; ALTER TABLE t ALTER s TYPE VARCHAR USING s || '!'",
+        "BEGIN; DELETE FROM t WHERE i < 2000; INSERT INTO t VALUES (1, 'gone'); ROLLBACK",
+        "BEGIN; DELETE FROM t WHERE i < 2000; INSERT INTO t VALUES (1, 'stays'); COMMIT",
+    ];
+    let sql = "SELECT count(*), sum(i), sum(hash(i, s)), count(DISTINCT rowid) FROM t";
+    let good = format!("INSERT INTO t SELECT * FROM {}", source(&folder.0, 1));
+    let bad = format!(
+        "INSERT INTO t SELECT CASE WHEN i = {} THEN 'x' ELSE i::VARCHAR END::BIGINT, s FROM {}",
+        ROWS - 2,
+        source(&folder.0, 1)
+    );
+    for change in changes {
+        for replayed in [false, true] {
+            run(&mut connection, "DROP TABLE IF EXISTS t");
+            run(&mut connection, "CREATE TABLE t (i BIGINT, s VARCHAR)");
+            run(&mut connection, "INSERT INTO t SELECT i, 'old' FROM range(5000) r(i)");
+            run(&mut connection, change);
+            if replayed {
+                drop(connection);
+                connection = open(&folder.0);
+            }
+            let before = row(&mut connection, sql);
+            for _ in 0..2 {
+                let error = connection.query(&bad).expect_err(change).to_string();
+                assert!(error.contains("Conversion"), "{error}");
+                assert_eq!(row(&mut connection, sql), before, "{change}, {replayed}");
+            }
+            run(&mut connection, &good);
+            let after = row(&mut connection, sql);
+            let count = |row: &[String]| row[0].parse::<u64>().unwrap();
+            assert_eq!(count(&after), count(&before) + ROWS, "{change}, {replayed}");
+            assert_eq!(after[3], after[0], "{change}, {replayed}");
+            for last in ["SELECT 1", "CHECKPOINT"] {
+                run(&mut connection, last);
+                drop(connection);
+                connection = open(&folder.0);
+                assert_eq!(row(&mut connection, sql), after, "{change}, {replayed}, {last}");
+            }
+        }
+    }
+}
+
+/// The blocks of inserts that fail or are rolled back are free again in the running process: the file doesn't grow.
+#[test]
+fn blocks_of_inserts_that_fail_are_free_again() {
+    let folder = Folder::new("free-blocks");
+    let mut connection = open(&folder.0);
+    let from = source(&folder.0, 1);
+    let mut sizes = Vec::new();
+    for _ in 0..6 {
+        run(&mut connection, "CREATE TABLE t (i BIGINT, s VARCHAR)");
+        run(&mut connection, "INSERT INTO t VALUES (-1, 'first')");
+        let bad = format!("INSERT INTO t SELECT CASE WHEN i = 122990 THEN error('stop') ELSE i END, s FROM {from}");
+        assert!(connection.query(&bad).is_err());
+        let rolled_back = format!("BEGIN; INSERT INTO t SELECT * FROM {from}; ROLLBACK");
+        run(&mut connection, &rolled_back);
+        assert_eq!(row(&mut connection, "SELECT count(*) FROM t")[0], "1");
+        run(&mut connection, "DROP TABLE t");
+        run(&mut connection, "CHECKPOINT");
+        sizes.push(size(&mut connection, &folder.0));
+    }
+    println!("bytes and used blocks after each round: {sizes:?}");
+    assert!(sizes[5].0 <= sizes[1].0, "{sizes:?}");
+    let used: Vec<u64> = sizes.iter().map(|size| size.1.parse().unwrap()).collect();
+    assert!(used[5] <= used[1], "{sizes:?}");
 }
