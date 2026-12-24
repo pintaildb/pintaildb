@@ -462,12 +462,12 @@ PINTAILDB_CLUSTER_SECRET="$(cat cluster-secret)" pintaildb-server worker \
 - **Limits.** A worker's memory and `--threads` are shared by the queries it runs; the limits of `[limits]` and
   `[tenants]` on memory hold on the server only. `--memory-limit` (as `4GB`, or `50%` of the machine's memory) is what
   a worker's queries may hold before they spill to disk. The default is 80 % of the machine's memory, so workers that
-  share a machine, or run beside the server, each need a limit. They spill to `--temp-directory`, by default `.tmp`
-  in the folder the worker was started in, and at most `--max-temp-directory-size` (as `100GB`; by default there is no
-  limit): a query that needs more fails with an "Out of Memory" error, and the worker goes on. So does one at the memory
-  limit when spilling is off (`--temp-directory ""`), or in an operator that cannot spill. Some operators, window
-  functions and sorts above all, can take more than the limit for now, so leave room above it. `statement_timeout_ms` and cancel requests stop a query on the
-  workers too.
+  share a machine, or run beside the server, each need a limit. They spill to `--temp-directory`, by default `.tmp` in
+  the folder the worker was started in, and at most `--max-temp-directory-size` (as `100GB`; by default there is no
+  limit): a query that needs more fails with an "Out of Memory" error, and the worker goes on. So does one at the
+  memory limit when spilling is off (`--temp-directory ""`), or in an operator that cannot spill. Some operators,
+  window functions and sorts above all, can take more than the limit for now, so leave room above it.
+  `statement_timeout_ms` and cancel requests stop a query on the workers too.
 - **When a worker dies**, what it ran of a query runs again, once, on the workers that are left. With none left, the server runs it
   itself, within its own limits. The query fails if rows of that part were already passed on (as in a query that only
   filters a large file), or if a worker dies in the second run too. The next queries run on the workers left, or on the
