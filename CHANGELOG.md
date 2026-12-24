@@ -16,6 +16,10 @@
 - **Workers:** `pintaildb-server worker` takes `--memory-limit`, `--temp-directory` and `--max-temp-directory-size`. Until now,
   each worker on a shared machine took up to 80 % of its memory, whatever the others used
   ([#54](https://github.com/pintaildb/pintaildb/pull/54)).
+- **Damaged files:** a database file that a crash during a checkpoint of version 0.2.0 or earlier left with a wrong checksum can be
+  read again: `ATTACH 'shop.db' AS old (READ_ONLY, IGNORE_METADATA_CHECKSUMS)`, and then copied to a new file. The error of such
+  a file names the option, and the manual has a page on it
+  ([#65](https://github.com/pintaildb/pintaildb/pull/65)).
 
 ### Fixes
 
@@ -40,6 +44,8 @@
 - A query on several threads no longer ends with an out-of-memory error while tables in memory could still give room, because
   another thread took the room that was just made for it
   ([#63](https://github.com/pintaildb/pintaildb/pull/63)).
+- What window functions keep in memory counts against `memory_limit` and shows in `pintaildb_memory()`. Other parts of the
+  same query may therefore write to disk earlier ([#64](https://github.com/pintaildb/pintaildb/pull/64)).
 
 ### Performance
 
@@ -67,6 +73,12 @@
   ([#63](https://github.com/pintaildb/pintaildb/pull/63)).
 - `CREATE TABLE AS` and `COPY` of a Parquet file on eight threads take another fifth less time: each thread copies the rows it
   reads ([#62](https://github.com/pintaildb/pintaildb/pull/62)).
+- Filters with several parts joined by AND are faster on tables in memory, above all when their parts compare columns of numbers with
+  constants, such as `a < 500 AND b >= 10`
+  ([#67](https://github.com/pintaildb/pintaildb/pull/67)).
+- Filters with ranges on several columns of whole numbers or dates are faster on a table in a database file when most rows
+  pass, as in `WHERE a < 990 AND b < 990`
+  ([#68](https://github.com/pintaildb/pintaildb/pull/68)).
 - `ORDER BY` of more rows than fit in memory uses all threads to merge what it wrote to disk. Saving 6 million sorted rows at a
   `memory_limit` of 1 GB takes a quarter of the time ([#69](https://github.com/pintaildb/pintaildb/pull/69)).
 

@@ -53,7 +53,8 @@ SELECT file FROM glob('shop.db*');
 ## What the file holds
 
 The file starts with three small headers, followed by *blocks* of the same size, 256 KiB by default. Each
-block carries a checksum, which PintailDB checks when it reads the block.
+block carries a checksum, which PintailDB checks when it reads the block. If one is wrong, see
+[A database file that doesn't open](damaged.md).
 
 A table is stored by columns. Its rows are cut into *row groups* of 122,880 rows; in each row group, each
 column is stored as one or more *column segments*, and each segment is compressed on its own (see
@@ -324,6 +325,8 @@ a storage version of `v1.4.0` or later. The key is a string; keep it outside you
 has it can read the file.
 
 ## Rescue a damaged table
+
+This is about one kind of damage; for others, see [A database file that doesn't open](damaged.md).
 
 In releases 0.1.0 to 0.1.3, a `CHECKPOINT` of one connection beside a large `INSERT` of another could, in rare cases,
 leave a table that can't be read once the file is opened again:

@@ -162,7 +162,7 @@ fn expression(random: &mut Random, depth: usize) -> BoundExpr {
             children: vec![expression(random, depth - 1)],
         });
     }
-    let and = random.one_in(3);
+    let and = random.one_in(2);
     let children = (0..2 + random.below(4))
         .map(|_| expression(random, depth - 1))
         .collect();
@@ -266,6 +266,61 @@ fn random_expressions() {
     ] {
         assert!(times > 100, "{kind}: {times} times");
     }
+}
+
+/// An OR on the few rows that the part of an AND before it left: fewer than the marks of the chunk have words, and more.
+#[test]
+fn few_rows_for_an_or() {
+    let mut random = Random(0x2545_f491_4f6c_dd1d);
+    let (mut some, mut failed) = (0, 0);
+    for round in 0..300 {
+        let input = chunk(&mut random, STANDARD_VECTOR_SIZE);
+        let mut row = Vector::new(LogicalType::INTEGER, input.len());
+        for at in 0..input.len() {
+            row.set_value(at, &Value::integer(at as i32)).unwrap();
+        }
+        let mut columns = input.columns().to_vec();
+        columns.push(row);
+        let input = DataChunk::from_columns(columns, input.len());
+        // often from the row whose text is no number, on which a cast fails
+        let no_number = Value::varchar("none");
+        let first = match (0..input.len()).find(|&row| input.column(NUMBERS).get_value(row) == no_number) {
+            Some(row) if random.one_in(2) => row,
+            _ => random.below(input.len()),
+        } as i32;
+        let bound = |n| Box::new(BoundExpr::constant(Value::integer(n)));
+        let few = boolean(BoundExprKind::Between {
+            input: Box::new(BoundExpr::new(
+                BoundExprKind::Reference(NUMBERS + 1),
+                LogicalType::INTEGER,
+            )),
+            lower: bound(first),
+            upper: bound(first + [0, 1, 5, 30, 40][random.below(5)]),
+            lower_inclusive: true,
+            upper_inclusive: true,
+        });
+        let children = (0..2 + random.below(3)).map(|_| expression(&mut random, 1)).collect();
+        let any = boolean(BoundExprKind::Conjunction { and: false, children });
+        let plain = boolean(BoundExprKind::Conjunction {
+            and: true,
+            children: vec![few, any],
+        });
+        let expected = reference(&plain, &input);
+        for expr in [&plain, &equals_with_lookup(plain.clone())] {
+            match (&expected, selected(expr, &input)) {
+                (Ok(expected), Ok(rows)) => assert_eq!(*expected, rows, "round {round}: {expr}"),
+                (Err(expected), Err(error)) => {
+                    assert_eq!(expected.to_string(), error.to_string(), "round {round}: {expr}")
+                }
+                (expected, rows) => panic!("round {round}: {expr}: {expected:?}, not {rows:?}"),
+            }
+        }
+        match expected {
+            Ok(rows) => some += usize::from(!rows.is_empty()),
+            Err(_) => failed += 1,
+        }
+    }
+    assert!(some > 50 && failed > 0, "{some} with rows, {failed} failed");
 }
 
 /// `text` as a number, which fails for one that is none.

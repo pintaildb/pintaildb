@@ -179,8 +179,30 @@ pub struct DatabaseInstance {
     cache_entry: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
+/// A result of these rows.
+fn listing(names: Vec<String>, types: Vec<LogicalType>, rows: &[Vec<Value>]) -> Result<MaterializedQueryResult> {
+    let mut collection = ColumnDataCollection::new(types.clone());
+    for rows in rows.chunks(pintaildb_common::STANDARD_VECTOR_SIZE) {
+        let mut chunk = pintaildb_common::vector::DataChunk::new(&types);
+        for row in rows {
+            chunk.append_row(row)?;
+        }
+        collection.append(&chunk);
+    }
+    Ok(MaterializedQueryResult {
+        memory: None,
+        names,
+        types,
+        collection: collection.into(),
+    })
+}
+
 /// The file stays as it is, so that nothing more is lost, and no checkpoint writes the tables without the rows.
 const SKIP_NEEDS_READ_ONLY: &str = "SKIP_DAMAGED_ROWS leaves out rows that can't be read, so it needs READ_ONLY";
+
+/// A checkpoint of what may be wrong would give it a right checksum.
+const IGNORE_NEEDS_READ_ONLY: &str =
+    "IGNORE_METADATA_CHECKSUMS reads metadata that may be damaged, so it needs READ_ONLY";
 
 /// What `ATTACH` can say of a file.
 #[derive(Debug, Default)]
@@ -204,6 +226,8 @@ pub struct AttachOptions {
     pub default_table: Option<(Option<String>, String)>,
     /// `SKIP_DAMAGED_ROWS`: the rows that can't be read are left out of the tables, of a file that is only read
     pub skip_damaged_rows: bool,
+    /// `IGNORE_METADATA_CHECKSUMS`: metadata blocks are read although their checksum is wrong, of a file that is only read
+    pub ignore_metadata_checksums: bool,
     /// `HIDDEN`
     pub hidden: bool,
     /// `StorageOptions`: the options that go to the storage, by name, as given (`AttachOptions::options`)
@@ -1247,6 +1271,12 @@ impl DatabaseInstance {
                 return Err(Error::new(ErrorKind::InvalidInput, SKIP_NEEDS_READ_ONLY));
             }
             *db.catalog.skipped_rows.lock() = Some(Vec::new());
+        }
+        if options.ignore_metadata_checksums {
+            if !read_only {
+                return Err(Error::new(ErrorKind::InvalidInput, IGNORE_NEEDS_READ_ONLY));
+            }
+            *db.catalog.unverified.lock() = Some(Default::default());
         }
         let buffer = storage::load_database(
             path,
@@ -6605,24 +6635,46 @@ impl ClientContext {
     /// The result of an `ATTACH` with `SKIP_DAMAGED_ROWS`: the rows it left out, as the log is off unless asked for.
     fn skipped_rows(&self, name: &str) -> Result<MaterializedQueryResult> {
         let (names, types) = storage::damaged::listing_columns();
-        let mut collection = ColumnDataCollection::new(types.clone());
         let skipped = self
             .find_database(name)
             .and_then(|database| database.catalog.skipped_rows.lock().clone())
             .unwrap_or_default();
-        for groups in skipped.chunks(pintaildb_common::STANDARD_VECTOR_SIZE) {
-            let mut chunk = pintaildb_common::vector::DataChunk::new(&types);
-            for group in groups {
-                chunk.append_row(&group.clone().listing_row(name, true)?)?;
-            }
-            collection.append(&chunk);
+        let rows = skipped.into_iter().map(|group| group.listing_row(name, true));
+        listing(names, types, &rows.collect::<Result<Vec<_>>>()?)
+    }
+
+    /// Says which blocks `IGNORE_METADATA_CHECKSUMS` read of `database`, attached as `name`.
+    fn warn_of_unverified_blocks(&self, name: &str, database: &DatabaseInstance) -> Result<()> {
+        let unverified = database.catalog.unverified.lock().clone().unwrap_or_default();
+        for block in &unverified.blocks {
+            let message = format!(
+                "The checksum of metadata block {} of database \"{name}\", at byte {} of the file, is wrong ({} is \
+                 stored, {} computed), and was ignored.",
+                block.block, block.location, block.stored, block.computed
+            );
+            self.log("", pintaildb_core::logging::LogLevel::Warning, &message)?;
         }
-        Ok(MaterializedQueryResult {
-            memory: None,
-            names,
-            types,
-            collection: collection.into(),
-        })
+        if let Some(log) = unverified.log
+            && log.left_out > 0
+        {
+            let message = format!(
+                "The last {} bytes of the {} of the write-ahead log of database \"{name}\" are not a whole commit, and \
+                 were left out.",
+                log.left_out, log.bytes
+            );
+            self.log("", pintaildb_core::logging::LogLevel::Warning, &message)?;
+        }
+        Ok(())
+    }
+
+    /// The result of an `ATTACH` with `IGNORE_METADATA_CHECKSUMS`: the blocks whose checksum it ignored.
+    fn unverified_blocks(&self, name: &str) -> Result<MaterializedQueryResult> {
+        let (names, types) = storage::unverified::listing_columns();
+        let unverified = self
+            .find_database(name)
+            .and_then(|database| database.catalog.unverified.lock().clone())
+            .unwrap_or_default();
+        listing(names, types, &unverified.listing(name))
     }
 
     /// Returns the name the database is attached under.
@@ -6778,6 +6830,7 @@ impl ClientContext {
                 }
                 "hidden" => options.hidden = attach_bool(value)?,
                 "skip_damaged_rows" => options.skip_damaged_rows = attach_bool(value)?,
+                "ignore_metadata_checksums" => options.ignore_metadata_checksums = attach_bool(value)?,
                 // `CompressInMemory`: what a database in memory does with its blocks; pintail keeps those of a
                 // database in memory as rows either way, so it only checks the value
                 "compress" => {
@@ -6849,6 +6902,9 @@ impl ClientContext {
         if options.skip_damaged_rows && !options.read_only {
             return Err(Error::new(ErrorKind::InvalidInput, SKIP_NEEDS_READ_ONLY));
         }
+        if options.ignore_metadata_checksums && !options.read_only {
+            return Err(Error::new(ErrorKind::InvalidInput, IGNORE_NEEDS_READ_ONLY));
+        }
         // `StorageManager::Initialize`
         if compress_given && !in_memory {
             return Err(Error::new(
@@ -6907,18 +6963,31 @@ impl ClientContext {
                     ),
                 ));
             }
-            // nor is one with rows left out the one asked for, or the other way round
-            let existing_skips = existing.catalog.skipped_rows.lock().is_some();
-            if info.on_conflict != Conflict::Error && existing_skips != options.skip_damaged_rows {
-                let mode = |skips: bool| if skips { "with" } else { "without" };
-                return Err(Error::new(
-                    ErrorKind::Binder,
-                    format!(
-                        "Database {name} is already attached {} SKIP_DAMAGED_ROWS, cannot re-attach {} it",
-                        mode(existing_skips),
-                        mode(options.skip_damaged_rows)
-                    ),
-                ));
+            // nor is one read another way the one asked for
+            let ways = [
+                (
+                    "SKIP_DAMAGED_ROWS",
+                    existing.catalog.skipped_rows.lock().is_some(),
+                    options.skip_damaged_rows,
+                ),
+                (
+                    storage::unverified::OPTION,
+                    existing.catalog.unverified.lock().is_some(),
+                    options.ignore_metadata_checksums,
+                ),
+            ];
+            for (option, has, asked) in ways {
+                if info.on_conflict != Conflict::Error && has != asked {
+                    let mode = |on: bool| if on { "with" } else { "without" };
+                    return Err(Error::new(
+                        ErrorKind::Binder,
+                        format!(
+                            "Database {name} is already attached {} {option}, cannot re-attach {} it",
+                            mode(has),
+                            mode(asked)
+                        ),
+                    ));
+                }
             }
             // `DatabaseManager::AttachDatabase`: the attachment that stays takes the default table given
             if let Some((schema, table)) = options.default_table.clone()
@@ -7048,6 +7117,7 @@ impl ClientContext {
         };
         database.catalog.set_database_list(self.database_list());
         self.warn_of_skipped_rows(&name, &database)?;
+        self.warn_of_unverified_blocks(&name, &database)?;
         if let Some((schema, table)) = options.default_table.clone() {
             database.catalog.set_default_table(schema, table);
         }
@@ -8105,8 +8175,11 @@ impl ClientContext {
             }
             Statement::Attach(info) => {
                 let name = self.attach(info)?;
-                if statement_type::skips_damaged_rows(info) {
+                if statement_type::has_option(info, "skip_damaged_rows") {
                     return self.skipped_rows(&name);
+                }
+                if statement_type::has_option(info, storage::unverified::OPTION) {
+                    return self.unverified_blocks(&name);
                 }
                 return Ok(Self::success());
             }
