@@ -21,15 +21,16 @@
   read, after their table was dropped, emptied or changed and a checkpoint ran. Queries then failed with "Corrupt database file"
   or returned wrong values, which later statements could save. Such an `INSERT` now writes elsewhere until nobody reads the old
   rows. A table was also affected if a transaction changed its rows and altered, renamed or commented on it, and committed after
-  a checkpoint of another connection ([#NN](https://github.com/pintaildb/pintaildb/pull/NN)).
+  a checkpoint of another connection ([#88](https://github.com/pintaildb/pintaildb/pull/88)).
 - Rows that a transaction inserted after a `DELETE` or `UPDATE` of the same table were missing after its commit, without an
   error, if another connection had changed the table meanwhile. Tables with a primary key were not affected
-  ([#NN](https://github.com/pintaildb/pintaildb/pull/NN)).
+  ([#89](https://github.com/pintaildb/pintaildb/pull/89)).
 - An `ALTER TABLE` or `COMMENT ON` in a transaction dropped, without an error, what other connections had committed to the table
   since the transaction started; in a database in memory, only if the transaction had changed rows of the table before that. Now
-  their changes are kept. If the transaction changed rows of the table too, or others
-  changed rows after the `ALTER`, its `COMMIT` fails with a transaction conflict and changes nothing: run it again
-  ([#NN](https://github.com/pintaildb/pintaildb/pull/NN)).
+  their changes are kept. If the transaction changed rows of the table too, or others changed rows after the `ALTER`, its
+  `COMMIT` fails with a transaction conflict and changes nothing: run it again. A `MERGE` or an
+  `INSERT ... ON CONFLICT DO NOTHING` of others counts as a change even if it changed no row
+  ([#90](https://github.com/pintaildb/pintaildb/pull/90)).
 
 ## 0.2.1
 
