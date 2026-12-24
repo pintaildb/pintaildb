@@ -78,7 +78,7 @@
   pass, as in `WHERE a < 990 AND b < 990`
   ([#68](https://github.com/pintaildb/pintaildb/pull/68)).
 - The scan of a table runs its cheap filters first: `WHERE x < 40 AND y::VARCHAR LIKE '%7%'` tests the text only for the rows that
-  `x < 40` leaves, whatever order the two are written in.
+  `x < 40` leaves, whatever order the two are written in ([#71](https://github.com/pintaildb/pintaildb/pull/71)).
 
 ## 0.2.1
 
