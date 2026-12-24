@@ -71,10 +71,12 @@
 - What window functions keep in memory counts against `memory_limit` and shows in `pintaildb_memory()`. Other parts of the
   same query may therefore write to disk earlier ([#64](https://github.com/pintaildb/pintaildb/pull/64)).
 - Window functions with `PARTITION BY` write to disk what does not fit in `memory_limit`, where they could take many times the
-  limit. Windows without `PARTITION BY` still go past it, and so does a single partition that takes more than about half of it,
-  with a copy of its rows and the work on them. Rows that went to disk come out in another order than without a limit, unless
-  the query ends with `ORDER BY`
+  limit. Rows that went to disk come out in another order than without a limit, unless the query ends with `ORDER BY`
   ([#73](https://github.com/pintaildb/pintaildb/pull/73)).
+- Window functions without `PARTITION BY`, or with a single partition that is too large, write to disk what does not fit in
+  `memory_limit` too: ranks, `ntile`, `lag`, `lead`, and `count`, `sum`, `avg`, `min`, `max`, `first_value` and the like over
+  all rows, or all rows up to the current one. Others, such as moving averages, `median` or `count(DISTINCT x)`, still go past
+  the limit ([#83](https://github.com/pintaildb/pintaildb/pull/83)).
 
 ### Performance
 

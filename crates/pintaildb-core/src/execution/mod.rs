@@ -54,6 +54,7 @@ mod row_spill;
 pub mod scan_read_ahead;
 mod shared_groups;
 pub mod snapshot;
+mod sort_spill;
 pub mod temporary;
 pub mod tpc_generate;
 pub mod user_copy;

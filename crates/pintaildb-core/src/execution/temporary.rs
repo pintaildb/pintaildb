@@ -725,6 +725,8 @@ struct OperatorMemoryInner {
     spillable: usize,
     /// what it was given in all, also what went to files since: what it would hold if nothing spilled
     seen: usize,
+    /// it takes no more ([`OperatorMemory::take_no_more`])
+    full: bool,
 }
 
 impl OperatorMemory {
@@ -755,6 +757,9 @@ impl OperatorMemory {
     fn take(&self, bytes: usize, ahead: usize, spillable: bool) -> Option<usize> {
         let mut inner = self.inner.lock();
         let inner = &mut *inner;
+        if inner.full {
+            return None;
+        }
         let memory = Arc::clone(inner.query.get_or_insert_with(current));
         let pool = memory.pool();
         let context = pool.temporary_memory_context(memory.threads());
@@ -834,6 +839,15 @@ impl OperatorMemory {
         memory.release(self.tag, released);
     }
 
+    /// The operator hands its rows on to another and keeps no more itself: its part of the limit goes to the others now,
+    /// and what it still holds as it lets go of it. [`Self::try_grow`] says no from here on, until [`Self::finish`].
+    pub fn take_no_more(&self) {
+        let mut inner = self.inner.lock();
+        inner.full = true;
+        inner.state = None;
+        inner.seen = 0;
+    }
+
     /// The operator is done: what it holds goes back, and its part of the limit goes to the others.
     pub fn finish(&self) {
         let mut inner = self.inner.lock();
@@ -845,6 +859,7 @@ impl OperatorMemory {
         memory.release(self.tag, held);
         inner.state = None;
         inner.seen = 0;
+        inner.full = false;
     }
 
     /// What it holds in memory now.
@@ -1592,6 +1607,41 @@ mod tests {
             operator.finish();
         });
         assert_eq!(memory.pool().used_memory(), 0);
+    }
+
+    /// An operator that hands its rows to a sort leaves the sort as much room as if it had never held any.
+    #[test]
+    fn who_takes_no_more_leaves_its_part_to_others() {
+        const STEP: usize = 1 << 10;
+        let next_gets = |takes_no_more: bool| {
+            let memory = QueryMemory::new(BufferPool::new(1 << 20), Some(std::env::temp_dir()), None);
+            let got = with_memory(memory.clone(), || {
+                let first = OperatorMemory::new(MemoryTag::Window);
+                while first.try_grow(STEP) {}
+                let held = first.held();
+                if takes_no_more {
+                    first.take_no_more();
+                    assert!(!first.try_grow(STEP));
+                    // what it still holds counts until it lets go of it
+                    assert_eq!(memory.pool().used_memory(), held);
+                }
+                first.release(held);
+                let next = OperatorMemory::new(MemoryTag::OrderBy);
+                while next.try_grow(STEP) {}
+                let got = next.held();
+                next.finish();
+                first.finish();
+                assert!(first.try_grow(STEP));
+                first.finish();
+                (held, got)
+            });
+            assert_eq!(memory.pool().used_memory(), 0);
+            got
+        };
+        let (held, got) = next_gets(true);
+        assert_eq!(got, held);
+        let (held, got) = next_gets(false);
+        assert!(got < held, "{got} of {held}");
     }
 
     #[test]

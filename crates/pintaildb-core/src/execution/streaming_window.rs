@@ -73,7 +73,7 @@ fn constant(expr: &BoundExpr) -> Option<Value> {
 }
 
 /// `ComputeOffset`: how many rows back a LAG reads, or ahead (negative) a LEAD does.
-fn lead_lag_offset(window: &BoundWindow) -> Option<i64> {
+pub(super) fn lead_lag_offset(window: &BoundWindow) -> Option<i64> {
     let mut offset = 1;
     if let Some(expr) = window.children.get(1) {
         let value = constant(expr)?;
@@ -90,7 +90,7 @@ fn lead_lag_offset(window: &BoundWindow) -> Option<i64> {
 }
 
 /// `ComputeDefault`.
-fn lead_lag_default(window: &BoundWindow) -> Option<Value> {
+pub(super) fn lead_lag_default(window: &BoundWindow) -> Option<Value> {
     let Some(expr) = window.children.get(2) else {
         return Some(Value::null(window.return_type.clone()));
     };
@@ -102,7 +102,7 @@ fn lead_lag_default(window: &BoundWindow) -> Option<Value> {
 }
 
 /// `ComputeNthIndex`: the one-based row, with 0 for none.
-fn nth_index(window: &BoundWindow) -> Option<u64> {
+pub(super) fn nth_index(window: &BoundWindow) -> Option<u64> {
     let value = constant(window.children.get(1)?)?;
     let n = value.as_i128()?;
     Some(if n > 0 { u64::try_from(n).ok()? } else { 0 })
