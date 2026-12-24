@@ -141,6 +141,50 @@ impl ExactSum {
         added + filled as u64
     }
 
+    /// [`Self::add`] of each of `values` whose bit in `validity` is set (64 to a word, the first lowest), as fast as
+    /// [`Self::add_all`]; how many they are.
+    pub fn add_valid(&mut self, values: &[f64], validity: &[u64]) -> u64 {
+        /// Of 64 values, up to how many are taken one by one.
+        const FEW: u32 = 16;
+        let mut block = [0f64; BLOCK];
+        let (mut filled, mut added) = (0, 0);
+        for (values, &word) in values.chunks(64).zip(validity) {
+            let word = word & (u64::MAX >> (64 - values.len()));
+            let valid = word.count_ones();
+            if valid == 0 {
+                continue;
+            }
+            added += u64::from(valid);
+            if filled + values.len() > BLOCK {
+                self.add_all(&block[..filled]);
+                filled = 0;
+            }
+            let out = &mut block[filled..filled + values.len()];
+            if valid as usize == values.len() {
+                out.copy_from_slice(values);
+                filled += values.len();
+            } else if valid <= FEW {
+                let mut left = word;
+                for slot in &mut out[..valid as usize] {
+                    *slot = values[left.trailing_zeros() as usize];
+                    left &= left - 1;
+                }
+                filled += valid as usize;
+            } else {
+                // a zero in place of each of the others: it adds nothing, whatever the sum, not even a sign
+                for (byte, (out, values)) in out.chunks_mut(8).zip(values.chunks(8)).enumerate() {
+                    let valid = (word >> (byte * 8)) as u8;
+                    for (at, (out, &value)) in out.iter_mut().zip(values).enumerate() {
+                        *out = if valid & (1 << at) != 0 { value } else { 0.0 };
+                    }
+                }
+                filled += values.len();
+            }
+        }
+        self.add_all(&block[..filled]);
+        added
+    }
+
     /// Adds `values`, up to [`BLOCK`] of them, unless some are too large, too small or not finite: then it adds none and
     /// says no.
     fn add_block(&mut self, values: &[f64]) -> bool {
@@ -597,6 +641,63 @@ mod tests {
             assert_eq!((steps(&some), count), (steps(&sum(&values)), values.len() as u64));
             assert_eq!(steps(&ExactSum::from_words(blocks.to_words())), steps(&blocks));
         }
+    }
+
+    /// Values with a mask add what those whose bit is set do one by one, whatever is stored for the others.
+    #[test]
+    fn valid_values_add_what_they_do_one_by_one() {
+        let kinds: [fn(usize) -> f64; 7] = [
+            |i| (i as f64 * 0.37).sin() * 1e5,
+            |i| if i.is_multiple_of(3) { 1e200 } else { -(i as f64) / 7.0 },
+            |_| -0.0,
+            |i| if i == 701 { f64::INFINITY } else { i as f64 },
+            |i| if i == 701 { f64::NAN } else { i as f64 },
+            |i| match i {
+                701 => f64::INFINITY,
+                1021 => f64::NEG_INFINITY,
+                _ => i as f64,
+            },
+            |i| f64::from_bits(i as u64),
+        ];
+        // what is stored for a NULL must not count, nor show in the flags
+        let stored = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, 5e-324];
+        let patterns: [fn(usize) -> bool; 7] = [
+            |_| true,
+            |_| false,
+            |i| !i.is_multiple_of(7),
+            |i| i % 1000 != 1,
+            |i| i.is_multiple_of(10),
+            |i| i / 90 % 3 != 1,
+            |i| i.is_multiple_of(2) && i != 700,
+        ];
+        for value in kinds {
+            for valid in patterns {
+                for count in [0usize, 1, 63, 64, 65, 1023, 1024, 1100, 2048, 5000] {
+                    let values: Vec<f64> = (0..count)
+                        .map(|i| if valid(i) { value(i) } else { stored[i % stored.len()] })
+                        .collect();
+                    let mut validity = vec![u64::MAX; count.div_ceil(64) + 1];
+                    (0..count)
+                        .filter(|&i| !valid(i))
+                        .for_each(|i| validity[i / 64] &= !(1 << (i % 64)));
+                    let mut sum = ExactSum::of(0.25);
+                    let mut one_by_one = sum;
+                    let added = sum.add_valid(&values, &validity);
+                    let expected: Vec<f64> = (0..count).filter(|&i| valid(i)).map(value).collect();
+                    expected.iter().for_each(|&value| one_by_one.add(value));
+                    assert_eq!(added, expected.len() as u64);
+                    assert_eq!(steps(&sum), steps(&one_by_one));
+                    assert_eq!(sum.value().to_bits(), one_by_one.value().to_bits());
+                }
+            }
+        }
+        // a sum of negative zeros is zero, without a sign, with NULLs among them and without
+        let mut sum = ExactSum::default();
+        sum.add_valid(&[-0.0; 64], &[u64::MAX >> 7]);
+        assert_eq!(sum.value().to_bits(), 0);
+        let mut sum = ExactSum::default();
+        sum.add_all(&[-0.0; 64]);
+        assert_eq!(sum.value().to_bits(), 0);
     }
 
     /// A sum read back from its steps is the same sum, also for what is added to it later.

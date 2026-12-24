@@ -106,13 +106,15 @@ pub fn collation_functions(ty: &LogicalType, default: &str, kind: CollationType)
     Ok(functions)
 }
 
-/// `ApplyCollationFunction`: `function(source)`, keeping its alias.
+/// `ApplyCollationFunction`: `function(source)`, keeping its alias, and the collation of a VARCHAR
+/// (`PropagateReturnCollation`).
 fn apply(function: &str, source: BoundExpr) -> Result<BoundExpr> {
     let alias = source.alias.clone();
+    let collation = source.return_type.collation().map(str::to_string);
     if function == "variant_comparator" {
         return Ok(crate::function::variant::bind_variant_function(function, vec![source])?.with_alias(alias));
     }
-    let bound = match crate::function::BuiltinFunctions::get().scalar(function) {
+    let mut bound = match crate::function::BuiltinFunctions::get().scalar(function) {
         Some(set) => crate::function::binder::bind_scalar_function(
             set,
             vec![source],
@@ -121,6 +123,12 @@ fn apply(function: &str, source: BoundExpr) -> Result<BoundExpr> {
         )?,
         None => crate::function::extras::bind_function(function, &[String::new()], vec![source])?,
     };
+    if bound.return_type.id() == LogicalTypeId::Varchar
+        && bound.return_type.collation().is_none()
+        && collation.is_some()
+    {
+        bound.return_type = bound.return_type.with_collation(collation.as_deref());
+    }
     Ok(bound.with_alias(alias))
 }
 
@@ -151,6 +159,40 @@ pub fn push_collation(
         result = apply(&function, result)?;
     }
     Ok((result, true))
+}
+
+/// `BindMinMax`: what the values of `child` compare by in `min` and `max`, if not by themselves. These are then
+/// `arg_min` and `arg_max` of the value by this key.
+pub fn min_max_key(child: &BoundExpr, default: &str) -> Result<Option<BoundExpr>> {
+    use LogicalTypeId::*;
+    let ty = child.return_type.clone();
+    // `MinMaxUsesCollation`
+    if !matches!(
+        ty.id(),
+        Varchar | Bit | TimeTz | Variant | Struct | Tuple | List | Array
+    ) {
+        return Ok(None);
+    }
+    let (key, collated) = push_collation(child.clone(), &ty, default, CollationType::AllCollations)?;
+    Ok(collated.then_some(key))
+}
+
+/// Whether the aggregate `name` compares its rows by its second argument, with that one's collation
+/// (`ArgMinMaxBase::Bind`).
+pub fn compares_by_second(name: &str) -> bool {
+    matches!(
+        name,
+        "arg_min"
+            | "argmin"
+            | "min_by"
+            | "arg_max"
+            | "argmax"
+            | "max_by"
+            | "arg_min_null"
+            | "arg_max_null"
+            | "arg_min_nulls_last"
+            | "arg_max_nulls_last"
+    )
 }
 
 /// The element of the list a lambda runs over.

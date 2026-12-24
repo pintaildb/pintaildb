@@ -196,3 +196,169 @@ fn merged_sketches() {
                    'registers': []::UTINYINT[]}, 'approx_count_distinct', ['ANY'])))";
     assert!(error(&mut c, invalid).contains("expected precision"));
 }
+
+/// Aggregates that compare by a collation, or by the key a type has, over the table `w` of [`fill_words`].
+const COLLATED: &[&str] = &[
+    "min(x COLLATE NOCASE)",
+    "max(x COLLATE NOCASE)",
+    "min(x COLLATE NOACCENT)",
+    "max(x COLLATE NOCASE.NOACCENT)",
+    "max([x COLLATE NOCASE])",
+    "min({'a': x COLLATE NOCASE})",
+    "min(v)",
+    "max(v)",
+    "max([v])",
+    "min(b)",
+    "max(z)",
+    "arg_min(i, x COLLATE NOCASE)",
+    "arg_max(i, v)",
+    "arg_max(i, z)",
+    "first(x ORDER BY x COLLATE NOCASE)",
+    "last(i ORDER BY v NULLS FIRST)",
+    "list(x ORDER BY x COLLATE NOCASE DESC, i)",
+    "max(x COLLATE NOCASE ORDER BY i)",
+];
+
+/// Words whose order depends on the collation, all different in every one, and VARIANTs of numbers and texts.
+fn fill_words(connection: &mut Connection) {
+    rows(
+        connection,
+        "CREATE TABLE w AS SELECT i % 3 AS g, i, \
+           CASE WHEN i % 11 = 0 THEN NULL \
+                ELSE (CASE WHEN i % 2 = 0 THEN 'B' WHEN i % 5 = 0 THEN 'é' ELSE 'a' END) || (i * 7919 % 10007) END AS x, \
+           CASE WHEN i % 13 = 0 THEN NULL WHEN i % 4 = 0 THEN x::VARIANT ELSE (i * 7919 % 10007)::VARIANT END AS v, \
+           ((i * 7919) % 10007)::BIGINT::BIT AS b, \
+           ('10:00:00.' || lpad((i * 7919 % 10007)::VARCHAR, 6, '0') || CASE WHEN i % 2 = 0 THEN '+02' ELSE '-03' END)::TIMETZ \
+             AS z \
+         FROM range(6000) r(i)",
+    );
+}
+
+#[test]
+fn collated_states_give_what_the_aggregate_gives() {
+    let directory = std::env::temp_dir().join(format!("pintail-collated-states-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("states.db");
+    let mut expected = Vec::new();
+    {
+        let mut c = Database::open(&path, false).unwrap().connect().unwrap();
+        fill_words(&mut c);
+        for (at, aggregate) in COLLATED.iter().enumerate() {
+            let grouped = format!("SELECT g, {aggregate} FROM w GROUP BY g ORDER BY g");
+            rows(&mut c, "SET threads = 1");
+            expected.push(rows(&mut c, &grouped));
+            for threads in [1, 4] {
+                rows(&mut c, &format!("SET threads = {threads}"));
+                assert_eq!(rows(&mut c, &grouped), expected[at], "{aggregate} on {threads} threads");
+                let exported = format!(
+                    "SELECT g, finalize(s) FROM (SELECT g, {aggregate} EXPORT_STATE AS s FROM w GROUP BY g) ORDER BY g"
+                );
+                assert_eq!(
+                    rows(&mut c, &exported),
+                    expected[at],
+                    "{aggregate} on {threads} threads"
+                );
+                let combined = format!(
+                    "SELECT g, finalize(combine_aggr(s)) \
+                     FROM (SELECT g, {aggregate} EXPORT_STATE AS s FROM w GROUP BY g, i % 50) GROUP BY g ORDER BY g"
+                );
+                assert_eq!(
+                    rows(&mut c, &combined),
+                    expected[at],
+                    "{aggregate} on {threads} threads"
+                );
+            }
+            rows(
+                &mut c,
+                &format!(
+                    "CREATE TABLE s{at} AS SELECT g, i % 2 AS part, {aggregate} EXPORT_STATE AS s FROM w GROUP BY ALL"
+                ),
+            );
+        }
+        rows(&mut c, "CHECKPOINT");
+    }
+    let mut c = Database::open(&path, false).unwrap().connect().unwrap();
+    for (at, aggregate) in COLLATED.iter().enumerate() {
+        let combined = format!("SELECT g, finalize(combine_aggr(s)) FROM s{at} GROUP BY g ORDER BY g");
+        assert_eq!(rows(&mut c, &combined), expected[at], "{aggregate}");
+        // a state from the file with a new one
+        let mixed = format!(
+            "SELECT s.g, finalize(combine(s.s, n.s)) FROM s{at} s \
+             JOIN (SELECT g, {aggregate} EXPORT_STATE AS s FROM w WHERE i % 2 = 1 GROUP BY g) n USING (g) \
+             WHERE part = 0 ORDER BY s.g"
+        );
+        assert_eq!(rows(&mut c, &mixed), expected[at], "{aggregate}");
+    }
+    drop(c);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn collated_states_have_their_key() {
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    rows(&mut c, "CREATE TABLE t AS FROM (VALUES ('B'), ('a'), ('Z')) v(x)");
+    let both = "SELECT min(x COLLATE NOCASE), finalize(min(x COLLATE NOCASE) EXPORT_STATE) FROM t";
+    assert_eq!(rows(&mut c, both), [["a", "a"]]);
+    let state = "SELECT (max(x COLLATE NOCASE) EXPORT_STATE)::VARCHAR FROM t";
+    assert_eq!(rows(&mut c, state), [["{'arg': Z, 'by': z}"]]);
+    // the result keeps its collation
+    let result = "SELECT finalize(max(x COLLATE NOCASE) EXPORT_STATE) = 'z' FROM t";
+    assert_eq!(rows(&mut c, result), [["true"]]);
+    // the types are those of the C++ baseline
+    for (aggregate, signature) in [
+        ("max(x::VARIANT)", "get_type(NULL::VARIANT), get_type(NULL::BLOB)"),
+        (
+            "max(x COLLATE NOCASE)",
+            "get_type(NULL::VARCHAR COLLATE NOCASE), get_type(NULL::VARCHAR COLLATE NOCASE)",
+        ),
+        ("max(ascii(x)::BIT)", "'BIT', 'BLOB'"),
+    ] {
+        let same = format!(
+            "SELECT get_type(s) = get_type(to_aggregate_state(s, 'arg_max', [{signature}])) \
+             FROM (SELECT {aggregate} EXPORT_STATE AS s FROM t)"
+        );
+        assert_eq!(rows(&mut c, &same), [["true"]], "{aggregate}");
+    }
+    for (value, signature) in [
+        ("'x'", "get_type(NULL::VARCHAR COLLATE NOCASE)"),
+        ("'x'::VARIANT", "get_type(NULL::VARIANT)"),
+    ] {
+        let sql = format!("SELECT to_aggregate_state({value}, 'min', [{signature}])");
+        assert!(error(&mut c, &sql).contains("Type mismatch for exported aggregate min"));
+    }
+    // a state with a key is not stored as the text of one without
+    rows(&mut c, "CREATE TABLE s AS SELECT min(x) EXPORT_STATE AS s FROM t");
+    let mixed = error(&mut c, "INSERT INTO s SELECT min(x COLLATE NOCASE) EXPORT_STATE FROM t");
+    assert!(
+        mixed.contains("Cannot cast a state of \"arg_min\" to one of \"min\""),
+        "{mixed}"
+    );
+    rows(&mut c, "SET default_collation = 'nocase'");
+    let default = "SELECT min(x), finalize(min(x) EXPORT_STATE) FROM t";
+    assert_eq!(rows(&mut c, default), [["a", "a"]]);
+}
+
+/// The keys version 2.0.1 of the C++ baseline gives numbers in VARIANTs differ from those of later versions.
+#[test]
+fn variant_keys_of_2_0_1_combine_with_new_ones() {
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    // 7919 as that version keeps it, in a VARIANT and in a list of them
+    let key = r"'\x02\x02\x80\x00\x00\x00\x00\x00\x00\x03\x08\x0A\x02\x0A\x00'::BLOB";
+    for (value, key, new) in [
+        ("7919::VARIANT", key.to_string(), "4::VARIANT"),
+        ("[7919::VARIANT]", format!("[{key}]"), "[4::VARIANT]"),
+        ("{'a': 7919::VARIANT}", format!("{{'a': {key}}}"), "{'a': 4::VARIANT}"),
+    ] {
+        for (name, expected) in [("min", new), ("max", value)] {
+            let sql = format!(
+                "SELECT finalize(combine(old, new)) = {expected}, finalize(combine(new, old)) = {expected}, \
+                   (SELECT finalize(combine_aggr(s)) FROM (SELECT old AS s UNION ALL SELECT new)) = {expected} \
+                 FROM (SELECT to_aggregate_state({{'arg': {value}, 'by': {key}}}, 'arg_{name}', \
+                                [get_type({value}), get_type({key})]) AS old, \
+                              {name}({new}) EXPORT_STATE AS new)"
+            );
+            assert_eq!(rows(&mut c, &sql), [["true", "true", "true"]], "{name} of {value}");
+        }
+    }
+}

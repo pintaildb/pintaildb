@@ -2895,6 +2895,34 @@ pub(crate) fn is_sum_state_cast(source: &LogicalType, target: &LogicalType) -> b
     (is_sum(source) && target.is_numeric()) || (is_sum(target) && exact_state_of(source, target).is_some())
 }
 
+/// Fails for a state with the key its values compare by that is to become one without: earlier versions saved those of
+/// `min` and `max` over types with a collation and over VARIANT, and of `arg_min` and `arg_max` by a VARIANT and the
+/// like. A cast would store the text of the STRUCT as the least or greatest value, or a key among values.
+pub(crate) fn check_state_cast(source: &LogicalType, target: &LogicalType) -> Result<()> {
+    if !source.is_aggregate_state() || !target.is_aggregate_state() {
+        return Ok(());
+    }
+    let (Some((from, _, from_types, _)), Some((to, _, to_types, _))) =
+        (source.aggregate_state_info(), target.aggregate_state_info())
+    else {
+        return Ok(());
+    };
+    let without_key = match (from, to) {
+        ("arg_min", "min") | ("arg_max", "max") => true,
+        _ => from == to && from_types != to_types && collated_signature(to, to_types.to_vec())? == from_types,
+    };
+    if !without_key {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::Conversion,
+        format!(
+            "Cannot cast a state of \"{from}\" to one of \"{to}\" without the key that VARIANTs and values with a \
+             collation compare by, as earlier versions saved it. Save the new states in a new table"
+        ),
+    ))
+}
+
 /// Casts the exact state of a sum of DOUBLEs to a number, the rounded sum, as the DOUBLE it is in C++ and was up to 0.2.1
 /// casts; or such a DOUBLE to an exact state.
 pub(crate) fn cast_sum_state(
@@ -4703,6 +4731,28 @@ fn complete_signature(name: &str, kind: AggregateKind, arguments: &[LogicalType]
     Err(Error::new(ErrorKind::Binder, format!("Aggregate {name} {message}")))
 }
 
+/// The signature the states of the aggregate `name` have, bound with `arguments`: `min` and `max` of a type that compares
+/// by a key have the key's type as a second argument, and those by a second argument have the key's type for that.
+fn collated_signature(name: &str, mut arguments: Vec<LogicalType>) -> Result<Vec<LogicalType>> {
+    use crate::planner::collation::{CollationType, compares_by_second, min_max_key, push_collation};
+    use crate::planner::expression::BoundExpr;
+    let null = |ty: &LogicalType| BoundExpr::constant(Value::null(ty.clone()));
+    match arguments.as_mut_slice() {
+        [value] if matches!(name, "min" | "max") => {
+            if let Some(key) = min_max_key(&null(value), "")? {
+                arguments.push(key.return_type);
+            }
+        }
+        [_, key, ..] if compares_by_second(name) => {
+            *key = push_collation(null(key), key, "", CollationType::AllCollations)?
+                .0
+                .return_type;
+        }
+        _ => {}
+    }
+    Ok(arguments)
+}
+
 /// `to_aggregate_state(data, name, signature[, constant_parameters[, order_by]])`: `data` as a
 /// state of the aggregate `name` bound with the types of `signature`. `resolve_type` reads a
 /// type from its name.
@@ -4961,6 +5011,7 @@ pub fn bind_to_aggregate_state(
             .collect(),
         children => children.iter().map(|c| c.return_type.clone()).collect(),
     };
+    let bound_arguments = collated_signature(&bound.function.name, bound_arguments)?;
     let matches = bound_arguments.len() == argument_types.len()
         && bound_arguments
             .iter()
@@ -7474,9 +7525,16 @@ impl AggregateFunction {
             {
                 let u = input.to_unified(count);
                 let data = u.data::<f64>();
-                if matches!(u.sel, SelectionVector::Identity) && u.validity.count_valid(count) == count {
-                    sum.add_all(&data[..count]);
-                    *seen += count as u64;
+                if matches!(u.sel, SelectionVector::Identity) {
+                    *seen += match u.validity.entries() {
+                        Some(entries) if u.validity.count_valid(count) < count => {
+                            sum.add_valid(&data[..count], entries)
+                        }
+                        _ => {
+                            sum.add_all(&data[..count]);
+                            count as u64
+                        }
+                    };
                     return Ok(true);
                 }
                 *seen += sum.add_some((0..count).map(|row| {
