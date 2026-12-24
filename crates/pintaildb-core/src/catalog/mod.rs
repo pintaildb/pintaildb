@@ -344,6 +344,9 @@ pub trait AheadWriter: Send + Sync + std::fmt::Debug {
     ) -> Result<Vec<crate::storage::writer::WrittenGroup>>;
 }
 
+/// How many chunks of the rows of an append tell what a row takes in memory ([`TableCatalogEntry::measure_rows`]).
+const MEASURED_CHUNKS: usize = 16;
+
 /// `OptimisticDataWriter` of each thread of an append: the row groups that threads claimed to write ahead, up to
 /// where, and the turns that place them in the order of their rows, each after the one before it.
 #[derive(Debug, Default)]
@@ -655,6 +658,8 @@ pub struct TableCatalogEntry {
     pub append_blocks: Mutex<crate::storage::writer::AppendBlocks>,
     /// the row groups that threads of an append write ahead at once
     ahead_claims: AheadClaims,
+    /// what a row of the append under way takes in memory, or 0 until that is known ([`Self::measure_rows`])
+    measured_row_bytes: std::sync::atomic::AtomicUsize,
     /// made by CREATE TABLE AS, whose columns depend on no type (`BindCreateTableInfo` registers
     /// the types of the columns only when there is no query)
     pub from_query: std::sync::atomic::AtomicBool,
@@ -1123,6 +1128,7 @@ impl TableCatalogEntry {
             ahead: RwLock::default(),
             append_blocks: Mutex::default(),
             ahead_claims: AheadClaims::default(),
+            measured_row_bytes: Default::default(),
         }
     }
 
@@ -1501,18 +1507,18 @@ impl TableCatalogEntry {
         *storage = ColumnDataCollection::new(self.types());
         *current = Some(source);
         self.set_row_ids(ids);
+        self.measured_row_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// [`Self::write_full_row_groups`] of `WRITE_BUFFER_ROW_GROUP_COUNT` row groups, with the writer of the table's database.
-    pub fn write_ahead_when_full(&self) -> Result<()> {
+    /// [`Self::write_full_row_groups`] of `count` row groups, with the writer of the table's database.
+    pub fn write_ahead_when_full(&self, count: usize) -> Result<()> {
         let slot = self.ahead.read().clone();
         let Some(writer) = slot.and_then(|slot| slot.read().clone()) else {
             return Ok(());
         };
-        self.write_full_row_groups(
-            crate::storage::writer::WRITE_BUFFER_ROW_GROUP_COUNT,
-            &|table, rows, first, id| writer.write(table, rows, first, id, false),
-        )
+        self.write_full_row_groups(count, &|table, rows, first, id| {
+            writer.write(table, rows, first, id, false)
+        })
     }
 
     /// `OptimisticDataWriter::WriteNewRowGroup` during an append: once the rows appended to the table in memory have
@@ -1748,10 +1754,40 @@ impl TableCatalogEntry {
     pub fn end_claims(&self) {
         let _ = self.wait_for_room(0);
         self.ahead_claims.state.lock().claimed = 0;
+        self.measured_row_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Roughly what a row takes in memory, without the texts and lists that are stored apart.
+    /// Roughly what a row takes in memory: without the texts and lists that are stored apart, until
+    /// [`Self::measure_rows`] has seen rows.
     pub fn row_bytes(&self) -> usize {
+        match self.measured_row_bytes.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => self.row_bytes_by_type(),
+            measured => measured,
+        }
+    }
+
+    /// Has [`Self::row_bytes`] count texts and lists as the first rows in memory have them, of which `measure` tells
+    /// what a row of a chunk takes. Once there are [`MEASURED_CHUNKS`] chunks, by the middle one of them, so that a few
+    /// rows with very long texts don't stand for all; then not again before the end of the append
+    /// ([`Self::end_claims`]), so that all threads that add rows go by the same number.
+    pub fn measure_rows(&self, measure: &dyn Fn(&DataChunk) -> usize) {
+        use std::sync::atomic::Ordering;
+        if self.measured_row_bytes.load(Ordering::Relaxed) > 0 {
+            return;
+        }
+        let storage = self.storage.read();
+        if storage.len() < MEASURED_CHUNKS * STANDARD_VECTOR_SIZE {
+            return;
+        }
+        let mut each: Vec<usize> = (0..MEASURED_CHUNKS)
+            .map(|chunk| measure(storage.chunk(chunk)))
+            .collect();
+        each.sort_unstable();
+        let measured = each[MEASURED_CHUNKS / 2].max(self.row_bytes_by_type());
+        self.measured_row_bytes.store(measured, Ordering::Relaxed);
+    }
+
+    fn row_bytes_by_type(&self) -> usize {
         self.columns
             .iter()
             .map(|column| column.ty.physical_type().size().max(8))
@@ -4088,6 +4124,52 @@ pub fn missing_entry(kind: &str, name: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a row takes is told by the middle of the first chunks, not by a row with a huge text among them, and anew
+    /// for the next append.
+    #[test]
+    fn a_huge_text_does_not_stand_for_all_rows() {
+        use pintaildb_common::value::Value;
+        let types = vec![LogicalType::BIGINT, LogicalType::VARCHAR];
+        let columns = vec![
+            ColumnDefinition::new("i".to_string(), types[0].clone()),
+            ColumnDefinition::new("s".to_string(), types[1].clone()),
+        ];
+        let table = TableCatalogEntry::new(
+            "main".to_string(),
+            "t".to_string(),
+            columns,
+            ColumnDataCollection::new(types.clone()),
+            Vec::new(),
+        );
+        let append = |text: &str, rows: usize| {
+            let mut chunk = DataChunk::new(&types);
+            for row in 0..rows {
+                chunk.columns_mut()[0]
+                    .set_value(row, &Value::bigint(row as i64))
+                    .unwrap();
+                chunk.columns_mut()[1].set_value(row, &Value::varchar(text)).unwrap();
+            }
+            chunk.set_len(rows);
+            table.append_storage().unwrap().append(&chunk);
+        };
+        let measure = || {
+            table.measure_rows(&|chunk| crate::execution::temporary::estimated_bytes(chunk) / chunk.len());
+            table.row_bytes()
+        };
+        append(&"x".repeat(5_000_000), 1);
+        assert_eq!(measure(), 24, "by the types, as long as there are few rows");
+        for _ in 0..MEASURED_CHUNKS + 1 {
+            append(&"x".repeat(100), STANDARD_VECTOR_SIZE);
+        }
+        let measured = measure();
+        assert!((124..130).contains(&measured), "{measured}");
+        append(&"x".repeat(1000), STANDARD_VECTOR_SIZE);
+        assert_eq!(measure(), measured, "the same for all of an append");
+        table.end_claims();
+        assert_eq!(table.row_bytes(), 24);
+        assert_eq!(measure(), measured);
+    }
 
     /// A thread that panics while it has row groups to place doesn't keep those after it waiting.
     #[test]
