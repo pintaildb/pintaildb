@@ -1395,7 +1395,13 @@ impl TableCatalogEntry {
         self.row_ids.lock().stored_groups().to_vec()
     }
 
+    /// `ids` can be those of a file, for a table of a transaction too: what it adds after them stays its own.
     pub fn set_row_ids(&self, ids: RowIds) {
+        let ids = if self.origin.is_some() {
+            ids.for_transaction()
+        } else {
+            ids
+        };
         *self.row_ids.lock() = Arc::new(ids);
     }
 
