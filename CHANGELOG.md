@@ -11,6 +11,12 @@
   many threads at a limit of a few MB. Raise `memory_limit` or use fewer `threads` for it
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 
+### New features
+
+- **Workers:** `pintaildb-server worker` takes `--memory-limit`, `--temp-directory` and `--max-temp-directory-size`. Until now,
+  each worker on a shared machine took up to 80 % of its memory, whatever the others used
+  ([#54](https://github.com/pintaildb/pintaildb/pull/54)).
+
 ### Fixes
 
 - `finalize(avg(x) EXPORT_STATE)` of times before 1970 gives what `avg(x)` gives. Before, it could be a microsecond less

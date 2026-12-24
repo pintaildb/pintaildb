@@ -1,7 +1,7 @@
 //! `pintaildb-server`: serves PintailDB databases over the Postgres wire protocol.
 
 use clap::{Parser, Subcommand};
-use pintaildb_cluster::{SecurityOptions, TlsFiles};
+use pintaildb_cluster::{SecurityOptions, TlsFiles, WorkerLimits};
 use pintaildb_server::config::{CLUSTER_SECRET, LogFormat, LogLevel};
 use pintaildb_server::{Config, Server, config};
 use std::io::{BufRead, Read, Write};
@@ -41,32 +41,7 @@ enum Command {
     /// Runs parts of the large queries of a server with a [cluster] section, which registers it (experimental). The
     /// secret of the cluster is read from the environment variable PINTAILDB_CLUSTER_SECRET. Without TLS, every
     /// address has to be a loopback one.
-    Worker {
-        /// Where the server listens for workers: the `listen` of its [cluster].
-        #[arg(long)]
-        coordinator: SocketAddr,
-        /// Where the worker listens; port 0 takes a free one.
-        #[arg(long, default_value = "127.0.0.1:0")]
-        listen: SocketAddr,
-        /// Where the other processes of the cluster call this worker, if not where it listens (`--listen 0.0.0.0:...`).
-        #[arg(long)]
-        advertise: Option<SocketAddr>,
-        /// The certificate of the cluster's own CA (PEM), which turns TLS on.
-        #[arg(long, value_name = "FILE", requires_all = ["tls_cert", "tls_key"])]
-        tls_ca: Option<PathBuf>,
-        /// This worker's certificate, for TLS servers and clients, signed by that CA (PEM).
-        #[arg(long, value_name = "FILE", requires = "tls_ca")]
-        tls_cert: Option<PathBuf>,
-        /// The private key of that certificate (PEM).
-        #[arg(long, value_name = "FILE", requires = "tls_ca")]
-        tls_key: Option<PathBuf>,
-        /// The name the certificates of the cluster are for (default: the address each process is called at).
-        #[arg(long, value_name = "NAME", requires = "tls_ca")]
-        tls_name: Option<String>,
-        /// The most threads each fragment runs on (default: as many as the machine has cores).
-        #[arg(long)]
-        threads: Option<std::num::NonZeroUsize>,
-    },
+    Worker(Box<WorkerArgs>),
     /// Reads a password from standard input and prints the `[[users]]` entry that lets `name` log in with it.
     HashPassword {
         /// The user's name.
@@ -77,28 +52,49 @@ enum Command {
     },
 }
 
+#[derive(clap::Args)]
+struct WorkerArgs {
+    /// Where the server listens for workers: the `listen` of its [cluster].
+    #[arg(long)]
+    coordinator: SocketAddr,
+    /// Where the worker listens; port 0 takes a free one.
+    #[arg(long, default_value = "127.0.0.1:0")]
+    listen: SocketAddr,
+    /// Where the other processes of the cluster call this worker, if not where it listens (`--listen 0.0.0.0:...`).
+    #[arg(long)]
+    advertise: Option<SocketAddr>,
+    /// The certificate of the cluster's own CA (PEM), which turns TLS on.
+    #[arg(long, value_name = "FILE", requires_all = ["tls_cert", "tls_key"])]
+    tls_ca: Option<PathBuf>,
+    /// This worker's certificate, for TLS servers and clients, signed by that CA (PEM).
+    #[arg(long, value_name = "FILE", requires = "tls_ca")]
+    tls_cert: Option<PathBuf>,
+    /// The private key of that certificate (PEM).
+    #[arg(long, value_name = "FILE", requires = "tls_ca")]
+    tls_key: Option<PathBuf>,
+    /// The name the certificates of the cluster are for (default: the address each process is called at).
+    #[arg(long, value_name = "NAME", requires = "tls_ca")]
+    tls_name: Option<String>,
+    /// The most threads each fragment runs on (default: as many as the machine has cores).
+    #[arg(long)]
+    threads: Option<std::num::NonZeroUsize>,
+    /// The memory all queries on this worker may hold before they spill to disk, as 4GB or 50% of the machine's
+    /// (default: 80%). Workers that share a machine need one each.
+    #[arg(long, value_name = "SIZE")]
+    memory_limit: Option<String>,
+    /// The folder they spill to (default: .tmp in the working directory).
+    #[arg(long, value_name = "DIRECTORY")]
+    temp_directory: Option<PathBuf>,
+    /// The most they may spill, as 100GB; a query that needs more fails (default: what the disk has).
+    #[arg(long, value_name = "SIZE")]
+    max_temp_directory_size: Option<String>,
+}
+
 fn main() {
     let args = Args::parse();
     let result = match args.command {
         Command::Serve { config } => serve(&config),
-        Command::Worker {
-            coordinator,
-            listen,
-            advertise,
-            tls_ca,
-            tls_cert,
-            tls_key,
-            tls_name,
-            threads,
-        } => {
-            let tls = tls_ca.zip(tls_cert).zip(tls_key).map(|((ca, cert), key)| TlsFiles {
-                ca,
-                cert,
-                key,
-                name: tls_name,
-            });
-            worker(coordinator, listen, advertise, tls, threads)
-        }
+        Command::Worker(args) => worker(*args),
         Command::HashPassword { name, databases } => hash_password(&name, databases),
         Command::Healthcheck { config, address } => healthcheck(config.as_deref(), address),
     };
@@ -108,23 +104,28 @@ fn main() {
     }
 }
 
-fn worker(
-    coordinator: SocketAddr,
-    listen: SocketAddr,
-    advertise: Option<SocketAddr>,
-    tls: Option<TlsFiles>,
-    threads: Option<std::num::NonZeroUsize>,
-) -> Result<(), String> {
+fn worker(args: WorkerArgs) -> Result<(), String> {
     init_logging(&config::Log::default());
     let secret = std::env::var(CLUSTER_SECRET).map_err(|_| format!("{CLUSTER_SECRET} is not set"))?;
+    let tls = (args.tls_ca.zip(args.tls_cert).zip(args.tls_key)).map(|((ca, cert), key)| TlsFiles {
+        ca,
+        cert,
+        key,
+        name: args.tls_name,
+    });
     let options = pintaildb_cluster::WorkerOptions {
-        coordinator,
-        listen,
-        advertise,
+        coordinator: args.coordinator,
+        listen: args.listen,
+        advertise: args.advertise,
         security: SecurityOptions { secret, tls },
-        threads: threads
+        threads: (args.threads)
             .or_else(|| std::thread::available_parallelism().ok())
             .map_or(1, |threads| threads.get()),
+        limits: WorkerLimits {
+            memory_limit: args.memory_limit,
+            temp_directory: args.temp_directory,
+            max_temp_directory_size: args.max_temp_directory_size,
+        },
     };
     pintaildb_cluster::run_worker(options, |address| tracing::info!("a worker, listening on {address}"))
         .map_err(|error| error.to_string())
