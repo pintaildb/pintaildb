@@ -3910,16 +3910,14 @@ impl PhysicalOperator for PhysicalUnion {
         self.rows.sink_on_thread(local, batch, chunk)
     }
     fn combine_local(&self, local: LocalSinkState) -> Result<()> {
-        self.rows.end_thread(local);
-        Ok(())
+        self.rows.end_thread(local)
     }
     fn finish_input(&self, _input: usize) -> Result<()> {
         self.rows.end_input();
         Ok(())
     }
     fn finalize(&self) -> Result<()> {
-        self.rows.finish();
-        Ok(())
+        self.rows.finish().map(|_| ())
     }
     fn is_source(&self) -> bool {
         true

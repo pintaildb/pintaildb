@@ -48,6 +48,7 @@ pub mod pivot;
 pub mod profiler;
 pub mod result_collection;
 pub mod result_stream;
+mod row_spill;
 pub mod scan_read_ahead;
 mod shared_groups;
 pub mod snapshot;
