@@ -52,11 +52,10 @@
 
 ### Fixes
 
-- `EXPORT_STATE` follows collations: `finalize(min(x COLLATE NOCASE) EXPORT_STATE)` gives what `min(x COLLATE NOCASE)` gives,
-  where it gave the least text without the collation. The same goes for `max`, for `arg_min` and `arg_max` by a value with a
-  collation, and for ORDER BY in an aggregate. DuckDB can combine these states, those of `min` and `max` over VARIANT and those
-  of aggregates with ORDER BY with its own, and PintailDB those of DuckDB. `EXPLAIN (SQL)` can write queries with such states
-  ([#92](https://github.com/pintaildb/pintaildb/pull/92)).
+- While a transaction or a streamed result was open, a large `INSERT` of another connection could write over rows that were still
+  read, after these were dropped or changed and a checkpoint ran. Queries then failed with "Corrupt database file" or returned
+  wrong values, which later statements could save. Such an `INSERT` now writes elsewhere until nobody reads the old rows
+  ([#88](https://github.com/pintaildb/pintaildb/pull/88)).
 - A transaction that adds rows to a large table no longer reads the whole table into memory when it commits: one row added to
   6 million takes 13 MB and 0.02 s, where it took 1.7 GB and 0.9 s. A large `INSERT` into a table that a transaction made
   keeps to `memory_limit` right after the commit, not only once the database is opened again
@@ -95,8 +94,12 @@
   ([#73](https://github.com/pintaildb/pintaildb/pull/73)).
 - Window functions without `PARTITION BY`, or with a single partition that is too large, write to disk what does not fit in
   `memory_limit` too: ranks, `ntile`, `lag`, `lead`, and `count`, `sum`, `avg`, `min`, `max`, `first_value` and the like over
-  all rows, or all rows up to the current one. Others, such as moving averages, `median` or `count(DISTINCT x)`, still go past
-  the limit ([#83](https://github.com/pintaildb/pintaildb/pull/83)).
+  all rows, or all rows up to the current one ([#83](https://github.com/pintaildb/pintaildb/pull/83)). So do nearly all
+  aggregates over frames that move with the row, such as an average of the last 5 rows or a sum over the last 30 days.
+  Still going past the limit are `median`, `count(DISTINCT x)` and the like over all rows up to the current one, frames up
+  to the last row, and a frame that is itself larger than the limit. The last digits of `stddev`, variances, `sem` and
+  `product` can change where a partition has no more rows than its frames reach back
+  ([#91](https://github.com/pintaildb/pintaildb/pull/91)).
 - DuckDB can open database files with `EXPORT_STATE` values that PintailDB saved, and PintailDB those of DuckDB. Until now, each
   gave "Failed to deserialize" for the other's
   ([#85](https://github.com/pintaildb/pintaildb/pull/85)).
@@ -105,6 +108,11 @@
   unreadable, as the file doesn't say what they are of. `combine_aggr` takes the states of `first`, `last` and other aggregates
   with ORDER BY, which gave "Invalid aggregate state". Combining many `approx_count_distinct` states takes far less memory
   ([#85](https://github.com/pintaildb/pintaildb/pull/85)).
+- `EXPORT_STATE` follows collations: `finalize(min(x COLLATE NOCASE) EXPORT_STATE)` gives what `min(x COLLATE NOCASE)` gives,
+  where it gave the least text without the collation. The same goes for `max`, for `arg_min` and `arg_max` by a value with a
+  collation, and for ORDER BY in an aggregate. DuckDB can combine these states, those of `min` and `max` over VARIANT and those
+  of aggregates with ORDER BY with its own, and PintailDB those of DuckDB. `EXPLAIN (SQL)` can write queries with such states
+  ([#92](https://github.com/pintaildb/pintaildb/pull/92)).
 
 ### Performance
 
@@ -158,6 +166,8 @@
   file ([#82](https://github.com/pintaildb/pintaildb/pull/82)).
 - Queries on DOUBLE and FLOAT columns with many digits are faster on tables in a database file: such columns are read a small
   block at a time ([#84](https://github.com/pintaildb/pintaildb/pull/84)).
+- `sum` and `avg` of DOUBLE columns with NULLs are faster without GROUP BY
+  ([#86](https://github.com/pintaildb/pintaildb/pull/86)).
 
 ## 0.2.1
 

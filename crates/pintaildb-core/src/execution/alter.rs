@@ -26,11 +26,12 @@ fn execute_table_alter(alter: BoundTableAlter) -> Result<()> {
     let adding_key = alter.constraints.len() > old.constraints.len();
     let before: Vec<_> = old.types();
     // rows still in a file stay there: only the columns that the ALTER makes are read and written
-    let layered = layered_alter(&old, &alter, &before)?;
+    let stored = old.moved_by_checkpoint().unwrap_or(&old);
+    let layered = layered_alter(stored, &alter, &before)?;
     // a transaction that left the rows as they were rewrites those committed since it started too
     let rows_of = match &layered {
         None => old.latest_committed().cloned().unwrap_or_else(|| old.clone()),
-        Some(_) => old.clone(),
+        Some(_) => stored.clone(),
     };
     let empty;
     let loaded;
@@ -68,6 +69,7 @@ fn execute_table_alter(alter: BoundTableAlter) -> Result<()> {
     table.generated = alter.generated;
     table.catalog = old.catalog.clone();
     table.lineage = old.lineage;
+    table.rows_from = old.rows_from(!Arc::ptr_eq(&rows_of, &old));
     // `RemoveColumn` and the others bind the table again: the types of the columns it keeps, by their new names
     let old_name_of = |index: usize| -> Option<&str> {
         match &alter.projection {
@@ -100,8 +102,8 @@ fn execute_table_alter(alter: BoundTableAlter) -> Result<()> {
         .row_group_rows
         .store(old.row_group_size(), std::sync::atomic::Ordering::Relaxed);
     // the columns it leaves as they were keep what the last checkpoint wrote of them
-    if let Some(checkpointed) = old.checkpointed() {
-        let stored = old.checkpointed_columns();
+    if let Some(checkpointed) = rows_of.checkpointed() {
+        let stored = rows_of.checkpointed_columns();
         let columns = match &alter.projection {
             Some(projection) => projection
                 .iter()

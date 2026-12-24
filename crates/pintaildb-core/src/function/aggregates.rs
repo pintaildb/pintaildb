@@ -7427,9 +7427,16 @@ impl AggregateFunction {
             {
                 let u = input.to_unified(count);
                 let data = u.data::<f64>();
-                if matches!(u.sel, SelectionVector::Identity) && u.validity.count_valid(count) == count {
-                    sum.add_all(&data[..count]);
-                    *seen += count as u64;
+                if matches!(u.sel, SelectionVector::Identity) {
+                    *seen += match u.validity.entries() {
+                        Some(entries) if u.validity.count_valid(count) < count => {
+                            sum.add_valid(&data[..count], entries)
+                        }
+                        _ => {
+                            sum.add_all(&data[..count]);
+                            count as u64
+                        }
+                    };
                     return Ok(true);
                 }
                 *seen += sum.add_some((0..count).map(|row| {

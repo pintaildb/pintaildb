@@ -131,8 +131,86 @@ const WHOLE: [&str; 20] = [
     "rank() OVER (ORDER BY o), sum(d) OVER (ORDER BY o), row_number() OVER (ORDER BY o, i DESC), lead(i) OVER (ORDER BY o, i DESC)",
     // these need more of the rows before: they stay in memory
     "median(d) OVER (ORDER BY o), count(DISTINCT s) OVER (ORDER BY o), row_number() OVER (ORDER BY o)",
-    "sum(d) OVER (ORDER BY i ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING), sum(k) OVER (ORDER BY o RANGE 5 PRECEDING)",
+    "sum(d) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), sum(k) OVER (ORDER BY o)",
 ];
+
+/// Frames that move with the row: of few rows and of more than a part of the sort has, with ends before and after it, and
+/// with offsets that differ from row to row, so that a frame has rows from before those of the one before.
+const MOVING: [&str; 27] = [
+    "avg(d) OVER (ORDER BY i ROWS 5 PRECEDING), sum(d) OVER (ORDER BY i ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING)",
+    "sum(d) OVER (ORDER BY o ROWS 30000 PRECEDING), count(s) OVER (ORDER BY o ROWS BETWEEN 1 FOLLOWING AND 9000 FOLLOWING)",
+    "sum(k) OVER (ORDER BY o RANGE 5 PRECEDING), avg(d) OVER (ORDER BY o RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING), rank() OVER (ORDER BY o)",
+    "sum(k) OVER (ORDER BY i DESC RANGE BETWEEN 100 PRECEDING AND 5000 FOLLOWING), lead(i) OVER (ORDER BY i DESC)",
+    "count(*) OVER (ORDER BY nullif(o, 3) RANGE BETWEEN 1 PRECEDING AND CURRENT ROW), sum(i) OVER (ORDER BY nullif(o, 3) RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING)",
+    "count(*) OVER (ORDER BY nullif(i % 9000, 3) NULLS FIRST RANGE BETWEEN 7 PRECEDING AND 3 PRECEDING)",
+    "sum(k) OVER (ORDER BY DATE '2020-01-01' + (i // 50)::INTEGER RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND INTERVAL 3 DAY FOLLOWING)",
+    "sum(k) OVER (ORDER BY i // 7 GROUPS BETWEEN 3 PRECEDING AND 1 FOLLOWING), min(s) OVER (ORDER BY i // 7 GROUPS 2 PRECEDING)",
+    "count(*) OVER (ORDER BY o GROUPS BETWEEN 4 PRECEDING AND 2 PRECEDING), sum(d) OVER (ORDER BY o GROUPS BETWEEN 1 FOLLOWING AND 2 FOLLOWING)",
+    "min(s) OVER w, max(s) OVER w, min(z) OVER w, max(k) OVER w, any_value(s) OVER w FROM t WINDOW w AS (ORDER BY i ROWS 40 PRECEDING)",
+    "first_value(s) OVER w, last_value(s IGNORE NULLS) OVER w, nth_value(d, 3) OVER w FROM t WINDOW w AS (ORDER BY i ROWS BETWEEN 10 PRECEDING AND 4 PRECEDING)",
+    "stddev(d) OVER (ORDER BY i ROWS 5 PRECEDING), var_pop(d) OVER (ORDER BY i ROWS BETWEEN 700 PRECEDING AND 300 FOLLOWING)",
+    "stddev(d) OVER (ORDER BY i ROWS 20000 PRECEDING), stddev(d) OVER (ORDER BY i ROWS 100000 PRECEDING), stddev(d) OVER (ORDER BY i RANGE 5000 PRECEDING)",
+    "product(1 + d / 1e7) OVER (ORDER BY i ROWS 300 PRECEDING), corr(d, o) OVER (ORDER BY i ROWS 20 PRECEDING), skewness(d) OVER (ORDER BY i ROWS 20 PRECEDING)",
+    "median(d) OVER (ORDER BY i ROWS 100 PRECEDING), mode(o) OVER (ORDER BY i ROWS 100 PRECEDING), quantile_cont(d, 0.9) OVER (ORDER BY i ROWS 9 PRECEDING)",
+    "count(DISTINCT o) OVER (ORDER BY i ROWS 150 PRECEDING), sum(DISTINCT o) OVER (ORDER BY i ROWS 9 PRECEDING), sum(DISTINCT d) OVER (ORDER BY i ROWS 9 PRECEDING)",
+    "string_agg(s, '-') OVER (ORDER BY i ROWS 2 PRECEDING), list(i ORDER BY o) OVER (ORDER BY i ROWS BETWEEN 3 PRECEDING AND 1 FOLLOWING)",
+    "sum(d) FILTER (WHERE o > 50) OVER (ORDER BY i ROWS 12 PRECEDING), first_value(s ORDER BY o) OVER (ORDER BY i ROWS 12 PRECEDING)",
+    "sum(k) OVER (ORDER BY i ROWS 9 PRECEDING EXCLUDE CURRENT ROW), stddev(d) OVER (ORDER BY i ROWS BETWEEN 90 PRECEDING AND 90 FOLLOWING EXCLUDE CURRENT ROW)",
+    "sum(k) OVER (ORDER BY i // 5 ROWS BETWEEN 9 PRECEDING AND 2 FOLLOWING EXCLUDE GROUP), sum(k) OVER (ORDER BY i // 5 RANGE 3 PRECEDING EXCLUDE TIES)",
+    "sum(k) OVER (ORDER BY i ROWS BETWEEN o * 90 PRECEDING AND o FOLLOWING), count(*) OVER (ORDER BY i ROWS BETWEEN o FOLLOWING AND 40 FOLLOWING)",
+    "sum(k) OVER (ORDER BY i RANGE BETWEEN CASE WHEN i % 20011 = 20010 THEN 19000 ELSE 1 END PRECEDING AND CURRENT ROW), row_number() OVER (ORDER BY i)",
+    "sum(d) OVER (ORDER BY i ROWS 3 PRECEDING), sum(d) OVER (ORDER BY i), row_number() OVER (ORDER BY i), lag(s) OVER (ORDER BY i)",
+    // frames without rows, and those of all rows or of none, far from their row
+    "sum(d) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 5 PRECEDING), count(*) OVER (ORDER BY i ROWS BETWEEN 5 FOLLOWING AND 2 FOLLOWING), count(*) OVER (ORDER BY i RANGE BETWEEN 1 PRECEDING AND 5 PRECEDING)",
+    "sum(d) OVER (ORDER BY i ROWS BETWEEN 90000 PRECEDING AND 80000 PRECEDING), max(s) OVER (ORDER BY i ROWS BETWEEN 25000 PRECEDING AND 24990 PRECEDING), min(k) OVER (ORDER BY i ROWS BETWEEN 25000 FOLLOWING AND 90000 FOLLOWING)",
+    "avg(d) OVER (ORDER BY nullif(o, 3) DESC NULLS LAST RANGE BETWEEN 4 PRECEDING AND 2 PRECEDING), sum(d) OVER (ORDER BY nullif(o, 3) DESC NULLS LAST RANGE BETWEEN 1 FOLLOWING AND 200 FOLLOWING), min(s) OVER (ORDER BY nullif(o, 3) DESC NULLS LAST GROUPS BETWEEN 1 FOLLOWING AND 3 FOLLOWING)",
+    // the digits of these go by where the distinct values are among all rows: they stay in memory
+    "stddev(DISTINCT o) OVER (ORDER BY i ROWS 50 PRECEDING), sum(d) OVER (ORDER BY i ROWS 50 PRECEDING)",
+];
+
+#[test]
+fn moving_frames_past_the_limit_give_the_same() {
+    let spilling = Spilling::new("moving");
+    let mut connection = spilling.connect();
+    connection.query(TABLE).unwrap();
+    for (at, window) in MOVING.iter().enumerate() {
+        // those of a union on threads don't stream
+        let source = match at % 2 {
+            0 => "(SELECT * FROM t WHERE i < 30000 UNION ALL SELECT * FROM t WHERE i >= 30000)",
+            _ => "t",
+        };
+        let sql = if window.contains(" FROM ") {
+            format!("SELECT *, {window}")
+        } else {
+            format!("SELECT *, {window} FROM {source}")
+        };
+        same_past_the_limit(&spilling, &mut connection, &sql);
+    }
+    // the same of one partition too large for the limit
+    let partition = "SELECT i, avg(d) OVER w, stddev(d) OVER w, max(s) OVER w FROM t
+        WINDOW w AS (PARTITION BY i >= 0 ORDER BY i ROWS BETWEEN 60 PRECEDING AND 5 FOLLOWING) ORDER BY i";
+    same_past_the_limit(&spilling, &mut connection, partition);
+    // what rounds, over partitions of one row fewer than the frame has, as many and one more: all rows, or 50 each
+    for (partition, preceding) in [("", [19998, 19999, 20000]), ("PARTITION BY i // 50", [48, 49, 50])] {
+        for preceding in preceding {
+            let sql = format!(
+                "SELECT i, stddev(d) OVER w, var_pop(d) OVER w, sem(d) OVER w, product(1 + d / 1e7) OVER w
+                FROM t WHERE i < 20000 WINDOW w AS ({partition} ORDER BY i ROWS {preceding} PRECEDING) ORDER BY i"
+            );
+            same_past_the_limit(&spilling, &mut connection, &sql);
+        }
+    }
+    connection.query("SET debug_force_external = true").unwrap();
+    for (frame, message) in [
+        ("ROWS (i - 50000) PRECEDING", "cannot be negative"),
+        ("RANGE (i - 50000) PRECEDING", "Invalid RANGE PRECEDING value"),
+    ] {
+        let sql = format!("SELECT sum(k) OVER (ORDER BY i DESC {frame}) FROM t");
+        let error = connection.query(&sql).expect_err("a negative offset").to_string();
+        assert!(error.contains(message), "{error}");
+        assert_eq!(spilling.files(), 0, "{sql}");
+    }
+}
 
 #[test]
 fn windows_over_all_rows_past_the_limit_give_the_same() {
@@ -215,6 +293,8 @@ fn windows_over_all_rows_stay_within_the_limit() {
         "sum(i) OVER (ORDER BY i) AS r",
         // all rows but one are peers
         "sum(i) OVER (ORDER BY i > 0) AS r, lead(i) OVER (ORDER BY i > 0) AS l",
+        "avg(i) OVER (ORDER BY i ROWS 5 PRECEDING)::BIGINT AS r",
+        "sum(i) OVER (ORDER BY i DESC RANGE BETWEEN 1000 PRECEDING AND 1000 FOLLOWING) AS r",
     ];
     for (at, window) in windows.into_iter().enumerate() {
         let sql = format!("SELECT i, {window} FROM range(3000000) t(i)");

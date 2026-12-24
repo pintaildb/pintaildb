@@ -90,6 +90,64 @@ fn sums_keep_what_is_far_below_the_largest_value() {
     }
 }
 
+/// Without GROUP BY a vector's NULLs are added as zeros: the sum is that of the rows that have a value, added on their own
+/// and in groups, whatever the values and wherever the NULLs are.
+#[test]
+fn nulls_among_the_values_add_nothing() {
+    let file = std::env::temp_dir().join(format!("pintaildb-null-sums-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let db = Database::open_in_memory().unwrap();
+    let mut connection = db.connect().unwrap();
+    let c = &mut connection;
+    run(c, &format!("ATTACH '{}' AS stored", file.display()));
+    let values = [
+        "i / 8",
+        "sqrt(i) - 100",
+        "-0.0::DOUBLE",
+        "CASE WHEN i = 7001 THEN 'nan'::DOUBLE ELSE i END",
+        "CASE WHEN i = 7001 THEN 'inf'::DOUBLE ELSE i / 7 END",
+        "CASE WHEN i = 7001 THEN 'inf'::DOUBLE WHEN i = 9001 THEN '-inf'::DOUBLE ELSE i END",
+        "CASE WHEN i % 3 = 0 THEN 1e300 WHEN i % 3 = 1 THEN -1e300 ELSE 4e-324 END",
+    ];
+    // the rows that are not NULL: all, none, most, few, and all or none of many in a row
+    let kept = [
+        "true",
+        "false",
+        "i % 7 <> 0",
+        "i % 1000 <> 1",
+        "i % 10 = 1",
+        "i // 90 % 3 <> 1",
+    ];
+    for value in values {
+        for kept in kept {
+            for schema in ["memory", "stored"] {
+                let made = format!(
+                    "CREATE OR REPLACE TABLE {schema}.v AS SELECT i, i * 7919 % 1000 AS a, \
+                     CASE WHEN {kept} THEN {value} END::DOUBLE AS d FROM range(12345) r(i)"
+                );
+                run(c, &made);
+            }
+            run(c, "CHECKPOINT stored");
+            for filter in ["true", "a < 990", "a < 20", "i < 100"] {
+                let given = |c: &mut Connection, from: &str, rest: &str| {
+                    let sql = format!("SELECT sum(d), avg(d), count(d) FROM {from} WHERE {filter} {rest}");
+                    let result = c.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+                    format!("{:?}", [0, 1, 2].map(|column| result.value(column, 0)))
+                };
+                let alone = given(c, "memory.v", "AND d IS NOT NULL");
+                for from in ["memory.v", "stored.v"] {
+                    for rest in ["", "GROUP BY 1 = 1"] {
+                        assert_eq!(given(c, from, rest), alone, "{value}, {kept}: {from}, {filter} {rest}");
+                    }
+                }
+            }
+        }
+    }
+    drop(connection);
+    drop(db);
+    let _ = std::fs::remove_file(&file);
+}
+
 #[test]
 fn windows_give_the_same_bits_as_groups() {
     let db = Database::open_in_memory().unwrap();

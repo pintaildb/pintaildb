@@ -5,6 +5,8 @@
 //! A result may need rows that come later: those of the same peers, or the one that `lead` reads. Rows wait for it
 //! ([`Waiting`]), in a file once they are many, as where all rows are peers.
 //!
+//! Frames that move with the row have the rows near it, which stay in memory for them ([`Blocks`]).
+//!
 //! The results are those of the rows in memory, to the last digit. A window that has to have more than that of the rows
 //! before ([`plan`]) keeps all rows in memory, as before.
 
@@ -12,6 +14,7 @@ use super::super::sort_spill::SortedInput;
 use super::super::streaming_window::{lead_lag_default, lead_lag_offset, nth_index};
 use super::super::temporary::{Buffered, SpillFile, SpillReader, current, estimated_bytes};
 use super::super::{expression_executor::execute, workers};
+use super::blocks::{self, Blocks};
 use super::{gives_value, parallel_window, value_bytes};
 use crate::function::aggregates::{AggregateKind, AggregateState, value_key_buffer};
 use crate::function::exact_sum::ExactSum;
@@ -47,6 +50,8 @@ enum Kind {
     /// `sum` or, if so, `avg` of DOUBLEs
     DoubleSum(bool),
     Pick(Pick),
+    /// of frames that move with the row
+    Blocks,
 }
 
 /// A result that is the argument of one of the rows so far.
@@ -75,13 +80,19 @@ struct Plan {
 fn plan(window: &BoundWindow, same: bool) -> Option<Plan> {
     use AggregateKind::*;
     if !window.partitions.is_empty()
-        || !window.arg_orders.is_empty()
+        || !parallel_window(window)
+        || window.expressions().into_iter().any(BoundExpr::is_volatile)
+    {
+        return None;
+    }
+    if blocks::moves(window) && (window.function == WindowFunction::Aggregate || gives_value(window.function)) {
+        return blocks_plan(window, same);
+    }
+    if !window.arg_orders.is_empty()
         || window.exclude != WindowExclude::NoOther
         || window.distinct
         || window.start_expr.is_some()
         || window.end_expr.is_some()
-        || !parallel_window(window)
-        || window.expressions().into_iter().any(BoundExpr::is_volatile)
     {
         return None;
     }
@@ -186,6 +197,39 @@ fn plan(window: &BoundWindow, same: bool) -> Option<Plan> {
     (same || !needs_same).then_some(plan)
 }
 
+/// [`plan`] of a window whose frames move with the row.
+fn blocks_plan(window: &BoundWindow, same: bool) -> Option<Plan> {
+    use AggregateKind::*;
+    let mut any_order = false;
+    if let Some(function) = &window.aggregate {
+        if function.user.is_some() || function.export.is_some() {
+            return None;
+        }
+        // (how those round depends on where the distinct values are among all rows)
+        if window.distinct && matches!(function.kind, Holistic(kind) if is_deviation(kind)) {
+            return None;
+        }
+        any_order = matches!(
+            function.kind,
+            CountStar
+                | Count
+                | SumInteger
+                | SumNoOverflow
+                | SumDecimal
+                | SumDouble
+                | AvgInteger
+                | AvgDecimal
+                | AvgDouble
+        );
+    }
+    let plan = Plan {
+        kind: Kind::Blocks,
+        peers: None,
+        skips_nulls: false,
+    };
+    (same || (any_order && blocks::by_peers(window))).then_some(plan)
+}
+
 /// The order that the rows of `windows` can be put in on disk, for [`SortedScan`]; `None` where a window needs all rows in
 /// memory. They share the first values of their orders.
 pub(super) fn order(windows: &[BoundWindow]) -> Option<Vec<(BoundExpr, OrderModifiers)>> {
@@ -259,7 +303,7 @@ struct Open {
 }
 
 /// The results for a chunk, by its number.
-type Done = Vec<(u64, Vector)>;
+pub(super) type Done = Vec<(u64, Vector)>;
 
 /// A window on its way through the rows.
 struct Evaluator {
@@ -285,21 +329,23 @@ struct Evaluator {
     arguments: VecDeque<(u64, Vector, usize)>,
     shifted: VecDeque<(u64, u64, usize)>,
     default: Option<Vector>,
+    blocks: Option<Blocks>,
 }
 
 impl Evaluator {
-    fn new(window: &BoundWindow, plan: Plan, prefix: usize, total: u64) -> Self {
+    fn new(window: &BoundWindow, plan: Plan, prefix: usize, input: &Arc<SortedInput>, width: usize) -> Self {
         let state = match &window.aggregate {
             Some(function) => function.kind.initial_state(),
             None => AggregateState::Count(0),
         };
         let default = matches!(plan.kind, Kind::Shift(_))
             .then(|| Vector::constant(&lead_lag_default(window).expect("checked when planned")));
+        let blocks = matches!(plan.kind, Kind::Blocks).then(|| Blocks::new(window, input.clone(), width));
         Self {
             window: window.clone(),
             plan,
             prefix,
-            total,
+            total: input.len(),
             seen: 0,
             groups: 0,
             group_start: 0,
@@ -311,6 +357,7 @@ impl Evaluator {
             arguments: VecDeque::new(),
             shifted: VecDeque::new(),
             default,
+            blocks,
         }
     }
 
@@ -359,6 +406,7 @@ impl Evaluator {
                 self.shift(offset, false, done);
                 return Ok(());
             }
+            Kind::Blocks => self.blocks.as_mut().expect("made with it").push(&chunk.rows),
             Kind::CumeDist | Kind::Aggregate | Kind::DoubleSum(_) | Kind::Pick(_) => {
                 if self.plan.peers.is_none() {
                     let ends: Vec<u32> = (1..=count as u32).collect();
@@ -631,6 +679,14 @@ impl Evaluator {
         }
     }
 
+    /// Adds what is known by now of windows whose frames move, [`Blocks::go_on`].
+    fn go_on(&mut self, end: bool, parts: &[u64], done: &mut Done) -> Result<()> {
+        match &mut self.blocks {
+            Some(blocks) => blocks.go_on(end, parts, done),
+            None => Ok(()),
+        }
+    }
+
     /// All rows were there.
     fn finish(&mut self, done: &mut Done) -> Result<()> {
         if let Kind::Shift(offset) = self.plan.kind {
@@ -666,6 +722,9 @@ impl Argument {
 
     fn new(window: &BoundWindow, plan: &Plan, chunk: &DataChunk) -> Result<Self> {
         let count = chunk.len();
+        if matches!(plan.kind, Kind::Blocks) {
+            return Ok(Self::none());
+        }
         let reads = window.aggregate.is_some() || gives_value(window.function) || matches!(plan.kind, Kind::Shift(_));
         let mut values = None;
         if let Some(argument) = window.children.first().filter(|_| reads) {
@@ -821,8 +880,8 @@ impl Waiting {
     }
 
     /// Counts what waits, and writes it where that is more than there is room for: up to the first chunk that a window
-    /// has no result for that does not wait for peers (`by_peers`), as that one is known soon.
-    fn settle(&mut self, by_peers: &[bool]) -> Result<()> {
+    /// has no result for that is not `late`, as that one is known soon.
+    fn settle(&mut self, late: &[bool]) -> Result<()> {
         let memory = current();
         let room = if memory.forces_spill() {
             0
@@ -831,7 +890,7 @@ impl Waiting {
         };
         if self.bytes > room && memory.can_spill() {
             for chunk in self.chunks.iter_mut().skip(self.stored) {
-                let soon = (chunk.results.iter().zip(by_peers)).any(|(result, by_peers)| result.is_none() && !by_peers);
+                let soon = (chunk.results.iter().zip(late)).any(|(result, late)| result.is_none() && !late);
                 if soon {
                     break;
                 }
@@ -869,8 +928,11 @@ pub(super) struct SortedScan {
     last: Vec<Option<Vec<u8>>>,
     windows: Vec<(BoundWindow, Plan)>,
     evaluators: Vec<Mutex<Evaluator>>,
-    by_peers: Vec<bool>,
+    /// the windows whose results may take long to be known
+    late: Vec<bool>,
     next_part: usize,
+    /// the first row of each part so far
+    parts: Vec<u64>,
     rows: u64,
     waiting: Waiting,
     done: bool,
@@ -887,22 +949,25 @@ impl SortedScan {
         let mut prefixes: Vec<usize> = plans.iter().filter_map(|plan| plan.peers).collect();
         prefixes.sort_unstable();
         prefixes.dedup();
-        let by_peers = plans.iter().map(|plan| plan.peers.is_some()).collect();
+        let late = (plans.iter())
+            .map(|plan| plan.peers.is_some() || matches!(plan.kind, Kind::Blocks))
+            .collect();
         let windows: Vec<(BoundWindow, Plan)> = windows.iter().cloned().zip(plans).collect();
         let evaluators = windows.iter().map(|(window, plan)| {
             let prefix = plan
                 .peers
                 .and_then(|peers| prefixes.iter().position(|&prefix| prefix == peers));
-            Mutex::new(Evaluator::new(window, plan.clone(), prefix.unwrap_or(0), input.len()))
+            Mutex::new(Evaluator::new(window, plan.clone(), prefix.unwrap_or(0), &input, width))
         });
         Self {
             evaluators: evaluators.collect(),
             last: vec![None; prefixes.len()],
-            by_peers,
+            late,
             prefixes,
             input,
             width,
             next_part: 0,
+            parts: Vec::new(),
             rows: 0,
             waiting: Waiting::new(
                 windows.len(),
@@ -935,6 +1000,7 @@ impl SortedScan {
         let parts = workers::parts(self.input.at_once(), count, |part| self.prepare(first + part))?;
         let mut chunks = Vec::new();
         for Part { chunks: mut rows, ends } in parts {
+            self.parts.push(self.rows);
             // whether its first row is a peer of the last one before the part
             for (at, (first, last)) in ends.into_iter().enumerate() {
                 rows[0].groups[at].first = self.last[at].as_ref() != Some(&first);
@@ -957,6 +1023,7 @@ impl SortedScan {
             for (number, chunk) in (first..).zip(&chunks) {
                 evaluator.next(number, chunk, &chunk.arguments[window], &mut done)?;
             }
+            evaluator.go_on(self.done, &self.parts, &mut done)?;
             if self.done {
                 evaluator.finish(&mut done)?;
             }
@@ -967,7 +1034,7 @@ impl SortedScan {
                 self.waiting.set(number, window, result);
             }
         }
-        self.waiting.settle(&self.by_peers)
+        self.waiting.settle(&self.late)
     }
 
     /// Part `part` of the rows, ready for the windows but for what depends on the rows before it.

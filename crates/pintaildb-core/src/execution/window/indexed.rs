@@ -6,7 +6,9 @@
 
 use super::columns::with_fixed;
 use super::distinct::{DistinctTree, Occurrences, Sliding};
-use super::frame_index::{Fold, PrefixSums, RankIndex, SegmentTree, Usable, distinct_sums, morsels, written};
+use super::frame_index::{
+    FANOUT, FirstRows, Fold, PrefixSums, RankIndex, SegmentTree, Usable, distinct_sums, morsels, written,
+};
 use super::moving::{DistinctSum, Kinds, Mode, Moving};
 use super::{Evaluation, Pieces, Results, SubFrames, Work, check_at, ntile, rows_of, sort_by_ranges};
 use crate::execution::{interrupt, workers};
@@ -24,7 +26,7 @@ use pintaildb_common::hash::{hash_bytes, hash_vector, murmur64};
 use pintaildb_common::types::decimal::MAX_WIDTH;
 use pintaildb_common::types::{ListEntry, LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::vector::{SelectionVector, StringCopy, Vector};
-use pintaildb_parser::ast::WindowExclude;
+use pintaildb_parser::ast::{WindowBoundary, WindowExclude};
 use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -247,6 +249,7 @@ struct Deviations<'a> {
 }
 
 impl Fold for Deviations<'_> {
+    const ROUNDS: bool = true;
     type State = Dev;
 
     fn empty(&self) -> Dev {
@@ -274,6 +277,7 @@ struct Product<'a> {
 }
 
 impl Fold for Product<'_> {
+    const ROUNDS: bool = true;
     type State = (f64, u64);
 
     fn empty(&self) -> (f64, u64) {
@@ -426,14 +430,16 @@ impl<C: Fn(usize, usize) -> Ordering + Sync> Fold for Extreme<'_, C> {
     }
 }
 
-/// The rows of the partition that starts at `begin`, counted from there.
+/// The rows of the partition that starts at `begin`, counted from there, after `missing` ones that aren't there.
 struct Partition<'a, F> {
     fold: &'a F,
     begin: usize,
+    missing: usize,
 }
 
 impl<F: Fold> Fold for Partition<'_, F> {
     const SMALL: bool = F::SMALL;
+    const ROUNDS: bool = F::ROUNDS;
     type State = F::State;
 
     fn empty(&self) -> F::State {
@@ -442,13 +448,15 @@ impl<F: Fold> Fold for Partition<'_, F> {
 
     #[inline]
     fn add(&self, state: &mut F::State, position: usize) {
-        self.fold.add(state, self.begin + position);
+        if let Some(row) = position.checked_sub(self.missing) {
+            self.fold.add(state, self.begin + row);
+        }
     }
 
     #[inline]
     fn add_range(&self, state: &mut F::State, positions: Range<usize>) {
-        self.fold
-            .add_range(state, self.begin + positions.start..self.begin + positions.end);
+        let row = |position: usize| self.begin + position.saturating_sub(self.missing);
+        self.fold.add_range(state, row(positions.start)..row(positions.end));
     }
 
     #[inline]
@@ -1465,7 +1473,8 @@ impl Evaluation<'_> {
         let occurrences = self.occurrences()?;
         let trees = (self.partitions.iter())
             .map(|&(begin, end)| {
-                let fold = Partition { fold, begin };
+                let missing = 0;
+                let fold = Partition { fold, begin, missing };
                 DistinctTree::new(fold, begin, end - begin, &occurrences, self.threads)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1542,19 +1551,47 @@ impl Evaluation<'_> {
     /// What finds the folds of the frames of each partition. Each has a tree of its own, so that how sums of floating
     /// point numbers round does not depend on which partitions a thread happens to get together.
     fn folds<'f, F: Fold>(&self, fold: &'f F, frames: Frames) -> Result<Vec<Folds<'f, F>>> {
+        let from_start = matches!(
+            self.window.start,
+            WindowBoundary::UnboundedPreceding | WindowBoundary::Invalid
+        );
         let folds = |&(begin, end): &(usize, usize)| {
-            let fold = Partition { fold, begin };
             let frames = &frames[begin..end];
+            // a partition of which only some rows are there has the nodes it would have with all of them
+            let missing = if F::ROUNDS && self.before > 0 {
+                let widest = frames.iter().map(|frame| frame.1.saturating_sub(frame.0)).max();
+                let alignment = SegmentTree::<Partition<F>>::alignment(widest.unwrap_or(0));
+                (self.before % alignment as u64) as usize
+            } else {
+                0
+            };
+            let fold = Partition { fold, begin, missing };
             // from the frame before, each takes the rows it adds
             if !F::SMALL
+                || (F::ROUNDS && self.before > 0)
                 || self.window.exclude != WindowExclude::NoOther
                 || frames.iter().any(|frame| frame.0 != begin)
                 || frames.windows(2).any(|pair| pair[0].1 > pair[1].1)
             {
-                return Ok(Folds::Tree(SegmentTree::new(fold, end - begin, self.threads)?));
+                return Ok(Folds::Tree(SegmentTree::new(
+                    fold,
+                    missing + end - begin,
+                    self.threads,
+                )?));
+            }
+            let mut grown = Vec::with_capacity(frames.len());
+            // Where that rounds, it goes by what the frames are of, not by how many rows there happen to be: frames that
+            // move are put together as the tree does.
+            if F::ROUNDS && !from_start && end - begin >= FANOUT {
+                let mut first = FirstRows::new(&fold);
+                for (row, frame) in frames.iter().enumerate() {
+                    check_at(begin + row)?;
+                    (first.rows()..frame.1 - begin).for_each(|_| first.add());
+                    grown.push(first.state());
+                }
+                return Ok(Folds::Grown(grown));
             }
             let (mut state, mut added) = (fold.empty(), 0);
-            let mut grown = Vec::with_capacity(frames.len());
             for (row, frame) in frames.iter().enumerate() {
                 check_at(begin + row)?;
                 let to = frame.1 - begin;
@@ -1586,10 +1623,20 @@ impl Evaluation<'_> {
     }
 
     /// The fold of the `frame` of a `row` of the partition from `begin` on, whose tree counts from there.
-    fn fold_of<F: Fold>(&self, tree: &SegmentTree<F>, begin: usize, row: usize, frame: (usize, usize)) -> F::State {
+    fn fold_of<F: Fold>(
+        &self,
+        tree: &SegmentTree<Partition<F>>,
+        begin: usize,
+        row: usize,
+        frame: (usize, usize),
+    ) -> F::State {
+        let missing = tree.fold().missing;
+        let evaluate = |own: Option<usize>, (from, to): (usize, usize)| {
+            tree.evaluate(own.map(|own| missing + own), (missing + from, missing + to))
+        };
         let exclude = self.window.exclude;
         if exclude == WindowExclude::NoOther || frame.0 >= frame.1 {
-            return tree.evaluate(None, frame);
+            return evaluate(None, frame);
         }
         // C++ folds what is left of the part left out and what is right of it apart
         let (from, to) = match exclude {
@@ -1601,8 +1648,8 @@ impl Evaluation<'_> {
         };
         let cut = |at: usize| at.clamp(frame.0, frame.1);
         let own = (exclude == WindowExclude::Ties && (frame.0..frame.1).contains(&row)).then_some(row);
-        let mut state = tree.evaluate(None, (frame.0, cut(from)));
-        tree.fold().combine(&mut state, &tree.evaluate(own, (cut(to), frame.1)));
+        let mut state = evaluate(None, (frame.0, cut(from)));
+        tree.fold().combine(&mut state, &evaluate(own, (cut(to), frame.1)));
         state
     }
 
