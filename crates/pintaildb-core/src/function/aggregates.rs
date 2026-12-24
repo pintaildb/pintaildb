@@ -3103,9 +3103,17 @@ type TypedSlot<T> = Option<Result<Option<T>>>;
 #[derive(Clone, Copy)]
 enum StateNumbers {
     Count(i64),
-    Integer { sum: i128, count: u64 },
-    Double { sum: f64, count: u64 },
+    Integer {
+        sum: i128,
+        count: u64,
+    },
+    Double {
+        sum: f64,
+        count: u64,
+    },
     Deviation(Dev),
+    /// what an `approx_count_distinct` comes to
+    Sketch(i64),
     Other,
 }
 
@@ -3125,6 +3133,9 @@ impl ReadState for AggregateState {
                 sum: sum.value(),
                 count: *count,
             },
+            Self::Folding(folding) => folding
+                .distinct_count()
+                .map_or(StateNumbers::Other, StateNumbers::Sketch),
             state => deviation(state).map_or(StateNumbers::Other, StateNumbers::Deviation),
         }
     }
@@ -3363,6 +3374,14 @@ fn finalize_states_typed<R: ReadState>(
                 S::Double { count: 0, .. } => Some(Ok(None)),
                 S::Double { sum, count } if average => Some(Ok(Some(sum / count as f64))),
                 S::Double { sum, .. } => Some(Ok(Some(sum))),
+                _ => None,
+            })
+        }
+        Holistic(super::holistic::Holistic::ApproxCountDistinct) if *return_type == LogicalType::BIGINT => {
+            write_typed::<i64, R>(states, column, |state| match state.numbers() {
+                S::Sketch(count) => Some(Ok(Some(count))),
+                // (a group before its first value)
+                S::Deviation(Dev { count: 0, .. }) => Some(Ok(Some(0))),
                 _ => None,
             })
         }
@@ -5842,6 +5861,12 @@ impl AggregateFunction {
             let row = 2 * std::mem::size_of::<super::tdigest::Centroid>();
             return Some((row, super::holistic_states::DIGEST_BYTES, state));
         }
+        if kind == Holistic::ApproxCountDistinct {
+            // (the hash of a value goes into the sketch as it comes: 2 bytes, in a list with room to grow, until it has
+            // all registers)
+            let state = std::mem::size_of::<super::holistic_states::Folding>() + 32;
+            return Some((4, super::hyperloglog::M + 16, state));
+        }
         let values = match input.id() {
             LogicalTypeId::Struct => 1 + input.struct_children().len(),
             _ => 1,
@@ -7366,6 +7391,47 @@ impl AggregateFunction {
                         return Err(state_failure());
                     };
                     digest.push_number(numbers[row]);
+                }
+            }
+            Holistic(super::holistic::Holistic::ApproxCountDistinct) => {
+                let mut hashes = pintaildb_common::hash::hash_vector(input, count)?;
+                hashes.flatten(count);
+                let hashes = hashes.data::<u64>();
+                let valid = input.to_unified(count);
+                let all_valid = valid.validity.all_valid();
+                let constants = std::cell::OnceCell::new();
+                // (rows, which this never keeps, stay as they are, and fail below rather than not count)
+                let start = |state: &mut AggregateState| {
+                    if let AggregateState::Rows(rows) = state
+                        && rows.is_empty()
+                    {
+                        let constants = constants.get_or_init(Arc::default);
+                        let sketch = super::holistic_states::Folding::sketch(Arc::clone(constants));
+                        *state = AggregateState::Folding(Box::new(sketch));
+                    }
+                };
+                if let [state] = states {
+                    start(state);
+                    let AggregateState::Folding(sketch) = state else {
+                        return Err(state_failure());
+                    };
+                    let taken = rows.iter().map(|&(row, _)| row);
+                    match all_valid {
+                        true => sketch.push_hashes(taken.map(|row| hashes[row])),
+                        false => sketch.push_hashes(taken.filter(|&row| valid.is_valid(row)).map(|row| hashes[row])),
+                    }
+                    return Ok(());
+                }
+                for &(row, group) in rows {
+                    if !all_valid && !valid.is_valid(row) {
+                        continue;
+                    }
+                    let state = &mut states[group];
+                    start(state);
+                    let AggregateState::Folding(sketch) = state else {
+                        return Err(state_failure());
+                    };
+                    sketch.push_hashes([hashes[row]]);
                 }
             }
             Holistic(super::holistic::Holistic::ApproxTopK) if self.export.is_none() => {

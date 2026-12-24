@@ -95,6 +95,9 @@
   `x < 40` leaves, whatever order the two are written in ([#71](https://github.com/pintaildb/pintaildb/pull/71)).
 - Sums of FLOATs and DOUBLEs take longer than before, as they now give the same result on each run: up to about a third on
   one thread, and more with a million groups or more on several threads ([#70](https://github.com/pintaildb/pintaildb/pull/70)).
+- `approx_count_distinct` over texts takes a thirteenth to a third of the time on one thread. With a million groups it takes
+  about a second, where it took 30, and less memory
+  ([#76](https://github.com/pintaildb/pintaildb/pull/76)).
 
 ## 0.2.1
 
