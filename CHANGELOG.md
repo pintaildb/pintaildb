@@ -49,7 +49,7 @@
 - Window functions with `PARTITION BY` write to disk what does not fit in `memory_limit`, where they could take many times the
   limit. A single partition larger than the limit, and windows without `PARTITION BY`, still go past it. Rows that went to disk
   come out in another order than without a limit, unless the query ends with `ORDER BY`
-  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+  ([#73](https://github.com/pintaildb/pintaildb/pull/73)).
 
 ### Performance
 
