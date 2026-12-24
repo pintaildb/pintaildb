@@ -290,6 +290,8 @@ impl OrderedRows {
                 self.memory.release(reserved);
             }
             Spill::Sort(sort) => {
+                // the sort needs the room now: with less, it writes many small runs, which take long to merge
+                self.memory.take_no_more();
                 let mut sorting = None;
                 let rows = in_order.chain(placed(batches)).collect();
                 self.sort(sort, &mut sorting, rows, reserved)?;

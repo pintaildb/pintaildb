@@ -510,14 +510,22 @@ impl PhysicalWindow {
         let place = BoundExpr::new(BoundExprKind::Reference(width), LogicalType::UHUGEINT);
         order.push((place, OrderModifiers::ASC_NULLS_LAST));
         let sort = SortSpill::new(&types, order);
-        let mut reader = file.into_placed()?;
-        let mut local = None;
-        while let Some(chunk) = reader.next_chunk()? {
-            crate::execution::interrupt::check()?;
-            sort.sink(&mut local, 0, 0, &chunk)?;
-        }
+        let reader = Mutex::new(file.into_placed()?);
+        // which thread takes which rows doesn't matter: their places tell them apart
+        let threads = temporary::current().threads().max(1);
+        workers::parts(threads, threads, |_| {
+            let mut local = None;
+            loop {
+                crate::execution::interrupt::check()?;
+                let Some(chunk) = reader.lock().next_chunk()? else {
+                    break;
+                };
+                sort.sink(&mut local, 0, 0, &chunk)?;
+            }
+            sort.end(local);
+            Ok(())
+        })?;
         drop(reader);
-        sort.end(local);
         let rows = Arc::new(sort.finish()?);
         Ok(external::SortedScan::new(rows, windows, width))
     }

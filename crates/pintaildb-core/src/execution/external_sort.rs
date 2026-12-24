@@ -33,6 +33,9 @@ const MAX_MERGE_WIDTH: usize = 128;
 const MIN_MERGE_WIDTH: usize = 32;
 const MERGE_SHARE: usize = 8;
 
+/// The runs of a merge are few enough for this many threads to have room for a part each, if there are so many threads.
+const MERGE_THREADS: usize = 8;
+
 /// What the parts of a merge that are done at once may hold of the memory limit: the rows they read, and those rows
 /// again in their order.
 const PARTS_SHARE: usize = 4;
@@ -56,6 +59,24 @@ fn merge_width(limit: usize, row_bytes: usize, files: usize) -> usize {
     let run_bytes = row_bytes.max(1).saturating_mul(STANDARD_VECTOR_SIZE);
     let width = (limit / MERGE_SHARE / run_bytes).min(files / 4);
     width.clamp(MIN_MERGE_WIDTH, MAX_MERGE_WIDTH)
+}
+
+/// How many of up to `width` runs to merge at once so that threads have room for their parts, of `room` chunks: each part
+/// holds some of every run, so that with many runs few threads work, and merging some of them before is faster.
+fn threaded_width(room: usize, width: usize, threads: usize) -> usize {
+    let runs = room / (4 * threads.clamp(1, MERGE_THREADS));
+    runs.clamp(MIN_MERGE_WIDTH.min(width), width)
+}
+
+/// How many of `runs` runs to merge into one next, so that `width` are left in the end and as few rows as can be are
+/// written again.
+fn next_merge(runs: usize, width: usize) -> usize {
+    (runs - width + 1).min(width)
+}
+
+/// How many chunks the parts of a merge that are done at once may hold, of rows that take `row_bytes`.
+fn parts_room(limit: usize, row_bytes: usize) -> usize {
+    limit / PARTS_SHARE / row_bytes.max(1).saturating_mul(STANDARD_VECTOR_SIZE)
 }
 
 /// Where rows come in the input: those of an earlier pipeline first, then those of an earlier morsel.
@@ -355,11 +376,13 @@ impl SortRows {
         let row_bytes = self.gathered.lock().row_bytes;
         let open_files = file_descriptor_limit().map_or(usize::MAX, |limit| limit as usize);
         let width = merge_width(memory.limit(), row_bytes, open_files);
+        let width = threaded_width(parts_room(memory.limit(), row_bytes), width, memory.threads());
         // only the files of the merge at hand are open
         let open = |files: Vec<StoredRun>| files.into_iter().map(StoredRun::open).collect::<Result<Vec<Run>>>();
-        // the earlier runs into one, until few enough are left
+        // the smallest runs into one, until few enough are left
         while files.len() > width {
-            let rest = files.split_off(width);
+            files.sort_by_key(|run| run.keys.len());
+            let rest = files.split_off(next_merge(files.len(), width));
             let merge = Merge::new(open(files)?, self.run_types(), orders.clone(), row_bytes);
             let mut merged = StoredRun::new(&orders)?;
             let mut scan = MergeScan::default();
@@ -643,7 +666,7 @@ impl Merge {
     /// Merges `runs`, whose rows have the columns of `types` and take `row_bytes` bytes.
     fn new(runs: Vec<Run>, types: Vec<LogicalType>, orders: Vec<(usize, OrderModifiers)>, row_bytes: usize) -> Self {
         let memory = current();
-        let room = memory.limit() / PARTS_SHARE / row_bytes.max(1).saturating_mul(STANDARD_VECTOR_SIZE);
+        let room = parts_room(memory.limit(), row_bytes);
         let (chunks, at_once) = merge_parts(room, runs.len(), memory.threads().max(1));
         let mut keys: Vec<&Vec<u8>> = runs.iter().flat_map(|run| &run.keys).collect();
         keys.sort_unstable();
@@ -729,6 +752,22 @@ mod tests {
         // what a process may open by default on macOS, and hardly any
         assert_eq!(merge_width(1_000_000_000, 170, 256), 64);
         assert_eq!(merge_width(1_000_000_000, 170, 64), MIN_MERGE_WIDTH);
+    }
+
+    #[test]
+    fn few_enough_runs_are_merged_for_threads_to_have_room() {
+        // as many as may be, with room for the parts of all threads
+        assert_eq!(threaded_width(10_000, 128, 16), 128);
+        assert_eq!(threaded_width(1_500, 128, 16), 46);
+        assert_eq!(merge_parts(1_500, 46, 8).1, 8);
+        assert_eq!(threaded_width(1_500, 128, 4), 93);
+        assert_eq!(threaded_width(1_500, 128, 1), 128);
+        assert_eq!(threaded_width(10, 128, 16), MIN_MERGE_WIDTH);
+        assert_eq!(threaded_width(10, 20, 16), 20);
+        // those that are too many go into one, or as many as can
+        assert_eq!(next_merge(47, 46), 2);
+        assert_eq!(next_merge(60, 46), 15);
+        assert_eq!(next_merge(161, 46), 46);
     }
 
     /// The size of the rows of a run is known although the limit had room for none of them, and no run keeps its file

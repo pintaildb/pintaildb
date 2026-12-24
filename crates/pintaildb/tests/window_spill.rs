@@ -157,6 +157,13 @@ fn windows_over_all_rows_past_the_limit_give_the_same() {
     let total = "SELECT i, sum(d) OVER (), rank() OVER (), count(*) OVER () FROM
         (SELECT * FROM t WHERE i < 30000 UNION ALL SELECT * FROM t WHERE i >= 30000) ORDER BY i";
     same_past_the_limit(&spilling, &mut connection, total);
+    // with offsets of more rows than are kept in memory, or than there can be
+    for offset in ["2048", "9223372036854775807", "-9223372036854775807"] {
+        let sql = format!(
+            "SELECT i, lag(i, {offset}, -1) OVER (ORDER BY i), lead(s, {offset}) OVER (ORDER BY i) FROM t WHERE i < 20000"
+        );
+        same_past_the_limit(&spilling, &mut connection, &sql);
+    }
 }
 
 /// `sql`, of nearly all rows of the table, gives the same rows in the same order from memory and from files.

@@ -18,11 +18,11 @@ use crate::function::exact_sum::ExactSum;
 use crate::function::holistic_states::is_deviation;
 use crate::planner::expression::{BoundExpr, BoundExprKind, BoundWindow, WindowFunction};
 use parking_lot::Mutex;
-use pintaildb_common::Result;
 use pintaildb_common::memory_tag::MemoryTag;
 use pintaildb_common::sort_key::{OrderModifiers, SortKeys};
 use pintaildb_common::types::{LogicalType, PhysicalType};
 use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
+use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
 use pintaildb_parser::ast::{WindowBoundary, WindowExclude};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -127,7 +127,12 @@ fn plan(window: &BoundWindow, same: bool) -> Option<Plan> {
                 return None;
             }
             lead_lag_default(window)?;
-            (of_rows(Kind::Shift(lead_lag_offset(window)?)), true)
+            // the rows between one and the one it reads are in memory
+            let offset = lead_lag_offset(window)?;
+            if offset.unsigned_abs() >= STANDARD_VECTOR_SIZE as u64 {
+                return None;
+            }
+            (of_rows(Kind::Shift(offset)), true)
         }
         WindowFunction::FirstValue | WindowFunction::LastValue | WindowFunction::NthValue => {
             if !starts || window.filter.is_some() {
