@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/pintaildb", "crates/pintaildb-aws", "crates/pintaildb-azure", "crates/pintaildb-capi", "crates/pintaildb-cli", "crates/pintaildb-cluster", "crates/pintaildb-avro", "crates/pintaildb-common", "crates/pintaildb-core", "crates/pintaildb-encodings", "crates/pintaildb-excel", "crates/pintaildb-ext-host", "crates/pintaildb-extension", "crates/pintaildb-extension-abi", "extensions/demo", "extensions/excel", "crates/pintaildb-fts", "crates/pintaildb-httpfs", "crates/pintaildb-iceberg", "crates/pintaildb-inet", "crates/pintaildb-main", "crates/pintaildb-notebook", "crates/pintaildb-server", "crates/pintaildb-parser", "crates/pintaildb-python", "crates/pintaildb-tpch", "crates/pintaildb-tpcds", "tools/benchmark", "tools/sqllogictest"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -24,27 +24,27 @@ ring = "0.17.14"
 arrow = { version = "60.2.0", default-features = false }
 parquet = { version = "60.2.0", features = ["arrow_canonical_extension_types"] }
 bytes = "1.12.2"
-pintaildb = { path = "crates/pintaildb", version = "=0.2.1" }
-pintaildb-aws = { path = "crates/pintaildb-aws", version = "=0.2.1" }
-pintaildb-azure = { path = "crates/pintaildb-azure", version = "=0.2.1" }
-pintaildb-cluster = { path = "crates/pintaildb-cluster", version = "=0.2.1" }
-pintaildb-common = { path = "crates/pintaildb-common", version = "=0.2.1" }
-pintaildb-core = { path = "crates/pintaildb-core", version = "=0.2.1" }
-pintaildb-avro = { path = "crates/pintaildb-avro", version = "=0.2.1" }
-pintaildb-encodings = { path = "crates/pintaildb-encodings", version = "=0.2.1" }
-pintaildb-excel = { path = "crates/pintaildb-excel", version = "=0.2.1" }
-pintaildb-ext-host = { path = "crates/pintaildb-ext-host", version = "=0.2.1" }
-pintaildb-extension = { path = "crates/pintaildb-extension", version = "=0.2.1" }
-pintaildb-extension-abi = { path = "crates/pintaildb-extension-abi", version = "=0.2.1" }
-pintaildb-httpfs = { path = "crates/pintaildb-httpfs", version = "=0.2.1" }
-pintaildb-iceberg = { path = "crates/pintaildb-iceberg", version = "=0.2.1" }
-pintaildb-fts = { path = "crates/pintaildb-fts", version = "=0.2.1" }
-pintaildb-inet = { path = "crates/pintaildb-inet", version = "=0.2.1" }
-pintaildb-main = { path = "crates/pintaildb-main", version = "=0.2.1" }
-pintaildb-notebook = { path = "crates/pintaildb-notebook", version = "=0.2.1" }
-pintaildb-parser = { path = "crates/pintaildb-parser", version = "=0.2.1" }
-pintaildb-tpch = { path = "crates/pintaildb-tpch", version = "=0.2.1" }
-pintaildb-tpcds = { path = "crates/pintaildb-tpcds", version = "=0.2.1" }
+pintaildb = { path = "crates/pintaildb", version = "=0.2.2" }
+pintaildb-aws = { path = "crates/pintaildb-aws", version = "=0.2.2" }
+pintaildb-azure = { path = "crates/pintaildb-azure", version = "=0.2.2" }
+pintaildb-cluster = { path = "crates/pintaildb-cluster", version = "=0.2.2" }
+pintaildb-common = { path = "crates/pintaildb-common", version = "=0.2.2" }
+pintaildb-core = { path = "crates/pintaildb-core", version = "=0.2.2" }
+pintaildb-avro = { path = "crates/pintaildb-avro", version = "=0.2.2" }
+pintaildb-encodings = { path = "crates/pintaildb-encodings", version = "=0.2.2" }
+pintaildb-excel = { path = "crates/pintaildb-excel", version = "=0.2.2" }
+pintaildb-ext-host = { path = "crates/pintaildb-ext-host", version = "=0.2.2" }
+pintaildb-extension = { path = "crates/pintaildb-extension", version = "=0.2.2" }
+pintaildb-extension-abi = { path = "crates/pintaildb-extension-abi", version = "=0.2.2" }
+pintaildb-httpfs = { path = "crates/pintaildb-httpfs", version = "=0.2.2" }
+pintaildb-iceberg = { path = "crates/pintaildb-iceberg", version = "=0.2.2" }
+pintaildb-fts = { path = "crates/pintaildb-fts", version = "=0.2.2" }
+pintaildb-inet = { path = "crates/pintaildb-inet", version = "=0.2.2" }
+pintaildb-main = { path = "crates/pintaildb-main", version = "=0.2.2" }
+pintaildb-notebook = { path = "crates/pintaildb-notebook", version = "=0.2.2" }
+pintaildb-parser = { path = "crates/pintaildb-parser", version = "=0.2.2" }
+pintaildb-tpch = { path = "crates/pintaildb-tpch", version = "=0.2.2" }
+pintaildb-tpcds = { path = "crates/pintaildb-tpcds", version = "=0.2.2" }
 parking_lot = "0.13.0"
 rayon = "1.12.0"
 # room on the stack for deeply nested queries
