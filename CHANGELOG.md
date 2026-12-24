@@ -51,7 +51,7 @@
   saved in about 0.6 of the time. `COPY` needs less memory at a small `memory_limit`, for which it takes somewhat longer
   ([#58](https://github.com/pintaildb/pintaildb/pull/58)).
 - `CREATE TABLE AS` and `COPY` of a Parquet file on eight threads take another fifth less time: each thread copies the rows it
-  reads.
+  reads ([#62](https://github.com/pintaildb/pintaildb/pull/62)).
 
 ## 0.2.1
 
