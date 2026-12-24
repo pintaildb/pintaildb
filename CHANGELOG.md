@@ -22,6 +22,8 @@
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - The out-of-memory error says what to do about it: raise `memory_limit` or use fewer `threads`
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- `COPY` of a Parquet file into a table that has rows already, on eight threads with a `memory_limit` of 200 MB, no longer fails
+  with "Out of Memory Error: failed to allocate data of size 960.0 KiB".
 
 ### Performance
 
@@ -31,6 +33,8 @@
 - A filter `column IN (...)` of constants is faster, most of all with two to four or more than 16 of them. So are
   `IN (SELECT ...)`, `EXISTS` and `NOT EXISTS` with up to 16,384 different values that are integers or short texts
   ([#47](https://github.com/pintaildb/pintaildb/pull/47)).
+- `CREATE TABLE AS` of a Parquet or CSV file uses all threads: with eight, a wide table of 6 million rows in a Parquet file is
+  saved in about 0.6 of the time. `COPY` needs less memory at a small `memory_limit`, for which it takes somewhat longer.
 
 ## 0.2.1
 
