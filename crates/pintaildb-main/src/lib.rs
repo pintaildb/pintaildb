@@ -5978,7 +5978,7 @@ impl ClientContext {
         // outside of a transaction only a commit that is made to fail needs one of these
         // as does one that writes to a table with a DEFERRED key, which its commit checks
         let deferred = write && self.transaction.is_none() && !self.catalog().deferred_tables().is_empty();
-        let undo = (write && self.transaction.is_none() && (deferred || self.commit_may_fail()))
+        let mut undo = (write && self.transaction.is_none() && (deferred || self.commit_may_fail()))
             .then(|| self.catalog().snapshot());
         // what isn't a change to rows can conflict with what transactions did to the catalog
         let changes_entries = write
@@ -6025,6 +6025,12 @@ impl ClientContext {
         } else {
             // UPDATE and DELETE rewrite tables, which would pull the rows from under a scan
             writing = Some(db.statements.write());
+            // From here until its changes are in the log or undone, nobody else writes: what a snapshot goes back to is
+            // what was there before this statement, without anything that others committed. That goes for `undo` too,
+            // which others could have committed after while this waited.
+            if undo.take().is_some() {
+                undo = Some(db.catalog.snapshot());
+            }
             let before = (changes_entries && db.catalog.has_forks()).then(|| db.catalog.snapshot());
             // what others added stays: this is only known for sure while nobody else can write
             let rows = appending.as_ref().map(|table| (table.row_count(), table.row_changes()));
