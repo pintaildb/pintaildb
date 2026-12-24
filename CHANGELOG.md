@@ -19,7 +19,7 @@
   earlier versions saved can still be read and combined, but earlier versions can't read the new ones, nor DuckDB those of
   `sum`: save `sum(x)` and `count(x)` for them instead. To have exact sums in tables that hold older states, create the
   tables again
-  ([#MM](https://github.com/pintaildb/pintaildb/pull/MM)).
+  ([#74](https://github.com/pintaildb/pintaildb/pull/74)).
 
 ### New features
 
