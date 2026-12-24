@@ -132,7 +132,7 @@ fn gpu_leaves_deep_sums_to_the_cpu() {
             on_gpu.push(depth);
         }
     }
-    if gpu_name().is_some() {
+    if gpu_name().is_ok() {
         assert_eq!(on_gpu, [1, 62, 63]);
     }
 }
