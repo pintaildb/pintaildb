@@ -334,3 +334,64 @@ fn a_refused_alter_leaves_the_connection_and_the_table_usable() {
         );
     }
 }
+
+/// What another connection did and had to take back, as its statement was refused or failed after it wrote rows, is no
+/// change either: not of the table itself, nor of another one.
+#[test]
+fn an_alter_is_not_refused_after_statements_of_others_that_were_undone() {
+    for in_file in [true, false] {
+        for change in ["", "DELETE FROM t WHERE i = 5; "] {
+            for (alter, name) in ALTERS {
+                let (folder, db) = with_table(in_file);
+                let (mut first, mut second) = (ClientContext::new(db.clone()), ClientContext::new(db.clone()));
+                run(&mut second, "CREATE TABLE u (i BIGINT PRIMARY KEY)");
+                run(&mut second, "INSERT INTO u VALUES (1)");
+                run(&mut first, "BEGIN; SELECT count(*) FROM t");
+                run(&mut first, &format!("{change}{alter}"));
+                run(&mut first, "ALTER TABLE u ADD COLUMN s VARCHAR");
+                for refused in [
+                    "ALTER TABLE t RENAME TO other",
+                    "ALTER TABLE t ADD COLUMN other INTEGER",
+                    "ALTER TABLE u RENAME TO other",
+                    "INSERT INTO t VALUES (-1, 'other', 1)",
+                    "INSERT INTO u SELECT 5000 - i FROM range(5000) r(i)",
+                ] {
+                    assert!(second.query(refused).is_err(), "{alter} | {refused}");
+                }
+                let committed = first.query("COMMIT").map(drop).map_err(|error| error.to_string());
+                assert_eq!(committed, Ok(()), "{change}{alter} | in file {in_file}");
+                let right = in_turn(in_file, &[&format!("{change}{alter}")], name);
+                assert_eq!(look(&mut second, name), right, "{change}{alter}");
+                drop((first, second, db));
+                assert_eq!(
+                    look(&mut ClientContext::new(folder.open()), name),
+                    right,
+                    "{change}{alter}"
+                );
+            }
+        }
+    }
+}
+
+/// An INSERT that failed after it had added rows, before the ALTER, isn't one either.
+#[test]
+fn an_alter_is_not_refused_after_an_insert_that_was_cut_back() {
+    for in_file in [true, false] {
+        let (folder, db) = with_table(in_file);
+        let (mut first, mut second) = (ClientContext::new(db.clone()), ClientContext::new(db.clone()));
+        run(&mut first, "BEGIN; DELETE FROM t WHERE i = 5");
+        // the first vectors are added before the value that is no number
+        let failing =
+            "INSERT INTO t SELECT i, 'x', (CASE WHEN i = 9000 THEN 'no' ELSE '1' END)::INTEGER FROM range(10000) r(i)";
+        assert!(second.query(failing).is_err());
+        run(&mut first, "ALTER TABLE t ADD COLUMN z INTEGER; COMMIT");
+        let right = in_turn(in_file, &["DELETE FROM t WHERE i = 5"], "t");
+        assert_eq!(look(&mut second, "t"), right, "in file {in_file}");
+        drop((first, second, db));
+        assert_eq!(
+            look(&mut ClientContext::new(folder.open()), "t"),
+            right,
+            "in file {in_file}"
+        );
+    }
+}

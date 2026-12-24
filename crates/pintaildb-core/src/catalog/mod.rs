@@ -649,6 +649,8 @@ pub struct TableStatistics {
     pub version: u64,
     /// How many of `version` were a checkpoint, which put the rows elsewhere but changed none.
     pub moved: u64,
+    /// How many were undone again, with the statement that made them: the rows are as they were before.
+    pub undone: u64,
     pub columns: Option<Arc<Vec<ColumnStatistics>>>,
     /// The rows and each column's distinct values, for the join order.
     pub distinct: Option<Arc<TableDistinctCounts>>,
@@ -670,6 +672,11 @@ pub struct TableStatistics {
 }
 
 impl TableStatistics {
+    /// How often the rows became others.
+    pub(crate) fn changes(&self) -> u64 {
+        self.version - self.moved - self.undone
+    }
+
     /// Nothing that was known holds any more.
     pub fn forget(&mut self) {
         self.columns = None;
@@ -1403,6 +1410,17 @@ impl TableCatalogEntry {
             ids
         };
         *self.row_ids.lock() = Arc::new(ids);
+    }
+
+    /// How often the rows became others, for [`Self::changes_undone`].
+    pub fn row_changes(&self) -> u64 {
+        self.statistics.lock().changes()
+    }
+
+    /// The rows are again as they were when there had been `changes`: others have nothing to notice.
+    pub fn changes_undone(&self, changes: u64) {
+        let mut statistics = self.statistics.lock();
+        statistics.undone += statistics.changes() - changes;
     }
 
     /// Rows are somewhere else now, in a way that `rows_moved` doesn't say.
@@ -3222,6 +3240,7 @@ struct TableRows {
     source: Option<Arc<dyn TableSource>>,
     indexes: Vec<Arc<IndexCatalogEntry>>,
     ids: Arc<RowIds>,
+    changes: u64,
 }
 
 impl TableRows {
@@ -3235,6 +3254,7 @@ impl TableRows {
             source,
             indexes: table.indexes.read().clone(),
             ids: table.row_ids.lock().clone(),
+            changes: table.row_changes(),
         }
     }
 
@@ -3246,6 +3266,7 @@ impl TableRows {
         *table.indexes.write() = self.indexes;
         *table.row_ids.lock() = self.ids;
         *table.unique_keys.lock() = None;
+        table.changes_undone(self.changes);
     }
 }
 

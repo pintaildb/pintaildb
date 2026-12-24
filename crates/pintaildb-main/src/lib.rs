@@ -6027,13 +6027,17 @@ impl ClientContext {
             writing = Some(db.statements.write());
             let before = (changes_entries && db.catalog.has_forks()).then(|| db.catalog.snapshot());
             // what others added stays: this is only known for sure while nobody else can write
-            let rows = appending.as_ref().map(|table| table.row_count());
+            let rows = appending.as_ref().map(|table| (table.row_count(), table.row_changes()));
             // it may have been closed while this waited for the lock
             let result = self.check_valid(&db).and_then(|()| self.execute_statement(statement));
             if result.is_err()
-                && let (Some(table), Some(rows)) = (&appending, rows)
+                && let (Some(table), Some((rows, changes))) = (&appending, rows)
             {
                 table.truncate(rows);
+                // (ON CONFLICT may have changed the rows before them)
+                if !matches!(statement, Statement::Insert(insert) if insert.on_conflict.is_some()) {
+                    table.changes_undone(changes);
+                }
             }
             match (result, before) {
                 (Ok(result), Some(before)) => match db.catalog.claim_changes(&before) {
