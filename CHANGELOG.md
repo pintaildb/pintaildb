@@ -31,8 +31,9 @@
 - `EXPORT_STATE` of `min` and `max` over texts with a collation, VARIANT, BIT and TIMETZ is a STRUCT now, of the value and the key
   it compares by. States of these that earlier versions saved can still be read, but combining them with new ones is an error.
   Compute saved states again if they are of `min` or `max` over a text with a collation, of `arg_min` or `arg_max` by one, or
-  of an aggregate with ORDER BY one: they can hold the wrong value. Those of `arg_min` and `arg_max` still combine with new ones, without an error, and the result
-  can then be wrong too
+  of an aggregate with ORDER BY one: they can hold the wrong value or the wrong order. Those of `arg_min` and `arg_max`, and of
+  an aggregate of something other than the text it orders by, still combine with new ones without an error, and the result can
+  then be wrong too
   ([#92](https://github.com/pintaildb/pintaildb/pull/92)).
 
 ### New features
