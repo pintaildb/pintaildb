@@ -222,7 +222,7 @@ fn a_key_that_another_transaction_added_fails_the_commit() {
     add(&mut b, 3009, 6000);
     run(&mut a, "COMMIT");
     let error = failure(&mut b, "COMMIT");
-    assert!(error.contains("Duplicate key"), "{error}");
+    assert!(error.contains("duplicate key \"3009\""), "{error}");
     assert_eq!(ranges(&mut b), "0-3009 true");
     add(&mut b, 3010, 3020);
     assert_eq!(ranges(&mut a), "0-3019 true");
