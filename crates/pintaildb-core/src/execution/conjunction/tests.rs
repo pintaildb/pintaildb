@@ -282,7 +282,12 @@ fn few_rows_for_an_or() {
         let mut columns = input.columns().to_vec();
         columns.push(row);
         let input = DataChunk::from_columns(columns, input.len());
-        let first = random.below(input.len()) as i32;
+        // often from the row whose text is no number, on which a cast fails
+        let no_number = Value::varchar("none");
+        let first = match (0..input.len()).find(|&row| input.column(NUMBERS).get_value(row) == no_number) {
+            Some(row) if random.one_in(2) => row,
+            _ => random.below(input.len()),
+        } as i32;
         let bound = |n| Box::new(BoundExpr::constant(Value::integer(n)));
         let few = boolean(BoundExprKind::Between {
             input: Box::new(BoundExpr::new(
