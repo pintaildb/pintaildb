@@ -68,10 +68,12 @@ pub struct TableOrigin {
     indexes: Vec<Arc<IndexCatalogEntry>>,
 }
 
-/// The table of the database that an entry has its rows from, and how often a checkpoint had moved them by then.
+/// The table of the database that an entry has its rows from, and how often they had changed, and a checkpoint had moved
+/// them, by then.
 #[derive(Debug, Clone)]
 pub(crate) struct RowsFrom {
     table: Arc<TableCatalogEntry>,
+    version: u64,
     moved: u64,
 }
 
@@ -260,28 +262,21 @@ impl TableCatalogEntry {
         theirs_only.then_some(&origin.table)
     }
 
-    /// The table of the database where a checkpoint put its rows elsewhere since this copy was made, and that is all
-    /// that happened to them: the blocks this copy has them in are free once its transaction is gone.
-    pub(crate) fn moved_by_checkpoint(&self) -> Option<&Arc<Self>> {
-        let origin = self.origin.as_ref()?;
-        let live = origin.table.statistics.lock();
-        let only_moved = live.moved != origin.moved && live.version - origin.version == live.moved - origin.moved;
-        (only_moved && self.statistics.lock().version == 0).then_some(&origin.table)
-    }
-
     /// Where an entry that an ALTER makes of this one has its rows from: `latest` if it took those of the table of the
     /// database as they are now.
     pub(crate) fn rows_from(&self, latest: bool) -> Option<RowsFrom> {
         let Some(origin) = &self.origin else {
             return self.rows_from.clone();
         };
-        let moved = if latest {
-            origin.table.statistics.lock().moved
+        let (version, moved) = if latest {
+            let statistics = origin.table.statistics.lock();
+            (statistics.version, statistics.moved)
         } else {
-            origin.moved
+            (origin.version, origin.moved)
         };
         Some(RowsFrom {
             table: origin.table.clone(),
+            version,
             moved,
         })
     }
@@ -989,13 +984,27 @@ impl Fork {
                 change,
             });
         }
-        // an entry takes its rows along: where a checkpoint freed the blocks they are in, those go with this transaction
+        // An entry takes its rows along, in the place of those that the database has. That can't be where others changed
+        // these since. And where a checkpoint freed the blocks the rows are in, those go with this transaction.
         for schema in self.catalog.schemas.read().values() {
             for entry in schema.tables.read().values() {
-                if let TableOrView::Table(table) = entry
-                    && let Some(from) = &table.rows_from
-                    && from.table.statistics.lock().moved != from.moved
-                {
+                let TableOrView::Table(table) = entry else { continue };
+                let Some(from) = &table.rows_from else { continue };
+                let (changes, moves) = {
+                    let live = from.table.statistics.lock();
+                    (live.version - from.version, live.moved - from.moved)
+                };
+                if changes != moves {
+                    return Err(Error::new(
+                        ErrorKind::Transaction,
+                        format!(
+                            "Failed to commit: Transaction conflict: table \"{}\" was altered after another transaction \
+                             changed its rows",
+                            from.table.name
+                        ),
+                    ));
+                }
+                if moves > 0 {
                     table.leave_file()?;
                 }
             }
