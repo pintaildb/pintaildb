@@ -1958,34 +1958,8 @@ fn write_extension_info(ty: &LogicalType, s: &mut BinarySerializer) {
         ("parameters", parameters),
     ];
     // `CreateSortedAggregateStateType`: the ORDER BY spec, as to_aggregate_state takes it
-    let orders = ty.aggregate_state_orders();
-    if !orders.is_empty() {
-        let entry = LogicalType::struct_type(vec![
-            ("column".into(), LogicalType::UINTEGER),
-            ("order".into(), LogicalType::VARCHAR),
-        ]);
-        let items = orders
-            .iter()
-            .map(|order| {
-                let text = format!(
-                    "{} {}",
-                    if order.descending { "DESCENDING" } else { "ASCENDING" },
-                    if order.nulls_first { "NULLS FIRST" } else { "NULLS LAST" }
-                );
-                Value::new(
-                    entry.clone(),
-                    ValueData::Struct(vec![
-                        Value::new(LogicalType::UINTEGER, ValueData::UInt32(order.column)).expect("a UINTEGER"),
-                        Value::varchar(text),
-                    ]),
-                )
-                .expect("an ORDER BY entry")
-            })
-            .collect();
-        properties.push((
-            "order_bys",
-            Value::new(LogicalType::list(entry), ValueData::List(items)).expect("a list"),
-        ));
+    if let Some(orders) = ty.aggregate_state_orders_value() {
+        properties.push(("order_bys", orders));
     }
     s.begin_property(103, "extension_info", true);
     s.begin_nullable(true);
