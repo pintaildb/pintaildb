@@ -10076,8 +10076,7 @@ mod tests {
     fn a_table_is_cut_within_its_parts() {
         let folder = std::env::temp_dir().join(format!("pintaildb-cut-table-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let db = Database::open(folder.join("cut.db"), false).unwrap();
-        let mut c = db.connect().unwrap();
+        let mut c = ClientContext::new(DatabaseInstance::open_file(&folder.join("cut.db"), false).unwrap());
         c.query("PRAGMA disable_checkpoint_on_shutdown").unwrap();
         // 100 rows in memory, two row groups in blocks and more rows
         for rows in [250_000usize, 122_980, 100, 60, 0] {
@@ -10093,7 +10092,7 @@ mod tests {
             assert_eq!(result.value(0, 0).try_to_string().unwrap(), rows.to_string());
             assert_eq!(result.value(1, 0).try_to_string().unwrap(), sum.to_string());
         }
-        drop((c, db));
+        drop(c);
         let _ = std::fs::remove_dir_all(&folder);
     }
 
