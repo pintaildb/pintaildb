@@ -187,6 +187,29 @@ mod tests {
         assert_eq!(slow.next(), Compression::None);
     }
 
+    /// The machine may stop a stream while it measures, so that LZ4 looks far slower than it is.
+    #[test]
+    fn one_slow_measurement_costs_a_stream_few_compressed_frames() {
+        let pause = Duration::from_millis(500);
+        // among others it takes a quarter off the speed at most: 0.6 GB/s is still far more than the link needs
+        let mut stream = adaptive(1.0);
+        stream.measure(SAMPLE_BYTES, SAMPLE_BYTES * 2 / 5, took(SAMPLE_BYTES, 0.8e9));
+        stream.measure(FRAME, FRAME * 2 / 5, pause);
+        assert_eq!(stream.next(), Compression::Lz4);
+
+        // the first one decides alone: plain frames, until the next sample
+        let mut stream = adaptive(1.0);
+        stream.measure(SAMPLE_BYTES, SAMPLE_BYTES * 2 / 5, pause);
+        for _ in 0..SAMPLE_EVERY {
+            assert!(!stream.needs_sample());
+            assert_eq!(stream.next(), Compression::None);
+            stream.sent(Compression::None);
+        }
+        assert!(stream.needs_sample());
+        stream.measure(SAMPLE_BYTES, SAMPLE_BYTES * 2 / 5, took(SAMPLE_BYTES, 0.8e9));
+        assert_eq!(stream.next(), Compression::Lz4);
+    }
+
     #[test]
     fn small_samples_and_fixed_policies_measure_nothing() {
         let mut stream = adaptive(1.0);
