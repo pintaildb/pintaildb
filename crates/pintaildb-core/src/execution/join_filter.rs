@@ -777,6 +777,17 @@ pub(super) fn select_blocks<T: NativeType>(
     simd::dispatch(|| select_blocks_in(unified, count, null_passes, kept, test))
 }
 
+/// Sets the bits of `marks`, a word for each 64 rows of `0..count`, to those that `test` gives, as [`select_blocks`]
+/// does; that of a NULL is 0.
+pub(super) fn mark_blocks<T: NativeType>(
+    unified: &UnifiedFormat,
+    count: usize,
+    marks: &mut [u64],
+    test: impl Fn(&[T; 64]) -> u64,
+) {
+    simd::dispatch(|| each_block(unified, count, false, test, |mask, first| marks[first / 64] = mask));
+}
+
 #[inline(always)]
 fn select_blocks_in<T: NativeType>(
     unified: &UnifiedFormat,
@@ -784,6 +795,20 @@ fn select_blocks_in<T: NativeType>(
     null_passes: bool,
     kept: &mut Vec<u32>,
     test: impl Fn(&[T; 64]) -> u64,
+) {
+    each_block(unified, count, null_passes, test, |mask, first| {
+        push_rows(mask, first as u32, kept);
+    });
+}
+
+/// Calls `emit` with a bit for each of 64 rows, and the first of them.
+#[inline(always)]
+fn each_block<T: NativeType>(
+    unified: &UnifiedFormat,
+    count: usize,
+    null_passes: bool,
+    test: impl Fn(&[T; 64]) -> u64,
+    mut emit: impl FnMut(u64, usize),
 ) {
     let data = unified.data::<T>();
     let identity = matches!(unified.sel, SelectionVector::Identity);
@@ -820,7 +845,7 @@ fn select_blocks_in<T: NativeType>(
             };
             mask = (mask & valid) | if null_passes { !valid } else { 0 };
         }
-        push_rows(mask & (u64::MAX >> (64 - rows)), first as u32, kept);
+        emit(mask & (u64::MAX >> (64 - rows)), first);
     }
 }
 
@@ -828,7 +853,7 @@ fn select_blocks_in<T: NativeType>(
 /// it, which it is then cut back from, rather than pushed one at a time (a push checks its room and stores its length
 /// for each row) or gathered first and copied (TPC-H Q12's range of `l_receiptdate` took 10% of its time in the two).
 #[inline(always)]
-fn push_rows(mut mask: u64, first: u32, kept: &mut Vec<u32>) {
+pub(super) fn push_rows(mut mask: u64, first: u32, kept: &mut Vec<u32>) {
     if mask == 0 {
         return;
     }

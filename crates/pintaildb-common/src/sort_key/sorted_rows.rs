@@ -3,8 +3,8 @@
 
 use super::{KeyColumn, OrderModifiers, OrderType, encode_double, encode_float};
 use crate::column_data::ColumnDataCollection;
-use crate::types::{LogicalType, PhysicalType};
-use crate::vector::{ChunkRows, DataChunk};
+use crate::types::{LogicalType, PhysicalType, StringT};
+use crate::vector::{ChunkRows, DataChunk, Vector};
 use crate::{Result, STANDARD_VECTOR_SIZE};
 use rayon::prelude::*;
 use std::ops::Range;
@@ -55,6 +55,23 @@ impl SortedRows {
         self.rows.gather(&self.order[range])
     }
 
+    /// Where the rows at `range` of the order came in: the chunk of the input, and the row in it.
+    pub fn positions(&self, range: Range<usize>) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.order[range].iter().map(|&id| ChunkRows::position(id))
+    }
+
+    /// The bytes that sorting takes for each row besides the row itself. None if that depends on its key, which then
+    /// is held whole, next to [`Self::KEYED_ROW_BYTES`].
+    pub fn fixed_row_bytes(types: &[LogicalType], orders: &[(usize, OrderModifiers)]) -> Option<usize> {
+        fixed_key_width(types, orders)
+            .filter(|&width| width <= ONE_WORD_KEY)
+            .map(|_| size_of::<u128>() + size_of::<u32>())
+    }
+
+    /// The bytes that sorting takes for a row besides the row and its key: its entry, where the key ends, and its place
+    /// in the order.
+    pub const KEYED_ROW_BYTES: usize = size_of::<(u128, u128)>() + size_of::<usize>() + size_of::<u32>();
+
     /// All rows, gathered on the threads of the pool this runs on if `parallel`.
     pub fn into_collection(self, types: &[LogicalType], parallel: bool) -> ColumnDataCollection {
         /// what a thread gathers at a time
@@ -78,6 +95,20 @@ fn fixed_key_width(types: &[LogicalType], orders: &[(usize, OrderModifiers)]) ->
         .iter()
         .map(|&(column, _)| KeyColumn::width_of(&types[column]).map(|width| width + 1))
         .sum()
+}
+
+/// About how long the keys of the `count` rows of `column`, which is flat, are together.
+fn key_bytes(column: &Vector, count: usize) -> usize {
+    let ty = column.logical_type();
+    match (KeyColumn::width_of(ty), ty.physical_type()) {
+        (Some(width), _) => count * (width + 1),
+        // a byte for NULL or not, and one for the end
+        (None, PhysicalType::Varchar) => {
+            let lengths = column.data::<StringT>().iter().take(count).map(|text| text.len() + 2);
+            lengths.sum()
+        }
+        (None, _) => count * 16,
+    }
 }
 
 fn key_columns(chunk: &DataChunk, orders: &[(usize, OrderModifiers)]) -> Result<Vec<(KeyColumn, bool)>> {
@@ -406,7 +437,13 @@ fn split_at_sizes<'a>(mut slice: &'a mut [u64], sizes: &[usize]) -> Vec<&'a mut 
 fn encoded_order(rows: &ChunkRows, orders: &[(usize, OrderModifiers)], parallel: bool) -> Result<Vec<u32>> {
     let encode = |chunk: &DataChunk| -> Result<ChunkKeys> {
         let columns = key_columns(chunk, orders)?;
-        let mut keys = Vec::new();
+        // about as long as they get: growing would leave each chunk up to twice that
+        let mut keys = Vec::with_capacity(
+            orders
+                .iter()
+                .map(|&(column, _)| key_bytes(chunk.column(column), chunk.len()))
+                .sum(),
+        );
         let mut ends = Vec::with_capacity(chunk.len());
         for row in 0..chunk.len() {
             for (column, flip) in &columns {

@@ -218,7 +218,11 @@ pub(super) fn physical_constraints(info: &ast::CreateTableInfo) -> Result<Vec<as
             .any(|c| c.generated.is_some() && c.name.eq_ignore_ascii_case(name))
     };
     let physical_index = |index: usize| -> Result<usize> {
-        if info.columns[index].generated.is_some() {
+        // the constraint of a damaged file can name any column
+        let column = info.columns.get(index);
+        let column =
+            column.ok_or_else(|| binder_error(format!("A constraint is on column {index}, which isn't there")))?;
+        if column.generated.is_some() {
             return Err(binder_error(ERROR));
         }
         Ok(info.columns[..index].iter().filter(|c| c.generated.is_none()).count())

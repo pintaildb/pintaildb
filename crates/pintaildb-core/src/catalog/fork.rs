@@ -613,6 +613,7 @@ impl Catalog {
         catalog.row_group_rows = self.row_group_rows.clone();
         catalog.rejects_pairs = self.rejects_pairs.clone();
         catalog.skipped_rows = Mutex::new(self.skipped_rows.lock().clone());
+        catalog.unverified = Mutex::new(self.unverified.lock().clone());
         catalog.forked = true;
         let catalog = Arc::new(catalog);
         *catalog.database_list.write() = self.database_list.read().clone();

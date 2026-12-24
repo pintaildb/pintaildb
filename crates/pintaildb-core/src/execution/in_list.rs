@@ -1,10 +1,12 @@
 //! `x NOT IN (c1, c2, ...)` of constants as a filter of a scan, and `x = c1 OR x = c2 ...` as one above it
-//! ([`BoundExprKind::InList`]): the constants are put into a lookup once, when the operator is made, and each row
-//! looks its value up, however long the list is.
+//! ([`BoundExprKind::InList`]), also within an OR with other parts: the constants are put into a lookup once, when the
+//! operator is made, and each row looks its value up, however long the list is.
 
+use super::conjunction::{AsSelection, Keep, is_equal_to_constant};
+use crate::optimizer::can_throw;
 use crate::planner::expression::{BoundExpr, BoundExprKind, BoundOperator, in_as_comparisons};
+use crate::stack;
 use hashbrown::HashSet;
-use pintaildb_common::executor;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::value::Value;
 use pintaildb_common::vector::{SelectionVector, Vector, VectorType};
@@ -306,10 +308,77 @@ pub(crate) fn with_lookup(filter: BoundExpr) -> BoundExpr {
     with_list(filter, list)
 }
 
-/// `filter` above a scan with a lookup where it is an OR of `x = constant`; as it is otherwise.
+/// `filter` above a scan with a lookup where it is an OR of `x = constant`, or has several of them in an OR with
+/// others; as it is otherwise.
 pub(crate) fn equals_with_lookup(filter: BoundExpr) -> BoundExpr {
     let list = InList::of_equals(&filter);
-    with_list(filter, list)
+    if list.is_some() {
+        return with_list(filter, list);
+    }
+    let BoundExprKind::Conjunction { and, children } = filter.kind else {
+        return filter;
+    };
+    let children = stack::ensure(|| children.into_iter().map(equals_with_lookup).collect());
+    let children = if and { children } else { join_equals(children) };
+    BoundExpr {
+        kind: BoundExprKind::Conjunction { and, children },
+        ..filter
+    }
+}
+
+/// The parts of an OR, with those that compare the same input with a constant as one lookup in the place of the first
+/// of them. None moves past a part that can fail, as that part sees only the rows that those before it did not take.
+fn join_equals(parts: Vec<BoundExpr>) -> Vec<BoundExpr> {
+    let mut joined: Vec<Vec<BoundExpr>> = Vec::with_capacity(parts.len());
+    // the inputs that a later comparison can still join, and where in `joined` theirs are
+    let mut inputs: Vec<(String, usize)> = Vec::new();
+    for part in parts {
+        let volatile = part.is_volatile();
+        let input = match &part.kind {
+            BoundExprKind::Comparison { left, .. } if !volatile && is_equal_to_constant(&part) => {
+                Some(format!("{left:?}"))
+            }
+            _ => None,
+        };
+        // an input that can fail joins too: the first comparison evaluates it for all the rows that a later one sees
+        if let Some((_, at)) = inputs.iter().find(|(text, _)| Some(text) == input.as_ref()) {
+            joined[*at].push(part);
+            continue;
+        }
+        if volatile || can_throw(&part) {
+            inputs.clear();
+        }
+        if let Some(input) = input {
+            inputs.push((input, joined.len()));
+        }
+        joined.push(vec![part]);
+    }
+    let mut parts = Vec::with_capacity(joined.len());
+    for mut equals in joined {
+        if equals.len() == 1 {
+            parts.append(&mut equals);
+            continue;
+        }
+        let kind = BoundExprKind::Conjunction {
+            and: false,
+            children: equals,
+        };
+        let or = BoundExpr::new(kind, LogicalType::BOOLEAN);
+        let list = InList::of_equals(&or);
+        match (list, or.kind) {
+            (Some((child, list)), _) => parts.push(BoundExpr::new(
+                BoundExprKind::InList {
+                    child: Box::new(child),
+                    list: Arc::new(list),
+                },
+                LogicalType::BOOLEAN,
+            )),
+            // constants of another type or without a lookup: compared one by one
+            (None, BoundExprKind::Conjunction { children, .. }) => parts.extend(children),
+            (None, _) => unreachable!("an OR"),
+        }
+    }
+    parts
 }
 
 fn with_list(filter: BoundExpr, list: Option<(BoundExpr, InList)>) -> BoundExpr {
@@ -462,28 +531,47 @@ impl InList {
         self.select_values::<false>(values, count)
     }
 
+    /// The rows of `values[0..count]` that pass, as `keep` gives them; `None` if the constants are strings.
+    pub(super) fn keep<K: Keep>(&self, values: &Vector, count: usize, keep: K) -> Option<K::Kept> {
+        match (self.is_negated(), self.has_null) {
+            (false, _) => self.keep_numbers::<true, K>(values, count, keep),
+            (true, false) => self.keep_numbers::<false, K>(values, count, keep),
+            // no row passes a NOT IN with a NULL, which `select` knows
+            (true, true) => None,
+        }
+    }
+
     /// The rows of `values[0..count]` whose value is not NULL and is one of the constants (`FOUND`) or none of them.
     fn select_values<const FOUND: bool>(&self, values: &Vector, count: usize) -> (SelectionVector, usize) {
+        if let Lookup::Strings { lengths, strings } = &self.lookup {
+            return select_strings(values, count, |s| {
+                (lengths & length_bit(s) != 0 && strings.contains(s)) == FOUND
+            });
+        }
+        self.keep_numbers::<FOUND, _>(values, count, AsSelection)
+            .expect("constants that are not strings")
+    }
+
+    /// [`Self::select_values`] of constants that are not strings.
+    fn keep_numbers<const FOUND: bool, K: Keep>(&self, values: &Vector, count: usize, keep: K) -> Option<K::Kept> {
         debug_assert_eq!(values.physical_type(), self.ty.physical_type());
-        match &self.lookup {
+        Some(match &self.lookup {
             Lookup::Keys(KeyLookup::Bits { min, words }) => with_key_type!(
                 values.physical_type(),
-                T => executor::select::<T>(values, count, |v| has_bit(*min, words, v.key()) == FOUND),
+                T => keep.keep::<T>(values, count, |v| has_bit(*min, words, v.key()) == FOUND),
                 unreachable!("a type with 64-bit keys")
             ),
             Lookup::Keys(KeyLookup::Table(table)) => with_key_type!(
                 values.physical_type(),
-                T => executor::select::<T>(values, count, |v| table.contains(v.key()) == FOUND),
+                T => keep.keep::<T>(values, count, |v| table.contains(v.key()) == FOUND),
                 unreachable!("a type with 64-bit keys")
             ),
             Lookup::WideKeys(table) => match values.physical_type() {
-                PhysicalType::Int128 => executor::select::<i128>(values, count, |v| table.contains(v.key()) == FOUND),
-                _ => executor::select::<u128>(values, count, |v| table.contains(v.key()) == FOUND),
+                PhysicalType::Int128 => keep.keep::<i128>(values, count, |v| table.contains(v.key()) == FOUND),
+                _ => keep.keep::<u128>(values, count, |v| table.contains(v.key()) == FOUND),
             },
-            Lookup::Strings { lengths, strings } => select_strings(values, count, |s| {
-                (lengths & length_bit(s) != 0 && strings.contains(s)) == FOUND
-            }),
-        }
+            Lookup::Strings { .. } => return None,
+        })
     }
 
     /// The filter as a BOOLEAN for each row: NULL for a NULL, and for a value that is not in a list with a NULL.

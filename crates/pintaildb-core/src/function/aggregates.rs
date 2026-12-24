@@ -5557,10 +5557,40 @@ impl AggregateFunction {
         self.kept_form(input).is_some()
     }
 
+    /// Whether the aggregate keeps values of an `input` of this type and gives the very same result however its rows are
+    /// split between states that are then combined, in any order: the quantiles of values of which equal ones are the
+    /// same, AND, OR and XOR, and `approx_count_distinct`. Not `approx_quantile` and `approx_top_k`, which depend on
+    /// the order of the rows, nor sums of DOUBLEs.
+    pub fn splits_exactly(&self, input: &LogicalType) -> bool {
+        let AggregateKind::Holistic(kind) = self.kind else {
+            return false;
+        };
+        if self.export.is_some() {
+            return false;
+        }
+        match self.kept_form(input) {
+            Some(KeptForm::Quantile) => {
+                let values = match input.id() {
+                    LogicalTypeId::Struct => input.struct_children().first().map(|(_, ty)| ty),
+                    _ => Some(input),
+                };
+                values.is_some_and(KeptQuantile::orders_exactly)
+            }
+            Some(KeptForm::Folded) => reduces(kind) || kind == Holistic::ApproxCountDistinct,
+            _ => false,
+        }
+    }
+
     /// What a row of an `input` of this type takes until its state folds it, what the state of one of `groups` groups
     /// takes at most, with the rows it has yet to fold, and what it takes from its first row on. None for the aggregates that fold none.
-    /// A text of the input (a BIT, say) takes `text` bytes besides.
-    pub fn folding_bytes(&self, input: &LogicalType, groups: usize, text: usize) -> Option<(usize, usize, usize)> {
+    /// A text of the input (a BIT, say) takes `text` bytes besides: it is only asked for aggregates that fold, as adding
+    /// up the texts of the rows takes longer than most others take for them.
+    pub fn folding_bytes(
+        &self,
+        input: &LogicalType,
+        groups: usize,
+        text: impl FnOnce() -> usize,
+    ) -> Option<(usize, usize, usize)> {
         let (Some(KeptForm::Folded), AggregateKind::Holistic(kind)) = (self.kept_form(input), self.kind) else {
             return None;
         };
@@ -5574,6 +5604,7 @@ impl AggregateFunction {
             LogicalTypeId::Struct => 1 + input.struct_children().len(),
             _ => 1,
         };
+        let text = text();
         let row = values * std::mem::size_of::<Value>() + text;
         let state = std::mem::size_of::<super::holistic_states::Folding>() + 16 + if reduces(kind) { text } else { 0 };
         Some((
@@ -7556,6 +7587,38 @@ mod tests {
     }
 
     use super::*;
+
+    /// The lengths of texts are added up for the aggregates that fold rows with them, not for `min`, `max` and others
+    /// that keep none.
+    #[test]
+    fn only_folding_aggregates_need_the_lengths_of_texts() {
+        use super::super::holistic::Holistic;
+        let bytes = |kind: AggregateKind, input: LogicalType, text: &dyn Fn() -> usize| {
+            let function = AggregateFunction {
+                name: String::new(),
+                arguments: vec![input.clone()],
+                return_type: input.clone(),
+                kind,
+                export: None,
+                user: None,
+                proven_no_overflow: false,
+            };
+            function.folding_bytes(&input, 1, text)
+        };
+        for kind in [
+            AggregateKind::Min,
+            AggregateKind::Max,
+            AggregateKind::First,
+            AggregateKind::Count,
+            AggregateKind::List,
+        ] {
+            let unasked = || -> usize { panic!("{kind:?} has no use for the lengths") };
+            assert_eq!(bytes(kind, LogicalType::VARCHAR, &unasked), None);
+        }
+        let bits = || LogicalType::new(LogicalTypeId::Bit);
+        let xor = |text: usize| bytes(AggregateKind::Holistic(Holistic::BitXor), bits(), &|| text).unwrap();
+        assert_eq!(xor(100).0, xor(0).0 + 100);
+    }
 
     /// Counts in a [`StateList`] combine as their states do: the groups new to the list take the counts they come
     /// with, a group seen again adds its count, and a gap before a group's id gets counts of 0.
