@@ -100,22 +100,31 @@ fn threads_that_save_a_table_hold_few_rows() {
         let rows = connection.query("SELECT count(*) FROM t WHERE c23 - c0 = 23").unwrap();
         assert_eq!(rows.value(0, 0).try_to_string().unwrap(), "6000000");
     }
-    // one row with a huge text, and then rows as wide as the others: they are saved as if it weren't there
-    let file = directory.join("huge.db");
-    let set = "SET memory_limit = '200MB'; SET threads = 8";
-    let huge = peak_of(
-        &file,
-        &format!(
-            "{set}; CREATE TABLE t (i BIGINT, s VARCHAR); INSERT INTO t SELECT 0, repeat('x', 5000000); \
-             INSERT INTO t SELECT c0, 'a text of thirty characters ' || c1 FROM '{parquet}'"
-        ),
+    // a row with a huge text first doesn't stand for the rows after it: they are saved as after a row like them
+    let after_row = |name: &str, text: usize, checkpoint: &str| {
+        peak_of(
+            &directory.join(name),
+            &format!(
+                "SET memory_limit = '200MB'; SET threads = 8; CREATE TABLE t (i BIGINT, s VARCHAR); \
+                 INSERT INTO t SELECT 0, repeat('x', {text}); {checkpoint}; \
+                 INSERT INTO t SELECT c0, 'a text of thirty characters ' || c1 FROM '{parquet}'"
+            ),
+        )
+    };
+    let small = after_row("small.db", 30, "CHECKPOINT");
+    let huge = after_row("huge.db", 5_000_000, "CHECKPOINT");
+    let small_logged = after_row("small_logged.db", 30, "SELECT 1");
+    println!(
+        "peaks in MB after a small row, a huge one, and a small one in the log: {small:?} {huge:?} {small_logged:?}"
     );
-    println!("peak in MB after a row with a huge text: {huge:?}");
+    if let (Some(small), Some(huge)) = (small, huge) {
+        assert!(huge < small + 100, "{small} and {huge} MB");
+    }
     println!("peaks in MB, CREATE TABLE AS and COPY, 1 thread and 8: {peaks:?}");
-    // 550 MB with one thread in a debug build on Linux, 82 of them the process itself, and 600 with 8
+    // 411 and 417 MB with one thread in a debug build on Linux, 82 of them the process itself, and 440 and 446 with 8
     if let [create, copy, create_on_threads, copy_on_threads] = peaks[..] {
         assert!(create_on_threads < create + 150, "{peaks:?} MB");
         assert!(copy_on_threads < copy + 150, "{peaks:?} MB");
-        assert!(peaks.iter().all(|peak| *peak < 700), "{peaks:?} MB");
+        assert!(peaks.iter().all(|peak| *peak < 540), "{peaks:?} MB");
     }
 }

@@ -4129,7 +4129,7 @@ mod tests {
     /// for the next append.
     #[test]
     fn a_huge_text_does_not_stand_for_all_rows() {
-        use pintaildb_common::Value;
+        use pintaildb_common::value::Value;
         let types = vec![LogicalType::BIGINT, LogicalType::VARCHAR];
         let columns = vec![
             ColumnDefinition::new("i".to_string(), types[0].clone()),
