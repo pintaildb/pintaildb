@@ -946,14 +946,32 @@ enum VariantRank {
 
 /// `CreateVariantComparator` of one VARIANT, in its encoding: a key that orders values as their meaning does.
 pub fn variant_comparator_key(bytes: &[u8]) -> Result<Vec<u8>> {
+    variant_key(bytes, Exponent::Short)
+}
+
+/// [`variant_comparator_key`] as version 2.0.1 of the C++ baseline made it, with 8 bytes for each exponent.
+pub fn variant_comparator_key_2_0_1(bytes: &[u8]) -> Result<Vec<u8>> {
+    variant_key(bytes, Exponent::Long)
+}
+
+/// How a key has the exponent of a number.
+#[derive(Clone, Copy, PartialEq)]
+enum Exponent {
+    /// in one byte, if it fits
+    Short,
+    /// always in eight
+    Long,
+}
+
+fn variant_key(bytes: &[u8], exponent: Exponent) -> Result<Vec<u8>> {
     let node = crate::variant::VariantNode::decode(bytes)?;
     let mut out = Vec::new();
-    encode_variant_node(&node, &mut out)?;
+    encode_variant_node(&node, exponent, &mut out)?;
     Ok(out)
 }
 
 /// `EncodeVariantValue`.
-fn encode_variant_node(node: &crate::variant::VariantNode, out: &mut Vec<u8>) -> Result<()> {
+fn encode_variant_node(node: &crate::variant::VariantNode, exponent: Exponent, out: &mut Vec<u8>) -> Result<()> {
     use crate::variant::VariantNode as N;
     const DELIMITER: u8 = 0;
     match node {
@@ -961,7 +979,7 @@ fn encode_variant_node(node: &crate::variant::VariantNode, out: &mut Vec<u8>) ->
         N::Array(children) => {
             out.push(VariantRank::Array as u8);
             for child in children {
-                encode_variant_node(child, out)?;
+                encode_variant_node(child, exponent, out)?;
             }
             out.push(DELIMITER);
         }
@@ -972,11 +990,11 @@ fn encode_variant_node(node: &crate::variant::VariantNode, out: &mut Vec<u8>) ->
             fields.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
             for (key, value) in fields {
                 encode_variant_string(key.as_bytes(), true, out);
-                encode_variant_node(value, out)?;
+                encode_variant_node(value, exponent, out)?;
             }
             out.push(DELIMITER);
         }
-        N::Scalar(value) => encode_variant_scalar(value, out)?,
+        N::Scalar(value) => encode_variant_scalar(value, exponent, out)?,
     }
     Ok(())
 }
@@ -1006,7 +1024,7 @@ fn encode_i64(v: i64, out: &mut Vec<u8>) {
     out.extend_from_slice(&((v as u64) ^ (1 << 63)).to_be_bytes());
 }
 
-fn encode_variant_scalar(value: &Value, out: &mut Vec<u8>) -> Result<()> {
+fn encode_variant_scalar(value: &Value, exponent: Exponent, out: &mut Vec<u8>) -> Result<()> {
     use LogicalTypeId as T;
     let integer = |value: &Value| -> i128 {
         match value.data() {
@@ -1036,7 +1054,7 @@ fn encode_variant_scalar(value: &Value, out: &mut Vec<u8>) -> Result<()> {
         | T::Decimal
         | T::Bignum => {
             out.push(VariantRank::Number as u8);
-            encode_variant_number(&value.try_to_string()?, out);
+            encode_variant_number(&value.try_to_string()?, exponent, out);
         }
         T::Float | T::Double => {
             out.push(VariantRank::Real as u8);
@@ -1130,7 +1148,7 @@ fn encode_variant_scalar(value: &Value, out: &mut Vec<u8>) -> Result<()> {
 
 /// `VariantEncodeNumber` of `VariantGetNumberKey`: the value as `d1.d2... * 10^adjexp`, from its decimal text, so
 /// that equal numbers of any width or scale have the same key and others order by their value.
-fn encode_variant_number(text: &str, out: &mut Vec<u8>) {
+fn encode_variant_number(text: &str, exponent: Exponent, out: &mut Vec<u8>) {
     let (negative, digits) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text),
@@ -1151,10 +1169,12 @@ fn encode_variant_number(text: &str, out: &mut Vec<u8>) {
     let adjusted_exponent = whole.len() as i64 - 1 - first as i64;
     out.push(if negative { 0 } else { 2 });
     let emit = |b: u8, out: &mut Vec<u8>| out.push(if negative { !b } else { b });
-    if (-127..=126).contains(&adjusted_exponent) {
+    if exponent == Exponent::Short && (-127..=126).contains(&adjusted_exponent) {
         emit((adjusted_exponent + 128) as u8, out);
     } else {
-        emit(if adjusted_exponent < 0 { 0x00 } else { 0xFF }, out);
+        if exponent == Exponent::Short {
+            emit(if adjusted_exponent < 0 { 0x00 } else { 0xFF }, out);
+        }
         for b in ((adjusted_exponent as u64) ^ (1 << 63)).to_be_bytes() {
             emit(b, out);
         }

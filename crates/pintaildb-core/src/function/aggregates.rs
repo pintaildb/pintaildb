@@ -6,6 +6,7 @@
 //! and `any_value`. A function has a state per group; `update` feeds it a chunk's rows and
 //! `finalize` turns the states into a result column.
 
+use super::buffered_states::BufferedStates;
 use super::cast::{int_to_double, uhuge_to_double};
 use super::exact_sum::ExactSum;
 use super::holistic::{Holistic, finish};
@@ -469,6 +470,9 @@ pub enum AggregateState {
     Quantile(Box<KeptQuantile>),
     /// the values of a list, from its first row on ([`Self::List`] until then)
     Listed(Box<KeptColumn>),
+    /// of a `combine_aggr`: the values of nested types that the states of its rows list, from the first on
+    /// ([`Self::Rows`] until then)
+    Nested(Box<super::buffered_states::NestedValues>),
     /// the texts of a `string_agg`, from its first text on ([`Self::Rows`] until then)
     Joined(Joined),
     /// the values of an `approx_top_k`, from its first value on ([`Self::Rows`] until then)
@@ -483,6 +487,11 @@ pub enum AggregateState {
 }
 
 impl AggregateState {
+    /// Whether it keeps the values of a list, to be written as they are.
+    fn is_listed(&self) -> bool {
+        matches!(self, Self::Listed(_) | Self::Nested(_))
+    }
+
     /// How many values its result is worked out from, each time it is asked for: of a state that keeps its values, all
     /// of them. `None` for a user-defined aggregate, whose function alone knows.
     pub fn values_per_result(&self) -> Option<usize> {
@@ -490,6 +499,7 @@ impl AggregateState {
             Self::Rows(values) | Self::List(Some(values)) => Some(values.len()),
             Self::Quantile(kept) => Some(kept.len()),
             Self::Listed(column) => Some(column.len()),
+            Self::Nested(values) => Some(values.len()),
             Self::Joined(joined) => Some(joined.len() / 16 + 1),
             Self::Counted(counted) => Some(counted.len()),
             Self::Folding(_) => Some(256),
@@ -2885,6 +2895,34 @@ pub(crate) fn is_sum_state_cast(source: &LogicalType, target: &LogicalType) -> b
     (is_sum(source) && target.is_numeric()) || (is_sum(target) && exact_state_of(source, target).is_some())
 }
 
+/// Fails for a state with the key its values compare by that is to become one without: earlier versions saved those of
+/// `min` and `max` over types with a collation and over VARIANT, and of `arg_min` and `arg_max` by a VARIANT and the
+/// like. A cast would store the text of the STRUCT as the least or greatest value, or a key among values.
+pub(crate) fn check_state_cast(source: &LogicalType, target: &LogicalType) -> Result<()> {
+    if !source.is_aggregate_state() || !target.is_aggregate_state() {
+        return Ok(());
+    }
+    let (Some((from, _, from_types, _)), Some((to, _, to_types, _))) =
+        (source.aggregate_state_info(), target.aggregate_state_info())
+    else {
+        return Ok(());
+    };
+    let without_key = match (from, to) {
+        ("arg_min", "min") | ("arg_max", "max") => true,
+        _ => from == to && from_types != to_types && collated_signature(to, to_types.to_vec())? == from_types,
+    };
+    if !without_key {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::Conversion,
+        format!(
+            "Cannot cast a state of \"{from}\" to one of \"{to}\" without the key that VARIANTs and values with a \
+             collation compare by, as earlier versions saved it. Save the new states in a new table"
+        ),
+    ))
+}
+
 /// Casts the exact state of a sum of DOUBLEs to a number, the rounded sum, as the DOUBLE it is in C++ and was up to 0.2.1
 /// casts; or such a DOUBLE to an exact state.
 pub(crate) fn cast_sum_state(
@@ -3089,7 +3127,9 @@ fn state_to_value_of(
         },
         S::Exported(value) => Value::clone(value),
         // (states to export keep their rows)
-        S::Quantile(_) | S::Listed(_) | S::Joined(_) | S::Counted(_) | S::User(_) => return Err(state_failure()),
+        S::Quantile(_) | S::Listed(_) | S::Nested(_) | S::Joined(_) | S::Counted(_) | S::User(_) => {
+            return Err(state_failure());
+        }
     };
     if value.is_null() {
         return Ok(Value::null(ty.clone()));
@@ -3236,6 +3276,11 @@ fn export_states_typed(kind: AggregateKind, states: &[AggregateState], column: &
             }
         }
         return Ok(true);
+    }
+    if kind == Holistic(super::holistic::Holistic::ApproxCountDistinct)
+        && column.physical_type() == PhysicalType::Struct
+    {
+        return Ok(write_sketches(states, column));
     }
     if column.physical_type() == PhysicalType::Struct {
         // the averages' count and value, and the deviations' count, mean and sum of squares
@@ -3784,6 +3829,7 @@ fn encode_state(state: &AggregateState) -> Result<Vec<u8>> {
         AggregateState::Deviation(_)
         | AggregateState::Quantile(_)
         | AggregateState::Listed(_)
+        | AggregateState::Nested(_)
         | AggregateState::Joined(_)
         | AggregateState::Counted(_)
         | AggregateState::Folding(_)
@@ -3810,7 +3856,7 @@ fn values_list(values: &[Value]) -> Result<Value> {
     Value::list(child, values.to_vec())
 }
 
-fn state_failure() -> Error {
+pub(super) fn state_failure() -> Error {
     Error::new(ErrorKind::InvalidInput, "Invalid aggregate state")
 }
 
@@ -3939,6 +3985,10 @@ pub fn combine_states(kind: AggregateKind, left: AggregateState, right: Aggregat
             a.append(*b)?;
             S::Listed(a)
         }
+        (S::Nested(mut a), S::Nested(b)) => {
+            a.append(&b);
+            S::Nested(a)
+        }
         (S::Joined(mut a), S::Joined(b)) => {
             a.append(&b);
             S::Joined(a)
@@ -3972,7 +4022,7 @@ pub fn combine_states(kind: AggregateKind, left: AggregateState, right: Aggregat
 }
 
 /// The aggregate an `AGGREGATE_STATE` type is of.
-fn state_function(ty: &LogicalType) -> Result<Arc<AggregateFunction>> {
+pub(super) fn state_function(ty: &LogicalType) -> Result<Arc<AggregateFunction>> {
     Ok(resolve_state(ty)?.0)
 }
 
@@ -4345,9 +4395,14 @@ pub fn combined_state_bytes(input: &LogicalType) -> usize {
     }
 }
 
-/// Registers of sketches as an exported state has them, by row: `None` for a NULL, and an error for a row that is not
-/// the state of a sketch.
-fn read_sketches(states: &Vector, count: usize) -> Result<Vec<Option<[u8; super::hyperloglog::M]>>> {
+/// Gives the registers of the sketches that `rows` names, of `count` exported states, to `add` with the group of each,
+/// leaving out NULLs; an error for a row that is not the state of a sketch.
+fn read_sketches(
+    states: &Vector,
+    count: usize,
+    rows: &[(usize, usize)],
+    mut add: impl FnMut(usize, &[u8; super::hyperloglog::M]) -> Result<()>,
+) -> Result<()> {
     use super::hyperloglog::{HyperLogLog, M, PRECISION};
     let mut states = states.clone();
     states.flatten(count);
@@ -4360,33 +4415,76 @@ fn read_sketches(states: &Vector, count: usize) -> Result<Vec<Option<[u8; super:
     let registers = lists.list_child().to_unified(size);
     let (values, all_valid) = (registers.data::<u8>(), registers.validity.all_valid());
     let entries = lists.data::<pintaildb_common::types::ListEntry>();
-    (0..count)
-        .map(|row| {
-            if !states.validity().is_valid(row) {
-                return Ok(None);
+    for &(row, group) in rows {
+        if !states.validity().is_valid(row) {
+            continue;
+        }
+        let at = precisions.sel.get(row);
+        let whole = all_valid
+            && lists.validity().is_valid(row)
+            && precisions.validity.is_valid(at)
+            && precisions.data::<u8>()[at] as usize == PRECISION
+            && entries[row].length as usize == M;
+        if whole {
+            let start = entries[row].offset as usize;
+            let mut gathered = [0; M];
+            let read = match &registers.sel {
+                SelectionVector::Identity => values[start..].first_chunk::<M>().ok_or_else(state_failure)?,
+                sel => {
+                    for (i, register) in gathered.iter_mut().enumerate() {
+                        *register = values[sel.get(start + i)];
+                    }
+                    &gathered
+                }
+            };
+            if read.iter().fold(0, |most, &register| most.max(register)) <= HyperLogLog::MAX_REGISTER {
+                add(group, read)?;
+                continue;
             }
-            let at = precisions.sel.get(row);
-            let mut read = [0; M];
-            let valid = all_valid
-                && lists.validity().is_valid(row)
-                && precisions.validity.is_valid(at)
-                && precisions.data::<u8>()[at] as usize == PRECISION
-                && entries[row].length as usize == M
-                && read.iter_mut().enumerate().all(|(i, register)| {
-                    *register = values[registers.sel.get(entries[row].offset as usize + i)];
-                    *register <= HyperLogLog::MAX_REGISTER
-                });
-            if valid {
-                return Ok(Some(read));
-            }
-            // reading it as a value says what is wrong
-            let kind = super::holistic::Holistic::ApproxCountDistinct;
-            let mut one = super::holistic_states::Folding::numbers(kind, Arc::default());
-            let value = states.get_value(row);
-            one.add_state(&Value::new(states.logical_type().state_layout(), value.data().clone())?)?;
-            Err(state_failure())
-        })
-        .collect()
+        }
+        // reading it as a value says what is wrong
+        let kind = super::holistic::Holistic::ApproxCountDistinct;
+        let mut one = super::holistic_states::Folding::numbers(kind, Arc::default());
+        let value = states.get_value(row);
+        one.add_state(&Value::new(states.logical_type().state_layout(), value.data().clone())?)?;
+        return Err(state_failure());
+    }
+    Ok(())
+}
+
+/// The sketches of `states` as exported states, into the fields of `column`: the precision, and the registers as a
+/// list. False, with nothing written, if one is no sketch.
+fn write_sketches(states: &[AggregateState], column: &mut Vector) -> bool {
+    use super::hyperloglog::{M, PRECISION};
+    let known = |state: &AggregateState| match state {
+        AggregateState::Folding(folding) => folding.registers().is_some(),
+        AggregateState::Rows(rows) => rows.is_empty(),
+        _ => false,
+    };
+    let [precisions, lists] = column.struct_children_mut() else {
+        return false;
+    };
+    if precisions.physical_type() != PhysicalType::UInt8
+        || lists.physical_type() != PhysicalType::List
+        || !states.iter().all(known)
+    {
+        return false;
+    }
+    precisions.data_mut::<u8>()[..states.len()].fill(PRECISION as u8);
+    let start = lists.list_size();
+    lists.set_list_size(start + states.len() * M);
+    let registers = &mut lists.list_child_mut().data_mut::<u8>()[start..];
+    for (state, registers) in states.iter().zip(registers.as_chunks_mut::<M>().0) {
+        // (the empty sketch, that of no values, has zeros)
+        *registers = match state {
+            AggregateState::Folding(folding) => folding.registers().unwrap_or([0; M]),
+            _ => [0; M],
+        };
+    }
+    for (row, entry) in lists.data_mut::<ListEntry>()[..states.len()].iter_mut().enumerate() {
+        *entry = ListEntry::new((start + row * M) as u64, M as u64);
+    }
+    true
 }
 
 /// The aggregate of the states `combine_aggr` combines, when it adds them up as numbers on the way in
@@ -4458,7 +4556,7 @@ pub fn empty_state_value(ty: &LogicalType) -> Result<Value> {
 
 /// A state combined with itself `times` times, by doubling. States that keep their rows can't
 /// hold more than this many.
-const MAX_REPEATED_ROWS: u128 = 100_000_000;
+pub(super) const MAX_REPEATED_ROWS: u128 = 100_000_000;
 
 pub fn repeat_state(state: &Value, times: i128, ty: &LogicalType) -> Result<Value> {
     if times == 0 || state.is_null() {
@@ -4631,6 +4729,28 @@ fn complete_signature(name: &str, kind: AggregateKind, arguments: &[LogicalType]
             _ => return Ok(()),
         };
     Err(Error::new(ErrorKind::Binder, format!("Aggregate {name} {message}")))
+}
+
+/// The signature the states of the aggregate `name` have, bound with `arguments`: `min` and `max` of a type that compares
+/// by a key have the key's type as a second argument, and those by a second argument have the key's type for that.
+fn collated_signature(name: &str, mut arguments: Vec<LogicalType>) -> Result<Vec<LogicalType>> {
+    use crate::planner::collation::{CollationType, compares_by_second, min_max_key, push_collation};
+    use crate::planner::expression::BoundExpr;
+    let null = |ty: &LogicalType| BoundExpr::constant(Value::null(ty.clone()));
+    match arguments.as_mut_slice() {
+        [value] if matches!(name, "min" | "max") => {
+            if let Some(key) = min_max_key(&null(value), "")? {
+                arguments.push(key.return_type);
+            }
+        }
+        [_, key, ..] if compares_by_second(name) => {
+            *key = push_collation(null(key), key, "", CollationType::AllCollations)?
+                .0
+                .return_type;
+        }
+        _ => {}
+    }
+    Ok(arguments)
 }
 
 /// `to_aggregate_state(data, name, signature[, constant_parameters[, order_by]])`: `data` as a
@@ -4891,6 +5011,7 @@ pub fn bind_to_aggregate_state(
             .collect(),
         children => children.iter().map(|c| c.return_type.clone()).collect(),
     };
+    let bound_arguments = collated_signature(&bound.function.name, bound_arguments)?;
     let matches = bound_arguments.len() == argument_types.len()
         && bound_arguments
             .iter()
@@ -6107,7 +6228,7 @@ impl AggregateFunction {
         use super::holistic::Holistic as H;
         let kind = match self.kind {
             AggregateKind::List => {
-                let kept = self.export.is_none() && super::kept::KeptData::keeps(input.physical_type());
+                let kept = super::kept::KeptData::keeps(input.physical_type());
                 return Some(if kept { KeptForm::Listed } else { KeptForm::Values });
             }
             AggregateKind::Holistic(_) if self.kind.keeps_best_row() => return None,
@@ -6419,9 +6540,11 @@ impl AggregateFunction {
                 }
                 return Ok(());
             }
-            if states.iter().any(|state| matches!(state, AggregateState::Listed(_))) {
-                return write_lists(states, column);
-            }
+        }
+        if let StateList::States(states) = &mut *states
+            && states[range.clone()].iter().any(AggregateState::is_listed)
+        {
+            return write_lists(&mut states[range], column);
         }
         self.finalize_list_into(states, range, return_type, input, column)
     }
@@ -6429,22 +6552,52 @@ impl AggregateFunction {
 
 /// The lists `states` keep, which give them up, into `column`.
 fn write_lists(states: &mut [AggregateState], column: &mut Vector) -> Result<()> {
-    let total = states.iter().map(|state| match state {
-        AggregateState::Listed(kept) => kept.len(),
-        _ => 0,
-    });
-    let mut at = column.list_size();
-    column.set_list_size(at + total.sum::<usize>());
+    let mut at = reserve_lists(states, column);
     for (row, state) in states.iter_mut().enumerate() {
-        let AggregateState::Listed(kept) = std::mem::replace(state, AggregateState::List(None)) else {
-            column.set_null(row, true);
-            continue;
-        };
-        kept.write(column.list_child_mut(), at);
-        column.data_mut::<ListEntry>()[row] = ListEntry::new(at as u64, kept.len() as u64);
-        at += kept.len();
+        let state = std::mem::replace(state, AggregateState::List(None));
+        at = write_list(&state, column, row, at);
     }
     Ok(())
+}
+
+/// [`write_lists`] of states that keep them.
+fn copy_lists(states: &[AggregateState], column: &mut Vector) {
+    let mut at = reserve_lists(states, column);
+    for (row, state) in states.iter().enumerate() {
+        at = write_list(state, column, row, at);
+    }
+}
+
+/// Makes room in `column` for the values of `states`, and says where the first goes.
+fn reserve_lists(states: &[AggregateState], column: &mut Vector) -> usize {
+    let total = states.iter().map(|state| match state {
+        AggregateState::Listed(kept) => kept.len(),
+        AggregateState::Nested(values) => values.len(),
+        _ => 0,
+    });
+    let at = column.list_size();
+    column.set_list_size(at + total.sum::<usize>());
+    at
+}
+
+/// The list `state` keeps, or NULL, into row `row` of `column`, its values from `at` on; where the next one's go.
+fn write_list(state: &AggregateState, column: &mut Vector, row: usize, at: usize) -> usize {
+    let len = match state {
+        AggregateState::Listed(kept) => {
+            kept.write(column.list_child_mut(), at);
+            kept.len()
+        }
+        AggregateState::Nested(values) => {
+            values.write(column.list_child_mut(), at);
+            values.len()
+        }
+        _ => {
+            column.set_null(row, true);
+            return at;
+        }
+    };
+    column.data_mut::<ListEntry>()[row] = ListEntry::new(at as u64, len as u64);
+    at + len
 }
 
 /// What the arguments of an aggregate were bound to, `None` for those that are not constants.
@@ -6698,16 +6851,12 @@ fn add_folded_states(
         }
     };
     if kind == super::holistic::Holistic::ApproxCountDistinct {
-        let sketches = read_sketches(input, count)?;
-        for &(row, group) in rows {
-            if let Some(registers) = &sketches[row] {
-                folding(&mut states[group], &|state| {
-                    state.add_registers(registers);
-                    Ok(())
-                })?;
-            }
-        }
-        return Ok(());
+        return read_sketches(input, count, rows, |group, registers| {
+            folding(&mut states[group], &|state| {
+                state.add_registers(registers);
+                Ok(())
+            })
+        });
     }
     let layout = input.logical_type().state_layout();
     for &(row, group) in rows {
@@ -8140,6 +8289,11 @@ impl AggregateFunction {
         }
         let ty = input.logical_type();
         if ty.aggregate_state_info().is_some() {
+            if let Some(buffered) = BufferedStates::of(ty)? {
+                let rows: Vec<_> = rows.iter().map(|&(row, group)| (row, group, 1)).collect();
+                buffered.add(input, count, &rows, states)?;
+                return Ok(true);
+            }
             let Some(kind) = added_states(ty)? else {
                 return Ok(false);
             };
@@ -8167,6 +8321,25 @@ impl AggregateFunction {
         };
         if times.physical_type() != PhysicalType::Int64 {
             return Ok(false);
+        }
+        if let Some(buffered) = BufferedStates::of(values.logical_type())? {
+            let times = times.to_unified(count);
+            let repeats = times.data::<i64>();
+            let mut taken = Vec::with_capacity(rows.len());
+            for &(row, group) in rows {
+                if !input.validity().is_valid(row) || !times.is_valid(row) {
+                    continue;
+                }
+                let times = u64::try_from(repeats[times.sel.get(row)]).map_err(|_| {
+                    Error::new(
+                        ErrorKind::InvalidInput,
+                        "combine_aggr multiplicity must be non-negative",
+                    )
+                })?;
+                taken.push((row, group, times));
+            }
+            buffered.add(values, count, &taken, states)?;
+            return Ok(true);
         }
         let Some(kind) = added_states(values.logical_type())? else {
             return Ok(false);
@@ -8331,6 +8504,10 @@ impl AggregateFunction {
         {
             return user.finalize(states, column);
         }
+        if states.iter().any(AggregateState::is_listed) {
+            copy_lists(states, column);
+            return Ok(());
+        }
         if self.export.is_some() && return_type.is_aggregate_state() {
             if export_states_typed(self.kind, states, column)? {
                 return Ok(());
@@ -8346,13 +8523,16 @@ impl AggregateFunction {
             && let Some(kind) = added_states(return_type)?
         {
             // the states it added up, and the empty state of a group that had none
-            let combined: Vec<AggregateState> = states
-                .iter()
-                .map(|state| match state {
-                    AggregateState::Rows(_) => kind.initial_state(),
-                    state => state.clone(),
-                })
-                .collect();
+            let combined: std::borrow::Cow<[AggregateState]> =
+                if states.iter().any(|state| matches!(state, AggregateState::Rows(_))) {
+                    let filled = states.iter().map(|state| match state {
+                        AggregateState::Rows(_) => kind.initial_state(),
+                        state => state.clone(),
+                    });
+                    filled.collect()
+                } else {
+                    states.into()
+                };
             if export_states_typed(kind, &combined, column)? {
                 return Ok(());
             }
@@ -8379,6 +8559,11 @@ impl AggregateFunction {
         {
             return user.finalize_one(state, return_type);
         }
+        if state.is_listed() {
+            let mut list = Vector::new(return_type.clone(), 1);
+            copy_lists(std::slice::from_ref(state), &mut list);
+            return Ok(list.get_value(0));
+        }
         if self.export.is_some() {
             return write_state(self.kind, state, return_type);
         }
@@ -8386,6 +8571,9 @@ impl AggregateFunction {
         Ok(match (self.kind, state) {
             (Holistic(kind), AggregateState::Rows(rows)) => finish(kind, rows, return_type)?,
             (Holistic(kind), AggregateState::Best(best)) => finish(kind, std::slice::from_ref(&best.1), return_type)?,
+            (Holistic(super::holistic::Holistic::CombineAggr), AggregateState::Joined(joined)) => {
+                Value::new(return_type.clone(), ValueData::Bytes(joined.text().to_vec()))?
+            }
             // what `add_states` added up
             (Holistic(super::holistic::Holistic::CombineAggr), state) => {
                 write_state(state_function(return_type)?.kind, state, return_type)?
@@ -8400,11 +8588,6 @@ impl AggregateFunction {
             }
             (Holistic(_), AggregateState::Counted(counted)) => counted.finish(return_type)?,
             (Holistic(_), AggregateState::Folding(folding)) => folding.finish(return_type)?,
-            (_, AggregateState::Listed(kept)) => {
-                let mut list = Vector::new(return_type.clone(), 1);
-                write_lists(&mut [AggregateState::Listed(kept.clone())], &mut list)?;
-                list.get_value(0)
-            }
             (Holistic(kind), AggregateState::Exported(value)) => {
                 super::holistic_states::finalize(kind, value, return_type, &[])?
             }

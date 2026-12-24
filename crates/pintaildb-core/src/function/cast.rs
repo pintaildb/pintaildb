@@ -1783,6 +1783,7 @@ pub fn cast_vector(source: &Vector, result: &mut Vector, count: usize, mode: Cas
         *result = Vector::constant_null(to);
         return Ok(());
     }
+    super::aggregates::check_state_cast(&from, &to)?;
     if super::aggregates::is_sum_state_cast(&from, &to) {
         return super::aggregates::cast_sum_state(source, result, count, mode);
     }

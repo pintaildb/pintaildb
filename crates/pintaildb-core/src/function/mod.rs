@@ -8,6 +8,7 @@ pub mod binder;
 mod binning;
 mod bit_casts;
 mod bit_functions;
+mod buffered_states;
 pub mod cast;
 pub mod cast_rules;
 pub mod combine_types;

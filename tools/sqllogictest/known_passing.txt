@@ -4302,6 +4302,7 @@ test/sql/sql_export/basic_plan_shapes.test
 test/sql/sql_export/call_values.test
 test/sql/sql_export/catalog_invocations.test
 test/sql/sql_export/ci_reconstruction.test
+test/sql/sql_export/collated_aggregate_state.test
 test/sql/sql_export/collation_results.test
 test/sql/sql_export/composition_plan.test
 test/sql/sql_export/composition_q1.test
