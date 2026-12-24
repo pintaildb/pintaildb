@@ -1,7 +1,7 @@
 //! Windows with PARTITION BY whose rows are more than the memory limit has room for write them to files, and give what
 //! they give without a limit, to the last digit.
 
-use pintaildb::{Connection, Database};
+use pintaildb::{Connection, Database, StreamItem};
 
 fn rows(connection: &mut Connection, sql: &str) -> Vec<Vec<String>> {
     let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -76,7 +76,7 @@ const WINDOWS: [&str; 16] = [
     "sum(i) FILTER (WHERE o > 50) OVER (PARTITION BY l ORDER BY i)",
     "first_value(d) OVER (PARTITION BY v, z ORDER BY o, i), ntile(7) OVER (PARTITION BY v, z ORDER BY o, i)",
     "percent_rank() OVER (PARTITION BY i % 2 ORDER BY d), cume_dist() OVER (PARTITION BY i % 2 ORDER BY d)",
-    "sum(d) OVER (PARTITION BY 1 ORDER BY i)",
+    "sum(d) OVER (PARTITION BY i >= 0 ORDER BY i), lag(s) OVER (PARTITION BY i >= 0 ORDER BY i)",
     "max(s) OVER (PARTITION BY k ORDER BY i), row_number() OVER (PARTITION BY o ORDER BY i), sum(k) OVER (ORDER BY i)",
     "sum(k) OVER (PARTITION BY i // 100 ORDER BY i)",
 ];
@@ -138,7 +138,10 @@ fn files_go_away_with_the_query() {
         connection.query(&format!("SET threads = {threads}")).unwrap();
         let (mut most, mut stored, mut calls, mut count) = (0, 0, 0, 0);
         connection
-            .query_stream(&window("i % 1000", 3_000_000), |chunk| {
+            .query_stream(&window("i % 1000", 3_000_000), |item| {
+                let StreamItem::Chunk(chunk) = item else {
+                    return Ok(());
+                };
                 count += chunk.len();
                 calls += 1;
                 if calls % 50 == 1 {
@@ -180,4 +183,107 @@ fn files_go_away_with_the_query() {
     interrupt.join().unwrap();
     assert!(error.contains("Interrupt"), "{error}");
     assert_eq!((held(&mut other), spilling.files()), ((0, 0), 0), "an interrupt");
+}
+
+/// The same while the files are read back: rows that have left already, then an error in what they go to, or an interrupt.
+#[test]
+fn files_go_away_when_reading_them_ends_early() {
+    let spilling = Spilling::new("reading");
+    let mut connection = spilling.connect();
+    let mut other = spilling.connect();
+    connection.query("SET memory_limit = '30MB'").unwrap();
+    let window = "SELECT i, sum(i) OVER (PARTITION BY i % 1000 ORDER BY i) AS q FROM range(3000000) t(i)";
+    for threads in [1, 4] {
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        // the last row of a partition: it leaves after most of its file has
+        let wrong =
+            format!("SELECT sum(CAST(CASE WHEN i = 2999999 THEN 'x' ELSE '1' END AS INTEGER) + q) FROM ({window})");
+        let error = connection.query(&wrong).expect_err("not a number").to_string();
+        assert!(error.contains("Conversion Error"), "{error}");
+        assert_eq!(
+            (held(&mut other), spilling.files()),
+            ((0, 0), 0),
+            "{threads} threads, an error"
+        );
+
+        let handle = connection.interrupt_handle();
+        let mut files = 0;
+        let error = connection
+            .query_stream(window, |item| {
+                if !matches!(item, StreamItem::Chunk(_)) {
+                    return Ok(());
+                }
+                files = files.max(spilling.files());
+                handle.interrupt();
+                Ok(())
+            })
+            .expect_err("interrupted")
+            .to_string();
+        assert!(error.contains("Interrupt"), "{error}");
+        assert!(files > 0, "{threads} threads: the rows came from memory");
+        assert_eq!(
+            (held(&mut other), spilling.files()),
+            ((0, 0), 0),
+            "{threads} threads, an interrupt"
+        );
+    }
+}
+
+/// One partition with far more rows than the limit has room for: splitting its file does not help, so its rows are worked
+/// on in memory past the limit, as those of a window without PARTITION BY are. The query ends with the right rows.
+#[test]
+fn one_partition_past_the_limit_still_works() {
+    let spilling = Spilling::new("one");
+    let mut connection = spilling.connect();
+    let sql =
+        "SELECT count(*), sum(r * (i % 1000)), max(q) FROM (SELECT i, row_number() OVER w AS r, sum(i) OVER w AS q
+        FROM (SELECT i * 7919 % 1000003 AS i FROM range(1000003) r(i)) WINDOW w AS (PARTITION BY i >= 5 ORDER BY i))";
+    let expected = rows(&mut connection, sql);
+    connection.query("SET memory_limit = '20MB'").unwrap();
+    for threads in [1, 4] {
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        assert_eq!(rows(&mut connection, sql), expected, "{threads} threads");
+        assert_eq!(spilling.files(), 0);
+    }
+}
+
+/// With `temp_file_encryption`, no text of the rows is in the files.
+#[test]
+fn encrypted_files_give_the_rows_back() {
+    let spilling = Spilling::new("encrypted");
+    let mut connection = spilling.connect();
+    connection.query(TABLE).unwrap();
+    let sql = "SELECT i, s, row_number() OVER (PARTITION BY k ORDER BY o) FROM t";
+    let mut expected = rows(&mut connection, sql);
+    expected.sort();
+    connection.query("SET memory_limit = '8MB'").unwrap();
+    for encrypted in [false, true] {
+        connection
+            .query(&format!("SET temp_file_encryption = {encrypted}"))
+            .unwrap();
+        let (mut plain, mut files, mut answer) = (false, 0, Vec::new());
+        connection
+            .query_stream(sql, |item| {
+                let StreamItem::Chunk(chunk) = item else {
+                    return Ok(());
+                };
+                if files == 0 {
+                    for file in std::fs::read_dir(&spilling.directory).unwrap().flatten() {
+                        files += 1;
+                        let bytes = std::fs::read(file.path()).unwrap_or_default();
+                        plain |= bytes.windows(11).any(|text| text == b"a text that");
+                    }
+                }
+                for row in 0..chunk.len() {
+                    let value = |column: usize| format!("{:?}", chunk.column(column).get_value(row));
+                    answer.push((0..3).map(value).collect::<Vec<_>>());
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(files > 0);
+        assert_eq!(plain, !encrypted);
+        answer.sort();
+        assert!(answer == expected, "encrypted {encrypted}");
+    }
 }

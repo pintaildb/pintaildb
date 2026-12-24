@@ -30,7 +30,6 @@ pub struct RowSpill {
     /// of the rows, then of their place in the input
     types: Vec<LogicalType>,
     partitions: Vec<BoundExpr>,
-    tag: MemoryTag,
     level: u32,
     files: PartitionedSpill,
     sizes: Vec<PartSize>,
@@ -61,7 +60,6 @@ impl RowSpill {
         Self {
             types,
             partitions,
-            tag,
             level,
             files: PartitionedSpill::new(parts, tag),
             sizes: (0..parts).map(|_| PartSize::default()).collect(),
