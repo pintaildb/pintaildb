@@ -19,7 +19,7 @@ use pintaildb_common::types::{
     Interval, ListEntry, LogicalType, LogicalTypeId, NativeType, PhysicalType, StringT, bignum,
 };
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector, VectorType};
+use pintaildb_common::vector::{SelectionVector, UnifiedFormat, ValidityMask, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use std::cmp::Ordering::{Equal, Greater, Less};
 use std::fmt;
@@ -5229,6 +5229,101 @@ fn selected_sum<T: NativeType + Into<i64>>(data: &[T], sel: &SelectionVector, co
     }
 }
 
+/// [`selected_sum`] of the rows of `0..count` that are not NULL, and how many they are. A NULL adds nothing whatever is
+/// stored in its place, so that no branch depends on which rows are NULL.
+fn selected_sum_of_valid<T: NativeType + Into<i64>>(
+    data: &[T],
+    sel: &SelectionVector,
+    validity: &ValidityMask,
+    count: usize,
+) -> (i128, u64) {
+    let wide = || {
+        let mut rows = 0;
+        let sum = (0..count)
+            .map(|row| sel.get(row))
+            .filter(|&index| validity.is_valid(index))
+            .inspect(|_| rows += 1)
+            .map(|index| i128::from(Into::<i64>::into(data[index])))
+            .sum();
+        (sum, rows)
+    };
+    let (Some(entries), true) = (validity.entries(), count <= STANDARD_VECTOR_SIZE) else {
+        return wide();
+    };
+    let mut sums = [0i64; 8];
+    let mut bits = 0u64;
+    let mut rows = 0;
+    let mut add = |bank: usize, value: i64| {
+        bits |= (value ^ (value >> 63)) as u64;
+        sums[bank] = sums[bank].wrapping_add(value);
+    };
+    match (sel, sel.indices()) {
+        (SelectionVector::Identity, _) => {
+            for (values, &word) in data[..count].chunks(64).zip(entries) {
+                let word = word & (u64::MAX >> (64 - values.len()));
+                rows += u64::from(word.count_ones());
+                if word == 0 {
+                    continue;
+                }
+                let mut eight = values.chunks_exact(8);
+                if word == u64::MAX {
+                    for values in eight {
+                        for (bank, &value) in values.iter().enumerate() {
+                            add(bank, value.into());
+                        }
+                    }
+                    continue;
+                }
+                for (byte, values) in eight.by_ref().enumerate() {
+                    let valid = (word >> (byte * 8)) as u8;
+                    for (bank, &value) in values.iter().enumerate() {
+                        let value = value.into();
+                        add(bank, if valid & (1 << bank) != 0 { value } else { 0 });
+                    }
+                }
+                let done = values.len() / 8 * 8;
+                for (at, &value) in eight.remainder().iter().enumerate() {
+                    add(at, if word >> (done + at) & 1 != 0 { value.into() } else { 0 });
+                }
+            }
+        }
+        (_, Some(indices)) => {
+            for eight in indices[..count].chunks(8) {
+                for (bank, &index) in eight.iter().enumerate() {
+                    let valid = entries[index as usize / 64] >> (index % 64) & 1;
+                    rows += valid;
+                    // all bits set for a value, none for a NULL
+                    add(bank, data[index as usize].into() & (valid as i64).wrapping_neg());
+                }
+            }
+        }
+        (_, None) => return wide(),
+    }
+    if bits & SUM_OVERFLOW_MASK == 0 {
+        (sums.iter().map(|&sum| i128::from(sum)).sum(), rows)
+    } else {
+        wide()
+    }
+}
+
+/// `values` with `other` in place of the NULLs `validity` has among them, as far as there are values.
+fn nulls_replaced<T: Copy>(values: &[T], validity: &[u64], other: T) -> Vec<T> {
+    let mut replaced = vec![other; values.len()];
+    for ((out, values), &word) in replaced.chunks_mut(64).zip(values.chunks(64)).zip(validity) {
+        if word == u64::MAX {
+            out.copy_from_slice(values);
+        } else if word != 0 {
+            for (byte, (out, values)) in out.chunks_mut(8).zip(values.chunks(8)).enumerate() {
+                let valid = (word >> (byte * 8)) as u8;
+                for (at, (out, &value)) in out.iter_mut().zip(values).enumerate() {
+                    *out = if valid & (1 << at) != 0 { value } else { other };
+                }
+            }
+        }
+    }
+    replaced
+}
+
 /// Rows of a chunk with their groups: as (row, group) pairs, or ([`EachRow`]) the group of each row in turn.
 pub trait GroupedRows {
     fn len(&self) -> usize;
@@ -6944,8 +7039,8 @@ impl AggregateFunction {
             }
             (Count, Some(input), AggregateState::Count(n)) => {
                 let u = input.to_unified(count);
-                let valid = if u.validity.all_valid() {
-                    count
+                let valid = if u.validity.all_valid() || matches!(u.sel, SelectionVector::Identity) {
+                    u.validity.count_valid(count)
                 } else {
                     (0..count).filter(|&row| u.is_valid(row)).count()
                 };
@@ -6964,18 +7059,7 @@ impl AggregateFunction {
                         let data = u.data::<$t>();
                         let (added, rows) = match (&u.sel, u.validity.all_valid()) {
                             (sel, true) => (selected_sum(data, sel, count), count as u64),
-                            (sel, false) => {
-                                let mut added = 0i128;
-                                let mut rows = 0u64;
-                                for row in 0..count {
-                                    let index = sel.get(row);
-                                    if u.validity.is_valid(index) {
-                                        added += i128::from(data[index]);
-                                        rows += 1;
-                                    }
-                                }
-                                (added, rows)
-                            }
+                            (sel, false) => selected_sum_of_valid(data, sel, &u.validity, count),
                         };
                         // a sum of values of 64 bits or fewer can't overflow 128 bits within a chunk; the total can
                         *sum = sum
@@ -7203,18 +7287,21 @@ impl AggregateFunction {
                 return is_new(best).then(row).flatten();
             }
         }
-        let mut best: Option<(usize, T)> = None;
-        for row in 0..count {
-            let index = u.sel.get(row);
-            if !u.validity.is_valid(index) {
-                continue;
+        // a value of the rows in place of each NULL among them changes neither bound
+        let valid = |row: usize| Some(u.sel.get(row)).filter(|&index| u.validity.is_valid(index));
+        let first = data[(0..count).find_map(valid)?];
+        let best = match (&u.sel, u.validity.entries()) {
+            (SelectionVector::Identity, Some(entries)) => {
+                T::extreme(&nulls_replaced(&data[..count], entries, first), least)
             }
-            let value = data[index];
-            if best.is_none_or(|(_, have)| value.duck_cmp(&have) == want) {
-                best = Some((row, value));
-            }
-        }
-        best.filter(|&(_, value)| is_new(value)).map(|(row, _)| row)
+            (sel, _) => (0..count).fold(first, |best, row| {
+                let index = sel.get(row);
+                let value = if u.validity.is_valid(index) { data[index] } else { first };
+                if value.duck_cmp(&best) == want { value } else { best }
+            }),
+        };
+        let row = || (0..count).position(|row| valid(row).is_some_and(|index| data[index].duck_eq(&best)));
+        is_new(best).then(row).flatten()
     }
 
     /// The value of a `min`/`max` state of values of type `ty`, stored as `T`; `None` before its first.
@@ -8980,6 +9067,32 @@ mod tests {
     /// `min` and `max` without groups take whole vectors, chunk after chunk: flat ones, those a filter picked rows of,
     /// with NULLs and without, as their rows one by one are taken by their keys.
     #[test]
+    fn sums_leave_out_what_is_stored_for_nulls() {
+        for (values, nulls) in [(40, 3), (300, 1000), (2048, 7), (2048, 2), (2047, 1), (3000, 5)] {
+            // small values, and ones of which a few pass 64 bits; the NULLs hold the largest of all
+            for scale in [1, i64::MAX / 3] {
+                let mut validity = ValidityMask::new(values);
+                let data: Vec<i64> = (0..values)
+                    .map(|row| {
+                        if row % nulls == 0 || (row / 100) % 4 == 1 {
+                            validity.set_invalid(row);
+                            return i64::MAX;
+                        }
+                        (row as i64 % 7 - 2) / 2 * scale
+                    })
+                    .collect();
+                let some = SelectionVector::from_vec((0..values as u32).filter(|row| row % 5 != 1).collect());
+                let kept = (0..values).filter(|row| row % 5 != 1).count();
+                for (sel, count) in [(SelectionVector::Identity, values), (some, kept)] {
+                    let valid = || (0..count).map(|row| sel.get(row)).filter(|&at| validity.is_valid(at));
+                    let expected = (valid().map(|at| i128::from(data[at])).sum(), valid().count() as u64);
+                    assert_eq!(selected_sum_of_valid(&data, &sel, &validity, count), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn extremes_of_whole_vectors_are_those_by_keys() {
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
         let mut random = move || {
@@ -9015,12 +9128,15 @@ mod tests {
                 let mut whole = kind.initial_state();
                 let mut by_keys = [kind.initial_state()];
                 for chunk in 0..60 {
-                    let mut count = 1 + (random() % 90) as usize;
+                    let mut count = 1 + (random() % 300) as usize;
                     let mut input = Vector::new(ty.clone(), count);
                     for row in 0..count {
                         let pick = random();
-                        // chunks without NULLs, with some, and of NULLs only
-                        if (chunk % 3 == 1 && pick.is_multiple_of(5)) || chunk == 20 {
+                        // chunks without NULLs, with some spread or in blocks, and of NULLs only
+                        if (chunk % 3 == 1 && pick.is_multiple_of(5))
+                            || (chunk % 3 == 2 && row / 70 % 2 == 1)
+                            || chunk == 20
+                        {
                             input.set_null(row, true);
                         } else {
                             input.set_value(row, &value(pick / 5)).expect("a value of the type");

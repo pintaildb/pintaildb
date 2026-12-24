@@ -117,6 +117,8 @@
   ([#75](https://github.com/pintaildb/pintaildb/pull/75)).
 - `sum` and `avg` of whole numbers and small DECIMALs without GROUP BY are faster behind a filter on a table in a database
   file ([#79](https://github.com/pintaildb/pintaildb/pull/79)).
+- `sum`, `avg`, `min`, `max` and `count` of columns with NULLs are faster without GROUP BY, above all on tables in a database
+  file.
 
 ## 0.2.1
 

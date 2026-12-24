@@ -29,7 +29,9 @@ fn the_same_as_in_memory() {
                  CASE WHEN i % 11 = 0 THEN NULL ELSE i * 37 % 1000 END::SMALLINT AS n, (i // 700 % 5)::TINYINT AS w, \
                  (i % 32768)::INTEGER AS m, ((i % 3 - 1) * 9000000000000000000 + i)::BIGINT AS g, \
                  ((i * 37 % 2001 - 1000) / 100)::DECIMAL(9,2) AS e, \
-                 CASE WHEN i * 7919 % 1000 >= 990 OR i * 37 % 1000 >= 990 THEN 'none' ELSE i::VARCHAR END AS z \
+                 CASE WHEN i * 7919 % 1000 >= 990 OR i * 37 % 1000 >= 990 THEN 'none' ELSE i::VARCHAR END AS z, \
+                 CASE WHEN i % 1000 <> 1 THEN i * 37 % 100000 END::INTEGER AS few, \
+                 CASE WHEN i // 500 % 7 <> 0 THEN i * 37 % 100000 - 50000 END::BIGINT AS blocks \
              FROM range(150000) r(i)",
         )
         .unwrap();
@@ -100,6 +102,9 @@ fn the_same_as_in_memory() {
         // columns that only sums read, that others read too, and sums past 64 bits
         "sum(a), avg(a), avg(b), sum(e), avg(e), sum(n), avg(n)",
         "sum(a), max(a), sum(b) FILTER (WHERE a > 500), sum(DISTINCT m)",
+        // NULLs spread and in blocks
+        "sum(few), avg(few), sum(blocks), avg(blocks), count(few), count(blocks)",
+        "min(few), max(few), min(blocks), max(blocks), min(n), max(n), min(c), max(c), sum(n)",
         "sum(g), avg(g), sum(-a), sum(CASE WHEN a > 9 THEN b END)",
         "sum(a), count(a), sum(b), sum(a + b), sum(m), sum(m) FILTER (WHERE m > 9), sum(e), sum(e * 2)",
     ];
