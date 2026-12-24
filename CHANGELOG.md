@@ -19,6 +19,8 @@
 
 ### Fixes
 
+- `ORDER BY` of more rows than fit in memory stays near `memory_limit`, where it could take three times the limit
+  ([#60](https://github.com/pintaildb/pintaildb/pull/60)).
 - `finalize(avg(x) EXPORT_STATE)` of times before 1970 gives what `avg(x)` gives. Before, it could be a microsecond less
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - `median`, the quantiles, `mad`, `string_agg`, `list` and aggregates with ORDER BY keep to `memory_limit`, where they
@@ -35,6 +37,9 @@
 - `COPY` of a Parquet file into a table that has rows already, on eight threads with a `memory_limit` of 200 MB, no longer fails
   with "Out of Memory Error: failed to allocate data of size 960.0 KiB"
   ([#58](https://github.com/pintaildb/pintaildb/pull/58)).
+- A query on several threads no longer ends with an out-of-memory error while tables in memory could still give room, because
+  another thread took the room that was just made for it
+  ([#63](https://github.com/pintaildb/pintaildb/pull/63)).
 
 ### Performance
 
@@ -56,6 +61,12 @@
 - Filters with OR are faster, above all when their parts compare columns of numbers with constants, such as
   `x = 5 OR y = 7` or `(a > 10 AND b < 5) OR c IN (1, 2)`
   ([#57](https://github.com/pintaildb/pintaildb/pull/57)).
+- `median`, the quantiles, `mad`, `bool_and`, `bool_or`, `bit_and`, `bit_or`, `bit_xor` and `approx_count_distinct` read
+  their rows on all threads, not one, without GROUP BY or when the groups have a small known range. Of `-0.0` and `0.0`,
+  which are equal, a quantile now always takes `-0.0` first
+  ([#63](https://github.com/pintaildb/pintaildb/pull/63)).
+- `CREATE TABLE AS` and `COPY` of a Parquet file on eight threads take another fifth less time: each thread copies the rows it
+  reads ([#62](https://github.com/pintaildb/pintaildb/pull/62)).
 - Filters with several parts joined by AND are faster on tables in memory, above all when their parts compare columns of numbers with
   constants, such as `a < 500 AND b >= 10`
   ([#67](https://github.com/pintaildb/pintaildb/pull/67)).
