@@ -1166,7 +1166,10 @@ fn physical_of(
                     PhysicalAggregate::new(types, groups, aggregates, &grouping_sets, &grouping_functions, children);
                 match perfect_hash {
                     Some(ranges) if ranges.perfect => aggregate.perfect_hash = Some(ranges.groups),
-                    Some(ranges) => aggregate.dense = Some(ranges.groups),
+                    Some(ranges) => {
+                        aggregate.dense = Some(ranges.groups);
+                        aggregate.most_rows = ranges.most_rows;
+                    }
                     None => {}
                 }
                 aggregate.partitioned = partitioned;

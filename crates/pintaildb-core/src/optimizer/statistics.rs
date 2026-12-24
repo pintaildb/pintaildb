@@ -3826,10 +3826,11 @@ impl StatisticsPropagator {
                     && grouping_functions.is_empty()
                     && !groups.is_empty()
                     && !aggregates.iter().any(|a| a.distinct);
+                let most_rows = self.max_rows(&op.children[0]);
                 *perfect_hash = can
                     .then(|| self.perfect_hash_groups(groups))
                     .flatten()
-                    .and_then(|ranges| GroupRanges::new(ranges, self.perfect_ht_threshold));
+                    .and_then(|ranges| GroupRanges::new(ranges, self.perfect_ht_threshold, most_rows));
                 // the result has no more rows than the input (its maximum, not its estimate)
                 *domain_cap = (!self.filter_simplification)
                     .then(|| self.group_domain_bound(groups))

@@ -238,8 +238,9 @@ pub struct TwoPhase {
 /// aggregates C++ marks `NOT_ORDER_DEPENDENT` (as `optimizer/remove_redundant_order.rs` lists them) those whose state
 /// is small, `approx_count_distinct` (its sketches merge exactly) and a `sum` or `avg` of integers or decimals, over
 /// arguments and a filter that give the same in any order, of types without an alias (a JSON `min` keeps its state as
-/// VARCHAR). Sums and averages of floating point values differ in their last digits, `first`, `string_agg`, `list` and
-/// the sampling quantiles in what they give, and the exact quantiles keep every row; those run in one phase.
+/// VARCHAR). Sums and averages of floating point values would be rounded in each state and differ in their last digits,
+/// `first`, `string_agg`, `list` and the sampling quantiles in what they give, and the exact quantiles keep every row;
+/// those run in one phase.
 fn order_independent(aggregate: &BoundAggregate) -> bool {
     let volatile = aggregate
         .children

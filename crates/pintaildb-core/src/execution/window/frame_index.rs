@@ -191,6 +191,11 @@ pub trait Fold: Sync {
     /// Adds the row at `position`, if it counts.
     fn add(&self, state: &mut Self::State, position: usize);
     fn combine(&self, state: &mut Self::State, other: &Self::State);
+    /// [`Self::add`] of each of the `positions`.
+    #[inline]
+    fn add_range(&self, state: &mut Self::State, positions: Range<usize>) {
+        positions.for_each(|position| self.add(state, position));
+    }
 }
 
 /// `WindowSegmentTree`: the folds of each 16 rows, of each 16 of those, and so on. Its nodes, and the order in which
@@ -220,7 +225,7 @@ impl<F: Fold> SegmentTree<F> {
                     let mut state = fold.empty();
                     let group = begin..(begin + FANOUT).min(range.end);
                     match below {
-                        None => group.for_each(|position| fold.add(&mut state, position)),
+                        None => fold.add_range(&mut state, group),
                         Some(below) => below[group].iter().for_each(|node| fold.combine(&mut state, node)),
                     }
                     level.push(state);
@@ -239,9 +244,7 @@ impl<F: Fold> SegmentTree<F> {
     }
 
     fn rows(&self, state: &mut F::State, begin: usize, end: usize) {
-        for position in begin..end {
-            self.fold.add(state, position);
-        }
+        self.fold.add_range(state, begin..end);
     }
 
     /// Nodes `begin..end` of `level`, which is at least 1: level 0 are the rows.

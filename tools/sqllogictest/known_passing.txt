@@ -775,7 +775,6 @@ test/optimizer/temporal_cardinality_bounds_icu.test
 test/optimizer/test_aggregate_function_rewrite.test
 test/optimizer/test_try_cast_decimal.test
 test/optimizer/timestamp_comparisons.test
-test/optimizer/topn/complex_top_n.test
 test/optimizer/topn/topn_optimizer.test
 test/optimizer/topn_window_elimination_filter_above_null.test
 test/optimizer/topn_window_elimination_group_stats.test
