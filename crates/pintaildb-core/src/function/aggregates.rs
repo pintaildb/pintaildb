@@ -9275,8 +9275,7 @@ mod tests {
         }
     }
 
-    /// `min` and `max` without groups take whole vectors, chunk after chunk: flat ones, those a filter picked rows of,
-    /// with NULLs and without, as their rows one by one are taken by their keys.
+    /// A sum of a vector with NULLs is that of a plain loop over the others, also where it passes 64 bits.
     #[test]
     fn sums_leave_out_what_is_stored_for_nulls() {
         for (values, nulls) in [(40, 3), (300, 1000), (2048, 7), (2048, 2), (2047, 1), (3000, 5)] {
@@ -9303,6 +9302,8 @@ mod tests {
         }
     }
 
+    /// `min` and `max` without groups take whole vectors, chunk after chunk: flat ones, those a filter picked rows of,
+    /// with NULLs and without, as their rows one by one are taken by their keys.
     #[test]
     fn extremes_of_whole_vectors_are_those_by_keys() {
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;

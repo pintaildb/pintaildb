@@ -31,7 +31,9 @@ fn the_same_as_in_memory() {
                  ((i * 37 % 2001 - 1000) / 100)::DECIMAL(9,2) AS e, \
                  CASE WHEN i * 7919 % 1000 >= 990 OR i * 37 % 1000 >= 990 THEN 'none' ELSE i::VARCHAR END AS z, \
                  CASE WHEN i % 1000 <> 1 THEN i * 37 % 100000 END::INTEGER AS few, \
-                 CASE WHEN i // 500 % 7 <> 0 THEN i * 37 % 100000 - 50000 END::BIGINT AS blocks \
+                 CASE WHEN i // 500 % 7 <> 0 THEN i * 37 % 100000 - 50000 END::BIGINT AS blocks, \
+                 sqrt(i) AS r, CASE WHEN i % 7 <> 0 THEN sin(i) * i END AS q, \
+                 CASE WHEN i // 500 % 7 <> 0 THEN cos(i) END::FLOAT AS f \
              FROM range(150000) r(i)",
         )
         .unwrap();
@@ -43,6 +45,11 @@ fn the_same_as_in_memory() {
         .unwrap();
     connection.query("CREATE TABLE stored.t AS FROM t").unwrap();
     connection.query("CHECKPOINT stored").unwrap();
+    let codecs = "SELECT string_agg(DISTINCT column_name || ' ' || compression, ', ' ORDER BY column_name || ' ' || compression) \
+                  FROM pragma_storage_info('stored.t') \
+                  WHERE column_name IN ('f', 'q', 'r') AND segment_type <> 'VALIDITY'";
+    let codecs = connection.query(codecs).unwrap().value(0, 0).try_to_string().unwrap();
+    assert_eq!(codecs, "f ALPRD, q ALPRD, r ALPRD");
 
     let filters = [
         "a < 990",
@@ -74,6 +81,10 @@ fn the_same_as_in_memory() {
         "n < 990 AND w >= 0 AND b < 900 AND c < 90",
         "a < 990 AND n < 990 AND b < 0",
         "n >= 0",
+        // floats of many digits: most of them left, few, and with NULLs
+        "r > 2.5 AND a < 990",
+        "r BETWEEN 100 AND 101",
+        "q > 0 AND f < 0.5 AND a < 990",
         // one row in 8 of the 16 vectors read at once, or of the 12 at the first row group's end, one fewer, one more
         "m < 4095 AND a < 990 AND b < 990",
         "m < 4096 AND a < 990 AND b < 990",
@@ -105,6 +116,8 @@ fn the_same_as_in_memory() {
         // NULLs spread and in blocks
         "sum(few), avg(few), sum(blocks), avg(blocks), count(few), count(blocks)",
         "min(few), max(few), min(blocks), max(blocks), min(n), max(n), min(c), max(c), sum(n)",
+        // floats of many digits
+        "sum(r), avg(q), max(r), min(q), max(q), count(q), sum(f), max(f), count(f)",
         "sum(g), avg(g), sum(-a), sum(CASE WHEN a > 9 THEN b END)",
         "sum(a), count(a), sum(b), sum(a + b), sum(m), sum(m) FILTER (WHERE m > 9), sum(e), sum(e * 2)",
     ];
