@@ -82,9 +82,9 @@ fn results_are_those_of_the_baseline() {
             &["20000,20000,77922,20000,20000,-13.683926,-13312.9195,5956368.6"],
         ),
         (
-            "SELECT corr(y, x), regr_count(y, x), favg(y), product(y), skewness(x) FROM t WHERE x IS \
+            "SELECT corr(y, x), regr_count(y, x), favg(y), product(1 + y / 1e6), skewness(x) FROM t WHERE x IS \
              NULL",
-            &["NULL,0,65.53637637637638,nan,NULL"],
+            &["NULL,0,65.53637637637638,2.342183758251279,NULL"],
         ),
         (
             "SELECT few, bit_xor(DISTINCT n % 1000), bit_and(DISTINCT i % 64 + 64), bool_or(DISTINCT n \
