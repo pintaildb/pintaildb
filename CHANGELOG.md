@@ -30,8 +30,8 @@
   error: such a state could be saved but not read again ([#85](https://github.com/pintaildb/pintaildb/pull/85)).
 - `EXPORT_STATE` of `min` and `max` over texts with a collation, VARIANT, BIT and TIMETZ is a STRUCT now, of the value and the key
   it compares by. States of these that earlier versions saved can still be read, but combining them with new ones is an error.
-  Compute saved states again if they are of `min` or `max` over a text with a collation, or of `arg_min` or `arg_max` by one:
-  they can hold the wrong value. Those of `arg_min` and `arg_max` still combine with new ones, without an error, and the result
+  Compute saved states again if they are of `min` or `max` over a text with a collation, of `arg_min` or `arg_max` by one, or
+  of an aggregate with ORDER BY one: they can hold the wrong value. Those of `arg_min` and `arg_max` still combine with new ones, without an error, and the result
   can then be wrong too
   ([#92](https://github.com/pintaildb/pintaildb/pull/92)).
 
