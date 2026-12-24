@@ -9,6 +9,8 @@
 //!
 //! Many rows are worked on by all threads: ranges of rows for the keys and the arguments, the sort, and then parts of
 //! whole partitions ([`Part`]), each with results of its own; all of them work on a partition with most of the rows.
+//! Rows with PARTITION BY that are more than the memory limit has room for go to files by a hash of their partition
+//! ([`super::row_spill`]), and the rows of a file are worked on by themselves as those of the others wait ([`Spilled`]).
 //! Rows that arrive in their order are not sorted ([`in_order`]). The rows leave in the same order as on one thread.
 
 mod columns;
@@ -22,6 +24,8 @@ mod packed;
 use super::expression_executor::{evaluate_scalar, execute};
 use super::ordered_rows::OrderedRows;
 use super::physical::{LocalSinkState, PhysicalOperator, SharedSourceState, SourceState, parallel_expression};
+use super::row_spill::SpilledRows;
+use super::temporary::Buffered;
 use super::{temporary, workers};
 use crate::function::aggregates::{AggregateKind, AggregateState, ordered_as_stored, value_key_buffer};
 use crate::planner::expression::{BoundExpr, BoundExprKind, BoundWindow, WindowFunction};
@@ -50,6 +54,40 @@ pub struct PhysicalWindow {
     naive: bool,
     rows: OrderedRows,
     output: Mutex<Option<Arc<Output>>>,
+    /// in place of `output`, the rows that are in files
+    spilled: Mutex<Option<Arc<Spilled>>>,
+}
+
+/// The rows of a window operator that went to files, each with all rows of its partitions.
+#[derive(Debug)]
+struct Spilled {
+    files: Vec<Mutex<Option<SpilledRows>>>,
+    /// what the rows that are worked on at once may take in memory, with that work, and the threads that share it
+    room: usize,
+    threads: usize,
+}
+
+/// The rows of a file with their results, and what they take of the memory limit until they have left.
+struct Evaluated {
+    output: Output,
+    _memory: Buffered,
+}
+
+/// The rows of a window operator for threads.
+enum Rows {
+    InMemory(Arc<Output>),
+    Spilled(Arc<Spilled>),
+}
+
+/// Where one thread that reads all rows of a window operator is.
+#[derive(Default)]
+struct WindowScan {
+    /// the next vector of the rows in memory, or of those of a file
+    batch: usize,
+    /// the next file, and what is left of the last one where that was split
+    file: usize,
+    pending: Vec<SpilledRows>,
+    current: Option<Evaluated>,
 }
 
 /// The rows of a window operator, which leave it a vector at a time in the order of one of its windows.
@@ -157,6 +195,9 @@ const PARALLEL_ROWS: usize = 1 << 14;
 /// The rows a part has at least, where there are several.
 const PART_ROWS: usize = 1 << 12;
 
+/// What the rows of a file may take with the work on them, however little memory there is: less is not worth the files.
+const MIN_ROOM: usize = 1 << 20;
+
 /// Vectors of output that a thread takes at a time.
 const OUTPUT_MORSEL: usize = 8;
 
@@ -215,14 +256,188 @@ fn key_ranks(keys: &SortKeys, threads: usize) -> Result<Vec<u32>> {
 impl PhysicalWindow {
     pub fn new(types: Vec<LogicalType>, windows: Vec<BoundWindow>, children: Vec<Box<dyn PhysicalOperator>>) -> Self {
         let input = types[..types.len() - windows.len()].to_vec();
+        // the windows of an operator have the same partitions ([`plan`]); threads work on the files
+        let partitions = &windows[0].partitions;
+        let can_spill = !partitions.is_empty() && windows.iter().all(parallel_window);
+        let partitions = can_spill.then(|| partitions.clone());
         Self {
-            rows: OrderedRows::for_work(input, MemoryTag::Window, work_bytes(&windows)),
+            rows: OrderedRows::for_work(input, MemoryTag::Window, work_bytes(&windows), partitions),
             output: Mutex::new(None),
+            spilled: Mutex::new(None),
             types,
             windows,
             children,
             naive: NAIVE.get(),
         }
+    }
+
+    /// The results of the windows for `chunks`, of `count` rows, on up to `threads` threads.
+    fn evaluate(&self, chunks: Arc<Vec<DataChunk>>, count: usize, threads: usize) -> Result<Output> {
+        let allowed = if self.windows.iter().all(parallel_window) {
+            threads
+        } else {
+            1
+        };
+        let threads = if count >= PARALLEL_ROWS { allowed } else { 1 };
+        // windows over the same partitions and orders share their sort
+        let mut sorts: HashMap<String, Arc<Sorted>> = HashMap::new();
+        let mut results = Vec::with_capacity(self.windows.len());
+        // `PhysicalWindow::order_idx`: the rows leave in the order of the window with the most orders
+        let mut most_orders = 0;
+        for (at, window) in self.windows.iter().enumerate() {
+            if window.orders.len() > self.windows[most_orders].orders.len() {
+                most_orders = at;
+            }
+        }
+        let mut first_order = None;
+        // the frames of RANGE with an offset are searched for in the sort keys
+        let searches_keys = self.windows.iter().any(|window| {
+            let by_range = |boundary| {
+                matches!(
+                    boundary,
+                    WindowBoundary::ExprPrecedingRange | WindowBoundary::ExprFollowingRange
+                )
+            };
+            by_range(window.start) || by_range(window.end)
+        });
+        for (at, window) in self.windows.iter().enumerate() {
+            let key = format!("{:?}{:?}", window.partitions, window.orders);
+            let sorted = match sorts.get(&key) {
+                Some(sorted) => sorted.clone(),
+                None => {
+                    // without sort keys, where nothing is searched for in them
+                    let without_keys = if searches_keys {
+                        None
+                    } else {
+                        match in_order::sorted(window, &chunks, count, threads)? {
+                            None => packed::sorted(window, &chunks, count, threads)?,
+                            sorted => sorted,
+                        }
+                    };
+                    let sorted = match without_keys {
+                        Some(sorted) => sorted,
+                        None => Sorted::new(window, &chunks, count, threads)?,
+                    };
+                    let sorted = Arc::new(sorted);
+                    sorts.insert(key, sorted.clone());
+                    sorted
+                }
+            };
+            crate::execution::interrupt::check()?;
+            let inputs = Inputs::new(window, &chunks, count, threads)?;
+            // a part with more rows than a thread's share has one partition, or few: the threads work on it together,
+            // and on the others each on its own
+            let together = |part: &Part| threads > 1 && part.range.len() >= PARALLEL_ROWS.max(count / threads);
+            let evaluate = |part: &Part, share: usize| {
+                let mut evaluation = Evaluation::new(window, &sorted, part, &inputs, share)?;
+                if threads == 1 {
+                    evaluation.allowed = allowed;
+                }
+                evaluation.run(self.naive)
+            };
+            let mut parts = workers::parts(threads, sorted.parts.len(), |part| {
+                let part = &sorted.parts[part];
+                if together(part) {
+                    return Ok(Vec::new());
+                }
+                evaluate(part, 1)
+            })?;
+            for (part, pieces) in sorted.parts.iter().zip(&mut parts) {
+                if together(part) {
+                    *pieces = evaluate(part, threads)?;
+                }
+            }
+            let parts: Pieces = parts.into_iter().flatten().collect();
+            results.push((sorted.clone(), parts));
+            if at == most_orders {
+                first_order = Some(sorted);
+            }
+        }
+        let first_order = first_order.expect("a window operator has windows");
+        // the columns of the input, then the results
+        let width = self.types.len() - self.windows.len();
+        let starts_of = |chunks: &[DataChunk]| {
+            let mut starts = Vec::with_capacity(chunks.len());
+            let mut first = 0;
+            for chunk in chunks {
+                starts.push(first);
+                first += chunk.len();
+            }
+            starts
+        };
+        let has_empty = chunks.iter().any(|chunk| chunk.is_empty());
+        let input = if first_order.in_order && !has_empty {
+            Input::Chunks(chunks.clone(), starts_of(&chunks))
+        } else if first_order.backwards && !has_empty {
+            let chunks: Vec<DataChunk> = chunks.iter().rev().cloned().collect();
+            let starts = starts_of(&chunks);
+            Input::Backwards(chunks, starts)
+        } else {
+            let columns = self.types[..width].iter().enumerate().map(|(column, ty)| {
+                let pieces = chunks
+                    .iter()
+                    .map(|chunk| (chunk.column(column).clone(), chunk.len()))
+                    .collect();
+                joined(ty, pieces, count, threads)
+            });
+            Input::Columns(columns.collect::<Result<_>>()?)
+        };
+        let evaluated = (results.iter_mut().zip(&self.windows))
+            .map(|((_, pieces), window)| joined(&window.return_type, std::mem::take(pieces), count, threads))
+            .collect::<Result<Vec<Vector>>>()?;
+        let results = evaluated
+            .into_iter()
+            .zip(results)
+            .map(|(result, (sorted, _))| {
+                let positions = (!Arc::ptr_eq(&sorted, &first_order)).then(|| {
+                    let mut positions = vec![0u32; count];
+                    for (position, &row) in sorted.rows.iter().enumerate() {
+                        positions[row] = position as u32;
+                    }
+                    positions
+                });
+                (result, positions)
+            })
+            .collect();
+        // the columns of the output keep the strings they share with the chunks
+        Ok(Output {
+            order: first_order,
+            input,
+            results,
+        })
+    }
+
+    /// The results of the next of the files in `pending` whose rows take no more than `room`, with the work on them. Files
+    /// with more are split first, unless that does not help: those of one large partition are worked on by all threads.
+    fn evaluate_next(&self, pending: &mut Vec<SpilledRows>, room: usize, threads: usize) -> Result<Option<Evaluated>> {
+        while let Some(file) = pending.pop() {
+            crate::execution::interrupt::check()?;
+            let count = file.len();
+            let bytes = 2 * file.bytes() + count * work_bytes(&self.windows);
+            if bytes > room && file.can_split() {
+                let input = &self.types[..self.types.len() - self.windows.len()];
+                let mut parts = file.split(input, &self.windows[0].partitions, MemoryTag::Window)?;
+                // popped from the back: the first part goes first
+                parts.reverse();
+                pending.extend(parts);
+                continue;
+            }
+            let threads = if bytes > room {
+                temporary::current().threads().max(1)
+            } else {
+                threads
+            };
+            let kept = file.bytes() + count * output_bytes(&self.windows);
+            let memory = Buffered::new(MemoryTag::Window);
+            memory.add(bytes);
+            let output = self.evaluate(Arc::new(file.read()?), count, threads)?;
+            memory.set(kept);
+            return Ok(Some(Evaluated {
+                output,
+                _memory: memory,
+            }));
+        }
+        Ok(None)
     }
 }
 
@@ -419,149 +634,26 @@ impl PhysicalOperator for PhysicalWindow {
         self.rows.sink_on_thread(local, batch, chunk)
     }
     fn combine_local(&self, local: LocalSinkState) -> Result<()> {
-        self.rows.end_thread(local);
-        Ok(())
+        self.rows.end_thread(local)
     }
     fn finalize(&self) -> Result<()> {
-        self.rows.finish();
+        let threads = temporary::current().threads().max(1);
+        if let Some(files) = self.rows.finish()? {
+            // the rest is for the operators that the rows go to
+            let room = temporary::current().limit() / 2;
+            *self.spilled.lock() = Some(Arc::new(Spilled {
+                files: files.into_iter().map(|file| Mutex::new(Some(file))).collect(),
+                room,
+                threads,
+            }));
+            return Ok(());
+        }
         let chunks = self.rows.chunks();
         let count = chunks.iter().map(DataChunk::len).sum();
         if count == 0 {
             return Ok(());
         }
-        let allowed = if self.windows.iter().all(parallel_window) {
-            temporary::current().threads()
-        } else {
-            1
-        };
-        let threads = if count >= PARALLEL_ROWS { allowed } else { 1 };
-        // windows over the same partitions and orders share their sort
-        let mut sorts: HashMap<String, Arc<Sorted>> = HashMap::new();
-        let mut results = Vec::with_capacity(self.windows.len());
-        // `PhysicalWindow::order_idx`: the rows leave in the order of the window with the most orders
-        let mut most_orders = 0;
-        for (at, window) in self.windows.iter().enumerate() {
-            if window.orders.len() > self.windows[most_orders].orders.len() {
-                most_orders = at;
-            }
-        }
-        let mut first_order = None;
-        // the frames of RANGE with an offset are searched for in the sort keys
-        let searches_keys = self.windows.iter().any(|window| {
-            let by_range = |boundary| {
-                matches!(
-                    boundary,
-                    WindowBoundary::ExprPrecedingRange | WindowBoundary::ExprFollowingRange
-                )
-            };
-            by_range(window.start) || by_range(window.end)
-        });
-        for (at, window) in self.windows.iter().enumerate() {
-            let key = format!("{:?}{:?}", window.partitions, window.orders);
-            let sorted = match sorts.get(&key) {
-                Some(sorted) => sorted.clone(),
-                None => {
-                    // without sort keys, where nothing is searched for in them
-                    let without_keys = if searches_keys {
-                        None
-                    } else {
-                        match in_order::sorted(window, &chunks, count, threads)? {
-                            None => packed::sorted(window, &chunks, count, threads)?,
-                            sorted => sorted,
-                        }
-                    };
-                    let sorted = match without_keys {
-                        Some(sorted) => sorted,
-                        None => Sorted::new(window, &chunks, count, threads)?,
-                    };
-                    let sorted = Arc::new(sorted);
-                    sorts.insert(key, sorted.clone());
-                    sorted
-                }
-            };
-            crate::execution::interrupt::check()?;
-            let inputs = Inputs::new(window, &chunks, count, threads)?;
-            // a part with more rows than a thread's share has one partition, or few: the threads work on it together,
-            // and on the others each on its own
-            let together = |part: &Part| threads > 1 && part.range.len() >= PARALLEL_ROWS.max(count / threads);
-            let evaluate = |part: &Part, share: usize| {
-                let mut evaluation = Evaluation::new(window, &sorted, part, &inputs, share)?;
-                if threads == 1 {
-                    evaluation.allowed = allowed;
-                }
-                evaluation.run(self.naive)
-            };
-            let mut parts = workers::parts(threads, sorted.parts.len(), |part| {
-                let part = &sorted.parts[part];
-                if together(part) {
-                    return Ok(Vec::new());
-                }
-                evaluate(part, 1)
-            })?;
-            for (part, pieces) in sorted.parts.iter().zip(&mut parts) {
-                if together(part) {
-                    *pieces = evaluate(part, threads)?;
-                }
-            }
-            let parts: Pieces = parts.into_iter().flatten().collect();
-            results.push((sorted.clone(), parts));
-            if at == most_orders {
-                first_order = Some(sorted);
-            }
-        }
-        let first_order = first_order.expect("a window operator has windows");
-        // the columns of the input, then the results
-        let width = self.types.len() - self.windows.len();
-        let starts_of = |chunks: &[DataChunk]| {
-            let mut starts = Vec::with_capacity(chunks.len());
-            let mut first = 0;
-            for chunk in chunks {
-                starts.push(first);
-                first += chunk.len();
-            }
-            starts
-        };
-        let has_empty = chunks.iter().any(|chunk| chunk.is_empty());
-        let input = if first_order.in_order && !has_empty {
-            Input::Chunks(chunks.clone(), starts_of(&chunks))
-        } else if first_order.backwards && !has_empty {
-            let chunks: Vec<DataChunk> = chunks.iter().rev().cloned().collect();
-            let starts = starts_of(&chunks);
-            Input::Backwards(chunks, starts)
-        } else {
-            let columns = self.types[..width].iter().enumerate().map(|(column, ty)| {
-                let pieces = chunks
-                    .iter()
-                    .map(|chunk| (chunk.column(column).clone(), chunk.len()))
-                    .collect();
-                joined(ty, pieces, count, threads)
-            });
-            Input::Columns(columns.collect::<Result<_>>()?)
-        };
-        let evaluated = (results.iter_mut().zip(&self.windows))
-            .map(|((_, pieces), window)| joined(&window.return_type, std::mem::take(pieces), count, threads))
-            .collect::<Result<Vec<Vector>>>()?;
-        let results = evaluated
-            .into_iter()
-            .zip(results)
-            .map(|(result, (sorted, _))| {
-                let positions = (!Arc::ptr_eq(&sorted, &first_order)).then(|| {
-                    let mut positions = vec![0u32; count];
-                    for (position, &row) in sorted.rows.iter().enumerate() {
-                        positions[row] = position as u32;
-                    }
-                    positions
-                });
-                (result, positions)
-            })
-            .collect();
-        *self.output.lock() = Some(Arc::new(Output {
-            order: first_order,
-            input,
-            results,
-        }));
-        // the columns of the output keep the strings they share with it
-        drop(chunks);
+        *self.output.lock() = Some(Arc::new(self.evaluate(chunks, count, threads)?));
         self.rows.end_work(count, output_bytes(&self.windows));
         Ok(())
     }
@@ -569,20 +661,50 @@ impl PhysicalOperator for PhysicalWindow {
         true
     }
     fn source_state(&self) -> SourceState {
-        Box::new(0usize)
+        Box::new(WindowScan::default())
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
-        let next = state.downcast_mut::<usize>().expect("window scan state");
-        let output = self.output.lock().clone();
-        let chunk = output.and_then(|output| output.chunk(*next));
-        *next += 1;
-        Ok(chunk)
+        let scan: &mut WindowScan = state.downcast_mut().expect("window scan state");
+        let spilled = self.spilled.lock().clone();
+        let Some(spilled) = spilled else {
+            let output = self.output.lock().clone();
+            let chunk = output.and_then(|output| output.chunk(scan.batch));
+            scan.batch += 1;
+            return Ok(chunk);
+        };
+        loop {
+            if let Some(evaluated) = &scan.current {
+                if let Some(chunk) = evaluated.output.chunk(scan.batch) {
+                    scan.batch += 1;
+                    return Ok(Some(chunk));
+                }
+                scan.current = None;
+            }
+            if scan.pending.is_empty() {
+                let Some(file) = spilled.files.get(scan.file) else {
+                    return Ok(None);
+                };
+                scan.file += 1;
+                scan.pending.extend(file.lock().take());
+            }
+            scan.batch = 0;
+            scan.current = self.evaluate_next(&mut scan.pending, spilled.room, spilled.threads)?;
+        }
     }
-    /// The rows in their order, some vectors a morsel.
+    /// The rows in their order, some vectors a morsel; or those of a file each.
     fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
-        let output = self.output.lock().clone()?;
-        let morsels = output.batches().div_ceil(OUTPUT_MORSEL);
-        (morsels > 1).then(|| (Box::new(output) as SharedSourceState, morsels))
+        let (rows, morsels) = match self.spilled.lock().clone() {
+            Some(spilled) => {
+                let files = spilled.files.len();
+                (Rows::Spilled(spilled), files)
+            }
+            None => {
+                let output = self.output.lock().clone()?;
+                let morsels = output.batches().div_ceil(OUTPUT_MORSEL);
+                (Rows::InMemory(output), morsels)
+            }
+        };
+        (morsels > 1).then(|| (Box::new(rows) as SharedSourceState, morsels))
     }
     fn parallel_chunks(
         &self,
@@ -590,10 +712,22 @@ impl PhysicalOperator for PhysicalWindow {
         index: usize,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<()> {
-        let output: &Arc<Output> = state.downcast_ref().expect("the rows of a window");
-        (index * OUTPUT_MORSEL..(index + 1) * OUTPUT_MORSEL)
-            .map_while(|batch| output.chunk(batch))
-            .try_for_each(emit)
+        match state.downcast_ref().expect("the rows of a window") {
+            Rows::InMemory(output) => (index * OUTPUT_MORSEL..(index + 1) * OUTPUT_MORSEL)
+                .map_while(|batch| output.chunk(batch))
+                .try_for_each(emit),
+            Rows::Spilled(spilled) => {
+                let mut pending: Vec<SpilledRows> = spilled.files[index].lock().take().into_iter().collect();
+                // no thread waits for room: it may be one that others wait for. So each has its share
+                let room = (spilled.room / spilled.threads).max(MIN_ROOM);
+                while let Some(evaluated) = self.evaluate_next(&mut pending, room, 1)? {
+                    (0..evaluated.output.batches())
+                        .map_while(|batch| evaluated.output.chunk(batch))
+                        .try_for_each(&mut *emit)?;
+                }
+                Ok(())
+            }
+        }
     }
 }
 

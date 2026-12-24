@@ -3,7 +3,10 @@
 //! pipeline is done. The chunks stay as they are, so that nothing is copied but the rows of small morsels.
 
 use super::physical::{LocalSinkState, SharedSourceState, check_buffered_rows};
-use super::temporary::{Buffered, estimated_bytes};
+use super::row_spill::{RowSpill, SpilledRows, WRITTEN_ROWS};
+use super::temporary::{Buffered, OperatorMemory, current, estimated_bytes, step_ahead};
+use crate::planner::expression::BoundExpr;
+use crate::storage::log_writer::can_serialize;
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::memory_tag::MemoryTag;
@@ -11,7 +14,7 @@ use pintaildb_common::types::LogicalType;
 use pintaildb_common::vector::DataChunk;
 use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Morsels with fewer rows than this go together into chunks, so that what reads them gets no small ones.
 const SMALL_MORSEL: usize = STANDARD_VECTOR_SIZE / 2;
@@ -19,15 +22,49 @@ const SMALL_MORSEL: usize = STANDARD_VECTOR_SIZE / 2;
 /// Fewer chunks than this are not worth the threads.
 const PARALLEL_CHUNKS: usize = 8;
 
-/// Rows by morsel.
-type Batches = Vec<(usize, ColumnDataCollection)>;
+/// Rows that follow each other in the input.
+#[derive(Debug)]
+struct Batch {
+    /// of the first, see [`place_of`]
+    place: u128,
+    rows: ColumnDataCollection,
+}
+
+/// Where the rows of morsel `batch` start in the input. A stage is what comes before all of the next: the pipelines of one
+/// input on threads, or rows from one thread after them. Stage 0 has the rows that were in order before any were spilled.
+fn place_of(stage: usize, batch: usize) -> u128 {
+    (stage as u128) << 104 | (batch as u128) << 40
+}
 
 /// What a thread gathered.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct LocalRows {
-    batches: Batches,
-    /// the bytes that count already, for the rows it takes next
+    stage: usize,
+    batches: Vec<Batch>,
+    /// the morsel of the last rows, and the place of the next one of it
+    last: Option<(usize, u128)>,
+    /// what it took of the memory limit, and how much of that is for the rows it takes next
+    reserved: usize,
     ahead: usize,
+    /// the bytes of its rows since the operator spills
+    unwritten: usize,
+}
+
+impl LocalRows {
+    fn push(&mut self, types: &[LogicalType], batch: usize, chunk: &DataChunk) {
+        let place = match self.last {
+            Some((last, next)) if last == batch => next,
+            _ => place_of(self.stage, batch),
+        };
+        if self.batches.is_empty() || self.last.is_none_or(|(last, _)| last != batch) {
+            self.batches.push(Batch {
+                place,
+                rows: ColumnDataCollection::new(types.to_vec()),
+            });
+        }
+        self.batches.last_mut().expect("just pushed").rows.append_dense(chunk);
+        self.last = Some((batch, place + chunk.len() as u128));
+    }
 }
 
 #[derive(Debug)]
@@ -36,7 +73,14 @@ struct Gathered {
     /// the rows after those of `chunks`: of one thread, or of small morsels
     tail: ColumnDataCollection,
     /// the rows of the threads, until their pipeline is done
-    batches: Batches,
+    batches: Vec<Batch>,
+    /// where the input is, and whether threads gather
+    stage: usize,
+    threads: bool,
+    /// what the rows here took of the memory limit, where they can spill
+    reserved: usize,
+    /// the rows of a pipeline that runs on one thread, once the operator spills
+    serial: LocalRows,
 }
 
 impl Gathered {
@@ -49,8 +93,8 @@ impl Gathered {
 
     fn take_batches(&mut self) {
         let mut batches = std::mem::take(&mut self.batches);
-        batches.sort_by_key(|(batch, _)| *batch);
-        for (_, rows) in batches {
+        batches.sort_by_key(|batch| batch.place);
+        for Batch { rows, .. } in batches {
             if rows.len() < SMALL_MORSEL {
                 rows.chunks().for_each(|chunk| self.tail.append_dense(chunk));
             } else {
@@ -59,12 +103,20 @@ impl Gathered {
             }
         }
     }
+
+    /// The rows of the threads so far come before those that follow.
+    fn end_threads(&mut self) {
+        if self.threads {
+            self.threads = false;
+            self.stage += 1;
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct OrderedRows {
     types: Vec<LogicalType>,
-    /// what the rows take of the memory limit, where they count for it
+    /// what the rows take of the memory limit, where they count for it but can't be spilled
     buffered: Buffered,
     /// what the operator holds for each row while it works on them, besides the row and a copy of it; `None` if it only
     /// keeps the rows, which then may not be too many
@@ -73,6 +125,13 @@ pub struct OrderedRows {
     gathered: Mutex<Gathered>,
     /// the rows once the input is done
     finished: Mutex<Arc<Vec<DataChunk>>>,
+    /// of an operator that works on its rows by partition: the columns of those. Its rows go to files past its part of the
+    /// memory limit
+    partitions: Option<Vec<BoundExpr>>,
+    /// what they may hold of the limit until then, among the operators that run at once
+    memory: OperatorMemory,
+    spilling: AtomicBool,
+    spill: Mutex<Option<Arc<RowSpill>>>,
 }
 
 impl OrderedRows {
@@ -80,13 +139,14 @@ impl OrderedRows {
     pub fn new(types: Vec<LogicalType>) -> Self {
         Self {
             work: None,
-            ..Self::for_work(types, MemoryTag::ColumnData, 0)
+            ..Self::for_work(types, MemoryTag::ColumnData, 0, None)
         }
     }
 
-    /// Rows, however many there are, of an operator that works on all of them at once. They count for the memory limit as
-    /// `tag` as they come, each with a copy of it and `work` bytes: what the operator will hold in the end.
-    pub fn for_work(types: Vec<LogicalType>, tag: MemoryTag, work: usize) -> Self {
+    /// Rows, however many there are, of an operator that works on all of them at once, or on all those of a partition, if
+    /// it says what `partitions` them. They count for the memory limit as `tag` as they come, each with a copy of it and
+    /// `work` bytes: what the operator will hold in the end.
+    pub fn for_work(types: Vec<LogicalType>, tag: MemoryTag, work: usize, partitions: Option<Vec<BoundExpr>>) -> Self {
         Self {
             buffered: Buffered::new(tag),
             work: Some(work),
@@ -95,74 +155,207 @@ impl OrderedRows {
                 chunks: Vec::new(),
                 tail: ColumnDataCollection::new(types.clone()),
                 batches: Vec::new(),
+                stage: 1,
+                threads: false,
+                reserved: 0,
+                serial: LocalRows::default(),
             }),
             finished: Mutex::default(),
+            partitions: partitions.filter(|_| can_serialize(&types)),
+            memory: OperatorMemory::new(tag),
+            spilling: AtomicBool::new(false),
+            spill: Mutex::default(),
             types,
         }
     }
 
-    /// Counts the rows of `chunk` before they are kept. `ahead` is what a thread has counted already for its next rows,
-    /// where the operator works on them.
-    fn count(&self, chunk: &DataChunk, ahead: Option<&mut usize>) -> Result<()> {
-        if let Some(work) = self.work {
-            let bytes = 2 * estimated_bytes(chunk) + chunk.len() * work;
-            match ahead {
-                Some(ahead) if bytes <= *ahead => *ahead -= bytes,
-                Some(ahead) => *ahead = self.buffered.add_ahead(bytes - *ahead),
-                None => self.buffered.add(bytes),
-            }
+    fn is_spilling(&self) -> bool {
+        self.spilling.load(Ordering::Acquire)
+    }
+
+    /// Counts the rows of `chunk` before they are kept, with some ahead for the next ones of `local`. False if there is no
+    /// room for them and they should go to files.
+    fn count(&self, chunk: &DataChunk, local: &mut LocalRows) -> Result<bool> {
+        let Some(work) = self.work else {
+            self.buffered.add_chunk(chunk);
+            let rows = self.count.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
+            return check_buffered_rows(&self.types, rows).map(|()| true);
+        };
+        let bytes = 2 * estimated_bytes(chunk) + chunk.len() * work;
+        if bytes <= local.ahead {
+            local.ahead -= bytes;
+            return Ok(true);
+        }
+        let more = bytes - local.ahead;
+        let memory = current();
+        if self.partitions.is_none() || !memory.can_spill() {
+            local.ahead = self.buffered.add_ahead(more);
+            return Ok(true);
+        }
+        let Some(taken) = self.memory.try_grow_ahead(more, step_ahead(memory.limit())) else {
+            return Ok(false);
+        };
+        local.reserved += taken;
+        local.ahead = taken - more;
+        Ok(true)
+    }
+
+    /// What `local` counted ahead goes back.
+    fn give_back(&self, local: &mut LocalRows) {
+        let ahead = std::mem::take(&mut local.ahead);
+        if local.reserved > 0 {
+            local.reserved -= ahead;
+            self.memory.release(ahead);
+        } else {
+            self.buffered.give_back(ahead);
+        }
+    }
+
+    /// From now on, rows go to files: first those that are here already.
+    fn start_spilling(&self) -> Result<()> {
+        let mut gathered = self.gathered.lock();
+        if self.is_spilling() {
             return Ok(());
         }
-        self.buffered.add_chunk(chunk);
-        let rows = self.count.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
-        check_buffered_rows(&self.types, rows)
+        let partitions = self.partitions.clone().expect("only rows with partitions spill");
+        let spill = RowSpill::new(&self.types, partitions, self.memory.tag(), current().forces_spill());
+        let spill = Arc::clone(self.spill.lock().insert(Arc::new(spill)));
+        let mut chunks = std::mem::take(&mut gathered.chunks);
+        chunks.extend(gathered.tail.chunks().cloned());
+        gathered.tail.reset();
+        let batches = std::mem::take(&mut gathered.batches);
+        let mut reserved = std::mem::take(&mut gathered.reserved);
+        reserved += std::mem::take(&mut gathered.serial.reserved);
+        gathered.serial.ahead = 0;
+        self.spilling.store(true, Ordering::Release);
+        drop(gathered);
+        let mut place = 0;
+        let in_order = chunks.into_iter().map(|chunk| {
+            let first = place;
+            place += chunk.len() as u128;
+            (first, chunk)
+        });
+        spill.write(in_order)?;
+        spill.write(placed(batches))?;
+        self.memory.release(reserved);
+        Ok(())
+    }
+
+    /// The rows of `local` go to files.
+    fn write(&self, local: &mut LocalRows) -> Result<()> {
+        let spill = self.spill.lock().clone().expect("the operator spills");
+        spill.write(placed(std::mem::take(&mut local.batches)))?;
+        self.memory.release(std::mem::take(&mut local.reserved));
+        local.ahead = 0;
+        local.unwritten = 0;
+        Ok(())
+    }
+
+    /// Adds the rows of `chunk` to `local`, whose rows go to files now and then once the operator spills.
+    fn keep(&self, local: &mut LocalRows, batch: usize, chunk: &DataChunk) -> Result<()> {
+        local.push(&self.types, batch, chunk);
+        if !self.is_spilling() {
+            return Ok(());
+        }
+        local.unwritten += estimated_bytes(chunk);
+        let rows: usize = local.batches.iter().map(|batch| batch.rows.len()).sum();
+        let enough = local.unwritten >= 4 * step_ahead(current().limit()) || rows >= WRITTEN_ROWS;
+        // what it had in memory when the operator began to spill goes at once
+        if enough || local.reserved > 0 {
+            self.write(local)?;
+        }
+        Ok(())
     }
 
     /// The next rows of a pipeline that runs on one thread.
     pub fn sink(&self, chunk: &DataChunk) -> Result<()> {
-        self.count(chunk, None)?;
+        let mut serial = std::mem::take(&mut self.gathered.lock().serial);
+        if !self.is_spilling() && !self.count(chunk, &mut serial)? {
+            self.gathered.lock().serial = std::mem::take(&mut serial);
+            self.start_spilling()?;
+            serial = std::mem::take(&mut self.gathered.lock().serial);
+        }
         let mut gathered = self.gathered.lock();
         // the rows a join matched nothing with come after those its probe gave on threads
+        gathered.end_threads();
+        if serial.stage != gathered.stage {
+            serial.stage = gathered.stage;
+            serial.last = None;
+        }
+        if self.is_spilling() {
+            drop(gathered);
+            self.keep(&mut serial, 0, chunk)?;
+            self.gathered.lock().serial = serial;
+            return Ok(());
+        }
         if !gathered.batches.is_empty() {
             gathered.take_batches();
         }
         gathered.tail.append_dense(chunk);
+        gathered.serial = serial;
         Ok(())
     }
 
     pub fn start_thread(&self) -> LocalSinkState {
-        Box::new(LocalRows::default())
+        let mut gathered = self.gathered.lock();
+        if !gathered.threads {
+            gathered.threads = true;
+            gathered.stage += 1;
+        }
+        Box::new(LocalRows {
+            stage: gathered.stage,
+            ..LocalRows::default()
+        })
     }
 
     /// Rows of morsel `batch`, on the thread of `local`.
     pub fn sink_on_thread(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
         let local: &mut LocalRows = local.downcast_mut().expect("local rows");
-        self.count(chunk, Some(&mut local.ahead))?;
-        let local = &mut local.batches;
-        if local.last().is_none_or(|(last, _)| *last != batch) {
-            local.push((batch, ColumnDataCollection::new(self.types.clone())));
+        if !self.is_spilling() && !self.count(chunk, local)? {
+            self.start_spilling()?;
         }
-        local.last_mut().expect("just pushed").1.append_dense(chunk);
-        Ok(())
+        self.keep(local, batch, chunk)
     }
 
-    pub fn end_thread(&self, local: LocalSinkState) {
-        let local = *local.downcast::<LocalRows>().expect("local rows");
-        self.buffered.give_back(local.ahead);
-        self.gathered.lock().batches.extend(local.batches);
+    pub fn end_thread(&self, local: LocalSinkState) -> Result<()> {
+        let mut local = *local.downcast::<LocalRows>().expect("local rows");
+        let mut gathered = self.gathered.lock();
+        if self.is_spilling() {
+            drop(gathered);
+            return self.write(&mut local);
+        }
+        self.give_back(&mut local);
+        gathered.batches.extend(local.batches);
+        gathered.reserved += local.reserved;
+        Ok(())
     }
 
     /// The pipelines of one input are done: those of the next count their morsels from the start again.
     pub fn end_input(&self) {
-        self.gathered.lock().take_batches();
-    }
-
-    /// The input is done: its rows can be read.
-    pub fn finish(&self) {
         let mut gathered = self.gathered.lock();
         gathered.take_batches();
+        gathered.end_threads();
+    }
+
+    /// The input is done: its rows can be read, or if they went to files, are in those that this gives.
+    pub fn finish(&self) -> Result<Option<Vec<SpilledRows>>> {
+        let mut gathered = self.gathered.lock();
+        let mut serial = std::mem::take(&mut gathered.serial);
+        if self.is_spilling() {
+            drop(gathered);
+            self.write(&mut serial)?;
+            self.spilling.store(false, Ordering::Release);
+            self.memory.finish();
+            let spill = self.spill.lock().take().expect("the operator spills");
+            let spill = Arc::into_inner(spill).expect("no thread writes any more");
+            return spill.finish().map(Some);
+        }
+        self.give_back(&mut serial);
+        gathered.take_batches();
         gathered.end_tail();
+        gathered.reserved = 0;
         *self.finished.lock() = Arc::new(std::mem::take(&mut gathered.chunks));
+        Ok(None)
     }
 
     /// The rows, once the input is done.
@@ -174,7 +367,10 @@ impl OrderedRows {
     /// operator goes.
     pub fn end_work(&self, count: usize, bytes: usize) {
         *self.finished.lock() = Arc::default();
-        let copies = self.buffered.bytes().saturating_sub(count * self.work.unwrap_or(0)) / 2;
+        let held = self.buffered.bytes() + self.memory.held();
+        let copies = held.saturating_sub(count * self.work.unwrap_or(0)) / 2;
+        // the results can't be spilled any more
+        self.memory.finish();
         self.buffered.set(copies + count * bytes);
     }
 
@@ -191,10 +387,23 @@ impl OrderedRows {
     }
 }
 
+/// The chunks of `batches` with the place of the first row of each.
+fn placed(batches: Vec<Batch>) -> impl Iterator<Item = (u128, DataChunk)> {
+    batches.into_iter().flat_map(|Batch { mut place, rows }| {
+        let chunks: Vec<DataChunk> = rows.chunks().cloned().collect();
+        chunks.into_iter().map(move |chunk| {
+            let first = place;
+            place += chunk.len() as u128;
+            (first, chunk)
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::temporary::{QueryMemory, with_memory};
     use super::*;
+    use crate::planner::expression::BoundExprKind;
     use crate::storage::buffer_pool::BufferPool;
     use pintaildb_common::value::Value;
     use pintaildb_common::vector::Vector;
@@ -213,7 +422,7 @@ mod tests {
     fn rows_count_before_threads_keep_them() {
         let limit = 4 << 20;
         with_memory(QueryMemory::new(BufferPool::new(limit), None, None), || {
-            let rows = OrderedRows::for_work(vec![LogicalType::BIGINT], MemoryTag::Window, 24);
+            let rows = OrderedRows::for_work(vec![LogicalType::BIGINT], MemoryTag::Window, 24, None);
             let mut locals: Vec<_> = (0..16).map(|_| rows.start_thread()).collect();
             let mut exact = 0;
             for batch in 0..200 {
@@ -223,7 +432,7 @@ mod tests {
                 let counted = rows.buffered.bytes();
                 assert!((exact..=exact + limit / 4).contains(&counted), "{counted}, not {exact}");
             }
-            locals.into_iter().for_each(|local| rows.end_thread(local));
+            locals.into_iter().for_each(|local| rows.end_thread(local).unwrap());
             assert_eq!(rows.buffered.bytes(), exact);
         });
     }
@@ -243,7 +452,7 @@ mod tests {
             }
         }
         for local in locals.into_iter().rev() {
-            rows.end_thread(local);
+            rows.end_thread(local).unwrap();
         }
         let mut next: usize = sizes.iter().sum();
         rows.sink(&chunk(next, 100)).unwrap();
@@ -252,7 +461,7 @@ mod tests {
         let mut local = rows.start_thread();
         rows.sink_on_thread(&mut local, 0, &chunk(next, 1200)).unwrap();
         next += 1200;
-        rows.end_thread(local);
+        rows.end_thread(local).unwrap();
         rows.finish();
         let mut expected = 0;
         for chunk in rows.chunks().iter() {
@@ -262,5 +471,78 @@ mod tests {
             }
         }
         assert_eq!(expected as usize, next);
+    }
+
+    /// Rows that threads and one thread give, more than there is room for: each file has whole partitions, its rows in the
+    /// order of the input, also after it was split again, and nothing stays counted.
+    #[test]
+    fn rows_past_the_limit_come_back_by_partition_in_order() {
+        let directory = std::env::temp_dir().join(format!("pintail-row-spill-{}", std::process::id()));
+        let memory = QueryMemory::new(BufferPool::new(1 << 20), Some(directory.clone()), None);
+        with_memory(memory.clone(), || {
+            // the partition of a row, and where it comes in the input
+            let types = vec![LogicalType::BIGINT; 2];
+            let by_first = || {
+                let row = BoundExpr::new(BoundExprKind::Reference(0), LogicalType::BIGINT);
+                vec![row]
+            };
+            let rows = OrderedRows::for_work(types.clone(), MemoryTag::Window, 24, Some(by_first()));
+            // each number is there several times, so that a partition has rows of all inputs
+            let numbers = |from: usize, count: usize| {
+                let column = |value: &dyn Fn(usize) -> usize| {
+                    let mut column = Vector::new(LogicalType::BIGINT, count);
+                    for (row, slot) in column.data_mut::<i64>().iter_mut().take(count).enumerate() {
+                        *slot = value(from + row) as i64;
+                    }
+                    column
+                };
+                DataChunk::from_columns(vec![column(&|row| row % 1000), column(&|row| row)], count)
+            };
+            let mut next = 0;
+            for _ in 0..2 {
+                let mut locals: Vec<_> = (0..4).map(|_| rows.start_thread()).collect();
+                for batch in 0..60 {
+                    let chunk = numbers(next, 1500);
+                    rows.sink_on_thread(&mut locals[batch * 7 % 4], batch, &chunk).unwrap();
+                    next += 1500;
+                }
+                locals.into_iter().for_each(|local| rows.end_thread(local).unwrap());
+                rows.sink(&numbers(next, 500)).unwrap();
+                next += 500;
+            }
+            let files = rows.finish().unwrap().expect("there is no room for the rows");
+            assert!(files.len() > 100);
+            assert_eq!(files.iter().map(SpilledRows::len).sum::<usize>(), next);
+            let mut found = std::collections::HashSet::new();
+            for (at, file) in files.into_iter().enumerate() {
+                let parts = match at % 2 {
+                    0 => vec![file],
+                    _ => file.split(&types, &by_first(), MemoryTag::Window).unwrap(),
+                };
+                for part in parts {
+                    let count = part.len();
+                    let chunks = part.read().unwrap();
+                    assert_eq!(chunks.iter().map(DataChunk::len).sum::<usize>(), count);
+                    let values = |column: usize| -> Vec<i64> {
+                        let of = |chunk: &DataChunk| chunk.column(column).data::<i64>()[..chunk.len()].to_vec();
+                        chunks.iter().flat_map(of).collect()
+                    };
+                    assert!(values(1).is_sorted(), "the order of the input");
+                    let mut here = values(0);
+                    here.sort_unstable();
+                    here.dedup();
+                    assert_eq!(count, here.len() * next / 1000);
+                    assert!(
+                        here.iter().all(|value| found.insert(*value)),
+                        "a partition in two files"
+                    );
+                }
+            }
+            assert_eq!(found.len(), 1000);
+        });
+        assert_eq!(memory.pool().used_memory(), 0);
+        assert!(std::fs::read_dir(&directory).map_or(true, |mut files| files.next().is_none()));
+        drop(memory);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }
