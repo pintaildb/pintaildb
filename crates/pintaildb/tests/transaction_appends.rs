@@ -118,3 +118,217 @@ fn and_to_a_table_with_a_key() {
         check("PRIMARY KEY", file, log);
     }
 }
+
+/// The one value of `sql`.
+fn value(connection: &mut Connection, sql: &str) -> String {
+    let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    result.value(0, 0).try_to_string().unwrap()
+}
+
+/// The error of `sql`.
+fn failure(connection: &mut Connection, sql: &str) -> String {
+    match connection.query(sql) {
+        Ok(_) => panic!("{sql} should have failed"),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// How many rows `t` has, whether their ids are all different, and how many the index or key finds of `keys`.
+fn counts(connection: &mut Connection, keys: &[i64]) -> (String, bool, usize) {
+    let rows = value(connection, "SELECT count(*) FROM t");
+    let ids = value(connection, "SELECT count(DISTINCT rowid) FROM t");
+    let found = keys
+        .iter()
+        .filter(|key| value(connection, &format!("SELECT count(*) FROM t WHERE i = {key}")) == "1")
+        .count();
+    (rows.clone(), rows == ids, found)
+}
+
+/// Two transactions add rows to a table, one of them deletes or updates rows as well, and they commit in either order.
+#[test]
+fn two_transactions_commit_in_either_order() {
+    for (key, index) in [("", ""), ("PRIMARY KEY", ""), ("", "CREATE INDEX x ON t (i)")] {
+        for change in ["DELETE FROM t WHERE i < 10", "UPDATE t SET s = 'changed' WHERE i < 10"] {
+            for changing_first in [true, false] {
+                let what = format!("{key} {index} {change} {changing_first}");
+                let folder = Folder::new("transactions-in-order");
+                let path = folder.0.join("rows.db");
+                let deleted = change.starts_with("DELETE");
+                // 5000 rows, 3000 and 1 of the transactions, less the deleted ones
+                let rows = if deleted { "7991" } else { "8001" };
+                let keys = [10, 4999, 100_000, 102_999, 200_000];
+                {
+                    let database = Database::open(&path, false).unwrap();
+                    let (mut a, mut b) = (database.connect().unwrap(), database.connect().unwrap());
+                    run(&mut a, "PRAGMA disable_checkpoint_on_shutdown");
+                    run(&mut a, &format!("CREATE TABLE t (i BIGINT {key}, s VARCHAR)"));
+                    if !index.is_empty() {
+                        run(&mut a, index);
+                    }
+                    add(&mut a, 0, 4000);
+                    run(&mut a, "CHECKPOINT");
+                    add(&mut a, 4000, 5000);
+                    run(&mut a, "BEGIN");
+                    run(&mut b, "BEGIN");
+                    run(&mut a, change);
+                    add(&mut a, 100_000, 103_000);
+                    add(&mut b, 200_000, 200_001);
+                    // what one of them changed, the other can't
+                    let error = failure(&mut b, change);
+                    assert!(error.contains("Conflict"), "{what}: {error}");
+                    run(&mut b, "ROLLBACK");
+                    run(&mut b, "BEGIN");
+                    add(&mut b, 200_000, 200_001);
+                    if changing_first {
+                        run(&mut a, "COMMIT");
+                        run(&mut b, "COMMIT");
+                    } else {
+                        run(&mut b, "COMMIT");
+                        run(&mut a, "COMMIT");
+                    }
+                    assert_eq!(counts(&mut b, &keys), (rows.to_string(), true, keys.len()), "{what}");
+                    if !key.is_empty() {
+                        for taken in keys {
+                            let error = failure(&mut b, &format!("INSERT INTO t VALUES ({taken}, 'again')"));
+                            assert!(error.contains("Duplicate key"), "{what}: {error}");
+                        }
+                    }
+                }
+                let mut c = Database::open(&path, false).unwrap().connect().unwrap();
+                assert_eq!(
+                    counts(&mut c, &keys),
+                    (rows.to_string(), true, keys.len()),
+                    "{what}, opened"
+                );
+                let changed = value(&mut c, "SELECT count(*) FROM t WHERE s = 'changed'");
+                assert_eq!(changed, if deleted { "0" } else { "10" }, "{what}, opened");
+            }
+        }
+    }
+}
+
+/// The same key in two transactions: the second commit fails and leaves nothing.
+#[test]
+fn a_key_that_another_transaction_added_fails_the_commit() {
+    let folder = Folder::new("transactions-one-key");
+    let database = Database::open(folder.0.join("rows.db"), false).unwrap();
+    let (mut a, mut b) = (database.connect().unwrap(), database.connect().unwrap());
+    run(&mut a, "CREATE TABLE t (i BIGINT PRIMARY KEY, s VARCHAR)");
+    add(&mut a, 0, 3000);
+    run(&mut a, "CHECKPOINT");
+    run(&mut a, "BEGIN");
+    run(&mut b, "BEGIN");
+    add(&mut a, 3000, 3010);
+    add(&mut b, 3009, 6000);
+    run(&mut a, "COMMIT");
+    let error = failure(&mut b, "COMMIT");
+    assert!(error.contains("Duplicate key"), "{error}");
+    assert_eq!(ranges(&mut b), "0-3009 true");
+    add(&mut b, 3010, 3020);
+    assert_eq!(ranges(&mut a), "0-3019 true");
+}
+
+/// A checkpoint of another connection while a transaction that added rows is open, then its commit, and the process
+/// that ends right after it: the copy of the files as they are then has all rows.
+#[test]
+fn a_checkpoint_beside_the_transaction() {
+    for commits in [true, false] {
+        let folder = Folder::new(&format!("transaction-beside-checkpoint-{commits}"));
+        let path = folder.0.join("rows.db");
+        let copy = folder.0.join("copy.db");
+        let database = Database::open(&path, false).unwrap();
+        let (mut a, mut b) = (database.connect().unwrap(), database.connect().unwrap());
+        run(&mut a, "CREATE TABLE t (i BIGINT, s VARCHAR)");
+        add(&mut a, 0, 130_000);
+        run(&mut a, "CHECKPOINT");
+        add(&mut a, 130_000, 131_000);
+        run(&mut a, "BEGIN");
+        add(&mut a, 132_000, 135_000);
+        run(&mut b, "CHECKPOINT");
+        add(&mut b, 131_000, 131_999);
+        run(&mut b, "CHECKPOINT");
+        add(&mut b, 131_999, 132_000);
+        run(&mut a, if commits { "COMMIT" } else { "ROLLBACK" });
+        let rows = if commits { "0-134999 true" } else { "0-131999 true" };
+        for (from, to) in [("rows.db", &copy), ("rows.db.wal", &folder.0.join("copy.db.wal"))] {
+            std::fs::copy(folder.0.join(from), to).unwrap();
+        }
+        assert_eq!(ranges(&mut b), rows);
+        let mut c = Database::open(&copy, false).unwrap().connect().unwrap();
+        assert_eq!(ranges(&mut c), rows, "after a kill");
+        run(&mut b, "CHECKPOINT");
+        assert_eq!(ranges(&mut a), rows);
+    }
+}
+
+/// The table is another one, or has other rows, by the time the transaction adds to it.
+#[test]
+fn a_table_that_the_transaction_changed_before() {
+    let changes: [(&str, &str, &str); 5] = [
+        (
+            "ALTER TABLE t ADD COLUMN c INTEGER DEFAULT 7",
+            ", 7",
+            "0-2999 5000-5999",
+        ),
+        ("ALTER TABLE t RENAME COLUMN s TO r", "", "0-2999 5000-5999"),
+        ("TRUNCATE t", "", "5000-5999"),
+        ("DELETE FROM t", "", "5000-5999"),
+        ("DROP TABLE t; CREATE TABLE t (i BIGINT, s VARCHAR)", "", "5000-5999"),
+    ];
+    for (change, column, expected) in changes {
+        let folder = Folder::new("transaction-changed-table");
+        let path = folder.0.join("rows.db");
+        {
+            let database = Database::open(&path, false).unwrap();
+            let (mut a, mut b) = (database.connect().unwrap(), database.connect().unwrap());
+            run(&mut a, "PRAGMA disable_checkpoint_on_shutdown");
+            run(&mut a, "CREATE TABLE t (i BIGINT, s VARCHAR)");
+            add(&mut a, 0, 2000);
+            run(&mut a, "CHECKPOINT");
+            add(&mut a, 2000, 3000);
+            run(&mut a, "BEGIN");
+            for statement in change.split("; ") {
+                run(&mut a, statement);
+            }
+            let insert = format!("INSERT INTO t SELECT i, 'text ' || i {column} FROM range(5000, 6000) r(i)");
+            run(&mut a, &insert);
+            // others see the table as it was
+            assert_eq!(ranges(&mut b), "0-2999 true", "{change}");
+            run(&mut a, "COMMIT");
+        }
+        let mut c = Database::open(&path, false).unwrap().connect().unwrap();
+        let sql = "SELECT string_agg(low || '-' || high, ' ' ORDER BY low) FROM (SELECT min(i) low, max(i) high \
+                   FROM (SELECT i, i - row_number() OVER (ORDER BY i) AS part FROM t) GROUP BY part)";
+        assert_eq!(value(&mut c, sql), expected, "{change}");
+        assert_eq!(
+            value(&mut c, "SELECT count(*) = count(DISTINCT rowid) FROM t"),
+            "true",
+            "{change}"
+        );
+    }
+}
+
+/// A transaction that started before a commit sees the rows as they were, before it and after.
+#[test]
+fn an_older_transaction_sees_none_of_the_added_rows() {
+    let folder = Folder::new("transaction-older-reader");
+    let database = Database::open(folder.0.join("rows.db"), false).unwrap();
+    let (mut a, mut reader) = (database.connect().unwrap(), database.connect().unwrap());
+    run(&mut a, "CREATE TABLE t (i BIGINT, s VARCHAR)");
+    add(&mut a, 0, 130_000);
+    run(&mut a, "CHECKPOINT");
+    add(&mut a, 130_000, 131_000);
+    run(&mut reader, "BEGIN");
+    assert_eq!(ranges(&mut reader), "0-130999 true");
+    for (from, to) in [(131_000, 131_001), (131_001, 260_000)] {
+        run(&mut a, "BEGIN");
+        add(&mut a, from, to);
+        assert_eq!(ranges(&mut reader), "0-130999 true");
+        run(&mut a, "COMMIT");
+        assert_eq!(ranges(&mut reader), "0-130999 true");
+    }
+    run(&mut a, "CHECKPOINT");
+    assert_eq!(ranges(&mut reader), "0-130999 true");
+    run(&mut reader, "COMMIT");
+    assert_eq!(ranges(&mut reader), "0-259999 true");
+}
