@@ -6,6 +6,10 @@
 
 - `count_if` over rows that are all NULL gives NULL, as in DuckDB, not 0. Without any rows it gives NULL, as before; for a
   0 write `coalesce(count_if(x), 0)` ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- `sum` and `avg` of FLOAT and DOUBLE give the same result on every run, whatever the order of the rows and the number of
+  threads, also with GROUP BY and as window functions. Their last digits can differ from earlier versions: a sum that was
+  931.2 can now be 931.1999999999999, or the other way round. States saved with `EXPORT_STATE` still hold rounded sums
+  ([#70](https://github.com/pintaildb/pintaildb/pull/70)).
 - A query that went past `memory_limit` unnoticed can now end with an out-of-memory error: one with `median`, `string_agg`,
   `list` or an aggregate with ORDER BY where a single group, or the whole table without GROUP BY, does not fit, or with
   many threads at a limit of a few MB. Raise `memory_limit` or use fewer `threads` for it
@@ -79,6 +83,8 @@
 - Filters with ranges on several columns of whole numbers or dates are faster on a table in a database file when most rows
   pass, as in `WHERE a < 990 AND b < 990`
   ([#68](https://github.com/pintaildb/pintaildb/pull/68)).
+- Sums of DOUBLEs of about a million groups on several threads take longer than before, as they now give the same result on
+  each run ([#70](https://github.com/pintaildb/pintaildb/pull/70)).
 
 ## 0.2.1
 
