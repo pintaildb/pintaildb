@@ -1,8 +1,17 @@
 //! `CREATE TABLE AS` and `COPY` into a database file on threads hold few rows at a small `memory_limit`.
 //!
-//! This file holds one test, so the peak memory of its process is the test's.
+//! Each statement runs in a process of its own, this program again with [`STEP`] set, so that the peak memory of the
+//! process is the statement's. It allocates as the shell does.
 
-use pintaildb::{Connection, Database};
+use pintaildb::Database;
+use std::path::Path;
+
+#[global_allocator]
+static GLOBAL: pintaildb_common::alloc::PintailAllocator = pintaildb_common::alloc::PintailAllocator;
+
+/// The SQL that a process of this test runs, in the database file of [`FILE`].
+const STEP: &str = "PINTAILDB_TEST_MEMORY_STEP";
+const FILE: &str = "PINTAILDB_TEST_MEMORY_FILE";
 
 /// The peak resident memory of this process in MB, where the system reports it (`/proc` on Linux).
 fn peak_resident_mb() -> Option<u64> {
@@ -11,8 +20,38 @@ fn peak_resident_mb() -> Option<u64> {
     Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1024)
 }
 
-fn run(connection: &mut Connection, sql: &str) {
-    connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+/// Runs `sql` in a process of its own: its peak memory in MB, where the system reports it.
+fn peak_of(file: &Path, sql: &str) -> Option<u64> {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "one_step", "--nocapture", "--test-threads=1"])
+        .env(STEP, sql)
+        .env(FILE, file)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{sql}\n{text}\n{errors}");
+    let peak = text.split("peak ").nth(1).expect("the step ran");
+    peak.split_whitespace().next()?.parse().ok()
+}
+
+/// One statement of the other test, in a process of its own; alone, it does nothing.
+#[test]
+fn one_step() {
+    let (Ok(sql), Ok(file)) = (std::env::var(STEP), std::env::var(FILE)) else {
+        return;
+    };
+    let database = Database::open(file, false).unwrap();
+    let mut connection = database.connect().unwrap();
+    for statement in sql.split(';') {
+        connection
+            .query(statement)
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+    println!(
+        "peak {} MB",
+        peak_resident_mb().map_or("unknown".to_string(), |peak| peak.to_string())
+    );
 }
 
 #[test]
@@ -20,37 +59,30 @@ fn threads_that_save_a_table_hold_few_rows() {
     let directory = std::env::temp_dir().join(format!("pintaildb-create-memory-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
-    let database = Database::open(directory.join("memory.db"), false).unwrap();
-    let mut connection = database.connect().unwrap();
-    run(&mut connection, "SET memory_limit = '200MB'");
     // 600 MB of rows, in a file of row groups that threads read
     let columns: Vec<String> = (0..24).map(|column| format!("i + {column} AS c{column}")).collect();
+    let columns = columns.join(", ");
     let parquet = directory.join("source.parquet").display().to_string();
-    run(
-        &mut connection,
-        &format!(
-            "COPY (SELECT {} FROM range(3000000) r(i)) TO '{parquet}'",
-            columns.join(", ")
-        ),
+    peak_of(
+        &directory.join("source.db"),
+        &format!("COPY (SELECT {columns} FROM range(3000000) r(i)) TO '{parquet}'"),
     );
     let mut peaks = Vec::new();
     for threads in [1, 8] {
-        run(&mut connection, &format!("SET threads = {threads}"));
+        let file = directory.join(format!("threads{threads}.db"));
+        let set = format!("SET memory_limit = '200MB'; SET threads = {threads}");
         for sql in [
-            format!("CREATE OR REPLACE TABLE t AS SELECT * FROM '{parquet}'"),
-            format!("COPY t FROM '{parquet}' (FORMAT parquet)"),
+            format!("{set}; CREATE TABLE t AS SELECT * FROM '{parquet}'"),
+            format!("{set}; COPY t FROM '{parquet}' (FORMAT parquet)"),
         ] {
-            // the peak starts over from what is resident now
-            let _ = std::fs::write("/proc/self/clear_refs", "5");
-            run(&mut connection, &sql);
-            peaks.extend(peak_resident_mb());
+            peaks.extend(peak_of(&file, &sql));
         }
+        let database = Database::open(&file, false).unwrap();
+        let mut connection = database.connect().unwrap();
         let rows = connection.query("SELECT count(*) FROM t WHERE c23 - c0 = 23").unwrap();
         assert_eq!(rows.value(0, 0).try_to_string().unwrap(), "6000000");
     }
     println!("peaks in MB, CREATE TABLE AS and COPY, 1 thread and 8: {peaks:?}");
     assert!(peaks.iter().all(|peak| *peak < 500), "{peaks:?} MB");
-    drop(connection);
-    drop(database);
     let _ = std::fs::remove_dir_all(&directory);
 }
