@@ -2336,6 +2336,9 @@ pub fn bind_function(name: &str, names: &[String], mut children: Vec<BoundExpr>)
         }
         "combine" => {
             count_args(&lower, &children, 2, 2)?;
+            if let Some(exact) = super::aggregates::exact_state_of(&children[0].return_type, &children[1].return_type) {
+                return Ok(bound_function(&lower, casted(children, &exact), exact, state_combine));
+            }
             let ty = children[0].return_type.clone();
             let other = children[1].return_type.clone();
             if ty.aggregate_state_info().is_none() {

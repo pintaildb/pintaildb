@@ -1050,7 +1050,7 @@ fn read(kind: Holistic, value: &Value) -> Result<State> {
                     registers.len()
                 )));
             }
-            let mut sketch = super::hyperloglog::HyperLogLog::default();
+            let mut read = [0; super::hyperloglog::M];
             for (at, register) in registers.iter().enumerate() {
                 let Some(value) = register.as_i128() else {
                     return Err(invalid(
@@ -1063,9 +1063,9 @@ fn read(kind: Holistic, value: &Value) -> Result<State> {
                         "Invalid approx_count_distinct state - register value {value} exceeds {limit}"
                     )));
                 }
-                sketch.registers[at] = value as u8;
+                read[at] = value as u8;
             }
-            State::Sketch(sketch)
+            State::Sketch(super::hyperloglog::HyperLogLog::of_registers(read))
         }
         State::Buffer(_) => match value.data() {
             ValueData::List(items) => {
@@ -1220,7 +1220,7 @@ fn write(state: &State, ty: &LogicalType) -> Result<Value> {
                     LogicalType::list(LogicalType::UTINYINT),
                     ValueData::List(
                         sketch
-                            .registers
+                            .registers()
                             .iter()
                             .map(|r| Value::new(LogicalType::UTINYINT, ValueData::UInt8(*r)))
                             .collect::<Result<Vec<_>>>()?,
@@ -1562,6 +1562,33 @@ impl Folding {
         }
     }
 
+    /// The state of an `approx_count_distinct` before its first value, which takes values by [`Self::push_hashes`].
+    /// `constants` are none, shared by all its states.
+    pub fn sketch(constants: Arc<Vec<Option<Value>>>) -> Self {
+        Self {
+            kind: Holistic::ApproxCountDistinct,
+            state: empty(Holistic::ApproxCountDistinct),
+            constants,
+            rows: Vec::new(),
+        }
+    }
+
+    /// `ApproxCountDistinctUpdateFunction`: adds the values with these hashes.
+    #[inline]
+    pub fn push_hashes(&mut self, hashes: impl IntoIterator<Item = u64>) {
+        if let State::Sketch(sketch) = &mut self.state {
+            sketch.insert_all(hashes);
+        }
+    }
+
+    /// The result of an `approx_count_distinct`, if it is one with all its rows in the sketch.
+    pub fn distinct_count(&self) -> Option<i64> {
+        match &self.state {
+            State::Sketch(sketch) if self.rows.is_empty() => Some(sketch.count()),
+            _ => None,
+        }
+    }
+
     /// The state of a digest or sketch as bytes, for [`Self::from_sketch_bytes`]; `None` for the others.
     pub fn sketch_bytes(&self) -> Option<Vec<u8>> {
         match &self.state {
@@ -1571,7 +1598,7 @@ impl Folding {
                 bytes.extend(digest.clone().write_bytes());
                 Some(bytes)
             }
-            State::Sketch(sketch) => Some(sketch.registers.clone()),
+            State::Sketch(sketch) => Some(sketch.to_bytes()),
             _ => None,
         }
     }
@@ -1583,11 +1610,7 @@ impl Folding {
                 let digest = super::tdigest::TDigest::from_bytes(DIGEST_COMPRESSION, digest).ok_or_else(failure)?;
                 State::Digest(u64::from_le_bytes(*count), digest, None)
             }
-            State::Sketch(sketch) if sketch.registers.len() == bytes.len() => {
-                State::Sketch(super::hyperloglog::HyperLogLog {
-                    registers: bytes.to_vec(),
-                })
-            }
+            State::Sketch(_) => State::Sketch(super::hyperloglog::HyperLogLog::from_bytes(bytes).ok_or_else(failure)?),
             _ => return Err(failure()),
         };
         Ok(Self {
@@ -1638,6 +1661,9 @@ impl Folding {
     }
 
     pub fn finish(&self, ty: &LogicalType) -> Result<Value> {
+        if let Some(count) = self.distinct_count() {
+            return Ok(Value::bigint(count));
+        }
         if let (State::Digest(count, digest, None), []) = (&self.state, self.rows.as_slice()) {
             // as it would be read back from an exported state
             let mut digest = digest.clone();

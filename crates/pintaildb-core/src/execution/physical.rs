@@ -3910,16 +3910,14 @@ impl PhysicalOperator for PhysicalUnion {
         self.rows.sink_on_thread(local, batch, chunk)
     }
     fn combine_local(&self, local: LocalSinkState) -> Result<()> {
-        self.rows.end_thread(local);
-        Ok(())
+        self.rows.end_thread(local)
     }
     fn finish_input(&self, _input: usize) -> Result<()> {
         self.rows.end_input();
         Ok(())
     }
     fn finalize(&self) -> Result<()> {
-        self.rows.finish();
-        Ok(())
+        self.rows.finish().map(|_| ())
     }
     fn is_source(&self) -> bool {
         true
@@ -6113,9 +6111,14 @@ impl PhysicalAggregate {
     /// Of [`Self::state_bytes_per_group`], what the state of `aggregate` takes: its list has room to grow, and a state
     /// that holds a value has it behind a pointer, with its sort key for a minimum.
     fn state_bytes_of(&self, aggregate: &BoundAggregate) -> usize {
+        use crate::function::aggregates::AggregateKind::Holistic;
+        use crate::function::holistic::Holistic::CombineAggr;
         let list = state_list(aggregate);
         let apart = match aggregate.function.kind.initial_state() {
             _ if list.listed_bytes().is_some() => 0,
+            // the sum, behind a pointer, and what the allocator adds; states to combine may be those of such sums
+            AggregateState::Double { .. } => 48,
+            _ if aggregate.function.kind == Holistic(CombineAggr) => 48,
             AggregateState::Extreme(_) | AggregateState::Value(_) => {
                 2 * (std::mem::size_of::<Value>() + std::mem::size_of::<Vec<u8>>())
             }
@@ -11067,9 +11070,10 @@ pub struct InsertBatches {
     appending: Mutex<()>,
     /// the rows of the table in memory while threads save them, against `memory_limit`
     memory: Mutex<Option<Offloadable>>,
-    /// One thread reads all morsels, so in their order: its rows go to the table as they come (`append_alone`). Set
-    /// before the threads start, as `memory_limit` can change while they run.
-    alone: AtomicBool,
+    /// How many threads read the rows. One reads all morsels in their order, so its rows go to the table as they come
+    /// (`append_alone`). Set before the threads start, as `memory_limit` can change while they run, and what the rows
+    /// take is known better once there are some.
+    readers: AtomicUsize,
 }
 
 impl InsertBatches {
@@ -11098,13 +11102,13 @@ impl InsertBatches {
     /// How many of `threads` sink the rows to save in `table`.
     fn sink_threads(&self, table: &TableCatalogEntry, threads: usize) -> usize {
         let readers = readers(table, threads);
-        self.alone.store(readers == 1, Ordering::Relaxed);
+        self.readers.store(readers, Ordering::Relaxed);
         readers
     }
 
     /// Whether the only thread that reads appended a chunk by `append`; else it is one of its morsel.
     fn append_alone(&self, table: &TableCatalogEntry, append: impl FnOnce() -> Result<()>) -> Result<bool> {
-        if !self.alone.load(Ordering::Relaxed) {
+        if self.readers.load(Ordering::Relaxed) != 1 {
             return Ok(false);
         }
         append()?;
@@ -11127,7 +11131,11 @@ impl InsertBatches {
         let most = most_held(table);
         // the threads that read help to encode; where few of them read, encoding takes threads of its own
         let threads = temporary::current().threads();
-        let encoding = if readers(table, threads) < threads { threads } else { 1 };
+        let encoding = if self.readers.load(Ordering::Relaxed) < threads {
+            threads
+        } else {
+            1
+        };
         let make_room = || {
             write_claimed(table, encoding)?;
             table.wait_for_room(most)
@@ -11271,12 +11279,26 @@ fn reads_file(mut op: &dyn PhysicalOperator) -> bool {
 /// What the rows of `table` in memory may take while threads save them, roughly, claimed or not: two row groups for each
 /// thread keep all of them busy, and a small `memory_limit` allows less. Wide rows stay within `MAX_BUFFERED_BYTES`.
 fn most_held(table: &TableCatalogEntry) -> usize {
+    measure_rows(table);
     let memory = temporary::current();
     let groups = (2 * memory.threads()).max(8);
     (groups * table.row_group_size())
         .saturating_mul(table.row_bytes())
         .min(memory.limit() / 4)
         .min(MAX_BUFFERED_BYTES / 2)
+}
+
+/// Has the first rows added to `table` tell what its rows take, with their texts and lists, which their types don't.
+fn measure_rows(table: &TableCatalogEntry) {
+    table.measure_rows(&|chunk| temporary::estimated_bytes(chunk) / chunk.len().max(1));
+}
+
+/// How many row groups of rows added to `table` are written together: `WRITE_BUFFER_ROW_GROUP_COUNT`, or fewer where
+/// they would take more than a third of `memory_limit`.
+pub(super) fn written_at_once(table: &TableCatalogEntry) -> usize {
+    measure_rows(table);
+    let group = (table.row_group_size() * table.row_bytes()).max(1);
+    (temporary::current().limit() / 3 / group).clamp(1, crate::storage::writer::WRITE_BUFFER_ROW_GROUP_COUNT)
 }
 
 /// How many of `threads` read rows to save in `table`: each holds a row group of its own while it reads, all of them an
@@ -11291,7 +11313,7 @@ fn readers(table: &TableCatalogEntry, threads: usize) -> usize {
 /// `threads` is 1 where the threads of the append help, and their number where this thread is alone.
 fn write_claimed(table: &TableCatalogEntry, threads: usize) -> Result<()> {
     let budget = most_held(table);
-    while table.write_claimed_row_groups(crate::storage::writer::WRITE_BUFFER_ROW_GROUP_COUNT, budget, threads)? {}
+    while table.write_claimed_row_groups(written_at_once(table), budget, threads)? {}
     Ok(())
 }
 
@@ -11325,7 +11347,7 @@ impl PhysicalInsert {
         drop(storage);
         // `LocalStorage::Append`: full row groups go to blocks, and out of memory
         if write_ahead {
-            self.table.write_ahead_when_full()?;
+            self.table.write_ahead_when_full(written_at_once(&self.table))?;
         }
         check_buffered_rows(&self.table.types(), self.table.rows_in_memory())?;
         *self.inserted.lock() += chunk.len() as u64;
@@ -11606,7 +11628,8 @@ impl PhysicalOperator for PhysicalCreateTableAs {
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
         if self.in_file() {
             self.append_unlisted(chunk)?;
-            return self.unlisted().write_ahead_when_full();
+            let table = self.unlisted();
+            return table.write_ahead_when_full(written_at_once(table));
         }
         let mut data = self.data.lock();
         // a full chunk is kept as it is, sharing its vectors, rather than copied

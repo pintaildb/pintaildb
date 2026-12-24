@@ -4360,7 +4360,21 @@ impl EncodingJob {
         }
     }
 
-    /// [`Self::run`] on `threads` threads of its own, until all is done.
+    /// Roughly what a thread that encodes holds, besides the rows: the values of a column of a row group, flat, and
+    /// what compressing them takes.
+    fn bytes_per_thread(&self) -> usize {
+        /// Measured: saving TPC-H's `lineitem`, whose widest column takes 5 MB per row group, took 16 to 21 MB more
+        /// for each thread that encodes.
+        const COPIES: usize = 4;
+        let widest = self.tasks.iter().map(|task| {
+            let (start, end) = task.bounds;
+            encoding_bytes(&self.rows, task.column, start) * (end - start)
+        });
+        COPIES * widest.max().unwrap_or(0)
+    }
+
+    /// [`Self::run`] on up to `threads` threads of its own, until all is done: as many as `memory_limit` has room for
+    /// in the half of it that they may take, and one in any case.
     pub fn run_on(
         &self,
         threads: usize,
@@ -4369,8 +4383,18 @@ impl EncodingJob {
         table: &TableCatalogEntry,
         options: CheckpointOptions,
     ) {
+        let memory = crate::execution::temporary::current();
+        let each = self.bytes_per_thread();
+        let most = memory.limit() / 2 / each.max(1);
+        let mut held = memory.held(pintaildb_common::memory_tag::MemoryTag::ColumnData);
+        // the first is counted where there is room
+        held.try_grow_beside_blocks(each);
+        let mut running = 1;
+        while running < threads.min(self.tasks.len()).min(most) && held.try_grow_beside_blocks(each) {
+            running += 1;
+        }
         std::thread::scope(|scope| {
-            for _ in 0..threads.min(self.tasks.len()) {
+            for _ in 0..running {
                 scope.spawn(|| self.run(buffer, catalog, table, options));
             }
         });
@@ -4400,6 +4424,21 @@ impl EncodingJob {
             bounds: self.bounds.clone(),
             columns: self.tasks.iter().map(|&task| self.prepare(task)).collect(),
         }
+    }
+}
+
+/// Roughly what a value of `column` takes in memory, by the chunk of row `start`.
+fn encoding_bytes(rows: &ColumnDataCollection, column: usize, start: usize) -> usize {
+    const NESTED: usize = 64;
+    let chunk = rows.chunk(start / STANDARD_VECTOR_SIZE);
+    let vector = chunk.column(column);
+    match vector.logical_type().physical_type() {
+        PhysicalType::Varchar => {
+            let texts = (0..chunk.len()).filter_map(|row| vector.str_at(row));
+            16 + texts.map(<[u8]>::len).sum::<usize>() / chunk.len().max(1)
+        }
+        PhysicalType::List | PhysicalType::Array | PhysicalType::Struct => NESTED,
+        physical => physical.size().max(8),
     }
 }
 

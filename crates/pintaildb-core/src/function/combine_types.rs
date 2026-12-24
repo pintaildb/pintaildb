@@ -153,6 +153,10 @@ fn combine_rules(force: bool, left: &LogicalType, right: &LogicalType) -> Option
         if left.is_aggregate_state() != right.is_aggregate_state() {
             return Some(None);
         }
+        // states of rounded sums, which older versions saved, among exact ones
+        if let Some(exact) = super::aggregates::exact_state_of(left, right) {
+            return Some(Some(exact));
+        }
         // we always prefer aliased types
         return Some(Some(if left.alias().is_some() { left } else { right }.clone()));
     }
