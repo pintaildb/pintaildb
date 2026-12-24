@@ -10,6 +10,7 @@
 use super::physical::check_buffered_rows;
 use super::temporary::{Buffered, OperatorMemory, SpillFile, SpillReader, current, estimated_bytes};
 use super::workers;
+use crate::storage::file_limits::file_descriptor_limit;
 use crate::storage::log_writer::can_serialize;
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
@@ -42,6 +43,14 @@ pub const MORSEL_ROWS: usize = 60 * STANDARD_VECTOR_SIZE;
 /// The rows of a run that are gathered at a time to be written: they are held twice meanwhile.
 const WRITE_ROWS: usize = 16 * STANDARD_VECTOR_SIZE;
 
+/// How many runs to merge at once within `limit`, where a row takes `row_bytes` with its key, in a process that may
+/// open `files` files: the rest of it, other sorts among it, needs some too.
+fn merge_width(limit: usize, row_bytes: usize, files: usize) -> usize {
+    let run_bytes = row_bytes.max(1).saturating_mul(STANDARD_VECTOR_SIZE);
+    let width = (limit / MERGE_SHARE / run_bytes).min(files / 4);
+    width.clamp(MIN_MERGE_WIDTH, MAX_MERGE_WIDTH)
+}
+
 /// Where rows come in the input: those of an earlier pipeline first, then those of an earlier morsel.
 type Position = (usize, usize);
 
@@ -61,6 +70,8 @@ pub struct LocalRows {
     pipeline: usize,
     batches: Vec<Batch>,
     count: usize,
+    /// what they take with what sorting them does, whether or not the limit had room for it
+    bytes: usize,
     /// what it took of the memory limit, and how much of that is for rows to come
     reserved: usize,
     ahead: usize,
@@ -185,6 +196,7 @@ impl SortRows {
             return check_buffered_rows(&self.types, rows);
         }
         let bytes = estimated_bytes(chunk) + self.sorting_bytes(chunk);
+        local.bytes += bytes;
         if bytes <= local.ahead {
             local.ahead -= bytes;
             return Ok(());
@@ -227,10 +239,13 @@ impl SortRows {
             at = end;
         }
         drop(sorted);
+        // there may be hundreds of runs before they are merged: none of them keeps its file open
+        run.park()?;
+        let row_bytes = std::mem::take(&mut local.bytes).div_ceil(local.count.max(1));
         {
             let mut gathered = self.gathered.lock();
             gathered.runs.push(run);
-            gathered.row_bytes = gathered.row_bytes.max(local.reserved / local.count.max(1));
+            gathered.row_bytes = gathered.row_bytes.max(row_bytes);
         }
         // the rest of the morsel comes after what went to the run
         local.batches.push(Batch {
@@ -306,26 +321,31 @@ impl SortRows {
         Ok(())
     }
 
-    fn merge(&self, files: Vec<SpillFile>, rows: SortedRun) -> Result<Merge> {
+    fn merge(&self, mut files: Vec<SpillFile>, rows: SortedRun) -> Result<Merge> {
         let memory = current();
         let orders = self.run_orders();
-        let mut runs = Vec::with_capacity(files.len() + 1);
-        for run in files {
-            runs.push(RunInput::File(run.into_reader()?));
-        }
-        let run_bytes = self.gathered.lock().row_bytes.max(1) * STANDARD_VECTOR_SIZE;
-        let width = (memory.limit() / MERGE_SHARE / run_bytes).clamp(MIN_MERGE_WIDTH, MAX_MERGE_WIDTH);
+        let open_files = file_descriptor_limit().map_or(usize::MAX, |limit| limit as usize);
+        let width = merge_width(memory.limit(), self.gathered.lock().row_bytes, open_files);
+        // only the files of the merge at hand are open
+        let open = |files: Vec<SpillFile>| -> Result<Vec<RunInput>> {
+            files
+                .into_iter()
+                .map(|run| Ok(RunInput::File(run.into_reader()?)))
+                .collect()
+        };
         // the earlier runs into one, until few enough are left
-        while runs.len() > width {
-            let rest = runs.split_off(width);
-            let mut merge = Merge::new(runs, self.run_types(), &orders)?;
+        while files.len() > width {
+            let rest = files.split_off(width);
+            let mut merge = Merge::new(open(files)?, self.run_types(), &orders)?;
             let mut merged = memory.spill_file(MemoryTag::OrderBy)?;
             while let Some(chunk) = merge.next_chunk()? {
                 merged.write(&chunk)?;
             }
-            runs = rest;
-            runs.push(RunInput::File(merged.into_reader()?));
+            merged.park()?;
+            files = rest;
+            files.push(merged);
         }
+        let mut runs = open(files)?;
         runs.push(RunInput::Memory {
             rows,
             next: 0,
@@ -515,5 +535,47 @@ impl Merge {
         }
         out.set_len(count);
         Ok(Some(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::temporary::{QueryMemory, with_memory};
+    use super::*;
+    use crate::storage::buffer_pool::BufferPool;
+    use pintaildb_common::value::Value;
+
+    #[test]
+    fn as_many_runs_are_merged_at_once_as_the_limit_has_room_for() {
+        let files = usize::MAX;
+        assert_eq!(merge_width(1_000_000_000, 170, files), MAX_MERGE_WIDTH);
+        assert_eq!(merge_width(100_000_000, 170, files), 35);
+        assert_eq!(merge_width(50_000_000, 170, files), MIN_MERGE_WIDTH);
+        assert_eq!(merge_width(100_000_000, 2_000, files), MIN_MERGE_WIDTH);
+        assert_eq!(merge_width(usize::MAX, 0, files), MAX_MERGE_WIDTH);
+        // what a process may open by default on macOS, and hardly any
+        assert_eq!(merge_width(1_000_000_000, 170, 256), 64);
+        assert_eq!(merge_width(1_000_000_000, 170, 64), MIN_MERGE_WIDTH);
+    }
+
+    /// The size of the rows of a run is known although the limit had room for none of them, and no run keeps its file
+    /// open.
+    #[test]
+    fn runs_without_memory_know_the_size_of_their_rows() {
+        let directory = std::env::temp_dir().join(format!("pintail-sort-runs-{}", std::process::id()));
+        let memory = QueryMemory::new(BufferPool::new(1000), Some(directory), None);
+        with_memory(memory, || {
+            let types = vec![LogicalType::VARCHAR];
+            let rows = SortRows::new(types.clone(), vec![(0, OrderModifiers::ASC_NULLS_LAST)]);
+            let text = Vector::constant(&Value::varchar("x".repeat(1000)));
+            let chunk = DataChunk::from_columns(vec![text], STANDARD_VECTOR_SIZE);
+            for _ in 0..2 * MIN_RUN_ROWS / STANDARD_VECTOR_SIZE {
+                rows.sink(&chunk).unwrap();
+            }
+            let gathered = rows.gathered.lock();
+            assert_eq!(gathered.runs.len(), 2);
+            assert!(gathered.runs.iter().all(SpillFile::is_closed));
+            assert!((2000..2200).contains(&gathered.row_bytes), "{}", gathered.row_bytes);
+        });
     }
 }

@@ -857,6 +857,12 @@ impl SpillFile {
         Ok(())
     }
 
+    /// Whether no writer has it open.
+    #[cfg(test)]
+    pub fn is_closed(&self) -> bool {
+        self.writer.is_none()
+    }
+
     /// How many chunks went in.
     pub fn chunk_count(&self) -> usize {
         self.chunks
