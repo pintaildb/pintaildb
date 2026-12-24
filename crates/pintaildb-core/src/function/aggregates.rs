@@ -381,7 +381,10 @@ fn holistic_functions() -> Vec<AggregateFunctionSet> {
                 (vec![any(), L::BIGINT], any(), kind(CombineAggr)),
             ],
         ),
-        of(&["approx_top_k"], vec![(vec![any(), any()], any(), kind(ApproxTopK))]),
+        of(
+            &["approx_top_k"],
+            vec![(vec![any(), L::BIGINT], any(), kind(ApproxTopK))],
+        ),
         of(
             &["bitstring_agg"],
             vec![
@@ -4001,12 +4004,19 @@ pub fn resolve_state(ty: &LogicalType) -> Result<(Arc<AggregateFunction>, Logica
         })
         .collect();
     let bound = super::binder::bind_aggregate_function(set, placeholders, None, false)?;
-    // an argument kept as ANY binds to NULL: the result of a state that is its result (or holds it) is its layout's
     let mut result = bound.return_type;
+    // the state of a list is its result; with ORDER BY it is the list of its rows
+    if bound.function.kind == AggregateKind::List {
+        result = match arguments.first() {
+            Some(argument) if !ty.aggregate_state_orders().is_empty() => LogicalType::list(argument.clone()),
+            _ => ty.state_layout(),
+        };
+    }
+    // an argument kept as ANY binds to NULL: the result of a state that is its result (or holds it) is its layout's
     if result.id() == LogicalTypeId::SqlNull {
         let layout = ty.state_layout();
         result = match bound.function.kind {
-            AggregateKind::Min | AggregateKind::Max | AggregateKind::List => layout,
+            AggregateKind::Min | AggregateKind::Max => layout,
             AggregateKind::First | AggregateKind::Last | AggregateKind::AnyValue => layout
                 .struct_children()
                 .first()
@@ -4308,6 +4318,77 @@ pub fn combine_state_values(left: &Value, right: &Value, ty: &LogicalType) -> Re
     write_state(function.kind, &combined, ty)
 }
 
+/// The aggregates whose states `combine_aggr` combines into an [`AggregateState::Folding`]: a state is large, however
+/// few rows it is of, and combining two gives one of the same size.
+fn folds_states(kind: super::holistic::Holistic) -> bool {
+    use super::holistic::Holistic::*;
+    matches!(kind, ApproxCountDistinct | ApproxTopK)
+}
+
+/// What the state of a group of `combine_aggr` takes behind its pointer, for the states of type `input`.
+pub fn combined_state_bytes(input: &LogicalType) -> usize {
+    // (with multiplicities, the states are the first member)
+    let states = match input.struct_children() {
+        [(_, states), _] if !input.is_aggregate_state() => states,
+        _ => input,
+    };
+    let folding = std::mem::size_of::<super::holistic_states::Folding>() + 32;
+    match added_states(states) {
+        Ok(Some(AggregateKind::Holistic(super::holistic::Holistic::ApproxCountDistinct))) => {
+            folding + super::hyperloglog::M
+        }
+        // (how many values they keep is in the states)
+        Ok(Some(AggregateKind::Holistic(super::holistic::Holistic::ApproxTopK))) => {
+            folding + super::top_k::TopK::bytes_of(10)
+        }
+        _ => 48,
+    }
+}
+
+/// Registers of sketches as an exported state has them, by row: `None` for a NULL, and an error for a row that is not
+/// the state of a sketch.
+fn read_sketches(states: &Vector, count: usize) -> Result<Vec<Option<[u8; super::hyperloglog::M]>>> {
+    use super::hyperloglog::{HyperLogLog, M, PRECISION};
+    let mut states = states.clone();
+    states.flatten(count);
+    let [precisions, lists] = states.struct_children() else {
+        return Err(state_failure());
+    };
+    let (precisions, mut lists) = (precisions.to_unified(count), lists.clone());
+    lists.flatten(count);
+    let size = lists.list_size();
+    let registers = lists.list_child().to_unified(size);
+    let (values, all_valid) = (registers.data::<u8>(), registers.validity.all_valid());
+    let entries = lists.data::<pintaildb_common::types::ListEntry>();
+    (0..count)
+        .map(|row| {
+            if !states.validity().is_valid(row) {
+                return Ok(None);
+            }
+            let at = precisions.sel.get(row);
+            let mut read = [0; M];
+            let valid = all_valid
+                && lists.validity().is_valid(row)
+                && precisions.validity.is_valid(at)
+                && precisions.data::<u8>()[at] as usize == PRECISION
+                && entries[row].length as usize == M
+                && read.iter_mut().enumerate().all(|(i, register)| {
+                    *register = values[registers.sel.get(entries[row].offset as usize + i)];
+                    *register <= HyperLogLog::MAX_REGISTER
+                });
+            if valid {
+                return Ok(Some(read));
+            }
+            // reading it as a value says what is wrong
+            let kind = super::holistic::Holistic::ApproxCountDistinct;
+            let mut one = super::holistic_states::Folding::numbers(kind, Arc::default());
+            let value = states.get_value(row);
+            one.add_state(&Value::new(states.logical_type().state_layout(), value.data().clone())?)?;
+            Err(state_failure())
+        })
+        .collect()
+}
+
 /// The aggregate of the states `combine_aggr` combines, when it adds them up as numbers on the way in
 /// ([`AggregateFunction::add_states`]) rather than keep them to the end: the states of C++'s layout of counts, sums,
 /// averages and deviations. It depends only on the type of the states, so every state of an aggregate is of one form.
@@ -4322,7 +4403,7 @@ fn added_states(ty: &LogicalType) -> Result<Option<AggregateKind>> {
         | (SumInteger | SumNoOverflow | SumDecimal, PhysicalType::Int128 | PhysicalType::Int64)
         | (SumDouble, PhysicalType::Double | PhysicalType::Struct)
         | (AvgInteger | AvgDecimal | AvgDouble, PhysicalType::Struct) => true,
-        (Holistic(holistic), PhysicalType::Struct) => is_deviation(holistic),
+        (Holistic(holistic), PhysicalType::Struct) => is_deviation(holistic) || folds_states(holistic),
         _ => false,
     };
     Ok(added.then_some(kind))
@@ -4384,7 +4465,9 @@ pub fn repeat_state(state: &Value, times: i128, ty: &LogicalType) -> Result<Valu
         return Ok(Value::null(ty.clone()));
     }
     let kind = state_function(ty)?.kind;
-    if let AggregateState::Rows(rows) = read_state(kind, state, ty)?
+    // (the state of an aggregate with ORDER BY is the list of its rows)
+    if ty.aggregate_state_orders().is_empty()
+        && let AggregateState::Rows(rows) = read_state(kind, state, ty)?
         && (rows.len() as u128).saturating_mul(times as u128) > MAX_REPEATED_ROWS
     {
         return Err(Error::new(ErrorKind::OutOfRange, "Overflow in aggregate state combine"));
@@ -4451,19 +4534,12 @@ pub fn export_state(
         )
     };
     // the aggregates C++ gives no state type (`HasGetStateTypeCallback`)
-    if let AggregateKind::Holistic(
-        super::holistic::Holistic::Histogram
-        | super::holistic::Holistic::HistogramBins
-        | super::holistic::Holistic::HistogramExact
-        | super::holistic::Holistic::Mode
-        | super::holistic::Holistic::Entropy
-        | super::holistic::Holistic::BitstringAgg,
-    ) = function.kind
-    {
+    let layout = state_layout(function.kind, arguments, return_type);
+    if layout.is_none() && function.kind != AggregateKind::User {
         return Err(Error::new(
             ErrorKind::NotImplemented,
             format!(
-                "Aggregate function {} does not have a state type callback defined - cannot export state",
+                "Aggregate function \"{}\" does not have a state type callback defined - cannot export state",
                 function.name
             ),
         ));
@@ -4476,18 +4552,29 @@ pub fn export_state(
         .iter()
         .position(|f| f.kind == function.kind)
         .ok_or_else(not_exportable)?;
-    let ty = match state_layout(function.kind, arguments, return_type) {
-        // `EncodeStateParameters`: an argument the aggregate takes as ANY stays ANY
+    let ty = match layout {
+        // `EncodeStateParameters`: the types the arguments were bound to; `count` and `approx_count_distinct` take any
+        // type as it is, so theirs stays ANY
         Some(layout) => {
+            let quantiles = matches!(
+                function.kind,
+                AggregateKind::Holistic(
+                    super::holistic::Holistic::QuantileCont | super::holistic::Holistic::QuantileDisc
+                )
+            );
             let recorded = arguments
                 .iter()
                 .zip(&function.arguments)
-                .map(|(bound, declared)| {
-                    // the aggregates pintail computes from their rows bind their ANY parameters to the types they get,
-                    // as C++'s binds of them do
-                    let holistic = matches!(function.kind, AggregateKind::Holistic(_))
-                        && function.kind != AggregateKind::Holistic(super::holistic::Holistic::ApproxCountDistinct);
-                    if declared.id() == LogicalTypeId::Any && !holistic {
+                .enumerate()
+                .map(|(at, (bound, declared))| {
+                    if quantiles && at == 1 {
+                        return bound.quantile_argument();
+                    }
+                    let any = matches!(
+                        function.kind,
+                        AggregateKind::Count | AggregateKind::Holistic(super::holistic::Holistic::ApproxCountDistinct)
+                    );
+                    if declared.id() == LogicalTypeId::Any && any {
                         declared
                     } else {
                         bound
@@ -4514,6 +4601,37 @@ pub fn export_state(
 
 // Ported from `BindToAggregateState` and `BindExportedAggregate` of
 // cpp-baseline/src/function/scalar/system/aggregate_export.cpp @ rust-port-baseline
+
+/// The checks of `BindExportedAggregate` of a signature with ANY in it, for an aggregate `name` that is made for the
+/// type of its argument, or whose result or state holds a value of it.
+fn complete_signature(name: &str, kind: AggregateKind, arguments: &[LogicalType]) -> Result<()> {
+    use super::holistic::Holistic as H;
+    use AggregateKind::*;
+    let any = |at: usize| arguments.get(at).is_some_and(|ty| ty.id() == LogicalTypeId::Any);
+    let message =
+        match kind {
+            Min | Max | First | Last | AnyValue | List if any(0) => "requires a concrete type for signature argument 1",
+            Holistic(
+                H::Mode
+                | H::Entropy
+                | H::Histogram
+                | H::HistogramBins
+                | H::HistogramExact
+                | H::StringAgg
+                | H::MinN
+                | H::MaxN,
+            ) if any(0) => "requires a concrete type for signature argument 1",
+            Holistic(H::ApproxTopK) if any(0) => "signature does not resolve a complete result type",
+            Holistic(
+                H::ArgMin | H::ArgMax | H::ArgMinNull | H::ArgMaxNull | H::ArgMinNullsLast | H::ArgMaxNullsLast,
+            ) if any(0) => "signature does not resolve a complete result type",
+            Holistic(
+                H::ArgMin | H::ArgMax | H::ArgMinNull | H::ArgMaxNull | H::ArgMinNullsLast | H::ArgMaxNullsLast,
+            ) if any(1) => "signature does not resolve a complete state type",
+            _ => return Ok(()),
+        };
+    Err(Error::new(ErrorKind::Binder, format!("Aggregate {name} {message}")))
+}
 
 /// `to_aggregate_state(data, name, signature[, constant_parameters[, order_by]])`: `data` as a
 /// state of the aggregate `name` bound with the types of `signature`. `resolve_type` reads a
@@ -4753,10 +4871,11 @@ pub fn bind_to_aggregate_state(
             error.message
         ))
     })?;
+    complete_signature(&name, bound.function.kind, &argument_types)?;
     for (index, (requested, declared)) in argument_types.iter().zip(&bound.function.arguments).enumerate() {
         if requested.id() == LogicalTypeId::Any && declared.id() != LogicalTypeId::Any {
             return Err(binder(format!(
-                "Aggregate {name} requires a concrete type for signature argument {}",
+                "Could not re-bind exported aggregate {name}: signature argument {} cannot be ANY",
                 index + 1
             )));
         }
@@ -6556,6 +6675,51 @@ impl SpilledStates {
     }
 }
 
+/// Combines the states in `input`, of an aggregate that [`folds_states`] names, into those of the groups of their rows.
+fn add_folded_states(
+    kind: super::holistic::Holistic,
+    input: &Vector,
+    count: usize,
+    rows: &[(usize, usize)],
+    states: &mut [AggregateState],
+) -> Result<()> {
+    use super::holistic_states::Folding;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let constants = Arc::default();
+    let folding = |state: &mut AggregateState, add: &dyn Fn(&mut Folding) -> Result<()>| {
+        if let AggregateState::Rows(_) = state {
+            *state = AggregateState::Folding(Box::new(Folding::numbers(kind, Arc::clone(&constants))));
+        }
+        match state {
+            AggregateState::Folding(state) => add(state),
+            _ => Err(state_failure()),
+        }
+    };
+    if kind == super::holistic::Holistic::ApproxCountDistinct {
+        let sketches = read_sketches(input, count)?;
+        for &(row, group) in rows {
+            if let Some(registers) = &sketches[row] {
+                folding(&mut states[group], &|state| {
+                    state.add_registers(registers);
+                    Ok(())
+                })?;
+            }
+        }
+        return Ok(());
+    }
+    let layout = input.logical_type().state_layout();
+    for &(row, group) in rows {
+        let value = input.get_value(row);
+        if !value.is_null() {
+            let value = Value::new(layout.clone(), value.data().clone())?;
+            folding(&mut states[group], &|state| state.add_state(&value))?;
+        }
+    }
+    Ok(())
+}
+
 /// Combines `added` into `state`, which is an empty [`AggregateState::Rows`] before the first.
 fn add_state(kind: AggregateKind, state: &mut AggregateState, added: &AggregateState) -> Result<()> {
     if let (
@@ -7972,6 +8136,12 @@ impl AggregateFunction {
             let Some(kind) = added_states(ty)? else {
                 return Ok(false);
             };
+            if let AggregateKind::Holistic(holistic) = kind
+                && folds_states(holistic)
+            {
+                add_folded_states(holistic, input, count, rows, states)?;
+                return Ok(true);
+            }
             let Some((added, _)) = import_states_typed(kind, input, count) else {
                 return Ok(false);
             };
@@ -7994,6 +8164,11 @@ impl AggregateFunction {
         let Some(kind) = added_states(values.logical_type())? else {
             return Ok(false);
         };
+        if let AggregateKind::Holistic(holistic) = kind
+            && folds_states(holistic)
+        {
+            return self.add_repeated_states(holistic, &input, count, rows, states);
+        }
         let Some((added, nulls)) = import_states_typed(kind, values, count) else {
             return Ok(false);
         };
@@ -8019,6 +8194,47 @@ impl AggregateFunction {
                 n => add_state(kind, &mut states[group], &repeat_numbers(kind, added[row].clone(), n)?)?,
             }
         }
+        Ok(true)
+    }
+
+    /// [`Self::add_states`] of the states that [`folds_states`] names, each with how often it counts.
+    fn add_repeated_states(
+        &self,
+        holistic: super::holistic::Holistic,
+        input: &Vector,
+        count: usize,
+        rows: &[(usize, usize)],
+        states: &mut [AggregateState],
+    ) -> Result<bool> {
+        let [values, times] = input.struct_children() else {
+            return Ok(false);
+        };
+        let times = times.to_unified(count);
+        let repeats = times.data::<i64>();
+        let mut taken = Vec::with_capacity(rows.len());
+        for &(row, group) in rows {
+            let at = times.sel.get(row);
+            if !input.validity().is_valid(row) || !times.validity.is_valid(at) || repeats[at] == 0 {
+                continue;
+            }
+            if repeats[at] < 0 {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "combine_aggr multiplicity must be non-negative",
+                ));
+            }
+            // (a sketch of rows seen twice is the sketch of the rows)
+            if repeats[at] == 1 || holistic == super::holistic::Holistic::ApproxCountDistinct {
+                taken.push((row, group));
+                continue;
+            }
+            add_folded_states(holistic, values, count, &taken, states)?;
+            taken.clear();
+            let ty = values.logical_type();
+            let state = repeat_state(&values.get_value(row), i128::from(repeats[at]), ty)?;
+            add_folded_states(holistic, &Vector::constant(&state), 1, &[(0, group)], states)?;
+        }
+        add_folded_states(holistic, values, count, &taken, states)?;
         Ok(true)
     }
 

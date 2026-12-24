@@ -1197,8 +1197,25 @@ fn distinct_count(rows: &[Value]) -> Result<i64> {
     Ok(keys.len() as i64)
 }
 
+/// `Bit::BitwiseAnd`, `BitwiseOr` and `BitwiseXor` of two BITs, as `bit_and`, `bit_or` and `bit_xor` combine them.
+pub(super) fn bit_strings_of(kind: Holistic, left: &[u8], right: &[u8]) -> Result<Vec<u8>> {
+    let (name, combine): (_, fn(u8, u8) -> u8) = match kind {
+        Holistic::BitAnd => ("AND", |a, b| a & b),
+        Holistic::BitOr => ("OR", |a, b| a | b),
+        Holistic::BitXor => ("XOR", |a, b| a ^ b),
+        _ => return Err(Error::new(ErrorKind::InvalidInput, "Invalid aggregate state")),
+    };
+    if bit::bit_length(left) != bit::bit_length(right) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("Cannot {name} bit strings of different sizes"),
+        ));
+    }
+    Ok(bit::bitwise(left, right, combine))
+}
+
 /// `bit_and` and the like over BIT: every value must have the same length.
-fn bit_strings(rows: &[Value], ty: &LogicalType, name: &str, combine: fn(u8, u8) -> u8) -> Result<Value> {
+fn bit_strings(kind: Holistic, rows: &[Value], ty: &LogicalType) -> Result<Value> {
     let mut result: Option<Vec<u8>> = None;
     for row in rows {
         let ValueData::Bytes(value) = row.data() else {
@@ -1206,13 +1223,7 @@ fn bit_strings(rows: &[Value], ty: &LogicalType, name: &str, combine: fn(u8, u8)
         };
         result = Some(match result {
             None => value.clone(),
-            Some(bits) if bit::bit_length(&bits) == bit::bit_length(value) => bit::bitwise(&bits, value, combine),
-            Some(_) => {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("Cannot {name} bit strings of different sizes"),
-                ));
-            }
+            Some(bits) => bit_strings_of(kind, &bits, value)?,
         });
     }
     result.map_or_else(
@@ -1307,9 +1318,7 @@ pub fn finish(kind: Holistic, rows: &[Value], ty: &LogicalType) -> Result<Value>
                 Value::boolean(flags.iter().any(|f| *f))
             }
         }
-        BitAnd if ty.id() == LogicalTypeId::Bit => bit_strings(rows, ty, "AND", |a, b| a & b)?,
-        BitOr if ty.id() == LogicalTypeId::Bit => bit_strings(rows, ty, "OR", |a, b| a | b)?,
-        BitXor if ty.id() == LogicalTypeId::Bit => bit_strings(rows, ty, "XOR", |a, b| a ^ b)?,
+        BitAnd | BitOr | BitXor if ty.id() == LogicalTypeId::Bit => bit_strings(kind, rows, ty)?,
         BitAnd => bits(rows, ty, |a, b| a & b)?,
         BitOr => bits(rows, ty, |a, b| a | b)?,
         BitXor => bits(rows, ty, |a, b| a ^ b)?,

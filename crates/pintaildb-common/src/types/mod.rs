@@ -782,6 +782,15 @@ impl LogicalType {
             .map_or(&[], |s| s.orders.as_slice())
     }
 
+    /// What a state of `quantile_cont` or `quantile_disc` says of the argument of this type that asks for quantiles:
+    /// DOUBLE, or a list of them.
+    pub fn quantile_argument(&self) -> LogicalType {
+        match self.id() {
+            LogicalTypeId::List | LogicalTypeId::Array => LogicalType::list(LogicalType::DOUBLE),
+            _ => LogicalType::DOUBLE,
+        }
+    }
+
     /// The constants the arguments of a state of [`Self::aggregate_state_of`] were bound to.
     pub fn aggregate_state_constants(&self) -> &[Option<crate::value::Value>] {
         self.info

@@ -892,6 +892,7 @@ test/planner/projection_binding.test
 test/sql/aggregate/aggregate_state_export/aggregate_state_union.test
 test/sql/aggregate/aggregate_state_export/approx_count_distinct_export_state.test
 test/sql/aggregate/aggregate_state_export/approx_quantile_export_state.test
+test/sql/aggregate/aggregate_state_export/approx_top_k_export_state.test
 test/sql/aggregate/aggregate_state_export/arg_min_max_export_state.test
 test/sql/aggregate/aggregate_state_export/avg_time_export_state.test
 test/sql/aggregate/aggregate_state_export/avg_timestamp_export_state.test
@@ -916,6 +917,7 @@ test/sql/aggregate/aggregate_state_export/test_combine_aggr.test
 test/sql/aggregate/aggregate_state_export/test_corr_state_export.test
 test/sql/aggregate/aggregate_state_export/test_covar_export_state.test
 test/sql/aggregate/aggregate_state_export/test_export_state_distinct.test
+test/sql/aggregate/aggregate_state_export/test_export_state_finalize_limits.test
 test/sql/aggregate/aggregate_state_export/test_sorted_aggregate_state_bounds.test
 test/sql/aggregate/aggregate_state_export/test_sorted_aggregate_state_types.test
 test/sql/aggregate/aggregate_state_export/test_state_export_opaque.test
