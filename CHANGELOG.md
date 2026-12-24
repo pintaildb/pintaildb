@@ -80,7 +80,7 @@
   Still going past the limit are `median`, `count(DISTINCT x)` and the like over all rows up to the current one, frames up
   to the last row, and a frame that is itself larger than the limit. The last digits of `stddev`, variances, `sem` and
   `product` can change where a partition has no more rows than its frames reach back
-  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+  ([#91](https://github.com/pintaildb/pintaildb/pull/91)).
 
 ### Performance
 
