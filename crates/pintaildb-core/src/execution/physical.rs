@@ -6073,7 +6073,7 @@ impl PhysicalAggregate {
             };
             let filtered = input.filtered.as_deref();
             let taken = filtered.map_or(rows, <[usize]>::len).max(1);
-            let text = crate::function::aggregates::text_bytes(vector, filtered, rows) / taken;
+            let text = || crate::function::aggregates::text_bytes(vector, filtered, rows) / taken;
             let folding = aggregate.function.folding_bytes(vector.logical_type(), groups, text);
             if let Some((row, group, state)) = folding {
                 row_bytes += row;
