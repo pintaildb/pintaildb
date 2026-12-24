@@ -26,7 +26,8 @@
   error, if another connection had changed the table meanwhile. Tables with a primary key were not affected
   ([#NN](https://github.com/pintaildb/pintaildb/pull/NN)).
 - An `ALTER TABLE` or `COMMENT ON` in a transaction dropped, without an error, what other connections had committed to the table
-  since the transaction started. Now their changes are kept. If the transaction changed rows of the table too, or others
+  since the transaction started; in a database in memory, only if the transaction had changed rows of the table before that. Now
+  their changes are kept. If the transaction changed rows of the table too, or others
   changed rows after the `ALTER`, its `COMMIT` fails with a transaction conflict and changes nothing: run it again
   ([#NN](https://github.com/pintaildb/pintaildb/pull/NN)).
 
