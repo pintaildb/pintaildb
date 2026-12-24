@@ -5328,6 +5328,17 @@ impl ClientContext {
         Ok(Self::success())
     }
 
+    /// `table` of `database` has its first `rows` rows again, after a statement that adds some failed. Where those can't
+    /// be read, nothing more is done to the database until it is opened again, which has them.
+    fn undo_append(database: &DatabaseInstance, table: &pintaildb_core::catalog::TableCatalogEntry, rows: usize) {
+        if let Err(error) = table.truncate(rows) {
+            database.invalidate(&format!(
+                "The rows of a statement that failed can't be taken back: {}",
+                error.message
+            ));
+        }
+    }
+
     /// A commit to `database`, as far as this connection can fail one. Its lock is `held` since it was written, if it is.
     fn log_commit_of(&self, database: &Arc<DatabaseInstance>, held: Option<statement_lock::Writing<'_>>) -> Result<()> {
         let abort = self.setting_text("debug_checkpoint_abort").to_lowercase();
@@ -6068,7 +6079,7 @@ impl ClientContext {
             if result.is_err()
                 && let (Some(table), Some(rows)) = (&appending, rows)
             {
-                table.truncate(rows);
+                Self::undo_append(&db, table, rows);
             }
             match (result, before) {
                 (Ok(result), Some(before)) => match self.fork().expect("started above").claim_changes() {
@@ -6098,7 +6109,7 @@ impl ClientContext {
             if result.is_err()
                 && let (Some(table), Some(rows)) = (&appending, rows)
             {
-                table.truncate(rows);
+                Self::undo_append(&db, table, rows);
             }
             match (result, before) {
                 (Ok(result), Some(before)) => match db.catalog.claim_changes(&before) {
@@ -10072,6 +10083,31 @@ fn check_shredding_type(ty: &pintaildb_common::types::LogicalType) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rows stay up to where a table is cut, also where that is within rows in memory or a row group in blocks.
+    #[test]
+    fn a_table_is_cut_within_its_parts() {
+        let folder = std::env::temp_dir().join(format!("pintaildb-cut-table-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut c = ClientContext::new(DatabaseInstance::open_file(&folder.join("cut.db"), false).unwrap());
+        c.query("PRAGMA disable_checkpoint_on_shutdown").unwrap();
+        // 100 rows in memory, two row groups in blocks and more rows
+        for rows in [250_000usize, 122_980, 100, 60, 0] {
+            c.query("CREATE OR REPLACE TABLE t (i BIGINT)").unwrap();
+            c.query("INSERT INTO t FROM range(100)").unwrap();
+            c.query("INSERT INTO t FROM range(100, 300000)").unwrap();
+            let table = c.catalog().get_table(None, "t").unwrap();
+            assert!(table.source().is_some());
+            table.truncate(rows).unwrap();
+            assert_eq!(table.row_count(), rows);
+            let result = c.query("SELECT count(*), coalesce(sum(i), 0) FROM t").unwrap();
+            let sum = rows * rows.saturating_sub(1) / 2;
+            assert_eq!(result.value(0, 0).try_to_string().unwrap(), rows.to_string());
+            assert_eq!(result.value(1, 0).try_to_string().unwrap(), sum.to_string());
+        }
+        drop(c);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 
     /// The text of each box of an EXPLAIN, a line per line of a box and the name of the operator
     /// on a line of its own, as the boxes do not matter to what the tests look for.
