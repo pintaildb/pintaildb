@@ -24,7 +24,8 @@ fn the_same_as_in_memory() {
             "CREATE TABLE t AS SELECT i, (i * 7919 % 1000)::INTEGER AS a, (i * 104729 % 1000)::BIGINT AS b, \
                  CASE WHEN i % 13 = 0 THEN NULL ELSE (i * 31 % 100)::DOUBLE END AS c, \
                  CASE WHEN i % 17 = 0 THEN NULL ELSE 'name ' || i % 50 END AS s, \
-                 CASE i // 2048 % 3 WHEN 0 THEN i % 2 * 2 WHEN 1 THEN 1 ELSE i % 3 END AS v \
+                 CASE i // 2048 % 3 WHEN 0 THEN i % 2 * 2 WHEN 1 THEN 1 ELSE i % 3 END AS v, \
+                 CASE WHEN i % 11 = 0 THEN NULL ELSE i * 37 % 1000 END::SMALLINT AS n, (i // 700 % 5)::TINYINT AS w \
              FROM range(150000) r(i)",
         )
         .unwrap();
@@ -54,6 +55,15 @@ fn the_same_as_in_memory() {
         // of a vector's rows, the first part keeps none, all or some
         "v = 1 AND a < 990",
         "v = 1 AND a < 990 AND c < 90",
+        // ranges only: most rows left after each, few after the first or the second, NULLs, and runs of a value
+        "n < 990 AND a < 990 AND b < 990",
+        "a < 990 AND n BETWEEN 10 AND 20 AND b < 990 AND w <> 9",
+        "a = 7 AND n < 990 AND b < 990",
+        "w < 4 AND a < 990 AND n >= 10",
+        "w = 2 AND n < 500",
+        "n < 990 AND w >= 0 AND b < 900 AND c < 90",
+        "a < 990 AND n < 990 AND b < 0",
+        "n >= 0",
         // NULLs in a part of its own, and in one that takes them
         "c < 90 AND a < 990",
         "a < 990 AND (c IS NULL OR c < 50)",
@@ -67,6 +77,7 @@ fn the_same_as_in_memory() {
         "sum(a), sum(b), sum(c), count(s), sum(i)",
         "sum(a + b), count(c)",
         "sum(rowid), count(v)",
+        "sum(n), sum(w), count(n)",
     ];
     let same = |connection: &mut Connection, query: &dyn Fn(&str) -> String| {
         let expected = rows(connection, &query("t"));

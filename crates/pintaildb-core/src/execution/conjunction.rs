@@ -311,7 +311,7 @@ fn test_column<K: Keep>(expr: &BoundExpr, input: &DataChunk, keep: K) -> Result<
 }
 
 /// The rows marked, in order.
-fn rows_of(marks: &[u64]) -> Vec<u32> {
+pub(super) fn rows_of(marks: &[u64]) -> Vec<u32> {
     // room for the 64 rows that `push_rows` writes before it cuts them back
     let count: usize = marks.iter().map(|word| word.count_ones() as usize).sum();
     let mut rows = Vec::with_capacity(count + 64);
