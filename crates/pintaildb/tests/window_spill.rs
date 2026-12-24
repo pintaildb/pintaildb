@@ -136,7 +136,7 @@ const WHOLE: [&str; 20] = [
 
 /// Frames that move with the row: of few rows and of more than a part of the sort has, with ends before and after it, and
 /// with offsets that differ from row to row, so that a frame has rows from before those of the one before.
-const MOVING: [&str; 24] = [
+const MOVING: [&str; 27] = [
     "avg(d) OVER (ORDER BY i ROWS 5 PRECEDING), sum(d) OVER (ORDER BY i ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING)",
     "sum(d) OVER (ORDER BY o ROWS 30000 PRECEDING), count(s) OVER (ORDER BY o ROWS BETWEEN 1 FOLLOWING AND 9000 FOLLOWING)",
     "sum(k) OVER (ORDER BY o RANGE 5 PRECEDING), avg(d) OVER (ORDER BY o RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING), rank() OVER (ORDER BY o)",
@@ -160,6 +160,10 @@ const MOVING: [&str; 24] = [
     "sum(k) OVER (ORDER BY i ROWS BETWEEN o * 90 PRECEDING AND o FOLLOWING), count(*) OVER (ORDER BY i ROWS BETWEEN o FOLLOWING AND 40 FOLLOWING)",
     "sum(k) OVER (ORDER BY i RANGE BETWEEN CASE WHEN i % 20011 = 20010 THEN 19000 ELSE 1 END PRECEDING AND CURRENT ROW), row_number() OVER (ORDER BY i)",
     "sum(d) OVER (ORDER BY i ROWS 3 PRECEDING), sum(d) OVER (ORDER BY i), row_number() OVER (ORDER BY i), lag(s) OVER (ORDER BY i)",
+    // frames without rows, and those of all rows or of none, far from their row
+    "sum(d) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 5 PRECEDING), count(*) OVER (ORDER BY i ROWS BETWEEN 5 FOLLOWING AND 2 FOLLOWING), count(*) OVER (ORDER BY i RANGE BETWEEN 1 PRECEDING AND 5 PRECEDING)",
+    "sum(d) OVER (ORDER BY i ROWS BETWEEN 90000 PRECEDING AND 80000 PRECEDING), max(s) OVER (ORDER BY i ROWS BETWEEN 25000 PRECEDING AND 24990 PRECEDING), min(k) OVER (ORDER BY i ROWS BETWEEN 25000 FOLLOWING AND 90000 FOLLOWING)",
+    "avg(d) OVER (ORDER BY nullif(o, 3) DESC NULLS LAST RANGE BETWEEN 4 PRECEDING AND 2 PRECEDING), sum(d) OVER (ORDER BY nullif(o, 3) DESC NULLS LAST RANGE BETWEEN 1 FOLLOWING AND 200 FOLLOWING), min(s) OVER (ORDER BY nullif(o, 3) DESC NULLS LAST GROUPS BETWEEN 1 FOLLOWING AND 3 FOLLOWING)",
     // the digits of these go by where the distinct values are among all rows: they stay in memory
     "stddev(DISTINCT o) OVER (ORDER BY i ROWS 50 PRECEDING), sum(d) OVER (ORDER BY i ROWS 50 PRECEDING)",
 ];

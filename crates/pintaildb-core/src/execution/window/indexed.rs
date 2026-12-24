@@ -24,7 +24,7 @@ use pintaildb_common::hash::{hash_bytes, hash_vector, murmur64};
 use pintaildb_common::types::decimal::MAX_WIDTH;
 use pintaildb_common::types::{ListEntry, LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::vector::{SelectionVector, StringCopy, Vector};
-use pintaildb_parser::ast::WindowExclude;
+use pintaildb_parser::ast::{WindowBoundary, WindowExclude};
 use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -1611,7 +1611,13 @@ impl Evaluation<'_> {
     }
 
     /// The fold of the `frame` of a `row` of the partition from `begin` on, whose tree counts from there.
-    fn fold_of<F: Fold>(&self, tree: &SegmentTree<F>, begin: usize, row: usize, frame: (usize, usize)) -> F::State {
+    fn fold_of<F: Fold>(
+        &self,
+        tree: &SegmentTree<Partition<F>>,
+        begin: usize,
+        row: usize,
+        frame: (usize, usize),
+    ) -> F::State {
         let missing = tree.fold().missing;
         let evaluate = |own: Option<usize>, (from, to): (usize, usize)| {
             tree.evaluate(own.map(|own| missing + own), (missing + from, missing + to))
