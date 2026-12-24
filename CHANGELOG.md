@@ -45,6 +45,10 @@
 
 ### Fixes
 
+- While a transaction or a streamed result was open, a large `INSERT` of another connection could write over rows that were still
+  read, after these were dropped or changed and a checkpoint ran. Queries then failed with "Corrupt database file" or returned
+  wrong values, which later statements could save. Such an `INSERT` now writes elsewhere until nobody reads the old rows
+  ([#88](https://github.com/pintaildb/pintaildb/pull/88)).
 - A transaction that adds rows to a large table no longer reads the whole table into memory when it commits: one row added to
   6 million takes 13 MB and 0.02 s, where it took 1.7 GB and 0.9 s. A large `INSERT` into a table that a transaction made
   keeps to `memory_limit` right after the commit, not only once the database is opened again
