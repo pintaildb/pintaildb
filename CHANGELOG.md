@@ -37,6 +37,10 @@
 
 ### Fixes
 
+- A transaction that adds rows to a large table no longer reads the whole table into memory when it commits: one row added to
+  6 million takes 13 MB and 0.02 s, where it took 1.7 GB and 0.9 s. A large `INSERT` into a table that a transaction made
+  keeps to `memory_limit` right after the commit, not only once the database is opened again
+  ([#81](https://github.com/pintaildb/pintaildb/pull/81)).
 - A large `INSERT` or `COPY` into a table whose earlier rows no checkpoint has written to the file yet no longer keeps all its
   rows in memory: 6 million rows take 260 MB at a `memory_limit` of 200 MB, where they took 4.3 GB, and half the time
   ([#78](https://github.com/pintaildb/pintaildb/pull/78)).
@@ -117,6 +121,9 @@
   ([#75](https://github.com/pintaildb/pintaildb/pull/75)).
 - `sum` and `avg` of whole numbers and small DECIMALs without GROUP BY are faster behind a filter on a table in a database
   file ([#79](https://github.com/pintaildb/pintaildb/pull/79)).
+- `bit_and`, `bit_or`, `bit_xor`, `bool_and`, `bool_or`, `corr`, `covar_pop`, `covar_samp`, the `regr_` functions, `skewness`,
+  `kurtosis`, `product`, `fsum` and `favg` are faster, above all with many groups
+  ([#80](https://github.com/pintaildb/pintaildb/pull/80)).
 - `sum`, `avg`, `min`, `max` and `count` of columns with NULLs are faster without GROUP BY, above all on tables in a database
   file ([#82](https://github.com/pintaildb/pintaildb/pull/82)).
 
