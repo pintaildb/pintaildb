@@ -281,3 +281,142 @@ fn changed_rows_in_the_log_stay_in_front() {
         assert_eq!(row(&mut connection, sql), expected, "after {statement}");
     }
 }
+
+/// How many bytes the file of `folder` has, and the blocks that are used of it.
+fn size(connection: &mut Connection, folder: &Path) -> (u64, String) {
+    let used = "SELECT used_blocks FROM pragma_database_size() WHERE database_name = 'f'";
+    let bytes = std::fs::metadata(folder.join("rows.db")).unwrap().len();
+    (bytes, row(connection, used)[0].clone())
+}
+
+/// A process that ends at each point of a commit or of the checkpoint after it: the insert is there or it isn't, and
+/// what it wrote is written over by the next one, so that the file ends as one that nothing happened to.
+#[test]
+fn a_crash_at_each_point_leaves_all_rows_or_none() {
+    let clean = Folder::new("no-crash");
+    let mut connection = open(&clean.0);
+    let insert = format!("INSERT INTO t0 SELECT * FROM {}", source(&clean.0, 1));
+    let create = [
+        "CREATE TABLE t0 (i BIGINT, s VARCHAR)",
+        "INSERT INTO t0 VALUES (-1, 'first')",
+    ];
+    for statement in create
+        .iter()
+        .copied()
+        .chain([insert.as_str(), "CHECKPOINT", "CHECKPOINT"])
+    {
+        run(&mut connection, statement);
+    }
+    let expected = size(&mut connection, &clean.0);
+    for point in [
+        "before_wal_flush",
+        "after_free_list_write",
+        "before_header",
+        "before_truncate",
+        "before_wal_finish",
+    ] {
+        let folder = Folder::new(point);
+        let mut connection = open(&folder.0);
+        for statement in create {
+            run(&mut connection, statement);
+        }
+        let in_commit = point == "before_wal_flush";
+        // more than once, as blocks that are lost add up
+        for _ in 0..3 {
+            if !in_commit && row(&mut connection, "SELECT count(*) FROM t0")[0] == "1" {
+                run(&mut connection, &insert);
+            }
+            run(&mut connection, &format!("SET debug_checkpoint_abort = '{point}'"));
+            let crash = if in_commit { insert.as_str() } else { "CHECKPOINT" };
+            assert!(connection.query(crash).is_err(), "{point}");
+            drop(connection);
+            connection = open(&folder.0);
+            check(&mut connection, 0, !in_commit);
+        }
+        if in_commit {
+            run(&mut connection, &insert);
+        }
+        // the second checkpoint has the blocks that the first one freed
+        run(&mut connection, "CHECKPOINT");
+        run(&mut connection, "CHECKPOINT");
+        check(&mut connection, 0, true);
+        let (bytes, used) = size(&mut connection, &folder.0);
+        println!("{point}: {bytes} bytes, {used} blocks used; without a crash: {expected:?}");
+        assert_eq!(used, expected.1, "{point}");
+        // two blocks of metadata may be elsewhere
+        assert!(
+            bytes <= expected.0 + 2 * 262_144,
+            "{point}: {bytes} bytes, {expected:?}"
+        );
+    }
+}
+
+/// Two inserts in a transaction, with the rows before them deleted beside them, and tables with a key or an index.
+#[test]
+fn transactions_and_keys_with_rows_in_the_log() {
+    let folder = Folder::new("transactions-and-keys");
+    let mut connection = open(&folder.0);
+    let from = source(&folder.0, 1);
+    let tables = [
+        ("plain", "i BIGINT, s VARCHAR", ""),
+        ("keyed", "i BIGINT PRIMARY KEY, s VARCHAR", ""),
+        ("indexed", "i BIGINT, s VARCHAR", "CREATE INDEX by_i ON indexed (i)"),
+    ];
+    for (name, columns, index) in tables {
+        run(&mut connection, &format!("CREATE TABLE {name} ({columns})"));
+        if !index.is_empty() {
+            run(&mut connection, index);
+        }
+        run(
+            &mut connection,
+            &format!("INSERT INTO {name} SELECT -i, 'old' FROM range(1, 5001) r(i)"),
+        );
+        for end in ["ROLLBACK", "COMMIT"] {
+            run(&mut connection, "BEGIN");
+            run(&mut connection, &format!("INSERT INTO {name} SELECT * FROM {from}"));
+            run(
+                &mut connection,
+                &format!("DELETE FROM {name} WHERE i < 0 AND i % 2 = 0"),
+            );
+            run(
+                &mut connection,
+                &format!("INSERT INTO {name} SELECT i + {ROWS}, s FROM {from}"),
+            );
+            run(&mut connection, end);
+            let count = row(&mut connection, &format!("SELECT count(*) FROM {name}"))[0].clone();
+            let expected = if end == "COMMIT" { 2 * ROWS + 2500 } else { 5000 };
+            assert_eq!(count, expected.to_string(), "{name}, {end}");
+        }
+        // and one that isn't in a transaction, after more rows that only the log has
+        run(&mut connection, &format!("INSERT INTO {name} VALUES (-6000, 'old')"));
+        run(
+            &mut connection,
+            &format!("INSERT INTO {name} SELECT i + 2 * {ROWS}, s FROM {from}"),
+        );
+        let again = format!("INSERT INTO {name} SELECT i - {ROWS}, s FROM {from}");
+        assert_eq!(connection.query(&again).is_err(), name == "keyed", "{name}");
+        if name != "keyed" {
+            run(
+                &mut connection,
+                &format!("DELETE FROM {name} WHERE i < 0 AND s <> 'old'"),
+            );
+        }
+    }
+    let all = 3 * ROWS;
+    let old: u64 = (1..=5000).step_by(2).sum::<u64>() + 6000;
+    for statement in ["SELECT 1", "SELECT 1", "CHECKPOINT"] {
+        run(&mut connection, statement);
+        drop(connection);
+        connection = open(&folder.0);
+        for (name, _, _) in tables {
+            let sql =
+                format!("SELECT count(*), sum(i), count(*) FILTER (s = 'old'), count(DISTINCT rowid) FROM {name}");
+            let rows = all + 2501;
+            let sum = all * (all - 1) / 2 - old;
+            let expected = [rows.to_string(), sum.to_string(), "2501".to_string(), rows.to_string()];
+            assert_eq!(row(&mut connection, &sql), expected, "{name} after {statement}");
+            let one = format!("SELECT count(*) FROM {name} WHERE i = 200000");
+            assert_eq!(row(&mut connection, &one)[0], "1", "{name} after {statement}");
+        }
+    }
+}
