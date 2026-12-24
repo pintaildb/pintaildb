@@ -1501,6 +1501,56 @@ placed it otherwise.
   that the CPU decodes. Nor the batch that each thread gathers for an aggregate whose rows come from the CPU (`gpu = 'force'` only): 2 MiB for
   each input column, and as much again for its NULLs.
 - **Wrapped blocks (Metal):** the scanner's buffers over blocks that are gone are let go when a scan ends, and during a scan each time the number of
-  wrapped blocks has doubled. Such a buffer does not
-  keep the memory of a block that is evicted after the last scan. Measured with `footprint` on an M1 Pro after three runs of TPC-H Q1 at scale 10,
-  once `memory_limit` is lowered from 4 GB to 60 MB: 586 MB fall to 131 MB with the GPU and 567 to 132 MB without.
+  wrapped blocks has doubled. Such a buffer does not keep the memory of a block that is evicted after the last scan. Measured with `footprint` on an
+  M1 Pro after three runs of TPC-H Q1 at scale 10, once `memory_limit` is lowered from 4 GB to 60 MB: 586 MB fall to 131 MB with the GPU and 567 to
+  132 MB without.
+- **What the 64 MB cost:** a repeated query whose decoded columns need more takes new buffers each time. Text and integer groups with sums of a column
+  with NULLs, 30 million rows: 24 ms, 19 before the limit, 109 on the CPU. Six other queries were at most 1 ms slower.
+
+### 12.31 The branch as it is to be merged (2026-12-24)
+
+With main 3e4a061c merged in, on the machine and files of §12.28 and §12.29, while the laptop was in light use.
+
+**With `gpu` off, against main 3e4a061c:**
+
+| | main | branch | branch / main | main / main |
+|---|---:|---:|---:|---:|
+| 22 TPC-H queries (scale 1) and 5 column scans, 1 thread | 860 ms | 866 ms | 1.007 | 1.008 |
+| the same, 8 threads | 235 ms | 245 ms | 1.043 | 1.013 |
+| first query of a new process, 5 queries | 78 ms | 77 ms | 0.987 | 0.962 |
+| shell's size | 94.3 MB | 95.2 MB | 1.009 | |
+
+The 4 % at 8 threads comes from times in whole milliseconds: 6 of the queries that stood out, and the scattered NULLs, again with 12 to 40 runs in
+each of 12 alternating rounds give 0.96 to 1.03, main against itself 0.95 to 1.00. One scan stays slower: `sum` and `count` of a column with scattered
+NULLs, 1 thread, 85.7 against 83.2 ms (3 %), with 8 threads 14.7 against 14.5 ms (2 %); see §12.29.
+
+**Against DuckDB 2.0.1**, 8 threads, medians of 3 rounds; all results were the same. The filters are faster on the CPU than in §12.28, as main tests them
+in place now, and five cases of `OR` and `AND` are new:
+
+| 30M rows, ms | DuckDB | CPU | `auto` | `auto` used | first run: DuckDB | CPU | `auto` |
+|---|---:|---:|---:|---|---:|---:|---:|
+| TPC-H Q1 SF10 | 167 | 104 | 26 | GPU | 194 | 163 | 147 |
+| TPC-H Q6 SF10 | 47 | 16 | 15 | GPU | 71 | 58 | 62 |
+| sum, all rows | 4 | 5 | 4 | GPU | 10 | 8 | 9 |
+| sum by 8 groups | 21 | 21 | 6 | GPU | 31 | 30 | 34 |
+| 4 sums by 1,000 groups | 52 | 38 | 38 | CPU | 71 | 53 | 54 |
+| sum by 100,000 groups | 119 | 18 | 19 | CPU | 130 | 30 | 27 |
+| sum by 5M groups | 254 | 175 | 43 | GPU | 267 | 186 | 215 |
+| by text, 50 groups | 22 | 21 | 6 | GPU | 30 | 27 | 26 |
+| avg, NULLs, 8 groups | 25 | 45 | 6 | GPU | 38 | 51 | 55 |
+| min, max by 8 groups | 35 | 44 | 8 | GPU | 46 | 57 | 59 |
+| min, max of DOUBLE | 41 | 65 | 15 | GPU | 70 | 45 | 52 |
+| filter on DOUBLE | 49 | 21 | 10 | GPU | 39 | 34 | 40 |
+| range of dates | 15 | 7 | 7 | GPU | 25 | 19 | 20 |
+| by month | 127 | 81 | 7 | GPU | 162 | 80 | 91 |
+| IN, 6 values | 30 | 26 | 5 | GPU | 36 | 31 | 31 |
+| IN, 1,000 values | 38 | 22 | 19 | GPU | 52 | 31 | 33 |
+| NOT IN, 20 values | 62 | 13 | 10 | GPU | 73 | 22 | 25 |
+| OR, two columns | 29 | 17 | 12 | GPU | 50 | 32 | 56 |
+| OR of ranges | 38 | 13 | 9 | GPU | 63 | 26 | 29 |
+| AND, 99% pass each | 11 | 9 | 6 | GPU | 23 | 21 | 21 |
+| AND, sum of 2 columns | 16 | 17 | 7 | GPU | 25 | 25 | 29 |
+| AND, half pass each | 19 | 11 | 6 | GPU | 30 | 27 | 30 |
+| 1M rows by 8 groups | 1 | 1 | 1 | CPU | 4 | 3 | 3 |
+| sum of DOUBLE | 36 | 25 | 28 | CPU | 48 | 39 | 35 |
+| join, then sum | 20 | 39 | 37 | CPU | 34 | 44 | 47 |
