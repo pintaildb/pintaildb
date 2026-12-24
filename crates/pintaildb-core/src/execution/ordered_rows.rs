@@ -57,7 +57,7 @@ pub enum SpillBy {
 #[derive(Debug)]
 enum Spill {
     Files(RowSpill),
-    Sort(SortSpill),
+    Sort(Box<SortSpill>),
 }
 
 /// Where the rows are once the input is done.
@@ -66,7 +66,7 @@ pub enum Finished {
     /// [`OrderedRows::chunks`] has them
     InMemory,
     Files(Vec<SpilledRows>),
-    Sorted(SortedInput),
+    Sorted(Arc<SortedInput>),
 }
 
 /// What a thread gathered.
@@ -265,7 +265,7 @@ impl OrderedRows {
                 memory.limit(),
                 memory.forces_spill(),
             )),
-            SpillBy::Order(orders) => Spill::Sort(SortSpill::new(&self.types, orders)),
+            SpillBy::Order(orders) => Spill::Sort(Box::new(SortSpill::new(&self.types, orders))),
         };
         let spill = Arc::clone(self.spill.lock().insert(Arc::new(spill)));
         let mut chunks = std::mem::take(&mut gathered.chunks);
@@ -457,7 +457,7 @@ impl OrderedRows {
             let spill = Arc::into_inner(spill).expect("no thread writes any more");
             return match spill {
                 Spill::Files(files) => files.finish().map(Finished::Files),
-                Spill::Sort(sort) => sort.finish().map(Finished::Sorted),
+                Spill::Sort(sort) => sort.finish().map(|rows| Finished::Sorted(Arc::new(rows))),
             };
         }
         self.give_back(&mut serial);

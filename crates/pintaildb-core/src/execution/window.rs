@@ -62,9 +62,12 @@ pub struct PhysicalWindow {
     spilled: Mutex<Option<Arc<Spilled>>>,
     /// or without PARTITION BY, the rows in their order, whose results come as they are read
     sorted: Mutex<Option<Arc<SortedInput>>>,
-    /// the windows without their partitions and their order, where the rows of one partition can go the same way
-    one_partition: Option<(Vec<BoundWindow>, Vec<(BoundExpr, OrderModifiers)>)>,
+    /// where the rows of one partition can go the same way
+    one_partition: Option<OnePartition>,
 }
+
+/// Windows without their partitions, and the order they take rows in.
+type OnePartition = (Vec<BoundWindow>, Vec<(BoundExpr, OrderModifiers)>);
 
 /// The rows of a window operator that went to files, each with all rows of its partitions.
 #[derive(Debug)]
@@ -739,7 +742,7 @@ impl PhysicalOperator for PhysicalWindow {
                 return Ok(());
             }
             Finished::Sorted(rows) => {
-                *self.sorted.lock() = Some(Arc::new(rows));
+                *self.sorted.lock() = Some(rows);
                 return Ok(());
             }
         }
