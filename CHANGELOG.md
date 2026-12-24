@@ -59,7 +59,7 @@
   ([#60](https://github.com/pintaildb/pintaildb/pull/60)).
 - `JOIN ... USING`, `NATURAL JOIN` and `MERGE ... USING (k)` compare texts by their collation, or by `default_collation`, as `ON`
   does and as in DuckDB. Before, they missed rows such as 'a' and 'A' under `NOCASE`, so a `MERGE` could insert a row where it
-  should have updated one. Two columns with different collations are an error now, as with `ON`
+  should have updated one; such rows stay in the table. Two columns with different collations are an error now, as with `ON`
   (#NN).
 - `finalize(avg(x) EXPORT_STATE)` of times before 1970 gives what `avg(x)` gives. Before, it could be a microsecond less
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).

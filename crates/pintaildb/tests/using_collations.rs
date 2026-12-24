@@ -100,6 +100,25 @@ fn joins_compare_by_the_collation() {
 }
 
 #[test]
+fn times_and_intervals_compare_as_with_on() {
+    let mut c = connect();
+    for sql in [
+        "CREATE TABLE z (k TIMETZ, i INTEGER)",
+        "INSERT INTO z VALUES ('10:00:00+00', 1), ('11:00:00+01', 2)",
+        "CREATE TABLE v (k INTERVAL, i INTEGER)",
+        "INSERT INTO v VALUES ('1 month', 1), ('30 days', 2), ('720 hours', 3)",
+    ] {
+        rows(&mut c, sql);
+    }
+    for (table, expected) in [("z", "2"), ("v", "9")] {
+        for condition in ["USING (k)", "ON x.k = y.k"] {
+            let sql = format!("SELECT count(*) FROM {table} x JOIN {table} y {condition}");
+            assert_eq!(rows(&mut c, &sql), expected, "{sql}");
+        }
+    }
+}
+
+#[test]
 fn joins_compare_by_the_default_collation() {
     let mut c = connect();
     let sql = "SELECT count(*) FROM p JOIN (SELECT upper(k) AS k FROM p) u USING (k)";
