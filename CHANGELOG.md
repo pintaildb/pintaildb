@@ -58,6 +58,9 @@
 - A transaction that altered, renamed or commented on a table dropped what other connections had committed to it since the
   transaction started. It now keeps those rows, or its commit fails with a transaction conflict if it had changed rows of the
   table itself ([#90](https://github.com/pintaildb/pintaildb/pull/90)).
+- In a database with a `DEFERRED` key, a statement that the key refused at its commit could also take back rows that another
+  connection had committed while it waited, and a key made meanwhile was not checked
+  ([#95](https://github.com/pintaildb/pintaildb/pull/95)).
 - Rows that a transaction inserted after a `DELETE` or `UPDATE` of the same table were missing after its commit, if another
   connection had changed the table meanwhile ([#89](https://github.com/pintaildb/pintaildb/pull/89)).
 - While a transaction or a streamed result was open, a large `INSERT` of another connection could write over rows that were still
