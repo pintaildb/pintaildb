@@ -4095,55 +4095,22 @@ impl Binder<'_> {
             ));
         }
         // `BindMinMax`: min and max of a collated type are arg_min and arg_max of the value by its
-        // collated value (`MinMaxUsesCollation`: VARCHAR, BIT, TIMETZ and the nested types)
+        // collated value, and so is what EXPORT_STATE gives of them
         let mut set = set;
         let mut children = children;
         if matches!(set.name.as_str(), "min" | "max")
             && let Some(child) = children.first().filter(|_| children.len() <= 2)
-            && matches!(
-                child.return_type.id(),
-                LogicalTypeId::Varchar
-                    | LogicalTypeId::Bit
-                    | LogicalTypeId::TimeTz
-                    | LogicalTypeId::Struct
-                    | LogicalTypeId::Tuple
-                    | LogicalTypeId::List
-                    | LogicalTypeId::Array
-            )
-            && !function.export_state
+            && let Some(collated) = crate::planner::collation::min_max_key(child, &self.default_collation())?
         {
-            let ty = child.return_type.clone();
-            let (collated, pushed) = crate::planner::collation::push_collation(
-                child.clone(),
-                &ty,
-                &self.default_collation(),
-                crate::planner::collation::CollationType::AllCollations,
-            )?;
-            if pushed {
-                let name = if set.name == "min" { "arg_min" } else { "arg_max" };
-                set = crate::function::BuiltinFunctions::get()
-                    .aggregate(name)
-                    .expect("arg_min and arg_max are aggregates");
-                // `min(x, n)` is `arg_min(x, key, n)` (`MinMaxNBind`)
-                children.insert(1, collated);
-            }
+            let name = if set.name == "min" { "arg_min" } else { "arg_max" };
+            set = crate::function::BuiltinFunctions::get()
+                .aggregate(name)
+                .expect("arg_min and arg_max are aggregates");
+            // `min(x, n)` is `arg_min(x, key, n)` (`MinMaxNBind`)
+            children.insert(1, collated);
         }
         // `ArgMinMaxBase::Bind` and `ArgMinMaxNBind`: the rows compare by the collated key
-        else if matches!(
-            set.name.as_str(),
-            "arg_min"
-                | "argmin"
-                | "min_by"
-                | "arg_max"
-                | "argmax"
-                | "max_by"
-                | "arg_min_null"
-                | "arg_max_null"
-                | "arg_min_nulls_last"
-                | "arg_max_nulls_last"
-        ) && children.len() >= 2
-            && !function.export_state
-        {
+        else if crate::planner::collation::compares_by_second(&set.name) && children.len() >= 2 {
             let key = children[1].clone();
             let ty = key.return_type.clone();
             children[1] = crate::planner::collation::push_collation(
@@ -4185,7 +4152,7 @@ impl Binder<'_> {
                 aggregate.distinct_key = Some(key);
             }
         }
-        // the keys as written, which an exported ordered state buffers
+        // the keys as written, which a DISTINCT aggregate has among its arguments
         let written_order: Vec<(BoundExpr, pintaildb_common::sort_key::OrderModifiers)> = order_by.clone();
         if aggregate.distinct {
             let arguments: Vec<String> = aggregate.children.iter().map(|c| format!("{c:?}")).collect();
@@ -4256,8 +4223,8 @@ impl Binder<'_> {
                 // `CreateSortedAggregateStateType`: the rows buffered as they arrive, the arguments and then the keys
                 // that are not one of them, and sorted when the state is finalized
                 let mut buffered: Vec<BoundExpr> = arguments.to_vec();
-                let mut orders = Vec::with_capacity(written_order.len());
-                for (expr, modifiers) in &written_order {
+                let mut orders = Vec::with_capacity(aggregate.order_by.len());
+                for (expr, modifiers) in &aggregate.order_by {
                     let key = format!("{:?}", expr.kind);
                     let column = match buffered.iter().position(|b| format!("{:?}", b.kind) == key) {
                         Some(column) => column,

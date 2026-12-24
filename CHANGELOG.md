@@ -45,6 +45,12 @@
 
 ### Fixes
 
+- `finalize`, `combine` and `combine_aggr` of `EXPORT_STATE` values follow collations: `finalize(min(x COLLATE NOCASE)
+  EXPORT_STATE)` gives what `min(x COLLATE NOCASE)` gives, not the least text without the collation. The same goes for
+  `arg_min`, `arg_max` and ORDER BY inside an aggregate. States of `min` and `max` over VARIANT can be exchanged with DuckDB.
+  Such states that earlier versions saved can still be read, but they stay as they were computed and can't be combined with
+  new ones: compute them again
+  (#NN).
 - A transaction that adds rows to a large table no longer reads the whole table into memory when it commits: one row added to
   6 million takes 13 MB and 0.02 s, where it took 1.7 GB and 0.9 s. A large `INSERT` into a table that a transaction made
   keeps to `memory_limit` right after the commit, not only once the database is opened again

@@ -153,6 +153,40 @@ pub fn push_collation(
     Ok((result, true))
 }
 
+/// `BindMinMax`: what the values of `child` compare by in `min` and `max`, if not by themselves. These are then
+/// `arg_min` and `arg_max` of the value by this key.
+pub fn min_max_key(child: &BoundExpr, default: &str) -> Result<Option<BoundExpr>> {
+    use LogicalTypeId::*;
+    let ty = child.return_type.clone();
+    // `MinMaxUsesCollation`
+    if !matches!(
+        ty.id(),
+        Varchar | Bit | TimeTz | Variant | Struct | Tuple | List | Array
+    ) {
+        return Ok(None);
+    }
+    let (key, collated) = push_collation(child.clone(), &ty, default, CollationType::AllCollations)?;
+    Ok(collated.then_some(key))
+}
+
+/// Whether the aggregate `name` compares its rows by its second argument, with that one's collation
+/// (`ArgMinMaxBase::Bind`).
+pub fn compares_by_second(name: &str) -> bool {
+    matches!(
+        name,
+        "arg_min"
+            | "argmin"
+            | "min_by"
+            | "arg_max"
+            | "argmax"
+            | "max_by"
+            | "arg_min_null"
+            | "arg_max_null"
+            | "arg_min_nulls_last"
+            | "arg_max_nulls_last"
+    )
+}
+
 /// The element of the list a lambda runs over.
 fn lambda_element(ty: &LogicalType) -> BoundExpr {
     BoundExpr::new(BoundExprKind::Reference(0), ty.clone())
