@@ -937,6 +937,8 @@ fn physical_of(
             extracts,
             ..
         } => {
+            let mut filters = filters;
+            crate::optimizer::reorder_filter::order_scan_filters(&mut filters);
             // the zones of each vector are checked against a NOT IN list as well
             let filters: Vec<_> = filters.into_iter().map(in_list::with_lookup).collect();
             // a Top-N's filter, whose boundary moves while the scan runs, skips no row groups here
