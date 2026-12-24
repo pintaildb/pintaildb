@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const FILE_HEADER_SIZE: usize = 4096;
@@ -388,13 +389,41 @@ impl Drop for SingleFileBlockManager {
     }
 }
 
+/// Whoever reads tables as they were, past checkpoints and what others write: as long as it is there, the blocks that
+/// checkpoints free meanwhile stay as they are.
+#[derive(Debug)]
+pub struct BlockReader;
+
+/// Blocks that a checkpoint freed, and who was reading then.
+#[derive(Debug)]
+struct HeldBlocks {
+    blocks: BTreeSet<u64>,
+    readers: Vec<Weak<BlockReader>>,
+}
+
+impl State {
+    /// Blocks that nobody reads any more can be written to.
+    fn release(&mut self) {
+        let free_list = &mut self.free_list;
+        self.held.retain_mut(|held| {
+            let read = held.readers.iter().any(|reader| reader.strong_count() > 0);
+            if !read {
+                free_list.append(&mut held.blocks);
+            }
+            read
+        });
+    }
+}
+
 #[derive(Debug)]
 struct State {
     /// The headers are written in turn: this one is current, the next goes to the other slot.
     active_header: usize,
     header: DatabaseHeader,
-    /// `free_list`.
+    /// `free_list`, without the blocks in `held`.
     free_list: BTreeSet<u64>,
+    /// `free_blocks_in_use`: blocks that are free but may still be read.
+    held: Vec<HeldBlocks>,
     /// `multi_use_blocks`: blocks that several segments or tables share.
     multi_use_blocks: HashMap<u64, u32>,
     /// `MetadataManager::blocks`: the metadata blocks, with which of their sub-blocks are free.
@@ -490,6 +519,7 @@ impl SingleFileBlockManager {
                 active_header,
                 header,
                 free_list: BTreeSet::new(),
+                held: Vec::new(),
                 multi_use_blocks: HashMap::new(),
                 metadata_blocks: BTreeMap::new(),
                 copies: BTreeMap::new(),
@@ -627,8 +657,11 @@ impl SingleFileBlockManager {
         self.block_alloc_size() - self.header_size()
     }
 
+    /// The blocks that can be written to, without those a transaction still reads.
     pub fn free_list(&self) -> Vec<u64> {
-        self.state.lock().free_list.iter().copied().collect()
+        let mut state = self.state.lock();
+        state.release();
+        state.free_list.iter().copied().collect()
     }
 
     pub fn multi_use_blocks(&self) -> HashMap<u64, u32> {
@@ -641,11 +674,35 @@ impl SingleFileBlockManager {
         state.multi_use_blocks = multi_use_blocks;
     }
 
+    /// The free list that a checkpoint wrote. The blocks among them that weren't free before may be read by `readers`,
+    /// as those that an earlier checkpoint freed may be by others: they stay as they are until the last of these is gone
+    /// (`free_blocks_in_use`, `ReleaseFreeBlockInUse`). In the file they are free, as nobody reads them after a crash.
+    pub(super) fn checkpointed(
+        &self,
+        mut free: BTreeSet<u64>,
+        multi_use_blocks: HashMap<u64, u32>,
+        readers: Vec<Weak<BlockReader>>,
+    ) {
+        let mut state = self.state.lock();
+        state.release();
+        for held in &mut state.held {
+            held.blocks.retain(|block| free.remove(block));
+        }
+        if readers.iter().any(|reader| reader.strong_count() > 0) {
+            let blocks: BTreeSet<u64> = free.difference(&state.free_list).copied().collect();
+            free.retain(|block| !blocks.contains(block));
+            state.held.push(HeldBlocks { blocks, readers });
+        }
+        state.free_list = free;
+        state.multi_use_blocks = multi_use_blocks;
+    }
+
     /// `SingleFileBlockManager::Truncate`, after a checkpoint: the free blocks at the end of the file leave the free
     /// list and the file, which is cut to the blocks before them (or to them, where it is longer).
     pub fn truncate(&self) -> Result<()> {
         let new_size = {
             let mut state = self.state.lock();
+            state.release();
             while state.header.block_count > 0 && state.free_list.contains(&(state.header.block_count - 1)) {
                 state.header.block_count -= 1;
                 let last = state.header.block_count;
@@ -680,6 +737,7 @@ impl SingleFileBlockManager {
     /// `GetFreeBlockId`: the lowest free block, or one past the others, which is used from now on.
     pub fn allocate_free_block(&self) -> u64 {
         let mut state = self.state.lock();
+        state.release();
         match state.free_list.pop_first() {
             Some(block) => block,
             None => {
@@ -1287,6 +1345,7 @@ fn write_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn a_storage_block_read_in_is_of_the_size_the_allocator_maps() {
@@ -1320,6 +1379,42 @@ mod tests {
             SingleFileBlockManager::create(&path, 16384, StorageVersion::DEFAULT, None).is_err(),
             "it is there"
         );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// Neither what writes ahead nor the cut at the end of the file gets blocks that were freed while somebody read them.
+    #[test]
+    fn freed_blocks_wait_for_those_who_read_them() {
+        let directory = directory("held");
+        let blocks =
+            SingleFileBlockManager::create(&directory.join("held.db"), 16384, StorageVersion::DEFAULT, None).unwrap();
+        for block in 0..8 {
+            blocks
+                .write_block(block, &vec![block as u8; blocks.block_size()])
+                .unwrap();
+        }
+        let free = |ids: &[u64]| -> BTreeSet<u64> { ids.iter().copied().collect() };
+        let (first, second) = (Arc::new(BlockReader), Arc::new(BlockReader));
+        blocks.checkpointed(free(&[1]), HashMap::new(), Vec::new());
+        assert_eq!(blocks.free_list(), [1]);
+        // 1 was free before, and nobody reads it
+        blocks.checkpointed(free(&[1, 2, 7]), HashMap::new(), vec![Arc::downgrade(&first)]);
+        assert_eq!(blocks.free_list(), [1]);
+        let readers = vec![Arc::downgrade(&first), Arc::downgrade(&second)];
+        blocks.checkpointed(free(&[1, 2, 3, 7]), HashMap::new(), readers);
+        assert_eq!(blocks.free_list(), [1]);
+        blocks.truncate().unwrap();
+        assert_eq!(blocks.header().block_count, 8);
+        assert_eq!((blocks.allocate_free_block(), blocks.allocate_free_block()), (1, 8));
+        // those of the first checkpoint, which the second reader came after
+        drop(first);
+        assert_eq!(blocks.free_list(), [2, 7]);
+        assert_eq!(blocks.allocate_free_block(), 2);
+        drop(second);
+        assert_eq!(blocks.free_list(), [3, 7]);
+        // a checkpoint that takes a block makes it nobody's
+        blocks.checkpointed(free(&[7]), HashMap::new(), Vec::new());
+        assert_eq!(blocks.free_list(), [7]);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
