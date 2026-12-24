@@ -96,6 +96,18 @@ fn rows_past_the_memory_limit_come_in_the_same_order() {
         let sorted =
             "SELECT i FROM (SELECT i, s2, s3, k FROM wide ORDER BY k NULLS LAST) WHERE length(s2) + length(s3) > 0";
         assert!(numbers(&mut connection, sorted) == by_key(), "{threads} threads");
+        run(&mut connection, &format!("CREATE OR REPLACE TABLE saved AS {sorted}"));
+        assert!(
+            numbers(&mut connection, "SELECT i FROM saved") == by_key(),
+            "saved on {threads} threads"
+        );
+        let mut twice = by_key();
+        twice.extend(by_key());
+        let branches = format!("SELECT i FROM ({sorted}) UNION ALL SELECT i FROM ({sorted})");
+        assert!(
+            numbers(&mut connection, &branches) == twice,
+            "{threads} threads, two sorts"
+        );
     }
     let _ = std::fs::remove_dir_all(directory);
     // the rows did go to files: with nowhere to put them there is no room

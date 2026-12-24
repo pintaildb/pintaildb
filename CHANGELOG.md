@@ -6,14 +6,14 @@
 
 - `count_if` over rows that are all NULL gives NULL, as in DuckDB, not 0. Without any rows it gives NULL, as before; for a
   0 write `coalesce(count_if(x), 0)` ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
-- `sum` and `avg` of FLOAT and DOUBLE give the same result on every run, whatever the order of the rows and the number of
-  threads, also with GROUP BY and as window functions. Their last digits can differ from earlier versions: a sum that was
-  931.2 can now be 931.1999999999999, or the other way round. States saved with `EXPORT_STATE` still hold rounded sums
-  ([#70](https://github.com/pintaildb/pintaildb/pull/70)).
 - A query that went past `memory_limit` unnoticed can now end with an out-of-memory error: one with `median`, `string_agg`,
   `list` or an aggregate with ORDER BY where a single group, or the whole table without GROUP BY, does not fit, or with
   many threads at a limit of a few MB. Raise `memory_limit` or use fewer `threads` for it
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- `sum` and `avg` of FLOAT and DOUBLE give the same result on every run, whatever the order of the rows and the number of
+  threads, also with GROUP BY and as window functions. Their last digits can differ from earlier versions: a sum that was
+  931.2 can now be 931.1999999999999, or the other way round. States saved with `EXPORT_STATE` still hold rounded sums
+  ([#70](https://github.com/pintaildb/pintaildb/pull/70)).
 
 ### New features
 
@@ -83,6 +83,10 @@
 - Filters with ranges on several columns of whole numbers or dates are faster on a table in a database file when most rows
   pass, as in `WHERE a < 990 AND b < 990`
   ([#68](https://github.com/pintaildb/pintaildb/pull/68)).
+- `ORDER BY` of more rows than fit in memory uses all threads to merge what it wrote to disk. Saving 6 million sorted rows at a
+  `memory_limit` of 1 GB takes a quarter of the time ([#69](https://github.com/pintaildb/pintaildb/pull/69)).
+- The scan of a table runs its cheap filters first: `WHERE x < 40 AND y::VARCHAR LIKE '%7%'` tests the text only for the rows that
+  `x < 40` leaves, whatever order the two are written in ([#71](https://github.com/pintaildb/pintaildb/pull/71)).
 - Sums of DOUBLEs of about a million groups on several threads take longer than before, as they now give the same result on
   each run ([#70](https://github.com/pintaildb/pintaildb/pull/70)).
 
