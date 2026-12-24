@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 0.2.2
+
+### Changes that may need attention
+
+- **Data in a database file could be lost or saved wrong, in all versions up to 0.2.1, where several connections of one program
+  use the file at the same time,** at least one of them in a transaction or reading a streamed result. Everyone who uses a
+  database file that way, the server included, should update. See Fixes for what had to come together. One connection alone,
+  databases in memory and read-only files are not affected.
+- A transaction that changes both the rows of a table and its definition (`ALTER TABLE`, `COMMENT ON`) now reads the table into
+  memory at its commit, if another connection made a checkpoint meanwhile.
+
+### Fixes
+
+- While a transaction or a streamed result was open, a large `INSERT` of another connection could write over rows that were still
+  read, after their table was dropped, emptied or changed and a checkpoint ran. Queries then failed with "Corrupt database file"
+  or returned wrong values, which later statements could save. Such an `INSERT` now writes elsewhere until nobody reads the old
+  rows ([#NN](https://github.com/pintaildb/pintaildb/pull/NN)).
+- Rows that a transaction inserted after a `DELETE` or `UPDATE` of the same table were missing after its commit, without an
+  error, if another connection had changed the table meanwhile. Tables with a primary key were not affected
+  ([#NN](https://github.com/pintaildb/pintaildb/pull/NN)).
+
 ## 0.2.1
 
 ### Changes that may need attention
