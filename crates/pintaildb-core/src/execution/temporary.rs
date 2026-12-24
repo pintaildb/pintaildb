@@ -226,8 +226,43 @@ pub struct QueryMemory {
     /// `debug_force_external`, or the forced-spill test mode ([`FORCE_SPILL_VARIABLE`]): an operator that can spill
     /// holds no more than [`FORCED_SPILL_BYTES`] in memory
     force_spill: std::sync::atomic::AtomicBool,
+    /// `gpu`: whether aggregates may run on the GPU, a [`GpuMode`]
+    gpu: std::sync::atomic::AtomicU8,
     /// what the query reads its tables by, if others may change them before it ends
     snapshot: std::sync::OnceLock<Arc<super::snapshot::QuerySnapshot>>,
+}
+
+/// The `gpu` setting (`docs/GPU_DESIGN.md` §7): whether a query's scans and aggregates run on a GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpuMode {
+    #[default]
+    Off,
+    /// where that is expected to be faster
+    Auto,
+    /// wherever it can, for tests
+    Force,
+}
+
+impl GpuMode {
+    /// The mode `gpu` was SET to, or where nobody did, that of the environment's `PINTAILDB_GPU`, of the same values, or
+    /// else the default, off.
+    pub fn of_setting(text: Option<&str>) -> Self {
+        static ENVIRONMENT: std::sync::OnceLock<GpuMode> = std::sync::OnceLock::new();
+        text.and_then(Self::parse).unwrap_or_else(|| {
+            *ENVIRONMENT.get_or_init(|| {
+                let value = std::env::var("PINTAILDB_GPU").ok();
+                value.and_then(|v| Self::parse(v.trim())).unwrap_or_default()
+            })
+        })
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let modes = [("off", Self::Off), ("auto", Self::Auto), ("force", Self::Force)];
+        modes
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(text))
+            .map(|(_, mode)| mode)
+    }
 }
 
 /// The environment variable of the forced-spill test mode (`docs/DISTRIBUTED.md` §9): with `PINTAILDB_FORCE_SPILL=1`,
@@ -262,6 +297,7 @@ impl QueryMemory {
             transaction_start: std::sync::atomic::AtomicI64::new(i64::MIN),
             encrypt_files: std::sync::atomic::AtomicBool::new(false),
             force_spill: std::sync::atomic::AtomicBool::new(false),
+            gpu: std::sync::atomic::AtomicU8::new(GpuMode::Off as u8),
             snapshot: std::sync::OnceLock::new(),
         })
     }
@@ -306,6 +342,18 @@ impl QueryMemory {
         match self.transaction_start.load(Ordering::Relaxed) {
             i64::MIN => now_micros(),
             micros => micros,
+        }
+    }
+
+    pub fn set_gpu(&self, mode: GpuMode) {
+        self.gpu.store(mode as u8, Ordering::Relaxed);
+    }
+
+    pub fn gpu(&self) -> GpuMode {
+        match self.gpu.load(Ordering::Relaxed) {
+            mode if mode == GpuMode::Auto as u8 => GpuMode::Auto,
+            mode if mode == GpuMode::Force as u8 => GpuMode::Force,
+            _ => GpuMode::Off,
         }
     }
 
@@ -923,6 +971,21 @@ pub fn with_threads<T>(threads: usize, f: impl FnOnce() -> T) -> T {
     let _restore = Restore(Arc::clone(&memory), memory.threads());
     memory.set_threads(threads);
     f()
+}
+
+/// Runs `f` with `mode` as the `gpu` of this thread's [`current`], and `threads` threads, as [`with_threads`]: how many the
+/// CPU has tells whether the GPU is faster.
+pub fn with_gpu<T>(mode: GpuMode, threads: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(Arc<QueryMemory>, GpuMode);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.set_gpu(self.1);
+        }
+    }
+    let memory = current();
+    let _restore = Restore(Arc::clone(&memory), memory.gpu());
+    memory.set_gpu(mode);
+    with_threads(threads, f)
 }
 
 /// Chunks written one after another to a temporary file, and read back in that order.

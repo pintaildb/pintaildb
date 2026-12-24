@@ -22,6 +22,8 @@ pub mod expression_executor;
 pub mod external_sort;
 pub mod file_system;
 pub mod glob_scan;
+pub mod gpu_aggregate;
+pub mod gpu_scan;
 pub mod group_table;
 pub mod gzip_writer;
 pub mod in_list;
@@ -802,12 +804,15 @@ struct Build {
 }
 
 /// Plans `op` and, first, its children. This is the only frame on the stack for each level of the plan: what is done
-/// before and after the children is in [`prepare`] and [`physical_of`], which are not inlined, as their locals take
-/// kilobytes (a chain of 48 EXCEPTs is 237 levels, and the thread of a Rust client has 2 MiB).
-pub(crate) fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
-    loop {
+/// before and after the children is in [`prepare`], [`gpu_scan::plan`] and [`physical_of`], which are not inlined, as
+/// their locals take kilobytes (a chain of 48 EXCEPTs is 237 levels, and the thread of a Rust client has 2 MiB).
+pub(crate) fn create_physical(op: LogicalOperator) -> Box<dyn PhysicalOperator> {
+    // an aggregate of a table the GPU can scan itself; what it is planned as without one is kept, for where it can't
+    let on_gpu = gpu_scan::plan(&op);
+    let mut op = op;
+    let plan = loop {
         match prepare(op) {
-            Prepared::Planned(plan) => return plan,
+            Prepared::Planned(plan) => break plan,
             Prepared::Child(child) => op = *child,
             Prepared::Build(build) => {
                 let Build {
@@ -820,9 +825,13 @@ pub(crate) fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperat
                 } = *build;
                 let mut children: Vec<_> = children.into_iter().map(create_physical).collect();
                 tell_columns_read(&kind, &mut children);
-                return physical_of(kind, types, children, partitioned, child_cardinality, cte_fanout);
+                break physical_of(kind, types, children, partitioned, child_cardinality, cte_fanout);
             }
         }
+    };
+    match on_gpu {
+        Some(scan) => scan.over(plan),
+        None => plan,
     }
 }
 
@@ -898,10 +907,53 @@ fn tell_columns_read(kind: &LogicalOperatorKind, children: &mut [Box<dyn Physica
                 aggregate.order_by.iter().for_each(|(key, _)| read(key));
                 aggregate.distinct_key.iter().for_each(&mut read);
             }
+            if groups.is_empty() {
+                child.set_columns_summed(&columns_summed(aggregates, child.types()));
+            }
         }
         _ => return,
     }
     child.set_columns_read(&reads);
+}
+
+/// Which of the columns of `types` nothing but sums and averages of the column itself reads, of `aggregates` without
+/// groups: [`crate::function::aggregates::AggregateFunction::update_all`] takes each vector of these at once.
+fn columns_summed(
+    aggregates: &[crate::planner::expression::BoundAggregate],
+    types: &[pintaildb_common::types::LogicalType],
+) -> Vec<bool> {
+    use crate::function::aggregates::AggregateKind::*;
+    use pintaildb_common::types::PhysicalType::{Int16, Int32, Int64};
+    let mut summed = vec![false; types.len()];
+    let mut read_otherwise = vec![false; types.len()];
+    for aggregate in aggregates {
+        let plain = aggregate.filter.is_none()
+            && !aggregate.distinct
+            && aggregate.distinct_key.is_none()
+            && aggregate.order_by.is_empty()
+            && aggregate.function.user.is_none()
+            && matches!(
+                aggregate.function.kind,
+                SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal
+            );
+        match aggregate.children.as_slice() {
+            [child] if plain && matches!(child.kind, BoundExprKind::Reference(at) if at < types.len()) => {
+                mark_columns_read(child, &mut summed);
+            }
+            children => {
+                children.iter().for_each(|e| mark_columns_read(e, &mut read_otherwise));
+                aggregate
+                    .filter
+                    .iter()
+                    .chain(&aggregate.distinct_key)
+                    .chain(aggregate.order_by.iter().map(|(key, _)| key))
+                    .for_each(|e| mark_columns_read(e, &mut read_otherwise));
+            }
+        }
+    }
+    (summed.iter().zip(&read_otherwise).zip(types))
+        .map(|((&summed, &otherwise), ty)| summed && !otherwise && matches!(ty.physical_type(), Int16 | Int32 | Int64))
+        .collect()
 }
 
 /// Marks in `reads` the columns `expr` reads of the chunk it is for.
@@ -963,6 +1015,7 @@ fn physical_of(
                 rows_read: std::sync::atomic::AtomicU64::new(0),
                 vector_prune: std::sync::OnceLock::new(),
                 vector_zones: std::sync::OnceLock::new(),
+                summed: Vec::new(),
             })
         }
         LogicalOperatorKind::CsvScan { scan, .. } => Box::new(PhysicalCsvScan { types, scan }),
@@ -1163,6 +1216,20 @@ fn physical_of(
                 ))
             }
             None => {
+                // `gpu = 'force'`: a GPU adds up the aggregates it can run whole (`gpu_aggregate.rs`)
+                let (types, groups, aggregates, children) = if gpu_aggregate::forced()
+                    && grouping_sets.len() <= 1
+                    && grouping_functions.is_empty()
+                    && !partitioned
+                {
+                    let ranges = perfect_hash.as_ref().filter(|r| r.perfect).map(|r| &r.groups[..]);
+                    match gpu_aggregate::plan(types, groups, aggregates, ranges, children) {
+                        Ok(gpu) => return gpu,
+                        Err(back) => (back.types, back.groups, back.aggregates, back.children),
+                    }
+                } else {
+                    (types, groups, aggregates, children)
+                };
                 let mut aggregate =
                     PhysicalAggregate::new(types, groups, aggregates, &grouping_sets, &grouping_functions, children);
                 match perfect_hash {

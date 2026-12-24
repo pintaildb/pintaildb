@@ -12,6 +12,7 @@ license.workspace = true
 serde.workspace = true
 postcard.workspace = true
 pintaildb-common.workspace = true
+pintaildb-gpu.workspace = true
 pintaildb-parser.workspace = true
 pintaildb-tpch.workspace = true
 pintaildb-tpcds.workspace = true

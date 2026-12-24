@@ -23,6 +23,10 @@
 
 ### New features
 
+- Experimental: on Apple silicon, `SET gpu = 'auto'` runs large aggregates over a table in a database file on the GPU
+  where that is expected to be faster: TPC-H Q1 at scale 10 takes 24 instead of 105 ms. The default is `'off'`; on Linux
+  and Windows, `'force'` tries a GPU that shares the processor's memory
+  ([#2](https://github.com/pintaildb/pintaildb/pull/2)).
 - **Workers:** `pintaildb-server worker` takes `--memory-limit`, `--temp-directory` and `--max-temp-directory-size`. Until now,
   each worker on a shared machine took up to 80 % of its memory, whatever the others used
   ([#54](https://github.com/pintaildb/pintaildb/pull/54)).
@@ -33,6 +37,9 @@
 
 ### Fixes
 
+- A large `INSERT` or `COPY` into a table whose earlier rows no checkpoint has written to the file yet no longer keeps all its
+  rows in memory: 6 million rows take 260 MB at a `memory_limit` of 200 MB, where they took 4.3 GB, and half the time
+  ([#78](https://github.com/pintaildb/pintaildb/pull/78)).
 - `CREATE TABLE AS` and `COPY` into a table keep closer to a low `memory_limit`: at 200 MB, saving 6 million rows takes 270 MB,
   where it took 475. Below that, saving takes longer than before, as fewer threads compress
   ([#77](https://github.com/pintaildb/pintaildb/pull/77)).
@@ -108,6 +115,8 @@
   ([#76](https://github.com/pintaildb/pintaildb/pull/76)).
 - `min` and `max` of numbers, dates and times without GROUP BY are faster
   ([#75](https://github.com/pintaildb/pintaildb/pull/75)).
+- `sum` and `avg` of whole numbers and small DECIMALs without GROUP BY are faster behind a filter on a table in a database
+  file ([#79](https://github.com/pintaildb/pintaildb/pull/79)).
 - `bit_and`, `bit_or`, `bit_xor`, `bool_and`, `bool_or`, `corr`, `covar_pop`, `covar_samp`, the `regr_` functions, `skewness`,
   `kurtosis`, `product`, `fsum` and `favg` are faster, above all with many groups
   ([#80](https://github.com/pintaildb/pintaildb/pull/80)).

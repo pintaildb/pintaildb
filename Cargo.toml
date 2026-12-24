@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pintaildb", "crates/pintaildb-aws", "crates/pintaildb-azure", "crates/pintaildb-capi", "crates/pintaildb-cli", "crates/pintaildb-cluster", "crates/pintaildb-avro", "crates/pintaildb-common", "crates/pintaildb-core", "crates/pintaildb-encodings", "crates/pintaildb-excel", "crates/pintaildb-ext-host", "crates/pintaildb-extension", "crates/pintaildb-extension-abi", "extensions/demo", "extensions/excel", "crates/pintaildb-fts", "crates/pintaildb-httpfs", "crates/pintaildb-iceberg", "crates/pintaildb-inet", "crates/pintaildb-main", "crates/pintaildb-notebook", "crates/pintaildb-server", "crates/pintaildb-parser", "crates/pintaildb-python", "crates/pintaildb-tpch", "crates/pintaildb-tpcds", "tools/benchmark", "tools/sqllogictest"]
+members = ["crates/pintaildb", "crates/pintaildb-aws", "crates/pintaildb-azure", "crates/pintaildb-capi", "crates/pintaildb-cli", "crates/pintaildb-cluster", "crates/pintaildb-avro", "crates/pintaildb-common", "crates/pintaildb-core", "crates/pintaildb-encodings", "crates/pintaildb-excel", "crates/pintaildb-ext-host", "crates/pintaildb-extension", "crates/pintaildb-extension-abi", "crates/pintaildb-gpu", "extensions/demo", "extensions/excel", "crates/pintaildb-fts", "crates/pintaildb-httpfs", "crates/pintaildb-iceberg", "crates/pintaildb-inet", "crates/pintaildb-main", "crates/pintaildb-notebook", "crates/pintaildb-server", "crates/pintaildb-parser", "crates/pintaildb-python", "crates/pintaildb-tpch", "crates/pintaildb-tpcds", "tools/benchmark", "tools/sqllogictest"]
 
 [workspace.package]
 version = "0.2.1"
@@ -38,6 +38,7 @@ pintaildb-extension = { path = "crates/pintaildb-extension", version = "=0.2.1" 
 pintaildb-extension-abi = { path = "crates/pintaildb-extension-abi", version = "=0.2.1" }
 pintaildb-httpfs = { path = "crates/pintaildb-httpfs", version = "=0.2.1" }
 pintaildb-iceberg = { path = "crates/pintaildb-iceberg", version = "=0.2.1" }
+pintaildb-gpu = { path = "crates/pintaildb-gpu", version = "=0.2.1" }
 pintaildb-fts = { path = "crates/pintaildb-fts", version = "=0.2.1" }
 pintaildb-inet = { path = "crates/pintaildb-inet", version = "=0.2.1" }
 pintaildb-main = { path = "crates/pintaildb-main", version = "=0.2.1" }

@@ -25,6 +25,7 @@ pub mod layered;
 pub mod log_writer;
 pub mod metadata;
 mod old_string_analyze;
+mod packed_column;
 pub mod remote_block_cache;
 pub mod roaring;
 pub mod serialization;

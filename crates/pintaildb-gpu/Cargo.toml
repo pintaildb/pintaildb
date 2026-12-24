@@ -1,0 +1,38 @@
+[package]
+name = "pintaildb-gpu"
+description = "GPU kernels of PintailDB, a Rust port of DuckDB, for GPUs that share memory with the CPU"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "CRATES.md"
+license.workspace = true
+
+[dependencies]
+# which storage blocks are in memory that is never given back (`alloc::regions`)
+pintaildb-common.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLBuffer", "MTLResource", "MTLAllocation", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLLibrary", "MTLTypes", "MTLGPUAddress", "block2", "objc2-core-foundation"] }
+libc.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+# the generated kernels, compiled when a query first needs one
+naga = { version = "31", default-features = false, features = ["wgsl-in", "spv-out"] }
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+
+[dev-dependencies]
+# the tests write bit-packed columns with the storage's own writer; without a version, as that crate depends on this one
+# and is published after it
+pintaildb-core = { path = "../pintaildb-core" }
+# the Vulkan kernels are generated and checked on every platform
+naga = { version = "31", default-features = false, features = ["wgsl-in", "spv-out"] }
+
+[build-dependencies]
+# the Vulkan kernels, WGSL compiled to SPIR-V when the crate is built: no shader compiler needed on any machine
+naga = { version = "31", default-features = false, features = ["wgsl-in", "spv-out"] }
+
+[lints]
+workspace = true
