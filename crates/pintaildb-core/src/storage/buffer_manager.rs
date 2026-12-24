@@ -152,6 +152,11 @@ impl BufferManager {
         state.used = 0;
     }
 
+    /// Whether a block is in memory.
+    pub fn is_cached(&self, block_id: u64) -> bool {
+        self.state.lock().cached.contains_key(&block_id)
+    }
+
     /// `Pin`: what the block holds.
     pub fn pin(&self, block_id: u64) -> Result<Arc<Vec<u8>>> {
         self.pin_tagged(block_id, MemoryTag::BaseTable)

@@ -192,11 +192,40 @@ impl TableSource for AppendedTable {
         }
     }
 
+    fn packed_column(
+        &self,
+        group: usize,
+        column: usize,
+        max_entries: usize,
+    ) -> Result<Option<crate::catalog::PackedColumn>> {
+        let (part, inner, _) = self.groups[group];
+        match &self.parts[part] {
+            AppendedPart::Source(source) => source.packed_column(inner, column, max_entries),
+            _ => Ok(None),
+        }
+    }
+
     fn part_starts(&self, group: usize, columns: &[usize], parts: usize) -> Result<Option<Vec<usize>>> {
         let (part, inner, _) = self.groups[group];
         match &self.parts[part] {
             AppendedPart::Source(source) => source.part_starts(inner, columns, parts),
             _ => Ok(None),
+        }
+    }
+
+    fn packed_validity(&self, group: usize, column: usize) -> Result<Option<crate::catalog::PackedColumn>> {
+        let (part, inner, _) = self.groups[group];
+        match &self.parts[part] {
+            AppendedPart::Source(source) => source.packed_validity(inner, column),
+            _ => Ok(None),
+        }
+    }
+
+    fn column_place(&self, group: usize, column: usize) -> Result<crate::catalog::ColumnPlace> {
+        let (part, inner, _) = self.groups[group];
+        match &self.parts[part] {
+            AppendedPart::Source(source) => source.column_place(inner, column),
+            _ => Ok(crate::catalog::ColumnPlace::Memory),
         }
     }
 

@@ -14,6 +14,7 @@ use pintaildb_common::string_util::similarity_rating;
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
+use pintaildb_gpu::scan::{DOUBLE_ROWS, decimal, double_key};
 use pintaildb_parser::ast::{Expr, MacroFunction, SelectStatement, sql_identifier, sql_quoted_identifier};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
@@ -211,6 +212,159 @@ pub trait GroupVectors: Send + Sync {
     fn read_part(&mut self, rows: std::ops::Range<usize>) -> Result<()>;
 }
 
+/// A column of a row group as it is in its blocks, for what decodes it itself (a GPU, `execution/gpu_scan.rs`): the
+/// blocks, and for each vector of [`pintaildb_common::STANDARD_VECTOR_SIZE`] rows where its values are packed.
+#[derive(Debug, Default)]
+pub struct PackedColumn {
+    /// the blocks, held for as long as this is
+    pub blocks: Vec<Arc<Vec<u8>>>,
+    pub vectors: Vec<PackedVector>,
+    /// of a string column, the entries of each dictionary, which the packed values are places in
+    pub dictionaries: Vec<DataChunk>,
+    /// whether a row can be NULL. Its packed value then says nothing ([`TableSource::packed_validity`] tells which rows
+    /// are), but for strings, whose NULLs are entry 0 of a dictionary
+    pub nulls: bool,
+    /// values no block has as they are here, which the vectors of block [`PackedVector::MADE`] are in
+    pub made: Vec<i64>,
+    /// of a `DOUBLE` column, whether a value can be -0.0, which its keys do not tell from 0.0
+    pub negative_zero: bool,
+}
+
+/// Where the blocks of a column of a row group are ([`TableSource::column_place`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ColumnPlace {
+    Memory,
+    Disk,
+    /// some are to be fetched over a network
+    Remote,
+}
+
+/// Value `row` of a vector of a [`PackedColumn`]: `base + row * delta` and the `bits` bits of it packed from byte
+/// `byte` of block `block` on, lowest bit first; added up in 64 bits, wrapping. If it is `running`, the bits of all rows
+/// of the vector up to `row` are added, as each is the difference to the value before.
+///
+/// Of a `DOUBLE` column, there is one for every [`pintaildb_gpu::scan::DOUBLE_ROWS`] rows, half a vector, and that sum is a
+/// number as `form` says, which is read as its [`pintaildb_gpu::scan::double_key`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PackedVector {
+    pub block: usize,
+    pub byte: usize,
+    pub bits: u32,
+    pub base: i64,
+    pub delta: i64,
+    pub running: bool,
+    /// which of the dictionaries its values are places in
+    pub dictionary: usize,
+    /// of values stored once for a run of rows: where each run starts. Then what is packed are the runs' values, and the
+    /// value of a row is that of its run
+    pub runs: Option<PackedRuns>,
+    pub form: PackedForm,
+}
+
+/// What the integers of a [`PackedVector`] are.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum PackedForm {
+    /// the values, or keys of `DOUBLE`s
+    #[default]
+    Values,
+    /// `DOUBLE`s by their bits
+    Bits,
+    /// `DOUBLE`s as ALP has them: times 10^`factor`, then times 10^-`exponent`
+    Decimals {
+        factor: u8,
+        exponent: u8,
+        exceptions: Option<PackedExceptions>,
+    },
+}
+
+/// The rows of a [`PackedVector`] whose value is another than the packed one. From byte `byte` of [`PackedColumn::made`] on, a
+/// word for every 32 rows as [`PackedRuns`] has them, with a bit for each such row; after the words of all
+/// [`pintaildb_gpu::scan::DOUBLE_ROWS`] rows, the keys of those `values` rows.
+#[derive(Debug, Clone, Copy)]
+pub struct PackedExceptions {
+    pub byte: usize,
+    pub values: usize,
+}
+
+/// Which run each row of a vector is in: for every 32 rows, from byte `byte` of [`PackedColumn::made`] on, a word whose
+/// low 32 bits have one set for each row that starts a run, and whose high 32 say how many runs start before them, from
+/// the first run whose value is packed on.
+#[derive(Debug, Clone, Copy)]
+pub struct PackedRuns {
+    pub byte: usize,
+    /// how many runs have a value there
+    pub values: u32,
+}
+
+impl PackedVector {
+    /// The `block` of vectors in [`PackedColumn::made`].
+    pub const MADE: usize = usize::MAX;
+}
+
+impl PackedColumn {
+    /// The first `rows` values of vector `vector`, as what the column is made for reads them; `None` where they are not in its
+    /// blocks. For a sample: it reads a value at a time.
+    pub fn values(&self, vector: usize, rows: usize) -> Option<Vec<i64>> {
+        let at = self.vectors.get(vector)?;
+        let word = |byte: usize| Some(*self.made.get(byte / 8)? as u64);
+        let byte = |byte: usize| match at.block {
+            PackedVector::MADE => Some((word(byte)? >> (8 * (byte % 8))) as u8),
+            block => self.blocks.get(block)?.get(byte).copied(),
+        };
+        let packed = |place: usize| {
+            let first = place * at.bits as usize;
+            let last = first + at.bits as usize;
+            // up to 64 bits from any bit on are in 9 bytes
+            let mut bytes = (first / 8..last.div_ceil(8)).enumerate();
+            let bits = bytes.try_fold(0u128, |bits, (i, b)| {
+                Some(bits | u128::from(byte(at.byte + b)?) << (8 * i))
+            })?;
+            Some((bits >> (first % 8)) as u64 & u64::MAX.checked_shr(64 - at.bits).unwrap_or(0))
+        };
+        let mut sum = 0u64;
+        let value = |row: usize| {
+            let place = match at.runs {
+                None => row,
+                Some(runs) => {
+                    let word = word(runs.byte + row / 32 * 8)?;
+                    let starts = ((word as u32) << (31 - row % 32)).count_ones() as usize;
+                    ((word >> 32) as usize + starts)
+                        .checked_sub(1)?
+                        .min((runs.values as usize).saturating_sub(1))
+                }
+            };
+            let mut value = packed(place)?;
+            if at.running {
+                sum = sum.wrapping_add(value);
+                value = sum;
+            }
+            let line = at.base.wrapping_add(at.delta.wrapping_mul(row as i64));
+            let value = line.wrapping_add(value as i64);
+            match at.form {
+                PackedForm::Values => Some(value),
+                PackedForm::Bits => Some(double_key(f64::from_bits(value as u64))),
+                PackedForm::Decimals {
+                    factor,
+                    exponent,
+                    exceptions,
+                } => {
+                    if let Some(exceptions) = exceptions {
+                        let word = word(exceptions.byte + row / 32 * 8)?;
+                        if word >> (row % 32) & 1 == 1 {
+                            let before =
+                                (word >> 32) as usize + ((word as u32) << (31 - row % 32)).count_ones() as usize;
+                            let at = exceptions.byte / 8 + DOUBLE_ROWS / 32 + before - 1;
+                            return self.made.get(at).copied();
+                        }
+                    }
+                    Some(double_key(decimal(value, factor, exponent)))
+                }
+            }
+        };
+        (0..rows).map(value).collect()
+    }
+}
+
 /// A column of a row group read a vector at a time (`ColumnData::Select` with a `ColumnScanState`): what a filtered
 /// scan reads, a vector after another.
 pub trait ColumnVectors: Send {
@@ -274,6 +428,21 @@ pub trait TableSource: std::fmt::Debug + Send + Sync {
     /// own where the source can, so that the threads don't each read the whole group.
     fn fetch_rows_of_part(&self, group: usize, column: usize, rows: &[u32]) -> Result<Vector> {
         self.fetch_rows(group, column, rows)
+    }
+    /// `column` of a group as it is in its blocks, where it has no deleted rows and is stored so that
+    /// [`PackedVector`]s say where its values are; `None` otherwise. Dictionaries of more than `max_entries` strings
+    /// are not given.
+    fn packed_column(&self, _group: usize, _column: usize, _max_entries: usize) -> Result<Option<PackedColumn>> {
+        Ok(None)
+    }
+    /// Which rows of `column` of a group are not NULL, as a packed column of 1 and 0; `None` where it has deleted rows or
+    /// is not in a file. Not for strings, whose NULLs [`Self::packed_column`] has.
+    fn packed_validity(&self, _group: usize, _column: usize) -> Result<Option<PackedColumn>> {
+        Ok(None)
+    }
+    /// Where `column` of a group is, for what [`Self::packed_column`] would read.
+    fn column_place(&self, _group: usize, _column: usize) -> Result<ColumnPlace> {
+        Ok(ColumnPlace::Memory)
     }
     /// All of it.
     fn read_all(&self) -> Result<ColumnDataCollection>;

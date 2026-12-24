@@ -80,7 +80,7 @@ GROUPS = [
     ('Optimizer and joins',
      'The query optimizer and the choice of join and scan methods.',
      ['enable_optimizer', 'disabled_optimizers', 'explain_output', '*_join*', 'index_scan_*',
-      'late_materialization_max_rows', 'perfect_ht_threshold', 'ordered_aggregate_threshold',
+      'late_materialization_max_rows', 'perfect_ht_threshold', 'ordered_aggregate_threshold', 'gpu',
       'pivot_filter_threshold', 'dynamic_or_filter_threshold', 'scalar_aggregate_merge_threshold']),
     ('Profiling, progress and logging',
      'Profiling output, the progress bar and the log.',

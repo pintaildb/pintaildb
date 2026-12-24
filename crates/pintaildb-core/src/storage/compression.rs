@@ -146,11 +146,17 @@ fn u64_at(data: &[u8], offset: usize, what: &str) -> Result<u64> {
     Ok(u64::from_le_bytes(b.try_into().expect("8 bytes")))
 }
 
+/// The `count` values of `width` bytes of an uncompressed segment.
+pub fn uncompressed_values(segment: &[u8], count: usize, width: usize) -> Result<&[u8]> {
+    count
+        .checked_mul(width)
+        .and_then(|size| segment.get(..size))
+        .ok_or_else(|| corrupted("Corrupted fixed-size segment: array count extends past the end of the segment"))
+}
+
 /// `FixedSizeScan`.
 pub fn scan_uncompressed(segment: &[u8], count: usize, width: usize, out: &mut Vec<u8>) -> Result<()> {
-    let past_the_end = || corrupted("Corrupted fixed-size segment: array count extends past the end of the segment");
-    let size = count.checked_mul(width).ok_or_else(past_the_end)?;
-    out.extend_from_slice(segment.get(..size).ok_or_else(past_the_end)?);
+    out.extend_from_slice(uncompressed_values(segment, count, width)?);
     Ok(())
 }
 
@@ -164,11 +170,16 @@ pub fn scan_constant(stats: &BaseStatistics, count: usize, width: usize, out: &m
     Ok(())
 }
 
+/// The words of an uncompressed validity segment of `count` rows, as bytes.
+pub fn validity_words(segment: &[u8], count: usize) -> Result<&[u8]> {
+    segment
+        .get(..count.div_ceil(64) * 8)
+        .ok_or_else(|| corrupted("Corrupted validity segment: array count extends past the end of the segment"))
+}
+
 /// `ValidityScan`: a set bit means a value.
 pub fn scan_validity(segment: &[u8], count: usize, out: &mut Vec<bool>) -> Result<()> {
-    let words = segment
-        .get(..count.div_ceil(64) * 8)
-        .ok_or_else(|| corrupted("Corrupted validity segment: array count extends past the end of the segment"))?;
+    let words = validity_words(segment, count)?;
     for i in 0..count {
         out.push(words[i / 8] >> (i % 8) & 1 != 0);
     }
@@ -225,6 +236,43 @@ fn fill_value(out: &mut [u8], value: &[u8]) {
         16 => fill!(16),
         width => out.chunks_exact_mut(width).for_each(|slot| slot.copy_from_slice(value)),
     }
+}
+
+/// How an RLE segment of `count` rows has its runs: where in it their values are, one after another, and words that say
+/// which run a row is in ([`crate::catalog::PackedRuns`]). `None` for a run of no rows, which those cannot say.
+pub fn rle_runs(segment: &[u8], count: usize, width: usize) -> Result<Option<(Range<usize>, Vec<i64>)>> {
+    let counts_at = u64_at(segment, 0, "the header of an RLE segment")? as usize;
+    if counts_at < RLE_HEADER_SIZE || counts_at > segment.len() {
+        return Err(corrupted("Corrupted RLE segment: rle_count_offset is corrupted"));
+    }
+    let entries = (counts_at - RLE_HEADER_SIZE) / width;
+    let mut words = vec![0i64; count.div_ceil(32)];
+    let (mut row, mut runs) = (0, 0);
+    for run in segment[counts_at..].as_chunks::<2>().0.iter().take(entries) {
+        if row >= count {
+            break;
+        }
+        let run = usize::from(u16::from_le_bytes(*run));
+        if run == 0 {
+            return Ok(None);
+        }
+        words[row / 32] |= 1 << (row % 32);
+        row += run;
+        runs += 1;
+    }
+    if row < count {
+        return Err(uncovered_rows());
+    }
+    if row > count {
+        return Err(corrupt("an RLE run exceeds the rows of the segment"));
+    }
+    let mut before = 0i64;
+    for word in &mut words {
+        let starts = i64::from(word.count_ones());
+        *word |= before << 32;
+        before += starts;
+    }
+    Ok(Some((RLE_HEADER_SIZE..RLE_HEADER_SIZE + runs * width, words)))
 }
 
 /// `RLEScanState`: the rows of an RLE segment read a vector at a time, from the run the last ones ended in.
@@ -1707,6 +1755,105 @@ impl<'a> BitpackedGroups<'a> {
     }
 }
 
+/// Per group of [`METADATA_GROUP_SIZE`] rows of a bitpacked segment of `count` integers of `width` bytes, where its
+/// values are, as a [`crate::catalog::PackedVector`] whose `byte` is in the segment (its block and dictionary are the
+/// caller's to set); `None` where a group is of a mode not known here.
+pub fn packed_vectors(
+    segment: &[u8],
+    count: usize,
+    width: usize,
+    signed: bool,
+) -> Result<Option<Vec<crate::catalog::PackedVector>>> {
+    let groups = BitpackedGroups::new(segment, count)?;
+    let extend = |value: u64, signed: bool| -> i64 {
+        let shift = 64 - 8 * width as u32;
+        if signed {
+            ((value << shift) as i64) >> shift
+        } else {
+            ((value << shift) >> shift) as i64
+        }
+    };
+    let raw = |data: &[u8], at: usize| -> Result<u64> {
+        let mut value = [0u8; 8];
+        value[..width].copy_from_slice(bytes(data, at * width, width, "a bitpacked group")?);
+        Ok(u64::from_le_bytes(value))
+    };
+    let mut vectors = Vec::with_capacity(groups.group_count);
+    for index in 0..groups.group_count {
+        let (mode, data, rows) = groups.group(index)?;
+        let mut vector = crate::catalog::PackedVector {
+            base: extend(raw(data, 0)?, signed),
+            ..Default::default()
+        };
+        // the group's numbers before its packed values
+        let header = if mode == BITPACKING_DELTA_FOR { 3 } else { 2 };
+        match mode {
+            BITPACKING_CONSTANT => {}
+            // differences have a sign in every type
+            BITPACKING_CONSTANT_DELTA => vector.delta = extend(raw(data, 1)?, true),
+            BITPACKING_FOR | BITPACKING_DELTA_FOR => {
+                let bits = extend(raw(data, 1)?, false) as u64;
+                if bits > 8 * width as u64 {
+                    return Err(corrupted(
+                        "Corrupted bitpacking segment: bit width exceeds the physical type width",
+                    ));
+                }
+                bytes(
+                    data,
+                    header * width,
+                    packed_size(rows, bits as usize),
+                    "a bitpacking group",
+                )?;
+                vector.bits = bits as u32;
+                vector.byte = groups.entry(index)?.0 + header * width;
+                if mode == BITPACKING_DELTA_FOR {
+                    // value `row` is the offset, `row + 1` times the frame, and the packed values up to `row`, at the
+                    // type's width: what is added to the first value's is set so that it comes out in 64 bits too, and
+                    // the differences to the next ones are right at any width
+                    let packed = &data[header * width..];
+                    let mut first = [0u8; 8];
+                    let known = packed.len().min(8);
+                    first[..known].copy_from_slice(&packed[..known]);
+                    let first = match bits {
+                        64 => u64::from_le_bytes(first),
+                        bits => u64::from_le_bytes(first) & ((1 << bits) - 1),
+                    };
+                    let frame = raw(data, 0)?;
+                    let value = extend(raw(data, 2)?.wrapping_add(frame).wrapping_add(first), signed);
+                    vector.base = value.wrapping_sub(first as i64);
+                    vector.delta = extend(frame, true);
+                    vector.running = true;
+                }
+            }
+            _ => return Ok(None),
+        }
+        vectors.push(vector);
+    }
+    Ok(Some(vectors))
+}
+
+/// The entries of a DICT_FSST segment's dictionary (entry 0 a NULL's), and where in the segment the rows' places in it
+/// are packed, with how many bits each; `None` where rows have no places (`FSST_ONLY`) or there are more than
+/// `max_entries` entries.
+pub fn dict_fsst_codes(
+    segment: &[u8],
+    count: usize,
+    max_entries: usize,
+) -> Result<Option<(StringRows, std::ops::Range<usize>, usize)>> {
+    if u32_at(segment, 4, "a DICT_FSST segment")? as usize > max_entries {
+        return Ok(None);
+    }
+    let parsed = parse_dict_fsst_as(segment, count, false)?;
+    let Some((packed, width)) = parsed.packed_indices.clone() else {
+        return Ok(None);
+    };
+    let mut strings = StringRows::with_capacity(parsed.ends.len());
+    for index in 0..parsed.ends.len() {
+        parsed.entry(index, &mut strings)?;
+    }
+    Ok(Some((strings, packed, width)))
+}
+
 /// `BitpackingSelect`: the values of rows `rows` (ascending; row `row` is the segment's row `row + delta`, wrapping)
 /// of a bitpacked segment of `count` values of `width` bytes, one after another into `out`. A FOR group is unpacked 32
 /// values at a time and only the rows wanted written, rather than all of them first and the rows taken from there.
@@ -2839,6 +2986,9 @@ pub(crate) const ALP_VECTOR_SIZE: usize = 1024;
 pub(crate) const ALP_VECTOR_BYTES: usize = ALP_VECTOR_SIZE * 8;
 /// `AlpConstants::MAX_BIT_WIDTH`: the encoded values are 64 bits wide.
 const ALP_MAX_BIT_WIDTH: usize = 64;
+/// What is reported of a damaged vector.
+const ALP_CODEC: &str = "ALP";
+const ALP_VECTOR: &str = "ALP vector";
 
 /// The table at the end of an ALP or ALPRD segment: where each vector starts, last vector first.
 /// Yields the bytes of each vector. `codec` names it in what's reported, as the C++ baseline does.
@@ -3114,6 +3264,102 @@ impl AlpFloat for f32 {
     }
 }
 
+/// What a vector of an ALP segment starts with, unless its values are stored as they are.
+struct AlpHeader {
+    exponent: u8,
+    factor: u8,
+    exceptions: usize,
+    frame: u64,
+    bit_width: usize,
+}
+
+/// Takes the header off a vector of `rows` rows; `None` where its values, as they are, are what follows.
+#[inline]
+fn alp_header<F: AlpFloat>(vector: &mut &[u8], rows: usize) -> Result<Option<AlpHeader>> {
+    const UNCOMPRESSED_MODE: u8 = 255;
+    let exponent = advance(vector, 1, ALP_VECTOR)?[0];
+    if exponent == UNCOMPRESSED_MODE {
+        return Ok(None);
+    }
+    if exponent > F::MAX_EXPONENT {
+        return Err(alp_corrupt(
+            ALP_CODEC,
+            &format!("exponent {exponent} exceeds the maximum {}", F::MAX_EXPONENT),
+        ));
+    }
+    let factor = advance(vector, 1, ALP_VECTOR)?[0];
+    let exceptions = u16::from_le_bytes(advance(vector, 2, ALP_VECTOR)?.try_into().expect("2 bytes"));
+    if usize::from(exceptions) > rows {
+        return Err(alp_corrupt(
+            ALP_CODEC,
+            &format!("exception count {exceptions} exceeds vector size {rows}"),
+        ));
+    }
+    if factor > exponent {
+        return Err(alp_corrupt(
+            ALP_CODEC,
+            &format!("factor {factor} exceeds exponent {exponent}"),
+        ));
+    }
+    let frame = u64::from_le_bytes(advance(vector, 8, ALP_VECTOR)?.try_into().expect("8 bytes"));
+    let bit_width = usize::from(advance(vector, 1, ALP_VECTOR)?[0]);
+    if bit_width > ALP_MAX_BIT_WIDTH {
+        return Err(alp_corrupt(
+            ALP_CODEC,
+            &format!("bit width {bit_width} exceeds {ALP_MAX_BIT_WIDTH}"),
+        ));
+    }
+    Ok(Some(AlpHeader {
+        exponent,
+        factor,
+        exceptions: exceptions.into(),
+        frame,
+        bit_width,
+    }))
+}
+
+/// Where the `DOUBLE`s of a vector of an ALP segment are.
+pub(crate) enum AlpDoubles {
+    /// as they are, from this byte of the segment on
+    Bits(usize),
+    Decimals {
+        /// where the packed integers start
+        byte: usize,
+        bits: usize,
+        frame: u64,
+        factor: u8,
+        exponent: u8,
+        /// rows with another value, and that
+        exceptions: Vec<(usize, f64)>,
+    },
+}
+
+/// Where the values of each vector of [`ALP_VECTOR_SIZE`] rows of an ALP segment of `count` `DOUBLE`s are, checked to be in the
+/// segment.
+pub(crate) fn alp_doubles(segment: &[u8], count: usize) -> Result<Vec<AlpDoubles>> {
+    let vectors = alp_vector_ranges(segment, count)?.into_iter().map(|(rows, range)| {
+        let mut vector = &segment[range.clone()];
+        let at = |rest: &[u8]| range.end - rest.len();
+        let Some(header) = alp_header::<f64>(&mut vector, rows)? else {
+            let byte = at(vector);
+            advance(&mut vector, rows * 8, ALP_VECTOR)?;
+            return Ok(AlpDoubles::Bits(byte));
+        };
+        let byte = at(vector);
+        advance(&mut vector, packed_size(rows, header.bit_width), ALP_VECTOR)?;
+        let (values, positions) = alp_exceptions(&mut vector, header.exceptions, 8, rows, ALP_CODEC, ALP_VECTOR)?;
+        Ok(AlpDoubles::Decimals {
+            byte,
+            bits: header.bit_width,
+            frame: header.frame,
+            factor: header.factor,
+            exponent: header.exponent,
+            exceptions: positions.zip(values.chunks_exact(8).map(f64::from_le)).collect(),
+        })
+    });
+    vectors.collect()
+}
+
 /// One vector of an ALP segment (`AlpScanState::LoadVector`, `AlpDecompression::Decompress`): its values into `out`,
 /// which has room for exactly its rows. The integers are unpacked first, frame added, into `encoded` (8 bytes each,
 /// [`ALP_VECTOR_BYTES`] in all), and then turned into floats in a loop of nothing else.
@@ -3135,54 +3381,29 @@ fn decode_alp_vector_runs<F: AlpFloat>(
     encoded: &mut [u8],
     runs: bool,
 ) -> Result<()> {
-    const UNCOMPRESSED_MODE: u8 = 255;
-    const CODEC: &str = "ALP";
-    const VECTOR: &str = "ALP vector";
     if out.len() != rows || rows > ALP_VECTOR_SIZE || encoded.len() < rows * 8 {
-        return Err(alp_corrupt(CODEC, &format!("vector of {rows} rows")));
+        return Err(alp_corrupt(ALP_CODEC, &format!("vector of {rows} rows")));
     }
     let width = F::WIDTH;
-    let exponent = advance(&mut vector, 1, VECTOR)?[0];
-    if exponent == UNCOMPRESSED_MODE {
-        let values = advance(&mut vector, rows * width, VECTOR)?;
+    let Some(header) = alp_header::<F>(&mut vector, rows)? else {
+        let values = advance(&mut vector, rows * width, ALP_VECTOR)?;
         for (value, bytes) in out.iter_mut().zip(values.chunks_exact(width)) {
             *value = F::from_le(bytes);
         }
         return Ok(());
-    }
-    if exponent > F::MAX_EXPONENT {
-        return Err(alp_corrupt(
-            CODEC,
-            &format!("exponent {exponent} exceeds the maximum {}", F::MAX_EXPONENT),
-        ));
-    }
-    let factor = advance(&mut vector, 1, VECTOR)?[0];
-    let exceptions = u16::from_le_bytes(advance(&mut vector, 2, VECTOR)?.try_into().expect("2 bytes"));
-    if usize::from(exceptions) > rows {
-        return Err(alp_corrupt(
-            CODEC,
-            &format!("exception count {exceptions} exceeds vector size {rows}"),
-        ));
-    }
-    if factor > exponent {
-        return Err(alp_corrupt(
-            CODEC,
-            &format!("factor {factor} exceeds exponent {exponent}"),
-        ));
-    }
-    let frame = u64::from_le_bytes(advance(&mut vector, 8, VECTOR)?.try_into().expect("8 bytes"));
-    let bit_width = usize::from(advance(&mut vector, 1, VECTOR)?[0]);
-    if bit_width > ALP_MAX_BIT_WIDTH {
-        return Err(alp_corrupt(
-            CODEC,
-            &format!("bit width {bit_width} exceeds {ALP_MAX_BIT_WIDTH}"),
-        ));
-    }
+    };
+    let AlpHeader {
+        exponent,
+        factor,
+        exceptions,
+        frame,
+        bit_width,
+    } = header;
     // the packed integers and what follows them in the vector: the runs of 32 with room to read past them are
     // unpacked with the frame added in one pass, where they go
     let after = vector;
-    let packed = advance(&mut vector, packed_size(rows, bit_width), VECTOR)?;
-    let (values, positions) = alp_exceptions(&mut vector, usize::from(exceptions), width, rows, CODEC, VECTOR)?;
+    let packed = advance(&mut vector, packed_size(rows, bit_width), ALP_VECTOR)?;
+    let (values, positions) = alp_exceptions(&mut vector, exceptions, width, rows, ALP_CODEC, ALP_VECTOR)?;
 
     let encoded = &mut encoded[..rows * 8];
     let direct = if runs {
@@ -3344,9 +3565,90 @@ fn align(position: usize, to: usize) -> usize {
     position.div_ceil(to) * to
 }
 
+/// Where [`scan_roaring`] writes which rows are valid: a `bool` each, or a bit.
+pub trait ValidityRows {
+    fn rows(&self) -> usize;
+    /// `rows` more, all valid or all not.
+    fn grow(&mut self, rows: usize, valid: bool) -> Result<()>;
+    /// `rows` more, as the bits from the first of `bytes` on.
+    fn grow_by_bits(&mut self, bytes: &[u8], rows: usize) -> Result<()>;
+    fn set(&mut self, row: usize, valid: bool);
+    fn clear(&mut self, rows: Range<usize>);
+}
+
+impl ValidityRows for Vec<bool> {
+    fn rows(&self) -> usize {
+        self.len()
+    }
+    fn grow(&mut self, rows: usize, valid: bool) -> Result<()> {
+        self.resize(self.len() + rows, valid);
+        Ok(())
+    }
+    fn grow_by_bits(&mut self, bytes: &[u8], rows: usize) -> Result<()> {
+        scan_validity(bytes, rows, self)
+    }
+    fn set(&mut self, row: usize, valid: bool) {
+        self[row] = valid;
+    }
+    fn clear(&mut self, rows: Range<usize>) {
+        self[rows].fill(false);
+    }
+}
+
+/// A bit a row, lowest first, set for the valid ones. Rows are added at a word's start: after a multiple of 64.
+#[derive(Debug, Default)]
+pub struct ValidityBits {
+    pub words: Vec<i64>,
+    rows: usize,
+}
+
+impl ValidityBits {
+    fn add_rows(&mut self, rows: usize) -> Result<()> {
+        if !self.rows.is_multiple_of(64) {
+            return Err(corrupted("Corrupted validity segment: it ends within a vector"));
+        }
+        self.rows += rows;
+        Ok(())
+    }
+}
+
+impl ValidityRows for ValidityBits {
+    fn rows(&self) -> usize {
+        self.rows
+    }
+    fn grow(&mut self, rows: usize, valid: bool) -> Result<()> {
+        self.add_rows(rows)?;
+        self.words.resize(self.rows.div_ceil(64), if valid { -1 } else { 0 });
+        Ok(())
+    }
+    fn grow_by_bits(&mut self, bytes: &[u8], rows: usize) -> Result<()> {
+        let words = validity_words(bytes, rows)?;
+        self.add_rows(rows)?;
+        let words = words.chunks_exact(8);
+        self.words
+            .extend(words.map(|word| i64::from_le_bytes(word.try_into().expect("8 bytes"))));
+        Ok(())
+    }
+    fn set(&mut self, row: usize, valid: bool) {
+        let bit = 1i64 << (row % 64);
+        let word = &mut self.words[row / 64];
+        *word = if valid { *word | bit } else { *word & !bit };
+    }
+    fn clear(&mut self, rows: Range<usize>) {
+        let mut row = rows.start;
+        while row < rows.end {
+            let (word, from) = (row / 64, row % 64);
+            let bits = (64 - from).min(rows.end - row);
+            let mask = (u64::MAX >> (64 - bits)) << from;
+            self.words[word] &= !(mask as i64);
+            row += bits;
+        }
+    }
+}
+
 /// `RoaringScanState`: containers of 2048 bits, each a list of NULL runs, of positions that are
 /// (or aren't) NULL, or a bitset, whichever is the smallest. A set bit is a value.
-pub fn scan_roaring(segment: &[u8], count: usize, out: &mut Vec<bool>) -> Result<()> {
+pub fn scan_roaring(segment: &[u8], count: usize, out: &mut impl ValidityRows) -> Result<()> {
     const IS_RUN: u8 = 2;
     const IS_INVERTED: u8 = 1;
     const METADATA: &str = "Roaring metadata";
@@ -3380,7 +3682,7 @@ pub fn scan_roaring(segment: &[u8], count: usize, out: &mut Vec<bool>) -> Result
     for (index, &container_type) in types.iter().enumerate() {
         let container_type = container_type as u8;
         let size = ROARING_CONTAINER_SIZE.min(count - index * ROARING_CONTAINER_SIZE);
-        let start = out.len();
+        let start = out.rows();
         if container_type & IS_RUN != 0 {
             let number = run_counts.next().expect("one count per run container") as usize;
             let compressed = number >= COMPRESSED_RUN_THRESHOLD;
@@ -3395,7 +3697,7 @@ pub fn scan_roaring(segment: &[u8], count: usize, out: &mut Vec<bool>) -> Result
             fits(position, size_in_bytes)?;
             let values = compressed_positions(&body[position..], number * 2, compressed, 2)?;
             position += size_in_bytes;
-            out.resize(start + size, true);
+            out.grow(size, true)?;
             let mut previous_end = 0;
             for pair in values.chunks_exact(2) {
                 // compressed runs store their end, the others their length less one
@@ -3409,7 +3711,7 @@ pub fn scan_roaring(segment: &[u8], count: usize, out: &mut Vec<bool>) -> Result
                 if pair[0] >= size {
                     return Err(invalid_run());
                 }
-                out[start + pair[0]..start + end].fill(false);
+                out.clear(start + pair[0]..start + end);
             }
             continue;
         }
@@ -3418,7 +3720,7 @@ pub fn scan_roaring(segment: &[u8], count: usize, out: &mut Vec<bool>) -> Result
             position = align(position, 8);
             let stored = size.div_ceil(64) * 8;
             fits(position, stored)?;
-            scan_validity(&body[position..], size, out)?;
+            out.grow_by_bits(&body[position..], size)?;
             position += stored;
             continue;
         }
@@ -3436,12 +3738,14 @@ pub fn scan_roaring(segment: &[u8], count: usize, out: &mut Vec<bool>) -> Result
         position += size_in_bytes;
         // inverted arrays list the NULLs, and the others the values
         let listed_valid = container_type & IS_INVERTED == 0;
-        out.resize(start + size, !listed_valid);
+        out.grow(size, !listed_valid)?;
         for &value in &values {
-            *out.get_mut(start + value)
-                .filter(|_| value < size)
-                .ok_or_else(|| corrupted("Corrupted Roaring segment: invalid array position or ordering"))? =
-                listed_valid;
+            if value >= size {
+                return Err(corrupted(
+                    "Corrupted Roaring segment: invalid array position or ordering",
+                ));
+            }
+            out.set(start + value, listed_valid);
         }
     }
     Ok(())
@@ -4025,6 +4329,46 @@ impl DictFsstSegment {
 mod tests {
     use super::*;
 
+    /// Roaring segments read as bits as they read as `bool`s: containers of runs, of listed NULLs or values, of bits,
+    /// all valid or none, and a last one in part.
+    #[test]
+    fn roaring_segments_read_as_bits() {
+        type Shape = fn(usize) -> bool;
+        let rows = 7 * 2048 + 777;
+        let shapes: [(&str, Shape); 8] = [
+            ("all", |_| true),
+            ("none", |_| false),
+            ("few NULLs", |i| i % 1000 != 63),
+            ("few values", |i| i % 700 == 64),
+            ("long runs", |i| i / 300 % 2 == 0),
+            ("runs at the words' ends", |i| {
+                !(i % 512).is_multiple_of(192) && i % 512 > 63
+            }),
+            ("half", |i| (i * 7919) % 13 < 6),
+            ("each container another", |i| match i / 2048 % 4 {
+                0 => i % 2 == 0,
+                1 => i % 2048 < 5,
+                2 => i % 2048 > 2040,
+                _ => i % 130 != 0,
+            }),
+        ];
+        for (name, shape) in shapes {
+            let valid: Vec<bool> = (0..rows).map(shape).collect();
+            let mut bits = ValidityBits::default();
+            let mut read = Vec::new();
+            for (segment, count) in crate::storage::encode::encode_roaring(&valid, 262_144) {
+                scan_roaring(&segment, count, &mut read).unwrap();
+                scan_roaring(&segment, count, &mut bits).unwrap();
+            }
+            assert!(read == valid, "{name}");
+            let bit = |row: usize| bits.words[row / 64] >> (row % 64) & 1 != 0;
+            assert!((0..rows).all(|row| bit(row) == valid[row]), "{name} as bits");
+            assert_eq!((bits.rows(), bits.words.len()), (rows, rows.div_ceil(64)));
+            // the last segment ended within a word, where no other can go on
+            assert!(!rows.is_multiple_of(64) && bits.grow(1, true).is_err());
+        }
+    }
+
     /// ALP segments the writer makes scan back to the same floats, bit for bit: vectors whose runs of 32 are unpacked
     /// where they go and those whose rest goes value by value, at bit widths around the 25 of the fast unpacking,
     /// with exceptions, a last vector in part, and FLOATs.
@@ -4605,6 +4949,36 @@ mod tests {
         assert_eq!(decoder.size, 20);
         assert_eq!(decoder.decompress(&[0, 1, 255, b'z']).unwrap(), b"abcz");
         assert!(decoder.decompress(&[255]).is_err());
+    }
+
+    /// The words of an RLE segment lead each row to the value the scan gives it.
+    #[test]
+    fn rle_runs_say_which_run_a_row_is_in() {
+        let lengths: [fn(usize) -> u16; 4] = [|_| 1, |i| (i * 7919 % 50) as u16 + 1, |i| 32 << (i % 3), |_| 65535];
+        for length in lengths {
+            let counts: Vec<u16> = (0..700).map(length).collect();
+            let rows: usize = counts.iter().map(|&c| usize::from(c)).sum();
+            let mut segment = (8 + 700 * 4u64).to_le_bytes().to_vec();
+            segment.extend((0..700i32).flat_map(|i| (i * 31 - 900).to_le_bytes()));
+            segment.extend(counts.iter().flat_map(|c| c.to_le_bytes()));
+            let mut scanned = Vec::new();
+            scan_rle(&segment, rows, 4, &mut scanned).unwrap();
+            let (values, words) = rle_runs(&segment, rows, 4).unwrap().unwrap();
+            assert_eq!((values.clone(), words.len()), (8..8 + 700 * 4, rows.div_ceil(32)));
+            let values = segment[values].as_chunks::<4>().0;
+            for (row, value) in scanned.as_chunks::<4>().0.iter().enumerate() {
+                let word = words[row / 32] as u64;
+                let starts = (word as u32) << (31 - row % 32);
+                let run = (word >> 32) as usize + starts.count_ones() as usize - 1;
+                assert_eq!(values[run], *value, "row {row}");
+            }
+            // as the scan, it ignores runs after the last row
+            let past = counts[699] > 1;
+            assert_eq!(rle_runs(&segment, rows - 1, 4).is_err(), past, "a run past the rows");
+            assert!(rle_runs(&segment, rows + 1, 4).is_err(), "rows past the runs");
+        }
+        let empty = [&12u64.to_le_bytes()[..], &[0; 4], &[0; 2]].concat();
+        assert!(rle_runs(&empty, 1, 4).unwrap().is_none(), "a run of no rows");
     }
 
     #[test]
