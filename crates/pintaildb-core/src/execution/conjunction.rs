@@ -217,7 +217,11 @@ fn parts(and: bool, children: &[BoundExpr], input: &DataChunk, among: Rows) -> R
         }
         return Ok(open);
     }
-    let among = among.into_marks(input.len());
+    let among = match among {
+        // fewer rows than words of marks
+        Rows::List(rows) if rows.len() * 64 <= input.len() => return any_of_few(children, input, rows),
+        among => among.into_marks(input.len()),
+    };
     // the rows that no part so far took
     let mut open = Rows::Marks(among.clone());
     for child in children {
@@ -236,6 +240,31 @@ fn parts(and: bool, children: &[BoundExpr], input: &DataChunk, among: Rows) -> R
         .zip(&among)
         .for_each(|(open, among)| *open = among & !*open);
     Ok(Rows::Marks(taken))
+}
+
+/// The rows of `open`, a few, for which one of `children` is true: without marks, which take the same time however few
+/// rows there are.
+fn any_of_few(children: &[BoundExpr], input: &DataChunk, mut open: Vec<u32>) -> Result<Rows> {
+    let mut taken = Vec::with_capacity(open.len());
+    for child in children {
+        let count = open.len();
+        if count == 0 {
+            break;
+        }
+        let among = Rows::List(open);
+        let kept = part(child, input, &among, count)?.into_list();
+        open = among.into_list();
+        // both ascend
+        let mut next = 0;
+        open.retain(|row| {
+            let is_kept = kept.get(next) == Some(row);
+            next += usize::from(is_kept);
+            !is_kept
+        });
+        taken.extend(kept);
+    }
+    taken.sort_unstable();
+    Ok(Rows::List(taken))
 }
 
 /// The rows of `among`, `count` of them, for which `expr` is true.
