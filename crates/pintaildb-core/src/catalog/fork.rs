@@ -295,6 +295,10 @@ impl TableCatalogEntry {
             std::sync::atomic::Ordering::Relaxed,
         );
         *table.source.write() = source;
+        if origin.is_none() {
+            // of a transaction, whose rows stay in memory until its commit, a copy has none
+            table.set_ahead(schema);
+        }
         table.set_checkpointed_columns(self.checkpointed(), self.checkpointed_columns());
         {
             // what is known of the rows stays known, other than how often they changed
@@ -809,9 +813,18 @@ impl Fork {
         let theirs_changed = origin.table.statistics.lock().version != origin.version;
         let claimed = origin.claimed.lock();
         if claimed.is_empty() {
-            let rows = table.rows()?;
+            // the rows from the table's file stay there: those added are in memory, after them
+            let loaded;
+            let (added_to, first) = table.rows_in_memory_from();
+            let (rows, first) = if first <= origin.rows {
+                (&added_to, first)
+            } else {
+                drop(added_to);
+                loaded = table.rows()?;
+                (&loaded, 0)
+            };
             let mut added = Vec::new();
-            let mut row = 0;
+            let mut row = first;
             for chunk in rows.chunks() {
                 let count = chunk.len();
                 let skip = origin.rows.saturating_sub(row);
@@ -990,7 +1003,7 @@ impl Fork {
                 Some(temp) => temp,
                 None => schemas
                     .entry(name.clone())
-                    .or_insert_with(|| Arc::new(schema.empty_like()))
+                    .or_insert_with(|| Arc::new(schema.empty_like().with_ahead(&self.database)))
                     .clone(),
             };
             {

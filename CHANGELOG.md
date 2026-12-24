@@ -37,6 +37,10 @@
 
 ### Fixes
 
+- A transaction that adds rows to a large table no longer reads the whole table into memory when it commits: one row added to
+  6 million takes 13 MB and 0.02 s, where it took 1.7 GB and 0.9 s. A large `INSERT` into a table that a transaction made
+  keeps to `memory_limit` right after the commit, not only once the database is opened again
+  ([#81](https://github.com/pintaildb/pintaildb/pull/81)).
 - A large `INSERT` or `COPY` into a table whose earlier rows no checkpoint has written to the file yet no longer keeps all its
   rows in memory: 6 million rows take 260 MB at a `memory_limit` of 200 MB, where they took 4.3 GB, and half the time
   ([#78](https://github.com/pintaildb/pintaildb/pull/78)).

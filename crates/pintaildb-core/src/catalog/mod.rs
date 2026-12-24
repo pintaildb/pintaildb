@@ -1679,6 +1679,11 @@ impl TableCatalogEntry {
         self.measured_row_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Its rows go to the blocks of the database of `schema`, as those of the other tables there.
+    pub(crate) fn set_ahead(&self, schema: &SchemaCatalogEntry) {
+        *self.ahead.write() = Some(schema.ahead.clone());
+    }
+
     /// [`Self::write_full_row_groups`] of `count` row groups, with the writer of the table's database.
     pub fn write_ahead_when_full(&self, count: usize) -> Result<()> {
         let slot = self.ahead.read().clone();
@@ -2649,6 +2654,12 @@ impl SchemaCatalogEntry {
             AheadSlot::default(),
             &self.catalog,
         )
+    }
+
+    /// Its tables write ahead as those of `catalog` do.
+    pub(crate) fn with_ahead(mut self, catalog: &Catalog) -> Self {
+        self.ahead = catalog.ahead.clone();
+        self
     }
 
     /// `DuckSchemaEntry::CreateType`.

@@ -1,4 +1,5 @@
-//! `CREATE TABLE AS` and `COPY` into a database file on threads hold few rows at a small `memory_limit`.
+//! `CREATE TABLE AS` and `COPY` into a database file on threads hold few rows at a small `memory_limit`, and a
+//! transaction holds the rows it adds, not those the table has.
 //!
 //! Each statement runs in a process of its own, this program again with [`STEP`] set, so that the peak memory of the
 //! process is the statement's. It allocates as the shell does.
@@ -18,8 +19,8 @@ const FILE: &str = "PINTAILDB_TEST_MEMORY_FILE";
 struct Folder(PathBuf);
 
 impl Folder {
-    fn new() -> Self {
-        let name = format!("create-table-memory-{}", std::process::id());
+    fn new(name: &str) -> Self {
+        let name = format!("{name}-{}", std::process::id());
         let folder = Self(Path::new(env!("CARGO_TARGET_TMPDIR")).join(name));
         std::fs::create_dir_all(&folder.0).unwrap();
         folder
@@ -75,7 +76,7 @@ fn one_step() {
 
 #[test]
 fn threads_that_save_a_table_hold_few_rows() {
-    let folder = Folder::new();
+    let folder = Folder::new("create-table-memory");
     let directory = &folder.0;
     // 600 MB of rows, in a file of row groups that threads read
     let columns: Vec<String> = (0..24).map(|column| format!("i + {column} AS c{column}")).collect();
@@ -126,5 +127,56 @@ fn threads_that_save_a_table_hold_few_rows() {
         assert!(create_on_threads < create + 150, "{peaks:?} MB");
         assert!(copy_on_threads < copy + 150, "{peaks:?} MB");
         assert!(peaks.iter().all(|peak| *peak < 540), "{peaks:?} MB");
+    }
+}
+
+/// A transaction that adds a row to a large table takes little more than reading the table's size does, and a table
+/// that a transaction made takes a large insert as another table does.
+#[test]
+fn a_transaction_holds_only_its_own_rows() {
+    let folder = Folder::new("transaction-memory");
+    let file = folder.0.join("large.db");
+    let columns: Vec<String> = (0..24).map(|column| format!("i + {column} AS c{column}")).collect();
+    let rows = format!("SELECT {} FROM range(2000000) r(i)", columns.join(", "));
+    peak_of(
+        &file,
+        &format!("CREATE TABLE t AS {rows}; CREATE TABLE one AS FROM t LIMIT 1"),
+    );
+    let nothing = peak_of(&file, "SELECT count(*) FROM t");
+    let mut peaks = Vec::new();
+    for sql in [
+        "BEGIN; INSERT INTO t FROM one; COMMIT",
+        "BEGIN; INSERT INTO t FROM one; INSERT INTO t FROM one; ROLLBACK",
+        "INSERT INTO t FROM one; BEGIN; INSERT INTO t FROM one; COMMIT",
+    ] {
+        peaks.push(peak_of(&file, sql));
+    }
+    println!("peaks in MB, of no insert and of one row in a transaction: {nothing:?} {peaks:?}");
+    for peak in peaks {
+        if let (Some(nothing), Some(peak)) = (nothing, peak) {
+            assert!(peak < nothing + 60, "{peak} MB, and {nothing} without an insert");
+        }
+    }
+    let insert = |name: &str, create: &str| {
+        let set = "SET memory_limit = '200MB'; SET threads = 4";
+        peak_of(
+            &folder.0.join(name),
+            &format!("{set}; {create}; INSERT INTO s.t {rows}"),
+        )
+    };
+    let table = format!("CREATE TABLE s.t AS {rows} LIMIT 0");
+    let outside = insert("outside.db", &format!("CREATE SCHEMA s; {table}"));
+    let inside = insert("inside.db", &format!("CREATE SCHEMA s; BEGIN; {table}; COMMIT"));
+    let schema = insert("schema.db", &format!("BEGIN; CREATE SCHEMA s; {table}; COMMIT"));
+    println!(
+        "peaks in MB, of an insert into a table made outside of a transaction and in one: {outside:?} {inside:?} {schema:?}"
+    );
+    for made in [inside, schema] {
+        if let (Some(outside), Some(made)) = (outside, made) {
+            assert!(
+                made < outside + 60,
+                "{made} MB, and {outside} for a table made outside of a transaction"
+            );
+        }
     }
 }
