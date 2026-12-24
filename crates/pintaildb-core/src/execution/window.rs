@@ -11,10 +11,13 @@
 //! whole partitions ([`Part`]), each with results of its own; all of them work on a partition with most of the rows.
 //! Rows with PARTITION BY that are more than the memory limit has room for go to files by a hash of their partition
 //! ([`super::row_spill`]), and the rows of a file are worked on by themselves as those of the others wait ([`Spilled`]).
+//! Without PARTITION BY a sort puts them in order in files, and the windows are worked out as they come back ([`external`]);
+//! so do the rows of one partition that there is no room for.
 //! Rows that arrive in their order are not sorted ([`in_order`]). The rows leave in the same order as on one thread.
 
 mod columns;
 mod distinct;
+mod external;
 mod frame_index;
 mod in_order;
 mod indexed;
@@ -22,9 +25,10 @@ mod moving;
 mod packed;
 
 use super::expression_executor::{evaluate_scalar, execute};
-use super::ordered_rows::OrderedRows;
+use super::ordered_rows::{Finished, OrderedRows, SpillBy};
 use super::physical::{LocalSinkState, PhysicalOperator, SharedSourceState, SourceState, parallel_expression};
 use super::row_spill::SpilledRows;
+use super::sort_spill::{SortSpill, SortedInput};
 use super::temporary::Buffered;
 use super::{temporary, workers};
 use crate::function::aggregates::{AggregateKind, AggregateState, ordered_as_stored, value_key_buffer};
@@ -56,6 +60,10 @@ pub struct PhysicalWindow {
     output: Mutex<Option<Arc<Output>>>,
     /// in place of `output`, the rows that are in files
     spilled: Mutex<Option<Arc<Spilled>>>,
+    /// or without PARTITION BY, the rows in their order, whose results come as they are read
+    sorted: Mutex<Option<Arc<SortedInput>>>,
+    /// the windows without their partitions and their order, where the rows of one partition can go the same way
+    one_partition: Option<(Vec<BoundWindow>, Vec<(BoundExpr, OrderModifiers)>)>,
 }
 
 /// The rows of a window operator that went to files, each with all rows of its partitions.
@@ -68,6 +76,10 @@ struct Spilled {
     at_once: usize,
     /// a thread's share of the room there is: all threads work on a file that needs more
     share: usize,
+    /// The bytes that a file may need: one of a partition that needs more is sorted on disk. Then one thread hands on the
+    /// rows of all files, as they come: the rows that a thread gives of a file may be kept until it is done with it. `None`
+    /// where there is no such file, or the windows can't go on from row to row
+    room: Option<usize>,
 }
 
 /// The rows of a file with their results, and what they take of the memory limit until they have left.
@@ -90,6 +102,7 @@ struct WindowScan {
     /// the next file
     file: usize,
     current: Option<Evaluated>,
+    sorted: Option<external::SortedScan>,
 }
 
 /// The rows of a window operator, which leave it a vector at a time in the order of one of its windows.
@@ -260,16 +273,29 @@ impl PhysicalWindow {
         let input = types[..types.len() - windows.len()].to_vec();
         // the windows of an operator have the same partitions ([`plan`]); threads work on the files
         let partitions = &windows[0].partitions;
-        let can_spill = !partitions.is_empty() && windows.iter().all(parallel_window);
-        let partitions = can_spill.then(|| partitions.clone());
+        let naive = NAIVE.get();
+        let spill_by = if partitions.is_empty() {
+            external::order(&windows).filter(|_| !naive).map(SpillBy::Order)
+        } else {
+            (windows.iter().all(parallel_window)).then(|| SpillBy::Partitions(partitions.clone()))
+        };
+        let one_partition = matches!(spill_by, Some(SpillBy::Partitions(_)))
+            .then(|| {
+                let mut windows = windows.clone();
+                windows.iter_mut().for_each(|window| window.partitions.clear());
+                external::order(&windows).map(|order| (windows, order))
+            })
+            .flatten();
         Self {
-            rows: OrderedRows::for_work(input, MemoryTag::Window, work_bytes(&windows), partitions),
+            rows: OrderedRows::for_work(input, MemoryTag::Window, work_bytes(&windows), spill_by),
             output: Mutex::new(None),
             spilled: Mutex::new(None),
+            sorted: Mutex::new(None),
+            one_partition,
             types,
             windows,
             children,
-            naive: NAIVE.get(),
+            naive,
         }
     }
 
@@ -453,11 +479,44 @@ impl PhysicalWindow {
             together <= room
         });
         let at_once = fit.count().clamp(1, threads);
+        // to be tested with few rows, all of one partition
+        let forced = temporary::current().forces_spill() && files.len() == 1;
+        let most = if forced { 0 } else { room };
+        let sorted = self.one_partition.is_some() && files.iter().any(|file| self.is_sorted(file, most));
         Ok(Spilled {
             at_once,
             share,
+            room: sorted.then_some(most),
             files: files.into_iter().map(|file| Mutex::new(Some(file))).collect(),
         })
+    }
+
+    /// Whether `file` is of one partition that needs more than `most` bytes.
+    fn is_sorted(&self, file: &SpilledRows, most: usize) -> bool {
+        file.is_one_partition() && self.needed(file) > most
+    }
+
+    /// The rows of `file`, all of one partition, with their results as they come from a sort.
+    fn sort_file(&self, file: SpilledRows) -> Result<external::SortedScan> {
+        let (windows, order) = self.one_partition.as_ref().expect("the windows go on from row to row");
+        let width = self.types.len() - self.windows.len();
+        let mut types = self.types[..width].to_vec();
+        types.push(LogicalType::UHUGEINT);
+        // peers in the order they came in
+        let mut order = order.clone();
+        let place = BoundExpr::new(BoundExprKind::Reference(width), LogicalType::UHUGEINT);
+        order.push((place, OrderModifiers::ASC_NULLS_LAST));
+        let sort = SortSpill::new(&types, order);
+        let mut reader = file.into_placed()?;
+        let mut local = None;
+        while let Some(chunk) = reader.next_chunk()? {
+            crate::execution::interrupt::check()?;
+            sort.sink(&mut local, 0, 0, &chunk)?;
+        }
+        drop(reader);
+        sort.end(local);
+        let rows = Arc::new(sort.finish()?);
+        Ok(external::SortedScan::new(rows, windows, width))
     }
 
     /// The results for the rows of `file`, which count for the memory limit until they have left.
@@ -673,9 +732,16 @@ impl PhysicalOperator for PhysicalWindow {
     }
     fn finalize(&self) -> Result<()> {
         let threads = temporary::current().threads().max(1);
-        if let Some(files) = self.rows.finish()? {
-            *self.spilled.lock() = Some(Arc::new(self.plan_files(files, threads)?));
-            return Ok(());
+        match self.rows.finish()? {
+            Finished::InMemory => {}
+            Finished::Files(files) => {
+                *self.spilled.lock() = Some(Arc::new(self.plan_files(files, threads)?));
+                return Ok(());
+            }
+            Finished::Sorted(rows) => {
+                *self.sorted.lock() = Some(Arc::new(rows));
+                return Ok(());
+            }
         }
         let chunks = self.rows.chunks();
         let count = chunks.iter().map(DataChunk::len).sum();
@@ -694,6 +760,21 @@ impl PhysicalOperator for PhysicalWindow {
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let scan: &mut WindowScan = state.downcast_mut().expect("window scan state");
+        if let Some(sorted) = &mut scan.sorted {
+            if let Some(chunk) = sorted.next_chunk()? {
+                return Ok(Some(chunk));
+            }
+            // its files go now
+            scan.sorted = None;
+            if scan.file == 0 {
+                *self.sorted.lock() = None;
+            }
+        }
+        if let Some(rows) = self.sorted.lock().clone() {
+            let width = self.types.len() - self.windows.len();
+            let sorted = external::SortedScan::new(rows, &self.windows, width);
+            return scan.sorted.insert(sorted).next_chunk();
+        }
         let spilled = self.spilled.lock().clone();
         let Some(spilled) = spilled else {
             let output = self.output.lock().clone();
@@ -715,13 +796,19 @@ impl PhysicalOperator for PhysicalWindow {
             };
             scan.file += 1;
             scan.batch = 0;
-            let file = file.lock().take();
-            scan.current = file.map(|file| self.evaluate_file(file, threads)).transpose()?;
+            let Some(file) = file.lock().take() else {
+                continue;
+            };
+            if spilled.room.is_some_and(|room| self.is_sorted(&file, room)) {
+                return scan.sorted.insert(self.sort_file(file)?).next_chunk();
+            }
+            scan.current = Some(self.evaluate_file(file, threads)?);
         }
     }
     /// The rows in their order, some vectors a morsel; or those of a file each.
     fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
         let (rows, morsels) = match self.spilled.lock().clone() {
+            Some(spilled) if spilled.room.is_some() => return None,
             Some(spilled) => {
                 let files = spilled.files.len();
                 (Rows::Spilled(spilled), files)

@@ -156,6 +156,25 @@ impl SortRows {
         gathered.batches.extend(local.batches);
     }
 
+    /// For rows of pipeline `pipeline` that come from elsewhere, with their morsels: [`Self::add`] takes them. The rows of
+    /// a morsel all go through the same one, one after another.
+    pub fn rows_of(&self, pipeline: usize) -> LocalRows {
+        // the pipelines that `start_thread` and `sink` number come after it
+        let mut gathered = self.gathered.lock();
+        gathered.pipelines = gathered.pipelines.max(pipeline);
+        drop(gathered);
+        LocalRows {
+            pipeline,
+            ..LocalRows::default()
+        }
+    }
+
+    /// The rows of `local`, which [`Self::rows_of`] made, are complete.
+    pub fn add(&self, local: LocalRows) {
+        self.memory.release(local.ahead);
+        self.gathered.lock().batches.extend(local.batches);
+    }
+
     fn end_serial(gathered: &mut Gathered) {
         if let Some(local) = gathered.serial.take() {
             gathered.batches.extend(local.batches);
@@ -731,6 +750,63 @@ mod tests {
             assert!(gathered.runs.iter().all(|run| run.file.is_closed()));
             assert!((2000..2200).contains(&gathered.row_bytes), "{}", gathered.row_bytes);
         });
+    }
+
+    /// Rows with equal keys come in the order of their pipelines and morsels, whichever way they were handed over, from
+    /// memory and from runs.
+    #[test]
+    fn ties_of_rows_from_elsewhere_keep_their_place() {
+        const CHUNKS: usize = 4 * MIN_RUN_ROWS / STANDARD_VECTOR_SIZE;
+        for limit in [1 << 30, 1000] {
+            let directory = std::env::temp_dir().join(format!("pintail-sort-ties-{limit}-{}", std::process::id()));
+            let memory = QueryMemory::new(BufferPool::new(limit), Some(directory), None);
+            with_memory(memory, || {
+                let rows = SortRows::new(
+                    vec![LogicalType::BIGINT, LogicalType::BIGINT],
+                    vec![(0, OrderModifiers::ASC_NULLS_LAST)],
+                );
+                let chunk = |number: usize| {
+                    let key = Vector::constant(&Value::bigint(7));
+                    let mut place = Vector::new(LogicalType::BIGINT, STANDARD_VECTOR_SIZE);
+                    for (row, place) in place.data_mut::<i64>().iter_mut().enumerate() {
+                        *place = (number * STANDARD_VECTOR_SIZE + row) as i64;
+                    }
+                    DataChunk::from_columns(vec![key, place], STANDARD_VECTOR_SIZE)
+                };
+                // the later pipeline first, and its later morsel before the other
+                for (pipeline, morsel) in [(2, 1), (2, 0), (1, 0)] {
+                    let mut local = rows.rows_of(pipeline);
+                    let first = ((pipeline - 1) * 2 + morsel) * CHUNKS;
+                    for number in first..first + CHUNKS {
+                        rows.sink_on_thread(&mut local, morsel, &chunk(number)).unwrap();
+                    }
+                    rows.add(local);
+                }
+                let mut local = rows.start_thread();
+                for number in 4 * CHUNKS..5 * CHUNKS {
+                    rows.sink_on_thread(&mut local, 0, &chunk(number)).unwrap();
+                }
+                rows.end_thread(local);
+                rows.finish().unwrap();
+                assert_eq!(rows.merged().is_some(), limit == 1000);
+                let mut places = Vec::new();
+                let mut take =
+                    |chunk: DataChunk| places.extend_from_slice(&chunk.column(1).data::<i64>()[..chunk.len()]);
+                match rows.sorted() {
+                    Some(sorted) => sorted.gather(0..sorted.len()).into_iter().for_each(&mut take),
+                    None => {
+                        while let Some(chunk) = rows.next_merged().unwrap() {
+                            take(chunk)
+                        }
+                    }
+                }
+                // pipeline 1 has one morsel
+                let chunks = (0..CHUNKS).chain(2 * CHUNKS..5 * CHUNKS);
+                let expected =
+                    chunks.flat_map(|number| number * STANDARD_VECTOR_SIZE..(number + 1) * STANDARD_VECTOR_SIZE);
+                assert!(expected.map(|place| place as i64).eq(places), "limit {limit}");
+            });
+        }
     }
 
     #[test]

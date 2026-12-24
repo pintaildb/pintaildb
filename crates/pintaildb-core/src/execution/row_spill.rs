@@ -3,7 +3,7 @@
 //! are read back in the order they came in, whatever threads wrote them.
 
 use super::expression_executor::execute;
-use super::temporary::{PartitionedSpill, SpillFile, estimated_bytes};
+use super::temporary::{PartitionedSpill, SpillFile, SpillReader, estimated_bytes};
 use crate::planner::expression::BoundExpr;
 use pintaildb_common::hash::{hash_bytes, murmur64};
 use pintaildb_common::memory_tag::MemoryTag;
@@ -208,6 +208,16 @@ impl SpilledRows {
     /// Whether [`Self::split`] may make smaller files of it.
     pub fn can_split(&self) -> bool {
         self.several && self.level < MAX_LEVEL
+    }
+
+    /// Whether all rows are of one partition.
+    pub fn is_one_partition(&self) -> bool {
+        !self.several
+    }
+
+    /// The rows as they are in the file, each with its place in the input in a last column.
+    pub fn into_placed(self) -> Result<SpillReader> {
+        self.file.into_reader()
     }
 
     /// The rows by other bits of the hash of their partition, in more files. If most of them stay together, they are
