@@ -23,6 +23,10 @@
 
 ### New features
 
+- Experimental: on Apple silicon, `SET gpu = 'auto'` runs large aggregates over a table in a database file on the GPU
+  where that is expected to be faster: TPC-H Q1 at scale 10 takes 24 instead of 105 ms. The default is `'off'`; on Linux
+  and Windows, `'force'` tries a GPU that shares the processor's memory
+  ([#2](https://github.com/pintaildb/pintaildb/pull/2)).
 - **Workers:** `pintaildb-server worker` takes `--memory-limit`, `--temp-directory` and `--max-temp-directory-size`. Until now,
   each worker on a shared machine took up to 80 % of its memory, whatever the others used
   ([#54](https://github.com/pintaildb/pintaildb/pull/54)).

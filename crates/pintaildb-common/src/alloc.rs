@@ -3,7 +3,7 @@
 //! system's. On macOS a block of [`MAPPED_FROM`] bytes or more, or of a storage block's size
 //! ([`STORAGE_BLOCK_BYTES`]), is a mapping of its own, given back to the system when it is freed (a few megabytes of
 //! them are kept for the next blocks of their sizes). On Linux with glibc, [`configure`] sets how malloc maps and
-//! trims (`GLIBC_MMAP_THRESHOLD`).
+//! trims (`GLIBC_MMAP_THRESHOLD`), and a GPU that shares the CPU's memory can have storage blocks come from [`regions`].
 //!
 //! macOS's malloc keeps blocks of up to about a megabyte in its "small" regions, and a freed one stays in its region,
 //! dirty, until its neighbours are freed too. A query frees many short-lived buffers of a few hundred kilobytes (a
@@ -136,6 +136,12 @@ fn mapped(size: usize, align: usize) -> bool {
     cfg!(all(target_os = "macos", not(miri)))
         && (size >= MAPPED_FROM || size == STORAGE_BLOCK_BYTES)
         && align <= map::PAGE
+}
+
+/// Whether a block of `layout` is or may be in one of the [`regions`].
+#[inline]
+fn in_region(layout: Layout) -> bool {
+    layout.size() == STORAGE_BLOCK_BYTES && layout.align() <= 4096 && regions::on()
 }
 
 #[cfg(all(target_os = "macos", not(miri)))]
@@ -281,6 +287,182 @@ mod map {
     }
 }
 
+/// Storage blocks in memory a GPU can be given once and keep (`docs/GPU_DESIGN.md` §5.2). Giving a GPU memory costs about
+/// 40 µs on Linux however little it is, so it is done for regions of many blocks, and those have to stay: from when
+/// [`keep`](regions::keep) is called, blocks of [`STORAGE_BLOCK_BYTES`] come from such regions, which are never given
+/// back to the system; a freed block's place is given out again. Nothing calls it unless a GPU is in use. Only on Linux: macOS
+/// gives a GPU any block at little cost, and on Windows blocks are the system allocator's.
+pub mod regions {
+    /// The bytes of a region: within what every device takes as one buffer (Mesa's lavapipe: 128 MiB).
+    pub const REGION_BYTES: usize = 64 << 20;
+
+    /// Where a block is: the region, counted from 0, its first byte, which starts a page, and the block's place in it. All
+    /// [`REGION_BYTES`] of a region are readable and writable memory of this process until it ends.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Place {
+        pub region: usize,
+        pub start: std::ptr::NonNull<u8>,
+        pub offset: usize,
+    }
+
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    mod system {
+        pub fn keep() -> bool {
+            false
+        }
+        pub fn find(_address: usize) -> Option<super::Place> {
+            None
+        }
+        pub fn take() -> Option<(*mut u8, bool)> {
+            None
+        }
+        pub fn on() -> bool {
+            false
+        }
+        /// # Safety
+        /// Never called: no block is in a region.
+        pub unsafe fn give_back(_p: *mut u8) {
+            unreachable!("no block is in a region")
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    mod system {
+        use std::ptr::NonNull;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Mutex, MutexGuard, PoisonError};
+
+        use super::{Place, REGION_BYTES};
+
+        /// A block's place: its bytes rounded up to whole pages.
+        const SLOT_BYTES: usize = super::super::STORAGE_BLOCK_BYTES.next_multiple_of(4096);
+        /// The addresses set aside for regions, which take no memory until a region is made of them.
+        const RESERVED: usize = 4096 * REGION_BYTES;
+
+        /// The first address set aside, or 0 before [`keep`].
+        static START: AtomicUsize = AtomicUsize::new(0);
+
+        struct Slots {
+            /// the place freed last, whose first bytes say which was freed before it; 0 for none
+            free: usize,
+            /// the places never given out: from here to the end of the last region
+            next: usize,
+            end: usize,
+        }
+
+        static SLOTS: Mutex<Slots> = Mutex::new(Slots {
+            free: 0,
+            next: 0,
+            end: 0,
+        });
+
+        fn slots() -> MutexGuard<'static, Slots> {
+            SLOTS.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        pub fn on() -> bool {
+            START.load(Ordering::Acquire) != 0
+        }
+
+        pub fn keep() -> bool {
+            let mut slots = slots();
+            if on() {
+                return true;
+            }
+            // SAFETY: a mapping at an address of the system's choosing, which touches no memory of ours and cannot be
+            // read or written yet; the result is checked for failure.
+            let start = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    RESERVED + REGION_BYTES,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            };
+            if start == libc::MAP_FAILED {
+                return false;
+            }
+            // each region starts on a multiple of its size, whatever pages a GPU's driver counts in
+            let start = (start as usize).next_multiple_of(REGION_BYTES);
+            (slots.next, slots.end) = (start, start);
+            START.store(start, Ordering::Release);
+            true
+        }
+
+        pub fn find(address: usize) -> Option<Place> {
+            let start = START.load(Ordering::Acquire);
+            let at = address.checked_sub(start).filter(|&at| start != 0 && at < RESERVED)?;
+            let region = at / REGION_BYTES;
+            Some(Place {
+                region,
+                start: NonNull::new((start + region * REGION_BYTES) as *mut u8)?,
+                offset: at % REGION_BYTES,
+            })
+        }
+
+        /// A place for a block, and whether its bytes are 0; `None` before [`keep`], or where there is no more memory.
+        pub fn take() -> Option<(*mut u8, bool)> {
+            let start = START.load(Ordering::Acquire);
+            if start == 0 {
+                return None;
+            }
+            let mut slots = slots();
+            if slots.free != 0 {
+                let p = slots.free as *mut u8;
+                // SAFETY: a freed place, which nothing uses, whose first bytes `give_back` wrote; it starts a page.
+                slots.free = unsafe { p.cast::<usize>().read() };
+                return Some((p, false));
+            }
+            if slots.next == slots.end {
+                if slots.end == start + RESERVED {
+                    return None;
+                }
+                // SAFETY: the next addresses of those `keep` set aside for this, which nothing uses yet.
+                let made = unsafe {
+                    libc::mprotect(
+                        slots.end as *mut libc::c_void,
+                        REGION_BYTES,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                    )
+                };
+                if made != 0 {
+                    return None;
+                }
+                slots.end += REGION_BYTES;
+            }
+            let p = slots.next as *mut u8;
+            slots.next += SLOT_BYTES;
+            Some((p, true))
+        }
+
+        /// # Safety
+        /// `p` is a block from [`take`], not given back yet, and nothing uses it after this.
+        pub unsafe fn give_back(p: *mut u8) {
+            let mut slots = slots();
+            // SAFETY: by the caller, a place that nothing uses any more; it is writable and starts a page.
+            unsafe { p.cast::<usize>().write(slots.free) };
+            slots.free = p as usize;
+        }
+
+        const _: () = assert!(REGION_BYTES.is_multiple_of(SLOT_BYTES));
+    }
+
+    /// From now on, has storage blocks come from regions, where this process's allocator is
+    /// [`PintailAllocator`](super::PintailAllocator); false where the system has none.
+    pub fn keep() -> bool {
+        system::keep()
+    }
+
+    /// Where the block that starts at `address` is, if it is in a region.
+    pub fn find(address: *const u8) -> Option<Place> {
+        system::find(address.addr())
+    }
+
+    pub(super) use system::{give_back, on, take};
+}
+
 #[cfg(not(all(target_os = "macos", not(miri))))]
 mod map {
     /// Only compared with: nothing is mapped here.
@@ -301,13 +483,18 @@ mod map {
     }
 }
 
-// SAFETY: every block is either the system allocator's or a mapping of its own, by its size and alignment alone
-// ([`mapped`]), which `GlobalAlloc` passes back unchanged to `dealloc` and `realloc`; mappings are page-aligned, so
+// SAFETY: every block is either the system allocator's, or in one of the `regions`, which its address tells, or a mapping
+// of its own, by its size and alignment alone ([`mapped`]), which `GlobalAlloc` passes back unchanged to `dealloc` and `realloc`; mappings are page-aligned, so
 // they meet any alignment up to a page, and `alloc_zeroed` gives them zeroed.
 unsafe impl GlobalAlloc for PintailAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if mapped(layout.size(), layout.align()) {
             return map::map(layout.size());
+        }
+        if in_region(layout)
+            && let Some((p, _)) = regions::take()
+        {
+            return p;
         }
         // SAFETY: the caller's layout, which is non-zero in size, as `GlobalAlloc::alloc` asks.
         unsafe { Small.alloc(layout) }
@@ -316,6 +503,15 @@ unsafe impl GlobalAlloc for PintailAllocator {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if mapped(layout.size(), layout.align()) {
             return map::map_zeroed(layout.size());
+        }
+        if in_region(layout)
+            && let Some((p, zeroed)) = regions::take()
+        {
+            if !zeroed {
+                // SAFETY: a place for a block of this size that nothing uses.
+                unsafe { std::ptr::write_bytes(p, 0, layout.size()) };
+            }
+            return p;
         }
         // SAFETY: the caller's layout, as above.
         unsafe { Small.alloc_zeroed(layout) }
@@ -327,13 +523,20 @@ unsafe impl GlobalAlloc for PintailAllocator {
             unsafe { map::unmap(p, layout.size()) };
             return;
         }
+        if in_region(layout) && regions::find(p).is_some() {
+            // SAFETY: only `regions::take` gives out addresses in regions, and the caller frees this one.
+            unsafe { regions::give_back(p) };
+            return;
+        }
         // SAFETY: a block of this layout came from the system allocator, with this layout.
         unsafe { Small.dealloc(p, layout) }
     }
 
     unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let (old_mapped, new_mapped) = (mapped(layout.size(), layout.align()), mapped(new_size, layout.align()));
-        if !old_mapped && !new_mapped {
+        // a block that grows to a storage block's size stays the system's: nothing asks for one that way
+        let old_in_region = in_region(layout) && regions::find(p).is_some();
+        if !(old_mapped || new_mapped || old_in_region) {
             // SAFETY: the system allocator's block with its layout, and the caller's new size.
             return unsafe { Small.realloc(p, layout, new_size) };
         }
@@ -448,6 +651,63 @@ mod tests {
                 assert!(all_are(std::slice::from_raw_parts(z, size), 0));
                 a.dealloc(z, layout);
             }
+        }
+    }
+
+    /// Blocks from before and after [`regions::keep`] come and go, are whole, and are zeroed when asked.
+    // There are no regions under Miri, so it would spend minutes on a test of the system allocator.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn blocks_in_regions_come_and_go() {
+        let a = PintailAllocator;
+        let layout = Layout::from_size_align(STORAGE_BLOCK_BYTES, 1).unwrap();
+        // SAFETY: blocks of a non-zero layout, written within their size and freed or reallocated with it.
+        unsafe {
+            let before = a.alloc(layout);
+            fill(before, layout.size(), 1);
+            let kept = regions::keep();
+            assert_eq!(kept, cfg!(all(target_os = "linux", not(miri))));
+            assert_eq!(regions::keep(), kept, "asking again changes nothing");
+            assert_eq!(regions::find(before), None);
+            // more than a region has
+            let count = if kept { 300 } else { 3 };
+            let blocks: Vec<*mut u8> = (0..count).map(|_| a.alloc(layout)).collect();
+            for (i, &p) in blocks.iter().enumerate() {
+                assert!(!p.is_null());
+                std::slice::from_raw_parts_mut(p, layout.size()).fill(i as u8);
+            }
+            for (i, &p) in blocks.iter().enumerate() {
+                assert!(
+                    std::slice::from_raw_parts(p, layout.size())
+                        .iter()
+                        .all(|&b| b == i as u8)
+                );
+                let place = regions::find(p);
+                assert_eq!(place.is_some(), kept);
+                if let Some(place) = place {
+                    assert_eq!(place.start.as_ptr().add(place.offset), p);
+                    assert!(place.offset + layout.size() <= regions::REGION_BYTES);
+                    assert_eq!(p as usize % 4096, 0);
+                }
+            }
+            for &p in &blocks[1..] {
+                a.dealloc(p, layout);
+            }
+            a.dealloc(before, layout);
+            let again = a.alloc_zeroed(layout);
+            assert!(std::slice::from_raw_parts(again, layout.size()).iter().all(|&b| b == 0));
+            assert_eq!(regions::find(again).is_some(), kept);
+            // out of its region and back in malloc's
+            let grown = a.realloc(again, layout, layout.size() + 100);
+            assert_eq!(regions::find(grown), None);
+            assert!(std::slice::from_raw_parts(grown, layout.size()).iter().all(|&b| b == 0));
+            a.dealloc(grown, Layout::from_size_align(layout.size() + 100, 1).unwrap());
+            assert!(
+                std::slice::from_raw_parts(blocks[0], layout.size())
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+            a.dealloc(blocks[0], layout);
         }
     }
 

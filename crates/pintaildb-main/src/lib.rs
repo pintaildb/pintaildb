@@ -3684,7 +3684,15 @@ impl ClientContext {
             text("debug_force_external").is_some_and(|value| value == "true")
                 || pintaildb_core::execution::temporary::forced_spill_from_environment(),
         );
+        memory.set_gpu(self.gpu_mode());
         Ok(memory)
+    }
+
+    /// The `gpu` setting.
+    fn gpu_mode(&self) -> pintaildb_core::execution::temporary::GpuMode {
+        let set = settings::user_setting("gpu", &self.home.settings.read(), &self.settings);
+        let text = set.and_then(|value| value.try_to_string().ok());
+        pintaildb_core::execution::temporary::GpuMode::of_setting(text.as_deref())
     }
 
     /// The `threads` setting: all the machine has, unless someone said otherwise.
@@ -7789,7 +7797,10 @@ impl ClientContext {
                 logical_optimized = explain::cost_model_node(&choice, logical_optimized);
             }
         }
-        let physical_plan = pintaildb_core::execution::create_prepared_plan(plan);
+        let physical_plan =
+            pintaildb_core::execution::temporary::with_gpu(self.gpu_mode(), self.thread_count(), || {
+                pintaildb_core::execution::create_prepared_plan(plan)
+            });
         let physical = explain::physical_tree(physical_plan.as_ref(), Some(&optimized), Some(&estimate), analyze);
         Ok(([logical, logical_optimized, physical], names, types))
     }
@@ -9057,8 +9068,10 @@ impl ClientContext {
         let creating = profiling.map(|_| std::time::Instant::now());
         let snapshot = self.snapshot.clone();
         let plan = pintaildb_core::execution::snapshot::planning_with(snapshot.clone(), || {
-            pintaildb_core::execution::exchange::workers::with_workers(workers, self.thread_count(), || {
-                create_plan(plan)
+            pintaildb_core::execution::temporary::with_gpu(self.gpu_mode(), self.thread_count(), || {
+                pintaildb_core::execution::exchange::workers::with_workers(workers, self.thread_count(), || {
+                    create_plan(plan)
+                })
             })
         });
         let physical = profiling.map(|_| std::time::Instant::now());

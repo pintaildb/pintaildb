@@ -27,6 +27,7 @@ pintaildb-inet = { workspace = true, optional = true }
 parking_lot.workspace = true
 
 [dev-dependencies]
+pintaildb-gpu.workspace = true
 # the extension the loading tests load: its library is built next to them
 pintaildb-ext-demo = { path = "../../extensions/demo" }
 pintaildb-extension-abi.workspace = true
