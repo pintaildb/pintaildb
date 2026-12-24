@@ -2010,7 +2010,8 @@ impl Pipeline<'_> {
         if schedule.fed[me] {
             // fed by the CTE's pipelines
         } else if let Some((shared, morsels)) = self.parallel_source(threads) {
-            self.run_parallel(self.sink.sink_threads(threads), shared, morsels, &direct, me)?;
+            let threads = self.source.source_threads(&shared, self.sink.sink_threads(threads));
+            self.run_parallel(threads, shared, morsels, &direct, me)?;
         } else {
             let mut state = self.source.source_state();
             let mut operator_states = self.operator_states(true);
@@ -2317,7 +2318,11 @@ pub fn execute_plan_with(root: &dyn PhysicalOperator, threads: usize) -> Result<
         for &member in group {
             let branch = &pipelines[member];
             match branch.parallel_source(threads).or_else(|| branch.source.lone_source()) {
-                Some((shared, morsels)) if !branch.source.open_ended(&shared) => {
+                // one that takes fewer threads than there are for the branches runs alone
+                Some((shared, morsels))
+                    if !branch.source.open_ended(&shared)
+                        && branch.source.source_threads(&shared, threads) == threads =>
+                {
                     branches.push((member, (branch, shared, morsels)));
                 }
                 _ => alone.push(member),

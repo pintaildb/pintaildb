@@ -3,7 +3,7 @@
 //! pipeline is done. The chunks stay as they are, so that nothing is copied but the rows of small morsels.
 
 use super::physical::{LocalSinkState, SharedSourceState, check_buffered_rows};
-use super::temporary::Buffered;
+use super::temporary::{Buffered, estimated_bytes};
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::memory_tag::MemoryTag;
@@ -19,8 +19,16 @@ const SMALL_MORSEL: usize = STANDARD_VECTOR_SIZE / 2;
 /// Fewer chunks than this are not worth the threads.
 const PARALLEL_CHUNKS: usize = 8;
 
-/// What a thread gathered, by morsel.
-type LocalRows = Vec<(usize, ColumnDataCollection)>;
+/// Rows by morsel.
+type Batches = Vec<(usize, ColumnDataCollection)>;
+
+/// What a thread gathered.
+#[derive(Default)]
+struct LocalRows {
+    batches: Batches,
+    /// the bytes that count already, for the rows it takes next
+    ahead: usize,
+}
 
 #[derive(Debug)]
 struct Gathered {
@@ -28,7 +36,7 @@ struct Gathered {
     /// the rows after those of `chunks`: of one thread, or of small morsels
     tail: ColumnDataCollection,
     /// the rows of the threads, until their pipeline is done
-    batches: LocalRows,
+    batches: Batches,
 }
 
 impl Gathered {
@@ -57,7 +65,10 @@ impl Gathered {
 pub struct OrderedRows {
     types: Vec<LogicalType>,
     /// what the rows take of the memory limit, where they count for it
-    buffered: Option<Buffered>,
+    buffered: Buffered,
+    /// what the operator holds for each row while it works on them, besides the row and a copy of it; `None` if it only
+    /// keeps the rows, which then may not be too many
+    work: Option<usize>,
     count: AtomicUsize,
     gathered: Mutex<Gathered>,
     /// the rows once the input is done
@@ -68,15 +79,17 @@ impl OrderedRows {
     /// Rows that count for the memory limit, and may not be too many.
     pub fn new(types: Vec<LogicalType>) -> Self {
         Self {
-            buffered: Some(Buffered::new(MemoryTag::ColumnData)),
-            ..Self::unlimited(types)
+            work: None,
+            ..Self::for_work(types, MemoryTag::ColumnData, 0)
         }
     }
 
-    /// Rows that don't count for the memory limit.
-    pub fn unlimited(types: Vec<LogicalType>) -> Self {
+    /// Rows, however many there are, of an operator that works on all of them at once. They count for the memory limit as
+    /// `tag` as they come, each with a copy of it and `work` bytes: what the operator will hold in the end.
+    pub fn for_work(types: Vec<LogicalType>, tag: MemoryTag, work: usize) -> Self {
         Self {
-            buffered: None,
+            buffered: Buffered::new(tag),
+            work: Some(work),
             count: AtomicUsize::new(0),
             gathered: Mutex::new(Gathered {
                 chunks: Vec::new(),
@@ -88,18 +101,26 @@ impl OrderedRows {
         }
     }
 
-    fn count(&self, chunk: &DataChunk) -> Result<()> {
-        let Some(buffered) = &self.buffered else {
+    /// Counts the rows of `chunk` before they are kept. `ahead` is what a thread has counted already for its next rows,
+    /// where the operator works on them.
+    fn count(&self, chunk: &DataChunk, ahead: Option<&mut usize>) -> Result<()> {
+        if let Some(work) = self.work {
+            let bytes = 2 * estimated_bytes(chunk) + chunk.len() * work;
+            match ahead {
+                Some(ahead) if bytes <= *ahead => *ahead -= bytes,
+                Some(ahead) => *ahead = self.buffered.add_ahead(bytes - *ahead),
+                None => self.buffered.add(bytes),
+            }
             return Ok(());
-        };
-        buffered.add_chunk(chunk);
+        }
+        self.buffered.add_chunk(chunk);
         let rows = self.count.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
         check_buffered_rows(&self.types, rows)
     }
 
     /// The next rows of a pipeline that runs on one thread.
     pub fn sink(&self, chunk: &DataChunk) -> Result<()> {
-        self.count(chunk)?;
+        self.count(chunk, None)?;
         let mut gathered = self.gathered.lock();
         // the rows a join matched nothing with come after those its probe gave on threads
         if !gathered.batches.is_empty() {
@@ -110,13 +131,14 @@ impl OrderedRows {
     }
 
     pub fn start_thread(&self) -> LocalSinkState {
-        Box::new(LocalRows::new())
+        Box::new(LocalRows::default())
     }
 
     /// Rows of morsel `batch`, on the thread of `local`.
     pub fn sink_on_thread(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
-        self.count(chunk)?;
         let local: &mut LocalRows = local.downcast_mut().expect("local rows");
+        self.count(chunk, Some(&mut local.ahead))?;
+        let local = &mut local.batches;
         if local.last().is_none_or(|(last, _)| *last != batch) {
             local.push((batch, ColumnDataCollection::new(self.types.clone())));
         }
@@ -126,7 +148,8 @@ impl OrderedRows {
 
     pub fn end_thread(&self, local: LocalSinkState) {
         let local = *local.downcast::<LocalRows>().expect("local rows");
-        self.gathered.lock().batches.extend(local);
+        self.buffered.give_back(local.ahead);
+        self.gathered.lock().batches.extend(local.batches);
     }
 
     /// The pipelines of one input are done: those of the next count their morsels from the start again.
@@ -147,12 +170,12 @@ impl OrderedRows {
         self.finished.lock().clone()
     }
 
-    /// Lets go of the rows, once what reads them is done with them.
-    pub fn clear(&self) {
+    /// The work on the `count` rows is done: a copy of each and `bytes` for each are left, which count until the
+    /// operator goes.
+    pub fn end_work(&self, count: usize, bytes: usize) {
         *self.finished.lock() = Arc::default();
-        if let Some(buffered) = &self.buffered {
-            buffered.clear();
-        }
+        let copies = self.buffered.bytes().saturating_sub(count * self.work.unwrap_or(0)) / 2;
+        self.buffered.set(copies + count * bytes);
     }
 
     /// The chunks, a morsel each, where there are enough of them.
@@ -170,7 +193,9 @@ impl OrderedRows {
 
 #[cfg(test)]
 mod tests {
+    use super::super::temporary::{QueryMemory, with_memory};
     use super::*;
+    use crate::storage::buffer_pool::BufferPool;
     use pintaildb_common::value::Value;
     use pintaildb_common::vector::Vector;
 
@@ -180,6 +205,27 @@ mod tests {
             *slot = (from + row) as i64;
         }
         DataChunk::from_columns(vec![column], count)
+    }
+
+    /// With a small limit and many threads, the rows count before they are kept, not much more than them does, and
+    /// exactly them once the threads are done.
+    #[test]
+    fn rows_count_before_threads_keep_them() {
+        let limit = 4 << 20;
+        with_memory(QueryMemory::new(BufferPool::new(limit), None, None), || {
+            let rows = OrderedRows::for_work(vec![LogicalType::BIGINT], MemoryTag::Window, 24);
+            let mut locals: Vec<_> = (0..16).map(|_| rows.start_thread()).collect();
+            let mut exact = 0;
+            for batch in 0..200 {
+                let chunk = chunk(batch * 2048, 2048);
+                exact += 2 * estimated_bytes(&chunk) + 2048 * 24;
+                rows.sink_on_thread(&mut locals[batch % 16], batch, &chunk).unwrap();
+                let counted = rows.buffered.bytes();
+                assert!((exact..=exact + limit / 4).contains(&counted), "{counted}, not {exact}");
+            }
+            locals.into_iter().for_each(|local| rows.end_thread(local));
+            assert_eq!(rows.buffered.bytes(), exact);
+        });
     }
 
     /// Morsels of any size, taken by threads in any order, then rows of one thread, then another input.
