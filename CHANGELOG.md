@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixes
+
+- Two processes in containers, or on different machines, that share a `temp_directory` could write over or delete each other's
+  spill files, which could give wrong rows or errors. Each process now has names of its own. Files that versions up to 0.2.1
+  left there after a crash (`pintail_temp_storage_*`) are no longer removed: delete them by hand while nothing uses the folder
+  ([#55](https://github.com/pintaildb/pintaildb/pull/55)).
+
 ### Performance
 
 - A filter `column IN (...)` of constants is faster, most of all with two to four or more than 16 of them. So are
