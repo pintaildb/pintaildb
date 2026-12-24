@@ -106,6 +106,8 @@
 - `approx_count_distinct` over texts takes a thirteenth to a third of the time on one thread. With a million groups it takes
   about a second, where it took 30, and less memory
   ([#76](https://github.com/pintaildb/pintaildb/pull/76)).
+- `min` and `max` of numbers, dates and times without GROUP BY are faster
+  ([#75](https://github.com/pintaildb/pintaildb/pull/75)).
 
 ## 0.2.1
 
