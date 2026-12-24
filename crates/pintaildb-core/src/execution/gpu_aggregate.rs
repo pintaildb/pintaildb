@@ -232,6 +232,27 @@ fn inputs_of(ops: &[Op]) -> Vec<usize> {
     read
 }
 
+/// The product of `columns`, each 1 where an input of the row has a value and 0 where it is NULL; `None` of none.
+fn product(columns: impl Iterator<Item = u8>) -> Option<Vec<Op>> {
+    let mut ops = Vec::new();
+    for column in columns {
+        ops.push(Op::Column(column));
+        if ops.len() > 1 {
+            ops.push(Op::Mul);
+        }
+    }
+    (!ops.is_empty()).then_some(ops)
+}
+
+/// `ops`, or 0 where an input is NULL by the [`product`] `valid`.
+fn where_valid(mut ops: Vec<Op>, valid: Option<Vec<Op>>) -> Program {
+    if let Some(valid) = valid {
+        ops.extend(valid);
+        ops.push(Op::Mul);
+    }
+    Program(ops)
+}
+
 /// What the GPU would run in place of an aggregate, or `None` where it can't run all of it.
 fn compile_aggregate(
     types: &[LogicalType],
@@ -298,12 +319,13 @@ fn compile_aggregate(
                     }
                     compile(child, &mut inputs, &mut ops)?;
                     let read = inputs_of(&ops);
-                    let program = Program(ops);
-                    // no deeper than the kernel's stack (a batch's validity product needs less)
-                    program.check(inputs.len()).ok()?;
+                    // within the kernel's limits as a batch with NULLs in every input runs it: that is only known by then
+                    let columns: Vec<u8> = read.iter().map(|&k| u8::try_from(k).ok()).collect::<Option<_>>()?;
+                    let largest = where_valid(ops.clone(), product(columns.into_iter()));
+                    largest.check(inputs.len()).ok()?;
                     Agg::Sum {
                         inputs: read,
-                        program: program.0,
+                        program: ops,
                     }
                 }
                 _ => return None,
@@ -592,16 +614,7 @@ impl PhysicalGpuAggregate {
                 },
             });
         }
-        let valid_product = |read: &[usize]| -> Option<Vec<Op>> {
-            let mut ops = Vec::new();
-            for column in read.iter().filter_map(|&k| validity_of[k]) {
-                ops.push(Op::Column(column));
-                if ops.len() > 1 {
-                    ops.push(Op::Mul);
-                }
-            }
-            (!ops.is_empty()).then_some(ops)
-        };
+        let valid_product = |read: &[usize]| product(read.iter().filter_map(|&k| validity_of[k]));
         // what the GPU adds per group, and where it goes in the totals; `None`: the group's rows
         let mut sums = vec![GpuAggregate::Count];
         let mut targets: Vec<usize> = vec![0];
@@ -612,18 +625,14 @@ impl PhysicalGpuAggregate {
                 Agg::CountStar => continue,
                 Agg::Count { inputs } => inputs,
                 Agg::Sum { program, inputs } => {
-                    let mut ops: Vec<Op> = program
+                    let ops: Vec<Op> = program
                         .iter()
                         .map(|op| match op {
                             Op::Column(c) => Op::Column(*c + base as u8),
                             op => *op,
                         })
                         .collect();
-                    if let Some(product) = valid_product(inputs) {
-                        ops.extend(product);
-                        ops.push(Op::Mul);
-                    }
-                    sums.push(GpuAggregate::Sum(Program(ops)));
+                    sums.push(GpuAggregate::Sum(where_valid(ops, valid_product(inputs))));
                     targets.push(value);
                     inputs
                 }

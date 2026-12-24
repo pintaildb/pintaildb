@@ -1498,6 +1498,7 @@ placed it otherwise.
   to the CPU.
 - **Not counted:** the buffers of tiles and constants, the partial sums, and up to 64 MB of free buffers that the scanner keeps between scans, for all
   queries together. Before, it kept every buffer until the process ended: with 3 batches of 32 row groups under way, about 100 MB for each column
-  that the CPU decodes.
+  that the CPU decodes. Nor the batch that each thread gathers for an aggregate whose rows come from the CPU (`gpu = 'force'` only): 2 MiB for
+  each input column, and as much again for its NULLs.
 - **Wrapped blocks (Metal):** the scanner's buffers over blocks that are gone are let go when a scan ends, and during a scan each time the number of
   wrapped blocks has doubled. Whether such a buffer keeps the memory of a block that is evicted after the last scan is still to be measured.

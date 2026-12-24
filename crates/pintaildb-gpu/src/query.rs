@@ -3,11 +3,11 @@
 //! (`aggregate` and `reduce_partials`), and the same query on the CPU, which the kernels are checked against.
 //!
 //! A column is read where it is: values one after another, one value for every row, or the storage's bit-packed groups
-//! (constant, constant delta and frame of reference; delta-FOR and RLE are not decoded on the GPU yet, and a query
-//! with them is refused when it is built). Expressions are small stack programs ([`Op`]) on 64-bit integers that wrap
-//! as the CPU's `wrapping_*` do: decimals are their scaled integers, dates their days. Sums are 64-bit per workgroup
-//! and 128-bit once reduced, so they are exact as long as no workgroup's partial passes `i64` (see
-//! [`Plan::rows_per_workgroup`]); the operator that uses this checks that with the columns' statistics.
+//! (constant, constant delta and frame of reference; these kernels don't decode delta-FOR and RLE, which those of
+//! `scan.rs` do, and a query with them is refused when it is built). Expressions are small stack programs ([`Op`]) on
+//! 64-bit integers that wrap as the CPU's `wrapping_*` do: decimals are their scaled integers, dates their days. Sums
+//! are 64-bit per workgroup and 128-bit once reduced, so they are exact as long as no workgroup's partial passes `i64`
+//! (see [`Plan::rows_per_workgroup`]); the operator that uses this checks that with the columns' statistics.
 //!
 //! The plan's words (the kernels read them by these places):
 //!

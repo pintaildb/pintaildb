@@ -255,6 +255,20 @@ impl Drop for Inner {
 }
 
 impl Inner {
+    /// Waits until the submission that signals `fence` is done. An error means that the device is lost: either way nothing
+    /// of the submission runs any more, and what it uses may be freed or written.
+    pub(crate) fn wait_for(&self, fence: vk::Fence) -> Result<()> {
+        loop {
+            // SAFETY: a fence of this device, which its owner destroys only after it waited here.
+            match unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) } {
+                Ok(()) => return Ok(()),
+                Err(e @ vk::Result::ERROR_DEVICE_LOST) => return Err(format!("vkWaitForFences: {e}")),
+                // too little memory to wait, say: the GPU may still run, so ask again
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+
     /// A memory type of `bits` with all of `want`, preferring those that also have `prefer`.
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags, prefer: vk::MemoryPropertyFlags) -> Option<u32> {
         let types = &self.memory.memory_types[..self.memory.memory_type_count as usize];
@@ -834,14 +848,11 @@ impl Device {
         let submit = [vk::SubmitInfo::default().command_buffers(&commands)];
         let start = Instant::now();
         // SAFETY: the recorded command buffer, submitted once to this device's queue with an unsignalled fence, waited
-        // on and reset before anything it uses can change.
-        unsafe {
-            d.queue_submit(*self.inner.queue(), &submit, self.fence)
-                .map_err(failed("vkQueueSubmit"))?;
-            d.wait_for_fences(&[self.fence], true, u64::MAX)
-                .map_err(failed("vkWaitForFences"))?;
-            d.reset_fences(&[self.fence]).map_err(failed("vkResetFences"))?;
-        }
+        // on below before anything it uses can change.
+        unsafe { d.queue_submit(*self.inner.queue(), &submit, self.fence) }.map_err(failed("vkQueueSubmit"))?;
+        self.inner.wait_for(self.fence)?;
+        // SAFETY: the submission that signals the fence is done.
+        unsafe { d.reset_fences(&[self.fence]) }.map_err(failed("vkResetFences"))?;
         let wall = start.elapsed();
         let gpu = match (self.queries, self.inner.info.timestamp_period) {
             (Some(queries), Some(period)) => {

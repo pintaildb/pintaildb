@@ -109,6 +109,34 @@ fn gpu_sums_match_the_cpu() {
     }
 }
 
+/// A sum nested as deep as the kernels take: with NULLs a batch's program is one deeper, so such a sum is the CPU's from the
+/// start, and does not fail while it runs.
+#[test]
+fn gpu_leaves_deep_sums_to_the_cpu() {
+    let mut context = ClientContext::new(DatabaseInstance::new());
+    context
+        .query(
+            "CREATE TABLE t AS SELECT (i % 100)::INTEGER AS v, CASE WHEN i % 5 > 0 THEN (i % 13)::INTEGER END AS n \
+             FROM range(300000) r(i)",
+        )
+        .unwrap();
+    let mut on_gpu = Vec::new();
+    for depth in [1, 62, 63, 64, 65] {
+        let sum = (0..depth).fold("v".to_string(), |sum, _| format!("({sum} + n)"));
+        let sql = format!("SELECT sum({sum}), count(*) FROM t");
+        gpu(&mut context, "off");
+        let cpu = rows(&mut context, &sql);
+        gpu(&mut context, "force");
+        assert_eq!(rows(&mut context, &sql), cpu, "{depth} additions");
+        if explain(&mut context, &sql).to_lowercase().contains("gpu") {
+            on_gpu.push(depth);
+        }
+    }
+    if gpu_name().is_some() {
+        assert_eq!(on_gpu, [1, 62, 63]);
+    }
+}
+
 /// `PhysicalGpuScan` (G3): over a file the GPU reads the blocks itself, and gives what the CPU gives; where the data
 /// rules it out (NULLs, deleted rows, rows not yet in the file), the answers are still the CPU's.
 #[test]

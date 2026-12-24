@@ -122,14 +122,12 @@ impl Pending<'_> {
     /// Waits until the GPU is done with the batch.
     fn finish(&mut self) -> Result<()> {
         let run = self.run.as_ref().ok_or("the GPU failed")?;
-        // SAFETY: the fence of this batch's submission, which lives as long as `run`.
-        let done = unsafe { self.scanner.inner.device.wait_for_fences(&[run.fence], true, u64::MAX) };
-        if let Err(e) = done {
+        let done = self.scanner.inner.wait_for(run.fence);
+        if done.is_err() {
             // a lost device, which runs nothing any more; its objects are left as they are
             self.run = None;
-            return Err(format!("vkWaitForFences: {e}"));
         }
-        Ok(())
+        done
     }
 
     /// Waits for the GPU and gives the sums: per group its rows, sums and largest values, as 128-bit integers, then the

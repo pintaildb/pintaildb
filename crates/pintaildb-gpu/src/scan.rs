@@ -647,7 +647,6 @@ const HEAD: &str = "#include <metal_stdlib>
 using namespace metal;
 struct Tile { device const uint *data; ulong base; ulong delta; uint bits; uint first; uint table; uint form;
     device const uint2 *runs; };
-// `x` / `by` rounded down, of signed numbers: what `inverse` gives is that or 1 less
 static inline ulong one_of(ulong x, constant ulong *k, uint at, uint count) {
     // the last value that is not above x, of a sorted list
     while (count > 1) {
@@ -657,6 +656,7 @@ static inline ulong one_of(ulong x, constant ulong *k, uint at, uint count) {
     }
     return ulong(k[at] == x);
 }
+// `x` / `by` rounded down, of signed numbers: what `inverse` gives is that or 1 less
 static inline ulong divided(ulong x, ulong by, ulong inverse) {
     ulong sign = as_type<ulong>(as_type<long>(x) >> 63), n = x ^ sign, q = mulhi(n, inverse);
     return (q + ulong(n - q * by >= by)) ^ sign;
