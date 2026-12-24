@@ -716,6 +716,16 @@ impl ColumnReader {
                 return Ok(dictionary);
             }
         };
+        // numbers with NULLs of which only some are kept: those laid out, and only their marks read
+        if let (Some(validity), Some(keep)) = (&self.validity, keep) {
+            self.cache.keep(&vector);
+            let kept = keep.len();
+            vector.slice(&SelectionVector::from_vec(keep.to_vec()), kept);
+            vector.flatten(kept);
+            set_nulls_of_rows(&mut vector, keep, validity, |row| first + row as usize);
+            self.next += count;
+            return Ok(vector);
+        }
         if let Some(validity) = &self.validity {
             set_nulls(&mut vector, &validity[first..first + count]);
         }
