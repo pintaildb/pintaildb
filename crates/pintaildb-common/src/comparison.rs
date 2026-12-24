@@ -27,6 +27,13 @@ pub trait DuckOrd: Copy {
         }
         (min.0, max.0)
     }
+
+    /// The smallest (`least`) or the largest of `values`, which are not empty: the first of equal ones.
+    #[inline]
+    fn extreme(values: &[Self], least: bool) -> Self {
+        let (smallest, largest) = Self::first_extremes(values);
+        values[if least { smallest } else { largest }]
+    }
 }
 
 macro_rules! ord_via_ord {
@@ -50,6 +57,15 @@ macro_rules! ord_via_ord {
                 }
                 let at = |bound: Self| values.iter().position(|v| v.cmp(&bound) == Ordering::Equal).unwrap_or(0);
                 (at(min), at(max))
+            }
+            /// By selects of one kind in each loop, which the compiler can vectorize.
+            #[inline]
+            fn extreme(values: &[Self], least: bool) -> Self {
+                if least {
+                    values[1..].iter().fold(values[0], |best, &value| Ord::min(best, value))
+                } else {
+                    values[1..].iter().fold(values[0], |best, &value| Ord::max(best, value))
+                }
             }
         }
     )*};
@@ -156,6 +172,23 @@ mod tests {
         assert_eq!(f64::NAN.duck_cmp(&f64::INFINITY), Ordering::Greater);
         assert!((-0.0f64).duck_eq(&0.0));
         assert_eq!(1.0f32.duck_cmp(&2.0), Ordering::Less);
+    }
+
+    #[test]
+    fn extremes_of_values() {
+        let numbers: Vec<i32> = (0..100).map(|i| (i * 37 + 11) % 101 - 50).collect();
+        for count in [1, 2, 7, 8, 9, 100] {
+            let values = &numbers[..count];
+            assert_eq!(Some(i32::extreme(values, true)), values.iter().copied().min());
+            assert_eq!(Some(i32::extreme(values, false)), values.iter().copied().max());
+        }
+        let floats = [2.5, -1.0, f64::NAN, 7.0];
+        assert_eq!(f64::extreme(&floats, true), -1.0);
+        assert!(f64::extreme(&floats, false).is_nan());
+        assert_eq!(f64::extreme(&floats[..2], false), 2.5);
+        // of equal ones the first
+        assert!(f64::extreme(&[-0.0, 0.0], false).is_sign_negative());
+        assert!(f64::extreme(&[0.0, -0.0], true).is_sign_positive());
     }
 
     #[test]

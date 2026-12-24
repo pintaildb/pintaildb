@@ -33,6 +33,9 @@
 
 ### Fixes
 
+- `CREATE TABLE AS` and `COPY` into a table keep closer to a low `memory_limit`: at 200 MB, saving 6 million rows takes 270 MB,
+  where it took 475. Below that, saving takes longer than before, as fewer threads compress
+  ([#77](https://github.com/pintaildb/pintaildb/pull/77)).
 - `ORDER BY` of more rows than fit in memory stays near `memory_limit`, where it could take three times the limit
   ([#60](https://github.com/pintaildb/pintaildb/pull/60)).
 - `finalize(avg(x) EXPORT_STATE)` of times before 1970 gives what `avg(x)` gives. Before, it could be a microsecond less
@@ -107,6 +110,8 @@
 - `approx_count_distinct` over texts takes a thirteenth to a third of the time on one thread. With a million groups it takes
   about a second, where it took 30, and less memory
   ([#76](https://github.com/pintaildb/pintaildb/pull/76)).
+- `min` and `max` of numbers, dates and times without GROUP BY are faster
+  ([#75](https://github.com/pintaildb/pintaildb/pull/75)).
 
 ## 0.2.1
 

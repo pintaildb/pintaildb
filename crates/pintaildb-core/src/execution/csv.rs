@@ -2695,7 +2695,7 @@ fn append_text(table: &TableCatalogEntry, rows: &[Vec<Option<String>>]) -> Resul
     table
         .append_storage()?
         .append(&DataChunk::from_columns(columns, rows.len()));
-    table.write_ahead_when_full()
+    table.write_ahead_when_full(super::physical::written_at_once(table))
 }
 
 /// The start of `text`, at most `limit` bytes that stay valid UTF-8.

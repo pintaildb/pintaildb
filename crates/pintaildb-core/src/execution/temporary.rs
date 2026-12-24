@@ -512,6 +512,15 @@ impl Held {
         taken
     }
 
+    /// `bytes` more, if operators have room for them beside the blocks that scans pin ([`QueryMemory::try_reserve`]).
+    pub fn try_grow_beside_blocks(&mut self, bytes: usize) -> bool {
+        let taken = self.memory.try_reserve(self.tag, bytes);
+        if taken {
+            self.bytes += bytes;
+        }
+        taken
+    }
+
     /// `bytes` more for `operator`, which has no other way than to hold them, or the out-of-memory error
     /// ([`QueryMemory::reserve_beside`] what the operator holds already).
     pub fn grow(&mut self, bytes: usize, operator: &OperatorMemory) -> Result<()> {

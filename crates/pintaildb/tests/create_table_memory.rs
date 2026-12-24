@@ -100,11 +100,28 @@ fn threads_that_save_a_table_hold_few_rows() {
         let rows = connection.query("SELECT count(*) FROM t WHERE c23 - c0 = 23").unwrap();
         assert_eq!(rows.value(0, 0).try_to_string().unwrap(), "6000000");
     }
+    // a row with a huge text first doesn't stand for the rows after it: they are saved as after a row like them
+    let after_row = |name: &str, text: usize| {
+        peak_of(
+            &directory.join(name),
+            &format!(
+                "SET memory_limit = '200MB'; SET threads = 8; CREATE TABLE t (i BIGINT, s VARCHAR); \
+                 INSERT INTO t SELECT 0, repeat('x', {text}); CHECKPOINT; \
+                 INSERT INTO t SELECT c0, 'a text of thirty characters ' || c1 FROM '{parquet}'"
+            ),
+        )
+    };
+    let small = after_row("small.db", 30);
+    let huge = after_row("huge.db", 5_000_000);
+    println!("peaks in MB after a small row and a huge one: {small:?} {huge:?}");
+    if let (Some(small), Some(huge)) = (small, huge) {
+        assert!(huge < small + 100, "{small} and {huge} MB");
+    }
     println!("peaks in MB, CREATE TABLE AS and COPY, 1 thread and 8: {peaks:?}");
-    // 550 MB with one thread in a debug build on Linux, 82 of them the process itself, and 600 with 8
+    // 411 and 417 MB with one thread in a debug build on Linux, 82 of them the process itself, and 440 and 446 with 8
     if let [create, copy, create_on_threads, copy_on_threads] = peaks[..] {
         assert!(create_on_threads < create + 150, "{peaks:?} MB");
         assert!(copy_on_threads < copy + 150, "{peaks:?} MB");
-        assert!(peaks.iter().all(|peak| *peak < 700), "{peaks:?} MB");
+        assert!(peaks.iter().all(|peak| *peak < 540), "{peaks:?} MB");
     }
 }

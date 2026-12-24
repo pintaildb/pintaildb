@@ -6921,19 +6921,19 @@ impl AggregateFunction {
                     ) =>
             {
                 let row = match input.logical_type().physical_type() {
-                    PhysicalType::Int8 => self.extreme_row::<i8>(input, count),
-                    PhysicalType::Int16 => self.extreme_row::<i16>(input, count),
-                    PhysicalType::Int32 => self.extreme_row::<i32>(input, count),
-                    PhysicalType::Int64 => self.extreme_row::<i64>(input, count),
-                    PhysicalType::Int128 => self.extreme_row::<i128>(input, count),
-                    PhysicalType::UInt8 => self.extreme_row::<u8>(input, count),
-                    PhysicalType::UInt16 => self.extreme_row::<u16>(input, count),
-                    PhysicalType::UInt32 => self.extreme_row::<u32>(input, count),
-                    PhysicalType::UInt64 => self.extreme_row::<u64>(input, count),
-                    PhysicalType::UInt128 => self.extreme_row::<u128>(input, count),
-                    PhysicalType::Float => self.extreme_row::<f32>(input, count),
-                    PhysicalType::Double => self.extreme_row::<f64>(input, count),
-                    PhysicalType::Bool => self.extreme_row::<bool>(input, count),
+                    PhysicalType::Int8 => self.extreme_row::<i8>(input, count, state),
+                    PhysicalType::Int16 => self.extreme_row::<i16>(input, count, state),
+                    PhysicalType::Int32 => self.extreme_row::<i32>(input, count, state),
+                    PhysicalType::Int64 => self.extreme_row::<i64>(input, count, state),
+                    PhysicalType::Int128 => self.extreme_row::<i128>(input, count, state),
+                    PhysicalType::UInt8 => self.extreme_row::<u8>(input, count, state),
+                    PhysicalType::UInt16 => self.extreme_row::<u16>(input, count, state),
+                    PhysicalType::UInt32 => self.extreme_row::<u32>(input, count, state),
+                    PhysicalType::UInt64 => self.extreme_row::<u64>(input, count, state),
+                    PhysicalType::UInt128 => self.extreme_row::<u128>(input, count, state),
+                    PhysicalType::Float => self.extreme_row::<f32>(input, count, state),
+                    PhysicalType::Double => self.extreme_row::<f64>(input, count, state),
+                    PhysicalType::Bool => self.extreme_row::<bool>(input, count, state),
                     PhysicalType::Interval => self.extreme_interval(input, count),
                     _ => return Ok(false),
                 };
@@ -7158,24 +7158,50 @@ impl AggregateFunction {
     }
 
     /// The row of the first `count` of `input` that is the least (`min`) or greatest (`max`) of them, the first of
-    /// equal ones; `None` where all are NULL. One pass over the values, without the pairs of rows and groups.
-    fn extreme_row<T: NativeType + DuckOrd>(&self, input: &Vector, count: usize) -> Option<usize> {
-        let want = if self.kind == AggregateKind::Min { Less } else { Greater };
-        let u = input.to_unified(count);
-        let data = u.data::<T>();
+    /// equal ones; `None` where all are NULL or none is better than what `state` has. The best value first, without the
+    /// pairs of rows and groups, and its row only where the state takes it, as it does of few chunks.
+    fn extreme_row<T: NativeType + DuckOrd>(
+        &self,
+        input: &Vector,
+        count: usize,
+        state: &AggregateState,
+    ) -> Option<usize> {
         if count == 0 {
             return None;
         }
-        if matches!(u.sel, SelectionVector::Identity) && u.validity.all_valid() {
-            // the best value first, in a loop of compares that vectorizes, then where it first is
-            let values = &data[..count];
-            let mut best = values[0];
-            for &value in &values[1..] {
-                if value.duck_cmp(&best) == want {
-                    best = value;
-                }
+        let least = self.kind == AggregateKind::Min;
+        let want = if least { Less } else { Greater };
+        let u = input.to_unified(count);
+        let data = u.data::<T>();
+        let is_new = |best: T| {
+            Self::extreme_of_state::<T>(state, input.logical_type()).is_none_or(|have| best.duck_cmp(&have) == want)
+        };
+        if u.validity.all_valid() {
+            if matches!(u.sel, SelectionVector::Identity) {
+                let values = &data[..count];
+                let best = T::extreme(values, least);
+                let row = || values.iter().position(|value| value.duck_eq(&best));
+                return is_new(best).then(row).flatten();
             }
-            return values.iter().position(|value| value.duck_eq(&best));
+            if let Some(indices) = u.sel.indices() {
+                // a loop for each of the two, so that the compare is not of what is looked for
+                let indices = &indices[..count];
+                let first = data[indices[0] as usize];
+                let values = indices.iter().map(|&index| data[index as usize]);
+                let best = if least {
+                    values.fold(
+                        first,
+                        |best, value| if value.duck_cmp(&best) == Less { value } else { best },
+                    )
+                } else {
+                    values.fold(
+                        first,
+                        |best, value| if value.duck_cmp(&best) == Greater { value } else { best },
+                    )
+                };
+                let row = || indices.iter().position(|&index| data[index as usize].duck_eq(&best));
+                return is_new(best).then(row).flatten();
+            }
         }
         let mut best: Option<(usize, T)> = None;
         for row in 0..count {
@@ -7188,7 +7214,17 @@ impl AggregateFunction {
                 best = Some((row, value));
             }
         }
-        best.map(|(row, _)| row)
+        best.filter(|&(_, value)| is_new(value)).map(|(row, _)| row)
+    }
+
+    /// The value of a `min`/`max` state of values of type `ty`, stored as `T`; `None` before its first.
+    fn extreme_of_state<T: NativeType>(state: &AggregateState, ty: &LogicalType) -> Option<T> {
+        let AggregateState::Extreme(Some(extreme)) = state else {
+            return None;
+        };
+        let mut one = Vector::new(ty.clone(), 1);
+        one.set_value(0, &extreme.1).ok()?;
+        Some(one.data::<T>()[0])
     }
 
     /// [`Self::extreme_row`] of intervals, whose parts are carried into one another once a row to be compared.
@@ -8936,6 +8972,80 @@ mod tests {
                             "{ty:?} {kind:?}, {groups} groups"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// `min` and `max` without groups take whole vectors, chunk after chunk: flat ones, those a filter picked rows of,
+    /// with NULLs and without, as their rows one by one are taken by their keys.
+    #[test]
+    fn extremes_of_whole_vectors_are_those_by_keys() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let doubles = [0.0, -0.0, 1.5, -1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        let types = [
+            LogicalType::INTEGER,
+            LogicalType::BIGINT,
+            LogicalType::DOUBLE,
+            LogicalType::BOOLEAN,
+        ];
+        for ty in types {
+            let value = |pick: u64| match ty.id() {
+                LogicalTypeId::Integer => Value::integer((pick % 2001) as i32 - 1000),
+                LogicalTypeId::BigInt => Value::bigint((pick % 5) as i64 - 2),
+                LogicalTypeId::Double => Value::double(doubles[pick as usize % doubles.len()]),
+                _ => Value::boolean(pick.is_multiple_of(2)),
+            };
+            for kind in [AggregateKind::Min, AggregateKind::Max] {
+                let function = AggregateFunction {
+                    name: "extreme".to_string(),
+                    arguments: vec![ty.clone()],
+                    return_type: ty.clone(),
+                    kind,
+                    export: None,
+                    user: None,
+                    proven_no_overflow: false,
+                };
+                let mut whole = kind.initial_state();
+                let mut by_keys = [kind.initial_state()];
+                for chunk in 0..60 {
+                    let mut count = 1 + (random() % 90) as usize;
+                    let mut input = Vector::new(ty.clone(), count);
+                    for row in 0..count {
+                        let pick = random();
+                        // chunks without NULLs, with some, and of NULLs only
+                        if (chunk % 3 == 1 && pick.is_multiple_of(5)) || chunk == 20 {
+                            input.set_null(row, true);
+                        } else {
+                            input.set_value(row, &value(pick / 5)).expect("a value of the type");
+                        }
+                    }
+                    if chunk % 2 == 1 {
+                        let kept: Vec<u32> = (0..count as u32).filter(|_| random() % 3 != 0).collect();
+                        if kept.is_empty() {
+                            continue;
+                        }
+                        count = kept.len();
+                        input.slice(&SelectionVector::from_vec(kept), count);
+                    }
+                    let rows: Vec<(usize, usize)> = (0..count).map(|row| (row, 0)).collect();
+                    let keys = value_key_buffer(&input, count).expect("keys");
+                    let taken = function.update_all(Some(&input), count, &mut whole).expect("whole");
+                    assert!(taken, "{ty:?}");
+                    function
+                        .update_keyed(Some(&input), count, &rows, &mut by_keys, Some(&keys))
+                        .expect("by keys");
+                    assert_eq!(
+                        format!("{whole:?}"),
+                        format!("{:?}", by_keys[0]),
+                        "{ty:?} {kind:?}, chunk {chunk}"
+                    );
                 }
             }
         }
