@@ -782,6 +782,39 @@ impl LogicalType {
             .map_or(&[], |s| s.orders.as_slice())
     }
 
+    /// The ORDER BY of the state of an ordered aggregate as `to_aggregate_state` takes it: a list of
+    /// `{column, order}`. `None` for a state without one.
+    pub fn aggregate_state_orders_value(&self) -> Option<crate::value::Value> {
+        use crate::value::{Value, ValueData};
+        let orders = self.aggregate_state_orders();
+        if orders.is_empty() {
+            return None;
+        }
+        let entry = LogicalType::struct_type(vec![
+            ("column".into(), LogicalType::UINTEGER),
+            ("order".into(), LogicalType::VARCHAR),
+        ]);
+        let items = orders
+            .iter()
+            .map(|order| {
+                let text = format!(
+                    "{} {}",
+                    if order.descending { "DESCENDING" } else { "ASCENDING" },
+                    if order.nulls_first { "NULLS FIRST" } else { "NULLS LAST" }
+                );
+                Value::new(
+                    entry.clone(),
+                    ValueData::Struct(vec![
+                        Value::new(LogicalType::UINTEGER, ValueData::UInt32(order.column)).expect("a UINTEGER"),
+                        Value::varchar(text),
+                    ]),
+                )
+                .expect("an ORDER BY entry")
+            })
+            .collect();
+        Some(Value::new(LogicalType::list(entry), ValueData::List(items)).expect("a list"))
+    }
+
     /// What a state of `quantile_cont` or `quantile_disc` says of the argument of this type that asks for quantiles:
     /// DOUBLE, or a list of them.
     pub fn quantile_argument(&self) -> LogicalType {

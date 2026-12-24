@@ -3208,11 +3208,29 @@ impl Exporter<'_> {
                 if !representable(&e.return_type) || !representable(&child.return_type) {
                     return Err("The cast type has no SQL type representation".into());
                 }
-                if has_nested_collation(&e.return_type) {
-                    return Err("This cast cannot preserve nested collations through SQL".into());
+                let ty = &e.return_type;
+                if ty.is_aggregate_state() {
+                    if *try_cast {
+                        return Err("Aggregate state TRY_CAST or custom casts require a SQL representation".into());
+                    }
+                    let child = self.expr(scope, child)?;
+                    let layout = ty.state_layout();
+                    let state = if has_nested_collation(&layout) {
+                        cast_to_constructed_type(&layout, child)?
+                    } else {
+                        cast(&layout, child, false)
+                    };
+                    return state_to_sql(ty, state);
+                }
+                if has_nested_collation(ty) {
+                    if *try_cast || *ty == child.return_type {
+                        return Err("This cast cannot preserve nested collations through SQL".into());
+                    }
+                    let child = self.expr(scope, child)?;
+                    return cast_to_constructed_type(ty, child);
                 }
                 let child = self.expr(scope, child)?;
-                cast(&e.return_type, child, *try_cast)
+                cast(ty, child, *try_cast)
             }
             BoundExprKind::Comparison { op, left, right } => {
                 Expr::comparison(*op, self.expr(scope, left)?, self.expr(scope, right)?)
@@ -3298,6 +3316,13 @@ impl Exporter<'_> {
                 }
                 if let Some(expr) = self.extract_call(scope, &function.name, children)? {
                     return Ok(expr);
+                }
+                // binding keeps the state only: the other arguments are in its type
+                if function.name == "to_aggregate_state"
+                    && let [state] = children.as_slice()
+                {
+                    let state = self.expr(scope, state)?;
+                    return state_to_sql(&e.return_type, state);
                 }
                 // `write_log` binds its named arguments in order after the message and the session's log target
                 // (`bind_write_log`): SQL names them again, without the target
@@ -3629,21 +3654,14 @@ fn representable(ty: &LogicalType) -> bool {
     ty.child_type().is_none_or(representable) && ty.struct_children().iter().all(|(_, t)| representable(t))
 }
 
-/// `ExportAggregateFunction::StateToSQL`: a state as `to_aggregate_state` of its values, with the name of its
-/// aggregate, the types of its arguments (their names where one is `ANY`, the canonical signature) and the constants
-/// they were bound to.
-fn state_to_sql(value: &Value) -> Res<Expr> {
-    let ty = value.logical_type();
+/// `ExportAggregateFunction::StateToSQL`: a state of type `ty` as `to_aggregate_state` of `state`, its values, with
+/// the name of its aggregate, the types of its arguments (their names where one is `ANY`, the canonical signature) and
+/// the constants they were bound to.
+fn state_to_sql(ty: &LogicalType, state: Expr) -> Res<Expr> {
     let unsupported = || Unsupported::from("Aggregate state SQL parameters are not representable");
     let Some((function, _, arguments, _)) = ty.aggregate_state_info() else {
         return Err(unsupported());
     };
-    if !ty.aggregate_state_orders().is_empty() {
-        return Err(unsupported());
-    }
-    let layout = ty.state_layout();
-    let storage = value.reinterpret(&layout).map_err(|_| unsupported())?;
-    let state = from_value(&storage)?.0;
     let has_any = arguments.iter().any(|t| t.id() == LogicalTypeId::Any);
     let collated = |t: &LogicalType| t.collation().is_some_and(|c| !c.is_empty()) || has_nested_collation(t);
     let mut signature = Vec::with_capacity(arguments.len());
@@ -3666,15 +3684,16 @@ fn state_to_sql(value: &Value) -> Res<Expr> {
         let constant = from_value(&constant).map_err(|_| unsupported())?.0;
         constants.push(cast(&LogicalType::new(LogicalTypeId::Variant), constant, false));
     }
-    Ok(system_function(
-        "to_aggregate_state",
-        vec![
-            state,
-            Expr::constant(Literal::string(function.to_string())),
-            system_function("list_value", signature),
-            system_function("list_value", constants),
-        ],
-    ))
+    let mut arguments = vec![
+        state,
+        Expr::constant(Literal::string(function.to_string())),
+        system_function("list_value", signature),
+        system_function("list_value", constants),
+    ];
+    if let Some(orders) = ty.aggregate_state_orders_value() {
+        arguments.push(from_value(&orders)?.0);
+    }
+    Ok(system_function("to_aggregate_state", arguments))
 }
 
 /// `CastToConstructedType`: `expr` cast to the type of a value of `ty`, which SQL spells with constructors.
@@ -3819,7 +3838,10 @@ fn from_value(value: &Value) -> Res<(Expr, bool)> {
         }
     }
     if ty.is_aggregate_state() {
-        return Ok((state_to_sql(value)?, true));
+        let storage = value
+            .reinterpret(&ty.state_layout())
+            .map_err(|_| "Aggregate state SQL parameters are not representable")?;
+        return Ok((state_to_sql(ty, from_value(&storage)?.0)?, true));
     }
     if ty.id() == T::Varchar && ty.collation().is_some_and(|c| !c.is_empty()) {
         let plain = value.reinterpret(&LogicalType::VARCHAR).map_err(|e| e.to_string())?;

@@ -28,6 +28,13 @@
   ([#85](https://github.com/pintaildb/pintaildb/pull/85)).
 - `EXPORT_STATE` of `min(x, n)`, `max(x, n)`, `arg_min(x, y, n)`, `arg_max(x, y, n)`, `sum` over BIGNUM and `geomean` is an
   error: such a state could be saved but not read again ([#85](https://github.com/pintaildb/pintaildb/pull/85)).
+- `EXPORT_STATE` of `min` and `max` over texts with a collation, VARIANT, BIT and TIMETZ is a STRUCT now, of the value and the key
+  it compares by. States of these that earlier versions saved can still be read, but combining them with new ones is an error.
+  Compute saved states again if they are of `min` or `max` over a text with a collation, of `arg_min` or `arg_max` by one, or
+  of an aggregate with ORDER BY one: they can hold the wrong value or the wrong order. Those of `arg_min` and `arg_max`, and of
+  an aggregate of something other than the text it orders by, still combine with new ones without an error, and the result can
+  then be wrong too
+  ([#92](https://github.com/pintaildb/pintaildb/pull/92)).
 
 ### New features
 
@@ -101,6 +108,11 @@
   unreadable, as the file doesn't say what they are of. `combine_aggr` takes the states of `first`, `last` and other aggregates
   with ORDER BY, which gave "Invalid aggregate state". Combining many `approx_count_distinct` states takes far less memory
   ([#85](https://github.com/pintaildb/pintaildb/pull/85)).
+- `EXPORT_STATE` follows collations: `finalize(min(x COLLATE NOCASE) EXPORT_STATE)` gives what `min(x COLLATE NOCASE)` gives,
+  where it gave the least text without the collation. The same goes for `max`, for `arg_min` and `arg_max` by a value with a
+  collation, and for ORDER BY in an aggregate. DuckDB can combine these states, those of `min` and `max` over VARIANT and those
+  of aggregates with ORDER BY with its own, and PintailDB those of DuckDB. `EXPLAIN (SQL)` can write queries with such states
+  ([#92](https://github.com/pintaildb/pintaildb/pull/92)).
 
 ### Performance
 

@@ -733,6 +733,44 @@ fn normalized_time_tz(bits: i64) -> i128 {
     i128::from(utc.rem_euclid(pintaildb_common::types::Interval::MICROS_PER_DAY))
 }
 
+/// The key `value` compares by, if `key` is the one that version 2.0.1 of the C++ baseline gives a VARIANT, or the
+/// VARIANTs in a nested value: the two do not compare with each other.
+fn current_key(value: &Value, key: &Value) -> Option<Value> {
+    use pintaildb_common::sort_key::{variant_comparator_key, variant_comparator_key_2_0_1};
+    match (value.data(), key.data()) {
+        (ValueData::Bytes(variant), ValueData::Bytes(bytes))
+            if value.logical_type().id() == LogicalTypeId::Variant
+                && key.logical_type().id() == LogicalTypeId::Blob =>
+        {
+            let older = variant_comparator_key_2_0_1(variant).ok()?;
+            (older[..] == bytes[..]).then(|| variant_comparator_key(variant).ok().map(Value::blob))?
+        }
+        (ValueData::List(values), ValueData::List(keys)) => {
+            Value::new(key.logical_type().clone(), ValueData::List(current_keys(values, keys)?)).ok()
+        }
+        (ValueData::Struct(values), ValueData::Struct(keys)) => Value::new(
+            key.logical_type().clone(),
+            ValueData::Struct(current_keys(values, keys)?),
+        )
+        .ok(),
+        _ => None,
+    }
+}
+
+/// [`current_key`] of each of `keys`; `None` if all stay as they are.
+fn current_keys(values: &[Value], keys: &[Value]) -> Option<Vec<Value>> {
+    if values.len() != keys.len() {
+        return None;
+    }
+    let new: Vec<Option<Value>> = values.iter().zip(keys).map(|(v, k)| current_key(v, k)).collect();
+    new.iter().any(Option::is_some).then(|| {
+        new.into_iter()
+            .zip(keys)
+            .map(|(new, key)| new.unwrap_or_else(|| key.clone()))
+            .collect()
+    })
+}
+
 /// `COMPARATOR::Operation(left, right)` of arg_min (`LessThan`) or arg_max (`GreaterThan`).
 fn better(kind: Holistic, left: &Value, right: &Value) -> Result<bool> {
     use Holistic::*;
@@ -1188,7 +1226,7 @@ fn read(kind: Holistic, value: &Value) -> Result<State> {
             let [arg, by] = fields(value)? else {
                 return Err(failure());
             };
-            State::ArgExtreme(Some((arg.clone(), by.clone())))
+            State::ArgExtreme(Some((arg.clone(), current_key(arg, by).unwrap_or_else(|| by.clone()))))
         }
         State::RegrAvg(..) => {
             let [sum, count] = fields(value)? else {
