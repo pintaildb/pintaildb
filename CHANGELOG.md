@@ -79,6 +79,8 @@
 - Filters with ranges on several columns of whole numbers or dates are faster on a table in a database file when most rows
   pass, as in `WHERE a < 990 AND b < 990`
   ([#68](https://github.com/pintaildb/pintaildb/pull/68)).
+- `ORDER BY` of more rows than fit in memory uses all threads to merge what it wrote to disk. Saving 6 million sorted rows at a
+  `memory_limit` of 1 GB takes a quarter of the time ([#69](https://github.com/pintaildb/pintaildb/pull/69)).
 
 ## 0.2.1
 
