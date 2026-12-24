@@ -1711,6 +1711,14 @@ impl Folding {
         }
     }
 
+    /// The registers of an `approx_count_distinct`, if it is one with all its rows in the sketch.
+    pub fn registers(&self) -> Option<[u8; super::hyperloglog::M]> {
+        match &self.state {
+            State::Sketch(sketch) if self.rows.is_empty() => Some(sketch.registers()),
+            _ => None,
+        }
+    }
+
     /// `ApproxCountDistinctUpdateFunction`: adds the values with these hashes.
     #[inline]
     pub fn push_hashes(&mut self, hashes: impl IntoIterator<Item = u64>) {
@@ -1887,17 +1895,21 @@ pub fn combine(
     )
 }
 
+/// The separator of `string_agg` in what its arguments were bound to.
+pub(super) fn separator_of(constants: &[Option<Value>]) -> Result<String> {
+    Ok(match constants.get(1) {
+        Some(Some(separator)) => separator.try_to_string()?,
+        Some(None) => String::new(),
+        None => ",".to_string(),
+    })
+}
+
 fn combine_states(kind: Holistic, mut target: State, source: State, constants: &[Option<Value>]) -> Result<State> {
     use Holistic::*;
     match (&mut target, source) {
         (State::Text(target), State::Text(source)) => {
             if let Some(source) = source {
-                let separator = match constants.get(1) {
-                    Some(Some(separator)) => separator.try_to_string()?,
-                    Some(None) => String::new(),
-                    None => ",".to_string(),
-                };
-                append(target, &source, &separator);
+                append(target, &source, &separator_of(constants)?);
             }
         }
         (State::Bits(target), State::Bits(source)) => {

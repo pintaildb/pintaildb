@@ -224,3 +224,156 @@ fn rewritten_queries_combine_on_threads() {
         }
     }
 }
+
+/// Aggregates whose states buffer what their rows gave, and what tells their result whatever the order of the parts:
+/// what is shown of the result `v`.
+const BUFFERED: &[(&str, &str)] = &[
+    ("list(n)", "list_sort(v)"),
+    ("list(t)", "list_sort(v)"),
+    ("list(d)", "list_sort(v)"),
+    ("list({'n': n, 't': t})", "list_sort(v)"),
+    ("list([n, NULL])", "list_sort(v)"),
+    ("list([t, 'x'] ORDER BY i DESC)", "v"),
+    ("list(n ORDER BY i)", "v"),
+    ("string_agg(t, ', ' ORDER BY i)", "v"),
+    ("string_agg(t, '-')", "list_sort(string_split(v, '-'))"),
+    ("string_agg(t, '')", "length(v)"),
+    ("median(n)", "v"),
+    ("mad(d)", "v"),
+    ("quantile_disc(t, 0.3)", "v"),
+    ("quantile_cont(n, [0.1, 0.75])", "v"),
+];
+
+fn fill_buffered(c: &mut Connection) {
+    // group 5 has only NULLs
+    rows(
+        c,
+        "CREATE TABLE b AS SELECT i, i % 7 AS g, i * 31 % 601 AS part, \
+           CASE WHEN i % 7 <> 5 AND i % 9 > 0 THEN i * 104729 % 99991 END AS n, \
+           CASE WHEN i % 7 <> 5 AND i % 8 > 0 THEN 'a text that is not inlined ' || (i * 7919 % 9973) END AS t, \
+           CASE WHEN i % 7 <> 5 AND i % 6 > 0 THEN (i * 7 % 512)::DOUBLE / 4 END AS d FROM range(9000) r(i)",
+    );
+}
+
+#[test]
+fn buffered_states_are_put_one_after_the_other() {
+    let database = Database::open_in_memory().unwrap();
+    let c = &mut database.connect().unwrap();
+    fill_buffered(c);
+    for (aggregate, shown) in BUFFERED {
+        for (g, by) in [
+            ("g", "GROUP BY g ORDER BY g"),
+            ("part", "GROUP BY part ORDER BY part"),
+            ("0", ""),
+        ] {
+            rows(c, "SET threads = 1");
+            let expected = rows(
+                c,
+                &format!("SELECT k, {shown} FROM (SELECT {g} AS k, {aggregate} AS v FROM b {by})"),
+            );
+            // the states of a GROUP BY, and read back from a table
+            let states = format!("SELECT g, part, {aggregate} EXPORT_STATE AS s FROM b GROUP BY g, part");
+            rows(c, &format!("CREATE OR REPLACE TABLE states AS {states}"));
+            for threads in [1, 8] {
+                rows(c, &format!("SET threads = {threads}"));
+                for source in [format!("({states})"), "states".into()] {
+                    let sql = format!(
+                        "SELECT k, {shown} FROM (SELECT {g} AS k, finalize(combine_aggr(s)) AS v FROM {source} {by}) \
+                         ORDER BY k"
+                    );
+                    let mut expected = expected.clone();
+                    expected.sort_by_key(|row| row[0].parse::<i64>().unwrap());
+                    assert_eq!(rows(c, &sql), expected, "{threads} threads: {sql}");
+                }
+            }
+        }
+    }
+}
+
+/// In one thread, the values come in the order of the states, each as often as it counts.
+#[test]
+fn buffered_states_count_as_often_as_they_say() {
+    let database = Database::open_in_memory().unwrap();
+    let c = &mut database.connect().unwrap();
+    rows(c, "SET threads = 1");
+    for (aggregate, expected) in [
+        ("list(x)", "[2, 2, NULL, 2, 2, NULL, 3, 3]"),
+        ("list([x])", "[[2], [2], [NULL], [2], [2], [NULL], [3], [3]]"),
+        (
+            "list({'x': x})",
+            "[{'x': 2}, {'x': 2}, {'x': NULL}, {'x': 2}, {'x': 2}, {'x': NULL}, {'x': 3}, {'x': 3}]",
+        ),
+        ("list(x ORDER BY x DESC NULLS LAST)", "[3, 3, 2, 2, 2, 2, NULL, NULL]"),
+        ("string_agg(x::VARCHAR, '+')", "2+2+2+2+3+3"),
+        ("quantile_disc(x, 0.7)", "3"),
+        ("median(x)", "2.0"),
+    ] {
+        let sql = format!(
+            "SELECT finalize(combine_aggr(s, n)) FROM (SELECT p, n, {aggregate} EXPORT_STATE AS s \
+             FROM (VALUES (1, 0, 9), (2, 2, 2), (2, 2, 2), (2, 2, NULL), (3, 1, 3), (3, 1, 3), (4, NULL, 7)) v(p, n, x) \
+             GROUP BY p, n ORDER BY p)"
+        );
+        assert_eq!(rows(c, &sql), [[expected]], "{sql}");
+        for (sql, message) in [
+            (
+                format!("SELECT combine_aggr(s, -1) FROM (SELECT {aggregate} EXPORT_STATE AS s FROM range(3) r(x))"),
+                "non-negative",
+            ),
+            (
+                format!(
+                    "SELECT combine_aggr(s, 9223372036854775807) FROM \
+                     (SELECT {aggregate} EXPORT_STATE AS s FROM range(3) r(x))"
+                ),
+                "Overflow",
+            ),
+        ] {
+            let error = c.query(&sql).expect_err(&sql).to_string();
+            assert!(error.contains(message), "{sql}: {error}");
+        }
+        for sql in [
+            format!("SELECT finalize(combine_aggr(s)) FROM (SELECT {aggregate} EXPORT_STATE AS s FROM range(0) r(x))"),
+            format!(
+                "SELECT finalize(combine_aggr(s, 0)) FROM (SELECT {aggregate} EXPORT_STATE AS s FROM range(3) r(x))"
+            ),
+        ] {
+            assert_eq!(rows(c, &sql), [["NULL"]], "{sql}");
+        }
+        // over a frame, each result is made of states that stay
+        let sql = format!(
+            "SELECT count(*) FROM (SELECT finalize(combine_aggr(s) OVER (ORDER BY g)) IS NOT DISTINCT FROM \
+             finalize(combine_aggr(s) OVER (ORDER BY g ROWS UNBOUNDED PRECEDING)) AS same \
+             FROM (SELECT x % 5 AS g, {aggregate} EXPORT_STATE AS s FROM range(20) r(x) GROUP BY g)) WHERE same"
+        );
+        assert_eq!(rows(c, &sql), [["5"]], "{sql}");
+    }
+}
+
+#[test]
+fn a_quantile_state_has_no_nulls() {
+    let database = Database::open_in_memory().unwrap();
+    let c = &mut database.connect().unwrap();
+    let sql = "SELECT combine_aggr(to_aggregate_state([1, NULL]::BIGINT[], 'median', ['BIGINT']))";
+    let error = c.query(sql).expect_err(sql).to_string();
+    assert!(error.contains("the list cannot contain NULL values"), "{error}");
+}
+
+/// Twice as many states take about twice as long: 200,000 took minutes when each was put behind a copy of all before.
+#[test]
+fn many_buffered_states() {
+    let database = Database::open_in_memory().unwrap();
+    let c = &mut database.connect().unwrap();
+    for (aggregate, expected) in [
+        ("list(i)", "list_sum(v)"),
+        ("list({'i': i})", "list_sum(list_transform(v, lambda x: x.i))"),
+        (
+            "string_agg(i::VARCHAR, ',')",
+            "list_sum(string_split(v, ',')::BIGINT[])",
+        ),
+    ] {
+        let sql = format!(
+            "SELECT {expected} FROM (SELECT finalize(combine_aggr(s)) AS v FROM \
+             (SELECT i, {aggregate} EXPORT_STATE AS s FROM range(200000) r(i) GROUP BY i))"
+        );
+        assert_eq!(rows(c, &sql), [["19999900000"]], "{sql}");
+    }
+}

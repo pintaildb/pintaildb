@@ -4,7 +4,7 @@
 use super::holistic::{Holistic, Quantile};
 use pintaildb_common::types::{Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{UnifiedFormat, Vector};
+use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -357,6 +357,29 @@ impl KeptColumn {
         let start = self.len();
         self.nulls.extend(other.nulls.iter().map(|at| start + at));
         self.data.append(other.data)
+    }
+
+    /// The values `range` of `values`, NULLs included.
+    pub fn extend(&mut self, values: &UnifiedFormat, range: std::ops::Range<usize>) {
+        fn numbers<T: KeptNumber>(kept: &mut Vec<T>, values: &UnifiedFormat, range: std::ops::Range<usize>) {
+            let data = values.data::<T>();
+            match &values.sel {
+                SelectionVector::Identity => kept.extend_from_slice(&data[range]),
+                sel => kept.extend(range.map(|at| data[sel.get(at)])),
+            }
+        }
+        let start = self.len();
+        let all_valid = values.validity.all_valid();
+        if !all_valid {
+            let nulls = range.clone().enumerate().filter(|&(_, at)| !values.is_valid(at));
+            self.nulls.extend(nulls.map(|(place, _)| start + place));
+        }
+        each_kept!(&mut self.data, kept => numbers(kept, values, range), texts => {
+            for at in range {
+                // (what a NULL row holds may point nowhere)
+                texts.push(if all_valid || values.is_valid(at) { values.str_at(at) } else { &[] });
+            }
+        });
     }
 
     /// The values into `child`, from its row `at` on, which has room for them.
