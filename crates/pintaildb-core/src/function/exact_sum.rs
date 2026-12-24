@@ -23,6 +23,9 @@ const CARRY: i64 = 1 << 62;
 /// How many values [`ExactSum::add_all`] adds at once.
 const BLOCK: usize = 1024;
 
+/// In the highest step of [`ExactSum::to_steps`]: some values weren't finite.
+const NOT_FINITE: u8 = 1 << 7;
+
 const NAN: u8 = 1;
 const INFINITY: u8 = 2;
 const NEGATIVE_INFINITY: u8 = 4;
@@ -300,6 +303,42 @@ impl ExactSum {
         }
     }
 
+    /// The totals of the steps, from the lowest, and the highest step: with [`Self::value`] all there is to a sum, equal
+    /// for any order of its values. Of a sum of values that aren't all finite, the step has [`NOT_FINITE`] added.
+    pub fn to_steps(self) -> ([i128; STEPS], u8) {
+        let mut steps = [0; STEPS];
+        for (step, total) in steps.iter_mut().enumerate() {
+            *total = i128::from(self.carries[step]) * i128::from(CARRY) + i128::from(self.totals[step]);
+        }
+        (steps, self.top | if self.special == 0 { 0 } else { NOT_FINITE })
+    }
+
+    /// The sum of this [`Self::value`] and [`Self::to_steps`]; `None` if no sum has them.
+    pub fn from_steps(value: f64, steps: [i128; STEPS], top: u8) -> Option<Self> {
+        let special = match value {
+            _ if top & NOT_FINITE == 0 => 0,
+            _ if value.is_nan() => NAN,
+            f64::INFINITY => INFINITY,
+            f64::NEG_INFINITY => NEGATIVE_INFINITY,
+            _ => return None,
+        };
+        let top = top & !NOT_FINITE;
+        if u32::from(top) > top_of(0x7fe) || (top == 0 && steps != [0; STEPS]) {
+            return None;
+        }
+        let mut sum = Self {
+            top,
+            special,
+            ..Self::default()
+        };
+        for (step, total) in steps.into_iter().enumerate() {
+            // (whole carries, rounded down, and what is left, as divisions of 128 bits are slow)
+            sum.carries[step] = i16::try_from(total >> CARRY.trailing_zeros()).ok()?;
+            sum.totals[step] = total as i64 & (CARRY - 1);
+        }
+        Some(sum)
+    }
+
     /// The sum, rounded once to the nearest double.
     pub fn value(&self) -> f64 {
         match self.special {
@@ -554,6 +593,47 @@ mod tests {
             let count = some.add_some(values.iter().flat_map(|&value| [Some(value), None]));
             assert_eq!((steps(&some), count), (steps(&sum(&values)), values.len() as u64));
             assert_eq!(steps(&ExactSum::from_words(blocks.to_words())), steps(&blocks));
+        }
+    }
+
+    /// A sum read back from its steps is the same sum, also for what is added to it later.
+    #[test]
+    fn steps_give_the_sum_back() {
+        let mut state = 23;
+        for round in 0..2000 {
+            let mut sum = ExactSum::default();
+            for _ in 0..round % 50 {
+                sum.add(f64::from_bits(random(&mut state)));
+            }
+            for value in [None, Some(f64::MAX), Some(f64::INFINITY)] {
+                value.into_iter().for_each(|value| sum.add(value));
+                let (parts, top) = sum.to_steps();
+                let back = ExactSum::from_steps(sum.value(), parts, top).expect("the steps of a sum");
+                assert_eq!((steps(&back).0, steps(&back).2), (steps(&sum).0, steps(&sum).2));
+                assert_eq!(back.value().to_bits(), sum.value().to_bits());
+                let (mut one, mut other) = (sum, back);
+                for value in [1.5, -1e300, 1e-300] {
+                    one.add(value);
+                    other.add(value);
+                }
+                assert_eq!(one.value().to_bits(), other.value().to_bits());
+            }
+        }
+        // the value alone is infinite here, and a negative value brings the sum back
+        let mut sum = ExactSum::of(f64::MAX);
+        sum.add(f64::MAX);
+        let (parts, top) = sum.to_steps();
+        let mut back = ExactSum::from_steps(sum.value(), parts, top).unwrap();
+        assert_eq!(back.value(), f64::INFINITY);
+        back.add(-f64::MAX);
+        assert_eq!(back.value(), f64::MAX);
+        for (value, steps, top) in [
+            (1.0, [0; 3], NOT_FINITE),
+            (1.0, [0; 3], 127),
+            (1.0, [1, 0, 0], 0),
+            (1.0, [i128::MAX, 0, 0], 33),
+        ] {
+            assert!(ExactSum::from_steps(value, steps, top).is_none());
         }
     }
 

@@ -12,8 +12,14 @@
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - `sum` and `avg` of FLOAT and DOUBLE give the same result on every run, whatever the order of the rows and the number of
   threads, also with GROUP BY and as window functions. Their last digits can differ from earlier versions: a sum that was
-  931.2 can now be 931.1999999999999, or the other way round. States saved with `EXPORT_STATE` still hold rounded sums
+  931.2 can now be 931.1999999999999, or the other way round
   ([#70](https://github.com/pintaildb/pintaildb/pull/70)).
+- `EXPORT_STATE` of `sum` and `avg` of FLOAT and DOUBLE keeps the whole sum, so that states combined later give what the
+  aggregate gives over all rows. Such a state of `sum` is a STRUCT now, not a DOUBLE; it still casts to DOUBLE. States that
+  earlier versions saved can still be read and combined, but earlier versions can't read the new ones, nor DuckDB those of
+  `sum`: save `sum(x)` and `count(x)` for them instead. To have exact sums in tables that hold older states, create the
+  tables again
+  ([#MM](https://github.com/pintaildb/pintaildb/pull/MM)).
 
 ### New features
 
