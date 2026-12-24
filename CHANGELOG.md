@@ -124,6 +124,8 @@
 - `bit_and`, `bit_or`, `bit_xor`, `bool_and`, `bool_or`, `corr`, `covar_pop`, `covar_samp`, the `regr_` functions, `skewness`,
   `kurtosis`, `product`, `fsum` and `favg` are faster, above all with many groups
   ([#80](https://github.com/pintaildb/pintaildb/pull/80)).
+- `sum`, `avg`, `min`, `max` and `count` of columns with NULLs are faster without GROUP BY, above all on tables in a database
+  file ([#82](https://github.com/pintaildb/pintaildb/pull/82)).
 
 ## 0.2.1
 

@@ -190,18 +190,57 @@ impl FixedSegment {
     }
 }
 
-/// Makes the rows of a vector of numbers NULL whose `valid` is false, from its first row on.
-fn set_nulls(vector: &mut Vector, valid: impl ExactSizeIterator<Item = bool>) {
-    let (rows, mut word) = (valid.len(), 0u64);
-    for (row, valid) in valid.enumerate() {
-        word |= u64::from(!valid) << (row % 64);
-        if row % 64 == 63 || row + 1 == rows {
-            if word != 0 {
-                vector.validity_mut().entries_mut()[row / 64] &= !word;
-            }
-            word = 0;
+/// Makes the rows of a vector of numbers NULL whose place in `valid` is false, from its first row on.
+fn set_nulls(vector: &mut Vector, valid: &[bool]) {
+    set_nulls_by(vector, valid.len(), |at| {
+        let valid = &valid[at];
+        valid
+            .try_into()
+            .map_or_else(|_| bits_one_by_one(valid.iter().copied()), bits_of)
+    });
+}
+
+/// [`set_nulls`] of rows `rows` (ascending) of `valid`, each moved by `row_of`, which keeps rows in a row in a row.
+fn set_nulls_of_rows(vector: &mut Vector, rows: &[u32], valid: &[bool], row_of: impl Fn(u32) -> usize) {
+    set_nulls_by(vector, rows.len(), |at| {
+        let rows = &rows[at];
+        // most often a filter left all of them, and their marks are beside each other
+        if rows.len() == 8 && rows[7] - rows[0] == 7 {
+            let first = row_of(rows[0]);
+            return bits_of(valid[first..first + 8].try_into().expect("8 rows"));
+        }
+        bits_one_by_one(rows.iter().map(|&row| valid[row_of(row)]))
+    });
+}
+
+/// Makes the rows `0..rows` of a vector of numbers NULL whose bit `valid` leaves out: it gives those of the 8 rows (or
+/// fewer at the end) it is asked for, the first lowest.
+fn set_nulls_by(vector: &mut Vector, rows: usize, valid: impl Fn(Range<usize>) -> u64) {
+    for start in (0..rows).step_by(64) {
+        let end = (start + 64).min(rows);
+        let mut nulls = 0u64;
+        for at in (start..end).step_by(8) {
+            let these = at..(at + 8).min(end);
+            let all = u64::MAX >> (64 - these.len());
+            nulls |= (valid(these) ^ all) << (at - start);
+        }
+        // (a vector without NULLs gets no mask, which its readers look at first)
+        if nulls != 0 {
+            vector.validity_mut().entries_mut()[start / 64] &= !nulls;
         }
     }
+}
+
+/// A bit for each of 8 marks, the first lowest: the product moves the lowest bit of byte `i` to bit `56 + i`.
+fn bits_of(marks: [bool; 8]) -> u64 {
+    u64::from_le_bytes(marks.map(u8::from)).wrapping_mul(0x0102_0408_1020_4080) >> 56
+}
+
+/// [`bits_of`] fewer marks, or marks that are not beside each other.
+fn bits_one_by_one(marks: impl Iterator<Item = bool>) -> u64 {
+    marks
+        .enumerate()
+        .fold(0, |bits, (at, mark)| bits | u64::from(mark) << at)
 }
 
 impl SegmentAt {
@@ -644,7 +683,7 @@ impl ColumnReader {
             }
         };
         if let Some(validity) = &self.validity {
-            set_nulls(&mut vector, validity[first..first + count].iter().copied());
+            set_nulls(&mut vector, &validity[first..first + count]);
         }
         self.cache.keep(&vector);
         if let Some(keep) = kept_rows {
@@ -715,7 +754,7 @@ impl ColumnReader {
             }
         }
         if let Some(validity) = &self.validity {
-            set_nulls(&mut vector, rows.iter().map(|&row| validity[row_of(row)]));
+            set_nulls_of_rows(&mut vector, rows, validity, row_of);
         }
         self.cache.keep(&vector);
         Ok(vector)
@@ -783,5 +822,47 @@ impl GroupVectors for GroupReader {
         }
         self.next = rows.start;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_become_the_nulls_of_the_rows() {
+        let marks: Vec<bool> = (0..1000usize)
+            .map(|row| row / 90 % 3 != 1 && !row.is_multiple_of(11))
+            .collect();
+        let bytes: Vec<u8> = (marks.chunks(8))
+            .map(|marks| bits_one_by_one(marks.iter().copied()) as u8)
+            .chain([0; 8])
+            .collect();
+        for count in [0, 5, 8, 64, 70, 999, 1000] {
+            let mut read = vec![false];
+            super::super::compression::scan_validity(&bytes, count, &mut read).unwrap();
+            assert_eq!(read[1..], marks[..count]);
+
+            let mut vector = Vector::new(LogicalType::INTEGER, 1000);
+            set_nulls(&mut vector, &marks[..count]);
+            assert!((0..1000).all(|row| vector.validity().is_valid(row) == (row >= count || marks[row])));
+
+            // all rows, most, and few, as rows of a table that starts 7 before
+            for left_out in [1000, 9, 2] {
+                let rows: Vec<u32> = (0..count as u32)
+                    .filter(|row| row % left_out != 1)
+                    .map(|row| row + 7)
+                    .collect();
+                let mut vector = Vector::new(LogicalType::INTEGER, 1000);
+                set_nulls_of_rows(&mut vector, &rows, &marks, |row| row as usize - 7);
+                assert!(
+                    (rows.iter().enumerate())
+                        .all(|(at, &row)| { vector.validity().is_valid(at) == marks[row as usize - 7] })
+                );
+            }
+        }
+        let mut vector = Vector::new(LogicalType::INTEGER, 100);
+        set_nulls(&mut vector, &[true; 100]);
+        assert!(vector.validity().all_valid());
     }
 }

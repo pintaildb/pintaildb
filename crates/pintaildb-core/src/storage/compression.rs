@@ -180,11 +180,30 @@ pub fn validity_words(segment: &[u8], count: usize) -> Result<&[u8]> {
 /// `ValidityScan`: a set bit means a value.
 pub fn scan_validity(segment: &[u8], count: usize, out: &mut Vec<bool>) -> Result<()> {
     let words = validity_words(segment, count)?;
-    for i in 0..count {
-        out.push(words[i / 8] >> (i % 8) & 1 != 0);
+    out.reserve(count);
+    for &byte in &words[..count / 8] {
+        out.extend_from_slice(&BITS_OF[usize::from(byte)]);
+    }
+    if !count.is_multiple_of(8) {
+        out.extend_from_slice(&BITS_OF[usize::from(words[count / 8])][..count % 8]);
     }
     Ok(())
 }
+
+/// The bits of each byte, the lowest first.
+static BITS_OF: [[bool; 8]; 256] = {
+    let mut bits = [[false; 8]; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut bit = 0;
+        while bit < 8 {
+            bits[byte][bit] = byte >> bit & 1 != 0;
+            bit += 1;
+        }
+        byte += 1;
+    }
+    bits
+};
 
 /// `RLEScan`: a table of values and one of how often each repeats.
 pub fn scan_rle(segment: &[u8], count: usize, width: usize, out: &mut Vec<u8>) -> Result<()> {
