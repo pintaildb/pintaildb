@@ -29,9 +29,10 @@
 - `EXPORT_STATE` of `min(x, n)`, `max(x, n)`, `arg_min(x, y, n)`, `arg_max(x, y, n)`, `sum` over BIGNUM and `geomean` is an
   error: such a state could be saved but not read again ([#85](https://github.com/pintaildb/pintaildb/pull/85)).
 - `EXPORT_STATE` of `min` and `max` over texts with a collation, VARIANT, BIT and TIMETZ is a STRUCT now, of the value and the key
-  it compares by. States that earlier versions saved can still be read, but not combined with new ones, which is an error.
-  Those over texts with a collation keep the value they were saved with, which can be the wrong one: compute them again. So do
-  saved states of `arg_min` and `arg_max` by a text with a collation, and these combine with new ones without an error
+  it compares by. States of these that earlier versions saved can still be read, but combining them with new ones is an error.
+  Compute saved states again if they are of `min` or `max` over a text with a collation, or of `arg_min` or `arg_max` by one:
+  they can hold the wrong value. Those of `arg_min` and `arg_max` still combine with new ones, without an error, and the result
+  can then be wrong too
   (#NN).
 
 ### New features
