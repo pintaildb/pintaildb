@@ -4,7 +4,7 @@
 //! room; when it does not, the thread sorts those it has into a run that goes to a temporary file. At the end the rows
 //! in memory are sorted, on all threads, and gathered as they are asked for; if there are runs they are merged with
 //! them. Ties keep the order the rows came in: the order of their morsels, which the rows of a run have with them as a
-//! column after their own. More runs than [`MAX_MERGE_WIDTH`] are merged into fewer first.
+//! column after their own. What sorting them will take counts with them as they come. More runs than [`MAX_MERGE_WIDTH`] are merged into fewer first.
 
 use super::physical::check_buffered_rows;
 use super::temporary::{Buffered, OperatorMemory, SpillFile, SpillReader, current, estimated_bytes};
@@ -26,14 +26,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// too many of them.
 const MIN_RUN_ROWS: usize = 16 * STANDARD_VECTOR_SIZE;
 
-/// How many runs are merged at once.
-const MAX_MERGE_WIDTH: usize = 32;
+/// How many runs are merged at once. Each has a chunk and its keys in memory, far less than a second merge takes time.
+const MAX_MERGE_WIDTH: usize = 128;
 
 /// What a thread takes of the memory limit ahead of its next rows.
 const RESERVE_AHEAD: usize = 1 << 20;
 
 /// The sorted rows a thread gathers at a time: a row group's, for a sink that writes them.
 pub const MORSEL_ROWS: usize = 60 * STANDARD_VECTOR_SIZE;
+
+/// The rows of a run that are gathered at a time to be written: they are held twice meanwhile.
+const WRITE_ROWS: usize = 16 * STANDARD_VECTOR_SIZE;
 
 /// Where rows come in the input: those of an earlier pipeline first, then those of an earlier morsel.
 type Position = (usize, usize);
@@ -78,6 +81,8 @@ pub struct SortRows {
     types: Vec<LogicalType>,
     orders: Vec<(usize, OrderModifiers)>,
     can_spill: bool,
+    /// what sorting takes for a row, if that is the same for all ([`SortedRows::fixed_row_bytes`])
+    row_bytes: Option<usize>,
     /// what the sort may hold of the limit, among the operators that run at once
     memory: OperatorMemory,
     /// what rows that cannot spill hold of it, and how many there are
@@ -92,6 +97,7 @@ impl SortRows {
     pub fn new(types: Vec<LogicalType>, orders: Vec<(usize, OrderModifiers)>) -> Self {
         Self {
             can_spill: can_serialize(&types),
+            row_bytes: SortedRows::fixed_row_bytes(&types, &orders),
             types,
             orders,
             memory: OperatorMemory::new(MemoryTag::OrderBy),
@@ -172,7 +178,7 @@ impl SortRows {
             let rows = self.buffered_rows.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
             return check_buffered_rows(&self.types, rows);
         }
-        let bytes = estimated_bytes(chunk);
+        let bytes = estimated_bytes(chunk) + self.sorting_bytes(chunk);
         if bytes <= local.ahead {
             local.ahead -= bytes;
             return Ok(());
@@ -188,21 +194,33 @@ impl SortRows {
         self.spill(local)
     }
 
+    /// What sorting the rows of `chunk` takes besides them.
+    fn sorting_bytes(&self, chunk: &DataChunk) -> usize {
+        if let Some(bytes) = self.row_bytes {
+            return chunk.len() * bytes;
+        }
+        let keys = self.orders.iter().map(|&(column, _)| chunk.column(column).clone());
+        // a value takes about what its key does
+        let keys = DataChunk::from_columns(keys.collect(), chunk.len());
+        chunk.len() * SortedRows::KEYED_ROW_BYTES + estimated_bytes(&keys)
+    }
+
     /// Sorts the rows of `local` into a run of their own.
     fn spill(&self, local: &mut LocalRows) -> Result<()> {
         let batches = std::mem::take(&mut local.batches);
         let last = batches.last().expect("there are rows to spill");
         let (position, first_row) = (last.position, last.first_row + last.rows.len());
         let mut run = current().spill_file(MemoryTag::OrderBy)?;
-        let sorted = self.sorted_with_places(batches, false)?;
+        let sorted = self.sorted_run(batches, false)?;
         let mut at = 0;
-        while at < sorted.len() {
-            let end = sorted.len().min(at + MORSEL_ROWS);
+        while at < sorted.rows.len() {
+            let end = sorted.rows.len().min(at + WRITE_ROWS);
             for chunk in sorted.gather(at..end) {
                 run.write(&chunk)?;
             }
             at = end;
         }
+        drop(sorted);
         self.gathered.lock().runs.push(run);
         // the rest of the morsel comes after what went to the run
         local.batches.push(Batch {
@@ -231,23 +249,21 @@ impl SortRows {
     }
 
     /// The rows of `batches` as those of a run, sorted.
-    fn sorted_with_places(&self, batches: Vec<Batch>, parallel: bool) -> Result<SortedRows> {
+    fn sorted_run(&self, mut batches: Vec<Batch>, parallel: bool) -> Result<SortedRun> {
+        batches.sort_by_key(|batch| (batch.position, batch.first_row));
         let mut chunks = Vec::new();
+        let mut places = Vec::new();
         for batch in batches {
             let (pipeline, morsel) = batch.position;
             let mut place = (pipeline as u128) << 96 | (morsel as u128) << 40 | batch.first_row as u128;
             for chunk in batch.rows.chunks() {
-                let mut places = Vector::new(LogicalType::UHUGEINT, chunk.len().max(1));
-                for value in places.data_mut::<u128>().iter_mut().take(chunk.len()) {
-                    *value = place;
-                    place += 1;
-                }
-                let mut columns = chunk.columns().to_vec();
-                columns.push(places);
-                chunks.push(DataChunk::from_columns(columns, chunk.len()));
+                places.push(place);
+                place += chunk.len() as u128;
+                chunks.push(chunk.clone());
             }
         }
-        SortedRows::new(chunks, &self.run_types(), &self.run_orders(), parallel)
+        let rows = SortedRows::new(chunks, &self.types, &self.orders, parallel)?;
+        Ok(SortedRun { rows, places })
     }
 
     /// The input is done: sorts what is in memory, and starts merging it with the runs if there are any.
@@ -272,7 +288,7 @@ impl SortRows {
             *self.sorted.lock() = Some(Arc::new(sorted));
             return Ok(());
         }
-        let sort = || self.sorted_with_places(batches, parallel);
+        let sort = || self.sorted_run(batches, parallel);
         let rows = if parallel { workers::install(sort) } else { sort() }?;
         let merge = self.merge(runs, rows)?;
         self.gathered.lock().merge = Some(merge);
@@ -280,7 +296,7 @@ impl SortRows {
         Ok(())
     }
 
-    fn merge(&self, files: Vec<SpillFile>, rows: SortedRows) -> Result<Merge> {
+    fn merge(&self, files: Vec<SpillFile>, rows: SortedRun) -> Result<Merge> {
         let memory = current();
         let orders = self.run_orders();
         let mut runs = Vec::with_capacity(files.len() + 1);
@@ -352,12 +368,39 @@ impl SortedScan {
     }
 }
 
+/// The rows of a run in memory, sorted. Those with equal keys are in the order they came in without their places, which
+/// are put with them as they are gathered.
+#[derive(Debug)]
+struct SortedRun {
+    rows: SortedRows,
+    /// the place in the input of the first row of each chunk that was sorted: its others follow
+    places: Vec<u128>,
+}
+
+impl SortedRun {
+    /// The rows at `range` of the order, as those of a run.
+    fn gather(&self, range: std::ops::Range<usize>) -> Vec<DataChunk> {
+        let mut positions = self.rows.positions(range.clone());
+        let with_places = |chunk: DataChunk| {
+            let mut places = Vector::new(LogicalType::UHUGEINT, chunk.len().max(1));
+            let values = places.data_mut::<u128>().iter_mut().take(chunk.len());
+            for (value, (chunk, row)) in values.zip(&mut positions) {
+                *value = self.places[chunk] + row as u128;
+            }
+            let mut columns = chunk.columns().to_vec();
+            columns.push(places);
+            DataChunk::from_columns(columns, chunk.len())
+        };
+        self.rows.gather(range).into_iter().map(with_places).collect()
+    }
+}
+
 /// Where the rows of a run come from.
 #[derive(Debug)]
 enum RunInput {
     File(SpillReader),
     Memory {
-        rows: SortedRows,
+        rows: SortedRun,
         next: usize,
         ready: std::vec::IntoIter<DataChunk>,
     },
@@ -371,7 +414,7 @@ impl RunInput {
                 if let Some(chunk) = ready.next() {
                     return Ok(Some(chunk));
                 }
-                let end = rows.len().min(*next + MORSEL_ROWS);
+                let end = rows.rows.len().min(*next + MORSEL_ROWS);
                 *ready = rows.gather(*next..end).into_iter();
                 *next = end;
                 Ok(ready.next())
