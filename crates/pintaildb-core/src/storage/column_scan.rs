@@ -5,15 +5,16 @@
 //! segment's pinned block and what was read of it once (a DICT_FSST dictionary's lengths and symbol table), and
 //! decodes only the rows of each vector. So a scan holds a vector of each column, not the row group.
 //!
-//! Bit-packed, uncompressed, constant and RLE numbers, and DICT_FSST strings, are read this way, which is what files of
-//! the default compression have. Other columns (other compressions, nested types, VARIANT, spatial GEOMETRY) are
-//! decoded whole the first time, as before, and handed out a vector at a time.
+//! Bit-packed, uncompressed, constant and RLE numbers, ALP and ALPRD floats, and DICT_FSST strings, are read this way,
+//! which is what files of the default compression have. Other columns (other compressions, nested types, VARIANT, spatial
+//! GEOMETRY) are decoded whole the first time, as before, and handed out a vector at a time.
 
 use super::buffer_manager::BufferManager;
 use super::compression::{
-    ALP_VECTOR_BYTES, ALP_VECTOR_SIZE, AlpFloat, COMPRESSION_ALP, COMPRESSION_BITPACKING, COMPRESSION_CONSTANT,
-    COMPRESSION_RLE, COMPRESSION_UNCOMPRESSED, DictFsstSegment, RleSegment, StringRows, alp_vector_ranges,
-    decode_alp_vector, scan_bitpacking_rows, select_bitpacking_rows,
+    ALP_VECTOR_BYTES, ALP_VECTOR_SIZE, AlpFloat, AlprdHeader, COMPRESSION_ALP, COMPRESSION_ALPRD,
+    COMPRESSION_BITPACKING, COMPRESSION_CONSTANT, COMPRESSION_RLE, COMPRESSION_UNCOMPRESSED, DictFsstSegment,
+    RleSegment, StringRows, alp_vector_ranges, decode_alp_vector, decode_alprd_vector, scan_bitpacking_rows,
+    select_bitpacking_rows,
 };
 use super::table_data::{
     PersistentColumn, check_rows, dictionary_column, fixed_width, numbers_as_in_file, scan_table_column,
@@ -64,7 +65,7 @@ enum Data {
         /// with the cache of what is worked out of them, such as their hashes or groups
         entries: Option<(Vector, Arc<DictionaryHashes>)>,
     },
-    /// floats of ALP segments, decoded an ALP vector at a time
+    /// floats of ALP and ALPRD segments, decoded an ALP vector at a time
     Alp {
         width: usize,
         at: SegmentAt,
@@ -74,11 +75,13 @@ enum Data {
     Whole(Option<Vector>),
 }
 
-/// An ALP segment being read (`AlpScanState`): where its vectors are, and the last one decoded that a read used only
-/// part of.
+/// An ALP or ALPRD segment being read (`AlpScanState`, `AlpRDScanState`): where its vectors are, and the last one
+/// decoded that a read used only part of.
 struct AlpSegment {
     block: Arc<Vec<u8>>,
     offset: usize,
+    /// that of an ALPRD segment
+    alprd: Option<AlprdHeader>,
     /// each vector's rows and bytes in the segment
     vectors: Vec<(usize, Range<usize>)>,
     /// the vector the scratch holds
@@ -107,12 +110,21 @@ impl AlpScratch for f32 {
 }
 
 impl AlpSegment {
-    fn open(buffer: &BufferManager, pointer: &super::table_data::DataPointer) -> Result<Self> {
+    /// The segment of `pointer`, of `F`s.
+    fn open<F: AlpFloat>(buffer: &BufferManager, pointer: &super::table_data::DataPointer) -> Result<Self> {
         let block = segment(buffer, pointer)?;
-        let vectors = alp_vector_ranges(&block[pointer.offset..], pointer.tuple_count)?;
+        let (bytes, count) = (&block[pointer.offset..], pointer.tuple_count);
+        let (alprd, vectors) = if pointer.compression == COMPRESSION_ALPRD {
+            let header = AlprdHeader::of::<F>(bytes)?;
+            let vectors = header.vector_ranges(bytes, count)?;
+            (Some(header), vectors)
+        } else {
+            (None, alp_vector_ranges(bytes, count)?)
+        };
         Ok(Self {
             block,
             offset: pointer.offset,
+            alprd,
             vectors,
             decoded: None,
             doubles: Vec::new(),
@@ -139,14 +151,17 @@ impl AlpSegment {
             let vector = &block[self.offset..][bytes];
             let target = &mut out[filled..filled + n];
             if row == first && n == vector_rows {
-                decode_alp_vector(vector, vector_rows, target, &mut self.encoded)?;
+                decode_floats(vector, self.alprd.as_ref(), target, &mut self.encoded)?;
             } else {
                 if self.decoded != Some(index) {
+                    // (what the scratch holds is overwritten, also by a vector that turns out damaged)
+                    self.decoded = None;
                     let mut encoded = std::mem::take(&mut self.encoded);
-                    let scratch = F::scratch(self);
+                    let mut scratch = std::mem::take(F::scratch(self));
                     scratch.resize(vector_rows, F::default());
-                    let decoded = decode_alp_vector(vector, vector_rows, scratch, &mut encoded);
+                    let decoded = decode_floats(vector, self.alprd.as_ref(), &mut scratch, &mut encoded);
                     self.encoded = encoded;
+                    *F::scratch(self) = scratch;
                     decoded?;
                     self.decoded = Some(index);
                 }
@@ -156,6 +171,19 @@ impl AlpSegment {
             filled += n;
         }
         Ok(())
+    }
+}
+
+/// The values of a vector of an ALP segment, or of an ALPRD one with this header, into `out`, which has room for them.
+fn decode_floats<F: AlpFloat>(
+    vector: &[u8],
+    alprd: Option<&AlprdHeader>,
+    out: &mut [F],
+    encoded: &mut [u8],
+) -> Result<()> {
+    match alprd {
+        Some(header) => decode_alprd_vector(vector, header, out),
+        None => decode_alp_vector(vector, out.len(), out, encoded),
     }
 }
 
@@ -299,7 +327,7 @@ impl Reading {
             Some(width)
                 if matches!(physical, PhysicalType::Float | PhysicalType::Double)
                     && !column.pointers.is_empty()
-                    && compressed_as(|compression| compression == COMPRESSION_ALP) =>
+                    && compressed_as(|compression| matches!(compression, COMPRESSION_ALP | COMPRESSION_ALPRD)) =>
             {
                 Self::Alp(width)
             }
@@ -537,7 +565,13 @@ impl ColumnReader {
                     let local = row - at.start;
                     let segment_now = match current {
                         Some(segment_now) => segment_now,
-                        None => current.insert(AlpSegment::open(&self.buffer, &self.column.pointers[at.segment])?),
+                        None => {
+                            let pointer = &self.column.pointers[at.segment];
+                            current.insert(match width {
+                                8 => AlpSegment::open::<f64>(&self.buffer, pointer)?,
+                                _ => AlpSegment::open::<f32>(&self.buffer, pointer)?,
+                            })
+                        }
                     };
                     match width {
                         8 => segment_now.fill(local..local + n, &mut vector.data_mut::<f64>()[filled..filled + n])?,
