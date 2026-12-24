@@ -89,6 +89,7 @@
   `x < 40` leaves, whatever order the two are written in ([#71](https://github.com/pintaildb/pintaildb/pull/71)).
 - Sums of DOUBLEs of about a million groups on several threads take longer than before, as they now give the same result on
   each run ([#70](https://github.com/pintaildb/pintaildb/pull/70)).
+- `min` and `max` of numbers, dates and times without GROUP BY are faster.
 
 ## 0.2.1
 
