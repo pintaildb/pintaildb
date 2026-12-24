@@ -1,0 +1,133 @@
+# A database file that doesn't open
+
+This page is for a database file that gives an error like this one when it is opened, or when a query reads a table
+of it:
+
+```text,no-check
+Data Corruption Error: Corrupt database file: computed checksum 11128615889777974250 does not match stored checksum 18224259855313648 in block at location 12288
+This block holds metadata. If the damage is from a crash during a checkpoint, the data may all be there: ATTACH the file with (READ_ONLY, IGNORE_METADATA_CHECKSUMS) to read it. See https://pintaildb.github.io/pintaildb/storage/damaged/
+```
+
+Every block of the file has a checksum. Here a block does not have the one it says, so the file was not written whole,
+or was changed since.
+
+## First, keep the file
+
+Make a copy of the database file **and of the files beside it** whose names start with its name, `shop.db.wal` above
+all, and work on the copy. The write-ahead log in `shop.db.wal` has the changes confirmed since the last checkpoint:
+without it they are lost, and nothing in the database file says that there were any.
+
+```bash
+mkdir rescue
+cp shop.db* rescue/
+cd rescue
+```
+
+If you have a backup that is recent enough, use that: only its checksums say for certain that all is as it was.
+
+## Which damage it is
+
+| The error | What it is | What helps |
+|---|---|---|
+| `... does not match stored checksum ...` and `This block holds metadata` | A block of the *metadata*, which says what tables there are and where their rows are | This page, if a crash did it |
+| `... does not match stored checksum ...` without that | A block of rows | A backup. The other tables and columns can still be read |
+| `block ... is past the end of the file` with a number of 19 digits | Rows that a `CHECKPOINT` of 0.1.0 to 0.1.3 lost | [Rescue a damaged table](file.md#rescue-a-damaged-table) |
+
+The first kind is what releases up to 0.2.0 could leave when the process was killed, or the power went, in the
+middle of a [checkpoint](file.md#the-write-ahead-log-and-checkpoints). Such a checkpoint wrote new metadata to the
+unused parts of a block, and the crash left the block partly written. What the last finished checkpoint needs of the
+block is all still there, and the log has everything since. Only the checksum, which is of the whole block, is wrong.
+Later releases keep a copy of a block while they write over it, and open such a file on their own.
+
+A failing disk or another program that wrote to the file can give the same error, and then the metadata itself may be
+wrong. Most such damage gives an error below too, but some can't be told: a name, a number of rows or a value can then be
+another one. That is why this has to be asked for, and why the [last step](#check-the-result) matters.
+
+## Open it
+
+Start the shell without a file, and attach the damaged one with `IGNORE_METADATA_CHECKSUMS`:
+
+```bash
+pintaildb
+```
+
+```sql,no-run
+ATTACH 'shop.db' AS old (READ_ONLY, IGNORE_METADATA_CHECKSUMS);
+```
+
+```text,no-check
+┌───────────────┬──────────┬─────────────┬──────────────┬───────────────────┬──────────────────────┬───────────┬────────────────────┐
+│ database_name │ block_id │ file_offset │ parts_in_use │  stored_checksum  │  computed_checksum   │ log_bytes │ log_bytes_left_out │
+│    varchar    │  int64   │    int64    │    int64     │      uint64       │        uint64        │   int64   │       int64        │
+├───────────────┼──────────┼─────────────┼──────────────┼───────────────────┼──────────────────────┼───────────┼────────────────────┤
+│ old           │        0 │       12288 │            4 │ 18224259855313648 │ 11128615889777974250 │       636 │                  0 │
+└───────────────┴──────────┴─────────────┴──────────────┴───────────────────┴──────────────────────┴───────────┴────────────────────┘
+```
+
+In Python:
+
+```python
+import pintaildb
+
+con = pintaildb.connect()
+print(con.execute(
+    "ATTACH 'shop.db' AS old (READ_ONLY, IGNORE_METADATA_CHECKSUMS)"
+).fetchall())
+```
+
+The option needs `READ_ONLY`, and the damaged file is not changed. It is only for this `ATTACH`; no setting turns it on.
+The result has a row for each block whose checksum it ignored, and is empty if all of them were right. A warning for each
+goes to the log as well.
+
+- `block_id` and `file_offset` say which block it is, and `parts_in_use` how many of its 64 parts the last checkpoint
+  uses. Only those are read.
+- `log_bytes` is the size of the write-ahead log that was read, and `log_bytes_left_out` how much at its end is not a
+  whole commit. After a crash that is the commit that was being written, which was never confirmed.
+- **If `log_bytes` is `NULL`, there was no log beside the file.** If you expected one, look for it before you go on: the
+  database is then as of its last checkpoint.
+
+All that the metadata says is read right away, and the `ATTACH` fails if it makes no sense. The checksums of the blocks
+with rows are checked as always. A damaged log is an error too, never fewer commits without a word.
+
+If rows are damaged as well (`block ... is past the end of the file`), add `SKIP_DAMAGED_ROWS`. The result is then the
+list of the rows left out, and the blocks are in the log.
+
+An encrypted database can't be opened this way: a block that was written over in part can't be decrypted.
+
+## Copy everything into a new file
+
+```sql,no-run
+ATTACH 'shop-new.db' AS new;
+COPY FROM DATABASE old TO new;
+```
+
+This copies the schemas, tables with their rows and constraints, indexes, views, macros, sequences and types. What
+`COMMENT ON` said is not copied; write it again if you need it.
+
+If the copy stops with an error at one table, copy the others one by one, with `CREATE TABLE new.orders AS FROM
+old.orders`.
+
+## Check the result
+
+Compare the number of rows of each table:
+
+```sql,no-run
+SELECT table_name, estimated_size, database_name
+FROM pintaildb_tables()
+WHERE database_name IN ('old', 'new')
+ORDER BY ALL;
+```
+
+and the rows themselves, which gives 0 twice if a table is the same in both:
+
+```sql,no-run
+SELECT count(*) FROM (FROM old.orders EXCEPT ALL FROM new.orders);
+SELECT count(*) FROM (FROM new.orders EXCEPT ALL FROM old.orders);
+```
+
+That says that the copy is right, not that the damaged file was. So look at the data too: the newest rows, totals that
+you know, what your last changes were. After a crash during a checkpoint all of it should be there. If something is
+wrong or the disk may be failing, trust a backup more.
+
+Then use the new file in place of the old one, and **keep the damaged file with its log** until you are sure that nothing
+is missing.

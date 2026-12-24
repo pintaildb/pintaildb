@@ -85,6 +85,7 @@
 # Storage and performance
 
 - [The database file](storage/file.md)
+- [A database file that doesn't open](storage/damaged.md)
 - [Compression](storage/compression.md)
 - [Performance tips](storage/performance.md)
 

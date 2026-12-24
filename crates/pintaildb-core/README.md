@@ -405,6 +405,7 @@ Every source file, by module.
 | `storage/statistics.rs` | `read_statistics`, `BaseStatistics`, `StringBounds`: reads segment and column statistics from the file. |
 | `storage/table_data.rs` | `DiskTable`: turns a stored table's row groups into chunks. |
 | `storage/temporary_memory_manager.rs` | `TemporaryMemoryManager`, `TemporaryMemoryState`: divides `memory_limit` among operators that can spill. |
+| `storage/unverified.rs` | `Unverified`, `check`: what `ATTACH ... (READ_ONLY, IGNORE_METADATA_CHECKSUMS)` read although its checksum was wrong, and the checks that stand in for it. |
 | `storage/wal.rs` | `ReplayedLog`: reads the write-ahead log and applies committed changes. |
 | `storage/writer.rs` | Writes checkpoints: `CheckpointOptions`, `write_ahead`, `encode_ahead`, catalog and table data into free blocks, then a new header. |
 | `storage/serialization/mod.rs` | Reads the serialized objects of the file format: parsed expressions, query nodes, table references, constraints and `CreateInfo`. |
