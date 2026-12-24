@@ -51,6 +51,8 @@ pub struct GroupRanges {
     /// whether they are small enough for a perfect hash aggregate (`perfect_ht_threshold`); a larger range, of one
     /// group column, is for a hash aggregate whose threads may find that its values are most of the range
     pub perfect: bool,
+    /// the most rows the aggregate can get, if that is known
+    pub most_rows: Option<u64>,
 }
 
 /// The most bits of the range of a group column that a hash aggregate may keep a state for every value of.
@@ -58,10 +60,14 @@ const DENSE_GROUP_BITS: u64 = 22;
 
 impl GroupRanges {
     /// The ranges `groups`, when they are of use: with at most `perfect_ht_threshold` bits, or of one column.
-    pub fn new(groups: Vec<PerfectHashGroup>, perfect_ht_threshold: u64) -> Option<Self> {
+    pub fn new(groups: Vec<PerfectHashGroup>, perfect_ht_threshold: u64, most_rows: Option<u64>) -> Option<Self> {
         let bits: u64 = groups.iter().map(|group| u64::from(group.bits)).sum();
         let perfect = bits <= perfect_ht_threshold;
-        (perfect || (groups.len() == 1 && bits <= DENSE_GROUP_BITS)).then_some(Self { groups, perfect })
+        (perfect || (groups.len() == 1 && bits <= DENSE_GROUP_BITS)).then_some(Self {
+            groups,
+            perfect,
+            most_rows,
+        })
     }
 }
 

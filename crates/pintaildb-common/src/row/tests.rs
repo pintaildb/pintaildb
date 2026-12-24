@@ -268,7 +268,9 @@ fn many_rows_span_blocks() {
     let types = [LogicalType::BIGINT, LogicalType::VARCHAR];
     let layout = TupleDataLayout::new(types.to_vec(), vec![], RowValidity::CanHaveNull);
     let mut rows = TupleDataCollection::new(layout).unwrap();
-    for b in 0..20 {
+    // a block holds 10,485 of these rows: the 12,288 that Miri appends fill one and go on in a second
+    let chunks = if cfg!(miri) { 6 } else { 20 };
+    for b in 0..chunks {
         let mut chunk = DataChunk::with_capacity(&types, 2048);
         for i in 0..2048i64 {
             let v = b * 2048 + i;
@@ -281,7 +283,7 @@ fn many_rows_span_blocks() {
         }
         rows.append(&chunk);
     }
-    assert_eq!(rows.len(), 40_960);
+    assert_eq!(rows.len(), chunks as usize * 2048);
     let mut seen = 0i64;
     for chunk in rows.scan() {
         for r in 0..chunk.len() {
@@ -289,7 +291,7 @@ fn many_rows_span_blocks() {
             seen += 1;
         }
     }
-    assert_eq!(seen, 40_960);
+    assert_eq!(seen, chunks * 2048);
     let mut sliced = rows.scan().next().unwrap();
     sliced.slice(&SelectionVector::from_vec(vec![5]), 1);
     assert_eq!(sliced.get_value(1, 0), Value::varchar("value number 5 with padding"));
@@ -297,9 +299,12 @@ fn many_rows_span_blocks() {
     assert!(rows.is_empty());
 }
 
+/// The rows of a case of `random_rows_round_trip`: under Miri fewer, but still past the 64 of a word of validity.
+const RANDOM_ROWS: usize = if cfg!(miri) { 100 } else { 500 };
+
 proptest! {
     #[test]
-    fn random_rows_round_trip(values in prop::collection::vec((prop::option::of(any::<i64>()), prop::option::of("[a-z]{0,30}")), 1..500)) {
+    fn random_rows_round_trip(values in prop::collection::vec((prop::option::of(any::<i64>()), prop::option::of("[a-z]{0,30}")), 1..RANDOM_ROWS)) {
         let types = [LogicalType::BIGINT, LogicalType::VARCHAR];
         let mut chunk = DataChunk::with_capacity(&types, values.len());
         for (i, s) in &values {

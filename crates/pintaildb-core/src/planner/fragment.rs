@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 /// What a fragment starts with, and the version of its layout: a reader refuses any other.
 const MAGIC: &[u8; 4] = b"PTLF";
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 
 /// The start of the message of an error for what a fragment cannot hold.
 pub const UNSUPPORTED: &str = "fragment serialization does not support";
@@ -992,4 +992,22 @@ pub fn tables(plan: &LogicalOperator) -> Vec<Arc<TableCatalogEntry>> {
         stack.extend(&op.children);
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fragment that a build with another layout wrote is refused with both versions, and not read.
+    #[test]
+    fn fragments_of_other_versions_are_refused() {
+        for version in [VERSION - 1, VERSION + 1] {
+            let mut bytes = MAGIC.to_vec();
+            bytes.extend_from_slice(&version.to_le_bytes());
+            bytes.extend_from_slice(&[0; 64]);
+            let error = read_fragment(&bytes, Arc::new(|_, _, _| panic!("it asks for a table"))).unwrap_err();
+            let expected = format!("a plan fragment of version {version}, where this build reads {VERSION}");
+            assert_eq!(error.message, expected);
+        }
+    }
 }

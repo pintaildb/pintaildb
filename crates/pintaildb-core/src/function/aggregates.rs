@@ -7,6 +7,7 @@
 //! `finalize` turns the states into a result column.
 
 use super::cast::{int_to_double, uhuge_to_double};
+use super::exact_sum::ExactSum;
 use super::holistic::{Holistic, finish};
 use super::holistic_states::{Dev, is_deviation};
 use super::kept::{CountedValues, Joined, KeptColumn, KeptQuantile, QuantileArguments};
@@ -443,7 +444,7 @@ pub enum AggregateState {
         count: u64,
     },
     Double {
-        sum: f64,
+        sum: Box<ExactSum>,
         count: u64,
     },
     /// the sort key of the current minimum or maximum, and its value; behind a pointer, like the
@@ -1873,7 +1874,7 @@ pub enum UncountedValues<'a> {
 /// The state of a `sum` or `avg` of doubles in a [`StateList`]: an [`AggregateState::Double`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DoubleSum {
-    pub sum: f64,
+    pub sum: ExactSum,
     pub count: u64,
 }
 
@@ -1956,21 +1957,21 @@ impl ListedState for IntegerSum<i64> {
 impl ListedState for DoubleSum {
     fn state(self) -> AggregateState {
         AggregateState::Double {
-            sum: self.sum,
+            sum: Box::new(self.sum),
             count: self.count,
         }
     }
     fn of_state(state: &AggregateState) -> Option<Self> {
         match state {
             AggregateState::Double { sum, count } => Some(Self {
-                sum: *sum,
+                sum: **sum,
                 count: *count,
             }),
             _ => None,
         }
     }
     fn combine(&mut self, other: Self) -> Result<()> {
-        self.sum += other.sum;
+        self.sum.combine(&other.sum);
         self.count = self.count.checked_add(other.count).ok_or_else(combine_overflow)?;
         Ok(())
     }
@@ -2770,7 +2771,10 @@ impl AggregateKind {
             SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal => {
                 AggregateState::Integer { sum: 0, count: 0 }
             }
-            SumDouble | AvgDouble => AggregateState::Double { sum: 0.0, count: 0 },
+            SumDouble | AvgDouble => AggregateState::Double {
+                sum: Box::default(),
+                count: 0,
+            },
             Min | Max => AggregateState::Extreme(None),
             First | Last | AnyValue | SumBignum => AggregateState::Value(None),
             List => AggregateState::List(None),
@@ -2864,11 +2868,11 @@ fn state_to_value_of(
         }
         S::Double { sum, count } if is_avg(kind) => Value::struct_value(vec![
             ("count".into(), Value::ubigint(*count)),
-            ("value".into(), Value::double(*sum)),
+            ("value".into(), Value::double(sum.value())),
         ]),
         S::Integer { count: 0, .. } | S::Double { count: 0, .. } => Value::null(layout.clone()),
         S::Integer { sum, .. } => integer_of(*sum, layout)?,
-        S::Double { sum, .. } => Value::double(*sum),
+        S::Double { sum, .. } => Value::double(sum.value()),
         S::Extreme(Some(extreme)) => extreme.1.clone(),
         // any_value skips NULLs, so its state is still unset after one
         S::Value(Some(value)) if value.is_null() && kind == AggregateKind::AnyValue => Value::null(layout.clone()),
@@ -2932,7 +2936,7 @@ impl ReadState for AggregateState {
                 count: *count,
             },
             Self::Double { sum, count } => StateNumbers::Double {
-                sum: *sum,
+                sum: sum.value(),
                 count: *count,
             },
             state => deviation(state).map_or(StateNumbers::Other, StateNumbers::Deviation),
@@ -2952,7 +2956,7 @@ impl<S: Copy + Into<i128>> ReadState for IntegerSum<S> {
 impl ReadState for DoubleSum {
     fn numbers(&self) -> StateNumbers {
         StateNumbers::Double {
-            sum: self.sum,
+            sum: self.sum.value(),
             count: self.count,
         }
     }
@@ -3041,7 +3045,7 @@ fn export_states_typed(kind: AggregateKind, states: &[AggregateState], column: &
             }
             (AvgDouble, [counts, values]) => {
                 Ok(write_states_typed::<f64>(states, values, |state| match state {
-                    S::Double { sum, .. } => Some(Ok(Some(*sum))),
+                    S::Double { sum, .. } => Some(Ok(Some(sum.value()))),
                     _ => None,
                 })? && write_states_typed::<u64>(states, counts, |state| match state {
                     S::Double { count, .. } => Some(Ok(Some(*count))),
@@ -3081,7 +3085,7 @@ fn export_states_typed(kind: AggregateKind, states: &[AggregateState], column: &
         }
         (SumDouble, PhysicalType::Double) => write_states_typed::<f64>(states, column, |state| match state {
             S::Double { count: 0, .. } => Some(Ok(None)),
-            S::Double { sum, .. } => Some(Ok(Some(*sum))),
+            S::Double { sum, .. } => Some(Ok(Some(sum.value()))),
             _ => None,
         }),
         _ => Ok(false),
@@ -3293,7 +3297,12 @@ fn import_structs_typed(
         }
         (AvgDouble, [counts, sums], [PhysicalType::UInt64, PhysicalType::Double]) => {
             let states = field::<f64>(sums, count).into_iter().zip(field::<u64>(counts, count));
-            states.map(|(sum, count)| S::Double { sum, count }).collect()
+            states
+                .map(|(sum, count)| S::Double {
+                    sum: Box::new(ExactSum::of(sum)),
+                    count,
+                })
+                .collect()
         }
         (Holistic(_), [counts, means, squares], [PhysicalType::UInt64, PhysicalType::Double, PhysicalType::Double]) => {
             let counts = field::<u64>(counts, count).into_iter();
@@ -3373,7 +3382,7 @@ fn import_states_typed(
             let data = unified.data::<f64>();
             read(
                 &|at| S::Double {
-                    sum: data[at],
+                    sum: Box::new(ExactSum::of(data[at])),
                     count: 1,
                 },
                 kind.initial_state(),
@@ -3443,7 +3452,7 @@ fn value_to_state_of(kind: AggregateKind, value: &Value, layout: &LogicalType) -
                 S::Double { sum, count } => {
                     *count = seen;
                     if !total.is_null() {
-                        *sum = double(total)?;
+                        **sum = ExactSum::of(double(total)?);
                     }
                 }
                 _ => unreachable!("an average state"),
@@ -3454,7 +3463,7 @@ fn value_to_state_of(kind: AggregateKind, value: &Value, layout: &LogicalType) -
             *count = 1;
         }
         (S::Double { sum, count }, _) => {
-            *sum = double(value)?;
+            **sum = ExactSum::of(double(value)?);
             *count = 1;
         }
         (S::Extreme(current), _) => {
@@ -3480,7 +3489,7 @@ fn encode_state(state: &AggregateState) -> Result<Vec<u8>> {
     let (tag, first, second) = match state {
         AggregateState::Count(n) => (0, Value::bigint(*n), Value::sql_null()),
         AggregateState::Integer { sum, count } => (1, Value::hugeint(*sum), Value::ubigint(*count)),
-        AggregateState::Double { sum, count } => (2, Value::double(*sum), Value::ubigint(*count)),
+        AggregateState::Double { sum, count } => (2, Value::double(sum.value()), Value::ubigint(*count)),
         AggregateState::Extreme(Some(extreme)) => (3, Value::blob(extreme.0.clone()), extreme.1.clone()),
         AggregateState::Extreme(None) => (4, Value::sql_null(), Value::sql_null()),
         AggregateState::Value(Some(value)) => (5, Value::clone(value), Value::sql_null()),
@@ -3547,7 +3556,7 @@ fn decode_state(bytes: &[u8]) -> Result<AggregateState> {
         },
         Some(2) => AggregateState::Double {
             sum: match first.data() {
-                ValueData::Double(sum) => *sum,
+                ValueData::Double(sum) => Box::new(ExactSum::of(*sum)),
                 _ => return Err(state_failure()),
             },
             count: count(),
@@ -3579,10 +3588,13 @@ pub fn combine_states(kind: AggregateKind, left: AggregateState, right: Aggregat
             sum: a.checked_add(b).ok_or_else(overflow)?,
             count: x.checked_add(y).ok_or_else(overflow)?,
         },
-        (S::Double { sum: a, count: x }, S::Double { sum: b, count: y }) => S::Double {
-            sum: a + b,
-            count: x.checked_add(y).ok_or_else(overflow)?,
-        },
+        (S::Double { sum: mut a, count: x }, S::Double { sum: b, count: y }) => {
+            a.combine(&b);
+            S::Double {
+                sum: a,
+                count: x.checked_add(y).ok_or_else(overflow)?,
+            }
+        }
         (S::Extreme(None), other) | (other, S::Extreme(None)) => other,
         (S::Extreme(Some(a)), S::Extreme(Some(b))) => {
             let keep_left = if kind == AggregateKind::Min {
@@ -5074,12 +5086,12 @@ impl<S: SumValue> IntegerSlots for [IntegerSum<S>] {
 /// Where the double sums of groups are: in [`AggregateState::Double`]s, or as they are.
 trait DoubleSlots {
     /// The sum and count of `group`; `None` for a state that is not of a sum.
-    fn slot(&mut self, group: usize) -> Option<(&mut f64, &mut u64)>;
+    fn slot(&mut self, group: usize) -> Option<(&mut ExactSum, &mut u64)>;
 }
 
 impl DoubleSlots for [AggregateState] {
     #[inline]
-    fn slot(&mut self, group: usize) -> Option<(&mut f64, &mut u64)> {
+    fn slot(&mut self, group: usize) -> Option<(&mut ExactSum, &mut u64)> {
         match &mut self[group] {
             AggregateState::Double { sum, count } => Some((sum, count)),
             _ => None,
@@ -5089,7 +5101,7 @@ impl DoubleSlots for [AggregateState] {
 
 impl DoubleSlots for [DoubleSum] {
     #[inline]
-    fn slot(&mut self, group: usize) -> Option<(&mut f64, &mut u64)> {
+    fn slot(&mut self, group: usize) -> Option<(&mut ExactSum, &mut u64)> {
         let state = &mut self[group];
         Some((&mut state.sum, &mut state.count))
     }
@@ -5108,7 +5120,7 @@ fn add_doubles<R: GroupedRows + ?Sized, S: DoubleSlots + ?Sized>(
     if matches!(u.sel, SelectionVector::Identity) && u.validity.count_valid(count) == count {
         for (row, group) in rows.pairs() {
             if let Some((sum, seen)) = states.slot(group) {
-                *sum += data[row];
+                sum.add(data[row]);
                 *seen += 1;
             }
         }
@@ -5119,7 +5131,7 @@ fn add_doubles<R: GroupedRows + ?Sized, S: DoubleSlots + ?Sized>(
         if u.validity.is_valid(index)
             && let Some((sum, seen)) = states.slot(group)
         {
-            *sum += data[index];
+            sum.add(data[index]);
             *seen += 1;
         }
     }
@@ -5953,8 +5965,9 @@ impl SpilledStates {
                 return Ok((out, None));
             }
             S::Double { sum, count } => {
+                // (whole, not as the double it comes to, which would depend on what was written when)
                 out.push(10);
-                out.extend_from_slice(&sum.to_le_bytes());
+                out.extend(sum.to_words().iter().flat_map(|word| word.to_le_bytes()));
                 out.extend_from_slice(&count.to_le_bytes());
                 return Ok((out, None));
             }
@@ -6057,9 +6070,11 @@ impl SpilledStates {
                 }
             }
             10 => {
-                let (sum, count) = bytes.split_first_chunk::<8>().ok_or_else(state_failure)?;
+                let (sum, count) = bytes.split_first_chunk::<32>().ok_or_else(state_failure)?;
+                let (words, _) = sum.as_chunks::<8>();
+                let words = [0, 1, 2, 3].map(|word| u64::from_le_bytes(words[word]));
                 S::Double {
-                    sum: f64::from_le_bytes(*sum),
+                    sum: Box::new(ExactSum::from_words(words)),
                     count: u64::from_le_bytes(count.try_into().map_err(|_| state_failure())?),
                 }
             }
@@ -6214,7 +6229,7 @@ impl AggregateFunction {
             (StateList::DoubleSums(sums), SumDouble | AvgDouble) => {
                 let sums = sums.as_mut_slice();
                 for (&group, &value) in groups.iter().zip(&u.data::<f64>()[..count]) {
-                    sums[group].sum += value;
+                    sums[group].sum.add(value);
                 }
             }
             _ => return Ok(false),
@@ -6586,7 +6601,7 @@ impl AggregateFunction {
                 if input.physical_type() == PhysicalType::Double =>
             {
                 if valid {
-                    *sum += input.data::<f64>()[index];
+                    sum.add(input.data::<f64>()[index]);
                     *count += 1;
                 }
             }
@@ -6717,26 +6732,20 @@ impl AggregateFunction {
                     _ => Ok(false),
                 }
             }
-            // added one row after the other into the sum, in the order of the rows, as row by row: the same DOUBLE
             (SumDouble | AvgDouble, Some(input), AggregateState::Double { sum, count: seen })
                 if input.physical_type() == PhysicalType::Double =>
             {
                 let u = input.to_unified(count);
                 let data = u.data::<f64>();
                 if matches!(u.sel, SelectionVector::Identity) && u.validity.count_valid(count) == count {
-                    for &value in &data[..count] {
-                        *sum += value;
-                    }
+                    sum.add_all(&data[..count]);
                     *seen += count as u64;
                     return Ok(true);
                 }
-                for row in 0..count {
+                *seen += sum.add_some((0..count).map(|row| {
                     let index = u.sel.get(row);
-                    if u.validity.is_valid(index) {
-                        *sum += data[index];
-                        *seen += 1;
-                    }
-                }
+                    u.validity.is_valid(index).then(|| data[index])
+                }));
                 Ok(true)
             }
             _ => Ok(false),
@@ -7557,8 +7566,8 @@ impl AggregateFunction {
                 let divisor = *count as f64 * uhuge_to_double(10u128.pow(scale as u32));
                 Value::double(int_to_double(*sum) / divisor)
             }
-            (SumDouble, AggregateState::Double { sum, .. }) => Value::double(*sum),
-            (AvgDouble, AggregateState::Double { sum, count }) => Value::double(*sum / *count as f64),
+            (SumDouble, AggregateState::Double { sum, .. }) => Value::double(sum.value()),
+            (AvgDouble, AggregateState::Double { sum, count }) => Value::double(sum.value() / *count as f64),
             (_, AggregateState::Extreme(Some(extreme))) => extreme.1.clone(),
             (_, AggregateState::Value(Some(value))) => Value::clone(value),
             (_, AggregateState::Extreme(None) | AggregateState::Value(None)) => null(),
@@ -7983,7 +7992,7 @@ mod tests {
             .collect();
         let double: Vec<DoubleSum> = (0..groups)
             .map(|group| DoubleSum {
-                sum: sum(group) as f64 / 3.0,
+                sum: ExactSum::of(sum(group) as f64 / 3.0),
                 count: count(group),
             })
             .collect();
@@ -8060,7 +8069,7 @@ mod tests {
         };
         let doubles = |n: u64| {
             (0..n).map(|i| DoubleSum {
-                sum: i as f64,
+                sum: ExactSum::of(i as f64),
                 count: i,
             })
         };

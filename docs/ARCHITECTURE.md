@@ -369,8 +369,8 @@ predicate check each pair of a key's rows, where C++ hashes on the comparison. T
 Threads for aggregates and joins, and spilling for sorts, aggregates and hash joins. A pipeline runs on the `threads` setting's threads,
 all of the machine's by default, when it has all of these:
 
-- a source of morsels: a table of at least 2 row groups, so that small tables stay in order and their floating
-  point sums the same on each run. In memory a morsel is a chunk; a table still in its file has a morsel per row
+- a source of morsels: a table of at least 2 row groups, so that small tables stay in order. Sums of
+  floating point values are the same on each run in any order (`function/exact_sum.rs`). In memory a morsel is a chunk; a table still in its file has a morsel per row
   group (`parallel_chunks` gives its chunks), when the groups of the file are full but for the last;
 - operators that any thread can run in any order: filters, projections, column selections, and the probe of a hash or
   blockwise nested loop join (`PhysicalJoin`). Once its build side is finished it does not change, apart from the flags

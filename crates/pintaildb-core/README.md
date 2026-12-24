@@ -218,6 +218,7 @@ Every source file, by module.
 | `function/cast_rules.rs` | `implicit_cast`: the cost of implicit casts between types, and registered casts. |
 | `function/combine_types.rs` | `try_max_logical_type`, `force_max_logical_type`, `normalize_type`: the common type of two types for comparisons, CASE, set operations and VALUES. |
 | `function/dates.rs` | Date and time functions: `bind_date_function`, `date_functions`, `date_part` and friends. |
+| `function/exact_sum.rs` | `ExactSum`: a sum of DOUBLEs that does not depend on their order or on how they are split, for `sum` and `avg`. |
 | `function/extras.rs` | Scalar functions bound by name whose argument types decide their result: `is_extra_function`, `bind_function`. |
 | `function/generic.rs` | Generic helpers such as `unnest` and type-inspection functions: `bind_generic_function`, `bind_unnest`. |
 | `function/geojson_copy.rs` | `FeatureLayout`, `feature`: rows as GeoJSON Features for `COPY ... (FORMAT GEOJSON)`. |
