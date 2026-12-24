@@ -11085,6 +11085,27 @@ impl InsertBatches {
     }
 }
 
+/// The rows of the morsel a thread sinks, for [`InsertBatches`]: what cannot be shared with the table is copied here, on
+/// the thread, as the table takes rows from one thread at a time.
+#[derive(Default)]
+struct MorselRows(Vec<ColumnDataCollection>);
+
+impl MorselRows {
+    fn push(&mut self, chunk: &DataChunk) {
+        let types = chunk.types();
+        // an untyped NULL column can make the types of a chunk others than those before
+        if self.0.last().is_none_or(|rows| rows.types() != types) {
+            self.0.push(ColumnDataCollection::new(types));
+        }
+        self.0.last_mut().expect("just ensured").append_dense(chunk);
+    }
+
+    fn take(&mut self) -> Vec<DataChunk> {
+        let rows = std::mem::take(&mut self.0);
+        rows.iter().flat_map(|rows| rows.chunks().cloned()).collect()
+    }
+}
+
 /// The next morsel to append, and the morsels by their index.
 type Waiting = (usize, std::collections::BTreeMap<usize, Vec<DataChunk>>);
 
@@ -11197,20 +11218,19 @@ impl PhysicalOperator for PhysicalInsert {
         threads
     }
     fn local_sink_state(&self) -> LocalSinkState {
-        Box::new(Vec::<DataChunk>::new())
+        Box::new(MorselRows::default())
     }
     fn sink_local(&self, local: &mut LocalSinkState, _batch: usize, chunk: &DataChunk) -> Result<()> {
-        let local: &mut Vec<DataChunk> = local.downcast_mut().expect("insert local state");
+        let local: &mut MorselRows = local.downcast_mut().expect("insert local state");
         if !self.batches.append_alone(&self.table, || self.append(chunk, false))? {
-            local.push(chunk.clone());
+            local.push(chunk);
         }
         Ok(())
     }
     fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
-        let local: &mut Vec<DataChunk> = local.downcast_mut().expect("insert local state");
-        self.batches.save(&self.table, batch, std::mem::take(local), &|chunk| {
-            self.append(chunk, false)
-        })
+        let local: &mut MorselRows = local.downcast_mut().expect("insert local state");
+        self.batches
+            .save(&self.table, batch, local.take(), &|chunk| self.append(chunk, false))
     }
     fn combine_local(&self, _local: LocalSinkState) -> Result<()> {
         // it has read all, and others may still have row groups to encode
@@ -11467,7 +11487,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
     fn local_sink_state(&self) -> LocalSinkState {
         if self.in_file() {
             self.ordered.lock().active += 1;
-            return Box::new(Vec::<DataChunk>::new());
+            return Box::new(MorselRows::default());
         }
         let mut ordered = self.ordered.lock();
         if ordered.active == 0 {
@@ -11485,10 +11505,10 @@ impl PhysicalOperator for PhysicalCreateTableAs {
         Box::new(CreateTableLocal::None)
     }
     fn sink_local(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
-        if let Some(chunks) = local.downcast_mut::<Vec<DataChunk>>() {
+        if let Some(rows) = local.downcast_mut::<MorselRows>() {
             let unlisted = self.unlisted();
             if !self.batches.append_alone(unlisted, || self.append_unlisted(chunk))? {
-                chunks.push(chunk.clone());
+                rows.push(&self.typed_chunk(chunk));
             }
             return Ok(());
         }
@@ -11510,8 +11530,8 @@ impl PhysicalOperator for PhysicalCreateTableAs {
         check_buffered_rows(rows.types(), total + self.data.lock().len())
     }
     fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
-        if let Some(chunks) = local.downcast_mut::<Vec<DataChunk>>() {
-            let rows = std::mem::take(chunks);
+        if let Some(rows) = local.downcast_mut::<MorselRows>() {
+            let rows = rows.take();
             return self
                 .batches
                 .save(self.unlisted(), batch, rows, &|chunk| self.append_unlisted(chunk));
@@ -11523,7 +11543,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
         Ok(())
     }
     fn combine_local(&self, mut local: LocalSinkState) -> Result<()> {
-        if local.is::<Vec<DataChunk>>() {
+        if local.is::<MorselRows>() {
             // it has read all, and others may still have row groups to encode
             self.unlisted().wait_for_room(0)?;
             let mut ordered = self.ordered.lock();

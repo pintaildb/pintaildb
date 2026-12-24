@@ -63,6 +63,8 @@
   their rows on all threads, not one, without GROUP BY or when the groups have a small known range. Of `-0.0` and `0.0`,
   which are equal, a quantile now always takes `-0.0` first
   ([#63](https://github.com/pintaildb/pintaildb/pull/63)).
+- `CREATE TABLE AS` and `COPY` of a Parquet file on eight threads take another fifth less time: each thread copies the rows it
+  reads ([#62](https://github.com/pintaildb/pintaildb/pull/62)).
 
 ## 0.2.1
 
