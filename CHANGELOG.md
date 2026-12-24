@@ -6,7 +6,7 @@
 
 - **Remote files:** a scan of Parquet files in S3 or on a web server no longer reads only a few row groups ahead for all of its time
   because a few answers were slow. It now makes sure that the line is full, and tries to read further ahead again later
-  ([#0](https://github.com/pintaildb/pintaildb/pull/0)).
+  ([#56](https://github.com/pintaildb/pintaildb/pull/56)).
 
 ## 0.2.1
 
