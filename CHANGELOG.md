@@ -59,6 +59,8 @@
 - Filters with several parts joined by AND are faster on tables in memory, above all when their parts compare columns of numbers with
   constants, such as `a < 500 AND b >= 10`
   ([#67](https://github.com/pintaildb/pintaildb/pull/67)).
+- Filters with ranges on several columns of whole numbers or dates are faster on a table in a database file when most rows
+  pass, as in `WHERE a < 990 AND b < 990`.
 
 ## 0.2.1
 
