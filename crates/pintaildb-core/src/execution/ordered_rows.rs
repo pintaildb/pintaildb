@@ -218,7 +218,14 @@ impl OrderedRows {
             return Ok(());
         }
         let partitions = self.partitions.clone().expect("only rows with partitions spill");
-        let spill = RowSpill::new(&self.types, partitions, self.memory.tag(), current().forces_spill());
+        let memory = current();
+        let spill = RowSpill::new(
+            &self.types,
+            partitions,
+            self.memory.tag(),
+            memory.limit(),
+            memory.forces_spill(),
+        );
         let spill = Arc::clone(self.spill.lock().insert(Arc::new(spill)));
         let mut chunks = std::mem::take(&mut gathered.chunks);
         chunks.extend(gathered.tail.chunks().cloned());
@@ -259,7 +266,7 @@ impl OrderedRows {
         }
         local.unwritten += estimated_bytes(chunk);
         let rows: usize = local.batches.iter().map(|batch| batch.rows.len()).sum();
-        let enough = local.unwritten >= 4 * step_ahead(current().limit()) || rows >= WRITTEN_ROWS;
+        let enough = local.unwritten >= unwritten_at_most() || rows >= WRITTEN_ROWS;
         // what it had in memory when the operator began to spill goes at once
         if enough || local.reserved > 0 {
             self.write(local)?;
@@ -387,6 +394,12 @@ impl OrderedRows {
     }
 }
 
+/// The bytes of rows that a thread gathers before it writes them: all threads together a small part of the limit.
+fn unwritten_at_most() -> usize {
+    let memory = current();
+    (memory.limit() / 16 / memory.threads().max(1)).clamp(1 << 18, 1 << 22)
+}
+
 /// The chunks of `batches` with the place of the first row of each.
 fn placed(batches: Vec<Batch>) -> impl Iterator<Item = (u128, DataChunk)> {
     batches.into_iter().flat_map(|Batch { mut place, rows }| {
@@ -511,7 +524,7 @@ mod tests {
                 next += 500;
             }
             let files = rows.finish().unwrap().expect("there is no room for the rows");
-            assert!(files.len() > 100);
+            assert_eq!(files.len(), 16, "the fewest, with so small a limit");
             assert_eq!(files.iter().map(SpilledRows::len).sum::<usize>(), next);
             let mut found = std::collections::HashSet::new();
             for (at, file) in files.into_iter().enumerate() {

@@ -287,3 +287,44 @@ fn encrypted_files_give_the_rows_back() {
         assert!(answer == expected, "encrypted {encrypted}");
     }
 }
+
+/// Partitions that each fit, but not together, and are too large for a thread's share: they are not all worked on at once.
+#[test]
+fn large_partitions_take_turns() {
+    let spilling = Spilling::new("turns");
+    let mut connection = spilling.connect();
+    let mut other = spilling.connect();
+    let window = "SELECT i, row_number() OVER (PARTITION BY i % 10 ORDER BY i DESC) AS r FROM range(3000000) t(i)";
+    let sum = format!("SELECT count(*), sum(r * (i % 1000)), min(r), max(r) FROM ({window})");
+    let expected = rows(&mut connection, &sum);
+    // half of the limit has room for two or three of the ten, each with 300,000 rows
+    connection.query("SET memory_limit = '100MB'").unwrap();
+    for threads in [1, 8] {
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        assert_eq!(rows(&mut connection, &sum), expected, "{threads} threads");
+        let mut orders = Vec::new();
+        for _ in 0..2 {
+            let (mut most, mut calls, mut order) = (0, 0, Vec::new());
+            connection
+                .query_stream(window, |item| {
+                    let StreamItem::Chunk(chunk) = item else {
+                        return Ok(());
+                    };
+                    calls += 1;
+                    if calls % 20 == 1 {
+                        most = most.max(held(&mut other).0);
+                    }
+                    order.push(format!("{:?}", chunk.column(0).get_value(0)));
+                    Ok(())
+                })
+                .unwrap();
+            assert!(
+                (1..60_000_000).contains(&most),
+                "{threads} threads: {most} bytes in memory"
+            );
+            orders.push(order);
+        }
+        assert!(orders[0] == orders[1], "{threads} threads: the order of the rows");
+        assert_eq!((held(&mut other), spilling.files()), ((0, 0), 0), "{threads} threads");
+    }
+}

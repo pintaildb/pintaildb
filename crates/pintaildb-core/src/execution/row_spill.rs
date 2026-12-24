@@ -13,9 +13,13 @@ use pintaildb_common::vector::{ChunkRows, DataChunk, Vector};
 use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// How many files the rows go to, and how many when spilling is forced, as tests do with few rows.
+/// How many files the rows go to: the most, and the fewest, with a small limit and when spilling is forced, as tests do
+/// with few rows.
 const PARTS: usize = 256;
-const FORCED_PARTS: usize = 16;
+const FEWEST_PARTS: usize = 16;
+
+/// What is left of the limit for the vector of rows that each file gathers before they are written: one in so many.
+const GATHERED_SHARE: usize = 8;
 
 /// How many files those of one file go to where it is too large, and how often that is done.
 const SPLIT_PARTS: usize = 16;
@@ -43,11 +47,19 @@ struct PartSize {
 }
 
 impl RowSpill {
-    /// For rows of `types`, by the values of `partitions`, which are the same each time they are computed.
-    pub fn new(types: &[LogicalType], partitions: Vec<BoundExpr>, tag: MemoryTag, forced: bool) -> Self {
+    /// For rows of `types`, by the values of `partitions`, which are the same each time they are computed, within a memory
+    /// `limit`.
+    pub fn new(types: &[LogicalType], partitions: Vec<BoundExpr>, tag: MemoryTag, limit: usize, forced: bool) -> Self {
         let mut types = types.to_vec();
         types.push(LogicalType::UHUGEINT);
-        Self::with_parts(types, partitions, tag, 0, if forced { FORCED_PARTS } else { PARTS })
+        // from the types alone, not from the rows: how many files there are decides the order of the rows
+        let row: usize = types.iter().map(|ty| ty.physical_type().size().max(1)).sum();
+        let gathered = limit / GATHERED_SHARE / (row * STANDARD_VECTOR_SIZE);
+        let parts = match forced {
+            true => FEWEST_PARTS,
+            false => (gathered / FEWEST_PARTS * FEWEST_PARTS).clamp(FEWEST_PARTS, PARTS),
+        };
+        Self::with_parts(types, partitions, tag, 0, parts)
     }
 
     fn with_parts(
@@ -123,7 +135,10 @@ impl RowSpill {
             let size = &self.sizes[part];
             size.rows.fetch_add(ids.len(), Ordering::Relaxed);
             for chunk in rows.gather(ids) {
-                let bytes = estimated_bytes(&chunk).saturating_sub(chunk.len() * size_of::<u128>());
+                // the NULL flags of all of a file's rows are added up at the end: what they round to must not depend on how
+                // the rows came here, or files would be split at one time and not at another
+                let besides = chunk.len() * size_of::<u128>() + chunk.len() / 8;
+                let bytes = estimated_bytes(&chunk).saturating_sub(besides);
                 size.bytes.fetch_add(bytes, Ordering::Relaxed);
                 self.files.write(part, &chunk)?;
             }
@@ -141,10 +156,11 @@ impl RowSpill {
     pub fn finish(self) -> Result<Vec<SpilledRows>> {
         let files = self.files.take()?;
         let parts = files.into_iter().zip(self.sizes).filter_map(|(file, size)| {
+            let rows = size.rows.into_inner();
             Some(SpilledRows {
                 file: file?,
-                rows: size.rows.into_inner(),
-                bytes: size.bytes.into_inner(),
+                rows,
+                bytes: size.bytes.into_inner() + rows / 8,
                 level: self.level,
             })
         });
