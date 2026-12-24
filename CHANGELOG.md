@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Performance
+
+- A filter `column IN (...)` of constants is faster, most of all with two to four or more than 16 of them. So are
+  `IN (SELECT ...)`, `EXISTS` and `NOT EXISTS` with up to 16,384 different values that are integers or short texts
+  ([#47](https://github.com/pintaildb/pintaildb/pull/47)).
+
 ## 0.2.1
 
 ### Changes that may need attention
