@@ -8,6 +8,7 @@
 //! state is C++'s; a state read back is combined and finalized as C++ does.
 
 use super::holistic::Holistic;
+use super::top_k::TopK;
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::{Error, ErrorKind, Result};
@@ -65,12 +66,9 @@ pub fn layout(kind: Holistic, arguments: &[LogicalType], result: &LogicalType) -
         }
         // `OptionalStateType<bool>`
         BoolAnd | BoolOr => LogicalType::BOOLEAN,
-        // `BitState<T>`: `OptionalStateType<T>` of an integer (a BIT keeps its state opaque)
-        BitAnd | BitOr | BitXor
-            if result.is_integral() && result.id() != pintaildb_common::types::LogicalTypeId::UHugeInt =>
-        {
-            result.clone()
-        }
+        // `BitState<T>`: `OptionalStateType<T>` of an integer or a BIT
+        BitAnd | BitOr | BitXor if result.is_integral() || result.id() == LogicalTypeId::Bit => result.clone(),
+        ApproxTopK => TopK::layout(arguments.first()?),
         // `StringAggState`: `OptionalStateType<StateString<StateReturnType>>`
         StringAgg => LogicalType::VARCHAR,
         // `OptionalStateType<double>`
@@ -445,12 +443,40 @@ fn kahan_finalize(summed: f64, err: f64) -> f64 {
     if summed.is_finite() { summed - err } else { summed }
 }
 
+/// What a `BitState` holds: the bits of an integer, sign-extended, or a BIT as it is stored.
+#[derive(Debug, Clone)]
+enum Bits {
+    Number(u128),
+    Text(Vec<u8>),
+}
+
+impl Bits {
+    /// `None` for a NULL.
+    fn of(value: &Value) -> Result<Option<Self>> {
+        Ok(match value.data() {
+            ValueData::Null => None,
+            ValueData::UInt128(bits) => Some(Self::Number(*bits)),
+            ValueData::Bytes(bits) => Some(Self::Text(bits.clone())),
+            _ => Some(Self::Number(value.as_i128().ok_or_else(failure)? as u128)),
+        })
+    }
+
+    fn value(&self, ty: &LogicalType) -> Result<Value> {
+        match self {
+            Self::Number(bits) => super::holistic::bits_value(*bits, ty),
+            Self::Text(bits) => Value::new(ty.clone(), ValueData::Bytes(bits.clone())),
+        }
+    }
+}
+
 /// A state, in the form of its layout.
 #[derive(Debug, Clone)]
 enum State {
+    /// `ApproxTopKState`, `None` before the first value
+    TopK(Option<Box<TopK>>),
     Bool(Option<bool>),
     /// `BitState`: unset, or the bits so far
-    Bits(Option<i128>),
+    Bits(Option<Bits>),
     Text(Option<String>),
     Product(Option<f64>),
     Dev(Dev),
@@ -581,13 +607,20 @@ impl Dev {
     }
 }
 
-/// `BitAndOperation`, `BitOrOperation` and `BitXorOperation` of two values.
-fn bits(kind: Holistic, current: i128, input: i128) -> i128 {
-    match kind {
-        Holistic::BitAnd => current & input,
-        Holistic::BitOr => current | input,
-        _ => current ^ input,
-    }
+/// `BitAndOperation`, `BitOrOperation` and `BitXorOperation`: `input` into `current`.
+fn add_bits(kind: Holistic, current: &mut Option<Bits>, input: Bits) -> Result<()> {
+    *current = Some(match (current.take(), input) {
+        (None, input) => input,
+        (Some(Bits::Number(a)), Bits::Number(b)) => Bits::Number(match kind {
+            Holistic::BitAnd => a & b,
+            Holistic::BitOr => a | b,
+            Holistic::BitXor => a ^ b,
+            _ => return Err(failure()),
+        }),
+        (Some(Bits::Text(a)), Bits::Text(b)) => Bits::Text(super::holistic::bit_strings_of(kind, &a, &b)?),
+        _ => return Err(failure()),
+    });
+    Ok(())
 }
 
 fn empty(kind: Holistic) -> State {
@@ -595,6 +628,7 @@ fn empty(kind: Holistic) -> State {
     match kind {
         BoolAnd | BoolOr => State::Bool(None),
         BitAnd | BitOr | BitXor => State::Bits(None),
+        ApproxTopK => State::TopK(None),
         StringAgg => State::Text(None),
         Product => State::Product(None),
         CovarPop | CovarSamp => State::Covar(Covar::default()),
@@ -837,6 +871,26 @@ fn fold_more(kind: Holistic, mut state: State, rows: &[Value]) -> Result<State> 
         }
         return Ok(state);
     }
+    // `ApproxTopKUpdate`: the values that are not NULL, the first with how many are asked for
+    if let State::TopK(top) = &mut state {
+        let mut values = Vec::with_capacity(rows.len());
+        for row in rows {
+            let [value, k] = fields(row)? else {
+                return Err(failure());
+            };
+            if value.is_null() {
+                continue;
+            }
+            if top.is_none() {
+                *top = Some(Box::new(TopK::new(super::holistic::top_k_count(k)? as u64)?));
+            }
+            values.push(value.clone());
+        }
+        if let Some(top) = top {
+            top.add(&values)?;
+        }
+        return Ok(state);
+    }
     // `ApproxCountDistinctUpdateFunction`: the hashes of the values, as `VectorOperations::Hash` gives them
     if let State::Sketch(sketch) = &mut state {
         let values: Vec<&Value> = rows.iter().filter(|v| !v.is_null()).collect();
@@ -896,11 +950,8 @@ fn fold_more(kind: Holistic, mut state: State, rows: &[Value]) -> Result<State> 
                 append(text, &input.try_to_string()?, &separator);
             }
             State::Bits(value) => {
-                let Some(input) = row.as_i128() else { continue };
-                *value = Some(match *value {
-                    None => input,
-                    Some(current) => bits(kind, current, input),
-                });
+                let Some(input) = Bits::of(row)? else { continue };
+                add_bits(kind, value, input)?;
             }
             State::Bool(value) => {
                 let ValueData::Bool(input) = row.data() else { continue };
@@ -929,7 +980,7 @@ fn fold_more(kind: Holistic, mut state: State, rows: &[Value]) -> Result<State> 
                     add_pair(kind, &mut state, y, x);
                 }
             }
-            State::Sketch(_) | State::Digest(..) => unreachable!("folded above"),
+            State::Sketch(_) | State::Digest(..) | State::TopK(_) => unreachable!("folded above"),
             State::Buffer(values) => {
                 // the arguments of a quantile come packed; a median's row is its value
                 let input = match row.data() {
@@ -989,7 +1040,8 @@ fn read(kind: Holistic, value: &Value) -> Result<State> {
             ValueData::Bool(v) => State::Bool(Some(*v)),
             _ => return Err(failure()),
         },
-        State::Bits(_) => State::Bits(Some(value.as_i128().ok_or_else(failure)?)),
+        State::Bits(_) => State::Bits(Bits::of(value)?),
+        State::TopK(_) => State::TopK(Some(Box::new(TopK::read(value)?))),
         State::Product(_) => State::Product(Some(double(value)?)),
         State::Dev(_) => State::Dev(Dev::read(value)?),
         State::Covar(_) => State::Covar(Covar::read(value)?),
@@ -1197,15 +1249,15 @@ fn write(state: &State, ty: &LogicalType) -> Result<Value> {
         }
         State::Bool(None)
         | State::Bits(None)
+        | State::TopK(None)
         | State::Product(None)
         | State::Kahan(None)
         | State::Text(None)
         | State::ArgExtreme(None) => {
             return Ok(Value::null(ty.clone()));
         }
-        State::Bits(Some(v)) => {
-            return crate::function::cast::cast_value(&Value::hugeint(*v), &ty.state_layout());
-        }
+        State::Bits(Some(bits)) => bits.value(&ty.state_layout())?,
+        State::TopK(Some(top)) => return top.write(ty),
         State::Text(Some(text)) => Value::varchar(text.clone()),
         State::Bool(Some(v)) => Value::boolean(*v),
         State::Product(Some(v)) => Value::double(*v),
@@ -1644,6 +1696,21 @@ impl Folding {
         }
     }
 
+    /// Combines an exported state into one of [`Self::numbers`]; a NULL is the empty state.
+    pub fn add_state(&mut self, state: &Value) -> Result<()> {
+        let source = read(self.kind, state)?;
+        let target = std::mem::replace(&mut self.state, State::RegrCount(0));
+        self.state = combine_states(self.kind, target, source, &[])?;
+        Ok(())
+    }
+
+    /// [`Self::add_state`] of a sketch with these registers, which are valid.
+    pub fn add_registers(&mut self, registers: &[u8; super::hyperloglog::M]) {
+        if let State::Sketch(sketch) = &mut self.state {
+            sketch.merge_registers(registers);
+        }
+    }
+
     /// `ApproxCountDistinctUpdateFunction`: adds the values with these hashes.
     #[inline]
     pub fn push_hashes(&mut self, hashes: impl IntoIterator<Item = u64>) {
@@ -1835,12 +1902,14 @@ fn combine_states(kind: Holistic, mut target: State, source: State, constants: &
         }
         (State::Bits(target), State::Bits(source)) => {
             if let Some(source) = source {
-                *target = Some(match *target {
-                    None => source,
-                    Some(current) => bits(kind, current, source),
-                });
+                add_bits(kind, target, source)?;
             }
         }
+        (State::TopK(target), State::TopK(source)) => match (target, source) {
+            (_, None) => {}
+            (Some(target), Some(source)) => target.combine(&source)?,
+            (target, source) => *target = source,
+        },
         (State::Bool(target), State::Bool(source)) => {
             if let Some(source) = source {
                 let current = target.unwrap_or(kind == BoolAnd);
@@ -1996,7 +2065,11 @@ fn finalize_state(kind: Holistic, state: State, result: &LogicalType, constants:
         }
         State::Bool(v) => v.map_or_else(null, Value::boolean),
         State::Bits(v) => match v {
-            Some(v) => crate::function::cast::cast_value(&Value::hugeint(v), result)?,
+            Some(bits) => bits.value(result)?,
+            None => null(),
+        },
+        State::TopK(top) => match top.and_then(|top| top.top()) {
+            Some(values) => Value::new(result.clone(), ValueData::List(values))?,
             None => null(),
         },
         State::Text(v) => v.map_or_else(null, Value::varchar),
