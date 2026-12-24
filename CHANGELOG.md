@@ -20,7 +20,7 @@
 ### Fixes
 
 - What window functions keep in memory counts against `memory_limit` and shows in `pintaildb_memory()`. Other parts of the
-  same query may therefore write to disk earlier ([#0](https://github.com/pintaildb/pintaildb/pull/0)).
+  same query may therefore write to disk earlier ([#64](https://github.com/pintaildb/pintaildb/pull/64)).
 - `finalize(avg(x) EXPORT_STATE)` of times before 1970 gives what `avg(x)` gives. Before, it could be a microsecond less
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - `median`, the quantiles, `mad`, `string_agg`, `list` and aggregates with ORDER BY keep to `memory_limit`, where they
