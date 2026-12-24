@@ -1161,6 +1161,8 @@ struct FilterConjunct<'a> {
     positions: Vec<usize>,
     /// of a column of integers compared with constants, the range of values it keeps
     range: Option<(i64, i64)>,
+    /// those of `positions` that neither a later conjunct nor the output reads
+    last_read: Vec<usize>,
 }
 
 /// The rows of a row group a filtered scan reads and filters at once: a few vectors, so that a thread holds a part of
@@ -1401,11 +1403,20 @@ impl PhysicalTableScan {
                 column => self.table.columns[column].ty.clone(),
             }
         };
+        let reads: Vec<Vec<usize>> = merged.iter().map(|(_, positions)| positions.clone()).collect();
+        let in_output = |position: usize| self.projection.as_ref().is_none_or(|p| p.contains(&position));
         // comparisons of a column of integers with constants: the values it has are a range, which a loop over
         // them keeps (C++'s `ConstantFilter` in the scan)
         let merged = merged
             .into_iter()
-            .map(|(conjunct, positions)| {
+            .enumerate()
+            .map(|(at, (conjunct, positions))| {
+                let read_later = |position: usize| reads[at + 1..].iter().any(|later| later.contains(&position));
+                let last_read = positions
+                    .iter()
+                    .copied()
+                    .filter(|&position| !in_output(position) && !read_later(position))
+                    .collect();
                 let range = match positions.as_slice() {
                     [position] => constant_range(&conjunct, *position),
                     _ => None,
@@ -1414,6 +1425,7 @@ impl PhysicalTableScan {
                     expr: conjunct,
                     positions,
                     range,
+                    last_read,
                 }
             })
             .collect();
@@ -1459,6 +1471,7 @@ impl PhysicalTableScan {
             expr: conjunct,
             positions,
             range,
+            last_read,
         } in &plan.merged
         {
             let range = *range;
@@ -1470,14 +1483,7 @@ impl PhysicalTableScan {
             if let (Some(range), [position]) = (range, positions.as_slice()) {
                 let vector = fetched[*position].as_ref().expect("fetched above");
                 if let Some(kept) = select_range(vector, selection.len(), range) {
-                    if kept.len() < selection.len() {
-                        let kept = Arc::new(kept);
-                        let keep = SelectionVector::Explicit(Arc::clone(&kept));
-                        for vector in fetched.iter_mut().flatten() {
-                            vector.slice(&keep, kept.len());
-                        }
-                        selection = narrowed(&selection, kept);
-                    }
+                    keep_rows(&mut fetched, last_read, &mut selection, kept);
                     if selection.is_empty() {
                         return Ok(());
                     }
@@ -1496,15 +1502,8 @@ impl PhysicalTableScan {
                 && matches!(child.kind, BoundExprKind::Reference(p) if p == *position)
             {
                 let vector = fetched[*position].as_ref().expect("fetched above");
-                if let Some(kept) = filter.select(vector, selection.len(), *keep_null)
-                    && kept.len() < selection.len()
-                {
-                    let kept = Arc::new(kept);
-                    let keep = SelectionVector::Explicit(Arc::clone(&kept));
-                    for vector in fetched.iter_mut().flatten() {
-                        vector.slice(&keep, kept.len());
-                    }
-                    selection = narrowed(&selection, kept);
+                if let Some(kept) = filter.select(vector, selection.len(), *keep_null) {
+                    keep_rows(&mut fetched, last_read, &mut selection, kept);
                 }
                 if selection.is_empty() {
                     return Ok(());
@@ -1528,14 +1527,7 @@ impl PhysicalTableScan {
                     None => kept.extend((0..matched).map(|i| (start + sel.get(i)) as u32)),
                 }
             }
-            if kept.len() < selection.len() {
-                let kept = Arc::new(kept);
-                let keep = SelectionVector::Explicit(Arc::clone(&kept));
-                for vector in fetched.iter_mut().flatten() {
-                    vector.slice(&keep, kept.len());
-                }
-                selection = narrowed(&selection, kept);
-            }
+            keep_rows(&mut fetched, last_read, &mut selection, kept);
             if selection.is_empty() {
                 return Ok(());
             }
@@ -1647,6 +1639,23 @@ fn stored_as_number(ty: pintaildb_common::types::PhysicalType) -> bool {
         ty,
         Int8 | Int16 | Int32 | Int64 | Int128 | UInt8 | UInt16 | UInt32 | UInt64 | UInt128 | Float | Double
     )
+}
+
+/// Leaves of the rows `selection` those at the positions `kept` (ascending), and of the columns `fetched` for them these
+/// rows, but none of `last_read`: nothing reads those columns any more.
+fn keep_rows(fetched: &mut [Option<Vector>], last_read: &[usize], selection: &mut Arc<Vec<u32>>, kept: Vec<u32>) {
+    for &position in last_read {
+        fetched[position] = None;
+    }
+    if kept.len() == selection.len() {
+        return;
+    }
+    let kept = Arc::new(kept);
+    let keep = SelectionVector::Explicit(Arc::clone(&kept));
+    for vector in fetched.iter_mut().flatten() {
+        vector.slice(&keep, kept.len());
+    }
+    *selection = narrowed(selection, kept);
 }
 
 /// The rows of a group that `kept` (positions in `selection`, ascending) are. `selection` is ascending, so where it is
@@ -2632,7 +2641,10 @@ impl PhysicalOperator for PhysicalExpressionScan {
 #[derive(Debug)]
 pub struct PhysicalFilter {
     pub types: Vec<LogicalType>,
+    /// the condition as the query has it, for its text
     pub condition: BoundExpr,
+    /// the condition as it is evaluated, with lookups for its lists of constants
+    pub test: BoundExpr,
     pub children: Vec<Box<dyn PhysicalOperator>>,
 }
 
@@ -2660,7 +2672,7 @@ impl PhysicalOperator for PhysicalFilter {
         parallel_expression(&self.condition)
     }
     fn execute(&self, mut input: DataChunk) -> Result<DataChunk> {
-        let (sel, count) = select(&self.condition, &input)?;
+        let (sel, count) = select(&self.test, &input)?;
         if count != input.len() {
             input.slice(&sel, count);
         }
