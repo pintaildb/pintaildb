@@ -101,22 +101,19 @@ fn threads_that_save_a_table_hold_few_rows() {
         assert_eq!(rows.value(0, 0).try_to_string().unwrap(), "6000000");
     }
     // a row with a huge text first doesn't stand for the rows after it: they are saved as after a row like them
-    let after_row = |name: &str, text: usize, checkpoint: &str| {
+    let after_row = |name: &str, text: usize| {
         peak_of(
             &directory.join(name),
             &format!(
                 "SET memory_limit = '200MB'; SET threads = 8; CREATE TABLE t (i BIGINT, s VARCHAR); \
-                 INSERT INTO t SELECT 0, repeat('x', {text}); {checkpoint}; \
+                 INSERT INTO t SELECT 0, repeat('x', {text}); CHECKPOINT; \
                  INSERT INTO t SELECT c0, 'a text of thirty characters ' || c1 FROM '{parquet}'"
             ),
         )
     };
-    let small = after_row("small.db", 30, "CHECKPOINT");
-    let huge = after_row("huge.db", 5_000_000, "CHECKPOINT");
-    let small_logged = after_row("small_logged.db", 30, "SELECT 1");
-    println!(
-        "peaks in MB after a small row, a huge one, and a small one in the log: {small:?} {huge:?} {small_logged:?}"
-    );
+    let small = after_row("small.db", 30);
+    let huge = after_row("huge.db", 5_000_000);
+    println!("peaks in MB after a small row and a huge one: {small:?} {huge:?}");
     if let (Some(small), Some(huge)) = (small, huge) {
         assert!(huge < small + 100, "{small} and {huge} MB");
     }
