@@ -337,3 +337,30 @@ fn a_refused_statement_takes_back_nothing_of_others() {
         assert_eq!(rows.value(0, 0).try_to_string().unwrap(), "600000", "{table}");
     }
 }
+
+/// A DEFERRED key that another connection made while a statement waited is checked like any other.
+#[test]
+fn a_deferred_key_made_meanwhile_is_checked() {
+    for _ in 0..3 {
+        let db = DatabaseInstance::new();
+        let mut one = ClientContext::new(db.clone());
+        let after = |millis: u64, sql: &'static str| {
+            let mut connection = ClientContext::new(db.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(millis));
+                connection.query(sql).map(drop).map_err(|error| error.to_string())
+            })
+        };
+        let made = after(50, "CREATE TABLE d (i BIGINT PRIMARY KEY DEFERRED)");
+        let added = after(100, "INSERT INTO d VALUES (1), (1)");
+        run(
+            &mut one,
+            "CREATE TABLE t AS SELECT i FROM range(3000000) r(i) ORDER BY hash(i)",
+        );
+        made.join().unwrap().unwrap();
+        let error = added.join().unwrap().expect_err("a duplicate went in");
+        assert!(error.contains("duplicate key"), "{error}");
+        let rows = one.query("SELECT count(*) FROM d").unwrap();
+        assert_eq!(rows.value(0, 0).try_to_string().unwrap(), "0");
+    }
+}
