@@ -1,5 +1,5 @@
-//! The filters of a scan run cheapest first: the same rows whatever order they are written in, of a table in memory,
-//! one in a file and a Parquet file.
+//! The filters of a table's scan run cheapest first: the same rows whatever order they are written in, of a table in
+//! memory and one in a file, and of a Parquet file, whose scan has an order of its own.
 
 use pintaildb::{Connection, Database};
 
