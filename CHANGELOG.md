@@ -50,6 +50,9 @@
 - `CREATE TABLE AS` of a Parquet or CSV file uses all threads: with eight, a wide table of 6 million rows in a Parquet file is
   saved in about 0.6 of the time. `COPY` needs less memory at a small `memory_limit`, for which it takes somewhat longer
   ([#58](https://github.com/pintaildb/pintaildb/pull/58)).
+- Filters with several parts on a table in a database file are faster when most rows pass and the query doesn't output the
+  filter's columns, as in `SELECT count(*) FROM t WHERE a < 990 AND b < 990`
+  ([#61](https://github.com/pintaildb/pintaildb/pull/61)).
 
 ## 0.2.1
 
