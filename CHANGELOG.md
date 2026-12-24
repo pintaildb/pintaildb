@@ -40,6 +40,8 @@
 - **Remote files:** a scan of Parquet files in S3 or on a web server no longer reads only a few row groups ahead for all of its time
   because a few answers were slow. It now makes sure that the line is full, and tries to read further ahead again later
   ([#56](https://github.com/pintaildb/pintaildb/pull/56)).
+- Filters with OR are faster, above all when their parts compare columns of numbers with constants, such as
+  `x = 5 OR y = 7` or `(a > 10 AND b < 5) OR c IN (1, 2)`.
 
 ## 0.2.1
 
