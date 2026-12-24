@@ -1666,6 +1666,7 @@ fn unimplemented_cast(source: &LogicalType, target: &LogicalType) -> Error {
 /// Whether [`cast_vector`] can cast `source` to `target`.
 pub fn has_cast(source: &LogicalType, target: &LogicalType) -> bool {
     extension_text_cast(source, target).is_some()
+        || super::aggregates::is_sum_state_cast(source, target)
         || (target.id() == LogicalTypeId::Variant && contains_type(source))
         || source == target
         || source.id() == LogicalTypeId::SqlNull
@@ -1781,6 +1782,9 @@ pub fn cast_vector(source: &Vector, result: &mut Vector, count: usize, mode: Cas
         }
         *result = Vector::constant_null(to);
         return Ok(());
+    }
+    if super::aggregates::is_sum_state_cast(&from, &to) {
+        return super::aggregates::cast_sum_state(source, result, count, mode);
     }
     // the casts an extension registered for its type
     if let Some((text, to_varchar)) = extension_text_cast(&from, &to) {

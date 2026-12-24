@@ -379,6 +379,40 @@ mod tests {
         assert_eq!(list[big * 9 - 1], 9);
     }
 
+    /// Whether every byte of `block` is `byte`. Miri takes minutes to look at megabytes one byte at a time, so there
+    /// they are compared 4 KiB at a time, which it does in one step.
+    fn all_are(block: &[u8], byte: u8) -> bool {
+        if cfg!(miri) {
+            block.chunks(4096).all(|part| *part == [byte; 4096][..part.len()])
+        } else {
+            block.iter().all(|&b| b == byte)
+        }
+    }
+
+    /// Writes 0, 1, 2 and so on over `block`, from 0 again after 255; under Miri 4 KiB at a time, as [`all_are`].
+    fn count_up(block: &mut [u8]) {
+        if cfg!(miri) {
+            let numbers: [u8; 4096] = std::array::from_fn(|i| i as u8);
+            for part in block.chunks_mut(4096) {
+                part.copy_from_slice(&numbers[..part.len()]);
+            }
+        } else {
+            for (i, b) in block.iter_mut().enumerate() {
+                *b = i as u8;
+            }
+        }
+    }
+
+    /// Whether every byte of `block` is as [`count_up`] wrote it.
+    fn counts_up(block: &[u8]) -> bool {
+        if cfg!(miri) {
+            let numbers: [u8; 4096] = std::array::from_fn(|i| i as u8);
+            block.chunks(4096).all(|part| *part == numbers[..part.len()])
+        } else {
+            block.iter().enumerate().all(|(i, &b)| b == i as u8)
+        }
+    }
+
     /// Writes `byte` over `size` bytes at `p` and checks they read back.
     ///
     /// # Safety
@@ -387,7 +421,7 @@ mod tests {
         // SAFETY: by the caller.
         let block = unsafe { std::slice::from_raw_parts_mut(p, size) };
         block.fill(byte);
-        assert!(block.iter().all(|&b| b == byte));
+        assert!(all_are(block, byte));
     }
 
     #[test]
@@ -411,7 +445,7 @@ mod tests {
                 fill(p, size, 7);
                 a.dealloc(p, layout);
                 let z = a.alloc_zeroed(layout);
-                assert!(std::slice::from_raw_parts(z, size).iter().all(|&b| b == 0));
+                assert!(all_are(std::slice::from_raw_parts(z, size), 0));
                 a.dealloc(z, layout);
             }
         }
@@ -426,19 +460,15 @@ mod tests {
         // bytes both sizes hold, which `realloc` keeps.
         unsafe {
             let mut p = a.alloc(layout);
-            for (i, b) in std::slice::from_raw_parts_mut(p, layout.size()).iter_mut().enumerate() {
-                *b = i as u8;
-            }
+            count_up(std::slice::from_raw_parts_mut(p, layout.size()));
             for &size in &sizes[1..] {
                 let kept = layout.size().min(size);
                 p = a.realloc(p, layout, size);
                 assert!(!p.is_null());
                 layout = Layout::from_size_align(size, 8).unwrap();
                 let bytes = std::slice::from_raw_parts_mut(p, size);
-                assert!(bytes[..kept].iter().enumerate().all(|(i, &b)| b == i as u8));
-                for (i, b) in bytes.iter_mut().enumerate() {
-                    *b = i as u8;
-                }
+                assert!(counts_up(&bytes[..kept]));
+                count_up(bytes);
             }
             a.dealloc(p, layout);
         }
@@ -505,7 +535,7 @@ mod tests {
             a.dealloc(p, layout);
             let q = a.alloc_zeroed(layout);
             assert!(!q.is_null());
-            assert!(std::slice::from_raw_parts(q, layout.size()).iter().all(|&b| b == 0));
+            assert!(all_are(std::slice::from_raw_parts(q, layout.size()), 0));
             fill(q, layout.size(), 0xCD);
             a.dealloc(q, layout);
             let r = a.alloc(layout);

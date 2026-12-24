@@ -380,6 +380,9 @@ fn cast_inner(value: &Value, target: &LogicalType, mode: CastMode) -> Result<Val
         let cast = cast_value(value, &target.struct_children()[member + 1].1, mode)?;
         return union_value(target, member, cast);
     }
+    if super::aggregates::is_sum_state_cast(source, target) {
+        return cast_scalar(value, target, mode);
+    }
     // JSON is a VARCHAR with an alias: values become JSON through its cast, which checks them
     if super::json::is_json_type(target) {
         return cast_scalar(value, target, mode);

@@ -2821,10 +2821,15 @@ pub fn state_layout(kind: AggregateKind, arguments: &[LogicalType], result: &Log
         CountStar | Count => LogicalType::BIGINT,
         // `OptionalStateType<T>`
         SumInteger | SumNoOverflow | SumDecimal => sum_type(),
-        SumDouble => LogicalType::DOUBLE,
+        // (C++ keeps the rounded sum alone, a DOUBLE: [`exact_fields`])
+        SumDouble => LogicalType::struct_type(exact_fields()),
         // `StructStateType<uint64_t, T>`
         AvgInteger | AvgDecimal => avg(sum_type()),
-        AvgDouble => avg(LogicalType::DOUBLE),
+        AvgDouble => LogicalType::struct_type(
+            std::iter::once(("count".into(), LogicalType::UBIGINT))
+                .chain(exact_fields())
+                .collect(),
+        ),
         // `OptionalStateType<StateTypedValue<T, StateReturnType>>`, or a sort key of it
         Min | Max => result.clone(),
         // `OptionalStateType<StructStateType<OptionalStateType<...>>>`
@@ -2834,6 +2839,183 @@ pub fn state_layout(kind: AggregateKind, arguments: &[LogicalType], result: &Log
         Holistic(kind) => return super::holistic_states::layout(kind, arguments, result),
         SumBignum => return None,
     })
+}
+
+/// The fields an exported sum of DOUBLEs has: the rounded sum, as C++ has it, and what makes it exact
+/// ([`ExactSum::to_steps`]). States of versions up to 0.2.1, and those made of C++'s fields, have the first alone, a sum's
+/// without a STRUCT; they are read as the sum of that one value, as are states whose other fields are NULL.
+fn exact_fields() -> Vec<(String, LogicalType)> {
+    vec![
+        ("value".into(), LogicalType::DOUBLE),
+        ("high".into(), LogicalType::HUGEINT),
+        ("middle".into(), LogicalType::HUGEINT),
+        ("low".into(), LogicalType::HUGEINT),
+        ("top".into(), LogicalType::UTINYINT),
+    ]
+}
+
+/// Whether `ty` is the state of a `sum` or `avg` of DOUBLEs with the fields of [`exact_fields`].
+fn is_exact_state(ty: &LogicalType) -> bool {
+    ty.is_aggregate_state()
+        && ty.aggregate_state_orders().is_empty()
+        && matches!(ty.aggregate_state_info(), Some(("sum" | "avg" | "mean", ..)))
+        && ty.id() == LogicalTypeId::Struct
+        && ty.struct_children().last().is_some_and(|(name, _)| name == "top")
+}
+
+/// Of two types of states of one aggregate of DOUBLEs, one with exact sums and one with rounded ones, the former; `None`
+/// for all others.
+pub(crate) fn exact_state_of(left: &LogicalType, right: &LogicalType) -> Option<LogicalType> {
+    let (exact, other) = match (is_exact_state(left), is_exact_state(right)) {
+        (true, false) => (left, right),
+        (false, true) => (right, left),
+        _ => return None,
+    };
+    let (a, b) = (exact.aggregate_state_info()?, other.aggregate_state_info()?);
+    (other.is_aggregate_state() && other.aggregate_state_orders().is_empty() && a.0 == b.0 && a.2 == b.2)
+        .then(|| exact.clone())
+}
+
+/// Whether [`cast_sum_state`] casts `source` to `target`.
+pub(crate) fn is_sum_state_cast(source: &LogicalType, target: &LogicalType) -> bool {
+    let is_sum = |ty: &LogicalType| is_exact_state(ty) && matches!(ty.aggregate_state_info(), Some(("sum", ..)));
+    (is_sum(source) && target.is_numeric()) || (is_sum(target) && exact_state_of(source, target).is_some())
+}
+
+/// Casts the exact state of a sum of DOUBLEs to a number, the rounded sum, as the DOUBLE it is in C++ and was up to 0.2.1
+/// casts; or such a DOUBLE to an exact state.
+pub(crate) fn cast_sum_state(
+    source: &Vector,
+    result: &mut Vector,
+    count: usize,
+    mode: super::cast::CastMode,
+) -> Result<()> {
+    let target = result.logical_type().clone();
+    let mut source = source.clone();
+    source.flatten(count);
+    if source.physical_type() == PhysicalType::Struct {
+        let mut values = source.struct_children()[0].clone();
+        values.flatten(count);
+        for row in (0..count).filter(|&row| !source.validity().is_valid(row)) {
+            values.set_null(row, true);
+        }
+        return super::cast::cast_vector(&values, result, count, mode);
+    }
+    let sums = source.to_unified(count);
+    let data = sums.data::<f64>();
+    let states: Vec<AggregateState> = (0..count)
+        .map(|row| {
+            let at = sums.sel.get(row);
+            let valid = sums.validity.is_valid(at);
+            AggregateState::Double {
+                sum: Box::new(if valid {
+                    ExactSum::of(data[at])
+                } else {
+                    ExactSum::default()
+                }),
+                count: u64::from(valid),
+            }
+        })
+        .collect();
+    let mut column = Vector::new(target, count.max(1));
+    export_states_typed(AggregateKind::SumDouble, &states, &mut column)?;
+    *result = column;
+    Ok(())
+}
+
+/// The fields of [`exact_fields`] of `sum`.
+fn exact_values(sum: &ExactSum) -> Vec<(String, Value)> {
+    let ([low, middle, high], top) = sum.to_steps();
+    vec![
+        ("value".into(), Value::double(sum.value())),
+        ("high".into(), Value::hugeint(high)),
+        ("middle".into(), Value::hugeint(middle)),
+        ("low".into(), Value::hugeint(low)),
+        ("top".into(), Value::utinyint(top)),
+    ]
+}
+
+/// The sum the fields of an exported state hold: of all of [`exact_fields`], or of the rounded sum alone.
+fn sum_of_fields(fields: &[Value]) -> Result<ExactSum> {
+    let value = match fields.first().map(Value::data) {
+        Some(ValueData::Double(value)) => *value,
+        Some(ValueData::Null) => 0.0,
+        _ => return Err(state_failure()),
+    };
+    let [_, high, middle, low, top] = fields else {
+        return Ok(ExactSum::of(value));
+    };
+    match [low, middle, high, top].map(Value::as_i128) {
+        [Some(low), Some(middle), Some(high), Some(top)] => u8::try_from(top)
+            .ok()
+            .and_then(|top| ExactSum::from_steps(value, [low, middle, high], top))
+            .ok_or_else(state_failure),
+        _ => Ok(ExactSum::of(value)),
+    }
+}
+
+/// Writes the sums of `states` into the columns of [`exact_fields`]; false for states that have none.
+fn write_exact_sums(states: &[AggregateState], columns: &mut [Vector]) -> bool {
+    let sums: Option<Vec<ExactSum>> = states
+        .iter()
+        .map(|state| match state {
+            AggregateState::Double { sum, .. } => Some(**sum),
+            _ => None,
+        })
+        .collect();
+    let (Some(sums), [values, high, middle, low, tops]) = (sums, columns) else {
+        return false;
+    };
+    for (value, sum) in values.data_mut::<f64>().iter_mut().zip(&sums) {
+        *value = sum.value();
+    }
+    for (column, step) in [(low, 0), (middle, 1), (high, 2)] {
+        for (total, sum) in column.data_mut::<i128>().iter_mut().zip(&sums) {
+            *total = sum.to_steps().0[step];
+        }
+    }
+    for (top, sum) in tops.data_mut::<u8>().iter_mut().zip(&sums) {
+        *top = sum.to_steps().1;
+    }
+    true
+}
+
+/// The sums of the first `count` rows of the flat columns of [`exact_fields`], as [`sum_of_fields`] reads each; `None`
+/// for columns of others, or with fields no sum has.
+fn read_exact_sums(columns: &[Vector], count: usize) -> Option<Vec<ExactSum>> {
+    let [values, high, middle, low, tops] = columns else {
+        return None;
+    };
+    let physical = [values, high, middle, low, tops].map(Vector::physical_type);
+    let huge = PhysicalType::Int128;
+    if physical != [PhysicalType::Double, huge, huge, huge, PhysicalType::UInt8] {
+        return None;
+    }
+    let [values, high, middle, low, tops] = [values, high, middle, low, tops].map(|column| column.to_unified(count));
+    let (value_of, top_of) = (values.data::<f64>(), tops.data::<u8>());
+    let steps_of = [&low, &middle, &high].map(|step| step.data::<i128>());
+    (0..count)
+        .map(|row| {
+            let at = values.sel.get(row);
+            let value = if values.validity.is_valid(at) {
+                value_of[at]
+            } else {
+                0.0
+            };
+            let places = [&low, &middle, &high, &tops].map(|column| {
+                let at = column.sel.get(row);
+                column.validity.is_valid(at).then_some(at)
+            });
+            match places {
+                [Some(low), Some(middle), Some(high), Some(top)] => ExactSum::from_steps(
+                    value,
+                    [steps_of[0][low], steps_of[1][middle], steps_of[2][high]],
+                    top_of[top],
+                ),
+                _ => Some(ExactSum::of(value)),
+            }
+        })
+        .collect()
 }
 
 fn is_avg(kind: AggregateKind) -> bool {
@@ -2866,12 +3048,16 @@ fn state_to_value_of(
                 ("value".into(), integer_of(*sum, &value)?),
             ])
         }
-        S::Double { sum, count } if is_avg(kind) => Value::struct_value(vec![
-            ("count".into(), Value::ubigint(*count)),
-            ("value".into(), Value::double(sum.value())),
-        ]),
+        S::Double { sum, count } if is_avg(kind) => {
+            let mut fields = exact_values(sum);
+            // (a state read from a file of an older version may have the rounded sum alone)
+            fields.truncate(layout.struct_children().len() - 1);
+            fields.insert(0, ("count".into(), Value::ubigint(*count)));
+            Value::struct_value(fields)
+        }
         S::Integer { count: 0, .. } | S::Double { count: 0, .. } => Value::null(layout.clone()),
         S::Integer { sum, .. } => integer_of(*sum, layout)?,
+        S::Double { sum, .. } if layout.id() == LogicalTypeId::Struct => Value::struct_value(exact_values(sum)),
         S::Double { sum, .. } => Value::double(sum.value()),
         S::Extreme(Some(extreme)) => extreme.1.clone(),
         // any_value skips NULLs, so its state is still unset after one
@@ -3033,6 +3219,17 @@ fn export_states_typed(kind: AggregateKind, states: &[AggregateState], column: &
             )
         })
     };
+    if kind == SumDouble && column.physical_type() == PhysicalType::Struct {
+        if !write_exact_sums(states, column.struct_children_mut()) {
+            return Ok(false);
+        }
+        for (row, state) in states.iter().enumerate() {
+            if matches!(state, S::Double { count: 0, .. }) {
+                column.set_null(row, true);
+            }
+        }
+        return Ok(true);
+    }
     if column.physical_type() == PhysicalType::Struct {
         // the averages' count and value, and the deviations' count, mean and sum of squares
         return match (kind, column.struct_children_mut()) {
@@ -3054,6 +3251,11 @@ fn export_states_typed(kind: AggregateKind, states: &[AggregateState], column: &
                         _ => None,
                     })?)
             }
+            (AvgDouble, [counts, sums @ ..]) if sums.len() > 1 => Ok(write_exact_sums(states, sums)
+                && write_states_typed::<u64>(states, counts, |state| match state {
+                    S::Double { count, .. } => Some(Ok(Some(*count))),
+                    _ => None,
+                })?),
             (AvgDouble, [counts, values]) => {
                 Ok(write_states_typed::<f64>(states, values, |state| match state {
                     S::Double { sum, .. } => Some(Ok(Some(sum.value()))),
@@ -3291,7 +3493,7 @@ fn import_structs_typed(
             .collect()
     }
     let known = match kind {
-        AvgInteger | AvgDecimal | AvgDouble => true,
+        AvgInteger | AvgDecimal | AvgDouble | SumDouble => true,
         Holistic(holistic) => is_deviation(holistic),
         _ => false,
     };
@@ -3323,6 +3525,21 @@ fn import_structs_typed(
                 })
                 .collect()
         }
+        (SumDouble, sums, _) => read_exact_sums(sums, count)?
+            .into_iter()
+            .map(|sum| S::Double {
+                sum: Box::new(sum),
+                count: 1,
+            })
+            .collect(),
+        (AvgDouble, [counts, sums @ ..], [PhysicalType::UInt64, ..]) => read_exact_sums(sums, count)?
+            .into_iter()
+            .zip(field::<u64>(counts, count))
+            .map(|(sum, count)| S::Double {
+                sum: Box::new(sum),
+                count,
+            })
+            .collect(),
         (Holistic(_), [counts, means, squares], [PhysicalType::UInt64, PhysicalType::Double, PhysicalType::Double]) => {
             let counts = field::<u64>(counts, count).into_iter();
             let states = counts.zip(field::<f64>(means, count)).zip(field::<f64>(squares, count));
@@ -3453,7 +3670,7 @@ fn value_to_state_of(kind: AggregateKind, value: &Value, layout: &LogicalType) -
     match (&mut state, value.data()) {
         (S::Count(n), _) => *n = i64::try_from(integer(value)?).map_err(|_| state_failure())?,
         (S::Integer { .. } | S::Double { .. }, ValueData::Struct(fields)) if is_avg(kind) => {
-            let [seen, total] = fields.as_slice() else {
+            let [seen, total, ..] = fields.as_slice() else {
                 return Err(state_failure());
             };
             let seen = if seen.is_null() {
@@ -3470,15 +3687,17 @@ fn value_to_state_of(kind: AggregateKind, value: &Value, layout: &LogicalType) -
                 }
                 S::Double { sum, count } => {
                     *count = seen;
-                    if !total.is_null() {
-                        **sum = ExactSum::of(double(total)?);
-                    }
+                    **sum = sum_of_fields(&fields[1..])?;
                 }
                 _ => unreachable!("an average state"),
             }
         }
         (S::Integer { sum, count }, _) => {
             *sum = integer(value)?;
+            *count = 1;
+        }
+        (S::Double { sum, count }, ValueData::Struct(fields)) => {
+            **sum = sum_of_fields(fields)?;
             *count = 1;
         }
         (S::Double { sum, count }, _) => {
@@ -4050,7 +4269,7 @@ fn added_states(ty: &LogicalType) -> Result<Option<AggregateKind>> {
     let added = match (kind, ty.physical_type()) {
         (CountStar | Count, PhysicalType::Int64)
         | (SumInteger | SumNoOverflow | SumDecimal, PhysicalType::Int128 | PhysicalType::Int64)
-        | (SumDouble, PhysicalType::Double)
+        | (SumDouble, PhysicalType::Double | PhysicalType::Struct)
         | (AvgInteger | AvgDecimal | AvgDouble, PhysicalType::Struct) => true,
         (Holistic(holistic), PhysicalType::Struct) => is_deviation(holistic),
         _ => false,
@@ -4560,8 +4779,19 @@ pub fn bind_to_aggregate_state(
     } else {
         Vec::new()
     };
-    let (_, state_type) = export_state(&bound.function, &bound.return_type, &bound_arguments, constants)?;
-    let data = children.swap_remove(0).cast_to(&state_type.state_layout(), false);
+    let (_, mut state_type) = export_state(&bound.function, &bound.return_type, &bound_arguments, constants)?;
+    let data = children.swap_remove(0);
+    // a sum of DOUBLEs given as C++ keeps it, a number, is a state of that
+    if bound.function.kind == AggregateKind::SumDouble && !data.return_type.is_nested() {
+        state_type = LogicalType::aggregate_state_of(
+            &LogicalType::DOUBLE,
+            &bound.function.name,
+            pintaildb_common::types::UNRESOLVED_OVERLOAD,
+            bound_arguments,
+            bound.return_type.clone(),
+        );
+    }
+    let data = data.cast_to(&state_type.state_layout(), false);
     Ok(super::nested::bound_function(
         "to_aggregate_state",
         vec![data],
@@ -6109,12 +6339,25 @@ impl SpilledStates {
 }
 
 /// Combines `added` into `state`, which is an empty [`AggregateState::Rows`] before the first.
-fn add_state(kind: AggregateKind, state: &mut AggregateState, added: AggregateState) -> Result<()> {
+fn add_state(kind: AggregateKind, state: &mut AggregateState, added: &AggregateState) -> Result<()> {
+    if let (
+        AggregateState::Double { sum, count },
+        AggregateState::Double {
+            sum: other,
+            count: more,
+        },
+    ) = (&mut *state, added)
+        && let Some(total) = count.checked_add(*more)
+    {
+        sum.combine(other);
+        *count = total;
+        return Ok(());
+    }
     let current = match std::mem::replace(state, AggregateState::Count(0)) {
         AggregateState::Rows(_) => kind.initial_state(),
         current => current,
     };
-    *state = combine_states(kind, current, added)?;
+    *state = combine_states(kind, current, added.clone())?;
     Ok(())
 }
 
@@ -7402,7 +7645,7 @@ impl AggregateFunction {
                 return Ok(false);
             };
             for &(row, group) in rows {
-                add_state(kind, &mut states[group], added[row].clone())?;
+                add_state(kind, &mut states[group], &added[row])?;
             }
             return Ok(true);
         }
@@ -7441,8 +7684,8 @@ impl AggregateFunction {
                 }
                 0 => {}
                 _ if is_null[row] => {}
-                1 => add_state(kind, &mut states[group], added[row].clone())?,
-                n => add_state(kind, &mut states[group], repeat_numbers(kind, added[row].clone(), n)?)?,
+                1 => add_state(kind, &mut states[group], &added[row])?,
+                n => add_state(kind, &mut states[group], &repeat_numbers(kind, added[row].clone(), n)?)?,
             }
         }
         Ok(true)
