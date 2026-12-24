@@ -353,6 +353,24 @@ struct AheadClaims {
     changed: parking_lot::Condvar,
 }
 
+/// A claim's turn to place its row groups, which is over when this goes: also where its thread panics, as the threads of
+/// the claims after it would wait forever. Its rows then stay in memory.
+struct Turn<'a> {
+    claims: &'a AheadClaims,
+    turn: u64,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut state = self.claims.state.lock();
+        while state.placing != self.turn {
+            self.claims.changed.wait(&mut state);
+        }
+        state.placing += 1;
+        self.claims.changed.notify_all();
+    }
+}
+
 #[derive(Debug, Default)]
 struct ClaimState {
     /// the rows up to here are claimed
@@ -1608,6 +1626,10 @@ impl TableCatalogEntry {
             claims.next_turn += 1;
             (claims.next_turn - 1, first, rows)
         };
+        let placing = Turn {
+            claims: &self.ahead_claims,
+            turn,
+        };
         let encoded = self.encode_claim(&*writer, rows, threads);
         // the turns of the claims before this one first, and the next after this one even where it fails
         {
@@ -1653,9 +1675,7 @@ impl TableCatalogEntry {
             *current = Some(Arc::new(source));
             Ok(())
         })();
-        let mut claims = self.ahead_claims.state.lock();
-        claims.placing += 1;
-        self.ahead_claims.changed.notify_all();
+        drop(placing);
         placed.map(|()| true)
     }
 
@@ -1680,7 +1700,8 @@ impl TableCatalogEntry {
         }
         claims.jobs.retain(|other| !Arc::ptr_eq(other, &job));
         drop(claims);
-        run.map(|()| Some(job.finish()))
+        run?;
+        job.finish().map(Some)
     }
 
     /// Tasks of the first claim that has any, encoded with `claims` unlocked, or if there are none, waits for a change.
@@ -4064,6 +4085,35 @@ pub fn missing_entry(kind: &str, name: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thread that panics while it has row groups to place doesn't keep those after it waiting.
+    #[test]
+    fn a_claim_whose_thread_panics_ends_its_turn() {
+        let claims = AheadClaims::default();
+        let first = Turn {
+            claims: &claims,
+            turn: 0,
+        };
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                let _turn = Turn {
+                    claims: &claims,
+                    turn: 1,
+                };
+                panic!("while it encodes");
+            });
+            let third = scope.spawn(|| {
+                drop(Turn {
+                    claims: &claims,
+                    turn: 2,
+                })
+            });
+            drop(first);
+            assert!(second.join().is_err());
+            third.join().unwrap();
+        });
+        assert_eq!(claims.state.lock().placing, 3);
+    }
 
     #[test]
     fn tables_are_case_insensitive() {

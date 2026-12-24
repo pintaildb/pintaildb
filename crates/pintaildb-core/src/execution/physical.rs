@@ -10861,10 +10861,25 @@ pub struct InsertBatches {
 
 impl InsertBatches {
     /// The morsels of the next pipeline count from 0. All of the one before are appended.
-    fn start_over(&self) {
-        let mut waiting = self.waiting.lock();
-        debug_assert!(waiting.1.is_empty(), "a morsel before those that wait is missing");
-        waiting.0 = 0;
+    fn start_over(&self) -> Result<()> {
+        self.check_all_appended()?;
+        self.waiting.lock().0 = 0;
+        Ok(())
+    }
+
+    /// An error where morsels still wait for one that never came, rather than a table without their rows.
+    fn check_all_appended(&self) -> Result<()> {
+        let waiting = self.waiting.lock();
+        match waiting.1.first_key_value() {
+            None => Ok(()),
+            Some((batch, _)) => Err(Error::new(
+                ErrorKind::Internal,
+                format!(
+                    "morsel {} of the rows to save is missing, before morsel {batch}",
+                    waiting.0
+                ),
+            )),
+        }
     }
 
     /// How many of `threads` sink the rows to save in `table`.
@@ -11135,6 +11150,7 @@ impl PhysicalOperator for PhysicalInsert {
     fn finalize(&self) -> Result<()> {
         self.batches
             .append_waiting(true, &|chunk| self.append(chunk, false), &|| true, &|| Ok(()))?;
+        self.batches.check_all_appended()?;
         write_claimed(&self.table, temporary::current().threads())?;
         self.table.end_claims();
         self.batches.count_no_more();
@@ -11339,19 +11355,6 @@ impl PhysicalCreateTableAs {
             .fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
         check_buffered_rows(&table.types(), table.rows_in_memory())
     }
-
-    /// Whether the rows come from a materialized CTE, which may pass them on as it makes them, in morsels whose
-    /// numbers have gaps.
-    fn reads_cte(&self) -> bool {
-        let mut op = self.children[0].as_ref();
-        while !op.is_source() {
-            match op.children().first() {
-                Some(child) => op = child.as_ref(),
-                None => return false,
-            }
-        }
-        op.name() == "CTE_SCAN"
-    }
 }
 
 impl PhysicalOperator for PhysicalCreateTableAs {
@@ -11382,7 +11385,9 @@ impl PhysicalOperator for PhysicalCreateTableAs {
     /// a database file are appended in the order of the morsels, as they come, and the row groups they fill are
     /// written by the threads.
     fn parallel_sink(&self) -> bool {
-        !self.in_file() || !self.reads_cte()
+        // the morsels are numbered without gaps, also those of a materialized CTE: as it takes no rows from elsewhere
+        // (`ExternalInput::Unsupported`), it reads the stored rows
+        true
     }
     fn sink_threads(&self, threads: usize) -> usize {
         if self.in_file() {
@@ -11457,7 +11462,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
             if ordered.active == 0 {
                 // every morsel of the pipeline is appended; those of the next one (the rows of a RIGHT or FULL join
                 // that nothing matched) count from 0 again
-                self.batches.start_over();
+                self.batches.start_over()?;
             }
             return Ok(());
         }
@@ -11476,6 +11481,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
             let unlisted = self.unlisted();
             self.batches
                 .append_waiting(true, &|chunk| self.append_unlisted(chunk), &|| true, &|| Ok(()))?;
+            self.batches.check_all_appended()?;
             write_claimed(unlisted, temporary::current().threads())?;
             unlisted.end_claims();
             self.batches.count_no_more();
@@ -12086,6 +12092,23 @@ fn replace_subtree(expr: &mut BoundExpr, subtree: &BoundExpr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rows to save behind a morsel that never came are an error, not left out.
+    #[test]
+    fn a_missing_morsel_to_save_is_an_error() {
+        let batches = InsertBatches::default();
+        let finish = |batch| batches.finish(batch, Vec::new(), &|_| Ok(()), &|| true, &|| Ok(()));
+        finish(0).unwrap();
+        batches.check_all_appended().unwrap();
+        finish(2).unwrap();
+        let error = batches.start_over().expect_err("morsel 1 is missing");
+        assert_eq!(error.kind, ErrorKind::Internal);
+        finish(1).unwrap();
+        batches.start_over().unwrap();
+        // the next pipeline counts from 0
+        finish(0).unwrap();
+        batches.check_all_appended().unwrap();
+    }
 
     /// A thread whose rows are nearly all of groups of their own stops looking them up, but not where they come in the
     /// order of their group, when they are not looked up anyway.

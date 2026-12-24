@@ -73,6 +73,13 @@ fn rows_are_those_of_one_thread() {
                  SELECT i FROM c"
             ),
         ),
+        (
+            "file_and_cte",
+            format!(
+                "WITH c AS MATERIALIZED (SELECT i + 1 AS i FROM '{parquet}') \
+                 SELECT i FROM '{parquet}' UNION ALL SELECT i FROM c"
+            ),
+        ),
         ("limited", format!("SELECT * FROM '{parquet}' LIMIT 650000 OFFSET 1234")),
         (
             "numbered",

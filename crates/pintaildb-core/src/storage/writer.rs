@@ -4240,7 +4240,7 @@ pub fn encode_ahead(
                 return job.unencoded();
             }
             job.run_on(threads, buffer, catalog, table, options);
-            job.encoded()
+            job.encoded().expect("every task is done")
         })
         .collect();
     EncodedAhead { first, batches }
@@ -4376,23 +4376,23 @@ impl EncodingJob {
         });
     }
 
-    /// The row groups, for [`place_ahead`], once every task is done.
-    pub fn finish(&self) -> EncodedAhead {
-        EncodedAhead {
+    /// The row groups, for [`place_ahead`], once every task is done; an error where the thread of one panicked.
+    pub fn finish(&self) -> Result<EncodedAhead> {
+        let batch = self
+            .encoded()
+            .ok_or_else(|| Error::new(ErrorKind::Internal, "a thread that encoded rows to save failed"))?;
+        Ok(EncodedAhead {
             first: 0,
-            batches: vec![self.encoded()],
-        }
+            batches: vec![batch],
+        })
     }
 
-    fn encoded(&self) -> EncodedBatch {
-        let columns = self
-            .results
-            .iter()
-            .map(|result| result.lock().take().expect("every task is done"));
-        EncodedBatch {
+    fn encoded(&self) -> Option<EncodedBatch> {
+        let columns = self.results.iter().map(|result| result.lock().take());
+        Some(EncodedBatch {
             bounds: self.bounds.clone(),
-            columns: columns.collect(),
-        }
+            columns: columns.collect::<Option<_>>()?,
+        })
     }
 
     fn unencoded(&self) -> EncodedBatch {
