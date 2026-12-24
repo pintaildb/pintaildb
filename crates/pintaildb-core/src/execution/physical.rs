@@ -9,6 +9,7 @@
 //! and pipelines are built from those roles. Execution is single-threaded for now, so the
 //! global and local states are one.
 
+use super::conjunction::{AsMarks, Keep, rows_of};
 use super::constraints;
 use super::expression_executor::{execute, execute_cached, select};
 use super::join_filter::{mask_of, select_blocks};
@@ -48,7 +49,7 @@ use pintaildb_common::sort_key::{
     create_row_keys, create_sort_keys, sort_collection,
 };
 use pintaildb_common::sync::SleepingMutex;
-use pintaildb_common::types::{ListEntry, LogicalType, PhysicalType};
+use pintaildb_common::types::{ListEntry, LogicalType, NativeType, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::VectorCache;
 use pintaildb_common::vector::{ChunkRows, DataChunk, SelectionVector, SharedStrs, StringCopy, Vector};
@@ -1165,6 +1166,35 @@ struct FilterConjunct<'a> {
     last_read: Vec<usize>,
 }
 
+/// The rows of a window that the first conjuncts of a filter keep ([`PhysicalTableScan::mark_part`]).
+struct Marked {
+    /// a bit for each row, 64 to a word; none before the first conjunct
+    marks: Vec<u64>,
+    /// how many rows are marked
+    count: usize,
+    /// how many conjuncts have been tested
+    conjuncts: usize,
+}
+
+impl Marked {
+    /// The lengths of the chunks that [`output_chunks`] makes of the rows by vector, for a window that starts with one.
+    fn chunk_lengths(&self) -> impl Iterator<Item = usize> {
+        let mut vectors = self
+            .marks
+            .chunks(STANDARD_VECTOR_SIZE / 64)
+            .map(|words| words.iter().map(|word| word.count_ones() as usize).sum::<usize>())
+            .peekable();
+        std::iter::from_fn(move || {
+            let mut length = vectors.next()?;
+            while let Some(next) = vectors.next_if(|next| length + next <= STANDARD_VECTOR_SIZE) {
+                length += next;
+            }
+            Some(length)
+        })
+        .filter(|&length| length > 0)
+    }
+}
+
 /// The rows of a row group a filtered scan reads and filters at once: a few vectors, so that a thread holds a part of
 /// the group rather than all of it, and the filters' work per pass is spread over enough rows.
 const FILTER_WINDOW: usize = 16 * STANDARD_VECTOR_SIZE;
@@ -1172,6 +1202,10 @@ const FILTER_WINDOW: usize = 16 * STANDARD_VECTOR_SIZE;
 /// Of how many rows of a window of a filtered scan fewer than one have to be kept for the chunks of the window to
 /// get their values as their own ([`PhysicalTableScan::filter_part`]).
 const OWN_ROWS_FRACTION: usize = 8;
+
+/// Of a window of a filtered scan, one row in this many or fewer left: the columns of the filter's next parts are read
+/// at those rows, not whole ([`PhysicalTableScan::mark_part`]).
+const FEW_MARKED: usize = 8;
 
 /// The positions in `column_ids` that an expression reads.
 /// Whether an aggregate of this kind keeps a value of each of its rows, for what its states take: not those that keep
@@ -1436,6 +1470,53 @@ impl PhysicalTableScan {
         FilterPlan { merged, unread }
     }
 
+    /// The first conjuncts of the filter, as far as they are ranges, over all rows `all` of a window, while many of
+    /// them are left: each column is read whole and tested where it is, into a bit for each row, instead of the rows
+    /// left being listed and picked out of every column after each conjunct. Leaves in `fetched` the columns that
+    /// something reads later, whole.
+    fn mark_part(
+        plan: &FilterPlan<'_>,
+        all: &[u32],
+        fetched: &mut [Option<Vector>],
+        fetch: &mut dyn FnMut(usize, &[u32]) -> Result<Vector>,
+    ) -> Result<Marked> {
+        let mut marked = Marked {
+            marks: Vec::new(),
+            count: all.len(),
+            conjuncts: 0,
+        };
+        for conjunct in &plan.merged {
+            let (Some(range), [position]) = (conjunct.range, conjunct.positions.as_slice()) else {
+                break;
+            };
+            if marked.count * FEW_MARKED <= all.len() {
+                break;
+            }
+            if fetched[*position].is_none() {
+                fetched[*position] = Some(fetch(*position, all)?);
+            }
+            let vector = fetched[*position].as_ref().expect("fetched above");
+            let Some(mut marks) = test_range(vector, all.len(), range, AsMarks) else {
+                break;
+            };
+            for &position in &conjunct.last_read {
+                fetched[position] = None;
+            }
+            if marked.conjuncts > 0 {
+                marks
+                    .iter_mut()
+                    .zip(&marked.marks)
+                    .for_each(|(mark, so_far)| *mark &= so_far);
+            }
+            marked = Marked {
+                count: marks.iter().map(|word| word.count_ones() as usize).sum(),
+                marks,
+                conjuncts: marked.conjuncts + 1,
+            };
+        }
+        Ok(marked)
+    }
+
     /// The filter of the scan over rows `part` of a group, reading the columns' rows with `fetch`.
     #[allow(clippy::too_many_arguments, reason = "the parts of a scan of one row group")]
     fn filter_part(
@@ -1467,12 +1548,39 @@ impl PhysicalTableScan {
         let mut selection: Arc<Vec<u32>> = Arc::new(rows);
         let mut fetched: Vec<Option<Vector>> = vec![None; self.column_ids.len()];
         let unread = &plan.unread;
+        let output: Vec<usize> = match &self.projection {
+            Some(positions) => positions.clone(),
+            None => (0..self.column_ids.len()).collect(),
+        };
+        // the conjuncts that rows are marked for: for one of them alone, only where nothing needs a list of its rows
+        let ranges = plan
+            .merged
+            .iter()
+            .take_while(|conjunct| conjunct.range.is_some())
+            .count();
+        let only_counts = output.is_empty() && ranges == plan.merged.len();
+        let mut done = 0;
+        if fetch_by_chunk && selection.len() == part.len() && (ranges > 1 || only_counts) {
+            let marked = Self::mark_part(plan, &selection, &mut fetched, fetch)?;
+            done = marked.conjuncts;
+            if marked.count == 0 {
+                return Ok(());
+            }
+            if only_counts && done == plan.merged.len() {
+                return marked
+                    .chunk_lengths()
+                    .try_for_each(|count| emit(DataChunk::from_columns(Vec::new(), count)));
+            }
+            if marked.count < selection.len() {
+                keep_rows(&mut fetched, &[], &mut selection, rows_of(&marked.marks));
+            }
+        }
         for FilterConjunct {
             expr: conjunct,
             positions,
             range,
             last_read,
-        } in &plan.merged
+        } in &plan.merged[done..]
         {
             let range = *range;
             for &position in positions {
@@ -1532,10 +1640,6 @@ impl PhysicalTableScan {
                 return Ok(());
             }
         }
-        let output: Vec<usize> = match &self.projection {
-            Some(positions) => positions.clone(),
-            None => (0..self.column_ids.len()).collect(),
-        };
         // the VARIANT fields of the rows left, of the row group's
         let fields: Vec<usize> = self
             .variant_fields()
@@ -1761,33 +1865,45 @@ fn constant_range(conjunct: &BoundExpr, position: usize) -> Option<(i64, i64)> {
     Some(range)
 }
 
-/// The rows of the first `count` of `vector` whose values are in `lower..=upper`, if it holds integers.
-fn select_range(vector: &Vector, count: usize, (lower, upper): (i64, i64)) -> Option<Vec<u32>> {
-    let unified = vector.to_unified(count);
-    // room for the 64 rows past the last that `select_blocks` writes before it cuts them back
-    let mut kept = Vec::with_capacity(count + 64);
+/// The rows of the first `count` of `vector` whose values are in `range`, if it holds integers.
+fn select_range(vector: &Vector, count: usize, range: (i64, i64)) -> Option<Vec<u32>> {
+    /// The rows that pass, ascending.
+    struct AsRows;
+    impl Keep for AsRows {
+        type Kept = Vec<u32>;
+        #[inline]
+        fn keep<T: NativeType>(self, values: &Vector, count: usize, test: impl Fn(T) -> bool) -> Vec<u32> {
+            // room for the 64 rows past the last that `select_blocks` writes before it cuts them back
+            let mut kept = Vec::with_capacity(count + 64);
+            select_blocks::<T>(&values.to_unified(count), count, false, &mut kept, |block| {
+                mask_of(&block.map(&test))
+            });
+            kept
+        }
+    }
+    test_range(vector, count, range, AsRows)
+}
+
+/// What `keep` gives for the first `count` rows of `vector` with values in `lower..=upper`, if it holds integers.
+fn test_range<K: Keep>(vector: &Vector, count: usize, (lower, upper): (i64, i64), keep: K) -> Option<K::Kept> {
     macro_rules! keep {
         ($t:ty) => {{
             // the bounds in the column's type: no value lies past what that holds
             if lower > i64::from(<$t>::MAX) || upper < i64::from(<$t>::MIN) {
-                return Some(kept);
+                return Some(keep.keep::<$t>(vector, count, |_| false));
             }
             let low = lower.max(i64::from(<$t>::MIN)) as $t;
             let high = upper.min(i64::from(<$t>::MAX)) as $t;
-            select_blocks::<$t>(&unified, count, false, &mut kept, |block| {
-                mask_of(&block.map(|value| value >= low && value <= high))
-            });
+            keep.keep::<$t>(vector, count, move |value| value >= low && value <= high)
         }};
     }
-    use pintaildb_common::types::PhysicalType;
-    match vector.logical_type().physical_type() {
+    Some(match vector.logical_type().physical_type() {
         PhysicalType::Int8 => keep!(i8),
         PhysicalType::Int16 => keep!(i16),
         PhysicalType::Int32 => keep!(i32),
         PhysicalType::Int64 => keep!(i64),
         _ => return None,
-    }
-    Some(kept)
+    })
 }
 
 /// What the threads of a [`PhysicalTableScan`] of a table in its file share.
@@ -12468,6 +12584,35 @@ mod tests {
                 let group_of: Vec<u8> = (0..32).map(|code| 255 - code * 5).collect();
                 let expected: Vec<u8> = codes.iter().map(|&code| group_of[code as usize]).collect();
                 assert_eq!(few.ids(&first, &group_of), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn marked_rows_make_the_same_chunks_as_listed_rows() {
+        // of 5 vectors: all rows, every third, none, one, all but the last
+        let keeps = |row: usize| match row / STANDARD_VECTOR_SIZE {
+            0 => true,
+            1 => row.is_multiple_of(3),
+            2 => false,
+            3 => row % STANDARD_VECTOR_SIZE == 77,
+            _ => row % STANDARD_VECTOR_SIZE != STANDARD_VECTOR_SIZE - 1,
+        };
+        for rows in [5 * STANDARD_VECTOR_SIZE, 4 * STANDARD_VECTOR_SIZE + 70, 65, 0] {
+            for keeps in [&keeps as &dyn Fn(usize) -> bool, &|row| row.is_multiple_of(5), &|_| {
+                false
+            }] {
+                let mut marks = vec![0u64; rows.div_ceil(64)];
+                let kept: Vec<u32> = (0..rows).filter(|&row| keeps(row)).map(|row| row as u32).collect();
+                kept.iter().for_each(|&row| marks[row as usize / 64] |= 1 << (row % 64));
+                assert_eq!(rows_of(&marks), kept);
+                let marked = Marked {
+                    marks,
+                    count: kept.len(),
+                    conjuncts: 1,
+                };
+                let listed: Vec<usize> = output_chunks(&kept, true).iter().map(|chunk| chunk.len()).collect();
+                assert_eq!(marked.chunk_lengths().collect::<Vec<_>>(), listed);
             }
         }
     }

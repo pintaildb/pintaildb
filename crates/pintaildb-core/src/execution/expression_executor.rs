@@ -6,7 +6,7 @@
 //! their condition and keep the rows where it is true (the C++ baseline's specialized `Select` paths
 //! are a later optimization).
 
-use super::or_filter::{self, AsSelection, Keep};
+use super::conjunction::{self, AsSelection, Keep};
 use crate::catalog::SequenceCatalogEntry;
 use crate::execution::run_plan;
 use crate::function::cast::{CastMode, cast_vector};
@@ -1475,42 +1475,13 @@ fn execute_sequence(
 
 /// `ExpressionExecutor::Select`: the rows of `input` for which a BOOLEAN expression is true.
 pub fn select(expr: &BoundExpr, input: &DataChunk) -> Result<(SelectionVector, usize)> {
-    // `SelectAnd`: each conjunct sees only the rows the ones before it kept, so that one that
-    // fails on the others (`json_exists(j, ..) AND json_deserialize_sql(j) ..`) does not
-    if let BoundExprKind::Conjunction { and: true, children } = &expr.kind
-        && children.len() > 1
+    // `SelectAnd` and `SelectOr`: a part that may fail sees only the rows the ones before it left open, so that a guard
+    // (`json_exists(j, ..) AND json_deserialize_sql(j) ..`, `g LIKE 'ke%' OR CAST(s AS ..) = ..`) keeps it from
+    // failing on the others
+    if let BoundExprKind::Conjunction { and, children } = &expr.kind
+        && conjunction::part_by_part(*and, children)
     {
-        let mut remaining: Vec<u32> = (0..input.len() as u32).collect();
-        for child in children {
-            if remaining.is_empty() {
-                break;
-            }
-            // a comparison of two columns tests the rows kept so far where they are, without a copy of them
-            if remaining.len() < input.len()
-                && let Some(kept) = select_column_pair(child, input, Some(&remaining))
-            {
-                remaining = kept;
-                continue;
-            }
-            let (selected, count) = if remaining.len() == input.len() {
-                select(child, input)?
-            } else {
-                select(child, &slice_rows(input, &remaining))?
-            };
-            if count == remaining.len() {
-                continue;
-            }
-            remaining = (0..count).map(|i| remaining[selected.get(i)]).collect();
-        }
-        let count = remaining.len();
-        return Ok((SelectionVector::from_vec(remaining), count));
-    }
-    // `SelectOr`: a disjunct that may fail sees only the rows the ones before it did not select, so that a
-    // guard (`g LIKE 'ke%' OR CAST(s AS ..) = ..`) keeps it from failing on the others
-    if let BoundExprKind::Conjunction { and: false, children } = &expr.kind
-        && or_filter::part_by_part(false, children)
-    {
-        return or_filter::select_or(children, input);
+        return conjunction::select_parts(*and, children, input);
     }
     if let BoundExprKind::JoinFilter {
         child,
