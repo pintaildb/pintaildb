@@ -53,6 +53,9 @@
 - Filters with several parts on a table in a database file are faster when most rows pass and the query doesn't output the
   filter's columns, as in `SELECT count(*) FROM t WHERE a < 990 AND b < 990`
   ([#61](https://github.com/pintaildb/pintaildb/pull/61)).
+- Filters with OR are faster, above all when their parts compare columns of numbers with constants, such as
+  `x = 5 OR y = 7` or `(a > 10 AND b < 5) OR c IN (1, 2)`
+  ([#57](https://github.com/pintaildb/pintaildb/pull/57)).
 
 ## 0.2.1
 
