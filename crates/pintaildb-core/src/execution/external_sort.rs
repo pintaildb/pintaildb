@@ -3,9 +3,9 @@
 //! The rows of an ORDER BY. Each thread gathers its own ([`LocalRows`]), as long as [`OperatorMemory`] gives them
 //! room; when it does not, the thread sorts those it has into a run that goes to a temporary file. At the end the rows
 //! in memory are sorted, on all threads, and gathered as they are asked for; if there are runs they are merged with
-//! them ([`Merge`]), in parts that threads do at once. Ties keep the order the rows came in: the order of their morsels, which the rows of a run have with them as a
-//! column after their own. What sorting them will take counts with them as they come. If there are too many runs to merge
-//! at once, they are merged into fewer first.
+//! them ([`Merge`]), in parts that threads do at once. Ties keep the order the rows came in: the order of their morsels,
+//! which the rows of a run have with them as a column after their own. What sorting them will take counts with them as
+//! they come. If there are too many runs to merge at once, they are merged into fewer first.
 
 use super::physical::check_buffered_rows;
 use super::temporary::{Buffered, OperatorMemory, SharedFile, SpillFile, current, estimated_bytes};
@@ -759,7 +759,7 @@ mod tests {
             for row in 0..count {
                 let number = morsel * STANDARD_VECTOR_SIZE + row;
                 let mixed = number * 7919 % 10_007;
-                let key = if mixed % 50 == 0 {
+                let key = if mixed.is_multiple_of(50) {
                     Value::null(LogicalType::INTEGER)
                 } else {
                     Value::integer((mixed % 300) as i32)
