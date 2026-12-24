@@ -17,6 +17,7 @@ use super::{
     TableCatalogEntry, TableConstraint, TableOrView, key,
 };
 use crate::execution::constraints;
+use crate::storage::block_manager::BlockReader;
 use parking_lot::{Mutex, RwLock};
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::types::LogicalType;
@@ -24,8 +25,8 @@ use pintaildb_common::value::Value;
 use pintaildb_common::vector::DataChunk;
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 /// Commits and starts of transactions are in one order. Across databases too, which does no harm.
 static CLOCK: AtomicU64 = AtomicU64::new(1);
@@ -54,6 +55,7 @@ pub struct TableOrigin {
     table: Arc<TableCatalogEntry>,
     /// Of the table of the database, to tell whether others changed it.
     version: u64,
+    moved: u64,
     rows: usize,
     transaction: u64,
     start: u64,
@@ -62,6 +64,13 @@ pub struct TableOrigin {
     updated_columns: Mutex<BTreeSet<usize>>,
     /// What the table had when the transaction started.
     indexes: Vec<Arc<IndexCatalogEntry>>,
+}
+
+/// The table of the database that an entry has its rows from, and how often a checkpoint had moved them by then.
+#[derive(Debug, Clone)]
+pub(crate) struct RowsFrom {
+    table: Arc<TableCatalogEntry>,
+    moved: u64,
 }
 
 fn conflict(update: bool) -> Error {
@@ -247,6 +256,32 @@ impl TableCatalogEntry {
             && origin.claimed.lock().is_empty()
             && origin.table.statistics.lock().version != origin.version;
         theirs_only.then_some(&origin.table)
+    }
+
+    /// The table of the database where a checkpoint put its rows elsewhere since this copy was made, and that is all
+    /// that happened to them: the blocks this copy has them in are free once its transaction is gone.
+    pub(crate) fn moved_by_checkpoint(&self) -> Option<&Arc<Self>> {
+        let origin = self.origin.as_ref()?;
+        let live = origin.table.statistics.lock();
+        let only_moved = live.moved != origin.moved && live.version - origin.version == live.moved - origin.moved;
+        (only_moved && self.statistics.lock().version == 0).then_some(&origin.table)
+    }
+
+    /// Where an entry that an ALTER makes of this one has its rows from: `latest` if it took those of the table of the
+    /// database as they are now.
+    pub(crate) fn rows_from(&self, latest: bool) -> Option<RowsFrom> {
+        let Some(origin) = &self.origin else {
+            return self.rows_from.clone();
+        };
+        let moved = if latest {
+            origin.table.statistics.lock().moved
+        } else {
+            origin.moved
+        };
+        Some(RowsFrom {
+            table: origin.table.clone(),
+            moved,
+        })
     }
 
     /// The keys of the table this one is a fork of, when they are those of this table too.
@@ -504,6 +539,8 @@ fn changed_entries(base: &[SchemaEntries], catalog: &Catalog) -> Vec<ChangedEntr
 #[derive(Debug, Default)]
 pub struct CatalogVersions {
     forks: usize,
+    /// what each of them holds, for the blocks it reads
+    readers: Vec<Weak<BlockReader>>,
     /// Those of them that wrote what keeps a checkpoint from running.
     writers: usize,
     owners: HashMap<String, u64>,
@@ -588,6 +625,11 @@ impl Catalog {
             .any(|(index, of)| *of == table && versions.owners.get(index).is_some_and(|owner| *owner != transaction))
     }
 
+    /// The transactions and streamed results that read the tables as they were when they started.
+    pub(crate) fn block_readers(&self) -> Vec<Weak<BlockReader>> {
+        self.versions.lock().readers.clone()
+    }
+
     /// Whether what changes here can conflict with a transaction.
     pub fn has_forks(&self) -> bool {
         self.versions.lock().forks > 0
@@ -659,7 +701,13 @@ impl Catalog {
             forked.insert(name.clone(), copy);
         }
         *catalog.schemas.write() = forked;
-        self.versions.lock().forks += 1;
+        let reader = Arc::new(BlockReader);
+        {
+            let mut versions = self.versions.lock();
+            versions.forks += 1;
+            versions.readers.retain(|reader| reader.strong_count() > 0);
+            versions.readers.push(Arc::downgrade(&reader));
+        }
         Fork {
             catalog,
             database: self.clone(),
@@ -671,6 +719,7 @@ impl Catalog {
             stops_checkpoints: false,
             held: Mutex::default(),
             shares_temp: false,
+            _reader: reader,
         }
     }
 }
@@ -679,9 +728,14 @@ impl TableCatalogEntry {
     fn fork_for(self: &Arc<Self>, schema: &Arc<SchemaCatalogEntry>, transaction: u64, start: u64) -> Arc<Self> {
         let rows = self.row_count();
         self.versions.lock().forks += 1;
+        let (version, moved) = {
+            let statistics = self.statistics.lock();
+            (statistics.version, statistics.moved)
+        };
         let origin = TableOrigin {
             table: self.clone(),
-            version: self.statistics.lock().version,
+            version,
+            moved,
             rows,
             transaction,
             start,
@@ -727,6 +781,8 @@ pub struct Fork {
     /// (`MetaTransaction`: the temporary objects are the connection's, whatever database a
     /// statement runs in).
     shares_temp: bool,
+    /// Its tables read blocks that a checkpoint may free. The last field: it goes after them.
+    _reader: Arc<BlockReader>,
 }
 
 impl Fork {
@@ -915,6 +971,17 @@ impl Fork {
                 fork: table.clone(),
                 change,
             });
+        }
+        // an entry takes its rows along: where a checkpoint freed the blocks they are in, those go with this transaction
+        for schema in self.catalog.schemas.read().values() {
+            for entry in schema.tables.read().values() {
+                if let TableOrView::Table(table) = entry
+                    && let Some(from) = &table.rows_from
+                    && from.table.statistics.lock().moved != from.moved
+                {
+                    table.leave_file()?;
+                }
+            }
         }
         let now = tick();
         self.apply_entries(&entries, now);

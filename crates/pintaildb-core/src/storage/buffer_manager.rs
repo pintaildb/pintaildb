@@ -143,6 +143,18 @@ impl BufferManager {
         self.state.lock().used
     }
 
+    /// Writes block `block_id`, and forgets what was in it before: it was free, but a transaction may have read it since
+    /// the checkpoint that freed it.
+    pub fn write_block(&self, block_id: u64, data: &[u8]) -> Result<()> {
+        self.blocks.write_block(block_id, data)?;
+        let mut state = self.state.lock();
+        if let Some(cached) = state.cached.remove(&block_id) {
+            state.used -= cached.size;
+            self.pool.release(cached.tag, cached.size);
+        }
+        Ok(())
+    }
+
     /// Forgets all blocks, after a checkpoint that changed what they hold.
     pub fn clear(&self) {
         let mut state = self.state.lock();
@@ -392,6 +404,29 @@ mod tests {
         assert!(!buffer.state.lock().cached.contains_key(&1));
         drop(buffer);
         assert_eq!(pool.used_memory(), 0);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// By itself this keeps old values from being read as new ones, and saved as them.
+    #[test]
+    fn a_block_written_to_is_read_again() {
+        let directory = std::env::temp_dir().join(format!("pintail-buffer-written-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let version = pintaildb_common::serializer::StorageVersion::DEFAULT;
+        let blocks = SingleFileBlockManager::create(&directory.join("b.db"), 16384, version, None).unwrap();
+        let (size, alloc) = (blocks.block_size(), blocks.block_alloc_size());
+        let pool = BufferPool::new(4 * alloc);
+        let buffer = BufferManager::new(Arc::new(blocks), pool.clone());
+        buffer.write_block(0, &vec![1; size]).unwrap();
+        let old = buffer.pin(0).unwrap();
+        buffer.write_block(0, &vec![2; size]).unwrap();
+        assert!(!buffer.state.lock().cached.contains_key(&0));
+        assert_eq!(pool.used_memory(), 0);
+        let new = buffer.pin(0).unwrap();
+        assert_eq!((old[0], new[0]), (1, 2));
+        assert_eq!(pool.used_memory(), alloc);
+        drop(buffer);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

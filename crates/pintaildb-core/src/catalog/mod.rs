@@ -603,6 +603,8 @@ pub struct TableCatalogEntry {
     rewrites: std::sync::atomic::AtomicU64,
     /// What this is a copy of, for a transaction.
     origin: Option<TableOrigin>,
+    /// Of an entry that an ALTER of a transaction made: where it has its rows from.
+    pub(crate) rows_from: Option<fork::RowsFrom>,
     /// The committed rows that a transaction deleted before it added a DEFERRED key, whose keys its
     /// commit still sees: C++ has them in no delete index of that key (a FIXME of its tests)
     pub deleted_before_key: Mutex<Option<ColumnDataCollection>>,
@@ -645,6 +647,8 @@ pub struct TableCatalogEntry {
 #[derive(Debug, Default)]
 pub struct TableStatistics {
     pub version: u64,
+    /// How many of `version` were a checkpoint, which put the rows elsewhere but changed none.
+    pub moved: u64,
     pub columns: Option<Arc<Vec<ColumnStatistics>>>,
     /// The rows and each column's distinct values, for the join order.
     pub distinct: Option<Arc<TableDistinctCounts>>,
@@ -1086,6 +1090,7 @@ impl TableCatalogEntry {
             index_trees: Mutex::default(),
             rewrites: Default::default(),
             origin: None,
+            rows_from: None,
             deleted_before_key: Mutex::default(),
             local_keys_from: Mutex::default(),
             lineage: next_lineage(),
@@ -1337,7 +1342,20 @@ impl TableCatalogEntry {
         *self.checkpointed.write() = Some(source.clone());
         *self.checkpointed_columns.write() = None;
         *self.source.write() = Some(source);
-        self.statistics.lock().forget();
+        let mut statistics = self.statistics.lock();
+        statistics.moved += 1;
+        statistics.forget();
+    }
+
+    /// Has all rows in memory and nothing in the file: a checkpoint freed the blocks it knows of.
+    pub(crate) fn leave_file(&self) -> Result<()> {
+        self.load_rows()?;
+        *self.read_from.write() = None;
+        *self.checkpointed.write() = None;
+        *self.checkpointed_columns.write() = None;
+        let mut ids = self.row_ids.lock();
+        *ids = Arc::new((**ids).clone().with_stored_groups(Vec::new()));
+        Ok(())
     }
 
     /// Reads rows that are still in a file into memory.

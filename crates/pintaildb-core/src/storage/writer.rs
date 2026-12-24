@@ -1930,7 +1930,7 @@ impl<'a> Writer<'a> {
         if self.deferred.is_some() {
             return Ok(());
         }
-        self.buffer.block_manager().write_block(block, data)
+        self.buffer.write_block(block, data)
     }
 
     /// `FlushPartialBlocks`.
@@ -1950,7 +1950,7 @@ impl<'a> Writer<'a> {
         } else {
             block
         };
-        self.buffer.block_manager().write_block(id, &data.lock())?;
+        self.buffer.write_block(id, &data.lock())?;
         if self.append {
             self.buffer.flushed_provisional(block, id);
         }
@@ -3843,7 +3843,7 @@ impl<'a> Writer<'a> {
             if in_file.contains_key(block) {
                 written_over.push((*block, data));
             } else {
-                blocks.write_block(*block, data)?;
+                self.buffer.write_block(*block, data)?;
             }
         }
         // past every block that this checkpoint, the last one or the log has
@@ -3871,7 +3871,11 @@ impl<'a> Writer<'a> {
             storage_compatibility: self.version.database_header_number(),
             ..blocks.header()
         })?;
-        blocks.set_free_list(free.into_iter().collect(), multi_use.into_iter().collect());
+        blocks.checkpointed(
+            free.into_iter().collect(),
+            multi_use.into_iter().collect(),
+            self.catalog.block_readers(),
+        );
         blocks.set_metadata_blocks(self.meta.iter().map(|(block, state)| (*block, state.free)).collect());
         check_abort(
             &self.abort,
