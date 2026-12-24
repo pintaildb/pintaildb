@@ -8070,8 +8070,6 @@ impl PhysicalOperator for PhysicalAggregate {
                     // `combine_aggr` keeps its states and combines them at the end, which threads can each keep
                     // a part of: the states it is planned for combine in any order (`CanCombineAggregateState`)
                     && (a.function.kind.is_order_independent()
-                        // the bits so far, as small as a sum
-                        || a.children.first().is_some_and(|input| a.function.reduces_bits(&input.return_type))
                         || (self.has_few_groups()
                             && a.children.first().is_some_and(|input| a.function.splits_exactly(&input.return_type)))
                         // `arg_min` and `arg_max` of groups: a thread's best row of a group, the better of them kept,
