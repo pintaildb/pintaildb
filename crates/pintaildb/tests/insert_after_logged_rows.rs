@@ -35,7 +35,7 @@ fn run(connection: &mut Connection, sql: &str) {
 fn row(connection: &mut Connection, sql: &str) -> Vec<String> {
     let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     (0..result.column_count())
-        .map(|column| result.value(0, column).try_to_string().unwrap())
+        .map(|column| result.value(column, 0).try_to_string().unwrap())
         .collect()
 }
 
@@ -115,7 +115,7 @@ fn child() {
 }
 
 fn tables(connection: &mut Connection) -> u64 {
-    let sql = "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'f'";
+    let sql = "SELECT count(*) FROM pintaildb_tables() WHERE database_name = 'f'";
     row(connection, sql)[0].parse().unwrap()
 }
 

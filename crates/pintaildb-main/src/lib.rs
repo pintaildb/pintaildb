@@ -10091,7 +10091,7 @@ mod tests {
             let result = c.query("SELECT count(*), coalesce(sum(i), 0) FROM t").unwrap();
             let sum = rows * rows.saturating_sub(1) / 2;
             assert_eq!(result.value(0, 0).try_to_string().unwrap(), rows.to_string());
-            assert_eq!(result.value(0, 1).try_to_string().unwrap(), sum.to_string());
+            assert_eq!(result.value(1, 0).try_to_string().unwrap(), sum.to_string());
         }
         drop((c, db));
         let _ = std::fs::remove_dir_all(&folder);
