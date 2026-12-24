@@ -1,6 +1,6 @@
 name: Miri
 
-# Checks the unsafe code in pintaildb-common for undefined behavior. It takes a bit more than an hour, so a pull request runs
+# Checks the unsafe code in pintaildb-common for undefined behavior. It takes about an hour, so a pull request runs
 # it only when it changes that crate; a release tag always does.
 on:
   push:

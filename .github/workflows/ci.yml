@@ -1,7 +1,7 @@
 name: CI
 
 # Runs for a pull request, a release tag or by hand. A push to main runs nothing: its changes come from pull requests,
-# which ran this. Miri has a workflow of its own (miri.yml), as it takes over an hour.
+# which ran this. Miri has a workflow of its own (miri.yml), as it takes about an hour.
 on:
   push:
     tags: ["v*"]
