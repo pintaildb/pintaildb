@@ -37,6 +37,9 @@
 
 ### Fixes
 
+- A large `INSERT` or `COPY` into a table whose earlier rows no checkpoint has written to the file yet no longer keeps all its
+  rows in memory: 6 million rows take 260 MB at a `memory_limit` of 200 MB, where they took 4.3 GB, and half the time
+  ([#78](https://github.com/pintaildb/pintaildb/pull/78)).
 - `CREATE TABLE AS` and `COPY` into a table keep closer to a low `memory_limit`: at 200 MB, saving 6 million rows takes 270 MB,
   where it took 475. Below that, saving takes longer than before, as fewer threads compress
   ([#77](https://github.com/pintaildb/pintaildb/pull/77)).
@@ -114,6 +117,8 @@
   ([#76](https://github.com/pintaildb/pintaildb/pull/76)).
 - `min` and `max` of numbers, dates and times without GROUP BY are faster
   ([#75](https://github.com/pintaildb/pintaildb/pull/75)).
+- `sum` and `avg` of whole numbers and small DECIMALs without GROUP BY are faster behind a filter on a table in a database
+  file ([#79](https://github.com/pintaildb/pintaildb/pull/79)).
 
 ## 0.2.1
 
