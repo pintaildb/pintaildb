@@ -39,7 +39,7 @@ fn row(connection: &mut Connection, sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// The database of `folder`, with small row groups, whose log is only written to the file by a CHECKPOINT.
+/// The database of `folder`, with small row groups, whose log goes to the file with a CHECKPOINT, or as it is opened.
 fn open(folder: &Path) -> Connection {
     let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
     let file = folder.join("rows.db").display().to_string();
@@ -348,7 +348,7 @@ fn a_crash_at_each_point_leaves_all_rows_or_none() {
     let mut connection = open(&clean.0);
     let insert = format!("INSERT INTO t0 SELECT * FROM {}", source(&clean.0, 1));
     let create = [
-        "CREATE TABLE t0 (i BIGINT, s VARCHAR)",
+        "CREATE OR REPLACE TABLE t0 (i BIGINT, s VARCHAR)",
         "INSERT INTO t0 VALUES (-1, 'first')",
     ];
     for statement in create
@@ -368,13 +368,14 @@ fn a_crash_at_each_point_leaves_all_rows_or_none() {
     ] {
         let folder = Folder::new(point);
         let mut connection = open(&folder.0);
-        for statement in create {
-            run(&mut connection, statement);
-        }
         let in_commit = point == "before_wal_flush";
-        // more than once, as blocks that are lost add up
+        // more than once, as blocks that are lost add up; opening the file writes what is in the log to it, so that the
+        // table is made anew for its rows to be in the log only
         for _ in 0..3 {
-            if !in_commit && row(&mut connection, "SELECT count(*) FROM t0")[0] == "1" {
+            for statement in create {
+                run(&mut connection, statement);
+            }
+            if !in_commit {
                 run(&mut connection, &insert);
             }
             run(&mut connection, &format!("SET debug_checkpoint_abort = '{point}'"));
@@ -394,11 +395,8 @@ fn a_crash_at_each_point_leaves_all_rows_or_none() {
         let (bytes, used) = size(&mut connection, &folder.0);
         println!("{point}: {bytes} bytes, {used} blocks used; without a crash: {expected:?}");
         assert_eq!(used, expected.1, "{point}");
-        // two blocks of metadata may be elsewhere
-        assert!(
-            bytes <= expected.0 + 2 * 262_144,
-            "{point}: {bytes} bytes, {expected:?}"
-        );
+        // each table took the place of the one before, which the file had until the checkpoint after
+        assert!(bytes <= 3 * expected.0, "{point}: {bytes} bytes, {expected:?}");
     }
 }
 
