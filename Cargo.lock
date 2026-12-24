@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "benchmark"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "pintaildb",
  "regex",
@@ -3270,7 +3270,7 @@ dependencies = [
 
 [[package]]
 name = "sqllogictest"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "clap",
  "libc",
