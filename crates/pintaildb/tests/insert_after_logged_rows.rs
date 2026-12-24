@@ -396,14 +396,38 @@ fn a_crash_at_each_point_leaves_all_rows_or_none() {
         check(&mut connection, 0, true);
         let (bytes, used) = size(&mut connection, &folder.0);
         println!("{point}: {bytes} bytes, {used} blocks used; without a crash: {expected:?}");
-        // the lists of the file itself take a block more or less
-        let blocks = |used: &str| used.parse::<u64>().unwrap();
-        assert!(
-            blocks(&used) <= blocks(&expected.1) + 1,
-            "{point}: {used} blocks, {expected:?}"
-        );
+        // Those used are the blocks of the rows and one of metadata, no more and no less. The rows can take a block less
+        // than without a crash, as opening the file writes them again, all at once.
+        let data = "SELECT count(DISTINCT block_id) FROM pragma_storage_info('t0') WHERE block_id >= 0";
+        let data: u64 = row(&mut connection, data)[0].parse().unwrap();
+        assert_eq!(used, (data + 1).to_string(), "{point}");
         // each table took the place of the one before, which the file had until the checkpoint after
         assert!(bytes <= 3 * expected.0, "{point}: {bytes} bytes, {expected:?}");
+        // nor is a block free that has rows: more rows than fit in the free ones change none
+        let hash = "SELECT count(*), sum(hash(i, s, rowid)) FROM t0";
+        let before = row(&mut connection, hash);
+        for n in 1..5 {
+            let sql = format!("CREATE TABLE t{n} AS SELECT i, md5(i::VARCHAR) AS s FROM range({ROWS}) r(i)");
+            run(&mut connection, &sql);
+            run(&mut connection, "CHECKPOINT");
+        }
+        let after = size(&mut connection, &folder.0).0;
+        assert!(
+            after > bytes,
+            "{point}: {after} bytes after {bytes}, so some blocks are still free"
+        );
+        drop(connection);
+        connection = open(&folder.0);
+        assert_eq!(row(&mut connection, hash), before, "{point}");
+        for n in 1..5 {
+            let sql = format!("SELECT count(*) FILTER (s = md5(i::VARCHAR)), sum(i) FROM t{n}");
+            let sum = ROWS * (ROWS - 1) / 2;
+            assert_eq!(
+                row(&mut connection, &sql),
+                [ROWS.to_string(), sum.to_string()],
+                "{point}"
+            );
+        }
     }
 }
 
