@@ -7,11 +7,12 @@
 ### Changes that may need attention
 
 - **Data could be lost or saved wrong, in all versions up to 0.2.1, where several connections of one program use a database at
-  the same time,** at least one of them in a transaction or reading a streamed result. Everyone who works that way, the server
-  included, should update; see Fixes for what had to come together. One connection alone is not affected, and databases in memory
-  only by the problem with `ALTER TABLE` and `COMMENT ON`. Until you can update: don't run these two in a transaction while others
-  write to the table, insert new rows before you delete or update others in the same transaction, and don't drop or empty tables
-  while a transaction or a streamed result is open.
+  the same time.** Most of it needs a transaction or a streamed result that is open meanwhile, or a table with a `DEFERRED` key.
+  Everyone who works that way, the server included, should update; see Fixes for what had to come together. One connection alone
+  is not affected, and databases in memory only by the problems with `ALTER TABLE`, `COMMENT ON` and `DEFERRED` keys. Until you
+  can update: don't run these two in a transaction while others write to the table, insert new rows before you delete or update
+  others in the same transaction, don't drop or empty tables while a transaction or a streamed result is open, and let only one
+  connection at a time write to a database that has a `DEFERRED` key.
 - A transaction that changes both the rows of a table and its definition (`ALTER TABLE`, `COMMENT ON`) now reads the table into
   memory at its commit, if another connection made a checkpoint meanwhile.
 
@@ -31,6 +32,9 @@
   `COMMIT` fails with a transaction conflict and changes nothing: run it again. A `MERGE` or an
   `INSERT ... ON CONFLICT DO NOTHING` of others counts as a change even if it changed no row
   ([#90](https://github.com/pintaildb/pintaildb/pull/90)).
+- In a database that has a table with a `DEFERRED` key, a statement that waited for another connection's and was then refused
+  because of that key also took back what the other had just committed, in any table and without an error. Now it takes back
+  only its own changes ([#87](https://github.com/pintaildb/pintaildb/pull/87)).
 
 ## 0.2.1
 
