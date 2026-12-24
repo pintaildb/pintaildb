@@ -19,6 +19,8 @@
 
 ### Fixes
 
+- `ORDER BY` of more rows than fit in memory stays near `memory_limit`, where it could take three times the limit
+  ([#60](https://github.com/pintaildb/pintaildb/pull/60)).
 - `finalize(avg(x) EXPORT_STATE)` of times before 1970 gives what `avg(x)` gives. Before, it could be a microsecond less
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - `median`, the quantiles, `mad`, `string_agg`, `list` and aggregates with ORDER BY keep to `memory_limit`, where they
