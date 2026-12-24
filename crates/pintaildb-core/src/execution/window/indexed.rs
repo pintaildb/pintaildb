@@ -13,6 +13,7 @@ use crate::execution::{interrupt, workers};
 use crate::function::aggregates::{
     AggregateFunction, AggregateKind, AggregateState, ordered_as_stored, value_key_buffer,
 };
+use crate::function::exact_sum::ExactSum;
 use crate::function::holistic::{self, Quantile, mad_of};
 use crate::function::holistic_states::{Dev, is_deviation};
 use crate::function::hyperloglog::{HyperLogLog, M};
@@ -96,25 +97,102 @@ struct Doubles<'a> {
     usable: &'a [bool],
 }
 
-impl Fold for Doubles<'_> {
-    type State = (f64, u64);
+/// The sum of some DOUBLEs, which values can be taken out of again.
+#[derive(Clone, Copy, Default)]
+struct DoubleState {
+    sum: ExactSum,
+    /// how many values there are, at most one for each position
+    count: u32,
+    /// how many of them have the [`ExactSum::top`] of the sum
+    at_top: u32,
+}
 
-    fn empty(&self) -> (f64, u64) {
-        (0.0, 0)
-    }
-
+impl DoubleState {
+    /// Counts `count` values more whose highest top is `top`, which `at_top` of them have; before they are added.
     #[inline]
-    fn add(&self, state: &mut (f64, u64), position: usize) {
-        if self.usable[position] {
-            state.0 += self.data[position];
-            state.1 += 1;
+    fn count(&mut self, count: u32, top: u8, at_top: u32) {
+        self.count += count;
+        match top.cmp(&self.sum.top()) {
+            Ordering::Greater => self.at_top = at_top,
+            Ordering::Equal => self.at_top += at_top,
+            Ordering::Less => {}
         }
     }
 
     #[inline]
-    fn combine(&self, state: &mut (f64, u64), other: &(f64, u64)) {
-        state.0 += other.0;
-        state.1 += other.1;
+    fn add(&mut self, value: f64) {
+        let top = ExactSum::top_of(value);
+        self.count(1, top, u32::from(top != 0));
+        self.sum.add(value);
+    }
+
+    /// Takes out a value that was added; false where that doesn't give the sum of the others.
+    #[inline]
+    fn remove(&mut self, value: f64) -> bool {
+        self.count -= 1;
+        let top = ExactSum::top_of(value);
+        if top != 0 && top == self.sum.top() {
+            self.at_top -= 1;
+            if self.at_top == 0 {
+                return false;
+            }
+        }
+        self.sum.add(-value);
+        value.is_finite()
+    }
+}
+
+impl Doubles<'_> {
+    /// The state of the frame `to`, from that of the frame `from`, where only a few rows come and go.
+    #[inline]
+    fn moved(&self, mut state: DoubleState, from: (usize, usize), to: (usize, usize)) -> Option<DoubleState> {
+        const FEW: usize = 16;
+        if to.0 < from.0 || to.1 < from.1 || to.0 >= from.1 || (to.0 - from.0) + (to.1 - from.1) > FEW {
+            return None;
+        }
+        (from.1..to.1).for_each(|position| self.add(&mut state, position));
+        (from.0..to.0)
+            .all(|position| !self.usable[position] || state.remove(self.data[position]))
+            .then_some(state)
+    }
+}
+
+impl Fold for Doubles<'_> {
+    type State = DoubleState;
+
+    fn empty(&self) -> DoubleState {
+        DoubleState::default()
+    }
+
+    #[inline]
+    fn add(&self, state: &mut DoubleState, position: usize) {
+        if self.usable[position] {
+            state.add(self.data[position]);
+        }
+    }
+
+    #[inline]
+    fn combine(&self, state: &mut DoubleState, other: &DoubleState) {
+        state.count(other.count, other.sum.top(), other.at_top);
+        state.sum.combine(&other.sum);
+    }
+
+    fn add_range(&self, state: &mut DoubleState, positions: Range<usize>) {
+        const VALUES: usize = 16;
+        for from in positions.clone().step_by(VALUES) {
+            let part = from..(from + VALUES).min(positions.end);
+            let (mut values, mut count) = ([0f64; VALUES], 0);
+            for (&value, &usable) in self.data[part.clone()].iter().zip(&self.usable[part]) {
+                values[count] = value;
+                count += usize::from(usable);
+            }
+            let values = &values[..count];
+            let tops = values.iter().map(|&value| ExactSum::top_of(value));
+            let top = tops.clone().max().unwrap_or(0);
+            let at_top = tops.filter(|&of| of != 0 && of == top).count();
+            state.count(count as u32, top, at_top as u32);
+            state.sum.add_all(values);
+        }
     }
 }
 
@@ -365,6 +443,12 @@ impl<F: Fold> Fold for Partition<'_, F> {
     #[inline]
     fn add(&self, state: &mut F::State, position: usize) {
         self.fold.add(state, self.begin + position);
+    }
+
+    #[inline]
+    fn add_range(&self, state: &mut F::State, positions: Range<usize>) {
+        self.fold
+            .add_range(state, self.begin + positions.start..self.begin + positions.end);
     }
 
     #[inline]
@@ -624,16 +708,20 @@ impl Evaluation<'_> {
                 };
                 self.summed(function, frames, &self.ranges(), || &sum_at).map(Some)
             }
-            // in the order of the argument's own ORDER BY, each frame is another order of the rows
-            (SumDouble | AvgDouble, Some(input))
-                if input.physical_type() == PhysicalType::Double && self.arg_keys.is_none() =>
-            {
+            // (the same in any order, so also in that of an ORDER BY of the argument)
+            (SumDouble | AvgDouble, Some(input)) if input.physical_type() == PhysicalType::Double => {
                 let fold = Doubles {
                     data: input.data::<f64>(),
                     usable: &self.usable_mask(true),
                 };
-                self.indexed_fold(fold, frames, |_, (sum, count)| {
-                    Ok(AggregateState::Double { sum, count })
+                if !exported && window.return_type == LogicalType::DOUBLE {
+                    return self.double_sums(&fold, frames, function.kind == AvgDouble).map(Some);
+                }
+                self.indexed_fold(fold, frames, |_, state| {
+                    Ok(AggregateState::Double {
+                        sum: Box::new(state.sum),
+                        count: state.count.into(),
+                    })
                 })
             }
             (Holistic(kind), Some(input))
@@ -908,6 +996,34 @@ impl Evaluation<'_> {
                 None => column.set_null(index, true),
             }
             Ok(())
+        })
+    }
+
+    /// `sum` and `avg` of DOUBLEs. A frame that few rows leave and enter goes on from the one before, as in sums that
+    /// don't round the values can be taken out again; the others are folds of a tree.
+    fn double_sums(&self, fold: &Doubles, frames: Frames, average: bool) -> Result<Pieces> {
+        let folds = self.folds(fold, frames)?;
+        let moves = self.window.exclude == WindowExclude::NoOther;
+        self.per_work(0, |range| {
+            let count = range.len();
+            let mut column = Results::new(self.window, count).column;
+            let mut before: Option<((usize, usize), DoubleState)> = None;
+            for (index, position) in range.enumerate() {
+                check_at(position)?;
+                let frame = frames[position];
+                let state = before
+                    .and_then(|(from, state)| fold.moved(state, from, frame))
+                    .unwrap_or_else(|| self.fold_at(&folds, frames, position));
+                match state.count {
+                    0 => column.set_null(index, true),
+                    count => {
+                        let sum = state.sum.value();
+                        column.data_mut::<f64>()[index] = if average { sum / f64::from(count) } else { sum };
+                    }
+                }
+                before = moves.then_some((frame, state));
+            }
+            Ok((column, count))
         })
     }
 
@@ -1258,8 +1374,11 @@ impl Evaluation<'_> {
                     data: input.data::<f64>(),
                     usable: &self.usable_mask(true),
                 };
-                return self.distinct_folds(&fold, frames, |_, (sum, count)| {
-                    Ok(AggregateState::Double { sum, count })
+                return self.distinct_folds(&fold, frames, |_, state| {
+                    Ok(AggregateState::Double {
+                        sum: Box::new(state.sum),
+                        count: state.count.into(),
+                    })
                 });
             }
             (Holistic(kind), PhysicalType::Double)
