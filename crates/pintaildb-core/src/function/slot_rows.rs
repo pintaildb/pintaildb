@@ -8,6 +8,7 @@
 //! tells a NULL from a value are the rows less the NULLs, whose word an aggregate gets with its first NULL.
 
 use super::aggregates::{AggregateFunction, AggregateKind, DoubleSum, ExtremeOf, IntegerSum, StateList, ValueList};
+use super::exact_sum::ExactSum;
 use pintaildb_common::types::{Interval, LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::vector::{SelectionVector, SharedStr, SharedStrs, Vector};
 
@@ -88,6 +89,7 @@ enum CellKind {
     Narrow,
     /// a sum of 64-bit values in 128 bits, the low word first
     Wide,
+    /// an [`ExactSum`]
     Double,
     /// the greatest key, of a `min` the greatest complement of one
     Extreme(ExtremeOf),
@@ -103,8 +105,9 @@ impl CellKind {
     fn words(&self) -> usize {
         match self {
             Self::Count => 0,
-            Self::Narrow | Self::Double | Self::Extreme(_) | Self::Real(_) | Self::Boolean(_) => 1,
+            Self::Narrow | Self::Extreme(_) | Self::Real(_) | Self::Boolean(_) => 1,
             Self::Wide | Self::Interval(_) => 2,
+            Self::Double => 4,
         }
     }
 
@@ -575,7 +578,7 @@ impl SlotRows {
                         add_wide(&mut row[at..at + 2], sums[i].sum as u128);
                     }
                     (CellKind::Double, StateList::DoubleSums(sums)) => {
-                        row[at] = (f64::from_bits(row[at]) + sums[i].sum).to_bits();
+                        change_sum(&mut row[at..], |sum| sum.combine(&sums[i].sum));
                     }
                     (CellKind::Extreme(of), StateList::Extremes(keys, _)) => {
                         if let Some(key) = keys[i] {
@@ -696,7 +699,7 @@ impl SlotRows {
                     ),
                     CellKind::Double => StateList::DoubleSums(
                         rows.map(|row| DoubleSum {
-                            sum: f64::from_bits(row[at]),
+                            sum: sum_of(&row[at..]),
                             count: count(row),
                         })
                         .collect(),
@@ -742,7 +745,7 @@ fn add_states(to: &mut [u64], from: &[u64], cells: &[Cell]) {
             CellKind::Count => {}
             CellKind::Narrow => to[at] = to[at].wrapping_add(from[at]),
             CellKind::Wide => add_wide(&mut to[at..at + 2], wide(&from[at..at + 2])),
-            CellKind::Double => to[at] = (f64::from_bits(to[at]) + f64::from_bits(from[at])).to_bits(),
+            CellKind::Double => change_sum(&mut to[at..], |sum| sum.combine(&sum_of(&from[at..]))),
             CellKind::Extreme(_) | CellKind::Boolean(_) => to[at] = to[at].max(from[at]),
             CellKind::Real(_) => keep_greater(&mut to[at], from[at]),
             CellKind::Interval(_) => keep_longer(&mut to[at..at + 2], [from[at], from[at + 1]]),
@@ -769,8 +772,8 @@ fn add_values(words: &mut [u64], stride: usize, cell: &Cell, rows: impl Iterator
         }
         CellKind::Double => {
             for (id, value) in rows {
-                let sum = &mut words[id as usize * stride + at];
-                *sum = (f64::from_bits(*sum) + f64::from_bits(value)).to_bits();
+                let words = &mut words[id as usize * stride + at..];
+                change_sum(words, |sum| sum.add(f64::from_bits(value)));
             }
         }
         CellKind::Extreme(_) | CellKind::Boolean(_) => {
@@ -794,6 +797,21 @@ fn add_intervals(words: &mut [u64], stride: usize, at: usize, rows: impl Iterato
         let at = id as usize * stride + at;
         keep_longer(&mut words[at..at + 2], value);
     }
+}
+
+/// The sum of doubles whose words are the first of `words`.
+#[inline(always)]
+fn sum_of(words: &[u64]) -> ExactSum {
+    ExactSum::from_words(*words.first_chunk().expect("the words of a sum"))
+}
+
+/// Changes the sum of doubles whose words are the first of `words`.
+#[inline(always)]
+fn change_sum(words: &mut [u64], change: impl FnOnce(&mut ExactSum)) {
+    let words = words.first_chunk_mut().expect("the words of a sum");
+    let mut sum = ExactSum::from_words(*words);
+    change(&mut sum);
+    *words = sum.to_words();
 }
 
 fn wide(words: &[u64]) -> u128 {
@@ -1911,8 +1929,9 @@ impl KeyTable {
                     add_wide(&mut state[at..at + 2], sum as u128);
                 }
                 CellKind::Double => {
-                    let sum = words.fold(f64::from_bits(state[at]), |sum, word| sum + f64::from_bits(word));
-                    state[at] = sum.to_bits();
+                    change_sum(&mut state[at..], |sum| {
+                        words.for_each(|word| sum.add(f64::from_bits(word)))
+                    });
                 }
                 CellKind::Extreme(_) | CellKind::Boolean(_) => state[at] = words.fold(state[at], u64::max),
                 CellKind::Real(_) => words.for_each(|word| keep_greater(&mut state[at], word)),

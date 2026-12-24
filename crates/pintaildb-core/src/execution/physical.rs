@@ -4947,9 +4947,6 @@ pub struct PhysicalAggregate {
     /// whether the state of a thread went into `state` (one that spilled), so that `state` has more
     /// than what pipelines on one thread sank
     merged_locals: AtomicBool,
-    /// for an aggregate without groups that adds DOUBLEs ([`Self::in_morsel_order`]): what each morsel of its
-    /// input gave, by the morsel, put together in their order when the aggregate finishes
-    morsel_states: Mutex<Vec<(usize, Vec<AggregateSinkState>)>>,
     output: Mutex<Vec<DataChunk>>,
     /// where rows go past the memory limit, for an aggregate that can spill
     spill: Option<AggregateSpill>,
@@ -6024,7 +6021,6 @@ impl PhysicalAggregate {
             state: Mutex::new(state),
             locals: Mutex::default(),
             merged_locals: AtomicBool::new(false),
-            morsel_states: Mutex::default(),
             output: Mutex::default(),
         }
         .with_spill()
@@ -6948,7 +6944,7 @@ impl PhysicalAggregate {
                     let id = id as usize;
                     rows[id] += 1;
                     integer_sums[id].sum += i128::from(integer);
-                    double_sums[id].sum += double;
+                    double_sums[id].sum.add(double);
                 }
             }
             (integers, narrow, doubles) => {
@@ -6970,7 +6966,7 @@ impl PhysicalAggregate {
                 for (values, sums) in doubles {
                     let (values, sums): (&[f64], &mut [_]) = (values, &mut sums[..slot_count]);
                     for (&id, &value) in ids.iter().zip(values) {
-                        sums[id as usize].sum += value;
+                        sums[id as usize].sum.add(value);
                     }
                 }
             }
@@ -8060,22 +8056,12 @@ impl PhysicalOperator for PhysicalAggregate {
         let states: &mut Vec<AggregateSinkState> = local.downcast_mut().expect("aggregate local state");
         self.sink_chunk(chunk, states, self.spill.as_ref().map(|s| &s.target))
     }
-    fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
-        if !self.in_morsel_order() {
-            // the groups of the next morsel are not known to go on from those of this one
-            let states: &mut Vec<AggregateSinkState> = local.downcast_mut().expect("aggregate local state");
-            for table in states.iter_mut().filter_map(|state| state.table.as_mut()) {
-                table.cut();
-            }
-            return Ok(());
+    fn batch_done_local(&self, local: &mut LocalSinkState, _batch: usize) -> Result<()> {
+        // the groups of the next morsel are not known to go on from those of this one
+        let states: &mut Vec<AggregateSinkState> = local.downcast_mut().expect("aggregate local state");
+        for table in states.iter_mut().filter_map(|state| state.table.as_mut()) {
+            table.cut();
         }
-        // the morsel's sums apart, to be added in the order of the morsels rather than of the threads
-        let fresh = self.local_sink_state();
-        let states = std::mem::replace(local, fresh);
-        let states = *states
-            .downcast::<Vec<AggregateSinkState>>()
-            .expect("aggregate local state");
-        self.morsel_states.lock().push((batch, states));
         Ok(())
     }
     fn combine_local(&self, local: LocalSinkState) -> Result<()> {
@@ -8138,14 +8124,6 @@ impl PhysicalOperator for PhysicalAggregate {
     }
     fn finalize(&self) -> Result<()> {
         let mut states = self.state.lock();
-        // what each morsel gave, in the order of the morsels: the same sum of DOUBLEs however threads took them
-        let mut morsels = std::mem::take(&mut *self.morsel_states.lock());
-        morsels.sort_by_key(|(batch, _)| *batch);
-        for (_, morsel) in morsels {
-            for (state, local) in states.iter_mut().zip(morsel) {
-                self.merge_groups(state, local)?;
-            }
-        }
         for state in states.iter_mut() {
             self.finish_slots(state)?;
         }
@@ -9361,20 +9339,6 @@ impl PhysicalAggregate {
         hashed.table = None;
         *local = hashed;
         Ok(())
-    }
-
-    /// Whether the states of the morsels of a parallel input are put together in the order of the morsels: an
-    /// aggregate without groups that adds DOUBLEs, whose sum depends on the order it adds them in. Threads take
-    /// morsels as they come, so in the order threads finish its sum would change from run to run (when a table's
-    /// groups are split into several morsels each); C++ gives each thread whole row groups.
-    fn in_morsel_order(&self) -> bool {
-        use crate::function::aggregates::AggregateKind;
-        self.grouping_sets.len() == 1
-            && self.grouping_sets[0].groups.is_empty()
-            && self
-                .aggregates
-                .iter()
-                .any(|a| matches!(a.function.kind, AggregateKind::SumDouble | AggregateKind::AvgDouble))
     }
 
     /// What a chunk gives the groups and the aggregates: the part threads need no lock for.

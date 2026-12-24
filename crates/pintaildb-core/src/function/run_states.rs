@@ -4,6 +4,7 @@
 //! the system either.
 
 use super::aggregates::{DoubleSum, ExtremeOf, IntegerSum, StateList};
+use super::exact_sum::ExactSum;
 use super::slot_rows::{is_signed, keys_of_words, words_of_keys};
 use std::ops::Range;
 
@@ -54,7 +55,7 @@ enum Values {
     Nothing,
     Integers(Vec<i64>),
     Narrow(Vec<i64>),
-    Doubles(Vec<f64>),
+    Doubles(Vec<ExactSum>),
     /// the least or greatest values of groups that all have one, as words ([`words_of_keys`])
     Extremes(Vec<u64>, ExtremeOf),
 }
@@ -123,7 +124,7 @@ impl PackedStates {
         let values = match &self.values {
             Values::Nothing => 0,
             Values::Integers(values) | Values::Narrow(values) => values.capacity(),
-            Values::Doubles(values) => values.capacity(),
+            Values::Doubles(values) => values.capacity() * 4,
             Values::Extremes(words, _) => words.capacity(),
         };
         counts + values * std::mem::size_of::<u64>()
@@ -234,10 +235,13 @@ mod tests {
         same(
             &StateList::DoubleSums(
                 [(0.5, 1), (-0.0, 1), (f64::INFINITY, 1), (1e300, 7)]
-                    .map(|(sum, count)| DoubleSum { sum, count })
+                    .map(|(sum, count)| DoubleSum {
+                        sum: ExactSum::of(sum),
+                        count,
+                    })
                     .to_vec(),
             ),
-            48,
+            144,
         );
         for least in [false, true] {
             let words = |ty: LogicalType, words: [u64; 4]| {
