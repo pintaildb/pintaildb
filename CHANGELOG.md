@@ -109,7 +109,7 @@
 - `min` and `max` of numbers, dates and times without GROUP BY are faster
   ([#75](https://github.com/pintaildb/pintaildb/pull/75)).
 - `sum` and `avg` of whole numbers and small DECIMALs without GROUP BY are faster behind a filter on a table in a database
-  file.
+  file ([#79](https://github.com/pintaildb/pintaildb/pull/79)).
 
 ## 0.2.1
 
