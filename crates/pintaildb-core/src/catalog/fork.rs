@@ -295,6 +295,10 @@ impl TableCatalogEntry {
             std::sync::atomic::Ordering::Relaxed,
         );
         *table.source.write() = source;
+        if origin.is_none() {
+            // of a transaction, whose rows stay in memory until its commit, a copy has none
+            table.set_ahead(schema);
+        }
         table.set_checkpointed_columns(self.checkpointed(), self.checkpointed_columns());
         {
             // what is known of the rows stays known, other than how often they changed
@@ -999,7 +1003,7 @@ impl Fork {
                 Some(temp) => temp,
                 None => schemas
                     .entry(name.clone())
-                    .or_insert_with(|| Arc::new(schema.empty_like()))
+                    .or_insert_with(|| Arc::new(schema.empty_like().with_ahead(&self.database)))
                     .clone(),
             };
             {
