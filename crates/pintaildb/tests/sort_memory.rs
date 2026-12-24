@@ -1,0 +1,77 @@
+//! An ORDER BY of more rows than fit in the memory limit stays near it: what sorting takes besides the rows (their keys,
+//! an entry for each, their place in the input) counts too. The rows are those of a sort without a limit, in the same
+//! order, with ties as they came in. Each sort runs in a process of its own, whose memory is watched from here.
+#![cfg(unix)]
+
+use pintaildb::Database;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const ROWS: usize = 1_500_000;
+const CASE: &str = "PINTAILDB_TEST_SORT";
+
+/// What the process of a case does: the statements in the variable, one after another.
+#[test]
+fn one_sort() {
+    let Ok(statements) = std::env::var(CASE) else {
+        return;
+    };
+    let db = Database::open_in_memory().unwrap();
+    let mut connection = db.connect().unwrap();
+    for sql in statements.split(';') {
+        connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+/// Sorts by `orders` into `file` within `limit`: the most memory that its process was seen to use, in MB.
+fn sort(orders: &str, limit: &str, file: &Path) -> usize {
+    let statements = format!(
+        "SET threads = 4;SET memory_limit = '{limit}';SET temp_directory = '{file}.spill';\
+         COPY (SELECT (i * 7919) % 1000 AS k, i, 'a comment that is not short, number ' || (i * 7919) % 100003 AS s \
+         FROM range({ROWS}) r(i) ORDER BY {orders}) TO '{file}' (FORMAT csv)",
+        file = file.display()
+    );
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "one_sort"])
+        .env(CASE, statements)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut most = 0;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "ORDER BY {orders} within {limit}");
+            return most / 1024;
+        }
+        let pid = child.id().to_string();
+        let resident = Command::new("ps").args(["-o", "rss=", "-p", &pid]).output().unwrap();
+        let resident = String::from_utf8(resident.stdout).unwrap();
+        most = most.max(resident.trim().parse().unwrap_or(0));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn check(name: &str, orders: &str) {
+    let directory: PathBuf = std::env::temp_dir().join(format!("pintail-sort-memory-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let (limited, unlimited) = (directory.join("limited.csv"), directory.join("unlimited.csv"));
+    let most = sort(orders, "80MB", &limited);
+    sort(orders, "4GB", &unlimited);
+    let same = std::fs::read(&limited).unwrap() == std::fs::read(&unlimited).unwrap();
+    std::fs::remove_dir_all(&directory).unwrap();
+    println!("ORDER BY {orders}: {most} MB");
+    assert!(same, "ORDER BY {orders}: other rows, or another order");
+    // the program itself, what reads and writes, and what is freed but not given back come on top of the limit
+    assert!(most < 180, "ORDER BY {orders} within 80 MB took {most} MB");
+}
+
+#[test]
+fn a_sort_with_ties_stays_near_the_limit() {
+    check("ties", "k");
+}
+
+#[test]
+fn a_sort_by_strings_stays_near_the_limit() {
+    check("strings", "s DESC, i");
+}

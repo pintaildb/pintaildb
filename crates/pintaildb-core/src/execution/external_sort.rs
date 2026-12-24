@@ -4,7 +4,8 @@
 //! room; when it does not, the thread sorts those it has into a run that goes to a temporary file. At the end the rows
 //! in memory are sorted, on all threads, and gathered as they are asked for; if there are runs they are merged with
 //! them. Ties keep the order the rows came in: the order of their morsels, which the rows of a run have with them as a
-//! column after their own. What sorting them will take counts with them as they come. More runs than [`MAX_MERGE_WIDTH`] are merged into fewer first.
+//! column after their own. What sorting them will take counts with them as they come. If there are too many runs to merge
+//! at once, they are merged into fewer first.
 
 use super::physical::check_buffered_rows;
 use super::temporary::{Buffered, OperatorMemory, SpillFile, SpillReader, current, estimated_bytes};
@@ -26,8 +27,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// too many of them.
 const MIN_RUN_ROWS: usize = 16 * STANDARD_VECTOR_SIZE;
 
-/// How many runs are merged at once. Each has a chunk and its keys in memory, far less than a second merge takes time.
+/// How many runs are merged at once, at most and at least. Each has a chunk and its keys in memory: more than
+/// [`MIN_MERGE_WIDTH`] only as far as they take [`MERGE_SHARE`] of the memory limit.
 const MAX_MERGE_WIDTH: usize = 128;
+const MIN_MERGE_WIDTH: usize = 32;
+const MERGE_SHARE: usize = 8;
 
 /// What a thread takes of the memory limit ahead of its next rows.
 const RESERVE_AHEAD: usize = 1 << 20;
@@ -66,6 +70,8 @@ pub struct LocalRows {
 struct Gathered {
     batches: Vec<Batch>,
     runs: Vec<SpillFile>,
+    /// what a row of the runs takes, with its key, in the run where that is the most
+    row_bytes: usize,
     /// the pipelines that gave rows so far, and the threads at work on the last
     pipelines: usize,
     threads: usize,
@@ -221,7 +227,11 @@ impl SortRows {
             at = end;
         }
         drop(sorted);
-        self.gathered.lock().runs.push(run);
+        {
+            let mut gathered = self.gathered.lock();
+            gathered.runs.push(run);
+            gathered.row_bytes = gathered.row_bytes.max(local.reserved / local.count.max(1));
+        }
         // the rest of the morsel comes after what went to the run
         local.batches.push(Batch {
             position,
@@ -303,9 +313,11 @@ impl SortRows {
         for run in files {
             runs.push(RunInput::File(run.into_reader()?));
         }
+        let run_bytes = self.gathered.lock().row_bytes.max(1) * STANDARD_VECTOR_SIZE;
+        let width = (memory.limit() / MERGE_SHARE / run_bytes).clamp(MIN_MERGE_WIDTH, MAX_MERGE_WIDTH);
         // the earlier runs into one, until few enough are left
-        while runs.len() > MAX_MERGE_WIDTH {
-            let rest = runs.split_off(MAX_MERGE_WIDTH);
+        while runs.len() > width {
+            let rest = runs.split_off(width);
             let mut merge = Merge::new(runs, self.run_types(), &orders)?;
             let mut merged = memory.spill_file(MemoryTag::OrderBy)?;
             while let Some(chunk) = merge.next_chunk()? {
