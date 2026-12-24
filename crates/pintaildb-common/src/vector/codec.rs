@@ -735,7 +735,8 @@ mod tests {
 
     #[test]
     fn flat_vectors_of_every_kind_round_trip() {
-        check(&[mixed(100), mixed(0), mixed(2048)]);
+        // Miri runs 128 rows, whole words of validity as 2048 are; the 100 before them end inside a word
+        check(&[mixed(100), mixed(0), mixed(if cfg!(miri) { 128 } else { 2048 })]);
     }
 
     #[test]
@@ -861,15 +862,23 @@ mod tests {
 
     #[test]
     fn no_changed_byte_makes_decoding_panic() {
+        // four values, one of them NULL, and the rows that select them: under Miri fewer of those
+        let count = if cfg!(miri) { 5 } else { 20 };
         let mut chunk = mixed(20);
-        chunk.slice(&SelectionVector::from_vec((0..20).map(|i| i % 4).collect()), 20);
+        chunk.slice(
+            &SelectionVector::from_vec((0..count).map(|i| i % 4).collect()),
+            count as usize,
+        );
         for compression in [Compression::None, Compression::Lz4] {
             let mut writer = FrameWriter::new(compression);
             writer.append(&chunk).unwrap();
             let frame = writer.finish().unwrap().bytes;
             let types = chunk.types();
             for at in 0..frame.len() {
-                for flip in [0x01u8, 0x80, 0xff] {
+                let flips = [0x01u8, 0x80, 0xff];
+                // Miri changes every byte too, but each in one of the ways, in turn
+                let flips = if cfg!(miri) { &flips[at % 3..][..1] } else { &flips[..] };
+                for flip in flips {
                     let mut bad = frame.clone();
                     bad[at] ^= flip;
                     // an error or other rows, but never a panic
