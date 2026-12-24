@@ -15,6 +15,7 @@
 //! so do the rows of one partition that there is no room for.
 //! Rows that arrive in their order are not sorted ([`in_order`]). The rows leave in the same order as on one thread.
 
+mod blocks;
 mod columns;
 mod distinct;
 mod external;
@@ -1794,6 +1795,8 @@ struct Evaluation<'a> {
     threads: usize,
     /// how many may where its frames are wide, though its rows are few
     allowed: usize,
+    /// how many rows of the partition come before the part, where it has but some of them ([`blocks`])
+    before: u64,
 }
 
 impl<'a> Evaluation<'a> {
@@ -1855,6 +1858,7 @@ impl<'a> Evaluation<'a> {
             null_order,
             threads,
             allowed: threads,
+            before: 0,
         })
     }
 
@@ -1917,7 +1921,6 @@ impl<'a> Evaluation<'a> {
     }
 
     fn run(&self, naive: bool) -> Result<Pieces> {
-        let count = self.rows.len();
         if is_running_extreme(self.window) {
             return match self.window.return_type.physical_type() {
                 PhysicalType::Int8 => self.running_extreme::<i8>(),
@@ -1943,6 +1946,12 @@ impl<'a> Evaluation<'a> {
                 | WindowFunction::CumeDist
         ) || self.arg_keys.is_some()
             || !matches!((&self.start, &self.end), (Boundary::Fixed, Boundary::Fixed));
+        let frames = if framed { self.all_frames(0)? } else { Vec::new() };
+        self.run_over(&frames, framed, naive)
+    }
+
+    /// The frames of the positions from `from` on; those of the others are empty.
+    fn all_frames(&self, from: usize) -> Result<Vec<(usize, usize)>> {
         // what GROUPS counts, by partition
         let by_groups = |boundary: WindowBoundary| {
             matches!(
@@ -1950,30 +1959,35 @@ impl<'a> Evaluation<'a> {
                 WindowBoundary::ExprPrecedingGroups | WindowBoundary::ExprFollowingGroups
             )
         };
-        let groups_of = |begin: usize, end: usize| self.peer_groups(begin, end);
-        let mut frames = Vec::new();
-        if framed {
-            let groups: Vec<Vec<(usize, usize)>> = if by_groups(self.window.start) || by_groups(self.window.end) {
-                self.partitions
-                    .iter()
-                    .map(|&(begin, end)| groups_of(begin, end))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            frames = written(count, self.threads, |range, frames: &mut [(usize, usize)]| {
-                let first = self.partitions.partition_point(|partition| partition.1 <= range.start);
-                let start = range.start;
-                for (at, (begin, end, positions)) in self.partitions_in(range).enumerate() {
-                    let groups = groups.get(first + at).map_or(&[][..], Vec::as_slice);
-                    let frames = &mut frames[positions.start - start..positions.end - start];
-                    self.frames(begin, end, groups, positions, frames)?;
-                }
-                Ok(())
-            })?;
-            if !naive && let Some(result) = self.indexed(&frames)? {
-                return Ok(result);
+        let groups: Vec<Vec<(usize, usize)>> = if by_groups(self.window.start) || by_groups(self.window.end) {
+            self.partitions
+                .iter()
+                .map(|&(begin, end)| self.peer_groups(begin, end))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        written(self.rows.len(), self.threads, |range, frames: &mut [(usize, usize)]| {
+            let first = self.partitions.partition_point(|partition| partition.1 <= range.start);
+            let start = range.start;
+            for (at, (begin, end, positions)) in self.partitions_in(range).enumerate() {
+                let positions = positions.start.max(from).min(positions.end)..positions.end;
+                let groups = groups.get(first + at).map_or(&[][..], Vec::as_slice);
+                let frames = &mut frames[positions.start - start..positions.end - start];
+                self.frames(begin, end, groups, positions, frames)?;
             }
+            Ok(())
+        })
+    }
+
+    /// The results for all positions, whose `frames` are given if the window is `framed`.
+    fn run_over(&self, frames: &[(usize, usize)], framed: bool, naive: bool) -> Result<Pieces> {
+        let count = self.rows.len();
+        if framed
+            && !naive
+            && let Some(result) = self.indexed(frames)?
+        {
+            return Ok(result);
         }
         if !framed
             && matches!(
@@ -2003,7 +2017,7 @@ impl<'a> Evaluation<'a> {
                 // once, before the threads need them
                 self.input_keys()?;
             }
-            return self.per_work(rows_of(&frames), |range| {
+            return self.per_work(rows_of(frames), |range| {
                 let count = range.len();
                 let mut result = Results::new(self.window, count);
                 for (begin, end, positions) in self.partitions_in(range) {
@@ -2018,7 +2032,8 @@ impl<'a> Evaluation<'a> {
         for &(begin, end) in self.partitions {
             check_at(begin)?;
             let frames = if framed { &frames[begin..end] } else { &[] };
-            self.run_partition(begin, end, begin..end, &groups_of(begin, end), frames, &mut result)?;
+            let groups = self.peer_groups(begin, end);
+            self.run_partition(begin, end, begin..end, &groups, frames, &mut result)?;
         }
         result.flush(self.window)?;
         Ok(vec![(result.column, count)])

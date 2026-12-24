@@ -186,6 +186,8 @@ impl PrefixSums {
 pub trait Fold: Sync {
     /// Whether a state for each row is little to keep.
     const SMALL: bool = true;
+    /// Whether the last digits of a state depend on how the rows are put together.
+    const ROUNDS: bool = false;
     type State: Copy + Send + Sync;
     fn empty(&self) -> Self::State;
     /// Adds the row at `position`, if it counts.
@@ -305,6 +307,15 @@ impl<F: Fold> SegmentTree<F> {
         self.upper_levels(&mut state, begin, end);
         self.rows(&mut state, end / FANOUT * FANOUT, end);
         state
+    }
+
+    /// By how many rows a tree may start later, if at a multiple of it, for frames of up to `width` rows to be put together
+    /// alike: no larger node fits in them.
+    pub fn alignment(width: usize) -> usize {
+        match width {
+            0 => 1,
+            width => FANOUT.pow(width.ilog(FANOUT)),
+        }
     }
 
     pub fn fold(&self) -> &F {
@@ -573,6 +584,63 @@ mod tests {
                 assert_eq!(trace.evaluate(None, frame), (frame.0, frame.1, true));
                 let sum: usize = (frame.0..frame.1).map(|p| p * p).sum();
                 assert_eq!(sums.evaluate(Some(3), frame), sum + 9);
+            }
+        }
+    }
+
+    /// What it folds together, in order and with how: the states themselves.
+    struct Steps;
+
+    impl Fold for Steps {
+        type State = u64;
+        fn empty(&self) -> u64 {
+            0
+        }
+        fn add(&self, state: &mut u64, position: usize) {
+            self.combine(state, &murmur(position as u64 + 1));
+        }
+        fn combine(&self, state: &mut u64, other: &u64) {
+            *state = murmur(state.wrapping_mul(31).wrapping_add(*other));
+        }
+    }
+
+    fn murmur(value: u64) -> u64 {
+        pintaildb_common::hash::murmur64(value)
+    }
+
+    /// Of the rows from `from` on.
+    struct Later(usize);
+
+    impl Fold for Later {
+        type State = u64;
+        fn empty(&self) -> u64 {
+            0
+        }
+        fn add(&self, state: &mut u64, position: usize) {
+            Steps.add(state, self.0 + position);
+        }
+        fn combine(&self, state: &mut u64, other: &u64) {
+            Steps.combine(state, other);
+        }
+    }
+
+    #[test]
+    fn a_tree_that_starts_later_folds_alike() {
+        let mut next = random(4);
+        let count = 9000;
+        let whole = SegmentTree::new(Steps, count, 1).unwrap();
+        for width in [1, 15, 16, 17, 255, 256, 257, 300, 4096, 5000] {
+            let alignment = SegmentTree::<Steps>::alignment(width);
+            assert!(alignment <= width);
+            for _ in 0..20 {
+                let from = next((count - width) / alignment + 1) * alignment;
+                let later = SegmentTree::new(Later(from), count - from, 1).unwrap();
+                for _ in 0..50 {
+                    let begin = from + next(count - from);
+                    let end = (begin + 1 + next(width)).min(count);
+                    let frame = (begin - from, end - from);
+                    assert_eq!(later.evaluate(None, frame), whole.evaluate(None, (begin, end)));
+                }
             }
         }
     }
