@@ -5557,6 +5557,30 @@ impl AggregateFunction {
         self.kept_form(input).is_some()
     }
 
+    /// Whether the aggregate keeps values of an `input` of this type and gives the very same result however its rows are
+    /// split between states that are then combined, in any order: the quantiles of values of which equal ones are the
+    /// same, AND, OR and XOR, and `approx_count_distinct`. Not `approx_quantile` and `approx_top_k`, which depend on
+    /// the order of the rows, nor sums of DOUBLEs.
+    pub fn splits_exactly(&self, input: &LogicalType) -> bool {
+        let AggregateKind::Holistic(kind) = self.kind else {
+            return false;
+        };
+        if self.export.is_some() {
+            return false;
+        }
+        match self.kept_form(input) {
+            Some(KeptForm::Quantile) => {
+                let values = match input.id() {
+                    LogicalTypeId::Struct => input.struct_children().first().map(|(_, ty)| ty),
+                    _ => Some(input),
+                };
+                values.is_some_and(KeptQuantile::orders_exactly)
+            }
+            Some(KeptForm::Folded) => reduces(kind) || kind == Holistic::ApproxCountDistinct,
+            _ => false,
+        }
+    }
+
     /// What a row of an `input` of this type takes until its state folds it, what the state of one of `groups` groups
     /// takes at most, with the rows it has yet to fold, and what it takes from its first row on. None for the aggregates that fold none.
     /// A text of the input (a BIT, say) takes `text` bytes besides.

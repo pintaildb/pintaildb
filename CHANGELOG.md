@@ -35,6 +35,9 @@
 - `COPY` of a Parquet file into a table that has rows already, on eight threads with a `memory_limit` of 200 MB, no longer fails
   with "Out of Memory Error: failed to allocate data of size 960.0 KiB"
   ([#58](https://github.com/pintaildb/pintaildb/pull/58)).
+- A query on several threads no longer ends with an out-of-memory error while tables in memory could still give room, because
+  another thread took the room that was just made for it
+  ([#63](https://github.com/pintaildb/pintaildb/pull/63)).
 
 ### Performance
 
@@ -50,6 +53,16 @@
 - `CREATE TABLE AS` of a Parquet or CSV file uses all threads: with eight, a wide table of 6 million rows in a Parquet file is
   saved in about 0.6 of the time. `COPY` needs less memory at a small `memory_limit`, for which it takes somewhat longer
   ([#58](https://github.com/pintaildb/pintaildb/pull/58)).
+- Filters with several parts on a table in a database file are faster when most rows pass and the query doesn't output the
+  filter's columns, as in `SELECT count(*) FROM t WHERE a < 990 AND b < 990`
+  ([#61](https://github.com/pintaildb/pintaildb/pull/61)).
+- Filters with OR are faster, above all when their parts compare columns of numbers with constants, such as
+  `x = 5 OR y = 7` or `(a > 10 AND b < 5) OR c IN (1, 2)`
+  ([#57](https://github.com/pintaildb/pintaildb/pull/57)).
+- `median`, the quantiles, `mad`, `bool_and`, `bool_or`, `bit_and`, `bit_or`, `bit_xor` and `approx_count_distinct` read
+  their rows on all threads, not one, without GROUP BY or when the groups have a small known range. Of `-0.0` and `0.0`,
+  which are equal, a quantile now always takes `-0.0` first
+  ([#63](https://github.com/pintaildb/pintaildb/pull/63)).
 - `CREATE TABLE AS` and `COPY` of a Parquet file on eight threads take another fifth less time: each thread copies the rows it
   reads ([#62](https://github.com/pintaildb/pintaildb/pull/62)).
 

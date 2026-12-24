@@ -57,13 +57,22 @@ kept_number!(u16, UInt16, Ord::cmp);
 kept_number!(u32, UInt32, Ord::cmp);
 kept_number!(u64, UInt64, Ord::cmp);
 kept_number!(u128, UInt128, Ord::cmp);
-// as their sort keys order: NaN is the greatest, and the zeros are equal
+// as their sort keys order, with NaN the greatest; of the zeros, which are equal, -0.0 comes first, so that which of them
+// a quantile gives follows from the values and not from the order they came in
 kept_number!(f32, Float, |a, b| a
     .partial_cmp(b)
-    .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan())));
+    .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+    .then_with(|| match *a == 0.0 {
+        true => b.is_sign_negative().cmp(&a.is_sign_negative()),
+        false => Ordering::Equal,
+    }));
 kept_number!(f64, Double, |a, b| a
     .partial_cmp(b)
-    .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan())));
+    .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+    .then_with(|| match *a == 0.0 {
+        true => b.is_sign_negative().cmp(&a.is_sign_negative()),
+        false => Ordering::Equal,
+    }));
 
 impl KeptNumber for bool {
     const BYTES: usize = 1;
@@ -441,6 +450,11 @@ impl KeptQuantile {
                     | LogicalTypeId::Varchar
                     | LogicalTypeId::Blob
             )
+    }
+
+    /// Whether values of `ty` that order as equal are the same value ([`KeptNumber::EXACT`]).
+    pub fn orders_exactly(ty: &LogicalType) -> bool {
+        Self::orders(ty) && ty.id() != LogicalTypeId::Interval
     }
 
     pub fn new(arguments: Arc<QuantileArguments>) -> Result<Self> {

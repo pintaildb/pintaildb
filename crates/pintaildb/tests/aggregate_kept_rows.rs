@@ -370,3 +370,79 @@ fn tight_limits_with_many_threads() {
         }
     }
 }
+
+/// Threads that each take a part of the rows give what one thread gives, to the last bit: with states in memory and in
+/// files, with one group, few and many, and for values that are equal but not the same.
+#[test]
+fn threads_give_what_one_thread_gives() {
+    let mut spilling = Spilling::new("threads");
+    let c = &mut spilling.connection;
+    run(
+        c,
+        "CREATE TABLE t AS SELECT i, i % 7 AS few, i * 7919 % 100000 AS many, i * 31 % 1000 AS n, \
+         CASE WHEN i % 11 = 0 THEN NULL WHEN i % 5 = 0 THEN -0.0 WHEN i % 3 = 0 THEN 0.0 \
+              WHEN i % 1009 = 0 THEN 'nan'::DOUBLE ELSE (i * 7919 % 101 - 50) / 8.0 END AS d, \
+         CASE WHEN i % 13 = 0 THEN NULL ELSE 'text ' || i * 7919 % 997 END AS s, \
+         to_days((i % 40)::INTEGER) + to_months((i % 3)::INTEGER) AS span \
+         FROM range(150000) r(i)",
+    );
+    let aggregates = [
+        "median(d), quantile_disc(d, 0.4), quantile_cont(d, [0.1, 0.5, 0.9])",
+        "median(n), quantile_disc(s, [0.2, 0.8]), mad(d), quantile_disc(d::FLOAT, 0.45)",
+        "median(DATE '2000-01-01' + n::INTEGER), quantile_cont(n::DECIMAL(18, 3), 0.3), count(*)",
+        "bit_and(n), bit_or(n), bit_xor(i), bool_and(n < 990), bool_or(n > 990), approx_count_distinct(i)",
+        "median(n) FILTER (n % 2 = 0), sum(n), min(s), max(i)",
+        // on one thread as before: of equal spans the first is taken
+        "median(span), quantile_disc(span, 0.5)",
+    ];
+    for by in ["few", "many", ""] {
+        for aggregates in aggregates {
+            let query = match by {
+                "" => format!("SELECT hash(x::VARCHAR) FROM (SELECT {{'r': ROW({aggregates})}} AS x FROM t)"),
+                _ => format!(
+                    "SELECT count(*), sum(hash(g, x::VARCHAR)) FROM \
+                     (SELECT {by} AS g, {{'r': ROW({aggregates})}} AS x FROM t GROUP BY {by})"
+                ),
+            };
+            run(c, "RESET memory_limit");
+            run(c, "SET threads = 1");
+            let expected = one(c, &query);
+            for (limit, threads) in [("", 2), ("", 4), ("", 16), ("24MB", 2), ("24MB", 4), ("48MB", 16)] {
+                match limit {
+                    "" => run(c, "RESET memory_limit"),
+                    // one group is not written to files
+                    _ if by.is_empty() => continue,
+                    limit => run(c, &format!("SET memory_limit = '{limit}'")),
+                }
+                run(c, &format!("SET threads = {threads}"));
+                assert_eq!(one(c, &query), expected, "{threads} threads, limit '{limit}': {query}");
+            }
+        }
+    }
+}
+
+/// Threads with very different parts of the rows: most row groups give a few rows and the last ones give all of theirs,
+/// so that some threads are done, with their states in memory, before others write theirs to files. No state may be
+/// left out of the partitions that are read back. (The keys have a small range, as threads are used only then.)
+#[test]
+fn threads_with_uneven_input_lose_no_states() {
+    let mut spilling = Spilling::new("uneven");
+    let c = &mut spilling.connection;
+    run(
+        c,
+        "CREATE TABLE t AS SELECT i, i * 7919 % 1000 AS k, i % 1000 = 0 OR i > 1100000 AS wanted FROM range(1300000) r(i)",
+    );
+    let query = "SELECT count(*), sum(n), sum(hash(k, n, m, q)) FROM (SELECT k, count(*) AS n, median(i) AS m, \
+                 quantile_disc(i, 0.3) AS q FROM t WHERE wanted GROUP BY k)";
+    run(c, "SET threads = 1");
+    let expected = one(c, query);
+    for megabytes in [8, 10, 12, 16, 24] {
+        run(c, &format!("SET memory_limit = '{megabytes}MB'"));
+        for threads in [2, 4, 8] {
+            run(c, &format!("SET threads = {threads}"));
+            for _ in 0..3 {
+                assert_eq!(one(c, query), expected, "{megabytes} MB, {threads} threads");
+            }
+        }
+    }
+}
