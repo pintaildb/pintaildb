@@ -93,8 +93,8 @@
   `memory_limit` of 1 GB takes a quarter of the time ([#69](https://github.com/pintaildb/pintaildb/pull/69)).
 - The scan of a table runs its cheap filters first: `WHERE x < 40 AND y::VARCHAR LIKE '%7%'` tests the text only for the rows that
   `x < 40` leaves, whatever order the two are written in ([#71](https://github.com/pintaildb/pintaildb/pull/71)).
-- Sums of DOUBLEs of about a million groups on several threads take longer than before, as they now give the same result on
-  each run ([#70](https://github.com/pintaildb/pintaildb/pull/70)).
+- Sums of FLOATs and DOUBLEs take longer than before, as they now give the same result on each run: up to about a third on
+  one thread, and more with a million groups or more on several threads ([#70](https://github.com/pintaildb/pintaildb/pull/70)).
 
 ## 0.2.1
 

@@ -158,8 +158,9 @@ impl ExactSum {
             .chain(rest)
             .fold(0f64, |most, value| most.max(value.abs()));
         let top = top_of((largest.to_bits() >> 52) as u32).max(u32::from(self.top));
-        // away from the ends, so that the steps and what their multiples are found with are normal doubles
-        if !(5..=60).contains(&top) {
+        // away from the ends, so that the steps and what their multiples are found with are normal doubles: the unit of the
+        // lowest step of top 5 is 2^-1042
+        if !(6..=60).contains(&top) {
             return false;
         }
         let units = [0, 1, 2].map(|step| power((top + step - 2) as i32 * STEP as i32 + UNIT));
@@ -392,7 +393,7 @@ static CUTS: [Cuts; 128] = {
         below: 0.0,
         rounders: [0.0; STEPS],
     }; 128];
-    // (away from the ends, as in `add_block`)
+    // (away from the ends, so that the rounders are normal doubles)
     let mut top = 5;
     while top <= 60 {
         let mut step = 0;
@@ -562,7 +563,7 @@ mod tests {
     #[test]
     fn blocks_add_what_single_values_do() {
         let mut state = 5;
-        let kinds: [fn(u64) -> f64; 9] = [
+        let kinds: [fn(u64) -> f64; 10] = [
             |bits| (bits % 10_000) as f64 / 100.0,
             |bits| bits as i64 as f64 / 7.0,
             // of widely different sizes, down to those below the steps kept
@@ -578,11 +579,13 @@ mod tests {
             },
             |bits| if bits % 500 == 0 { f64::NAN } else { bits as f64 },
             |bits| f64::from_bits(bits >> 12),
+            // about 1e-300 to 1e-270, where blocks start to be added at once
+            |bits| f64::from_bits((30 + bits % 100) << 52 | bits >> 12 | (bits & 1) << 63),
             |bits| if bits % 3 == 0 { -0.0 } else { (bits % 5) as f64 * 1e300 },
         ];
         for round in 0..2000 {
             let kind = kinds[round % kinds.len()];
-            let length = random(&mut state) % if round % 5 == 0 { 3000 } else { 60 };
+            let length = random(&mut state) % if round % 7 == 0 { 3000 } else { 60 };
             let values: Vec<f64> = (0..length).map(|_| kind(random(&mut state))).collect();
             let mut single = ExactSum::of(kind(random(&mut state)));
             let mut blocks = single;
