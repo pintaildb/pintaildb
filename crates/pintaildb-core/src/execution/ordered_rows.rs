@@ -153,12 +153,6 @@ impl OrderedRows {
         self.finished.lock().clone()
     }
 
-    /// Lets go of the rows, once what reads them is done with them.
-    pub fn clear(&self) {
-        *self.finished.lock() = Arc::default();
-        self.buffered.clear();
-    }
-
     /// The work on the `count` rows is done: a copy of each and `bytes` for each are left, which count until the
     /// operator goes.
     pub fn end_work(&self, count: usize, bytes: usize) {
