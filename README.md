@@ -2,6 +2,18 @@
 
 # PintailDB
 
+[![crates.io version](https://img.shields.io/crates/v/pintaildb.svg)](https://crates.io/crates/pintaildb)
+[![PyPI version](https://img.shields.io/pypi/v/pintaildb.svg)](https://pypi.org/project/pintaildb/)
+[![Docker image version](https://img.shields.io/docker/v/pintaildb/pintaildb-server.svg?label=docker)](https://hub.docker.com/r/pintaildb/pintaildb-server)
+
+**[Website](https://pintaildb.github.io/pintaildb/)** |
+**[GitHub](https://github.com/pintaildb/pintaildb)** |
+**[crates.io](https://crates.io/crates/pintaildb)** |
+**[PyPI](https://pypi.org/project/pintaildb/)** |
+**[Docker Hub](https://hub.docker.com/r/pintaildb/pintaildb-server)** |
+**[Rust API docs](https://docs.rs/pintaildb)** |
+**[Release notes](https://pintaildb.github.io/pintaildb/more/release-notes.html)**
+
 PintailDB is an analytical SQL database engine written in Rust. It runs in your process, like SQLite, but is
 built for analytics: columnar storage, vectorized execution on all cores, and queries that spill to disk when
 they outgrow memory.
@@ -69,7 +81,7 @@ and 1.8×). Q16 is level at SF1 and 0.9× at SF10, and Q10 0.96× at SF10. To ru
 
 ## Status
 
-Version 0.2.0. 6,019 of the 6,287 files of the SQL test suite that run pass (**95.7%**); the numbers per
+Version 0.2.1. 6,019 of the 6,287 files of the SQL test suite that run pass (**95.7%**); the numbers per
 directory are in [`docs/STATUS.md`](docs/STATUS.md). What is left is in
 [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md), and what changed in [`CHANGELOG.md`](CHANGELOG.md). To help, see
 [`CONTRIBUTING.md`](CONTRIBUTING.md).
@@ -133,7 +145,14 @@ con.execute("SELECT sum(i) FROM range(10) t(i)").fetchone()
 
 ### Rust
 
-Add the `pintaildb` crate (by path or git for now):
+Add the [`pintaildb`](https://crates.io/crates/pintaildb) crate, with Rust 1.95 or later
+([the manual](https://pintaildb.github.io/pintaildb/interfaces/rust.html)):
+
+```bash
+cargo add pintaildb
+```
+
+Then run a query:
 
 ```rust
 let db = pintaildb::Database::open_in_memory()?;

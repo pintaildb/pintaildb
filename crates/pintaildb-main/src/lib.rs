@@ -1406,6 +1406,24 @@ impl DatabaseInstance {
         }
     }
 
+    /// For tests: what was done to the file of the attached `database` since the last call, which starts recording it.
+    #[doc(hidden)]
+    pub fn record_file_changes(&self, database: &str) -> Vec<storage::block_manager::FileChange> {
+        let attached = self.attached.read();
+        let file = attached.get(database).and_then(|database| database.file.as_ref());
+        file.map(|file| file.buffer.block_manager().record_changes())
+            .unwrap_or_default()
+    }
+
+    /// For tests: the next sync of the file of the attached `database` fails.
+    #[doc(hidden)]
+    pub fn fail_next_sync(&self, database: &str) {
+        let attached = self.attached.read();
+        if let Some(file) = attached.get(database).and_then(|database| database.file.as_ref()) {
+            file.buffer.block_manager().fail_next_sync();
+        }
+    }
+
     /// Makes a commit durable, in the log of the file, and checkpoints if the log has grown past
     /// `threshold` bytes and nobody is in the middle of a transaction. A checkpoint that fails is the error it
     /// returns, with whether the commit is durable anyway, being in the log (`DuckTransactionManager::CommitTransaction`).
@@ -1475,10 +1493,11 @@ impl DatabaseInstance {
             blocks.block_size(),
             ahead,
             !crash,
-            &mut || {
+            &mut |names_blocks| {
                 if let Some(writing) = held.take() {
                     reading = Some(writing.into_reading());
                 }
+                if names_blocks { blocks.sync_blocks() } else { Ok(()) }
             },
         );
         match logged {

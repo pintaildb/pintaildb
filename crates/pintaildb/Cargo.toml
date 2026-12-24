@@ -17,7 +17,7 @@ pintaildb-common.workspace = true
 pintaildb-core.workspace = true
 pintaildb-parser.workspace = true
 # the extensions linked in: all of pintaildb-main's defaults, excel through the feature below
-pintaildb-main = { path = "../pintaildb-main", version = "=0.2.0", default-features = false, features = [
+pintaildb-main = { path = "../pintaildb-main", version = "=0.2.1", default-features = false, features = [
     "httpfs",
     "aws",
     "azure",

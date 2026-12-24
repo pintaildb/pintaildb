@@ -885,3 +885,43 @@ fn a_scan_goes_on_when_another_of_the_same_file_ends() {
         assert_eq!(whole.join().unwrap(), "79999800000");
     });
 }
+
+/// A read that gets stuck in the middle of its answer is sent again for the rest, long before `http_timeout`.
+#[test]
+fn a_stuck_read_does_not_hold_up_a_query() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    let path = std::env::temp_dir().join(format!("pintaildb-stuck-{}.parquet", std::process::id()));
+    let name = path.display();
+    connection
+        .query(&format!(
+            "COPY (SELECT i, hash(i) AS h FROM range(200000) r(i)) TO '{name}' (FORMAT parquet, ROW_GROUP_SIZE 20000)"
+        ))
+        .unwrap();
+    let expected = text(&mut connection, &format!("SELECT sum(h % 1000 + i) FROM '{name}'"));
+    let server = TestServer::start();
+    server.put("stuck.parquet", std::fs::read(&path).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    let url = server.url("stuck.parquet");
+    connection
+        .query(&format!(
+            "SET enable_external_file_cache = false; CALL enable_logging('HTTP'); SELECT count(*) FROM '{url}'"
+        ))
+        .unwrap();
+    connection.query("CALL truncate_pintaildb_logs()").unwrap();
+    *server.behaviour.hang_next.lock().unwrap() = Some((Some(3), 2));
+    let start = std::time::Instant::now();
+    assert_eq!(
+        text(&mut connection, &format!("SELECT sum(h % 1000 + i) FROM '{url}'")),
+        expected
+    );
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(25), "{took:?}");
+    // both are in the log, with why they ended
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT count(*) FROM pintaildb_logs WHERE type = 'HTTP' AND message LIKE '%the request was sent again%'"
+        ),
+        "2"
+    );
+}
