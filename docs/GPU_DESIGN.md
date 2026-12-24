@@ -1519,6 +1519,7 @@ With main 3e4a061c merged in, on the machine and files of §12.28 and §12.29, w
 | the same, 8 threads | 235 ms | 245 ms | 1.043 | 1.013 |
 | first query of a new process, 5 queries | 78 ms | 77 ms | 0.987 | 0.962 |
 | shell's size | 94.3 MB | 95.2 MB | 1.009 | |
+| Python library's size | 98.4 MB | 99.1 MB | 1.007 | |
 
 The 4 % at 8 threads comes from times in whole milliseconds: 6 of the queries that stood out, and the scattered NULLs, again with 12 to 40 runs in
 each of 12 alternating rounds give 0.96 to 1.03, main against itself 0.95 to 1.00. One scan stays slower: `sum` and `count` of a column with scattered
