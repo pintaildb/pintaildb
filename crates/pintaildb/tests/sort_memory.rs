@@ -10,6 +10,17 @@ use std::process::{Command, Stdio};
 const ROWS: usize = 1_500_000;
 const CASE: &str = "PINTAILDB_TEST_SORT";
 
+/// Not a check: prints what sorts at small limits take, for a look at the buffers of the merge.
+#[test]
+#[ignore]
+fn peaks_at_small_limits() {
+    let file = std::env::temp_dir().join(format!("pintail-sort-peaks-{}.csv", std::process::id()));
+    for limit in ["50MB", "100MB", "4GB"] {
+        println!("ORDER BY s, i within {limit}: {} MB", sort("s, i", limit, &file));
+    }
+    std::fs::remove_file(&file).unwrap();
+}
+
 /// What the process of a case does: the statements in the variable, one after another.
 #[test]
 fn one_sort() {
