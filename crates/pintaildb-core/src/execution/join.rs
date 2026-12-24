@@ -34,6 +34,7 @@
 //! up each probe row, so rows come out in another order.
 
 use super::expression_executor::{MULTIPLE_ROWS, execute, select};
+use super::in_list::{KeyLookup, has_bit};
 use super::physical::{
     ExternalInput, LocalSinkState, OperatorResult, OperatorState, PhysicalOperator, SourceState, check_buffered,
     check_buffered_rows, parallel_expression,
@@ -43,6 +44,7 @@ use crate::optimizer::range_joins::{range_order, reorder_conditions};
 use crate::planner::expression::{BoundExpr, BoundExprKind};
 use crate::planner::logical::{JoinAlgorithm, JoinCondition};
 use crate::storage::log_writer::can_serialize;
+use hashbrown::HashSet;
 use parking_lot::Mutex;
 use pintaildb_common::alloc::grow_list;
 use pintaildb_common::column_data::ColumnDataCollection;
@@ -1792,9 +1794,10 @@ struct FinishedBuild {
     mark_keys: OnceLock<(DataChunk, bool)>,
     /// of integer keys close together, the group of each key by its value, which a probe key finds without a hash
     dense: Option<DenseKeys>,
-    /// of at most [`FEW_KEYS`] keys, all [`JoinKey::Word`]s (integers or short strings), those words in order, which a
-    /// probe key is compared with rather than hashed
-    few: Option<Vec<u64>>,
+    /// of at most [`FEW_KEYS`] keys, all [`JoinKey::Word`]s (integers or short strings), a lookup of those words, which
+    /// says whether a probe key is one of them without a key or a group of it: made by the first probe that asks only
+    /// that ([`Self::few`])
+    few: OnceLock<Option<KeyLookup>>,
 }
 
 /// The groups of a build side's [`JoinKey::Word`] keys by their value, from the least on (as C++'s perfect hash
@@ -1813,22 +1816,21 @@ struct DenseKeys {
 /// looks groups and join keys up by dictionary entry): they stay in the caches, and few enough to have many rows each.
 const DICTIONARY_ROWS: usize = 20_000;
 
-/// The most distinct keys of a build that [`FinishedBuild::few`] holds.
-const FEW_KEYS: usize = 16;
+/// The most distinct keys of a build that [`FinishedBuild::few`] holds: their lookup takes at most 256 KiB, which stays
+/// in the caches.
+const FEW_KEYS: usize = 1 << 14;
 
-/// The distinct keys of `partitions` in order, when there are at most [`FEW_KEYS`] and all are [`JoinKey::Word`]s.
-fn few_words(partitions: &[Partition]) -> Option<Vec<u64>> {
-    let mut words = Vec::new();
+/// A lookup of the keys of `partitions`, when there are at most [`FEW_KEYS`] and all are [`JoinKey::Word`]s.
+fn few_words(partitions: &[Partition]) -> Option<KeyLookup> {
+    let mut words = HashSet::new();
     for partition in partitions {
         let keys = partition.keys.words()?;
         if words.len() + keys.len() > FEW_KEYS {
             return None;
         }
-        words.extend_from_slice(keys);
+        words.extend(keys.iter().copied());
     }
-    words.sort_unstable();
-    words.dedup();
-    (!words.is_empty()).then_some(words)
+    (!words.is_empty()).then(|| KeyLookup::new(&words))
 }
 
 /// The most values a [`DenseKeys`] spans, whatever the keys (4 bytes each).
@@ -1974,6 +1976,11 @@ impl DenseKeys {
 const CACHED_KEYS: usize = 1 << 16;
 
 impl FinishedBuild {
+    /// The lookup of a build of few keys ([`FEW_KEYS`]).
+    fn few(&self) -> Option<&KeyLookup> {
+        self.few.get_or_init(|| few_words(&self.partitions)).as_ref()
+    }
+
     /// Rows `rows` of the build side, as dictionaries of the build columns. Of a small build side those have a cache,
     /// by which what reads them above works once per build row. The VARCHAR columns of a larger one are gathered into
     /// vectors of their own (`TupleDataCollection::Gather`), so that what reads the strings, such as a grouping that
@@ -3006,7 +3013,6 @@ impl PhysicalJoin {
         if let Some(dense) = &mut dense {
             dense.find_unique_rows(&partitions);
         }
-        let few = few_words(&partitions);
         let data = DataChunk::from_columns(std::mem::take(&mut build.columns), count);
         let dictionaries = match count {
             // a cache stands for the rows of a dictionary's child, so the columns must be those themselves
@@ -3029,7 +3035,7 @@ impl PhysicalJoin {
             range: None,
             mark_keys: OnceLock::new(),
             dense,
-            few,
+            few: OnceLock::new(),
         }
     }
 
@@ -3383,17 +3389,23 @@ impl PhysicalJoin {
             && self.predicate.is_none()
             && build.range.is_none()
             && matches!(kind, KeyKind::Word | KeyKind::String)
-            && (build.dense.is_some() || build.few.is_some())
             && !(defer && build.spilled.iter().any(|&spilled| spilled))
             && !self.refines_marks(build)
+            && (build.dense.is_some() || build.few().is_some())
         {
             let count = input.len();
             let keys = execute(&self.conditions[0].left, input)?;
-            let (found, null_keys) = match (&build.dense, &build.few, kind) {
+            let few = if build.dense.is_some() { None } else { build.few() };
+            let (found, null_keys) = match (&build.dense, few, kind) {
                 (Some(dense), _, KeyKind::Word) => found_words(&keys, count, |word| dense.contains(word)),
                 (Some(dense), _, _) => found_strings(&keys, count, |word| dense.contains(word)),
-                (None, Some(few), KeyKind::Word) => found_words(&keys, count, |word| few.contains(&word)),
-                (None, Some(few), _) => found_strings(&keys, count, |word| few.contains(&word)),
+                (None, Some(KeyLookup::Bits { min, words }), KeyKind::Word) => {
+                    found_words(&keys, count, |word| has_bit(*min, words, word))
+                }
+                (None, Some(KeyLookup::Table(table)), KeyKind::Word) => {
+                    found_words(&keys, count, |word| table.contains(word))
+                }
+                (None, Some(few), _) => found_strings(&keys, count, |word| few.contains(word)),
                 (None, None, _) => unreachable!("a dense or a few keys"),
             };
             let result = match self.join_type {
