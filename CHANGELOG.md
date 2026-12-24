@@ -6,10 +6,12 @@
 
 ### Changes that may need attention
 
-- **Data in a database file could be lost or saved wrong, in all versions up to 0.2.1, where several connections of one program
-  use the file at the same time,** at least one of them in a transaction or reading a streamed result. Everyone who uses a
-  database file that way, the server included, should update. See Fixes for what had to come together. One connection alone,
-  databases in memory and read-only files are not affected.
+- **Data could be lost or saved wrong, in all versions up to 0.2.1, where several connections of one program use a database at
+  the same time,** at least one of them in a transaction or reading a streamed result. Everyone who works that way, the server
+  included, should update; see Fixes for what had to come together. One connection alone is not affected, and databases in memory
+  only by the problem with `ALTER TABLE` and `COMMENT ON`. Until you can update: don't run these two in a transaction while others
+  write to the table, insert new rows before you delete or update others in the same transaction, and don't drop or empty tables
+  while a transaction or a streamed result is open.
 - A transaction that changes both the rows of a table and its definition (`ALTER TABLE`, `COMMENT ON`) now reads the table into
   memory at its commit, if another connection made a checkpoint meanwhile.
 
