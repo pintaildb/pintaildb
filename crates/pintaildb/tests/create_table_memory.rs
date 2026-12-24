@@ -4,7 +4,7 @@
 //! process is the statement's. It allocates as the shell does.
 
 use pintaildb::Database;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[global_allocator]
 static GLOBAL: pintaildb_common::alloc::PintailAllocator = pintaildb_common::alloc::PintailAllocator;
@@ -12,6 +12,25 @@ static GLOBAL: pintaildb_common::alloc::PintailAllocator = pintaildb_common::all
 /// The SQL that a process of this test runs, in the database file of [`FILE`].
 const STEP: &str = "PINTAILDB_TEST_MEMORY_STEP";
 const FILE: &str = "PINTAILDB_TEST_MEMORY_FILE";
+
+/// The files of the test, 300 MB, on the disk rather than in the system's temporary folder, which can be in memory.
+/// They go also where a check or a step fails.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Self {
+        let name = format!("create-table-memory-{}", std::process::id());
+        let folder = Self(Path::new(env!("CARGO_TARGET_TMPDIR")).join(name));
+        std::fs::create_dir_all(&folder.0).unwrap();
+        folder
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 /// The peak resident memory of this process in MB, where the system reports it (`/proc` on Linux).
 fn peak_resident_mb() -> Option<u64> {
@@ -56,9 +75,8 @@ fn one_step() {
 
 #[test]
 fn threads_that_save_a_table_hold_few_rows() {
-    let directory = std::env::temp_dir().join(format!("pintaildb-create-memory-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
+    let folder = Folder::new();
+    let directory = &folder.0;
     // 600 MB of rows, in a file of row groups that threads read
     let columns: Vec<String> = (0..24).map(|column| format!("i + {column} AS c{column}")).collect();
     let columns = columns.join(", ");
@@ -89,5 +107,4 @@ fn threads_that_save_a_table_hold_few_rows() {
         assert!(copy_on_threads < copy + 150, "{peaks:?} MB");
         assert!(peaks.iter().all(|peak| *peak < 700), "{peaks:?} MB");
     }
-    let _ = std::fs::remove_dir_all(&directory);
 }
