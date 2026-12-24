@@ -107,30 +107,50 @@ impl MetadataChains {
         result.into_iter().map(|(_, block)| block).collect()
     }
 
+    /// Reads the chain from `first` on to its end, which can be further than anything needs: a sub-block that a
+    /// checkpoint kept still goes on to the one after it, which that checkpoint may have freed. A checkpoint that
+    /// stopped before its header has then written something else there, so what comes from such a sub-block on is read
+    /// only as far as it goes, and is no part of the chain that others are found by.
     fn read_chain(&mut self, buffer: &BufferManager, first: u64) -> Result<()> {
-        let size = metadata_block_size(buffer.block_manager().block_size());
         let mut next = first;
         let mut seen = HashSet::new();
+        let mut past_end = false;
         while next != INVALID_BLOCK {
-            if !seen.insert(next) {
-                return Err(corrupt(format!("the metadata chain runs into sub-block {next} again")));
-            }
             let pointer = MetaBlockPointer::new(next, 0);
-            if pointer.block_index() >= METADATA_BLOCK_COUNT {
-                return Err(corrupt(format!(
-                    "metadata block index {} exceeds metadata block count {METADATA_BLOCK_COUNT}",
-                    pointer.block_index()
-                )));
+            past_end |= next != first && buffer.block_manager().is_free_sub_block(pointer);
+            let read = if seen.insert(next) {
+                read_sub_block(buffer, pointer)
+            } else {
+                Err(corrupt(format!("the metadata chain runs into sub-block {next} again")))
+            };
+            let (following, payload) = match read {
+                Ok(read) => read,
+                Err(_) if past_end => break,
+                Err(error) => return Err(error),
+            };
+            if !past_end {
+                self.starts.insert(next, self.data.len());
             }
-            let block = buffer.pin_metadata(pointer.block_id())?;
-            let start = pointer.block_index() as usize * size;
-            let sub_block = &block[start..start + size];
-            self.starts.insert(next, self.data.len());
-            self.data.extend_from_slice(&sub_block[NEXT_POINTER_SIZE..]);
-            next = u64::from_le_bytes(sub_block[..NEXT_POINTER_SIZE].try_into().expect("8 bytes"));
+            self.data.extend_from_slice(&payload);
+            next = following;
         }
         Ok(())
     }
+}
+
+/// The sub-block at `pointer`: the one it goes on to, and what it holds.
+fn read_sub_block(buffer: &BufferManager, pointer: MetaBlockPointer) -> Result<(u64, Vec<u8>)> {
+    if pointer.block_index() >= METADATA_BLOCK_COUNT {
+        return Err(corrupt(format!(
+            "metadata block index {} exceeds metadata block count {METADATA_BLOCK_COUNT}",
+            pointer.block_index()
+        )));
+    }
+    let size = metadata_block_size(buffer.block_manager().block_size());
+    let block = buffer.pin_metadata(pointer.block_id())?;
+    let start = pointer.block_index() as usize * size;
+    let (next, payload) = block[start..start + size].split_at(NEXT_POINTER_SIZE);
+    Ok((u64::from_le_bytes(next.try_into().expect("8 bytes")), payload.to_vec()))
 }
 
 pub(super) fn take<const N: usize>(data: &mut &[u8]) -> Result<[u8; N]> {

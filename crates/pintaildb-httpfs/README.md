@@ -47,7 +47,10 @@ reuses them (`http_keep_alive`). An idempotent request that fails to connect, or
 than 501, 505 and 511 (or S3's `RequestTimeout` 400), is sent again up to `http_retries` times, after a
 random wait of up to `http_retry_wait_ms × http_retry_backoff^attempt` (capped at 20 seconds). After a 429, a 503 or
 S3's `SlowDown` it is sent up to five times more, and waits at least as long as `Retry-After` says (`retry.rs`). A query
-that is stopped does not wait for either. POST is never retried. Requests go through
+that is stopped does not wait for either. POST is never retried. A GET or HEAD of which nothing comes for 5 seconds, and
+a GET that gets less than a tenth of what others get from the server, is sent again on a new connection beside the
+first, at most `http_retries` times. The one that is done or clearly ahead first is used, and only the bytes that did
+not arrive are asked for again where the ETag and the range allow it (`stalled.rs`). Requests go through
 `http_proxy` where one is set: plain HTTP in absolute form, HTTPS through `CONNECT`, with Basic authentication when
 a user name is given. TLS uses the Mozilla roots or `ca_cert_file`. Each attempt can be written to the `HTTP` log
 with secrets redacted (`log.rs`).
@@ -83,6 +86,7 @@ Every source file, with what it holds.
 |---|---|
 | `src/lib.rs` | `SETTINGS`, `DATABASE_SETTINGS` and `HttpFileSystem`: opens a URL with HEAD (or a ranged GET), uses the metadata and download caches, reads with range GETs and an ETag check (`HttpFile`, `ReadCheck`); `params` / `params_for` build `HttpParams` from settings and secrets |
 | `src/grants.rs` | `GrantedFiles`: files read with URLs that a client of another process signed (`FileSystem::read_grants`), for workers, which have no credentials |
+| `src/stalled.rs` | reads that get stuck: when they are sent again, and how two parts of an answer are joined |
 | `src/client.rs` | the HTTP client: `HttpParams`, `Proxy`, `Method`, `Response`, `RequestError`, `request` / `request_with_body` over hyper and `tokio-rustls`, with connection reuse, redirects, retries and the proxy |
 | `src/connect.rs` | `connect`: a TCP connection to a host by the first of its addresses that answers |
 | `src/log.rs` | `Attempt`, `message`, `log_url`: the `HTTP` log entry of each request attempt, with headers and query strings redacted |

@@ -7,6 +7,37 @@
 - Saving tables is faster: `CREATE TABLE AS` and `COPY FROM` of a wide table with numbers, dates and texts take about half the
   time with one thread and about 0.6 of it with eight, and columns of DOUBLEs are saved 4 to 13 times as fast. The files stay
   the same ([#46](https://github.com/pintaildb/pintaildb/pull/46)).
+
+## 0.2.1
+
+### Changes that may need attention
+
+- **A crash or power cut at the wrong moment could leave a database file that doesn't open, in 0.2.0 and earlier,** and a power
+  cut right after a large insert could lose its rows. Everyone who keeps data in a database file should update. Each checkpoint
+  and each large insert waits for the disk once more, about 4 ms on a Mac and less on Linux. See Fixes.
+
+### Fixes
+
+- A process that is killed, or a power cut, in the middle of a checkpoint no longer can leave a database file that doesn't open
+  ("computed checksum ... does not match stored checksum"). Such a file now opens with everything that was committed. A
+  file that an earlier version left damaged still does not open
+  ([#52](https://github.com/pintaildb/pintaildb/pull/52)).
+- After a crash, opening a database whose log has a large insert behind smaller ones could write over the rows of that insert:
+  a second crash during that opening then lost them, or gave an error
+  ([#52](https://github.com/pintaildb/pintaildb/pull/52)).
+- A power cut right after a large `INSERT`, `COPY` or `CREATE TABLE AS` was confirmed could lose its rows or leave a file with
+  damaged blocks. Such a commit now waits until its rows are on the disk
+  ([#52](https://github.com/pintaildb/pintaildb/pull/52)).
+- A filter such as `kind = 3 OR text::INTEGER = 4`, whose first part keeps the cast away from texts that are no numbers, no longer
+  gives a conversion error. It did when every part was `= constant`
+  ([#48](https://github.com/pintaildb/pintaildb/pull/48)).
+- **Remote files:** a read from S3 or a web server that gets stuck no longer holds up its query until `http_timeout` (30 seconds): if
+  nothing arrives for 5 seconds, or next to nothing while other reads go on, it is sent again for the part that is missing.
+  `http_retries` limits how often
+  ([#49](https://github.com/pintaildb/pintaildb/pull/49)).
+
+### Performance
+
 - A filter `column NOT IN (...)` with many constants no longer takes longer with each constant
   ([#45](https://github.com/pintaildb/pintaildb/pull/45)).
 - Filters that compare two columns of dates, timestamps or integers with each other, such as `shipped < received`, are faster

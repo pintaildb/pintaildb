@@ -1333,6 +1333,15 @@ impl<'a> Replay<'a> {
         let mut rest = Vec::new();
         for row_group in row_groups {
             let rows = row_group.count as usize;
+            // also where the rows are read into memory: a checkpoint of them must not write over these blocks, as the log
+            // is replayed again if it stops
+            let mut blocks = Vec::new();
+            for column in &row_group.columns {
+                table_data::column_blocks(column, &mut blocks);
+            }
+            for block in blocks {
+                self.buffer.block_manager().mark_used(block);
+            }
             let group = if keep && rest.is_empty() && row_group.types == table.types() {
                 let row_start = self.current_table()?.next_row_id;
                 super::writer::WrittenGroup::from_persistent(
@@ -1348,13 +1357,6 @@ impl<'a> Replay<'a> {
             };
             match group {
                 Some(group) => {
-                    let mut blocks = Vec::new();
-                    for column in &row_group.columns {
-                        table_data::column_blocks(column, &mut blocks);
-                    }
-                    for block in blocks {
-                        self.buffer.block_manager().mark_used(block);
-                    }
                     self.current_table()?.add_rows(rows);
                     kept.push(Arc::new(group));
                 }

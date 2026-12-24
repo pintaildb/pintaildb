@@ -3896,15 +3896,23 @@ impl<'a> Writer<'a> {
         let mut stream = MetaStream::default();
         let free_list = self.pointer(&mut stream).block_pointer;
         self.write_metadata(&mut stream, &list);
-        // `MetadataManager::Flush`: the blocks written to, past their sub-blocks zeros
+        // `MetadataManager::Flush`: the blocks written to, past their sub-blocks zeros. Those the file had already, with
+        // sub-blocks that the last header needs until the next one is written, are written over (`write_over`)
         let blocks = self.buffer.block_manager();
         let end = metadata_block_size(self.block_size) * METADATA_BLOCK_COUNT;
+        let in_file = blocks.metadata_blocks();
+        let mut written_over: Vec<(u64, &[u8])> = Vec::new();
         for (block, state) in self.meta.iter_mut().filter(|(_, state)| state.dirty) {
             let data = state.data.as_mut().expect("written");
             data[end..].fill(0);
-            blocks.write_block(*block, data)?;
+            if in_file.contains_key(block) {
+                written_over.push((*block, data));
+            } else {
+                blocks.write_block(*block, data)?;
+            }
         }
-        blocks.set_metadata_blocks(self.meta.iter().map(|(block, state)| (*block, state.free)).collect());
+        // past every block that this checkpoint, the last one or the log has
+        blocks.write_over(&written_over, self.next_block)?;
         const FLAG: &str = "because of PRAGMA checkpoint_abort flag";
         check_abort(
             &self.abort,
@@ -3929,6 +3937,7 @@ impl<'a> Writer<'a> {
             ..blocks.header()
         })?;
         blocks.set_free_list(free.into_iter().collect(), multi_use.into_iter().collect());
+        blocks.set_metadata_blocks(self.meta.iter().map(|(block, state)| (*block, state.free)).collect());
         check_abort(
             &self.abort,
             "before_truncate",
