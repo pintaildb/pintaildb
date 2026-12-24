@@ -214,7 +214,7 @@ const COLLATED: &[&str] = &[
     "arg_max(i, v)",
     "arg_max(i, z)",
     "first(x ORDER BY x COLLATE NOCASE)",
-    "last(i ORDER BY v)",
+    "last(i ORDER BY v NULLS FIRST)",
     "list(x ORDER BY x COLLATE NOCASE DESC, i)",
     "max(x COLLATE NOCASE ORDER BY i)",
 ];
@@ -337,4 +337,28 @@ fn collated_states_have_their_key() {
     rows(&mut c, "SET default_collation = 'nocase'");
     let default = "SELECT min(x), finalize(min(x) EXPORT_STATE) FROM t";
     assert_eq!(rows(&mut c, default), [["a", "a"]]);
+}
+
+/// The keys version 2.0.1 of the C++ baseline gives numbers in VARIANTs differ from those of later versions.
+#[test]
+fn variant_keys_of_2_0_1_combine_with_new_ones() {
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    // 7919 as that version keeps it, in a VARIANT and in a list of them
+    let key = r"'\x02\x02\x80\x00\x00\x00\x00\x00\x00\x03\x08\x0A\x02\x0A\x00'::BLOB";
+    for (value, key, new) in [
+        ("7919::VARIANT", key.to_string(), "4::VARIANT"),
+        ("[7919::VARIANT]", format!("[{key}]"), "[4::VARIANT]"),
+        ("{'a': 7919::VARIANT}", format!("{{'a': {key}}}"), "{'a': 4::VARIANT}"),
+    ] {
+        for (name, expected) in [("min", new), ("max", value)] {
+            let sql = format!(
+                "SELECT finalize(combine(old, new)) = {expected}, finalize(combine(new, old)) = {expected}, \
+                   (SELECT finalize(combine_aggr(s)) FROM (SELECT old AS s UNION ALL SELECT new)) = {expected} \
+                 FROM (SELECT to_aggregate_state({{'arg': {value}, 'by': {key}}}, 'arg_{name}', \
+                                [get_type({value}), get_type({key})]) AS old, \
+                              {name}({new}) EXPORT_STATE AS new)"
+            );
+            assert_eq!(rows(&mut c, &sql), [["true", "true", "true"]], "{name} of {value}");
+        }
+    }
 }

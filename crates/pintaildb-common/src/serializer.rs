@@ -1970,7 +1970,7 @@ fn write_extension_info(ty: &LogicalType, s: &mut BinarySerializer) {
                 let text = format!(
                     "{} {}",
                     if order.descending { "DESCENDING" } else { "ASCENDING" },
-                    if order.nulls_first { "NULLS_FIRST" } else { "NULLS_LAST" }
+                    if order.nulls_first { "NULLS FIRST" } else { "NULLS LAST" }
                 );
                 Value::new(
                     entry.clone(),

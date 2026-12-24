@@ -28,6 +28,11 @@
   ([#85](https://github.com/pintaildb/pintaildb/pull/85)).
 - `EXPORT_STATE` of `min(x, n)`, `max(x, n)`, `arg_min(x, y, n)`, `arg_max(x, y, n)`, `sum` over BIGNUM and `geomean` is an
   error: such a state could be saved but not read again ([#85](https://github.com/pintaildb/pintaildb/pull/85)).
+- `EXPORT_STATE` of `min` and `max` over texts with a collation, VARIANT, BIT and TIMETZ is a STRUCT now, of the value and the key
+  it compares by. States that earlier versions saved can still be read, but not combined with new ones, which is an error.
+  Those over texts with a collation keep the value they were saved with, which can be the wrong one: compute them again. So do
+  saved states of `arg_min` and `arg_max` by a text with a collation, and these combine with new ones without an error
+  (#NN).
 
 ### New features
 
@@ -45,11 +50,10 @@
 
 ### Fixes
 
-- `finalize`, `combine` and `combine_aggr` of `EXPORT_STATE` values follow collations: `finalize(min(x COLLATE NOCASE)
-  EXPORT_STATE)` gives what `min(x COLLATE NOCASE)` gives, not the least text without the collation. The same goes for
-  `arg_min`, `arg_max` and ORDER BY inside an aggregate. States of `min` and `max` over VARIANT can be exchanged with DuckDB.
-  Such states that earlier versions saved can still be read, but they stay as they were computed and can't be combined with
-  new ones: compute them again
+- `EXPORT_STATE` follows collations: `finalize(min(x COLLATE NOCASE) EXPORT_STATE)` gives what `min(x COLLATE NOCASE)` gives,
+  where it gave the least text without the collation. The same goes for `max`, for `arg_min` and `arg_max` by a value with a
+  collation, and for ORDER BY in an aggregate. DuckDB can combine these states, those of `min` and `max` over VARIANT and those
+  of aggregates with ORDER BY with its own, and PintailDB those of DuckDB
   (#NN).
 - A transaction that adds rows to a large table no longer reads the whole table into memory when it commits: one row added to
   6 million takes 13 MB and 0.02 s, where it took 1.7 GB and 0.9 s. A large `INSERT` into a table that a transaction made
