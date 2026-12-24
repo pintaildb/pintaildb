@@ -1,6 +1,6 @@
 //! `x NOT IN (c1, c2, ...)` of constants as a filter of a scan, and `x = c1 OR x = c2 ...` as one above it
-//! ([`BoundExprKind::InList`]), also within an OR with other parts: the constants are put into a lookup once, when the operator is made, and each row
-//! looks its value up, however long the list is.
+//! ([`BoundExprKind::InList`]), also within an OR with other parts: the constants are put into a lookup once, when the
+//! operator is made, and each row looks its value up, however long the list is.
 
 use super::or_filter::{AsMarks, AsSelection, Keep, is_equal_to_constant};
 use crate::optimizer::can_throw;
