@@ -12,8 +12,14 @@
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - `sum` and `avg` of FLOAT and DOUBLE give the same result on every run, whatever the order of the rows and the number of
   threads, also with GROUP BY and as window functions. Their last digits can differ from earlier versions: a sum that was
-  931.2 can now be 931.1999999999999, or the other way round. States saved with `EXPORT_STATE` still hold rounded sums
+  931.2 can now be 931.1999999999999, or the other way round
   ([#70](https://github.com/pintaildb/pintaildb/pull/70)).
+- `EXPORT_STATE` of `sum` and `avg` of FLOAT and DOUBLE keeps the whole sum, so that states combined later give what the
+  aggregate gives over all rows. Such a state of `sum` is a STRUCT now, not a DOUBLE; it still casts to DOUBLE. States that
+  earlier versions saved can still be read and combined, but earlier versions can't read the new ones, nor DuckDB those of
+  `sum`: save `sum(x)` and `count(x)` for them instead. To have exact sums in tables that hold older states, create the
+  tables again
+  ([#74](https://github.com/pintaildb/pintaildb/pull/74)).
 
 ### New features
 
@@ -87,8 +93,8 @@
   `memory_limit` of 1 GB takes a quarter of the time ([#69](https://github.com/pintaildb/pintaildb/pull/69)).
 - The scan of a table runs its cheap filters first: `WHERE x < 40 AND y::VARCHAR LIKE '%7%'` tests the text only for the rows that
   `x < 40` leaves, whatever order the two are written in ([#71](https://github.com/pintaildb/pintaildb/pull/71)).
-- Sums of DOUBLEs of about a million groups on several threads take longer than before, as they now give the same result on
-  each run ([#70](https://github.com/pintaildb/pintaildb/pull/70)).
+- Sums of FLOATs and DOUBLEs take longer than before, as they now give the same result on each run: up to about a third on
+  one thread, and more with a million groups or more on several threads ([#70](https://github.com/pintaildb/pintaildb/pull/70)).
 
 ## 0.2.1
 

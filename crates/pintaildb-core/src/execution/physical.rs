@@ -6113,9 +6113,14 @@ impl PhysicalAggregate {
     /// Of [`Self::state_bytes_per_group`], what the state of `aggregate` takes: its list has room to grow, and a state
     /// that holds a value has it behind a pointer, with its sort key for a minimum.
     fn state_bytes_of(&self, aggregate: &BoundAggregate) -> usize {
+        use crate::function::aggregates::AggregateKind::Holistic;
+        use crate::function::holistic::Holistic::CombineAggr;
         let list = state_list(aggregate);
         let apart = match aggregate.function.kind.initial_state() {
             _ if list.listed_bytes().is_some() => 0,
+            // the sum, behind a pointer, and what the allocator adds; states to combine may be those of such sums
+            AggregateState::Double { .. } => 48,
+            _ if aggregate.function.kind == Holistic(CombineAggr) => 48,
             AggregateState::Extreme(_) | AggregateState::Value(_) => {
                 2 * (std::mem::size_of::<Value>() + std::mem::size_of::<Vec<u8>>())
             }

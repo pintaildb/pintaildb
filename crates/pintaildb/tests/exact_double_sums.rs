@@ -212,3 +212,137 @@ fn workers_give_the_same_bits() {
         }
     }
 }
+
+/// States of parts of the rows, saved in a file or in Parquet and combined later in any order, give the bits of the sum of
+/// all rows.
+#[test]
+fn exported_states_give_the_same_bits() {
+    let directory = std::env::temp_dir().join(format!("pintail-exact-states-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("states.db");
+    let parquet = directory.join("states.parquet");
+    let (expected, few) = {
+        let db = Database::open(&file, false).unwrap();
+        let mut connection = db.connect().unwrap();
+        let c = &mut connection;
+        run(c, &format!("CREATE TABLE t AS {ROWS}"));
+        run(
+            c,
+            "CREATE TABLE states AS SELECT few, i % 97 AS part, sum(d) EXPORT_STATE AS s, avg(d) EXPORT_STATE AS a \
+             FROM t GROUP BY few, part",
+        );
+        run(c, &format!("COPY states TO '{}'", parquet.display()));
+        (
+            one(c, "SELECT hash(sum(d), avg(d)) FROM t"),
+            one(
+                c,
+                "SELECT sum(hash(few, s, a)) FROM (SELECT few, sum(d) AS s, avg(d) AS a FROM t GROUP BY few)",
+            ),
+        )
+    };
+    let db = Database::open(&file, false).unwrap();
+    let mut connection = db.connect().unwrap();
+    let c = &mut connection;
+    let from_parquet = format!(
+        "(SELECT few, part, to_aggregate_state(s, 'sum', ['DOUBLE']) AS s, to_aggregate_state(a, 'avg', ['DOUBLE']) AS a \
+         FROM '{}')",
+        parquet.display()
+    );
+    for threads in [1, 4] {
+        run(c, &format!("SET threads = {threads}"));
+        for from in ["states", "(FROM states ORDER BY hash(few, part))", &from_parquet] {
+            let all = format!("SELECT hash(finalize(combine_aggr(s)), finalize(combine_aggr(a))) FROM {from}");
+            assert_eq!(one(c, &all), expected, "{all}");
+            let groups = format!(
+                "SELECT sum(hash(few, finalize(s), finalize(a))) FROM (SELECT few, combine_aggr(s) AS s, \
+                 combine_aggr(a) AS a FROM (SELECT few, part % 5 AS part, combine_aggr(s) AS s, combine_aggr(a) AS a \
+                 FROM {from} GROUP BY ALL) GROUP BY few)"
+            );
+            assert_eq!(one(c, &groups), few, "{groups}");
+        }
+    }
+    // two at a time, and a state as often as its multiplicity says
+    let halves = "SELECT hash(finalize(combine(a.s, b.s)), finalize(combine(a.a, b.a))) FROM \
+                  (SELECT combine_aggr(s) AS s, combine_aggr(a) AS a FROM states WHERE part < 40) a, \
+                  (SELECT combine_aggr(s) AS s, combine_aggr(a) AS a FROM states WHERE part >= 40) b";
+    assert_eq!(one(c, halves), expected);
+    assert_eq!(
+        one(
+            c,
+            "SELECT hash(finalize(combine_aggr(s, 3)), finalize(combine_aggr(a, 3))) FROM states"
+        ),
+        one(c, "SELECT hash(sum(d), avg(d)) FROM t, range(3)")
+    );
+    drop(connection);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// States that have the rounded sum alone, as older versions saved them, are read, cast and combined with others.
+#[test]
+fn states_of_rounded_sums_are_read() {
+    let db = Database::open_in_memory().unwrap();
+    let mut connection = db.connect().unwrap();
+    let c = &mut connection;
+    run(
+        c,
+        "CREATE TABLE old AS SELECT to_aggregate_state(x, 'sum', ['DOUBLE']) AS s, \
+         to_aggregate_state({'count': 2::UBIGINT, 'value': x}, 'avg', ['DOUBLE']) AS a \
+         FROM (VALUES (1.5::DOUBLE), (2.25), (NULL)) t(x)",
+    );
+    run(
+        c,
+        "CREATE TABLE new AS SELECT sum(x) EXPORT_STATE AS s, avg(x) EXPORT_STATE AS a FROM (VALUES (4.0::DOUBLE)) t(x)",
+    );
+    for (sql, expected) in [
+        ("SELECT finalize(combine_aggr(s)) FROM old", "3.75"),
+        (
+            "SELECT list(finalize(s) ORDER BY finalize(s)) FROM old WHERE finalize(s) IS NOT NULL",
+            "[1.5, 2.25]",
+        ),
+        (
+            "SELECT finalize(combine_aggr(s)) FROM (FROM old UNION ALL FROM new)",
+            "7.75",
+        ),
+        (
+            "SELECT finalize(combine_aggr(s)) FROM (FROM new UNION ALL FROM old)",
+            "7.75",
+        ),
+        (
+            "SELECT finalize(combine(old.s, new.s)) FROM old, new WHERE finalize(old.s) = 1.5",
+            "5.5",
+        ),
+        (
+            "SELECT finalize(combine(new.s, old.s)) FROM old, new WHERE finalize(old.s) = 1.5",
+            "5.5",
+        ),
+        (
+            "SELECT finalize(combine_aggr(a)) FROM (FROM old UNION ALL FROM new)",
+            "1.1071428571428572",
+        ),
+        // the rounded sum is still what a state casts to
+        ("SELECT s::DOUBLE FROM new", "4.0"),
+        ("SELECT s::INTEGER FROM new", "4"),
+        (
+            "SELECT a::STRUCT(count UBIGINT, value DOUBLE) FROM new",
+            "{'count': 1, 'value': 4.0}",
+        ),
+        (
+            "SELECT finalize(sum(x) EXPORT_STATE) IS NULL FROM (VALUES (NULL::DOUBLE)) t(x)",
+            "true",
+        ),
+        (
+            "SELECT finalize(sum(x) EXPORT_STATE) FROM (VALUES ('inf'::DOUBLE), (1.0)) t(x)",
+            "inf",
+        ),
+        (
+            "SELECT finalize(avg(x) EXPORT_STATE) FROM (VALUES ('inf'::DOUBLE), ('-inf')) t(x)",
+            "nan",
+        ),
+    ] {
+        assert_eq!(one(c, sql), expected, "{sql}");
+    }
+    // new states go into a table of old ones
+    run(c, "INSERT INTO old FROM new");
+    assert_eq!(one(c, "SELECT finalize(combine_aggr(s)) FROM old"), "7.75");
+}
