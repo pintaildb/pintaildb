@@ -1234,9 +1234,17 @@ fn bits(rows: &[Value], ty: &LogicalType, combine: fn(u128, u128) -> u128) -> Re
         }
     }
     match result {
-        Some(bits) if ty.id() == LogicalTypeId::UHugeInt => Ok(Value::uhugeint(bits)),
-        Some(bits) => cast(Value::hugeint(bits as i128), ty),
+        Some(bits) => bits_value(bits, ty),
         None => Ok(Value::null(ty.clone())),
+    }
+}
+
+/// The value of `ty` with these bits: a BOOLEAN or an integer, extended to 128 bits as its type is.
+pub(super) fn bits_value(bits: u128, ty: &LogicalType) -> Result<Value> {
+    match ty.id() {
+        LogicalTypeId::Boolean => Ok(Value::boolean(bits != 0)),
+        LogicalTypeId::UHugeInt => Ok(Value::uhugeint(bits)),
+        _ => cast(Value::hugeint(bits as i128), ty),
     }
 }
 

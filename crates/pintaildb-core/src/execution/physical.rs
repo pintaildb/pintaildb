@@ -6128,6 +6128,14 @@ impl PhysicalAggregate {
             _ if aggregate.function.kind.keeps_best_row() => {
                 2 * (std::mem::size_of::<Value>() + std::mem::size_of::<Vec<u8>>())
             }
+            // the numbers, behind a pointer, and what the allocator adds
+            _ if aggregate
+                .children
+                .first()
+                .is_some_and(|input| aggregate.function.folds_numbers(&input.return_type)) =>
+            {
+                std::mem::size_of::<crate::function::holistic_states::Folding>() + 32
+            }
             _ => 0,
         };
         2 * list.state_size() + 32 + apart

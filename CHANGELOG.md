@@ -98,6 +98,9 @@
 - `approx_count_distinct` over texts takes a thirteenth to a third of the time on one thread. With a million groups it takes
   about a second, where it took 30, and less memory
   ([#76](https://github.com/pintaildb/pintaildb/pull/76)).
+- `bit_and`, `bit_or`, `bit_xor`, `bool_and`, `bool_or`, `corr`, `covar_pop`, `covar_samp`, the `regr_` functions, `skewness`,
+  `kurtosis`, `product`, `fsum` and `favg` are faster, above all with many groups
+  ([#MM](https://github.com/pintaildb/pintaildb/pull/MM)).
 
 ## 0.2.1
 
