@@ -57,6 +57,8 @@ pub struct TableOrigin {
     version: u64,
     moved: u64,
     rows: usize,
+    /// The id after those of its rows.
+    next_id: u64,
     transaction: u64,
     start: u64,
     /// The rows that this transaction deleted or updated, by id.
@@ -742,6 +744,7 @@ impl TableCatalogEntry {
             version,
             moved,
             rows,
+            next_id: self.row_ids(rows).next(),
             transaction,
             start,
             claimed: Mutex::default(),
@@ -1192,6 +1195,15 @@ fn merge(
             local.push(position);
         } else if claimed.contains(&id) {
             own.insert(id, position);
+        } else if id >= origin.next_id {
+            // not one the table had, nor marked as added: going on would lose it
+            return Err(Error::new(
+                ErrorKind::Transaction,
+                format!(
+                    "Failed to commit: row {id} of table \"{}\" is neither one it had nor one the transaction added",
+                    table.name
+                ),
+            ));
         }
     }
     let value_row = |position: usize| -> Vec<Value> {
@@ -1334,5 +1346,45 @@ impl Drop for Fork {
             versions.changed.clear();
             versions.dropped.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ColumnDefinition, OnCreateConflict};
+    use super::*;
+
+    /// A row that the transaction added has an id of its own, also after its table took the ids of a file. Were there one
+    /// that has neither this nor one that the table had, the commit would fail rather than lose it.
+    #[test]
+    fn a_commit_loses_no_row_without_saying_so() {
+        let catalog = Arc::new(Catalog::new("rows"));
+        let schema = catalog.get_schema("main").unwrap();
+        let columns = vec![ColumnDefinition::new("i".to_string(), LogicalType::BIGINT)];
+        let table = schema
+            .create_table("t", columns, Vec::new(), Vec::new(), OnCreateConflict::Error)
+            .unwrap()
+            .unwrap();
+        let mut chunk = DataChunk::new(&[LogicalType::BIGINT]);
+        for value in 0..4 {
+            chunk.append_row(&[Value::bigint(value)]).unwrap();
+        }
+        table.append_storage().unwrap().append(&chunk);
+
+        let fork = catalog.fork();
+        let (_, copy) = fork.copies().find(|(_, copy)| copy.name == "t").unwrap();
+        let origin = copy.origin.as_ref().unwrap();
+        let claimed = HashSet::from([0]);
+        copy.append_storage().unwrap().append(&chunk);
+        let rows = copy.rows().unwrap().clone();
+
+        // the ids that a file has of the four rows
+        copy.set_row_ids(RowIds::of_ranges([(0, 4)], 4));
+        let (merged, ids) = merge(copy, origin, &claimed, &rows, &copy.row_ids(8)).unwrap();
+        assert_eq!((merged.len(), ids.len()), (8, 8));
+        // had it gone on from there
+        let wrong = RowIds::of_ranges([(0, 8)], 8);
+        let error = merge(copy, origin, &claimed, &rows, &wrong).unwrap_err().to_string();
+        assert!(error.contains("row 4 of table \"t\" is neither"), "{error}");
     }
 }
