@@ -65,6 +65,11 @@ fn every_kind_of_write(connection: &mut Connection) {
         ("delete", "DELETE FROM t WHERE a % 1000 = 7"),
         ("update after a delete", "UPDATE t SET a = 999500 WHERE a = 123456"),
         ("delete of what was updated", "DELETE FROM t WHERE a = -1000000"),
+        ("delete of nothing", "DELETE FROM t WHERE a = -1000000"),
+        (
+            "update of nothing",
+            "UPDATE t SET a = 5000000, s = 'zzzz' WHERE a = -1000000",
+        ),
         ("update of what moved up", "UPDATE t SET b = 77777 WHERE a = 350000"),
         ("insert again", "INSERT INTO t SELECT -i, 'x', 1 FROM range(1, 10) r(i)"),
         ("all rows", "UPDATE t SET b = b + 1"),
@@ -147,4 +152,49 @@ fn temporary_tables_are_of_a_connection() {
     assert_eq!(rows(&mut first, "SELECT count(*) FROM t"), ["2"]);
     let third = database.connect();
     assert!(third.unwrap().query("SELECT * FROM t").is_err());
+}
+
+/// A DELETE or UPDATE that matches no row leaves the rows and says so, with and without RETURNING.
+#[test]
+fn changes_of_no_rows() {
+    let folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("no-rows-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    for database in [
+        Database::open_in_memory().unwrap(),
+        Database::open(folder.join("rows.db"), false).unwrap(),
+    ] {
+        let mut connection = database.connect().unwrap();
+        for sql in [
+            "CREATE TABLE t (a BIGINT PRIMARY KEY, s VARCHAR)",
+            "INSERT INTO t SELECT i, 'row ' || i FROM range(5000) r(i)",
+            "CREATE TABLE u AS SELECT * FROM t",
+            "CHECKPOINT",
+        ] {
+            run(&mut connection, sql);
+        }
+        for table in ["t", "u"] {
+            let all = format!("SELECT count(*), sum(a), min(s), max(s), min(rowid), max(rowid) FROM {table}");
+            let before = rows(&mut connection, &all);
+            for change in ["DELETE FROM {}", "UPDATE {} SET s = 'none'", "UPDATE {} SET a = a + 1"] {
+                let change = format!("{} WHERE a = -1", change.replace("{}", table));
+                assert_eq!(rows(&mut connection, &change), ["0"], "{change}");
+                let none: [&str; 0] = [];
+                assert_eq!(
+                    rows(&mut connection, &format!("{change} RETURNING *")),
+                    none,
+                    "{change}"
+                );
+                assert_eq!(rows(&mut connection, &all), before, "{change}");
+            }
+            run(&mut connection, &format!("INSERT INTO {table} VALUES (5000, 'new')"));
+            assert_eq!(
+                rows(
+                    &mut connection,
+                    &format!("SELECT count(*), max(a), max(rowid) FROM {table}")
+                ),
+                ["5001|5000|5000"]
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&folder);
 }
