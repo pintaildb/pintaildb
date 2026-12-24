@@ -3863,8 +3863,11 @@ pub fn combine_states(kind: AggregateKind, left: AggregateState, right: Aggregat
     }
     Ok(match (left, right) {
         (S::Count(a), S::Count(b)) => S::Count(a.checked_add(b).ok_or_else(overflow)?),
-        // the bits of [`AggregateFunction::reduces_bits`]
-        (S::Integer { sum: a, .. }, S::Integer { sum: b, .. }) if let AggregateKind::Holistic(holistic) = kind => {
+        // the bits of [`AggregateFunction::reduces_bits`]; not the sums of a `combine_aggr`, which add up below
+        (S::Integer { sum: a, .. }, S::Integer { sum: b, .. })
+            if let AggregateKind::Holistic(holistic) = kind
+                && reduces(holistic) =>
+        {
             S::Integer {
                 sum: reduce_bits(holistic, a, b),
                 count: 1,
@@ -5795,7 +5798,8 @@ fn reduce_bits(kind: super::holistic::Holistic, a: i128, b: i128) -> i128 {
     match kind {
         BoolAnd | BitAnd => a & b,
         BoolOr | BitOr => a | b,
-        _ => a ^ b,
+        BitXor => a ^ b,
+        _ => unreachable!("{kind:?} keeps no bits"),
     }
 }
 
@@ -8076,7 +8080,7 @@ impl AggregateFunction {
             (Holistic(super::holistic::Holistic::CombineAggr), state) => {
                 write_state(state_function(return_type)?.kind, state, return_type)?
             }
-            (Holistic(_), AggregateState::Integer { sum: bits, .. }) => {
+            (Holistic(kind), AggregateState::Integer { sum: bits, .. }) if reduces(kind) => {
                 super::holistic::bits_value(*bits as u128, return_type)?
             }
             (Holistic(kind), AggregateState::Deviation(dev)) => dev.result(kind).map_or_else(null, Value::double),

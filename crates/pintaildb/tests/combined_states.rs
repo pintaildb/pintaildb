@@ -122,3 +122,105 @@ fn no_states_give_the_empty_state() {
         }
     }
 }
+
+/// So many states that several threads have some of the same group: what the threads have is added up as the states
+/// are, whatever the aggregate.
+#[test]
+fn threads_add_up_what_each_combined() {
+    let database = Database::open_in_memory().unwrap();
+    let c = &mut database.connect().unwrap();
+    rows(
+        c,
+        "CREATE TABLE t AS SELECT i % 7 AS g, i % 60000 AS part, CASE WHEN i % 9 > 0 THEN i * 104729 % 99991 END AS n, \
+         (i * 31 % 9973)::DECIMAL(9, 2) AS price, (i * 7 % 512)::DOUBLE / 4 AS d FROM range(180000) r(i)",
+    );
+    for (direct, state) in [
+        ("count(n)", "count(n)"),
+        ("sum(n)", "sum(n)"),
+        ("avg(n)", "avg(n)"),
+        ("sum(n::HUGEINT)", "sum(n::HUGEINT)"),
+        ("sum(price)", "sum(price)"),
+        ("round(avg(price), 9)", "avg(price)"),
+        ("sum(d)", "sum(d)"),
+        ("avg(d)", "avg(d)"),
+        ("min(n)", "min(n)"),
+        ("bit_xor(n)", "bit_xor(n)"),
+        ("bit_and(n + 65536)", "bit_and(n + 65536)"),
+        ("bit_or(n)", "bit_or(n)"),
+        ("bool_and(n > 0)", "bool_and(n > 0)"),
+        ("bool_or(n > 99989)", "bool_or(n > 99989)"),
+        ("round(var_pop(d), 6)", "var_pop(d)"),
+        ("round(corr(d, price), 9)", "corr(d, price)"),
+        ("regr_count(d, n)", "regr_count(d, n)"),
+        ("round(kurtosis(d), 9)", "kurtosis(d)"),
+    ] {
+        let combined = direct.replace(state, "finalize(combine_aggr(s))");
+        for (g, by) in [("g", "GROUP BY g ORDER BY g"), ("0", "")] {
+            rows(c, "SET threads = 1");
+            let expected = rows(c, &format!("SELECT {g}, {direct}::VARCHAR FROM t {by}"));
+            let sql = format!(
+                "SELECT {g}, {combined}::VARCHAR FROM (SELECT g, part, {state} EXPORT_STATE AS s FROM t \
+                 GROUP BY g, part) {by}"
+            );
+            for threads in [1, 8] {
+                rows(c, &format!("SET threads = {threads}"));
+                assert_eq!(rows(c, &sql), expected, "{threads} threads: {sql}");
+            }
+        }
+    }
+}
+
+/// The queries the optimizer makes combine states: grouping sets, an aggregate it takes below a join, and one it has
+/// from the filter of a join. An average of DECIMALs from states differs from that of the rows in its last digit.
+#[test]
+fn rewritten_queries_combine_on_threads() {
+    let database = Database::open_in_memory().unwrap();
+    let c = &mut database.connect().unwrap();
+    rows(
+        c,
+        "CREATE TABLE t AS SELECT (i * 7919 % 25000)::INTEGER AS k, (i % 5)::INTEGER AS f, i * 104729 % 99991 AS n, \
+         ((i * 31 % 9973) / 100)::DECIMAL(9, 2) AS d FROM range(250000) r(i)",
+    );
+    rows(
+        c,
+        "CREATE TABLE u AS SELECT (i % 25000)::INTEGER AS k, (i % 7)::INTEGER AS c FROM range(250000) r(i)",
+    );
+    rows(
+        c,
+        "CREATE TABLE dim AS SELECT i::INTEGER AS k, (i % 7)::INTEGER AS c FROM range(25000) r(i)",
+    );
+    let values = "sum(n)::VARCHAR, avg(n)::VARCHAR, sum(d)::VARCHAR, round(avg(d), 9)::VARCHAR";
+    for (sql, plain) in [
+        (
+            format!("SELECT f, NULL, {values} FROM t GROUP BY ROLLUP (f, k) HAVING grouping(k) = 1 ORDER BY f"),
+            format!(
+                "SELECT * FROM (SELECT f, NULL, {values} FROM t GROUP BY f UNION ALL SELECT NULL, NULL, {values} \
+                 FROM t) ORDER BY f"
+            ),
+        ),
+        (
+            format!("SELECT c, {values} FROM t JOIN u USING (k) GROUP BY c ORDER BY c"),
+            format!("SELECT c, {values} FROM (SELECT t.*, c FROM t, u WHERE t.k = u.k) GROUP BY c ORDER BY c"),
+        ),
+        (
+            "SELECT c, sum(n)::VARCHAR FROM dim JOIN t ON dim.k = t.k \
+             WHERE dim.k IN (SELECT k FROM t GROUP BY k HAVING sum(n) > 25) GROUP BY c ORDER BY c"
+                .into(),
+            "SELECT c, sum(n)::VARCHAR FROM dim JOIN t ON dim.k = t.k GROUP BY c ORDER BY c".into(),
+        ),
+    ] {
+        let plan = rows(c, &format!("EXPLAIN {sql}")).concat().concat();
+        assert!(plan.contains("combine_aggr"), "{sql}\n{plan}");
+        rows(
+            c,
+            "SET disabled_optimizers = 'grouping_sets,partial_aggregate_pushdown,aggregate_reuse'",
+        );
+        rows(c, "SET threads = 1");
+        let expected = rows(c, &plain);
+        rows(c, "RESET disabled_optimizers");
+        for threads in [1, 8] {
+            rows(c, &format!("SET threads = {threads}"));
+            assert_eq!(rows(c, &sql), expected, "{threads} threads: {sql}");
+        }
+    }
+}
