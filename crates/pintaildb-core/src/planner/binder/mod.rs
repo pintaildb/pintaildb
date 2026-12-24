@@ -72,7 +72,7 @@ pub use expression::{enum_type_from, is_builtin_type};
 pub(crate) use statements::range_parameters;
 pub use statements::schema_of;
 
-use super::expression::{BoundAggregate, BoundExpr, ColumnBinding};
+use super::expression::{BoundAggregate, BoundExpr, BoundExprKind, ColumnBinding};
 use super::logical::LogicalOperator;
 use crate::catalog::{Catalog, MacroCatalogEntry, ViewCatalogEntry};
 use parking_lot::Mutex;
@@ -83,6 +83,7 @@ use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::Value;
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_parser::ast;
+use pintaildb_parser::ast::ComparisonOp;
 use pintaildb_parser::ast::Statement;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1655,6 +1656,24 @@ impl Binder<'_> {
             crate::planner::collation::CollationType::AllCollations,
         )?
         .0)
+    }
+
+    /// `ExpressionBinder::CreateBoundComparison`: both sides cast to the type they compare in, with the collation
+    /// they compare by.
+    pub(super) fn create_bound_comparison(
+        &self,
+        op: ComparisonOp,
+        left: BoundExpr,
+        right: BoundExpr,
+    ) -> Result<BoundExpr> {
+        let originals = [left.return_type.clone(), right.return_type.clone()];
+        let mut bound = expression::bind_comparison(op, left, right)?;
+        if let BoundExprKind::Comparison { left, right, .. } = &mut bound.kind {
+            let sides = vec![(**left).clone(), (**right).clone()];
+            let [l, r]: [BoundExpr; 2] = self.collate_compared(&originals, sides)?.try_into().expect("two sides");
+            (**left, **right) = (l, r);
+        }
+        Ok(bound)
     }
 
     /// The VARCHARs `exprs`, compared with each other, with the collation of their types
