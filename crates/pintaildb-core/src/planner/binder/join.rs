@@ -5,7 +5,7 @@
 //! columns, and USING and NATURAL become equality conditions plus [`UsingColumnSet`]s that say
 //! what the shared column means afterwards.
 
-use super::expression::{bind_comparison, checked_cast};
+use super::expression::checked_cast;
 use super::statements::not_implemented;
 use super::{BindContext, Binder, Binding, UsingColumnSet, binder_error};
 use crate::planner::expression::{BoundExpr, BoundExprKind, ColumnBinding};
@@ -385,7 +385,7 @@ impl Binder<'_> {
             } else {
                 ComparisonOp::Equal
             };
-            predicates.push(bind_comparison(op, left_column, right_column)?);
+            predicates.push(self.create_bound_comparison(op, left_column, right_column)?);
             let mut bindings = Vec::new();
             for (set, alias) in [(&left_set, &left_alias), (&right_set, &right_alias)] {
                 match set {

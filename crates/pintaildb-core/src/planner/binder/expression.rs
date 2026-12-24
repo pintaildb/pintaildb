@@ -2156,15 +2156,7 @@ impl Binder<'_> {
             ExprKind::Comparison { op, left, right } => {
                 let left = self.bind_expression(left)?;
                 let right = self.bind_expression(right)?;
-                let originals = [left.return_type.clone(), right.return_type.clone()];
-                let mut bound = bind_comparison(*op, left, right)?;
-                if let BoundExprKind::Comparison { left, right, .. } = &mut bound.kind {
-                    let sides = vec![(**left).clone(), (**right).clone()];
-                    let [l, r]: [BoundExpr; 2] =
-                        self.collate_compared(&originals, sides)?.try_into().expect("two sides");
-                    (**left, **right) = (l, r);
-                }
-                bound
+                self.create_bound_comparison(*op, left, right)?
             }
             // `BindExpression(CollateExpression)`
             ExprKind::Collate { child, collation } => {
