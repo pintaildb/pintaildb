@@ -100,6 +100,17 @@ fn threads_that_save_a_table_hold_few_rows() {
         let rows = connection.query("SELECT count(*) FROM t WHERE c23 - c0 = 23").unwrap();
         assert_eq!(rows.value(0, 0).try_to_string().unwrap(), "6000000");
     }
+    // one row with a huge text, and then rows as wide as the others: they are saved as if it weren't there
+    let file = directory.join("huge.db");
+    let set = "SET memory_limit = '200MB'; SET threads = 8";
+    let huge = peak_of(
+        &file,
+        &format!(
+            "{set}; CREATE TABLE t (i BIGINT, s VARCHAR); INSERT INTO t SELECT 0, repeat('x', 5000000); \
+             INSERT INTO t SELECT c0, 'a text of thirty characters ' || c1 FROM '{parquet}'"
+        ),
+    );
+    println!("peak in MB after a row with a huge text: {huge:?}");
     println!("peaks in MB, CREATE TABLE AS and COPY, 1 thread and 8: {peaks:?}");
     // 550 MB with one thread in a debug build on Linux, 82 of them the process itself, and 600 with 8
     if let [create, copy, create_on_threads, copy_on_threads] = peaks[..] {
