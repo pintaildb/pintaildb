@@ -61,14 +61,13 @@ pub struct PhysicalWindow {
 /// The rows of a window operator that went to files, each with all rows of its partitions.
 #[derive(Debug)]
 struct Spilled {
-    /// the files that threads take one of at a time: each fits a thread's share of the room there is. Before them come lists
-    /// of larger ones, with a large partition each, that one thread goes through while all help it: no more lists than
-    /// have room together. So no thread has to wait for another's rows to leave, and the order of the rows does not
-    /// depend on which thread is faster
-    morsels: Vec<Mutex<Vec<SpilledRows>>>,
-    /// how many of the morsels are such lists
-    large: usize,
-    threads: usize,
+    /// in the order that their rows leave
+    files: Vec<Mutex<Option<SpilledRows>>>,
+    /// how many of them are worked on at once: as many as have room together, whichever they are. So no thread has to wait
+    /// for another's rows to leave
+    at_once: usize,
+    /// a thread's share of the room there is: all threads work on a file that needs more
+    share: usize,
 }
 
 /// The rows of a file with their results, and what they take of the memory limit until they have left.
@@ -88,9 +87,8 @@ enum Rows {
 struct WindowScan {
     /// the next vector of the rows in memory, or of those of a file
     batch: usize,
-    /// the next morsel of the files, and what is left of the last one
-    morsel: usize,
-    pending: std::vec::IntoIter<SpilledRows>,
+    /// the next file
+    file: usize,
     current: Option<Evaluated>,
 }
 
@@ -441,22 +439,24 @@ impl PhysicalWindow {
         let files = workers::parts(threads, files.len(), |index| {
             split(files[index].lock().take().expect("each file is taken once"))
         })?;
-        let (large, small): (Vec<_>, Vec<_>) = files.into_iter().flatten().partition(|file| self.needed(file) > share);
-        let most = |files: &[SpilledRows]| files.iter().map(|file| self.needed(file)).max().unwrap_or(0);
-        // what the small ones leave of the room, or half of it: together they stay within the limit
-        let left = room
-            .saturating_sub(threads.min(small.len()) * most(&small))
-            .max(room / 2);
-        let lists = (left / most(&large).max(1)).clamp(1, threads).min(large.len());
-        let mut morsels: Vec<Vec<SpilledRows>> = (0..lists).map(|_| Vec::new()).collect();
-        for (index, file) in large.into_iter().enumerate() {
-            morsels[index % lists].push(file);
-        }
-        morsels.extend(small.into_iter().map(|file| vec![file]));
+        // those that need more are of one large partition each. They come last: the rows of the others would have to wait for
+        // theirs
+        let (mut files, large): (Vec<_>, Vec<_>) =
+            files.into_iter().flatten().partition(|file| self.needed(file) <= share);
+        files.extend(large);
+        // one with more than there is room for goes past it in any case: others may still run beside it
+        let mut needed: Vec<usize> = files.iter().map(|file| self.needed(file).min(room / 4 * 3)).collect();
+        needed.sort_unstable_by(|a, b| b.cmp(a));
+        let mut together = 0;
+        let fit = needed.iter().take_while(|&&needed| {
+            together += needed;
+            together <= room
+        });
+        let at_once = fit.count().clamp(1, threads);
         Ok(Spilled {
-            morsels: morsels.into_iter().map(Mutex::new).collect(),
-            large: lists,
-            threads,
+            at_once,
+            share,
+            files: files.into_iter().map(|file| Mutex::new(Some(file))).collect(),
         })
     }
 
@@ -701,6 +701,7 @@ impl PhysicalOperator for PhysicalWindow {
             scan.batch += 1;
             return Ok(chunk);
         };
+        let threads = temporary::current().threads().max(1);
         loop {
             if let Some(evaluated) = &scan.current {
                 if let Some(chunk) = evaluated.output.chunk(scan.batch) {
@@ -709,24 +710,21 @@ impl PhysicalOperator for PhysicalWindow {
                 }
                 scan.current = None;
             }
-            let Some(file) = scan.pending.next() else {
-                let Some(files) = spilled.morsels.get(scan.morsel) else {
-                    return Ok(None);
-                };
-                scan.morsel += 1;
-                scan.pending = std::mem::take(&mut *files.lock()).into_iter();
-                continue;
+            let Some(file) = spilled.files.get(scan.file) else {
+                return Ok(None);
             };
+            scan.file += 1;
             scan.batch = 0;
-            scan.current = Some(self.evaluate_file(file, spilled.threads)?);
+            let file = file.lock().take();
+            scan.current = file.map(|file| self.evaluate_file(file, threads)).transpose()?;
         }
     }
-    /// The rows in their order, some vectors a morsel; or those of a file each, or of some large ones.
+    /// The rows in their order, some vectors a morsel; or those of a file each.
     fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
         let (rows, morsels) = match self.spilled.lock().clone() {
             Some(spilled) => {
-                let morsels = spilled.morsels.len();
-                (Rows::Spilled(spilled), morsels)
+                let files = spilled.files.len();
+                (Rows::Spilled(spilled), files)
             }
             None => {
                 let output = self.output.lock().clone()?;
@@ -735,6 +733,12 @@ impl PhysicalOperator for PhysicalWindow {
             }
         };
         (morsels > 1).then(|| (Box::new(rows) as SharedSourceState, morsels))
+    }
+    fn source_threads(&self, state: &SharedSourceState, threads: usize) -> usize {
+        match state.downcast_ref().expect("the rows of a window") {
+            Rows::InMemory(_) => threads,
+            Rows::Spilled(spilled) => threads.min(spilled.at_once),
+        }
     }
     fn parallel_chunks(
         &self,
@@ -747,14 +751,19 @@ impl PhysicalOperator for PhysicalWindow {
                 .map_while(|batch| output.chunk(batch))
                 .try_for_each(emit),
             Rows::Spilled(spilled) => {
-                let threads = if index < spilled.large { spilled.threads } else { 1 };
-                for file in std::mem::take(&mut *spilled.morsels[index].lock()) {
-                    let Evaluated { output, _memory } = self.evaluate_file(file, threads)?;
-                    (0..output.batches())
-                        .map_while(|batch| output.chunk(batch))
-                        .try_for_each(&mut *emit)?;
-                }
-                Ok(())
+                let Some(file) = spilled.files[index].lock().take() else {
+                    return Ok(());
+                };
+                let all = temporary::current().threads().max(1);
+                let threads = if self.needed(&file) > spilled.share {
+                    all
+                } else {
+                    all.div_ceil(spilled.at_once)
+                };
+                let Evaluated { output, _memory } = self.evaluate_file(file, threads)?;
+                (0..output.batches())
+                    .map_while(|batch| output.chunk(batch))
+                    .try_for_each(emit)
             }
         }
     }
