@@ -1501,4 +1501,6 @@ placed it otherwise.
   that the CPU decodes. Nor the batch that each thread gathers for an aggregate whose rows come from the CPU (`gpu = 'force'` only): 2 MiB for
   each input column, and as much again for its NULLs.
 - **Wrapped blocks (Metal):** the scanner's buffers over blocks that are gone are let go when a scan ends, and during a scan each time the number of
-  wrapped blocks has doubled. Whether such a buffer keeps the memory of a block that is evicted after the last scan is still to be measured.
+  wrapped blocks has doubled. Such a buffer does not
+  keep the memory of a block that is evicted after the last scan. Measured with `footprint` on an M1 Pro after three runs of TPC-H Q1 at scale 10,
+  once `memory_limit` is lowered from 4 GB to 60 MB: 586 MB fall to 131 MB with the GPU and 567 to 132 MB without.
