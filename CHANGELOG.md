@@ -44,6 +44,8 @@
 - A query on several threads no longer ends with an out-of-memory error while tables in memory could still give room, because
   another thread took the room that was just made for it
   ([#63](https://github.com/pintaildb/pintaildb/pull/63)).
+- What window functions keep in memory counts against `memory_limit` and shows in `pintaildb_memory()`. Other parts of the
+  same query may therefore write to disk earlier ([#64](https://github.com/pintaildb/pintaildb/pull/64)).
 
 ### Performance
 
