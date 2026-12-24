@@ -38,7 +38,7 @@ fn any_order_gives_the_same_rows() {
         &["s IN ('name 1', 'name 2', 'name 40')", "c IS NOT NULL", "a <> 7"],
         &["length(s) = 6", "n NOT IN (1, 5, 9, 700, 800)", "a < 900"],
         &["c::VARCHAR = '31.0'", "s IS NULL"],
-        &["s > 'name 3'", "(a < 10 OR a > 990)", "n % 7 = 3"],
+        &["s > 'name 3'", "(a < 100 OR a > 900)", "n % 7 = 3"],
         &["a::VARCHAR LIKE '1%'", "a > 100", "a < 150"],
     ];
     let output = "count(*), sum(i), min(s), max(n)";
@@ -70,8 +70,8 @@ fn any_order_gives_the_same_rows() {
     let _ = std::fs::remove_file(&parquet);
 }
 
-/// `s` is a number only where `kind` is 'num': the cast may not run on the rows its guard takes out, however cheap it is.
-/// The counts and the error are those of DuckDB 2.0.1.
+/// `s` is a number only where `kind` is 'num': the cast may not run on the rows its guard takes out, however cheap it
+/// is. The counts and the error are those of DuckDB 2.0.1.
 #[test]
 fn guards_stay_before_what_can_fail() {
     let stem = std::env::temp_dir().join(format!("pintaildb-scan-guards-{}", std::process::id()));
