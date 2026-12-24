@@ -26,6 +26,7 @@ use pintaildb_main::{ClientContext, DatabaseInstance};
 use prost::Message;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tonic::{Code, Status};
@@ -44,6 +45,33 @@ pub struct WorkerOptions {
     pub security: SecurityOptions,
     /// the most threads each fragment runs on
     pub threads: usize,
+    /// what all the queries it runs may take together
+    pub limits: WorkerLimits,
+}
+
+/// What a worker may take of its machine, for all the queries it runs together; what is not said is as in any database.
+#[derive(Clone, Debug, Default)]
+pub struct WorkerLimits {
+    /// the memory its queries hold before they spill (`memory_limit`), as `4GB` or `50%` of the machine's
+    pub memory_limit: Option<String>,
+    /// where they spill to (`temp_directory`): by default `.tmp` in the working directory
+    pub temp_directory: Option<PathBuf>,
+    /// how much they may spill (`max_temp_directory_size`)
+    pub max_temp_directory_size: Option<String>,
+}
+
+impl WorkerLimits {
+    /// The statements that set them, for the worker's own database, and what each sets.
+    fn settings(&self) -> impl Iterator<Item = (&'static str, String)> {
+        let directory = self.temp_directory.as_ref().map(|path| path.display().to_string());
+        [
+            ("memory_limit", self.memory_limit.clone()),
+            ("temp_directory", directory),
+            ("max_temp_directory_size", self.max_temp_directory_size.clone()),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, format!("SET GLOBAL {name} = '{}'", value?.replace('\'', "''")))))
+    }
 }
 
 /// How long a stream waits for the run it asks for, which the coordinator may have sent to the reader first.
@@ -81,6 +109,14 @@ pub fn run_worker(options: WorkerOptions, ready: impl FnOnce(SocketAddr)) -> Res
     let mut session = ClientContext::new(Arc::clone(&database));
     // ICU's collations and time zones, which a coordinator's fragments may use
     session.query("LOAD icu")?;
+    for (name, statement) in options.limits.settings() {
+        session.query(&statement).map_err(|error| {
+            Error::new(
+                ErrorKind::InvalidConfiguration,
+                format!("the worker's {name}: {}", error.message),
+            )
+        })?;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         // a thread for each stream it gives, and for each run: one that waited for another to end could wait for ever

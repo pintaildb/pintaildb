@@ -373,13 +373,16 @@ impl Drop for MemoryGovernor {
 const KEPT_RATE: f64 = 0.7;
 /// The fewest reads a rate is taken from.
 const MIN_READS_TIMED: usize = 8;
+/// How many reads after a scan went back to fewer jobs it tries more again; twice as many each time after that.
+const READS_BEFORE_NEXT_TRY: usize = 32;
 
 /// The most jobs a [`Pace`] reads ahead: as many as the budget of 8 threads admits at the least charge. A scan that has
 /// as many already is not widened, as only its next round would show that the line was full before.
 const MOST_JOBS_AHEAD: usize = 32;
 
 /// How many jobs a scan of remote files reads ahead: twice as many as before for as long as threads wait for reads,
-/// and the reads are not much slower for it. Once they are, it goes back to the number before and stays there.
+/// and the reads are not much slower for it. Once they are, twice in a row, it goes back to the number before, and tries
+/// more again after a while: how long a store takes to answer varies so much that a few slow reads look like a full line.
 #[derive(Debug, Default)]
 struct Pace {
     /// the jobs read ahead whatever they are charged; 0 for none beyond the budget
@@ -404,7 +407,12 @@ struct Timed {
     wanted: usize,
     /// the bytes a read gave in a second, and the window, before the last change of it
     before: Option<(f64, usize)>,
-    settled: bool,
+    /// whether the last reads were too slow for the window; they are timed once more before it changes
+    slow: bool,
+    /// how many reads are left until the scan tries more jobs again, after it went back to fewer; 0 when it did not
+    rest: usize,
+    /// what `rest` started from the last time
+    last_rest: usize,
 }
 
 impl Pace {
@@ -437,7 +445,15 @@ impl Pace {
     /// moment, on `async_threads`, and `jobs` jobs read ahead.
     fn finished(&self, round: usize, bytes: u64, took: Duration, running: usize, async_threads: usize, jobs: usize) {
         let mut reads = self.reads.lock();
-        if reads.settled || round != self.round.load(Ordering::Acquire) {
+        if reads.rest > 0 {
+            reads.rest -= 1;
+            if reads.rest == 0 {
+                reads.wanted = running;
+                self.round.fetch_add(1, Ordering::AcqRel);
+            }
+            return;
+        }
+        if round != self.round.load(Ordering::Acquire) {
             return;
         }
         reads.count += 1;
@@ -460,8 +476,23 @@ impl Pace {
         if let Some((before, smaller)) = reads.before
             && rate < before * KEPT_RATE
         {
+            if !reads.slow {
+                *reads = Timed {
+                    wanted: running * 2,
+                    before: reads.before,
+                    slow: true,
+                    last_rest: reads.last_rest,
+                    ..Timed::default()
+                };
+                return;
+            }
             self.window.store(smaller, Ordering::Release);
-            reads.settled = true;
+            let rest = (reads.last_rest * 2).max(READS_BEFORE_NEXT_TRY);
+            *reads = Timed {
+                rest,
+                last_rest: rest,
+                ..Timed::default()
+            };
             return;
         }
         // more jobs bring nothing where decoding is what takes the time, where no thread is left to read on, or where
@@ -479,6 +510,7 @@ impl Pace {
         *reads = Timed {
             wanted: running * 2,
             before,
+            last_rest: reads.last_rest,
             ..Timed::default()
         };
     }
@@ -1160,10 +1192,54 @@ mod tests {
     fn remote_scans_read_further_ahead_while_that_is_faster() {
         // every read is served by itself
         assert_eq!(windows(&[100, 100, 95, 100, 100]), [8, 16, 32, 32, 32]);
-        // the line was full from the start: back to what the budget admits, for good
-        assert_eq!(windows(&[100, 50, 100, 100]), [8, 0, 0, 0]);
-        // it is full with 16 jobs
-        assert_eq!(windows(&[100, 100, 90, 50, 100]), [8, 16, 32, 16, 16]);
+        // the line was full from the start: back to what the budget admits
+        assert_eq!(windows(&[100, 50, 50, 100, 100]), [8, 8, 0, 0, 0]);
+        // it is full with 32 jobs
+        assert_eq!(windows(&[100, 100, 90, 50, 50]), [8, 16, 32, 32, 16]);
+    }
+
+    #[test]
+    fn one_slow_round_does_not_keep_a_scan_from_reading_ahead() {
+        assert_eq!(windows(&[100, 50, 100, 100, 100]), [8, 8, 16, 32, 32]);
+        // two of them do for 32 reads, and then for 64; a round without more jobs is 8 of them, and what is left of the
+        // last slow round counts too
+        let rates = [&[100, 50, 50][..], &[100; 4], &[50, 50], &[100; 8]].concat();
+        let expected = [&[8, 8, 0][..], &[0, 0, 0, 8], &[8, 0], &[0; 7], &[8]].concat();
+        assert_eq!(windows(&rates), expected);
+    }
+
+    /// The jobs read ahead at the end of 200 scans of 400 reads that take 30 ms in the middle, some a few times that (more
+    /// so with a larger `spread`), from a line that is full with `full` reads.
+    fn ends(full: usize, spread: f64) -> Vec<usize> {
+        let mut state = 1_u64;
+        let mut uniform = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as f64 / (1_u64 << 31) as f64
+        };
+        let scans = (0..200).map(|_| {
+            let pace = Pace::default();
+            for _ in 0..400 {
+                pace.waited.store(true, Ordering::Release);
+                let jobs = pace.window.load(Ordering::Acquire).max(4);
+                let normal = (0..12).map(|_| uniform()).sum::<f64>() - 6.0;
+                let slower = (jobs as f64 / full as f64).max(1.0);
+                let took = Duration::from_secs_f64(0.03 * (spread * normal).exp() * slower);
+                let round = pace.round.load(Ordering::Acquire);
+                pace.finished(round, 1 << 20, took, jobs, 64, jobs);
+            }
+            pace.window.load(Ordering::Acquire).max(4)
+        });
+        scans.collect()
+    }
+
+    #[test]
+    fn uneven_answers_do_not_look_like_a_full_line() {
+        let low = |ends: &[usize]| ends.iter().filter(|&&jobs| jobs <= 8).count();
+        let (free, full) = (ends(usize::MAX, 0.8), ends(4, 0.4));
+        assert!(low(&free) <= 10, "{} of 200 scans read few jobs ahead", low(&free));
+        assert!(low(&full) >= 160, "{} of 200 scans read few jobs ahead", low(&full));
     }
 
     #[test]

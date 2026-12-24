@@ -11,6 +11,12 @@
   many threads at a limit of a few MB. Raise `memory_limit` or use fewer `threads` for it
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 
+### New features
+
+- **Workers:** `pintaildb-server worker` takes `--memory-limit`, `--temp-directory` and `--max-temp-directory-size`. Until now,
+  each worker on a shared machine took up to 80 % of its memory, whatever the others used
+  ([#54](https://github.com/pintaildb/pintaildb/pull/54)).
+
 ### Fixes
 
 - `finalize(avg(x) EXPORT_STATE)` of times before 1970 gives what `avg(x)` gives. Before, it could be a microsecond less
@@ -22,6 +28,10 @@
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - The out-of-memory error says what to do about it: raise `memory_limit` or use fewer `threads`
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- Two processes in containers, or on different machines, that share a `temp_directory` could write over or delete each other's
+  spill files, which could give wrong rows or errors. Each process now has names of its own. Files that versions up to 0.2.1
+  left there after a crash (`pintail_temp_storage_*`) are no longer removed: delete them by hand while nothing uses the folder
+  ([#55](https://github.com/pintaildb/pintaildb/pull/55)).
 - `COPY` of a Parquet file into a table that has rows already, on eight threads with a `memory_limit` of 200 MB, no longer fails
   with "Out of Memory Error: failed to allocate data of size 960.0 KiB"
   ([#58](https://github.com/pintaildb/pintaildb/pull/58)).
@@ -34,6 +44,9 @@
 - A filter `column IN (...)` of constants is faster, most of all with two to four or more than 16 of them. So are
   `IN (SELECT ...)`, `EXISTS` and `NOT EXISTS` with up to 16,384 different values that are integers or short texts
   ([#47](https://github.com/pintaildb/pintaildb/pull/47)).
+- **Remote files:** a scan of Parquet files in S3 or on a web server no longer reads only a few row groups ahead for all of its time
+  because a few answers were slow. It now makes sure that the line is full, and tries to read further ahead again later
+  ([#56](https://github.com/pintaildb/pintaildb/pull/56)).
 - `CREATE TABLE AS` of a Parquet or CSV file uses all threads: with eight, a wide table of 6 million rows in a Parquet file is
   saved in about 0.6 of the time. `COPY` needs less memory at a small `memory_limit`, for which it takes somewhat longer
   ([#58](https://github.com/pintaildb/pintaildb/pull/58)).
