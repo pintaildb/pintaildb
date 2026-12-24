@@ -75,8 +75,10 @@
   ([#73](https://github.com/pintaildb/pintaildb/pull/73)).
 - Window functions without `PARTITION BY`, or with a single partition that is too large, write to disk what does not fit in
   `memory_limit` too: ranks, `ntile`, `lag`, `lead`, and `count`, `sum`, `avg`, `min`, `max`, `first_value` and the like over
-  all rows, or all rows up to the current one. Others, such as moving averages, `median` or `count(DISTINCT x)`, still go past
-  the limit ([#83](https://github.com/pintaildb/pintaildb/pull/83)).
+  all rows, or all rows up to the current one ([#83](https://github.com/pintaildb/pintaildb/pull/83)). So do all aggregates
+  over frames that move with the row, such as an average of the last 5 rows or a sum over the last 30 days, as long as a
+  frame fits in memory. Others, such as `median` or `count(DISTINCT x)` over all rows up to the current one, still go past
+  the limit ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
 
 ### Performance
 
