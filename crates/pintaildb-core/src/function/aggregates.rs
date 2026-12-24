@@ -7588,10 +7588,11 @@ mod tests {
             AggregateKind::Count,
             AggregateKind::List,
         ] {
-            let unasked = || panic!("{kind:?} has no use for the lengths");
+            let unasked = || -> usize { panic!("{kind:?} has no use for the lengths") };
             assert_eq!(bytes(kind, LogicalType::VARCHAR, &unasked), None);
         }
-        let xor = |text: usize| bytes(AggregateKind::Holistic(Holistic::BitXor), LogicalType::BIT, &|| text).unwrap();
+        let bits = || LogicalType::new(LogicalTypeId::Bit);
+        let xor = |text: usize| bytes(AggregateKind::Holistic(Holistic::BitXor), bits(), &|| text).unwrap();
         assert_eq!(xor(100).0, xor(0).0 + 100);
     }
 
