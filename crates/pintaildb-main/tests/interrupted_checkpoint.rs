@@ -576,6 +576,16 @@ fn large_commits(kinds: &[Kind], rounds: usize) {
         );
         // some of the rows go to blocks that are free, and others to new ones
         run(&db, "CHECKPOINT m; DROP TABLE m.gone; CHECKPOINT m");
+        // enough row groups that threads write most of them before the commit
+        let parquet = file(&format!("{name}_parquet"));
+        run(
+            &db,
+            &format!(
+                "COPY ({ROWS}(30000) r(i)) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 2048)",
+                parquet.display()
+            ),
+        );
+        let parquet = parquet.display();
         let commits = [
             (true, format!("INSERT INTO m.t {ROWS}(5000) r(i)")),
             (false, "INSERT INTO m.t VALUES (-1, 'one row', 0.5)".to_string()),
@@ -587,6 +597,14 @@ fn large_commits(kinds: &[Kind], rounds: usize) {
             ),
             (false, "UPDATE m.t SET d = 1 WHERE i < 5".to_string()),
             (true, format!("CREATE OR REPLACE TABLE m.u AS {ROWS}(6000) r(i)")),
+            (
+                true,
+                format!("SET threads = 8; CREATE TABLE m.w AS FROM read_parquet('{parquet}')"),
+            ),
+            (
+                true,
+                format!("SET threads = 8; COPY m.w FROM '{parquet}' (FORMAT parquet)"),
+            ),
         ];
         let mut random = Random::new();
         for (large, sql) in &commits {

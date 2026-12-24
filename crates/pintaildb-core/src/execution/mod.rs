@@ -1039,7 +1039,8 @@ fn physical_of(
                 data: Mutex::new(pintaildb_common::column_data::ColumnDataCollection::new(
                     types_of_columns,
                 )),
-                written: Mutex::default(),
+                unlisted: std::sync::OnceLock::new(),
+                batches: Default::default(),
                 ordered: Mutex::default(),
                 parallel_rows: Default::default(),
             })
@@ -2007,7 +2008,7 @@ impl Pipeline<'_> {
         if schedule.fed[me] {
             // fed by the CTE's pipelines
         } else if let Some((shared, morsels)) = self.parallel_source(threads) {
-            self.run_parallel(threads, shared, morsels, &direct, me)?;
+            self.run_parallel(self.sink.sink_threads(threads), shared, morsels, &direct, me)?;
         } else {
             let mut state = self.source.source_state();
             let mut operator_states = self.operator_states(true);

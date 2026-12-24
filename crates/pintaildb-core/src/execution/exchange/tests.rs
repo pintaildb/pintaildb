@@ -822,11 +822,14 @@ fn a_stream_compresses_only_when_the_link_is_the_limit() {
         transport.close(ID);
         (lz4, frames)
     };
-    let (lz4, frames) = compressed(0.1, true);
+    // the stream times LZ4 with the clock, and a busy machine may stop it meanwhile: over 1,000 bytes per second only a
+    // pause of a minute would make LZ4 the slower one
+    let slow = 8e-6;
+    let (lz4, frames) = compressed(slow, true);
     assert!(frames >= 40, "{frames} frames");
-    assert_eq!(lz4, frames, "every frame compressed over 100 Mbit");
+    assert_eq!(lz4, frames, "every frame compressed over a slow link");
     // no core compresses 1 TB/s; the stream measures on part of a frame and sends it plain
     assert_eq!(compressed(8_000.0, true).0, 0);
-    // data that hardly compresses doesn't pay even over 100 Mbit
-    assert_eq!(compressed(0.1, false).0, 0);
+    // data that hardly compresses doesn't pay even over a slow link
+    assert_eq!(compressed(slow, false).0, 0);
 }

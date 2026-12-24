@@ -37,6 +37,7 @@ use crate::planner::logical::{
     BoundOrderByNode, COLUMN_IDENTIFIER_ROW_ID, COLUMN_IDENTIFIER_ROW_NUMBER, CteKey, LogicalOperator, OnConflict,
     PerfectHashGroup,
 };
+use crate::storage::buffer_pool::Offloadable;
 use crate::storage::log_writer::can_serialize;
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
@@ -249,6 +250,10 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     /// The thread of `local` sank all of morsel `batch` (`PhysicalOperator::NextBatch`), which may have had no rows.
     fn batch_done_local(&self, _local: &mut LocalSinkState, _batch: usize) -> Result<()> {
         Ok(())
+    }
+    /// How many of the `threads` of a query sink at once, for a sink that keeps the rows of each for a while.
+    fn sink_threads(&self, threads: usize) -> usize {
+        threads
     }
     /// Whether the thread of `local` should stop at the end of its morsel, until [`Self::wait_resume`] returns: a
     /// sink that can't take more rows for now (an exchange that holds too many). Clears the request.
@@ -1156,6 +1161,8 @@ struct FilterConjunct<'a> {
     positions: Vec<usize>,
     /// of a column of integers compared with constants, the range of values it keeps
     range: Option<(i64, i64)>,
+    /// those of `positions` that neither a later conjunct nor the output reads
+    last_read: Vec<usize>,
 }
 
 /// The rows of a row group a filtered scan reads and filters at once: a few vectors, so that a thread holds a part of
@@ -1396,11 +1403,20 @@ impl PhysicalTableScan {
                 column => self.table.columns[column].ty.clone(),
             }
         };
+        let reads: Vec<Vec<usize>> = merged.iter().map(|(_, positions)| positions.clone()).collect();
+        let in_output = |position: usize| self.projection.as_ref().is_none_or(|p| p.contains(&position));
         // comparisons of a column of integers with constants: the values it has are a range, which a loop over
         // them keeps (C++'s `ConstantFilter` in the scan)
         let merged = merged
             .into_iter()
-            .map(|(conjunct, positions)| {
+            .enumerate()
+            .map(|(at, (conjunct, positions))| {
+                let read_later = |position: usize| reads[at + 1..].iter().any(|later| later.contains(&position));
+                let last_read = positions
+                    .iter()
+                    .copied()
+                    .filter(|&position| !in_output(position) && !read_later(position))
+                    .collect();
                 let range = match positions.as_slice() {
                     [position] => constant_range(&conjunct, *position),
                     _ => None,
@@ -1409,6 +1425,7 @@ impl PhysicalTableScan {
                     expr: conjunct,
                     positions,
                     range,
+                    last_read,
                 }
             })
             .collect();
@@ -1454,6 +1471,7 @@ impl PhysicalTableScan {
             expr: conjunct,
             positions,
             range,
+            last_read,
         } in &plan.merged
         {
             let range = *range;
@@ -1465,14 +1483,7 @@ impl PhysicalTableScan {
             if let (Some(range), [position]) = (range, positions.as_slice()) {
                 let vector = fetched[*position].as_ref().expect("fetched above");
                 if let Some(kept) = select_range(vector, selection.len(), range) {
-                    if kept.len() < selection.len() {
-                        let kept = Arc::new(kept);
-                        let keep = SelectionVector::Explicit(Arc::clone(&kept));
-                        for vector in fetched.iter_mut().flatten() {
-                            vector.slice(&keep, kept.len());
-                        }
-                        selection = narrowed(&selection, kept);
-                    }
+                    keep_rows(&mut fetched, last_read, &mut selection, kept);
                     if selection.is_empty() {
                         return Ok(());
                     }
@@ -1491,15 +1502,8 @@ impl PhysicalTableScan {
                 && matches!(child.kind, BoundExprKind::Reference(p) if p == *position)
             {
                 let vector = fetched[*position].as_ref().expect("fetched above");
-                if let Some(kept) = filter.select(vector, selection.len(), *keep_null)
-                    && kept.len() < selection.len()
-                {
-                    let kept = Arc::new(kept);
-                    let keep = SelectionVector::Explicit(Arc::clone(&kept));
-                    for vector in fetched.iter_mut().flatten() {
-                        vector.slice(&keep, kept.len());
-                    }
-                    selection = narrowed(&selection, kept);
+                if let Some(kept) = filter.select(vector, selection.len(), *keep_null) {
+                    keep_rows(&mut fetched, last_read, &mut selection, kept);
                 }
                 if selection.is_empty() {
                     return Ok(());
@@ -1523,14 +1527,7 @@ impl PhysicalTableScan {
                     None => kept.extend((0..matched).map(|i| (start + sel.get(i)) as u32)),
                 }
             }
-            if kept.len() < selection.len() {
-                let kept = Arc::new(kept);
-                let keep = SelectionVector::Explicit(Arc::clone(&kept));
-                for vector in fetched.iter_mut().flatten() {
-                    vector.slice(&keep, kept.len());
-                }
-                selection = narrowed(&selection, kept);
-            }
+            keep_rows(&mut fetched, last_read, &mut selection, kept);
             if selection.is_empty() {
                 return Ok(());
             }
@@ -1642,6 +1639,23 @@ fn stored_as_number(ty: pintaildb_common::types::PhysicalType) -> bool {
         ty,
         Int8 | Int16 | Int32 | Int64 | Int128 | UInt8 | UInt16 | UInt32 | UInt64 | UInt128 | Float | Double
     )
+}
+
+/// Leaves of the rows `selection` those at the positions `kept` (ascending), and of the columns `fetched` for them these
+/// rows, but none of `last_read`: nothing reads those columns any more.
+fn keep_rows(fetched: &mut [Option<Vector>], last_read: &[usize], selection: &mut Arc<Vec<u32>>, kept: Vec<u32>) {
+    for &position in last_read {
+        fetched[position] = None;
+    }
+    if kept.len() == selection.len() {
+        return;
+    }
+    let kept = Arc::new(kept);
+    let keep = SelectionVector::Explicit(Arc::clone(&kept));
+    for vector in fetched.iter_mut().flatten() {
+        vector.slice(&keep, kept.len());
+    }
+    *selection = narrowed(selection, kept);
 }
 
 /// The rows of a group that `kept` (positions in `selection`, ascending) are. `selection` is ascending, so where it is
@@ -10850,6 +10864,168 @@ pub struct PhysicalInsert {
 pub struct InsertBatches {
     waiting: Mutex<Waiting>,
     appending: Mutex<()>,
+    /// the rows of the table in memory while threads save them, against `memory_limit`
+    memory: Mutex<Option<Offloadable>>,
+    /// One thread reads all morsels, so in their order: its rows go to the table as they come (`append_alone`). Set
+    /// before the threads start, as `memory_limit` can change while they run.
+    alone: AtomicBool,
+}
+
+impl InsertBatches {
+    /// The morsels of the next pipeline count from 0. All of the one before are appended.
+    fn start_over(&self) -> Result<()> {
+        self.check_all_appended()?;
+        self.waiting.lock().0 = 0;
+        Ok(())
+    }
+
+    /// An error where morsels still wait for one that never came, rather than a table without their rows.
+    fn check_all_appended(&self) -> Result<()> {
+        let waiting = self.waiting.lock();
+        match waiting.1.first_key_value() {
+            None => Ok(()),
+            Some((batch, _)) => Err(Error::new(
+                ErrorKind::Internal,
+                format!(
+                    "morsel {} of the rows to save is missing, before morsel {batch}",
+                    waiting.0
+                ),
+            )),
+        }
+    }
+
+    /// How many of `threads` sink the rows to save in `table`.
+    fn sink_threads(&self, table: &TableCatalogEntry, threads: usize) -> usize {
+        let readers = readers(table, threads);
+        self.alone.store(readers == 1, Ordering::Relaxed);
+        readers
+    }
+
+    /// Whether the only thread that reads appended a chunk by `append`; else it is one of its morsel.
+    fn append_alone(&self, table: &TableCatalogEntry, append: impl FnOnce() -> Result<()>) -> Result<bool> {
+        if !self.alone.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        append()?;
+        if table.row_bytes_in_memory() > most_held(table) {
+            write_claimed(table, temporary::current().threads())?;
+        }
+        Ok(true)
+    }
+
+    /// Morsel `batch` of a thread that finished it, appended to `table` by `append` as in [`Self::finish`], and the row
+    /// groups that are full by now written. The thread encodes what is claimed before it goes on to read more, and with
+    /// too many rows in memory, it waits for some to be written.
+    fn save(
+        &self,
+        table: &TableCatalogEntry,
+        batch: usize,
+        chunks: Vec<DataChunk>,
+        append: &dyn Fn(&DataChunk) -> Result<()>,
+    ) -> Result<()> {
+        let most = most_held(table);
+        // the threads that read help to encode; where few of them read, encoding takes threads of its own
+        let threads = temporary::current().threads();
+        let encoding = if readers(table, threads) < threads { threads } else { 1 };
+        let make_room = || {
+            write_claimed(table, encoding)?;
+            table.wait_for_room(most)
+        };
+        self.finish(
+            batch,
+            chunks,
+            append,
+            &|| table.row_bytes_in_memory() <= most,
+            &make_room,
+        )?;
+        if table.written_to_file() {
+            self.count(table);
+        }
+        make_room()
+    }
+
+    /// Counts the rows of `table` in memory, for the other operators and queries to see.
+    fn count(&self, table: &TableCatalogEntry) {
+        let mut memory = self.memory.lock();
+        let memory = memory
+            .get_or_insert_with(|| Offloadable::new(temporary::current().pool().clone(), MemoryTag::InMemoryTable));
+        let limit = memory.operators_limit();
+        memory.set(table.row_bytes_in_memory(), limit);
+    }
+
+    /// The rows left are written, or are the table's to count.
+    fn count_no_more(&self) {
+        self.memory.lock().take();
+    }
+
+    /// Morsel `batch` of a thread that finished it, and with it those that are next, appended in order by `append`,
+    /// each chunk of them. The rows wait for another thread that appends now where many wait already, and are left to
+    /// it otherwise.
+    fn finish(
+        &self,
+        batch: usize,
+        chunks: Vec<DataChunk>,
+        append: &dyn Fn(&DataChunk) -> Result<()>,
+        has_room: &dyn Fn() -> bool,
+        make_room: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let waiting = {
+            let mut waiting = self.waiting.lock();
+            waiting.1.insert(batch, chunks);
+            waiting.1.len()
+        };
+        self.append_waiting(waiting > WAITING_BATCHES, append, has_room, make_room)
+    }
+
+    /// The morsels that are next, appended in order; `wait` for another thread that appends them now, or leave
+    /// them to it. After a morsel that leaves no room, `make_room` comes before the next one, with nothing locked, so
+    /// that the threads that come meanwhile help to encode rather than wait for the lock.
+    fn append_waiting(
+        &self,
+        wait: bool,
+        append: &dyn Fn(&DataChunk) -> Result<()>,
+        has_room: &dyn Fn() -> bool,
+        make_room: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        loop {
+            let appending = if wait {
+                self.appending.lock()
+            } else {
+                match self.appending.try_lock() {
+                    Some(appending) => appending,
+                    None => return Ok(()),
+                }
+            };
+            let full = loop {
+                let chunks = {
+                    let mut waiting = self.waiting.lock();
+                    let next = waiting.0;
+                    match waiting.1.remove(&next) {
+                        Some(chunks) => {
+                            waiting.0 += 1;
+                            chunks
+                        }
+                        None => break false,
+                    }
+                };
+                for chunk in &chunks {
+                    append(chunk)?;
+                }
+                if !has_room() {
+                    break true;
+                }
+            };
+            drop(appending);
+            if full {
+                make_room()?;
+            }
+            // the next may have come while this thread appended, and its thread left it to this one
+            let waiting = self.waiting.lock();
+            if !waiting.1.contains_key(&waiting.0) {
+                return Ok(());
+            }
+        }
+    }
 }
 
 /// The next morsel to append, and the morsels by their index.
@@ -10868,6 +11044,33 @@ fn reads_file(mut op: &dyn PhysicalOperator) -> bool {
         }
     }
     matches!(op.name(), "READ_CSV" | "READ_PARQUET")
+}
+
+/// What the rows of `table` in memory may take while threads save them, roughly, claimed or not: two row groups for each
+/// thread keep all of them busy, and a small `memory_limit` allows less. Wide rows stay within `MAX_BUFFERED_BYTES`.
+fn most_held(table: &TableCatalogEntry) -> usize {
+    let memory = temporary::current();
+    let groups = (2 * memory.threads()).max(8);
+    (groups * table.row_group_size())
+        .saturating_mul(table.row_bytes())
+        .min(memory.limit() / 4)
+        .min(MAX_BUFFERED_BYTES / 2)
+}
+
+/// How many of `threads` read rows to save in `table`: each holds a row group of its own while it reads, all of them an
+/// eighth of `memory_limit` at most.
+fn readers(table: &TableCatalogEntry, threads: usize) -> usize {
+    let group = (table.row_group_size() * table.row_bytes()).max(1);
+    (temporary::current().limit() / 8 / group).clamp(1, threads.max(1))
+}
+
+/// The row groups that threads appended to `table` in full, each claimed by one thread, encoded on it, and placed in
+/// order.
+/// `threads` is 1 where the threads of the append help, and their number where this thread is alone.
+fn write_claimed(table: &TableCatalogEntry, threads: usize) -> Result<()> {
+    let budget = most_held(table);
+    while table.write_claimed_row_groups(crate::storage::writer::WRITE_BUFFER_ROW_GROUP_COUNT, budget, threads)? {}
+    Ok(())
 }
 
 impl PhysicalInsert {
@@ -10909,52 +11112,6 @@ impl PhysicalInsert {
         }
         Ok(())
     }
-
-    /// The row groups that threads appended in full, each claimed by one thread, encoded on it, and placed in order.
-    fn write_claimed(&self) -> Result<()> {
-        while self
-            .table
-            .write_claimed_row_groups(crate::storage::writer::WRITE_BUFFER_ROW_GROUP_COUNT)?
-        {}
-        Ok(())
-    }
-
-    /// The morsels that are next, appended in order; `wait` for another thread that appends them now, or leave
-    /// them to it.
-    fn append_waiting(&self, wait: bool) -> Result<()> {
-        loop {
-            let appending = if wait {
-                self.batches.appending.lock()
-            } else {
-                match self.batches.appending.try_lock() {
-                    Some(appending) => appending,
-                    None => return Ok(()),
-                }
-            };
-            loop {
-                let chunks = {
-                    let mut waiting = self.batches.waiting.lock();
-                    let next = waiting.0;
-                    match waiting.1.remove(&next) {
-                        Some(chunks) => {
-                            waiting.0 += 1;
-                            chunks
-                        }
-                        None => break,
-                    }
-                };
-                for chunk in &chunks {
-                    self.append(chunk, false)?;
-                }
-            }
-            drop(appending);
-            // the next may have come while this thread appended, and its thread left it to this one
-            let waiting = self.batches.waiting.lock();
-            if !waiting.1.contains_key(&waiting.0) {
-                return Ok(());
-            }
-        }
-    }
 }
 
 impl PhysicalOperator for PhysicalInsert {
@@ -10976,31 +11133,39 @@ impl PhysicalOperator for PhysicalInsert {
     fn parallel_sink(&self) -> bool {
         reads_file(self.children[0].as_ref())
     }
+    fn sink_threads(&self, threads: usize) -> usize {
+        if self.table.written_to_file() {
+            return self.batches.sink_threads(&self.table, threads);
+        }
+        threads
+    }
     fn local_sink_state(&self) -> LocalSinkState {
         Box::new(Vec::<DataChunk>::new())
     }
     fn sink_local(&self, local: &mut LocalSinkState, _batch: usize, chunk: &DataChunk) -> Result<()> {
         let local: &mut Vec<DataChunk> = local.downcast_mut().expect("insert local state");
-        local.push(chunk.clone());
+        if !self.batches.append_alone(&self.table, || self.append(chunk, false))? {
+            local.push(chunk.clone());
+        }
         Ok(())
     }
     fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
         let local: &mut Vec<DataChunk> = local.downcast_mut().expect("insert local state");
-        let waiting = {
-            let mut waiting = self.batches.waiting.lock();
-            waiting.1.insert(batch, std::mem::take(local));
-            waiting.1.len()
-        };
-        self.append_waiting(waiting > WAITING_BATCHES)?;
-        self.write_claimed()
+        self.batches.save(&self.table, batch, std::mem::take(local), &|chunk| {
+            self.append(chunk, false)
+        })
     }
     fn combine_local(&self, _local: LocalSinkState) -> Result<()> {
-        Ok(())
+        // it has read all, and others may still have row groups to encode
+        self.table.wait_for_room(0)
     }
     fn finalize(&self) -> Result<()> {
-        self.append_waiting(true)?;
-        self.write_claimed()?;
+        self.batches
+            .append_waiting(true, &|chunk| self.append(chunk, false), &|| true, &|| Ok(()))?;
+        self.batches.check_all_appended()?;
+        write_claimed(&self.table, temporary::current().threads())?;
         self.table.end_claims();
+        self.batches.count_no_more();
         if let Some(action) = &self.on_conflict {
             let (count, rows) = upsert(&self.table, action, &self.pending.lock(), self.returning)?;
             *self.inserted.lock() = count;
@@ -11052,22 +11217,14 @@ pub struct PhysicalCreateTableAs {
     pub on_conflict: OnCreateConflict,
     pub children: Vec<Box<dyn PhysicalOperator>>,
     pub data: Mutex<ColumnDataCollection>,
-    /// The row groups of `data` written to blocks as they filled (`OptimisticDataWriter`), out of memory, with the
-    /// table they were written for, which takes their blocks.
-    #[allow(
-        clippy::type_complexity,
-        reason = "the table, its written row groups and their rows, taken together"
-    )]
-    pub written: Mutex<
-        Option<(
-            Arc<TableCatalogEntry>,
-            Vec<Arc<crate::storage::writer::WrittenGroup>>,
-            usize,
-        )>,
-    >,
+    /// Of a table of a database file, the rows instead of `data`: a table that isn't in the catalog, whose row groups
+    /// go to blocks as they fill, and out of memory (`OptimisticDataWriter`). The new table takes over what it has.
+    pub unlisted: std::sync::OnceLock<Arc<TableCatalogEntry>>,
+    /// The morsels that threads sank into `unlisted`, until they are appended in their order.
+    pub batches: InsertBatches,
     /// The rows threads sank, in the order of the source, where it runs on threads.
     pub ordered: Mutex<OrderedParts>,
-    /// The rows in `ordered`.
+    /// The rows in `ordered`, and those that went to `unlisted`.
     pub parallel_rows: std::sync::atomic::AtomicUsize,
 }
 
@@ -11190,38 +11347,25 @@ impl PhysicalCreateTableAs {
         self.ordered.lock().pending.insert(batch, (rows, stats, Some(vectors)));
     }
 
-    /// `WriteNewRowGroup`: once `data` has `WRITE_BUFFER_ROW_GROUP_COUNT` full row groups and more, they go to blocks.
-    fn write_full_row_groups(&self, data: &mut ColumnDataCollection) -> Result<()> {
-        let Some(writer) = self.schema.ahead_writer() else {
-            return Ok(());
-        };
-        let mut written = self.written.lock();
-        let (table, groups, rows) = written.get_or_insert_with(|| {
-            // the table as it will be, which only says how its rows are written
-            let table = TableCatalogEntry::new(
-                self.schema.name.clone(),
-                self.table_name.clone(),
-                self.columns.clone(),
-                ColumnDataCollection::new(data.types().to_vec()),
-                Vec::new(),
-            );
-            table
-                .row_group_rows
-                .store(self.schema.row_group_size(), std::sync::atomic::Ordering::Relaxed);
-            (Arc::new(table), Vec::new(), 0)
-        });
-        let count = crate::storage::writer::WRITE_BUFFER_ROW_GROUP_COUNT * table.row_group_size();
-        while data.len() > count {
-            let full = crate::storage::appended::collection_between(data, 0, count);
-            let new = writer.write(table, &full, 0, *rows as u64, false)?;
-            if new.is_empty() {
-                return Ok(());
-            }
-            groups.extend(new.into_iter().map(Arc::new));
-            *rows += count;
-            *data = crate::storage::appended::collection_between(data, count, data.len());
-        }
-        Ok(())
+    /// Whether the rows go to a database file.
+    fn in_file(&self) -> bool {
+        self.schema.ahead_writer().is_some()
+    }
+
+    /// The table that rows for a database file go to until the new one is made.
+    fn unlisted(&self) -> &Arc<TableCatalogEntry> {
+        self.unlisted
+            .get_or_init(|| Arc::new(self.schema.unlisted_table(&self.table_name, self.columns.clone())))
+    }
+
+    /// A chunk appended to `unlisted`, after those before it.
+    fn append_unlisted(&self, chunk: &DataChunk) -> Result<()> {
+        let table = self.unlisted();
+        // a full chunk is kept as it is, sharing its vectors, rather than copied
+        table.append_storage()?.append_dense(&self.typed_chunk(chunk));
+        self.parallel_rows
+            .fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
+        check_buffered_rows(&table.types(), table.rows_in_memory())
     }
 }
 
@@ -11239,19 +11383,35 @@ impl PhysicalOperator for PhysicalCreateTableAs {
         true
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
+        if self.in_file() {
+            self.append_unlisted(chunk)?;
+            return self.unlisted().write_ahead_when_full();
+        }
         let mut data = self.data.lock();
         // a full chunk is kept as it is, sharing its vectors, rather than copied
         data.append_dense(&self.typed_chunk(chunk));
-        self.write_full_row_groups(&mut data)?;
         let parallel = self.parallel_rows.load(std::sync::atomic::Ordering::Relaxed);
         check_buffered_rows(data.types(), data.len() + parallel)
     }
-    /// Threads sink the rows of a table in memory, each morsel of the source into rows of its own; a table of a
-    /// database file writes its row groups as they fill, in order, on one thread.
+    /// Threads sink the rows of a table in memory, each morsel of the source into rows of its own. Those of a table of
+    /// a database file are appended in the order of the morsels, as they come, and the row groups they fill are
+    /// written by the threads.
     fn parallel_sink(&self) -> bool {
-        self.schema.ahead_writer().is_none()
+        // the morsels are numbered without gaps, also those of a materialized CTE: as it takes no rows from elsewhere
+        // (`ExternalInput::Unsupported`), it reads the stored rows
+        true
+    }
+    fn sink_threads(&self, threads: usize) -> usize {
+        if self.in_file() {
+            return self.batches.sink_threads(self.unlisted(), threads);
+        }
+        threads
     }
     fn local_sink_state(&self) -> LocalSinkState {
+        if self.in_file() {
+            self.ordered.lock().active += 1;
+            return Box::new(Vec::<DataChunk>::new());
+        }
         let mut ordered = self.ordered.lock();
         if ordered.active == 0 {
             // a pipeline starts: the rows sunk without threads so far go before its own
@@ -11268,6 +11428,13 @@ impl PhysicalOperator for PhysicalCreateTableAs {
         Box::new(CreateTableLocal::None)
     }
     fn sink_local(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
+        if let Some(chunks) = local.downcast_mut::<Vec<DataChunk>>() {
+            let unlisted = self.unlisted();
+            if !self.batches.append_alone(unlisted, || self.append_unlisted(chunk))? {
+                chunks.push(chunk.clone());
+            }
+            return Ok(());
+        }
         let local: &mut CreateTableLocal = local.downcast_mut().expect("create table local state");
         if local.as_ref().is_some_and(|(current, _)| *current != batch)
             && let Some((current, rows)) = local.take()
@@ -11285,7 +11452,13 @@ impl PhysicalOperator for PhysicalCreateTableAs {
             + chunk.len();
         check_buffered_rows(rows.types(), total + self.data.lock().len())
     }
-    fn batch_done_local(&self, local: &mut LocalSinkState, _batch: usize) -> Result<()> {
+    fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
+        if let Some(chunks) = local.downcast_mut::<Vec<DataChunk>>() {
+            let rows = std::mem::take(chunks);
+            return self
+                .batches
+                .save(self.unlisted(), batch, rows, &|chunk| self.append_unlisted(chunk));
+        }
         let local: &mut CreateTableLocal = local.downcast_mut().expect("create table local state");
         if let Some((batch, rows)) = local.take() {
             self.finish_morsel(batch, rows);
@@ -11293,6 +11466,18 @@ impl PhysicalOperator for PhysicalCreateTableAs {
         Ok(())
     }
     fn combine_local(&self, mut local: LocalSinkState) -> Result<()> {
+        if local.is::<Vec<DataChunk>>() {
+            // it has read all, and others may still have row groups to encode
+            self.unlisted().wait_for_room(0)?;
+            let mut ordered = self.ordered.lock();
+            ordered.active -= 1;
+            if ordered.active == 0 {
+                // every morsel of the pipeline is appended; those of the next one (the rows of a RIGHT or FULL join
+                // that nothing matched) count from 0 again
+                self.batches.start_over()?;
+            }
+            return Ok(());
+        }
         self.batch_done_local(&mut local, 0)?;
         let mut ordered = self.ordered.lock();
         ordered.active -= 1;
@@ -11304,6 +11489,15 @@ impl PhysicalOperator for PhysicalCreateTableAs {
         Ok(())
     }
     fn finalize(&self) -> Result<()> {
+        if self.in_file() {
+            let unlisted = self.unlisted();
+            self.batches
+                .append_waiting(true, &|chunk| self.append_unlisted(chunk), &|| true, &|| Ok(()))?;
+            self.batches.check_all_appended()?;
+            write_claimed(unlisted, temporary::current().threads())?;
+            unlisted.end_claims();
+            self.batches.count_no_more();
+        }
         let table = self.schema.create_table(
             &self.table_name,
             self.columns.clone(),
@@ -11311,28 +11505,27 @@ impl PhysicalOperator for PhysicalCreateTableAs {
             Vec::new(),
             self.on_conflict,
         )?;
-        let written = self.written.lock().clone();
         if let Some(table) = table {
             table.from_query.store(true, std::sync::atomic::Ordering::Relaxed);
-            // the row groups written so far are its first rows, and the blocks still open its own
-            if let Some((scratch, groups, rows)) = written.filter(|(_, groups, _)| !groups.is_empty()) {
-                let ids = crate::catalog::RowIds::of_ranges([(0, rows)], rows as u64);
-                let parts = groups
-                    .into_iter()
-                    .map(crate::storage::appended::AppendedPart::Written)
-                    .collect();
-                let source =
-                    crate::storage::appended::AppendedTable::new(parts, ids, table.types(), table.row_group_size());
-                table.set_appended(Arc::new(source));
-                *table.append_blocks.lock() = std::mem::take(&mut *scratch.append_blocks.lock());
+            let mut data = self.data.lock();
+            // the row groups written so far are its first rows, the blocks still open its own, and the rest in memory
+            if let Some(unlisted) = self.unlisted.get() {
+                let rows = ColumnDataCollection::new(table.types());
+                *data = std::mem::replace(&mut *unlisted.append_storage()?, rows);
+                // without rows in memory, only what is in blocks
+                if let Some(source) = unlisted.source() {
+                    table.set_appended(source);
+                }
+                *table.append_blocks.lock() = std::mem::take(&mut *unlisted.append_blocks.lock());
             }
             let parts = std::mem::take(&mut self.ordered.lock().parts);
-            let mut data = self.data.lock();
             if parts.is_empty() {
                 // the rows move into the table, whose memory would otherwise be needed twice; `get_data` counts them
                 let rows = std::mem::replace(&mut *data, ColumnDataCollection::new(table.types()));
-                self.parallel_rows
-                    .fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed);
+                if self.unlisted.get().is_none() {
+                    self.parallel_rows
+                        .fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed);
+                }
                 table.append_storage()?.combine(rows);
                 crate::optimizer::statistics::note_appended_rows(&table, 0);
                 super::zone_map::gather_appended_statistics(&table, temporary::current().threads(), &[]);
@@ -11392,8 +11585,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
         }
         *done = true;
         let mut chunk = DataChunk::new(&self.types);
-        let flushed = self.written.lock().as_ref().map_or(0, |(_, _, rows)| *rows)
-            + self.parallel_rows.load(std::sync::atomic::Ordering::Relaxed);
+        let flushed = self.parallel_rows.load(std::sync::atomic::Ordering::Relaxed);
         chunk.append_row(&[Value::bigint((self.data.lock().len() + flushed) as i64)])?;
         Ok(Some(chunk))
     }
@@ -11912,6 +12104,23 @@ fn replace_subtree(expr: &mut BoundExpr, subtree: &BoundExpr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rows to save behind a morsel that never came are an error, not left out.
+    #[test]
+    fn a_missing_morsel_to_save_is_an_error() {
+        let batches = InsertBatches::default();
+        let finish = |batch| batches.finish(batch, Vec::new(), &|_| Ok(()), &|| true, &|| Ok(()));
+        finish(0).unwrap();
+        batches.check_all_appended().unwrap();
+        finish(2).unwrap();
+        let error = batches.start_over().expect_err("morsel 1 is missing");
+        assert_eq!(error.kind, ErrorKind::Internal);
+        finish(1).unwrap();
+        batches.start_over().unwrap();
+        // the next pipeline counts from 0
+        finish(0).unwrap();
+        batches.check_all_appended().unwrap();
+    }
 
     /// A thread whose rows are nearly all of groups of their own stops looking them up, but not where they come in the
     /// order of their group, when they are not looked up anyway.

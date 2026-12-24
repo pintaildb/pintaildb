@@ -1,0 +1,110 @@
+//! `CREATE TABLE AS` and `COPY` into a database file on threads hold few rows at a small `memory_limit`.
+//!
+//! Each statement runs in a process of its own, this program again with [`STEP`] set, so that the peak memory of the
+//! process is the statement's. It allocates as the shell does.
+
+use pintaildb::Database;
+use std::path::{Path, PathBuf};
+
+#[global_allocator]
+static GLOBAL: pintaildb_common::alloc::PintailAllocator = pintaildb_common::alloc::PintailAllocator;
+
+/// The SQL that a process of this test runs, in the database file of [`FILE`].
+const STEP: &str = "PINTAILDB_TEST_MEMORY_STEP";
+const FILE: &str = "PINTAILDB_TEST_MEMORY_FILE";
+
+/// The files of the test, 300 MB, on the disk rather than in the system's temporary folder, which can be in memory.
+/// They go also where a check or a step fails.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Self {
+        let name = format!("create-table-memory-{}", std::process::id());
+        let folder = Self(Path::new(env!("CARGO_TARGET_TMPDIR")).join(name));
+        std::fs::create_dir_all(&folder.0).unwrap();
+        folder
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The peak resident memory of this process in MB, where the system reports it (`/proc` on Linux).
+fn peak_resident_mb() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
+    Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1024)
+}
+
+/// Runs `sql` in a process of its own: its peak memory in MB, where the system reports it.
+fn peak_of(file: &Path, sql: &str) -> Option<u64> {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "one_step", "--nocapture", "--test-threads=1"])
+        .env(STEP, sql)
+        .env(FILE, file)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{sql}\n{text}\n{errors}");
+    let peak = text.split("peak ").nth(1).expect("the step ran");
+    peak.split_whitespace().next()?.parse().ok()
+}
+
+/// One statement of the other test, in a process of its own; alone, it does nothing.
+#[test]
+fn one_step() {
+    let (Ok(sql), Ok(file)) = (std::env::var(STEP), std::env::var(FILE)) else {
+        return;
+    };
+    let database = Database::open(file, false).unwrap();
+    let mut connection = database.connect().unwrap();
+    for statement in sql.split(';') {
+        connection
+            .query(statement)
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+    println!(
+        "peak {} MB",
+        peak_resident_mb().map_or("unknown".to_string(), |peak| peak.to_string())
+    );
+}
+
+#[test]
+fn threads_that_save_a_table_hold_few_rows() {
+    let folder = Folder::new();
+    let directory = &folder.0;
+    // 600 MB of rows, in a file of row groups that threads read
+    let columns: Vec<String> = (0..24).map(|column| format!("i + {column} AS c{column}")).collect();
+    let columns = columns.join(", ");
+    let parquet = directory.join("source.parquet").display().to_string();
+    peak_of(
+        &directory.join("source.db"),
+        &format!("COPY (SELECT {columns} FROM range(3000000) r(i)) TO '{parquet}'"),
+    );
+    let mut peaks = Vec::new();
+    for threads in [1, 8] {
+        let file = directory.join(format!("threads{threads}.db"));
+        let set = format!("SET memory_limit = '200MB'; SET threads = {threads}");
+        for sql in [
+            format!("{set}; CREATE TABLE t AS SELECT * FROM '{parquet}'"),
+            format!("{set}; COPY t FROM '{parquet}' (FORMAT parquet)"),
+        ] {
+            peaks.extend(peak_of(&file, &sql));
+        }
+        let database = Database::open(&file, false).unwrap();
+        let mut connection = database.connect().unwrap();
+        let rows = connection.query("SELECT count(*) FROM t WHERE c23 - c0 = 23").unwrap();
+        assert_eq!(rows.value(0, 0).try_to_string().unwrap(), "6000000");
+    }
+    println!("peaks in MB, CREATE TABLE AS and COPY, 1 thread and 8: {peaks:?}");
+    // 550 MB with one thread in a debug build on Linux, 82 of them the process itself, and 600 with 8
+    if let [create, copy, create_on_threads, copy_on_threads] = peaks[..] {
+        assert!(create_on_threads < create + 150, "{peaks:?} MB");
+        assert!(copy_on_threads < copy + 150, "{peaks:?} MB");
+        assert!(peaks.iter().all(|peak| *peak < 700), "{peaks:?} MB");
+    }
+}
