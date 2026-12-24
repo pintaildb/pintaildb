@@ -41,7 +41,8 @@
   because a few answers were slow. It now makes sure that the line is full, and tries to read further ahead again later
   ([#56](https://github.com/pintaildb/pintaildb/pull/56)).
 - Filters with several parts on a table in a database file are faster when most rows pass and the query doesn't output the
-  filter's columns, as in `SELECT count(*) FROM t WHERE a < 990 AND b < 990`.
+  filter's columns, as in `SELECT count(*) FROM t WHERE a < 990 AND b < 990`
+  ([#61](https://github.com/pintaildb/pintaildb/pull/61)).
 
 ## 0.2.1
 
