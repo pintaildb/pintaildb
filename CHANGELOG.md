@@ -28,6 +28,13 @@
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - The out-of-memory error says what to do about it: raise `memory_limit` or use fewer `threads`
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- Two processes in containers, or on different machines, that share a `temp_directory` could write over or delete each other's
+  spill files, which could give wrong rows or errors. Each process now has names of its own. Files that versions up to 0.2.1
+  left there after a crash (`pintail_temp_storage_*`) are no longer removed: delete them by hand while nothing uses the folder
+  ([#55](https://github.com/pintaildb/pintaildb/pull/55)).
+- `COPY` of a Parquet file into a table that has rows already, on eight threads with a `memory_limit` of 200 MB, no longer fails
+  with "Out of Memory Error: failed to allocate data of size 960.0 KiB"
+  ([#58](https://github.com/pintaildb/pintaildb/pull/58)).
 
 ### Performance
 
@@ -40,6 +47,9 @@
 - **Remote files:** a scan of Parquet files in S3 or on a web server no longer reads only a few row groups ahead for all of its time
   because a few answers were slow. It now makes sure that the line is full, and tries to read further ahead again later
   ([#56](https://github.com/pintaildb/pintaildb/pull/56)).
+- `CREATE TABLE AS` of a Parquet or CSV file uses all threads: with eight, a wide table of 6 million rows in a Parquet file is
+  saved in about 0.6 of the time. `COPY` needs less memory at a small `memory_limit`, for which it takes somewhat longer
+  ([#58](https://github.com/pintaildb/pintaildb/pull/58)).
 - Filters with several parts on a table in a database file are faster when most rows pass and the query doesn't output the
   filter's columns, as in `SELECT count(*) FROM t WHERE a < 990 AND b < 990`
   ([#61](https://github.com/pintaildb/pintaildb/pull/61)).
