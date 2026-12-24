@@ -394,6 +394,11 @@ impl SlotRows {
         Self::with_keys(functions, states, slots, 0)
     }
 
+    /// How many bytes a slot of [`Self::new`] takes.
+    pub fn slot_bytes<'a>(functions: impl Iterator<Item = SlotAggregate<'a>>, states: &[StateList]) -> Option<usize> {
+        Some(Self::new(functions, states, 0)?.stride * std::mem::size_of::<u64>())
+    }
+
     /// [`Self::new`] with room for a key of `keys` words in each slot.
     fn with_keys<'a>(
         functions: impl Iterator<Item = SlotAggregate<'a>>,

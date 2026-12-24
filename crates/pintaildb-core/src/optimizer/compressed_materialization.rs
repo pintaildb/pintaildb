@@ -444,6 +444,7 @@ impl Pass<'_> {
             return;
         }
         // the range of a hash aggregate's group is of the values it had before: it has its new one's, or none
+        let most_rows = perfect_hash.as_ref().and_then(|ranges| ranges.most_rows);
         perfect_hash.take_if(|ranges| !ranges.perfect);
         let mut ranges = Vec::with_capacity(groups.len());
         for group in groups.iter() {
@@ -452,7 +453,7 @@ impl Pass<'_> {
             };
             ranges.push(range);
         }
-        if let Some(ranges) = GroupRanges::new(ranges, self.perfect_ht_threshold)
+        if let Some(ranges) = GroupRanges::new(ranges, self.perfect_ht_threshold, most_rows)
             && (ranges.perfect || perfect_hash.is_none())
         {
             *perfect_hash = Some(ranges);
