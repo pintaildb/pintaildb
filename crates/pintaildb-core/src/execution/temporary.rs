@@ -285,7 +285,12 @@ impl QueryMemory {
     /// Whether operators that can spill must spill past [`FORCED_SPILL_BYTES`]: not when there is nowhere to spill to,
     /// no directory or a `max_temp_directory_size` of 0, where spilling could only fail.
     pub fn forces_spill(&self) -> bool {
-        self.directory.is_some() && self.max_temp_size != Some(0) && self.force_spill.load(Ordering::Relaxed)
+        self.can_spill() && self.force_spill.load(Ordering::Relaxed)
+    }
+
+    /// Whether there is somewhere to spill to: a directory, and room in it.
+    pub fn can_spill(&self) -> bool {
+        self.directory.is_some() && self.max_temp_size != Some(0)
     }
 
     pub fn set_encrypt_files(&self, encrypt: bool) {
@@ -507,6 +512,15 @@ impl Held {
         taken
     }
 
+    /// `bytes` more, if operators have room for them beside the blocks that scans pin ([`QueryMemory::try_reserve`]).
+    pub fn try_grow_beside_blocks(&mut self, bytes: usize) -> bool {
+        let taken = self.memory.try_reserve(self.tag, bytes);
+        if taken {
+            self.bytes += bytes;
+        }
+        taken
+    }
+
     /// `bytes` more for `operator`, which has no other way than to hold them, or the out-of-memory error
     /// ([`QueryMemory::reserve_beside`] what the operator holds already).
     pub fn grow(&mut self, bytes: usize, operator: &OperatorMemory) -> Result<()> {
@@ -579,6 +593,11 @@ pub struct Buffered {
     memory: Mutex<Option<Offloadable>>,
 }
 
+/// What a thread counts ahead of its next rows within `limit`: little next to it, for each of many threads too.
+pub fn step_ahead(limit: usize) -> usize {
+    (limit / 64).min(1 << 20)
+}
+
 impl Buffered {
     pub fn new(tag: MemoryTag) -> Self {
         Self {
@@ -596,12 +615,12 @@ impl Buffered {
     }
 
     /// `bytes` more, and some ahead for what a thread adds next, so that the threads don't each wait for the others at
-    /// every chunk: how much ahead. It is little next to the limit, for each of many threads too.
+    /// every chunk: how much ahead ([`step_ahead`]).
     pub fn add_ahead(&self, bytes: usize) -> usize {
         let mut memory = self.memory.lock();
         let memory = memory.get_or_insert_with(|| Offloadable::new(current().pool().clone(), self.tag));
         let limit = memory.operators_limit();
-        let ahead = (limit / 64).min(1 << 20);
+        let ahead = step_ahead(limit);
         memory.set(memory.bytes() + bytes + ahead, limit);
         ahead
     }
@@ -666,6 +685,10 @@ impl OperatorMemory {
             tag,
             inner: SleepingMutex::default(),
         }
+    }
+
+    pub fn tag(&self) -> MemoryTag {
+        self.tag
     }
 
     /// The operator is about to hold `bytes` more: true if it may, and they are taken from the pool; false if it

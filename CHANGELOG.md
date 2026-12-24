@@ -33,6 +33,9 @@
 
 ### Fixes
 
+- `CREATE TABLE AS` and `COPY` into a table keep closer to a low `memory_limit`: at 200 MB, saving 6 million rows takes 270 MB,
+  where it took 475. Below that, saving takes longer than before, as fewer threads compress
+  ([#77](https://github.com/pintaildb/pintaildb/pull/77)).
 - `ORDER BY` of more rows than fit in memory stays near `memory_limit`, where it could take three times the limit
   ([#60](https://github.com/pintaildb/pintaildb/pull/60)).
 - `finalize(avg(x) EXPORT_STATE)` of times before 1970 gives what `avg(x)` gives. Before, it could be a microsecond less
@@ -56,6 +59,11 @@
   ([#63](https://github.com/pintaildb/pintaildb/pull/63)).
 - What window functions keep in memory counts against `memory_limit` and shows in `pintaildb_memory()`. Other parts of the
   same query may therefore write to disk earlier ([#64](https://github.com/pintaildb/pintaildb/pull/64)).
+- Window functions with `PARTITION BY` write to disk what does not fit in `memory_limit`, where they could take many times the
+  limit. Windows without `PARTITION BY` still go past it, and so does a single partition that takes more than about half of it,
+  with a copy of its rows and the work on them. Rows that went to disk come out in another order than without a limit, unless
+  the query ends with `ORDER BY`
+  ([#73](https://github.com/pintaildb/pintaildb/pull/73)).
 
 ### Performance
 
@@ -98,6 +106,8 @@
 - `approx_count_distinct` over texts takes a thirteenth to a third of the time on one thread. With a million groups it takes
   about a second, where it took 30, and less memory
   ([#76](https://github.com/pintaildb/pintaildb/pull/76)).
+- `min` and `max` of numbers, dates and times without GROUP BY are faster
+  ([#75](https://github.com/pintaildb/pintaildb/pull/75)).
 - `bit_and`, `bit_or`, `bit_xor`, `bool_and`, `bool_or`, `corr`, `covar_pop`, `covar_samp`, the `regr_` functions, `skewness`,
   `kurtosis`, `product`, `fsum` and `favg` are faster, above all with many groups
   ([#MM](https://github.com/pintaildb/pintaildb/pull/MM)).
