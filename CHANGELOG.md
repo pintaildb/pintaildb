@@ -34,7 +34,8 @@
   ([#90](https://github.com/pintaildb/pintaildb/pull/90)).
 - In a database that has a table with a `DEFERRED` key, a statement that waited for another connection's and was then refused
   because of that key also took back what the other had just committed, in any table and without an error. Now it takes back
-  only its own changes ([#87](https://github.com/pintaildb/pintaildb/pull/87)).
+  only its own changes. And if another connection created the table while the statement waited, the key was not checked, so a
+  duplicate could get in ([#87](https://github.com/pintaildb/pintaildb/pull/87)).
 
 ## 0.2.1
 
