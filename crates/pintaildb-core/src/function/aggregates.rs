@@ -7157,9 +7157,11 @@ impl AggregateFunction {
                 let valid = input.to_unified(count);
                 let all_valid = valid.validity.all_valid();
                 let constants = std::cell::OnceCell::new();
+                // (rows, which this never keeps, stay as they are, and fail below rather than not count)
                 let start = |state: &mut AggregateState| {
-                    if let AggregateState::Rows(rows) = state {
-                        debug_assert!(rows.is_empty(), "the rows of a sketch are never kept");
+                    if let AggregateState::Rows(rows) = state
+                        && rows.is_empty()
+                    {
                         let constants = constants.get_or_init(Arc::default);
                         let sketch = super::holistic_states::Folding::sketch(Arc::clone(constants));
                         *state = AggregateState::Folding(Box::new(sketch));
