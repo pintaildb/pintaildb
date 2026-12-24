@@ -7,7 +7,9 @@ use pintaildb::Database;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const ROWS: usize = 1_500_000;
+const ROWS: usize = 3_000_000;
+/// In MB: about a quarter of what sorting these rows takes.
+const LIMIT: usize = 160;
 const CASE: &str = "PINTAILDB_TEST_SORT";
 
 /// Not a check: prints what sorts at small limits take, for a look at the buffers of the merge.
@@ -16,7 +18,10 @@ const CASE: &str = "PINTAILDB_TEST_SORT";
 fn peaks_at_small_limits() {
     let file = std::env::temp_dir().join(format!("pintail-sort-peaks-{}.csv", std::process::id()));
     for limit in ["50MB", "100MB", "4GB"] {
-        println!("ORDER BY s, i within {limit}: {} MB", sort("s, i", limit, &file));
+        println!(
+            "ORDER BY s, i within {limit}: {} MB",
+            sort("ORDER BY s, i", limit, &file)
+        );
     }
     std::fs::remove_file(&file).unwrap();
 }
@@ -34,12 +39,13 @@ fn one_sort() {
     }
 }
 
-/// Sorts by `orders` into `file` within `limit`: the most memory that its process was seen to use, in MB.
+/// Writes the rows, sorted by `orders` if there are any, to `file` within `limit`: the most memory that its process was
+/// seen to use, in MB.
 fn sort(orders: &str, limit: &str, file: &Path) -> usize {
     let statements = format!(
         "SET threads = 4;SET memory_limit = '{limit}';SET temp_directory = '{file}.spill';\
          COPY (SELECT (i * 7919) % 1000 AS k, i, 'a comment that is not short, number ' || (i * 7919) % 100003 AS s \
-         FROM range({ROWS}) r(i) ORDER BY {orders}) TO '{file}' (FORMAT csv)",
+         FROM range({ROWS}) r(i) {orders}) TO '{file}' (FORMAT csv)",
         file = file.display()
     );
     let mut child = Command::new(std::env::current_exe().unwrap())
@@ -51,7 +57,7 @@ fn sort(orders: &str, limit: &str, file: &Path) -> usize {
     let mut most = 0;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "ORDER BY {orders} within {limit}");
+            assert!(status.success(), "{orders} within {limit}");
             return most / 1024;
         }
         let pid = child.id().to_string();
@@ -67,22 +73,25 @@ fn check(name: &str, orders: &str) {
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     let (limited, unlimited) = (directory.join("limited.csv"), directory.join("unlimited.csv"));
-    let most = sort(orders, "80MB", &limited);
+    let most = sort(orders, &format!("{LIMIT}MB"), &limited);
     sort(orders, "4GB", &unlimited);
     let same = std::fs::read(&limited).unwrap() == std::fs::read(&unlimited).unwrap();
+    // what the program takes for the same rows without a sort: itself, its threads, and what writes the file
+    let others = sort("", "4GB", &unlimited);
     std::fs::remove_dir_all(&directory).unwrap();
-    println!("ORDER BY {orders}: {most} MB");
-    assert!(same, "ORDER BY {orders}: other rows, or another order");
-    // the program itself, what reads and writes, and what is freed but not given back come on top of the limit
-    assert!(most < 180, "ORDER BY {orders} within 80 MB took {most} MB");
+    println!("{orders}: {most} MB, without it {others} MB");
+    assert!(same, "{orders}: other rows, or another order");
+    // some is freed but not given back, and the merge holds a little that does not count
+    let sorting = most.saturating_sub(others);
+    assert!(sorting < LIMIT * 5 / 4, "{orders} within {LIMIT} MB took {sorting} MB");
 }
 
 #[test]
 fn a_sort_with_ties_stays_near_the_limit() {
-    check("ties", "k");
+    check("ties", "ORDER BY k");
 }
 
 #[test]
 fn a_sort_by_strings_stays_near_the_limit() {
-    check("strings", "s DESC, i");
+    check("strings", "ORDER BY s DESC, i");
 }
