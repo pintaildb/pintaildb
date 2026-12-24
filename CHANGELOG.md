@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- `count_if` over rows that are all NULL gives NULL, as in DuckDB, not 0. Without any rows it gives NULL, as before; for a
+  0 write `coalesce(count_if(x), 0)` ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- A query that went past `memory_limit` unnoticed can now end with an out-of-memory error: one with `median`, `string_agg`,
+  `list` or an aggregate with ORDER BY where a single group, or the whole table without GROUP BY, does not fit, or with
+  many threads at a limit of a few MB. Raise `memory_limit` or use fewer `threads` for it
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+
+### Fixes
+
+- `finalize(avg(x) EXPORT_STATE)` of times before 1970 gives what `avg(x)` gives. Before, it could be a microsecond less
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- `median`, the quantiles, `mad`, `string_agg`, `list` and aggregates with ORDER BY keep to `memory_limit`, where they
+  could take many times the limit: with GROUP BY they write to disk what does not fit. They also need much less memory and
+  time without a limit ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- `count_if`, `approx_top_k` and `approx_quantile` no longer keep their rows in memory, and are faster
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- The out-of-memory error says what to do about it: raise `memory_limit` or use fewer `threads`
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+
 ### Performance
 
 - Saving tables is faster: `CREATE TABLE AS` and `COPY FROM` of a wide table with numbers, dates and texts take about half the
