@@ -27,7 +27,8 @@ fn the_same_as_in_memory() {
                  CASE WHEN i % 17 = 0 THEN NULL ELSE 'name ' || i % 50 END AS s, \
                  CASE i // 2048 % 3 WHEN 0 THEN i % 2 * 2 WHEN 1 THEN 1 ELSE i % 3 END AS v, \
                  CASE WHEN i % 11 = 0 THEN NULL ELSE i * 37 % 1000 END::SMALLINT AS n, (i // 700 % 5)::TINYINT AS w, \
-                 (i % 32768)::INTEGER AS m, \
+                 (i % 32768)::INTEGER AS m, ((i % 3 - 1) * 9000000000000000000 + i)::BIGINT AS g, \
+                 ((i * 37 % 2001 - 1000) / 100)::DECIMAL(9,2) AS e, \
                  CASE WHEN i * 7919 % 1000 >= 990 OR i * 37 % 1000 >= 990 THEN 'none' ELSE i::VARCHAR END AS z \
              FROM range(150000) r(i)",
         )
@@ -58,6 +59,10 @@ fn the_same_as_in_memory() {
         // of a vector's rows, the first part keeps none, all or some
         "v = 1 AND a < 990",
         "v = 1 AND a < 990 AND c < 90",
+        "v = 1",
+        // values past 64 bits when added up, in the rows left or only in those dropped
+        "g > 0 AND a < 990",
+        "g BETWEEN 0 AND 149999 AND a < 990",
         // ranges only: most rows left after each, few after the first or the second, NULLs, and runs of a value
         "n < 990 AND a < 990 AND b < 990",
         "a < 990 AND n BETWEEN 10 AND 20 AND b < 990 AND w <> 9",
@@ -92,6 +97,11 @@ fn the_same_as_in_memory() {
         "sum(a + b), count(c)",
         "sum(rowid), count(v)",
         "sum(n), sum(w), count(n)",
+        // columns that only sums read, that others read too, and sums past 64 bits
+        "sum(a), avg(a), avg(b), sum(e), avg(e), sum(n), avg(n)",
+        "sum(a), max(a), sum(b) FILTER (WHERE a > 500), sum(DISTINCT m)",
+        "sum(g), avg(g), sum(-a), sum(CASE WHEN a > 9 THEN b END)",
+        "sum(a), count(a), sum(b), sum(a + b), sum(m), sum(m) FILTER (WHERE m > 9), sum(e), sum(e * 2)",
     ];
     let same = |connection: &mut Connection, query: &dyn Fn(&str) -> String| {
         let expected = rows(connection, &query("t"));

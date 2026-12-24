@@ -97,6 +97,10 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     /// gives all of them all the same, and as they are; it may only spare work that makes others faster to read.
     fn set_columns_read(&mut self, _reads: &[bool]) {}
 
+    /// Tells the operator, before it runs, which of its columns only sums of whole vectors read (`summed[i]` of column
+    /// `i`), which add the rows a selection picks as fast as rows laid out one after another: it need not lay them out.
+    fn set_columns_summed(&mut self, _summed: &[bool]) {}
+
     // Source interface
     fn is_source(&self) -> bool {
         false
@@ -464,6 +468,8 @@ pub struct PhysicalTableScan {
     /// per position `vector_prune` reads, the zones of the vectors of its column, fetched once: the table does not
     /// change while the scan reads it, so each vector's check need not ask the table again
     pub vector_zones: std::sync::OnceLock<Vec<std::sync::OnceLock<Arc<Vec<crate::catalog::ColumnZone>>>>>,
+    /// per column it outputs, whether only sums read it ([`PhysicalOperator::set_columns_summed`]); empty: none
+    pub summed: Vec<bool>,
 }
 
 impl PhysicalTableScan {
@@ -1679,7 +1685,8 @@ impl PhysicalTableScan {
                 let count = chunk.len();
                 let columns = output
                     .iter()
-                    .map(|&position| {
+                    .enumerate()
+                    .map(|(at, &position)| {
                         let mut column = match (&fetched[position], &mut batch_columns[position]) {
                             (Some(vector), _) => vector.range(chunk.start, count),
                             // a batch of the one chunk: its vectors as they are, not copied
@@ -1692,10 +1699,13 @@ impl PhysicalTableScan {
                         // a dictionary of a window's flat vector; one of row ids selects from a sequence, which holds
                         // nothing. Numbers the filters kept go into a flat vector of their own too, as C++'s
                         // `BitpackingSelect` reads them: every operator above reads them as they are, not through
-                        // the selection
+                        // the selection. Sums don't need that of values without NULLs: they add them through the
+                        // selection
+                        let summed = !own && self.summed.get(at) == Some(&true);
                         if column.dictionary().is_some_and(|(_, child)| {
                             child.vector_type() == pintaildb_common::vector::VectorType::Flat
                                 && (own || stored_as_number(child.physical_type()))
+                                && !(summed && child.validity().all_valid())
                         }) {
                             column.flatten(count);
                         }
@@ -2018,6 +2028,10 @@ impl PhysicalTableScan {
 }
 
 impl PhysicalOperator for PhysicalTableScan {
+    fn set_columns_summed(&mut self, summed: &[bool]) {
+        self.summed = summed.to_vec();
+    }
+
     fn name(&self) -> &'static str {
         "TABLE_SCAN"
     }
