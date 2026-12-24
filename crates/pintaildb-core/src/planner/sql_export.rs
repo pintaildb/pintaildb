@@ -3191,7 +3191,7 @@ impl Exporter<'_> {
             BoundExprKind::JoinFilter { .. } | BoundExprKind::TopNFilter { .. } => {
                 return Err("A dynamic filter has no SQL export".into());
             }
-            BoundExprKind::NotInList { .. } => {
+            BoundExprKind::InList { .. } => {
                 return Err("A filter of a physical scan has no SQL export".into());
             }
             BoundExprKind::Reference(index) => {
