@@ -18,7 +18,8 @@
   ([#54](https://github.com/pintaildb/pintaildb/pull/54)).
 - **Damaged files:** a database file that a crash during a checkpoint of version 0.2.0 or earlier left with a wrong checksum can be
   read again: `ATTACH 'shop.db' AS old (READ_ONLY, IGNORE_METADATA_CHECKSUMS)`, and then copied to a new file. The error of such
-  a file names the option, and the manual has a page on it.
+  a file names the option, and the manual has a page on it
+  ([#65](https://github.com/pintaildb/pintaildb/pull/65)).
 
 ### Fixes
 
