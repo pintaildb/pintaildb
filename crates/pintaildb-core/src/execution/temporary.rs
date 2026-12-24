@@ -643,6 +643,31 @@ impl Buffered {
         memory.set(memory.bytes() + bytes, limit);
     }
 
+    /// `bytes` more, and some ahead for what a thread adds next, so that the threads don't each wait for the others at
+    /// every chunk: how much ahead. It is little next to the limit, for each of many threads too.
+    pub fn add_ahead(&self, bytes: usize) -> usize {
+        let mut memory = self.memory.lock();
+        let memory = memory.get_or_insert_with(|| Offloadable::new(current().pool().clone(), self.tag));
+        let limit = memory.operators_limit();
+        let ahead = (limit / 64).min(1 << 20);
+        memory.set(memory.bytes() + bytes + ahead, limit);
+        ahead
+    }
+
+    /// What is left of [`Self::add_ahead`] goes back.
+    pub fn give_back(&self, bytes: usize) {
+        if let Some(memory) = self.memory.lock().as_mut().filter(|_| bytes > 0) {
+            let limit = memory.operators_limit();
+            memory.set(memory.bytes().saturating_sub(bytes), limit);
+        }
+    }
+
+    /// `bytes` in all, whatever it was before.
+    pub fn set(&self, bytes: usize) {
+        self.clear();
+        self.add(bytes);
+    }
+
     /// [`Self::add`] what `chunk` takes.
     pub fn add_chunk(&self, chunk: &DataChunk) {
         self.add(estimated_bytes(chunk));
@@ -1037,6 +1062,15 @@ impl SpillFile {
         Ok(StoredFile { file: self })
     }
 
+    /// Ends the writing, for threads that read the chunks at their positions at the same time.
+    pub fn into_shared(mut self) -> Result<SharedFile> {
+        if let Some(writer) = self.writer.take() {
+            writer.finish().map_err(|e| self.io_error(e))?;
+        }
+        let handle = File::open(&self.path).map_err(|e| self.read_error(e))?;
+        Ok(SharedFile { file: self, handle })
+    }
+
     fn read_error(&self, e: std::io::Error) -> Error {
         Error::new(
             ErrorKind::Io,
@@ -1053,7 +1087,11 @@ impl SpillFile {
             reader.read_exact(&mut bytes)?;
             Ok(bytes)
         };
-        let bytes = read().map_err(|e| self.read_error(e))?;
+        self.decoded(read().map_err(|e| self.read_error(e))?)
+    }
+
+    /// The chunk of `bytes` as the file has them, decrypted if they were encrypted.
+    fn decoded(&self, bytes: Vec<u8>) -> Result<DataChunk> {
         let bytes = match self.encryption {
             Some(encryption) => {
                 let (stored, bytes) = encryption.decrypt_log_entry(&bytes)?;
@@ -1153,6 +1191,43 @@ impl StoredFile {
         }
         chunk
     }
+}
+
+/// A [`SpillFile`] that is done being written and stays open once, for any number of threads that read its chunks at
+/// their positions ([`SpillFile::position`]) at the same time. The file goes away with it.
+#[derive(Debug)]
+pub struct SharedFile {
+    file: SpillFile,
+    handle: File,
+}
+
+impl SharedFile {
+    /// The chunk written at `position`; the next one was written at `end`.
+    pub fn read_at(&self, position: u64, end: u64) -> Result<DataChunk> {
+        let mut bytes = vec![0; (end - position) as usize - 8];
+        read_exact_at(&self.handle, &mut bytes, position + 8).map_err(|e| self.file.read_error(e))?;
+        self.file.decoded(bytes)
+    }
+}
+
+/// Reads all of `buffer` at `position`, not where the file stands: threads can do so at once.
+#[cfg(unix)]
+fn read_exact_at(file: &File, buffer: &mut [u8], position: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buffer, position)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, buffer: &mut [u8], position: u64) -> std::io::Result<()> {
+    let mut done = 0;
+    while done < buffer.len() {
+        match std::os::windows::fs::FileExt::seek_read(file, &mut buffer[done..], position + done as u64) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => done += read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Reads a [`StoredFile`], remembering where it stands.

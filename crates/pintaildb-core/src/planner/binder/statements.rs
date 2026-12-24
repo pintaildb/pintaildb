@@ -5197,7 +5197,9 @@ impl Binder<'_> {
         let Some(name) = column.compression else {
             return Ok(None);
         };
-        let compression = compression_of_name(name).expect("the parser names a compression type");
+        // the parser gives none other, but a damaged file can
+        let compression = compression_of_name(name)
+            .ok_or_else(|| binder_error(format!("Unrecognized option for column compression: '{name}'")))?;
         if let Err(deprecated) = compression_availability(compression, self.catalog.storage_version()) {
             return Err(binder_error(if deprecated {
                 format!(

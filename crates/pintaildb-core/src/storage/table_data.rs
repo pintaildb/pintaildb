@@ -1100,6 +1100,17 @@ impl DiskTable {
         Ok(cell.get_or_init(|| read).clone())
     }
 
+    /// The blocks of the file that any row is in, for which the metadata of every column is read.
+    pub(super) fn all_column_blocks(&self) -> Result<std::collections::BTreeSet<u64>> {
+        let mut blocks = Vec::new();
+        for group in 0..self.table.row_groups.len() {
+            for column in 0..self.table.columns.len() {
+                column_blocks(&*self.persistent_column(group, column)?, &mut blocks);
+            }
+        }
+        Ok(blocks.into_iter().collect())
+    }
+
     /// All rows, with the id of each if the caller wants them.
     pub fn read_rows(&self, mut row_ids: Option<&mut Vec<u64>>) -> Result<ColumnDataCollection> {
         let columns: Vec<usize> = (0..self.table.columns.len()).collect();

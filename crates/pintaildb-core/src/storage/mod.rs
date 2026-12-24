@@ -34,6 +34,7 @@ pub mod statistics;
 mod string_table;
 pub mod table_data;
 pub mod temporary_memory_manager;
+pub mod unverified;
 pub mod wal;
 pub mod writer;
 
@@ -87,13 +88,18 @@ pub fn load_database(
     pool: &Arc<buffer_pool::BufferPool>,
 ) -> Result<Arc<BufferManager>> {
     let blocks = Arc::new(SingleFileBlockManager::open(path, read_only, encryption)?);
+    let ignore_checksums = catalog.unverified.lock().is_some();
+    if ignore_checksums {
+        blocks.ignore_metadata_checksums();
+    }
     blocks.use_disk_cache(&pool.remote_block_cache());
     let buffer = BufferManager::new(blocks, pool.clone());
     use crate::execution::profiler::time_metric;
     metadata::load_free_list(&buffer)?;
     buffer.prefetch_metadata();
+    let mut log = None;
     let records = time_metric("storage.attach_replay_wal_latency", || {
-        wal::read_records(path, &buffer, abort_on_wal_failure)
+        wal::read_records(path, &buffer, abort_on_wal_failure, &mut log)
     })?;
     let mut stored = time_metric("storage.attach_load_storage_latency", || {
         checkpoint::read_catalog(&buffer)
@@ -101,11 +107,17 @@ pub fn load_database(
     if let Some(skipped) = &mut *catalog.skipped_rows.lock() {
         *skipped = damaged::skip_damaged_rows(&buffer, &mut stored.entries)?;
     }
+    if ignore_checksums {
+        unverified::check(&buffer, &stored.entries)?;
+    }
     let mut replay = wal::Replay::new(buffer.clone(), catalog);
     for entry in stored.entries {
         replay.add_entry(entry)?;
     }
     time_metric("storage.attach_replay_wal_latency", || replay.replay(records))?;
+    if ignore_checksums {
+        *catalog.unverified.lock() = Some(unverified::found(buffer.block_manager(), log));
+    }
     Ok(buffer)
 }
 

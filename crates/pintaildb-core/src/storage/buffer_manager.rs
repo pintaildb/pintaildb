@@ -272,7 +272,12 @@ impl BufferManager {
         let clock = self.pool.tick();
         if let Some(cached) = self.state.lock().cached.get_mut(&block_id) {
             cached.last_use = clock;
-            return Ok(cached.block.clone());
+            // rows are never read from a block whose checksum was passed over for its metadata
+            if (cached.tag == MemoryTag::Metadata) == (tag == MemoryTag::Metadata)
+                || !self.blocks.ignores_metadata_checksums()
+            {
+                return Ok(cached.block.clone());
+            }
         }
         // room first, as C++ evicts before it loads: a block the pool evicts for it is freed before this one is
         // read in, so that its memory is used again rather than the allocator's growing by a block. Outside of the
@@ -281,7 +286,11 @@ impl BufferManager {
         self.pool.reserve(tag, size, || {
             format!("failed to pin block of size {}", bytes_to_human_readable(size as u64))
         })?;
-        let block = match self.blocks.read_block(block_id) {
+        let read = match tag {
+            MemoryTag::Metadata => self.blocks.read_metadata_block(block_id),
+            _ => self.blocks.read_block(block_id),
+        };
+        let block = match read {
             Ok(block) => Arc::new(block),
             Err(error) => {
                 self.pool.release(tag, size);
