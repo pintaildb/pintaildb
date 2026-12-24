@@ -937,6 +937,8 @@ fn physical_of(
             extracts,
             ..
         } => {
+            let mut filters = filters;
+            crate::optimizer::reorder_filter::order_scan_filters(&mut filters);
             // the zones of each vector are checked against a NOT IN list as well
             let filters: Vec<_> = filters.into_iter().map(in_list::with_lookup).collect();
             // a Top-N's filter, whose boundary moves while the scan runs, skips no row groups here
@@ -966,9 +968,10 @@ fn physical_of(
         LogicalOperatorKind::JsonScan { scan, .. } => Box::new(json_scan::PhysicalJsonScan { types, scan }),
         LogicalOperatorKind::ParquetScan { scan, .. } => {
             // an optional filter only skips row groups (`OptionalFilter`): the rows are filtered elsewhere
-            let filter = (!scan.filters.is_empty()).then(|| {
-                crate::optimizer::conjunction_of(scan.filters.iter().cloned().map(in_list::with_lookup).collect())
-            });
+            let mut filters = scan.filters.clone();
+            crate::optimizer::reorder_filter::order_scan_filters(&mut filters);
+            let filter = (!filters.is_empty())
+                .then(|| crate::optimizer::conjunction_of(filters.into_iter().map(in_list::with_lookup).collect()));
             // the join filters, which have no values yet, skip no row groups here
             let all: Vec<_> = scan
                 .filters

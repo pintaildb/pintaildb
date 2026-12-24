@@ -65,6 +65,67 @@ fn reorder(expressions: &mut Vec<BoundExpr>) {
     expressions.extend(costed.into_iter().map(|(_, e)| e));
 }
 
+/// `ExpressionHeuristics::GetInitialOrder`, for the filters of a scan, which the filter pushdown leaves in any order:
+/// tests of a column of numbers with constants and the filters that joins and Top-Ns make first, as they are ordered,
+/// then the others, cheapest first, so that those see only the rows the cheap ones left. A barrier stays last.
+pub(crate) fn order_scan_filters(filters: &mut [BoundExpr]) {
+    // a scan has a filter that can fail only on its own, or before a barrier
+    if filters.len() < 2 || filters.iter().any(|filter| !has_barrier(filter) && can_throw(filter)) {
+        return;
+    }
+    filters.sort_by_cached_key(|filter| {
+        if has_barrier(filter) {
+            u64::MAX
+        } else {
+            scan_cost(filter)
+        }
+    });
+}
+
+/// 0 for what [`order_scan_filters`] leaves where it is.
+fn scan_cost(filter: &BoundExpr) -> u64 {
+    let is_number = |expr: &BoundExpr| {
+        matches!(expr.kind, BoundExprKind::ColumnRef { .. } | BoundExprKind::Reference(_))
+            && expr.return_type.physical_type() != PhysicalType::Varchar
+            && !expr.return_type.is_nested()
+    };
+    let is_constant = |expr: &BoundExpr| matches!(expr.kind, BoundExprKind::Constant(_));
+    match &filter.kind {
+        BoundExprKind::JoinFilter { .. } | BoundExprKind::TopNFilter { .. } => 0,
+        BoundExprKind::Comparison { left, right, .. }
+            if is_number(left) && is_constant(right) || is_constant(left) && is_number(right) =>
+        {
+            0
+        }
+        BoundExprKind::Between {
+            input, lower, upper, ..
+        } if is_number(input) && is_constant(lower) && is_constant(upper) => 0,
+        BoundExprKind::Operator {
+            op: BoundOperator::IsNull | BoundOperator::IsNotNull,
+            children,
+        } if matches!(
+            children[0].kind,
+            BoundExprKind::ColumnRef { .. } | BoundExprKind::Reference(_)
+        ) =>
+        {
+            0
+        }
+        // a list of constants is looked up, which takes the same time however long it is
+        BoundExprKind::Operator {
+            op: BoundOperator::In | BoundOperator::NotIn,
+            children,
+        } if children[1..].iter().all(is_constant) => {
+            if is_number(&children[0]) {
+                0
+            } else {
+                cost(&children[0]) + 10
+            }
+        }
+        BoundExprKind::Conjunction { children, .. } if children.iter().all(|child| scan_cost(child) == 0) => 0,
+        _ => cost(filter),
+    }
+}
+
 /// `ExpressionCost(PhysicalType, multiplier)`.
 fn type_cost(ty: &pintaildb_common::types::LogicalType, multiplier: u64) -> u64 {
     match ty.physical_type() {
@@ -125,5 +186,76 @@ fn cost(expr: &BoundExpr) -> u64 {
         BoundExprKind::ColumnRef { .. } | BoundExprKind::Reference(_) => type_cost(&expr.return_type, 8),
         BoundExprKind::Constant(_) => type_cost(&expr.return_type, 1),
         _ => 1000,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pintaildb_common::types::LogicalType;
+    use pintaildb_common::value::Value;
+    use pintaildb_parser::ast::ComparisonOp;
+
+    fn column(ty: LogicalType) -> BoundExpr {
+        BoundExpr::new(BoundExprKind::Reference(0), ty)
+    }
+
+    fn cast(child: BoundExpr, ty: LogicalType) -> BoundExpr {
+        let kind = BoundExprKind::Cast {
+            child: Box::new(child),
+            try_cast: false,
+            location: Default::default(),
+        };
+        BoundExpr::new(kind, ty)
+    }
+
+    fn compare(op: ComparisonOp, left: BoundExpr, right: Value) -> BoundExpr {
+        let kind = BoundExprKind::Comparison {
+            op,
+            left: Box::new(left),
+            right: Box::new(BoundExpr::constant(right)),
+        };
+        BoundExpr::new(kind, LogicalType::BOOLEAN)
+    }
+
+    fn ordered(filters: &[&BoundExpr]) -> Vec<String> {
+        let mut filters: Vec<BoundExpr> = filters.iter().map(|&filter| filter.clone()).collect();
+        order_scan_filters(&mut filters);
+        filters.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn cheap_filters_of_a_scan_run_first() {
+        use ComparisonOp::{Equal, GreaterThan, LessThan};
+        let as_text = compare(
+            Equal,
+            cast(column(LogicalType::INTEGER), LogicalType::VARCHAR),
+            Value::varchar("7"),
+        );
+        let text = compare(Equal, column(LogicalType::VARCHAR), Value::varchar("a"));
+        let below = compare(LessThan, column(LogicalType::INTEGER), Value::integer(40));
+        let above = compare(GreaterThan, column(LogicalType::DOUBLE), Value::double(1.0));
+        let either = BoundExpr::new(
+            BoundExprKind::Conjunction {
+                and: false,
+                children: vec![above.clone(), below.clone()],
+            },
+            LogicalType::BOOLEAN,
+        );
+        let names = |filters: &[&BoundExpr]| filters.iter().map(|filter| filter.to_string()).collect::<Vec<_>>();
+        // tests of numbers keep their order
+        assert_eq!(
+            ordered(&[&as_text, &above, &text, &either, &below]),
+            names(&[&above, &either, &below, &text, &as_text])
+        );
+        assert_eq!(ordered(&[&below, &above]), names(&[&below, &above]));
+        // nothing moves around a filter that can fail
+        let fails = compare(
+            Equal,
+            cast(column(LogicalType::VARCHAR), LogicalType::INTEGER),
+            Value::integer(7),
+        );
+        assert_eq!(ordered(&[&fails, &below]), names(&[&fails, &below]));
+        assert_eq!(ordered(&[&as_text, &below, &fails]), names(&[&as_text, &below, &fails]));
     }
 }
