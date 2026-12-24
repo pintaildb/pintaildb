@@ -130,7 +130,8 @@
   file ([#82](https://github.com/pintaildb/pintaildb/pull/82)).
 - Queries on DOUBLE and FLOAT columns with many digits are faster on tables in a database file: such columns are read a small
   block at a time ([#84](https://github.com/pintaildb/pintaildb/pull/84)).
-- `sum` and `avg` of DOUBLE columns with NULLs are faster without GROUP BY.
+- `sum` and `avg` of DOUBLE columns with NULLs are faster without GROUP BY
+  ([#86](https://github.com/pintaildb/pintaildb/pull/86)).
 
 ## 0.2.1
 
