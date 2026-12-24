@@ -9891,6 +9891,12 @@ impl PhysicalOperator for PhysicalDelete {
         let count = self.table.row_count();
         let positions = row_positions(&self.table, self.row_ids.lock().iter().copied(), count);
         self.table.claim_rows(positions.iter().copied(), count, false)?;
+        if positions.is_empty() {
+            // the table isn't written to: to other transactions that would be a change of its rows
+            let none = ColumnDataCollection::new(self.types.clone());
+            *self.output.lock() = changed_rows_output(&self.types, none, 0, self.returning);
+            return Ok(());
+        }
         if self.delete_in_file(&positions, count) {
             *self.output.lock() = changed_rows_output(
                 &self.types,
@@ -10129,6 +10135,12 @@ impl PhysicalOperator for PhysicalUpdate {
             crate::optimizer::statistics::warm_statistics(&self.table);
         }
         self.table.claim_rows(updates.keys().copied(), count, !moves_rows)?;
+        if updates.is_empty() {
+            // as for a DELETE of no rows
+            let none = ColumnDataCollection::new(self.types.clone());
+            *self.output.lock() = changed_rows_output(&self.types, none, 0, self.returning);
+            return Ok(());
+        }
         if !moves_rows && self.update_in_file(&updates)? {
             self.table.rows_updated_in_place(updates.keys().copied());
             self.table.rows_updated(updates.keys().copied(), &self.columns, count);
