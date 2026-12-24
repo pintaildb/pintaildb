@@ -18,7 +18,8 @@
 - While a transaction or a streamed result was open, a large `INSERT` of another connection could write over rows that were still
   read, after their table was dropped, emptied or changed and a checkpoint ran. Queries then failed with "Corrupt database file"
   or returned wrong values, which later statements could save. Such an `INSERT` now writes elsewhere until nobody reads the old
-  rows ([#NN](https://github.com/pintaildb/pintaildb/pull/NN)).
+  rows. A table was also affected if a transaction changed its rows and altered, renamed or commented on it, and committed after
+  a checkpoint of another connection ([#NN](https://github.com/pintaildb/pintaildb/pull/NN)).
 - Rows that a transaction inserted after a `DELETE` or `UPDATE` of the same table were missing after its commit, without an
   error, if another connection had changed the table meanwhile. Tables with a primary key were not affected
   ([#NN](https://github.com/pintaildb/pintaildb/pull/NN)).
