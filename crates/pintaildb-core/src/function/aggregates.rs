@@ -516,6 +516,9 @@ pub enum StateList {
     /// those of floating point numbers, booleans, intervals and texts, as the values themselves, as a key would not
     /// say which of those that compare equal it is of
     Values(ValueList, ExtremeOf),
+    /// the bits of a `bit_and`, `bit_or` or `bit_xor` of integers, or of a `bool_and` or `bool_or` (0 or 1), extended to
+    /// 128 as the type is, `None` before a group's first value: C++'s `BitState<T>`
+    Bits(Vec<Option<u128>>, BitsOf),
     /// the rows of an `arg_min` or `arg_max` whose arguments are both of such types, as the order keys of their
     /// values ([`BestRow`]): C++'s `ArgMinMaxState<A, B>`, rather than an [`AggregateState::Best`] behind a pointer
     /// with a sort key of bytes
@@ -1169,6 +1172,110 @@ macro_rules! by_extreme_type {
             _ => $other,
         }
     };
+}
+
+/// What the states of a [`StateList::Bits`] are of: the type of the values, and which aggregate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BitsOf {
+    ty: LogicalType,
+    kind: super::holistic::Holistic,
+}
+
+impl BitsOf {
+    /// For the states of `function` of an argument of type `argument` and a result of type `return_type`.
+    fn of_function(
+        function: &AggregateFunction,
+        argument: Option<&LogicalType>,
+        return_type: &LogicalType,
+    ) -> Option<Self> {
+        let (ty, AggregateKind::Holistic(kind)) = (argument?, function.kind) else {
+            return None;
+        };
+        (function.user.is_none() && ty == return_type && function.reduces_bits(ty))
+            .then(|| Self { ty: ty.clone(), kind })
+    }
+
+    fn combine(&self, into: &mut Option<u128>, other: Option<u128>) {
+        if let Some(other) = other {
+            *into = Some(into.map_or(other, |bits| reduce_bits(self.kind, bits, other)));
+        }
+    }
+
+    /// The bits as an [`AggregateState`], and back.
+    fn state(bits: Option<u128>) -> AggregateState {
+        match bits {
+            Some(bits) => AggregateState::Integer {
+                sum: bits as i128,
+                count: 1,
+            },
+            None => AggregateState::Rows(Vec::new()),
+        }
+    }
+
+    fn of_state(state: &AggregateState) -> Option<Option<u128>> {
+        match state {
+            AggregateState::Integer { sum: bits, .. } => Some(Some(*bits as u128)),
+            AggregateState::Rows(rows) if rows.is_empty() => Some(None),
+            _ => None,
+        }
+    }
+
+    /// The values of `input` into the bits of the groups of their rows.
+    fn update<R: GroupedRows + ?Sized>(
+        &self,
+        input: &Vector,
+        count: usize,
+        rows: &R,
+        states: &mut [Option<u128>],
+    ) -> bool {
+        let u = input.to_unified(count);
+        let all_valid = u.validity.all_valid();
+        macro_rules! reduce {
+            ($t:ty) => {{
+                let data = u.data::<$t>();
+                for (row, group) in rows.pairs() {
+                    let index = u.sel.get(row);
+                    if all_valid || u.validity.is_valid(index) {
+                        self.combine(&mut states[group], Some(data[index] as u128));
+                    }
+                }
+            }};
+        }
+        if input.physical_type() == PhysicalType::Bool {
+            reduce!(bool);
+        } else {
+            by_extreme_type!(input.physical_type(), T => reduce!(T), return false);
+        }
+        true
+    }
+
+    /// The bits as values into `column`, of the type they are of.
+    fn finalize(&self, states: &[Option<u128>], column: &mut Vector) {
+        macro_rules! write {
+            ($t:ty, $of:expr) => {
+                for (slot, bits) in column.data_mut::<$t>().iter_mut().zip(states) {
+                    if let Some(bits) = bits {
+                        *slot = $of(*bits);
+                    }
+                }
+            };
+        }
+        if self.ty.physical_type() == PhysicalType::Bool {
+            write!(bool, |bits: u128| bits != 0);
+        } else {
+            by_extreme_type!(
+                self.ty.physical_type(),
+                T => write!(T, |bits: u128| bits as T),
+                unreachable!("a type with bits")
+            );
+        }
+        let validity = column.validity_mut();
+        for (row, bits) in states.iter().enumerate() {
+            if bits.is_none() {
+                validity.set_invalid(row);
+            }
+        }
+    }
 }
 
 /// `combine_states` of two states of a [`StateList::Extremes`].
@@ -1986,6 +2093,7 @@ macro_rules! each_list {
             StateList::NarrowSums($v) => $e,
             StateList::DoubleSums($v) => $e,
             StateList::Extremes($v, _) => $e,
+            StateList::Bits($v, _) => $e,
             StateList::Values(list, _) => each_value!(list, $v => $e),
             StateList::Bests(list, _) => each_best!(list, $v => $e),
             StateList::States($v) => $e,
@@ -2002,6 +2110,7 @@ macro_rules! map_list {
             StateList::NarrowSums($v) => StateList::NarrowSums($e),
             StateList::DoubleSums($v) => StateList::DoubleSums($e),
             StateList::Extremes($v, of) => StateList::Extremes($e, of.clone()),
+            StateList::Bits($v, of) => StateList::Bits($e, of.clone()),
             StateList::Values(list, of) => StateList::Values(map_value!(list, $v => $e), of.clone()),
             StateList::Bests(list, of) => StateList::Bests(map_best!(list, $v => $e), of.clone()),
             StateList::States($v) => StateList::States($e),
@@ -2161,6 +2270,9 @@ impl StateList {
         if let Some(of) = ExtremeOf::of_function(function, argument, return_type) {
             return Self::Extremes(Vec::with_capacity(capacity), of);
         }
+        if let Some(of) = BitsOf::of_function(function, argument, return_type) {
+            return Self::Bits(Vec::with_capacity(capacity), of);
+        }
         if let Some((list, of)) = ValueList::of_function(function, argument, return_type, capacity) {
             return Self::Values(list, of);
         }
@@ -2194,7 +2306,7 @@ impl StateList {
             Self::IntegerSums(list) => Some(bytes(list)),
             Self::NarrowSums(list) => Some(bytes(list)),
             Self::DoubleSums(list) => Some(bytes(list)),
-            Self::Extremes(list, _) => Some(bytes(list)),
+            Self::Extremes(list, _) | Self::Bits(list, _) => Some(bytes(list)),
             // (the bytes are apart)
             Self::Values(ValueList::Texts(_), _) => None,
             Self::Values(list, _) => Some(each_value!(list, list => bytes(list))),
@@ -2247,7 +2359,7 @@ impl StateList {
             Self::IntegerSums(sums) => grow(sums, len, IntegerSum::default()),
             Self::NarrowSums(sums) => grow(sums, len, IntegerSum::default()),
             Self::DoubleSums(sums) => grow(sums, len, DoubleSum::default()),
-            Self::Extremes(keys, _) => grow(keys, len, None),
+            Self::Extremes(keys, _) | Self::Bits(keys, _) => grow(keys, len, None),
             Self::Values(list, _) => each_value!(list, values => grow(values, len, None)),
             Self::Bests(list, _) => each_best!(list, rows => grow(rows, len, BestRow::default())),
             Self::States(states) => grow(states, len, kind.initial_state()),
@@ -2272,6 +2384,7 @@ impl StateList {
             Self::NarrowSums(sums) if let Some(sum) = IntegerSum::<i64>::of_state(&state) => sums.push(sum),
             Self::DoubleSums(sums) if let Some(sum) = DoubleSum::of_state(&state) => sums.push(sum),
             Self::Extremes(keys, of) if let Some(key) = of.of_state(&state) => keys.push(key),
+            Self::Bits(states, _) if let Some(bits) = BitsOf::of_state(&state) => states.push(bits),
             _ => self.states_mut().push(state),
         }
     }
@@ -2283,6 +2396,7 @@ impl StateList {
             Self::NarrowSums(sums) => sums.pop().map(ListedState::state),
             Self::DoubleSums(sums) => sums.pop().map(ListedState::state),
             Self::Extremes(keys, of) => keys.pop().map(|key| of.states(&[key]).remove(0)),
+            Self::Bits(states, _) => states.pop().map(BitsOf::state),
             Self::Values(list, of) => {
                 each_value!(list, values => values.pop().map(|value| of.states_of_values(&[value]).remove(0)))
             }
@@ -2321,6 +2435,10 @@ impl StateList {
                 combine_extreme(of.least, &mut keys[index], key);
                 return Ok(());
             }
+            Self::Bits(states, of) if let Some(bits) = BitsOf::of_state(&state) => {
+                of.combine(&mut states[index], bits);
+                return Ok(());
+            }
             _ => {}
         }
         let slot = &mut self.states_mut()[index];
@@ -2349,6 +2467,14 @@ impl StateList {
                 for ((into, from), &which) in into.iter_mut().zip(from).zip(which) {
                     if which {
                         combine_extreme(of.least, into, from);
+                    }
+                }
+                Ok(())
+            }
+            (Self::Bits(into, of), Self::Bits(from, _)) => {
+                for ((into, from), &which) in into.iter_mut().zip(from).zip(which) {
+                    if which {
+                        of.combine(into, from);
                     }
                 }
                 Ok(())
@@ -2397,7 +2523,7 @@ impl StateList {
             Self::IntegerSums(sums) => sums.iter_mut().zip(rows).for_each(|(sum, &rows)| sum.count += rows),
             Self::NarrowSums(sums) => sums.iter_mut().zip(rows).for_each(|(sum, &rows)| sum.count += rows),
             Self::DoubleSums(sums) => sums.iter_mut().zip(rows).for_each(|(sum, &rows)| sum.count += rows),
-            Self::Extremes(..) | Self::Values(..) | Self::Bests(..) | Self::States(_) => {
+            Self::Extremes(..) | Self::Bits(..) | Self::Values(..) | Self::Bests(..) | Self::States(_) => {
                 return Err(Error::new(ErrorKind::Internal, "uncounted rows of a state"));
             }
         }
@@ -2416,7 +2542,12 @@ impl StateList {
     pub fn is_plain(&self) -> bool {
         matches!(
             self,
-            Self::Counts(_) | Self::IntegerSums(_) | Self::NarrowSums(_) | Self::DoubleSums(_) | Self::Extremes(..)
+            Self::Counts(_)
+                | Self::IntegerSums(_)
+                | Self::NarrowSums(_)
+                | Self::DoubleSums(_)
+                | Self::Extremes(..)
+                | Self::Bits(..)
         ) || matches!(self, Self::Values(list, _) if !matches!(list, ValueList::Texts(_)))
     }
 
@@ -2433,6 +2564,7 @@ impl StateList {
             Self::NarrowSums(sums) => sums.into_iter().map(ListedState::state).collect(),
             Self::DoubleSums(sums) => sums.into_iter().map(ListedState::state).collect(),
             Self::Extremes(keys, of) => of.states(&keys),
+            Self::Bits(states, _) => states.into_iter().map(BitsOf::state).collect(),
             Self::Values(list, of) => each_value!(list, values => of.states_of_values(&values)),
             Self::Bests(list, of) => each_best!(list, rows => of.states(&rows)),
             Self::States(states) => states,
@@ -2459,6 +2591,7 @@ impl StateList {
             Self::NarrowSums(sums) => sums[range].iter().map(|&sum| sum.state()).collect(),
             Self::DoubleSums(sums) => sums[range].iter().map(|&sum| sum.state()).collect(),
             Self::Extremes(keys, of) => std::borrow::Cow::Owned(of.states(&keys[range])),
+            Self::Bits(states, _) => states[range].iter().map(|&bits| BitsOf::state(bits)).collect(),
             Self::Values(list, of) => {
                 std::borrow::Cow::Owned(each_value!(list, values => of.states_of_values(&values[range])))
             }
@@ -2489,6 +2622,10 @@ impl StateList {
             Self::Extremes(source, of) => partition_vec(source, &to, counts)
                 .into_iter()
                 .map(|keys| Self::Extremes(keys, of.clone()))
+                .collect(),
+            Self::Bits(source, of) => partition_vec(source, &to, counts)
+                .into_iter()
+                .map(|states| Self::Bits(states, of.clone()))
                 .collect(),
             Self::Values(source, of) => {
                 fn lists<V>(
@@ -2537,6 +2674,7 @@ impl StateList {
             Self::NarrowSums(list) => Self::NarrowSums(of(list, ids)),
             Self::DoubleSums(list) => Self::DoubleSums(of(list, ids)),
             Self::Extremes(list, what) => Self::Extremes(of(list, ids), what.clone()),
+            Self::Bits(list, what) => Self::Bits(of(list, ids), what.clone()),
             Self::Values(list, what) => Self::Values(map_value!(list, rows => of(rows, ids)), what.clone()),
             Self::Bests(list, what) => each_best!(list, rows => Self::Bests(of(rows, ids).into(), what.clone())),
             Self::States(list) => Self::States(of(list, ids)),
@@ -2574,6 +2712,12 @@ impl StateList {
                 let least = of.least;
                 return absorb_listed(merged, sourced, chunks, targets, before, placed, |into, other| {
                     combine_extreme(least, into, other);
+                    Ok(())
+                });
+            }
+            (Self::Bits(merged, of), Self::Bits(sourced, _)) => {
+                return absorb_listed(merged, sourced, chunks, targets, before, placed, |into, other| {
+                    of.combine(into, other);
                     Ok(())
                 });
             }
@@ -2660,6 +2804,12 @@ impl StateList {
                     Ok(())
                 });
             }
+            (Self::Bits(merged, of), Self::Bits(sourced, _)) => {
+                return absorb_listed_in_order(merged, sourced, chunks, targets, |into, other| {
+                    of.combine(into, other);
+                    Ok(())
+                });
+            }
             (Self::Values(merged, of), Self::Values(sourced, _)) => {
                 let least = of.least;
                 return both_values!(merged, sourced, merged, sourced => absorb_listed_in_order(merged, sourced, chunks, targets, |into, other| {
@@ -2726,6 +2876,12 @@ impl StateList {
                 let least = of.least;
                 absorb_selected(merged, source, ids, chunks, targets, |into, other| {
                     combine_extreme(least, into, other);
+                    Ok(())
+                })
+            }
+            (Self::Bits(merged, of), Self::Bits(source, _)) => {
+                absorb_selected(merged, source, ids, chunks, targets, |into, other| {
+                    of.combine(into, other);
                     Ok(())
                 })
             }
@@ -3866,7 +4022,7 @@ pub fn combine_states(kind: AggregateKind, left: AggregateState, right: Aggregat
         // the bits of [`AggregateFunction::reduces_bits`]
         (S::Integer { sum: a, .. }, S::Integer { sum: b, .. }) if let AggregateKind::Holistic(holistic) = kind => {
             S::Integer {
-                sum: reduce_bits(holistic, a, b),
+                sum: reduce_bits(holistic, a as u128, b as u128) as i128,
                 count: 1,
             }
         }
@@ -5790,7 +5946,7 @@ fn reduces(kind: super::holistic::Holistic) -> bool {
 
 /// `BitAndOperation`, `BitOrOperation` and `BitXorOperation`, and `BoolAndFunction` and `BoolOrFunction` of 0 and 1.
 #[inline]
-fn reduce_bits(kind: super::holistic::Holistic, a: i128, b: i128) -> i128 {
+fn reduce_bits(kind: super::holistic::Holistic, a: u128, b: u128) -> u128 {
     use super::holistic::Holistic::*;
     match kind {
         BoolAnd | BitAnd => a & b,
@@ -6719,6 +6875,11 @@ impl AggregateFunction {
                     return Ok(false)
                 );
             }
+            (StateList::Bits(states, of), Holistic(_), Some(input))
+                if self.user.is_none() && *input.logical_type() == of.ty =>
+            {
+                return Ok(of.update(input, count, rows, states));
+            }
             (StateList::Values(list, of), Min | Max, Some(input))
                 if self.user.is_none() && *input.logical_type() == of.ty =>
             {
@@ -6862,7 +7023,11 @@ impl AggregateFunction {
                     None => Ok(false),
                 };
             }
-            StateList::DoubleSums(_) | StateList::Extremes(..) | StateList::Values(..) | StateList::Bests(..) => {
+            StateList::DoubleSums(_)
+            | StateList::Extremes(..)
+            | StateList::Bits(..)
+            | StateList::Values(..)
+            | StateList::Bests(..) => {
                 return Ok(false);
             }
             StateList::States(states) => return self.update_clustered(input, count, clustered, states),
@@ -6932,6 +7097,15 @@ impl AggregateFunction {
             && column.logical_type() == return_type
         {
             each_value!(list, values => ExtremeValue::write(column, &values[range]));
+            return Ok(());
+        }
+        if let StateList::Bits(bits, of) = states
+            && self.export.is_none()
+            && self.user.is_none()
+            && *return_type == of.ty
+            && column.logical_type() == return_type
+        {
+            of.finalize(&bits[range], column);
             return Ok(());
         }
         if let StateList::Extremes(keys, of) = states
@@ -7562,7 +7736,7 @@ impl AggregateFunction {
                             let value = data[index] as i128;
                             match &mut states[group] {
                                 AggregateState::Integer { sum: bits, .. } => {
-                                    *bits = reduce_bits(holistic, *bits, value);
+                                    *bits = reduce_bits(holistic, *bits as u128, value as u128) as i128;
                                 }
                                 // (a group before its first value)
                                 state => match state {

@@ -6154,7 +6154,13 @@ impl PhysicalAggregate {
     fn bytes_per_row(&self) -> usize {
         self.aggregates
             .iter()
-            .filter(|a| a.distinct || !a.order_by.is_empty() || keeps_rows(a.function.kind))
+            .filter(|a| {
+                let bits = a
+                    .children
+                    .first()
+                    .is_some_and(|input| a.function.reduces_bits(&input.return_type));
+                a.distinct || !a.order_by.is_empty() || (keeps_rows(a.function.kind) && !bits)
+            })
             .count()
             * (std::mem::size_of::<Value>() + 16)
     }
