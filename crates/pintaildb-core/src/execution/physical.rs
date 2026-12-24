@@ -22,7 +22,7 @@ use crate::catalog::{
     ColumnDefinition, ColumnStatistics, ColumnVectors, GeneratedColumn, OnCreateConflict, RowIds, SchemaCatalogEntry,
     TableCatalogEntry, TableConstraint, TableCursor, TableSource,
 };
-use crate::execution::external_sort::{LocalRows, MORSEL_ROWS, SortRows, SortedScan};
+use crate::execution::external_sort::{LocalRows, MORSEL_ROWS, Merge, SortRows, SortedScan};
 use crate::execution::group_table::{GroupTable, partition_of_hash};
 use crate::execution::result_stream::{ResultSender, StreamItem};
 use crate::execution::run_plan;
@@ -113,6 +113,11 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     /// Morsels can be claimed in any order, so only an order-independent sink may read it.
     fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
         None
+    }
+    /// How many of the `threads` of a query may read [`Self::parallel_source`] at once, for a source whose morsels take
+    /// memory.
+    fn source_threads(&self, _state: &SharedSourceState, threads: usize) -> usize {
+        threads
     }
     /// Whether the source finds its morsels as threads claim them, so that it has as many as
     /// [`Self::parallel_morsel`] finds rather than the count [`Self::parallel_source`] gave (the row groups of files
@@ -4543,11 +4548,26 @@ impl PhysicalOperator for PhysicalOrder {
             None => self.rows.next_merged(),
         }
     }
-    /// The sorted rows, a row group a morsel, in order.
+    /// The sorted rows, a row group a morsel, in order; if the sort spilled, a part of the merge a morsel.
     fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
-        let rows = self.rows.sorted()?;
-        let morsels = rows.len().div_ceil(MORSEL_ROWS);
+        let (rows, morsels) = match self.rows.sorted() {
+            Some(rows) => {
+                let morsels = rows.len().div_ceil(MORSEL_ROWS);
+                (SortOutput::Sorted(rows), morsels)
+            }
+            None => {
+                let merge = self.rows.merged()?;
+                let morsels = merge.parts();
+                (SortOutput::Merged(merge), morsels)
+            }
+        };
         (morsels > 1).then(|| (Box::new(rows) as SharedSourceState, morsels))
+    }
+    fn source_threads(&self, state: &SharedSourceState, threads: usize) -> usize {
+        match state.downcast_ref().expect("sorted rows") {
+            SortOutput::Sorted(_) => threads,
+            SortOutput::Merged(merge) => threads.min(merge.at_once()),
+        }
     }
     fn parallel_chunks(
         &self,
@@ -4555,11 +4575,21 @@ impl PhysicalOperator for PhysicalOrder {
         index: usize,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<()> {
-        let rows: &Arc<SortedRows> = state.downcast_ref().expect("sorted rows");
-        let start = index * MORSEL_ROWS;
-        let end = rows.len().min(start + MORSEL_ROWS);
-        rows.gather(start..end).into_iter().try_for_each(emit)
+        let chunks = match state.downcast_ref().expect("sorted rows") {
+            SortOutput::Sorted(rows) => {
+                let start = index * MORSEL_ROWS;
+                rows.gather(start..rows.len().min(start + MORSEL_ROWS))
+            }
+            SortOutput::Merged(merge) => merge.part(index)?,
+        };
+        chunks.into_iter().try_for_each(emit)
     }
+}
+
+/// What threads read of a sort: its rows in memory, or the merge of its runs.
+enum SortOutput {
+    Sorted(Arc<SortedRows>),
+    Merged(Arc<Merge>),
 }
 
 /// `PhysicalLimitPercent`: the first part of its input, once it knows how long that is.
