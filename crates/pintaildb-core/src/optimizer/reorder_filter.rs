@@ -66,9 +66,8 @@ fn reorder(expressions: &mut Vec<BoundExpr>) {
 }
 
 /// `ExpressionHeuristics::GetInitialOrder`, for the filters of a table's scan, which the filter pushdown leaves in any
-/// order:
-/// tests of a column of numbers with constants and the filters that joins and Top-Ns make first, as they are ordered,
-/// then the others, cheapest first, so that those see only the rows the cheap ones left. A barrier stays last.
+/// order. Tests of a column of numbers with constants and the filters that joins and Top-Ns make go first, as they are
+/// ordered, then the others, cheapest first, so that those see only the rows the cheap ones left. A barrier stays last.
 pub(crate) fn order_scan_filters(filters: &mut [BoundExpr]) {
     // what can fail may have a guard before it, and what is volatile counts its rows: as in `ReorderExpressions`,
     // nothing moves around those
