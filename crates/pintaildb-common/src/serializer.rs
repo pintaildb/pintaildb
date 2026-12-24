@@ -944,6 +944,12 @@ impl<'a> BinaryDeserializer<'a> {
         Ok(self.peek_field()? == field_id)
     }
 
+    /// Whether the value of the property just begun is an object whose first field is 100. Versions up to 0.2.1 wrote
+    /// a TYPE and a VARIANT as bytes: their length comes first, and no such value has 100 bytes of which the first is 0.
+    fn at_object(&self) -> bool {
+        self.json.is_some() || self.data.get(self.pos..self.pos + 2) == Some(&100u16.to_le_bytes())
+    }
+
     /// `CanDeserializeProperty` by name, as JSON has it, or by id.
     pub fn has_named_property(&mut self, field_id: u16, tag: &str) -> Result<bool> {
         match &self.json {
@@ -1847,7 +1853,7 @@ fn read_logical_type(d: &mut BinaryDeserializer<'_>) -> Result<LogicalType> {
                         &base,
                         &state.function,
                         crate::types::UNRESOLVED_OVERLOAD,
-                        state.arguments,
+                        concrete_arguments(&state.function, &base, !state.orders.is_empty(), state.arguments),
                         LogicalType::SQLNULL,
                     )
                     .with_state_constants(state.constants)
@@ -1857,6 +1863,41 @@ fn read_logical_type(d: &mut BinaryDeserializer<'_>) -> Result<LogicalType> {
             })
         })
     }
+}
+
+/// The argument types of a state: versions up to 0.2.1 wrote ANY for an argument whose type is that of the values the
+/// state holds, which the layout has. That of an aggregate with ORDER BY is the list of its rows, arguments first.
+/// They wrote the quantiles asked for with the type they came in, too.
+fn concrete_arguments(
+    function: &str,
+    layout: &LogicalType,
+    ordered: bool,
+    mut arguments: Vec<LogicalType>,
+) -> Vec<LogicalType> {
+    if let [_, asked] = arguments.as_mut_slice()
+        && !ordered
+        && matches!(function, "quantile_cont" | "quantile_disc" | "quantile")
+    {
+        *asked = asked.quantile_argument();
+    }
+    if let [argument] = arguments.as_mut_slice()
+        && argument.id() == LogicalTypeId::Any
+    {
+        let first_of = |ty: &LogicalType| ty.struct_children().first().map(|(_, value)| value.clone());
+        let held = match function {
+            "list" | "array_agg" | "first" | "last" | "any_value" | "arbitrary" if ordered => {
+                layout.child_type().and_then(first_of)
+            }
+            "min" | "max" if !ordered => Some(layout.clone()),
+            "list" | "array_agg" => layout.child_type().cloned(),
+            "first" | "last" | "any_value" | "arbitrary" => first_of(layout),
+            _ => None,
+        };
+        if let Some(held) = held {
+            *argument = held;
+        }
+    }
+    arguments
 }
 
 /// What the `extension_info` of an AGGREGATE_STATE says (`EncodeStateParameters`).
@@ -2124,16 +2165,36 @@ fn write_value_body(v: &Value, s: &mut BinarySerializer, with_type: bool) {
         ValueData::Bytes(b) if ty.id() == LogicalTypeId::Blob => {
             s.write_property(102, "value", crate::string_cast::format_blob(b).as_str())
         }
-        ValueData::Bytes(b) if s.is_json() => s.write_property(102, "value", String::from_utf8_lossy(b).as_ref()),
-        ValueData::Bytes(b) => s.write_property(102, "value", b.as_slice()),
-        ValueData::List(children) | ValueData::Struct(children) => {
-            s.write_object(102, "value", |s| {
-                s.write_list(100, "children", children.len(), |s, i| {
-                    s.write_object_value(|s| write_value_body(&children[i], s, false));
-                });
-            });
+        ValueData::Bytes(b) => {
+            // a TYPE is written as the type, and a VARIANT as the STRUCT it is stored as
+            if ty.id() == LogicalTypeId::Type
+                && let Ok(held) = BinaryDeserializer::deserialize::<LogicalType>(b)
+            {
+                return s.write_property(102, "value", &held);
+            }
+            if ty.id() == LogicalTypeId::Variant
+                && let Ok(stored) = crate::variant::VariantNode::decode(b).and_then(|node| node.to_unshredded())
+                && let ValueData::Struct(children) = stored.data()
+            {
+                return write_value_children(children, s);
+            }
+            if s.is_json() {
+                s.write_property(102, "value", String::from_utf8_lossy(b).as_ref());
+            } else {
+                s.write_property(102, "value", b.as_slice());
+            }
         }
+        ValueData::List(children) | ValueData::Struct(children) => write_value_children(children, s),
     }
+}
+
+/// `SerializeChildren`.
+fn write_value_children(children: &[Value], s: &mut BinarySerializer) {
+    s.write_object(102, "value", |s| {
+        s.write_list(100, "children", children.len(), |s, i| {
+            s.write_object_value(|s| write_value_body(&children[i], s, false));
+        });
+    });
 }
 
 impl Deserialize for Value {
@@ -2150,6 +2211,38 @@ fn child_types(ty: &LogicalType, count: usize) -> Vec<LogicalType> {
         PhysicalType::List | PhysicalType::Array => vec![ty.child_type().expect("has a child").clone(); count],
         _ => ty.struct_children().iter().map(|(_, t)| t.clone()).collect(),
     }
+}
+
+/// The children of a nested value of type `ty`.
+fn read_value_children(d: &mut BinaryDeserializer<'_>, ty: &LogicalType) -> Result<Vec<Value>> {
+    d.set_tag("children");
+    d.begin_property(100)?;
+    let count = d.begin_list()? as usize;
+    let types = child_types(ty, count);
+    if count > types.len() {
+        return Err(serialization_error(format!(
+            "Failed to deserialize value: too many children for type {ty}"
+        )));
+    }
+    // `ReadPropertyWithExplicitDefault(100, "type", ..)`: children written before v1.2
+    // have their own types
+    let children = types
+        .into_iter()
+        .map(|t| {
+            d.read_object_value(|d| {
+                // binary files written before v1.2 have the types of the children too
+                let t = if d.has_named_property(100, "type")? {
+                    let own: LogicalType = d.read_property(100, "type")?;
+                    if own.id() == LogicalTypeId::Invalid { t } else { own }
+                } else {
+                    t
+                };
+                read_value_body(d, t)
+            })
+        })
+        .collect::<Result<Vec<_>>>();
+    d.end_list();
+    children
 }
 
 fn read_value_body(d: &mut BinaryDeserializer<'_>, ty: LogicalType) -> Result<Value> {
@@ -2198,39 +2291,22 @@ fn read_value_body(d: &mut BinaryDeserializer<'_>, ty: LogicalType) -> Result<Va
         PhysicalType::Varchar => {
             d.set_tag("value");
             d.begin_property(102)?;
-            ValueData::Bytes(d.read_string_bytes()?)
+            match ty.id() {
+                LogicalTypeId::Type if d.at_object() => {
+                    let held = LogicalType::read_value(d)?;
+                    ValueData::Bytes(BinarySerializer::serialize(&held, SerializationOptions::default()))
+                }
+                LogicalTypeId::Variant if d.at_object() => {
+                    let stored = crate::variant::unshredded_type();
+                    let children = d.read_object_value(|d| read_value_children(d, &stored))?;
+                    let stored = Value::new(stored, ValueData::Struct(children))?;
+                    ValueData::Bytes(crate::variant::VariantNode::from_unshredded(&stored)?.encode())
+                }
+                _ => ValueData::Bytes(d.read_string_bytes()?),
+            }
         }
         PhysicalType::List | PhysicalType::Struct | PhysicalType::Array => {
-            let children = d.read_object(102, "value", |d| {
-                d.set_tag("children");
-                d.begin_property(100)?;
-                let count = d.begin_list()? as usize;
-                let types = child_types(&ty, count);
-                if count > types.len() {
-                    return Err(serialization_error(format!(
-                        "Failed to deserialize value: too many children for type {ty}"
-                    )));
-                }
-                // `ReadPropertyWithExplicitDefault(100, "type", ..)`: children written before v1.2
-                // have their own types
-                let children = types
-                    .into_iter()
-                    .map(|t| {
-                        d.read_object_value(|d| {
-                            // binary files written before v1.2 have the types of the children too
-                            let t = if d.has_named_property(100, "type")? {
-                                let own: LogicalType = d.read_property(100, "type")?;
-                                if own.id() == LogicalTypeId::Invalid { t } else { own }
-                            } else {
-                                t
-                            };
-                            read_value_body(d, t)
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>();
-                d.end_list();
-                children
-            })?;
+            let children = d.read_object(102, "value", |d| read_value_children(d, &ty))?;
             if ty.physical_type() == PhysicalType::Struct {
                 ValueData::Struct(children)
             } else {

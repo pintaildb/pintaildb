@@ -6132,7 +6132,9 @@ impl PhysicalAggregate {
             _ if list.listed_bytes().is_some() => 0,
             // the sum, behind a pointer, and what the allocator adds; states to combine may be those of such sums
             AggregateState::Double { .. } => 48,
-            _ if aggregate.function.kind == Holistic(CombineAggr) => 48,
+            _ if aggregate.function.kind == Holistic(CombineAggr) => aggregate.children.first().map_or(48, |states| {
+                crate::function::aggregates::combined_state_bytes(&states.return_type)
+            }),
             AggregateState::Extreme(_) | AggregateState::Value(_) => {
                 2 * (std::mem::size_of::<Value>() + std::mem::size_of::<Vec<u8>>())
             }

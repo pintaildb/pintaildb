@@ -20,6 +20,14 @@
   `sum`: save `sum(x)` and `count(x)` for them instead. To have exact sums in tables that hold older states, create the
   tables again
   ([#74](https://github.com/pintaildb/pintaildb/pull/74)).
+- A database file with saved `EXPORT_STATE` values can't be opened by earlier versions any more, not even its other tables, once
+  this version has written to it: the states are now written as DuckDB writes them. If this version was not closed cleanly, an
+  earlier one leaves out what came after such a state without an error, so don't open the file with it. Keep a copy of the
+  file if you may go back, or save the finished results instead. Files without such values are not affected, and this version
+  reads those of earlier ones
+  ([#85](https://github.com/pintaildb/pintaildb/pull/85)).
+- `EXPORT_STATE` of `min(x, n)`, `max(x, n)`, `arg_min(x, y, n)`, `arg_max(x, y, n)`, `sum` over BIGNUM and `geomean` is an
+  error: such a state could be saved but not read again ([#85](https://github.com/pintaildb/pintaildb/pull/85)).
 
 ### New features
 
@@ -81,6 +89,14 @@
   to the last row, and a frame that is itself larger than the limit. The last digits of `stddev`, variances, `sem` and
   `product` can change where a partition has no more rows than its frames reach back
   ([#91](https://github.com/pintaildb/pintaildb/pull/91)).
+- DuckDB can open database files with `EXPORT_STATE` values that PintailDB saved, and PintailDB those of DuckDB. Until now, each
+  gave "Failed to deserialize" for the other's
+  ([#85](https://github.com/pintaildb/pintaildb/pull/85)).
+- Saved `EXPORT_STATE` values of `list`, `approx_top_k`, and `bit_and`, `bit_or` and `bit_xor` over BIT and UHUGEINT can be read
+  after the database file is opened again. Those of `approx_top_k`, BIT and UHUGEINT that earlier versions saved stay
+  unreadable, as the file doesn't say what they are of. `combine_aggr` takes the states of `first`, `last` and other aggregates
+  with ORDER BY, which gave "Invalid aggregate state". Combining many `approx_count_distinct` states takes far less memory
+  ([#85](https://github.com/pintaildb/pintaildb/pull/85)).
 
 ### Performance
 
@@ -132,6 +148,8 @@
   ([#80](https://github.com/pintaildb/pintaildb/pull/80)).
 - `sum`, `avg`, `min`, `max` and `count` of columns with NULLs are faster without GROUP BY, above all on tables in a database
   file ([#82](https://github.com/pintaildb/pintaildb/pull/82)).
+- Queries on DOUBLE and FLOAT columns with many digits are faster on tables in a database file: such columns are read a small
+  block at a time ([#84](https://github.com/pintaildb/pintaildb/pull/84)).
 
 ## 0.2.1
 

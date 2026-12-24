@@ -3176,8 +3176,18 @@ pub fn scan_alp(segment: &[u8], count: usize, width: usize, out: &mut Vec<u8>) -
 /// Of an ALP segment of `count` values, each vector's rows and where its bytes are in the segment, in order: what
 /// [`decode_alp_vector`] decodes one at a time.
 pub(crate) fn alp_vector_ranges(segment: &[u8], count: usize) -> Result<Vec<(usize, Range<usize>)>> {
+    vector_ranges(segment, count, 4, ALP_CODEC)
+}
+
+/// The rows and the bytes of each of [`alp_vectors`].
+fn vector_ranges(
+    segment: &[u8],
+    count: usize,
+    data_start: usize,
+    codec: &'static str,
+) -> Result<Vec<(usize, Range<usize>)>> {
     let base = segment.as_ptr() as usize;
-    alp_vectors(segment, count, 4, "ALP")?
+    alp_vectors(segment, count, data_start, codec)?
         .map(|vector| {
             let (rows, bytes) = vector?;
             let start = bytes.as_ptr() as usize - base;
@@ -3206,6 +3216,9 @@ pub(crate) trait AlpFloat: Copy + Default {
         false
     }
     fn from_le(bytes: &[u8]) -> Self;
+    /// The float of these bits, the lowest of `bits` as many as it has.
+    fn of_bits(bits: u64) -> Self;
+    fn bits(self) -> u64;
     fn write_le(self, out: &mut Vec<u8>);
 }
 
@@ -3247,6 +3260,12 @@ impl AlpFloat for f64 {
     fn from_le(bytes: &[u8]) -> Self {
         f64::from_le_bytes(bytes.try_into().expect("8 bytes"))
     }
+    fn of_bits(bits: u64) -> Self {
+        f64::from_bits(bits)
+    }
+    fn bits(self) -> u64 {
+        self.to_bits()
+    }
     fn write_le(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_le_bytes());
     }
@@ -3277,6 +3296,12 @@ impl AlpFloat for f32 {
     }
     fn from_le(bytes: &[u8]) -> Self {
         f32::from_le_bytes(bytes.try_into().expect("4 bytes"))
+    }
+    fn of_bits(bits: u64) -> Self {
+        f32::from_bits(bits as u32)
+    }
+    fn bits(self) -> u64 {
+        u64::from(self.to_bits())
     }
     fn write_le(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_le_bytes());
@@ -3461,72 +3486,141 @@ fn decode_alp_vector_runs<F: AlpFloat>(
     Ok(())
 }
 
-/// `AlpRDScanState`: floats split in two, the left parts through a small dictionary.
+/// `AlpRDScanState`: floats cut in two, the bits on the left an index of a small dictionary.
 pub fn scan_alprd(segment: &[u8], count: usize, width: usize, out: &mut Vec<u8>) -> Result<()> {
-    const UNCOMPRESSED_MODE: u16 = u16::MAX;
-    const MAX_DICTIONARY_SIZE: usize = 8;
-    const MAX_LEFT_WIDTH: usize = 3;
-    const CODEC: &str = "ALPRD";
-    const VECTOR: &str = "ALPRD vector";
-    let what = "an ALPRD vector";
-    alp_metadata_end(segment, ALPRD_HEADER, CODEC)?;
-    let header = bytes(segment, 4, 3, "the header of an ALPRD segment")?;
-    let (right_width, left_width, entries) = (usize::from(header[0]), usize::from(header[1]), usize::from(header[2]));
-    let max_right_width = width * 8 - 1;
-    if right_width > max_right_width {
-        return Err(alp_corrupt(
-            CODEC,
-            &format!("right bit width {right_width} exceeds {max_right_width}"),
-        ));
-    }
-    if left_width > MAX_LEFT_WIDTH {
-        return Err(alp_corrupt(
-            CODEC,
-            &format!("left bit width {left_width} exceeds {MAX_LEFT_WIDTH}"),
-        ));
-    }
-    if entries > MAX_DICTIONARY_SIZE {
-        return Err(corrupted(
-            "Corrupt database file: ALPRD dictionary size exceeds maximum",
-        ));
-    }
-    let stored = bytes(segment, 7, entries * 2, "the dictionary of an ALPRD segment")?;
-    // an index past the stored entries reads zero, which exceptions rely on
-    let mut dictionary = [0u16; MAX_DICTIONARY_SIZE];
-    for (entry, b) in dictionary.iter_mut().zip(stored.chunks_exact(2)) {
-        *entry = u16::from_le_bytes(b.try_into().expect("2 bytes"));
-    }
-    for vector in alp_vectors(segment, count, 7 + entries * 2, CODEC)? {
-        let (rows, mut vector) = vector?;
-        let exceptions = u16::from_le_bytes(advance(&mut vector, 2, VECTOR)?.try_into().expect("2 bytes"));
-        if exceptions == UNCOMPRESSED_MODE {
-            out.extend_from_slice(advance(&mut vector, rows * width, VECTOR)?);
-            continue;
+    fn scan<F: AlpFloat>(segment: &[u8], count: usize, out: &mut Vec<u8>) -> Result<()> {
+        let header = AlprdHeader::of::<F>(segment)?;
+        let mut values = [F::default(); ALP_VECTOR_SIZE];
+        for vector in alp_vectors(segment, count, header.data_start, ALPRD_CODEC)? {
+            let (rows, vector) = vector?;
+            decode_alprd_vector(vector, &header, &mut values[..rows])?;
+            for value in &values[..rows] {
+                value.write_le(out);
+            }
         }
-        if usize::from(exceptions) > rows {
+        Ok(())
+    }
+    if width == 8 {
+        scan::<f64>(segment, count, out)
+    } else {
+        scan::<f32>(segment, count, out)
+    }
+}
+
+/// What is reported of a damaged ALPRD segment.
+const ALPRD_CODEC: &str = "ALPRD";
+const ALPRD_VECTOR: &str = "ALPRD vector";
+const ALPRD_MAX_DICTIONARY_SIZE: usize = 8;
+
+/// What an ALPRD segment starts with: how its floats are cut, and the left parts most of them have.
+pub(crate) struct AlprdHeader {
+    right_width: usize,
+    left_width: usize,
+    /// an index past the stored entries reads zero, which exceptions rely on
+    dictionary: [u16; ALPRD_MAX_DICTIONARY_SIZE],
+    /// where the segment's vectors start
+    data_start: usize,
+}
+
+impl AlprdHeader {
+    /// That of a segment of `F`s.
+    pub(crate) fn of<F: AlpFloat>(segment: &[u8]) -> Result<Self> {
+        const MAX_LEFT_WIDTH: usize = 3;
+        alp_metadata_end(segment, ALPRD_HEADER, ALPRD_CODEC)?;
+        let header = bytes(segment, 4, 3, "the header of an ALPRD segment")?;
+        let (right_width, left_width, entries) =
+            (usize::from(header[0]), usize::from(header[1]), usize::from(header[2]));
+        let max_right_width = F::WIDTH * 8 - 1;
+        if right_width > max_right_width {
             return Err(alp_corrupt(
-                CODEC,
-                &format!("exception count {exceptions} exceeds vector size {rows}"),
+                ALPRD_CODEC,
+                &format!("right bit width {right_width} exceeds {max_right_width}"),
             ));
         }
-        let left = advance(&mut vector, packed_size(rows, left_width), VECTOR)?;
-        let left = unpack(left, rows, left_width, what)?;
-        let right = advance(&mut vector, packed_size(rows, right_width), VECTOR)?;
-        let right = unpack(right, rows, right_width, what)?;
-        let (values, positions) = alp_exceptions(&mut vector, usize::from(exceptions), 2, rows, CODEC, VECTOR)?;
+        if left_width > MAX_LEFT_WIDTH {
+            return Err(alp_corrupt(
+                ALPRD_CODEC,
+                &format!("left bit width {left_width} exceeds {MAX_LEFT_WIDTH}"),
+            ));
+        }
+        if entries > ALPRD_MAX_DICTIONARY_SIZE {
+            return Err(corrupted(
+                "Corrupt database file: ALPRD dictionary size exceeds maximum",
+            ));
+        }
+        let stored = bytes(segment, ALPRD_HEADER, entries * 2, "the dictionary of an ALPRD segment")?;
+        let mut dictionary = [0u16; ALPRD_MAX_DICTIONARY_SIZE];
+        for (entry, b) in dictionary.iter_mut().zip(stored.chunks_exact(2)) {
+            *entry = u16::from_le_bytes(b.try_into().expect("2 bytes"));
+        }
+        Ok(Self {
+            right_width,
+            left_width,
+            dictionary,
+            data_start: ALPRD_HEADER + entries * 2,
+        })
+    }
 
-        let mut decoded: Vec<u64> = left
-            .iter()
-            .zip(&right)
-            .map(|(&left, &right)| u64::from(dictionary[left as usize]) << right_width | right as u64)
-            .collect();
-        for (value, position) in values.chunks_exact(2).zip(positions) {
-            let value = u64::from(u16::from_le_bytes(value.try_into().expect("2 bytes")));
-            decoded[position] = value << right_width | right[position] as u64;
+    /// [`alp_vector_ranges`] of the segment of `count` values this is the header of.
+    pub(crate) fn vector_ranges(&self, segment: &[u8], count: usize) -> Result<Vec<(usize, Range<usize>)>> {
+        vector_ranges(segment, count, self.data_start, ALPRD_CODEC)
+    }
+}
+
+/// One vector of an ALPRD segment (`AlpRDScanState::LoadVector`, `AlpRDDecompression::Decompress`): its values into
+/// `out`, which has room for exactly its rows.
+pub(crate) fn decode_alprd_vector<F: AlpFloat>(mut vector: &[u8], header: &AlprdHeader, out: &mut [F]) -> Result<()> {
+    const UNCOMPRESSED_MODE: u16 = u16::MAX;
+    let rows = out.len();
+    if rows > ALP_VECTOR_SIZE {
+        return Err(alp_corrupt(ALPRD_CODEC, &format!("vector of {rows} rows")));
+    }
+    let exceptions = u16::from_le_bytes(advance(&mut vector, 2, ALPRD_VECTOR)?.try_into().expect("2 bytes"));
+    if exceptions == UNCOMPRESSED_MODE {
+        let values = advance(&mut vector, rows * F::WIDTH, ALPRD_VECTOR)?;
+        for (value, bytes) in out.iter_mut().zip(values.chunks_exact(F::WIDTH)) {
+            *value = F::from_le(bytes);
         }
-        for value in decoded {
-            out.extend_from_slice(&value.to_le_bytes()[..width]);
+        return Ok(());
+    }
+    if usize::from(exceptions) > rows {
+        return Err(alp_corrupt(
+            ALPRD_CODEC,
+            &format!("exception count {exceptions} exceeds vector size {rows}"),
+        ));
+    }
+    let (right_width, left_width) = (header.right_width, header.left_width);
+    let left = advance(&mut vector, packed_size(rows, left_width), ALPRD_VECTOR)?;
+    let right = advance(&mut vector, packed_size(rows, right_width), ALPRD_VECTOR)?;
+    let (values, positions) = alp_exceptions(&mut vector, usize::from(exceptions), 2, rows, ALPRD_CODEC, ALPRD_VECTOR)?;
+
+    // the left part of each value where it goes, then the right ones as they are unpacked
+    let dictionary = header.dictionary.map(|left| u64::from(left) << right_width);
+    let mut lefts = [0u64; ALP_VECTOR_SIZE];
+    let mut slots = lefts[..rows].chunks_mut(ALGORITHM_GROUP_SIZE);
+    unpack_groups(left, rows, left_width, |group| {
+        for (slot, &index) in slots.next().into_iter().flatten().zip(group) {
+            *slot = dictionary[index as usize % ALPRD_MAX_DICTIONARY_SIZE];
         }
+    });
+    if right_width <= MAX_GROUP_WIDTH {
+        let mut slots = (out.chunks_mut(ALGORITHM_GROUP_SIZE)).zip(lefts.chunks(ALGORITHM_GROUP_SIZE));
+        unpack_groups(right, rows, right_width, |group| {
+            let Some((out, lefts)) = slots.next() else { return };
+            for ((value, &left), &right) in out.iter_mut().zip(lefts).zip(group) {
+                *value = F::of_bits(left | right);
+            }
+        });
+    } else {
+        for (row, (value, &left)) in out.iter_mut().zip(&lefts).enumerate() {
+            *value = F::of_bits(left | read_bits(right, row * right_width, right_width) as u64);
+        }
+    }
+    // an exception has another left part, in full
+    let right_bits = (1u64 << right_width) - 1;
+    for (left, position) in values.chunks_exact(2).zip(positions) {
+        let left = u64::from(u16::from_le_bytes(left.try_into().expect("2 bytes")));
+        out[position] = F::of_bits(left << right_width | out[position].bits() & right_bits);
     }
     Ok(())
 }
@@ -4386,6 +4480,68 @@ mod tests {
             // the last segment ended within a word, where no other can go on
             assert!(!rows.is_multiple_of(64) && bits.grow(1, true).is_err());
         }
+    }
+
+    /// ALPRD segments the writer makes scan back to the same bits, wherever they are cut and with exceptions; damaged ones
+    /// don't crash.
+    #[test]
+    fn alprd_segments_scan_back_to_their_floats() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut wide, mut narrow, mut plain, mut with_exceptions) = (false, false, false, false);
+        for rows in [1usize, 31, 32, 33, 1000, 1024, 1056, 3000, 40_000] {
+            // numbers of many digits; some far from the others, or not finite; any bits at all, which are cut far left
+            let digits: Vec<f64> = (0..rows).map(|i| (i as f64 + 1.0).sqrt()).collect();
+            let far: Vec<f64> = (digits.iter().enumerate())
+                .map(|(i, &value)| match i % 97 {
+                    13 => f64::NAN,
+                    41 => -value * 1e300,
+                    60 => -0.0,
+                    _ => value,
+                })
+                .collect();
+            let any: Vec<f64> = (0..rows).map(|_| f64::from_bits(random())).collect();
+            for values in [digits, far, any] {
+                let doubles: Vec<u8> = values.iter().flat_map(|value| value.to_le_bytes()).collect();
+                let floats: Vec<u8> = (values.iter())
+                    .flat_map(|value| ((value.to_bits() >> 32) as u32).to_le_bytes())
+                    .collect();
+                for (data, width) in [(doubles, 8), (floats, 4)] {
+                    for fallback in [true, false] {
+                        let mut scanned = Vec::new();
+                        for (segment, count) in crate::storage::encode::encode_alprd(&data, width, 262_144, fallback) {
+                            scan_alprd(&segment, count, width, &mut scanned).unwrap();
+                            let header = match width {
+                                8 => AlprdHeader::of::<f64>(&segment).unwrap(),
+                                _ => AlprdHeader::of::<f32>(&segment).unwrap(),
+                            };
+                            wide |= header.right_width > MAX_GROUP_WIDTH;
+                            narrow |= header.right_width <= MAX_GROUP_WIDTH;
+                            for (_, vector) in header.vector_ranges(&segment, count).unwrap() {
+                                let exceptions = u16::from_le_bytes(segment[vector][..2].try_into().unwrap());
+                                plain |= exceptions == u16::MAX;
+                                with_exceptions |= (1..u16::MAX).contains(&exceptions);
+                            }
+                            // a damaged segment is an error or gives other floats, whichever byte is damaged
+                            for _ in 0..20 {
+                                let mut damaged = segment.clone();
+                                let at = random() as usize % damaged.len();
+                                damaged[at] ^= 1 << (random() % 8);
+                                let _ = scan_alprd(&damaged, count, width, &mut Vec::new());
+                                let _ = scan_alprd(&segment[..at], count, width, &mut Vec::new());
+                            }
+                        }
+                        assert!(scanned == data, "{rows} floats of {width} bytes");
+                    }
+                }
+            }
+        }
+        assert!(wide && narrow && plain && with_exceptions);
     }
 
     /// ALP segments the writer makes scan back to the same floats, bit for bit: vectors whose runs of 32 are unpacked

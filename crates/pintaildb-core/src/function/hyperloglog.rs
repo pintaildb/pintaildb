@@ -143,17 +143,18 @@ impl HyperLogLog {
                     );
                 }
             }
-            Registers::All(others) => {
-                let registers = match &mut self.registers {
-                    Registers::All(registers) => registers,
-                    Registers::Listed(_) => {
-                        self.registers = Registers::All(Box::new(self.registers()));
-                        return self.merge(other);
-                    }
-                };
-                for (register, other) in registers.iter_mut().zip(others.iter()) {
-                    *register = (*register).max(*other);
-                }
+            Registers::All(others) => self.merge_registers(others),
+        }
+    }
+
+    /// [`Self::merge`] of a sketch with these registers, each [`Self::MAX_REGISTER`] at most.
+    pub fn merge_registers(&mut self, others: &[u8; M]) {
+        if let Registers::Listed(_) = self.registers {
+            self.registers = Registers::All(Box::new(self.registers()));
+        }
+        if let Registers::All(registers) = &mut self.registers {
+            for (register, other) in registers.iter_mut().zip(others.iter()) {
+                *register = (*register).max(*other);
             }
         }
     }
