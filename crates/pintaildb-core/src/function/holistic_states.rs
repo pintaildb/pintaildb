@@ -69,6 +69,8 @@ pub fn layout(kind: Holistic, arguments: &[LogicalType], result: &LogicalType) -
         // `BitState<T>`: `OptionalStateType<T>` of an integer or a BIT
         BitAnd | BitOr | BitXor if result.is_integral() || result.id() == LogicalTypeId::Bit => result.clone(),
         ApproxTopK => TopK::layout(arguments.first()?),
+        // `LTTBStateLayout`: the points, as the result lists them
+        Lttb if arguments.len() == 3 => result.clone(),
         // `StringAggState`: `OptionalStateType<StateString<StateReturnType>>`
         StringAgg => LogicalType::VARCHAR,
         // `OptionalStateType<double>`
@@ -638,7 +640,7 @@ fn empty(kind: Holistic) -> State {
         RegrCount => State::RegrCount(0),
         ApproxCountDistinct => State::Sketch(super::hyperloglog::HyperLogLog::default()),
         ApproxQuantile => State::Digest(0, super::tdigest::TDigest::new(DIGEST_COMPRESSION), None),
-        QuantileCont | QuantileDisc | Median | Mad => State::Buffer(Vec::new()),
+        QuantileCont | QuantileDisc | Median | Mad | Lttb => State::Buffer(Vec::new()),
         AvgTimestamp | AvgTimeTz => State::AvgDiscrete(0, 0),
         AvgInterval => State::AvgInterval(0, pintaildb_common::types::Interval::default()),
         ArgMin | ArgMax | ArgMinNull | ArgMaxNull | ArgMinNullsLast | ArgMaxNullsLast => State::ArgExtreme(None),
@@ -1194,8 +1196,8 @@ fn read(kind: Holistic, value: &Value) -> Result<State> {
         }
         State::Buffer(_) => match value.data() {
             ValueData::List(items) => {
-                // `reject_null_elements`: the finalize assumes every buffered value is valid
-                if items.iter().any(Value::is_null) {
+                // `reject_null_elements`: the finalize assumes every buffered value is valid (that of lttb does not)
+                if kind != Holistic::Lttb && items.iter().any(Value::is_null) {
                     return Err(Error::new(
                         ErrorKind::InvalidInput,
                         "Invalid aggregate state - the list cannot contain NULL values",

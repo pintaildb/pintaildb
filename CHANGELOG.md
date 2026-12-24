@@ -49,6 +49,9 @@
   read again: `ATTACH 'shop.db' AS old (READ_ONLY, IGNORE_METADATA_CHECKSUMS)`, and then copied to a new file. The error of such
   a file names the option, and the manual has a page on it
   ([#65](https://github.com/pintaildb/pintaildb/pull/65)).
+- **`lttb(x, y, n)`** reduces a series of points to at most `n` that keep the shape of its line, for charts of many rows:
+  `SELECT unnest(lttb(ts, price, 500 ORDER BY ts)) FROM trades`. `x` is a number or a timestamp, `y` a number
+  ([#96](https://github.com/pintaildb/pintaildb/pull/96)).
 
 ### Fixes
 
