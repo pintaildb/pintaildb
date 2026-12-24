@@ -55,6 +55,7 @@ pub struct TableOrigin {
     table: Arc<TableCatalogEntry>,
     /// Of the table of the database, to tell whether others changed it.
     version: u64,
+    changes: u64,
     moved: u64,
     rows: usize,
     /// The id after those of its rows.
@@ -73,7 +74,7 @@ pub struct TableOrigin {
 #[derive(Debug, Clone)]
 pub(crate) struct RowsFrom {
     table: Arc<TableCatalogEntry>,
-    version: u64,
+    changes: u64,
     moved: u64,
 }
 
@@ -268,15 +269,15 @@ impl TableCatalogEntry {
         let Some(origin) = &self.origin else {
             return self.rows_from.clone();
         };
-        let (version, moved) = if latest {
+        let (changes, moved) = if latest {
             let statistics = origin.table.statistics.lock();
-            (statistics.version, statistics.moved)
+            (statistics.changes(), statistics.moved)
         } else {
-            (origin.version, origin.moved)
+            (origin.changes, origin.moved)
         };
         Some(RowsFrom {
             table: origin.table.clone(),
-            version,
+            changes,
             moved,
         })
     }
@@ -730,13 +731,14 @@ impl TableCatalogEntry {
     fn fork_for(self: &Arc<Self>, schema: &Arc<SchemaCatalogEntry>, transaction: u64, start: u64) -> Arc<Self> {
         let rows = self.row_count();
         self.versions.lock().forks += 1;
-        let (version, moved) = {
+        let (version, changes, moved) = {
             let statistics = self.statistics.lock();
-            (statistics.version, statistics.moved)
+            (statistics.version, statistics.changes(), statistics.moved)
         };
         let origin = TableOrigin {
             table: self.clone(),
             version,
+            changes,
             moved,
             rows,
             next_id: self.row_ids(rows).next(),
@@ -990,11 +992,11 @@ impl Fork {
             for entry in schema.tables.read().values() {
                 let TableOrView::Table(table) = entry else { continue };
                 let Some(from) = &table.rows_from else { continue };
-                let (changes, moves) = {
+                let (changed, moves) = {
                     let live = from.table.statistics.lock();
-                    (live.version - from.version, live.moved - from.moved)
+                    (live.changes() != from.changes, live.moved - from.moved)
                 };
-                if changes != moves {
+                if changed {
                     return Err(Error::new(
                         ErrorKind::Transaction,
                         format!(
