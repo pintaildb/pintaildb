@@ -1,5 +1,5 @@
-//! The filters of a scan run cheapest first: the same rows whatever order they are written in, of a table in memory, one in
-//! a file and a Parquet file.
+//! The filters of a scan run cheapest first: the same rows whatever order they are written in, of a table in memory,
+//! one in a file and a Parquet file.
 
 use pintaildb::{Connection, Database};
 
@@ -68,4 +68,75 @@ fn any_order_gives_the_same_rows() {
     drop(connection);
     let _ = std::fs::remove_file(&file);
     let _ = std::fs::remove_file(&parquet);
+}
+
+/// `s` is a number only where `kind` is 'num': the cast may not run on the rows its guard takes out, however cheap it is.
+/// The counts and the error are those of DuckDB 2.0.1.
+#[test]
+fn guards_stay_before_what_can_fail() {
+    let stem = std::env::temp_dir().join(format!("pintaildb-scan-guards-{}", std::process::id()));
+    let (file, parquet) = (stem.with_extension("db"), stem.with_extension("parquet"));
+    let _ = std::fs::remove_file(&file);
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    for sql in [
+        "CREATE TABLE g AS SELECT i, (i % 100)::INTEGER AS a, CASE WHEN i % 3 = 0 THEN 'num' ELSE 'word' END AS kind, \
+             CASE WHEN i % 3 = 0 THEN (i % 10)::VARCHAR ELSE 'x' || i END AS s \
+         FROM range(20000) r(i)"
+            .to_string(),
+        format!("ATTACH '{}' AS stored", file.display()),
+        "CREATE TABLE stored.g AS FROM g".to_string(),
+        "CHECKPOINT stored".to_string(),
+        format!("COPY g TO '{}' (FORMAT parquet)", parquet.display()),
+    ] {
+        connection.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for table in ["g", "stored.g", &format!("'{}'", parquet.display())] {
+        for (filter, expected) in [
+            ("kind LIKE 'num%' AND s::INTEGER = 3", 667),
+            ("s LIKE '_' AND s::INTEGER = 3", 667),
+            ("regexp_matches(s, '^[0-9]+$') AND s::INTEGER = 3", 667),
+            ("s SIMILAR TO '[0-9]+' AND s::INTEGER = 3 AND a < 50", 333),
+        ] {
+            let sql = format!("SELECT count(*) FROM {table} WHERE {filter}");
+            let result = connection.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(
+                result.value(0, 0).try_to_string().unwrap(),
+                expected.to_string(),
+                "{sql}"
+            );
+        }
+        let sql = format!("SELECT count(*) FROM {table} WHERE s::INTEGER = 3");
+        let error = connection
+            .query(&sql)
+            .err()
+            .unwrap_or_else(|| panic!("{sql} did not fail"));
+        assert!(error.to_string().contains("Could not convert string"), "{sql}: {error}");
+    }
+    drop(connection);
+    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_file(&parquet);
+}
+
+/// `nextval` counts the rows the other filters leave, as in DuckDB 2.0.1, and `random()` changes no result.
+#[test]
+fn volatile_filters_see_the_same_rows() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    connection
+        .query("CREATE TABLE g AS SELECT (i % 100)::INTEGER AS a FROM range(20000) r(i)")
+        .unwrap();
+    connection.query("CREATE SEQUENCE q").unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT count(*) FROM g WHERE a::VARCHAR LIKE '%7%' AND nextval('q') > 0 AND a < 40",
+            "800",
+        ),
+        ("SELECT currval('q')", "800"),
+        (
+            "SELECT count(*) FROM g WHERE a::VARCHAR LIKE '%7%' AND random() < 2 AND a < 40",
+            "800",
+        ),
+    ] {
+        let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(result.value(0, 0).try_to_string().unwrap(), expected, "{sql}");
+    }
 }

@@ -69,8 +69,10 @@ fn reorder(expressions: &mut Vec<BoundExpr>) {
 /// tests of a column of numbers with constants and the filters that joins and Top-Ns make first, as they are ordered,
 /// then the others, cheapest first, so that those see only the rows the cheap ones left. A barrier stays last.
 pub(crate) fn order_scan_filters(filters: &mut [BoundExpr]) {
-    // a scan has a filter that can fail only on its own, or before a barrier
-    if filters.len() < 2 || filters.iter().any(|filter| !has_barrier(filter) && can_throw(filter)) {
+    // what can fail may have a guard before it, and what is volatile counts its rows: as in `ReorderExpressions`,
+    // nothing moves around those
+    let stays = |filter: &BoundExpr| !has_barrier(filter) && (can_throw(filter) || filter.is_volatile());
+    if filters.len() < 2 || filters.iter().any(stays) {
         return;
     }
     filters.sort_by_cached_key(|filter| {
