@@ -150,7 +150,7 @@
   aggregates with ORDER BY is much faster: 180,000 states of `list` take 0.04 s instead of 88, and those of
   `approx_count_distinct` 0.07 s instead of 8. A `string_agg` state that `combine_aggr(s, n)` would repeat to more than 4 GB
   of text is an error
-  ([#NN](https://github.com/pintaildb/pintaildb/pull/NN)).
+  ([#93](https://github.com/pintaildb/pintaildb/pull/93)).
 
 ## 0.2.1
 
