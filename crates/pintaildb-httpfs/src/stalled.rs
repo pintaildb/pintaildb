@@ -166,6 +166,7 @@ impl Default for Progress {
 }
 
 /// How far apart the entries of a [`Arrived::history`] are at least, and how many it has at most: 12 seconds of them.
+/// [`HttpParams::stalled_after_ms`] has to stay below that, or a read seems to get more than it does.
 const HISTORY_STEP: Duration = Duration::from_millis(20);
 const HISTORY: usize = 600;
 

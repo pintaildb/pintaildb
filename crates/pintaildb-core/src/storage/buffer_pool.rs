@@ -359,12 +359,14 @@ impl BufferPool {
         Err(self.out_of_memory(&what()))
     }
 
-    /// The out-of-memory error of `EvictBlocksOrThrow`, after `what`.
+    /// The out-of-memory error of `EvictBlocksOrThrow`, after `what`, with what a user can do about it
+    /// (`ExtendOutOfMemoryError`).
     pub fn out_of_memory(&self, what: &str) -> Error {
         Error::new(
             ErrorKind::OutOfMemory,
             format!(
-                "{what} ({}/{} used){}",
+                "{what} ({}/{} used){}\n\nPossible solutions:\n* Increasing the memory limit (SET \
+                 memory_limit='...GB')\n* Reducing the number of threads (SET threads=X)",
                 bytes_to_human_readable(self.used_memory() as u64),
                 bytes_to_human_readable(self.max_memory() as u64),
                 self.in_memory_warning()
