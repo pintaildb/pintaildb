@@ -31,6 +31,9 @@
 - A filter `column IN (...)` of constants is faster, most of all with two to four or more than 16 of them. So are
   `IN (SELECT ...)`, `EXISTS` and `NOT EXISTS` with up to 16,384 different values that are integers or short texts
   ([#47](https://github.com/pintaildb/pintaildb/pull/47)).
+- **Remote files:** a scan of Parquet files in S3 or on a web server no longer reads only a few row groups ahead for all of its time
+  because a few answers were slow. It now makes sure that the line is full, and tries to read further ahead again later
+  ([#56](https://github.com/pintaildb/pintaildb/pull/56)).
 
 ## 0.2.1
 
