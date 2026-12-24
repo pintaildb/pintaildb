@@ -68,7 +68,7 @@
 - `CREATE TABLE AS` and `COPY` of a Parquet file on eight threads take another fifth less time: each thread copies the rows it
   reads ([#62](https://github.com/pintaildb/pintaildb/pull/62)).
 - `ORDER BY` of more rows than fit in memory uses all threads to merge what it wrote to disk. Saving 6 million sorted rows at a
-  `memory_limit` of 1 GB takes a quarter of the time.
+  `memory_limit` of 1 GB takes a quarter of the time ([#69](https://github.com/pintaildb/pintaildb/pull/69)).
 
 ## 0.2.1
 
