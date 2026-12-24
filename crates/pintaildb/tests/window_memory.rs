@@ -5,11 +5,18 @@ use pintaildb::{Connection, Database};
 
 const ROWS: usize = 500_000;
 
-/// The bytes of windows, in memory and as if they were in a temporary file.
-fn held(connection: &mut Connection) -> usize {
-    let sql = "SELECT memory_usage_bytes + temporary_storage_bytes FROM pintaildb_memory() WHERE tag = 'WINDOW'";
+/// The bytes of windows in memory, and in temporary files or as if they were.
+fn memory_and_files(connection: &mut Connection) -> (usize, usize) {
+    let sql = "SELECT memory_usage_bytes, temporary_storage_bytes FROM pintaildb_memory() WHERE tag = 'WINDOW'";
     let result = connection.query(sql).unwrap();
-    result.value(0, 0).try_to_string().unwrap().parse().unwrap()
+    let bytes = |column| result.value(column, 0).try_to_string().unwrap().parse().unwrap();
+    (bytes(0), bytes(1))
+}
+
+/// Both together.
+fn held(connection: &mut Connection) -> usize {
+    let (memory, files) = memory_and_files(connection);
+    memory + files
 }
 
 #[test]
@@ -21,7 +28,7 @@ fn the_rows_of_a_window_count_while_they_leave() {
         connection.query(&format!("SET threads = {threads}")).unwrap();
         connection.query(&format!("SET memory_limit = '{limit}'")).unwrap();
         assert_eq!(held(&mut other), 0);
-        let (mut most, mut calls) = (0, 0);
+        let (mut most, mut in_files, mut calls) = (0, 0, 0);
         connection
             .query_stream(
                 &format!(
@@ -30,7 +37,9 @@ fn the_rows_of_a_window_count_while_they_leave() {
                 |_| {
                     calls += 1;
                     if calls % 50 == 1 {
-                        most = most.max(held(&mut other));
+                        let (memory, files) = memory_and_files(&mut other);
+                        most = most.max(memory);
+                        in_files = in_files.max(files);
                     }
                     Ok(())
                 },
@@ -38,10 +47,12 @@ fn the_rows_of_a_window_count_while_they_leave() {
             .unwrap();
         // the number, its place in the order and the result
         let least = ROWS * 24;
-        assert!(
-            (least..3 * least).contains(&most),
-            "{threads} threads, {limit}: {most} bytes"
-        );
+        let fits = match limit {
+            "4GB" => (least..3 * least).contains(&most) && in_files == 0,
+            // the rows are in files, but for those that are worked on
+            _ => (1..=5_000_000).contains(&most) && in_files >= ROWS * 8,
+        };
+        assert!(fits, "{threads} threads, {limit}: {most} bytes, {in_files} in files");
         assert_eq!(held(&mut other), 0, "{threads} threads, {limit}");
     }
 }
