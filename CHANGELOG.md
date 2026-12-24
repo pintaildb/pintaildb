@@ -129,7 +129,7 @@
 - `sum`, `avg`, `min`, `max` and `count` of columns with NULLs are faster without GROUP BY, above all on tables in a database
   file ([#82](https://github.com/pintaildb/pintaildb/pull/82)).
 - Queries on DOUBLE and FLOAT columns with many digits are faster on tables in a database file: such columns are read a small
-  block at a time.
+  block at a time ([#84](https://github.com/pintaildb/pintaildb/pull/84)).
 
 ## 0.2.1
 
