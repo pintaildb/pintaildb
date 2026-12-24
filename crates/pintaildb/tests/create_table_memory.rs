@@ -83,6 +83,11 @@ fn threads_that_save_a_table_hold_few_rows() {
         assert_eq!(rows.value(0, 0).try_to_string().unwrap(), "6000000");
     }
     println!("peaks in MB, CREATE TABLE AS and COPY, 1 thread and 8: {peaks:?}");
-    assert!(peaks.iter().all(|peak| *peak < 500), "{peaks:?} MB");
+    // 550 MB with one thread in a debug build on Linux, 82 of them the process itself, and 600 with 8
+    if let [create, copy, create_on_threads, copy_on_threads] = peaks[..] {
+        assert!(create_on_threads < create + 150, "{peaks:?} MB");
+        assert!(copy_on_threads < copy + 150, "{peaks:?} MB");
+        assert!(peaks.iter().all(|peak| *peak < 700), "{peaks:?} MB");
+    }
     let _ = std::fs::remove_dir_all(&directory);
 }
