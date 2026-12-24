@@ -462,7 +462,7 @@ mod tests {
         rows.sink_on_thread(&mut local, 0, &chunk(next, 1200)).unwrap();
         next += 1200;
         rows.end_thread(local).unwrap();
-        rows.finish();
+        assert!(rows.finish().unwrap().is_none());
         let mut expected = 0;
         for chunk in rows.chunks().iter() {
             for row in 0..chunk.len() {

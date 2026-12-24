@@ -484,7 +484,7 @@ Operators that spill no longer stop at 2 GiB, so a query that failed there now r
 `test/sql/optimizer/plan/test_filter_pushdown_large.test` builds a hash table of a 100 million row cross product that
 way, and passes in about 7 minutes, past the runner's timeout: building one large table is slow (Phase 13).
 
-Not ported: spilling windows, nested loop joins and the other blocking operators, which keep the 2 GiB cap, and the `outofcore` tests, which need TPC-H's `dbgen`.
+Windows with PARTITION BY spill by a hash of their partition (`execution/row_spill.rs`). Not ported: spilling windows without it, nested loop joins and the other blocking operators, which keep the 2 GiB cap, and the `outofcore` tests, which need TPC-H's `dbgen`.
 
 ## Phase 9
 
