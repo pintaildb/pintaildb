@@ -18,14 +18,17 @@ fn rows(connection: &mut Connection, sql: &str) -> Vec<Vec<String>> {
 fn the_same_as_in_memory() {
     let file = std::env::temp_dir().join(format!("pintaildb-scan-columns-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&file);
-    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
     connection
         .query(
             "CREATE TABLE t AS SELECT i, (i * 7919 % 1000)::INTEGER AS a, (i * 104729 % 1000)::BIGINT AS b, \
                  CASE WHEN i % 13 = 0 THEN NULL ELSE (i * 31 % 100)::DOUBLE END AS c, \
                  CASE WHEN i % 17 = 0 THEN NULL ELSE 'name ' || i % 50 END AS s, \
                  CASE i // 2048 % 3 WHEN 0 THEN i % 2 * 2 WHEN 1 THEN 1 ELSE i % 3 END AS v, \
-                 CASE WHEN i % 11 = 0 THEN NULL ELSE i * 37 % 1000 END::SMALLINT AS n, (i // 700 % 5)::TINYINT AS w \
+                 CASE WHEN i % 11 = 0 THEN NULL ELSE i * 37 % 1000 END::SMALLINT AS n, (i // 700 % 5)::TINYINT AS w, \
+                 (i % 32768)::INTEGER AS m, \
+                 CASE WHEN i * 7919 % 1000 >= 990 OR i * 37 % 1000 >= 990 THEN 'none' ELSE i::VARCHAR END AS z \
              FROM range(150000) r(i)",
         )
         .unwrap();
@@ -64,6 +67,17 @@ fn the_same_as_in_memory() {
         "n < 990 AND w >= 0 AND b < 900 AND c < 90",
         "a < 990 AND n < 990 AND b < 0",
         "n >= 0",
+        // one row in 8 of the 16 vectors read at once, or of the 12 at the first row group's end, one fewer, one more
+        "m < 4095 AND a < 990 AND b < 990",
+        "m < 4096 AND a < 990 AND b < 990",
+        "m < 4097 AND a < 990 AND b < 990",
+        "m < 3072 AND a < 990",
+        "m < 3073 AND a < 990",
+        // the last rows of the table, which don't fill a vector
+        "i > 149000 AND a < 990 AND b < 990",
+        // a cast that fails on the rows that the ranges drop
+        "a < 990 AND n < 990 AND z::INTEGER % 2 = 0",
+        "m < 4000 AND a < 990 AND n < 990 AND z::INTEGER % 2 = 0",
         // NULLs in a part of its own, and in one that takes them
         "c < 90 AND a < 990",
         "a < 990 AND (c IS NULL OR c < 50)",
@@ -102,6 +116,36 @@ fn the_same_as_in_memory() {
             }
         }
     }
+
+    // and on rows that they leave
+    for table in ["t", "stored.t"] {
+        let query = format!("SELECT count(*) FROM {table} WHERE a < 990 AND b < 990 AND z::INTEGER % 2 = 0");
+        assert!(connection.query(&query).is_err(), "{query}");
+    }
+
+    // rows that a transaction has deleted are gone for it, and for no other
+    let mut other = database.connect().unwrap();
+    connection.query("BEGIN").unwrap();
+    connection
+        .query("DELETE FROM stored.t WHERE i % 9 = 0 AND i < 5000")
+        .unwrap();
+    for filter in [
+        "a < 990 AND b < 990",
+        "n < 990 AND a < 990 AND c < 90",
+        "m < 4096 AND a < 990",
+    ] {
+        for output in ["count(*)", "sum(a), sum(b), sum(i), count(n)"] {
+            let left = format!("SELECT {output} FROM t WHERE {filter} AND NOT (i % 9 = 0 AND i < 5000)");
+            let all = format!("SELECT {output} FROM t WHERE {filter}");
+            let stored = format!("SELECT {output} FROM stored.t WHERE {filter}");
+            let expected = (rows(&mut other, &left), rows(&mut other, &all));
+            assert_ne!(expected.0, expected.1);
+            assert_eq!(rows(&mut connection, &stored), expected.0, "{stored}");
+            assert_eq!(rows(&mut other, &stored), expected.1, "{stored}");
+        }
+    }
+    connection.query("ROLLBACK").unwrap();
+    drop(other);
 
     // DELETE and UPDATE find their rows by row id, whether or not the filter's columns are written
     for change in [
