@@ -44,7 +44,8 @@
   `x = 5 OR y = 7` or `(a > 10 AND b < 5) OR c IN (1, 2)`
   ([#57](https://github.com/pintaildb/pintaildb/pull/57)).
 - Filters with several parts joined by AND are faster on tables in memory, above all when their parts compare columns of numbers with
-  constants, such as `a < 500 AND b >= 10`.
+  constants, such as `a < 500 AND b >= 10`
+  ([#67](https://github.com/pintaildb/pintaildb/pull/67)).
 
 ## 0.2.1
 
