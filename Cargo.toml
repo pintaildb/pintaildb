@@ -15,7 +15,7 @@ serde = { version = "1.0.230", features = ["derive", "rc"] }
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 libm = "0.2.16"
 libc = "0.2.192"
-rustix = { version = "1.1.6", features = ["process"] }
+rustix = { version = "1.1.6", features = ["process", "system"] }
 libloading = "0.9.1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 sha1 = "0.10.7"
