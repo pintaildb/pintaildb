@@ -332,3 +332,94 @@ fn an_older_transaction_sees_none_of_the_added_rows() {
     run(&mut reader, "COMMIT");
     assert_eq!(ranges(&mut reader), "0-259999 true");
 }
+
+/// What is known of a table's values, by which scans skip rows, covers those that a commit added: filters find rows
+/// beyond the old bounds, among them where another connection added some first.
+#[test]
+fn filters_find_the_added_rows() {
+    for others in [false, true] {
+        let folder = Folder::new(&format!("transaction-statistics-{others}"));
+        let path = folder.0.join("rows.db");
+        let look = |connection: &mut Connection, added: bool, what: &str| {
+            let found = |connection: &mut Connection, filter: &str| {
+                value(connection, &format!("SELECT count(*) FROM t WHERE {filter}"))
+            };
+            assert_eq!(found(connection, "i = 77"), "1", "{what}");
+            assert_eq!(
+                found(connection, "i > 900000"),
+                if added { "3000" } else { "0" },
+                "{what}"
+            );
+            assert_eq!(found(connection, "i < 0"), if added { "1" } else { "0" }, "{what}");
+            assert_eq!(found(connection, "s IS NULL"), if added { "1" } else { "0" }, "{what}");
+            let bounds = "SELECT min(i) || ' ' || max(i) || ' ' || count(s) FROM t";
+            let rows = if others && added { 133_010 } else { 133_000 };
+            let expected = if added {
+                format!("-5 903000 {rows}")
+            } else {
+                "0 129999 130000".to_string()
+            };
+            assert_eq!(value(connection, bounds), expected, "{what}");
+        };
+        {
+            let database = Database::open(&path, false).unwrap();
+            let (mut a, mut b) = (database.connect().unwrap(), database.connect().unwrap());
+            run(&mut a, "PRAGMA disable_checkpoint_on_shutdown");
+            run(&mut a, "CREATE TABLE t (i BIGINT, s VARCHAR)");
+            add(&mut a, 0, 130_000);
+            run(&mut a, "CHECKPOINT");
+            // the zones and statistics are made before the commit
+            look(&mut a, false, "before");
+            look(&mut b, false, "before");
+            run(&mut a, "BEGIN");
+            add(&mut a, 900_001, 903_001);
+            run(&mut a, "INSERT INTO t VALUES (-5, NULL)");
+            if others {
+                add(&mut b, 200_000, 200_010);
+            }
+            run(&mut a, "COMMIT");
+            look(&mut a, true, "after the commit");
+            look(&mut b, true, "after the commit, another connection");
+        }
+        let mut c = Database::open(&path, false).unwrap().connect().unwrap();
+        look(&mut c, true, "opened again");
+    }
+}
+
+/// A commit of several tables of which one fails changes none, whichever of them it is.
+#[test]
+fn a_commit_that_fails_for_one_table_changes_none() {
+    for failing in ["a", "b", "c"] {
+        let folder = Folder::new(&format!("transaction-tables-{failing}"));
+        let path = folder.0.join("rows.db");
+        let expect = |connection: &mut Connection, what: &str| {
+            for table in ["a", "b", "c"] {
+                let rows = if table == failing { "3001" } else { "3000" };
+                let sql = format!("SELECT count(*) || ' ' || count(DISTINCT rowid) FROM {table}");
+                assert_eq!(value(connection, &sql), format!("{rows} {rows}"), "{what}, {table}");
+            }
+        };
+        {
+            let database = Database::open(&path, false).unwrap();
+            let (mut first, mut second) = (database.connect().unwrap(), database.connect().unwrap());
+            run(&mut first, "PRAGMA disable_checkpoint_on_shutdown");
+            for table in ["a", "b", "c"] {
+                let key = if table == failing { "PRIMARY KEY" } else { "" };
+                run(&mut first, &format!("CREATE TABLE {table} (i BIGINT {key})"));
+                run(&mut first, &format!("INSERT INTO {table} FROM range(3000)"));
+            }
+            run(&mut first, "CHECKPOINT");
+            run(&mut second, "BEGIN");
+            for table in ["a", "b", "c"] {
+                run(&mut second, &format!("INSERT INTO {table} FROM range(5000, 8000)"));
+            }
+            run(&mut first, &format!("INSERT INTO {failing} VALUES (5000)"));
+            let error = failure(&mut second, "COMMIT");
+            assert!(error.contains("duplicate key \"5000\""), "{error}");
+            expect(&mut first, failing);
+            expect(&mut second, failing);
+        }
+        let mut third = Database::open(&path, false).unwrap().connect().unwrap();
+        expect(&mut third, "opened again");
+    }
+}
