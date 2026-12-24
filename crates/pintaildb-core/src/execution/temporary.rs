@@ -595,6 +595,12 @@ impl Buffered {
         memory.set(memory.bytes() + bytes, limit);
     }
 
+    /// `bytes` in all, whatever it was before.
+    pub fn set(&self, bytes: usize) {
+        self.clear();
+        self.add(bytes);
+    }
+
     /// [`Self::add`] what `chunk` takes.
     pub fn add_chunk(&self, chunk: &DataChunk) {
         self.add(estimated_bytes(chunk));

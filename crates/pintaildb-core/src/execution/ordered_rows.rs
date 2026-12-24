@@ -3,7 +3,7 @@
 //! pipeline is done. The chunks stay as they are, so that nothing is copied but the rows of small morsels.
 
 use super::physical::{LocalSinkState, SharedSourceState, check_buffered_rows};
-use super::temporary::Buffered;
+use super::temporary::{Buffered, estimated_bytes};
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::memory_tag::MemoryTag;
@@ -57,7 +57,10 @@ impl Gathered {
 pub struct OrderedRows {
     types: Vec<LogicalType>,
     /// what the rows take of the memory limit, where they count for it
-    buffered: Option<Buffered>,
+    buffered: Buffered,
+    /// what the operator holds for each row while it works on them, besides the row and a copy of it; `None` if it only
+    /// keeps the rows, which then may not be too many
+    work: Option<usize>,
     count: AtomicUsize,
     gathered: Mutex<Gathered>,
     /// the rows once the input is done
@@ -68,15 +71,17 @@ impl OrderedRows {
     /// Rows that count for the memory limit, and may not be too many.
     pub fn new(types: Vec<LogicalType>) -> Self {
         Self {
-            buffered: Some(Buffered::new(MemoryTag::ColumnData)),
-            ..Self::unlimited(types)
+            work: None,
+            ..Self::for_work(types, MemoryTag::ColumnData, 0)
         }
     }
 
-    /// Rows that don't count for the memory limit.
-    pub fn unlimited(types: Vec<LogicalType>) -> Self {
+    /// Rows, however many there are, of an operator that works on all of them at once. They count for the memory limit as
+    /// `tag` as they come, each with a copy of it and `work` bytes: what the operator will hold in the end.
+    pub fn for_work(types: Vec<LogicalType>, tag: MemoryTag, work: usize) -> Self {
         Self {
-            buffered: None,
+            buffered: Buffered::new(tag),
+            work: Some(work),
             count: AtomicUsize::new(0),
             gathered: Mutex::new(Gathered {
                 chunks: Vec::new(),
@@ -89,10 +94,11 @@ impl OrderedRows {
     }
 
     fn count(&self, chunk: &DataChunk) -> Result<()> {
-        let Some(buffered) = &self.buffered else {
+        if let Some(work) = self.work {
+            self.buffered.add(2 * estimated_bytes(chunk) + chunk.len() * work);
             return Ok(());
-        };
-        buffered.add_chunk(chunk);
+        }
+        self.buffered.add_chunk(chunk);
         let rows = self.count.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
         check_buffered_rows(&self.types, rows)
     }
@@ -150,9 +156,15 @@ impl OrderedRows {
     /// Lets go of the rows, once what reads them is done with them.
     pub fn clear(&self) {
         *self.finished.lock() = Arc::default();
-        if let Some(buffered) = &self.buffered {
-            buffered.clear();
-        }
+        self.buffered.clear();
+    }
+
+    /// The work on the `count` rows is done: a copy of each and `bytes` for each are left, which count until the
+    /// operator goes.
+    pub fn end_work(&self, count: usize, bytes: usize) {
+        *self.finished.lock() = Arc::default();
+        let copies = self.buffered.bytes().saturating_sub(count * self.work.unwrap_or(0)) / 2;
+        self.buffered.set(copies + count * bytes);
     }
 
     /// The chunks, a morsel each, where there are enough of them.

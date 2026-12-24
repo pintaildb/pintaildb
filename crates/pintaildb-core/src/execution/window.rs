@@ -28,6 +28,7 @@ use crate::planner::expression::{BoundExpr, BoundExprKind, BoundWindow, WindowFu
 use columns::{joined, reordered};
 use frame_index::{morsels, written};
 use parking_lot::Mutex;
+use pintaildb_common::memory_tag::MemoryTag;
 use pintaildb_common::sort_key::{OrderModifiers, SortKeys, create_sort_keys};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
@@ -215,14 +216,39 @@ impl PhysicalWindow {
     pub fn new(types: Vec<LogicalType>, windows: Vec<BoundWindow>, children: Vec<Box<dyn PhysicalOperator>>) -> Self {
         let input = types[..types.len() - windows.len()].to_vec();
         Self {
+            rows: OrderedRows::for_work(input, MemoryTag::Window, work_bytes(&windows)),
             output: Mutex::new(None),
             types,
             windows,
             children,
             naive: NAIVE.get(),
-            rows: OrderedRows::unlimited(input),
         }
     }
+}
+
+/// The bytes that sorting and evaluating `windows` hold at once for each row, besides the row and its copy in joined
+/// columns: what the output keeps, and the larger of what the sort takes for a while and what evaluating a window does.
+fn work_bytes(windows: &[BoundWindow]) -> usize {
+    let evaluating = |window: &BoundWindow| {
+        let arguments: usize = window
+            .children
+            .iter()
+            .map(|child| value_bytes(&child.return_type))
+            .sum();
+        size_of::<(usize, usize)>() + arguments
+    };
+    let sorting = size_of::<(u128, usize)>();
+    windows.iter().map(evaluating).fold(sorting, usize::max) + output_bytes(windows)
+}
+
+/// What the output of `windows` keeps for a row besides its columns: its place in the order, and the results.
+fn output_bytes(windows: &[BoundWindow]) -> usize {
+    let results = windows.iter().map(|window| value_bytes(&window.return_type));
+    size_of::<usize>() + results.sum::<usize>()
+}
+
+fn value_bytes(ty: &LogicalType) -> usize {
+    ty.physical_type().size().max(1)
 }
 
 thread_local! {
@@ -535,7 +561,8 @@ impl PhysicalOperator for PhysicalWindow {
             results,
         }));
         // the columns of the output keep the strings they share with it
-        self.rows.clear();
+        drop(chunks);
+        self.rows.end_work(count, output_bytes(&self.windows));
         Ok(())
     }
     fn is_source(&self) -> bool {
