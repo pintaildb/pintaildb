@@ -595,6 +595,25 @@ impl Buffered {
         memory.set(memory.bytes() + bytes, limit);
     }
 
+    /// `bytes` more, and some ahead for what a thread adds next, so that the threads don't each wait for the others at
+    /// every chunk: how much ahead. It is little next to the limit, for each of many threads too.
+    pub fn add_ahead(&self, bytes: usize) -> usize {
+        let mut memory = self.memory.lock();
+        let memory = memory.get_or_insert_with(|| Offloadable::new(current().pool().clone(), self.tag));
+        let limit = memory.operators_limit();
+        let ahead = (limit / 64).min(1 << 20);
+        memory.set(memory.bytes() + bytes + ahead, limit);
+        ahead
+    }
+
+    /// What is left of [`Self::add_ahead`] goes back.
+    pub fn give_back(&self, bytes: usize) {
+        if let Some(memory) = self.memory.lock().as_mut().filter(|_| bytes > 0) {
+            let limit = memory.operators_limit();
+            memory.set(memory.bytes().saturating_sub(bytes), limit);
+        }
+    }
+
     /// `bytes` in all, whatever it was before.
     pub fn set(&self, bytes: usize) {
         self.clear();

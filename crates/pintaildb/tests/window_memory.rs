@@ -17,7 +17,7 @@ fn the_rows_of_a_window_count_while_they_leave() {
     let db = Database::open_in_memory().unwrap();
     let mut connection = db.connect().unwrap();
     let mut other = db.connect().unwrap();
-    for (threads, limit) in [(1, "4GB"), (4, "4GB"), (4, "5MB")] {
+    for (threads, limit) in [(1, "4GB"), (4, "4GB"), (4, "5MB"), (16, "5MB")] {
         connection.query(&format!("SET threads = {threads}")).unwrap();
         connection.query(&format!("SET memory_limit = '{limit}'")).unwrap();
         assert_eq!(held(&mut other), 0);
@@ -44,6 +44,48 @@ fn the_rows_of_a_window_count_while_they_leave() {
         );
         assert_eq!(held(&mut other), 0, "{threads} threads, {limit}");
     }
+}
+
+/// A query that ends while its window gathers rows, on an error or because it is interrupted, gives its memory back,
+/// also what its threads had counted ahead.
+#[test]
+fn a_window_that_ends_early_leaves_nothing_counted() {
+    let db = Database::open_in_memory().unwrap();
+    let mut connection = db.connect().unwrap();
+    let mut other = db.connect().unwrap();
+    for sql in ["SET threads = 16", "SET memory_limit = '5MB'"] {
+        connection.query(sql).unwrap();
+    }
+    let window = |value: &str, rows: usize| {
+        format!("SELECT max(r) FROM (SELECT row_number() OVER (PARTITION BY {value}) AS r FROM range({rows}) t(i))")
+    };
+    let wrong = window("CAST(CASE WHEN i = 900000 THEN 'x' ELSE '1' END AS INTEGER)", 1_000_000);
+    let error = connection.query(&wrong).expect_err("not a number").to_string();
+    assert!(error.contains("Conversion Error"), "{error}");
+    assert_eq!(held(&mut other), 0, "an error");
+
+    let handle = connection.interrupt_handle();
+    let interrupt = std::thread::spawn(move || {
+        // once the window holds rows, or after a while in any case
+        let mut seen = 0;
+        for _ in 0..3000 {
+            seen = held(&mut other);
+            if seen > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        handle.interrupt();
+        (other, seen)
+    });
+    let error = connection
+        .query(&window("i % 1000", 30_000_000))
+        .expect_err("interrupted")
+        .to_string();
+    let (mut other, seen) = interrupt.join().unwrap();
+    assert!(error.contains("Interrupt"), "{error}");
+    assert!(seen > 0);
+    assert_eq!(held(&mut other), 0, "an interrupt");
 }
 
 /// Rows of a window that are far more than the limit don't stop the query, nor what runs beside it: a join, groups

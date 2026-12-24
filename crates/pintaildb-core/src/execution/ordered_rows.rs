@@ -19,8 +19,16 @@ const SMALL_MORSEL: usize = STANDARD_VECTOR_SIZE / 2;
 /// Fewer chunks than this are not worth the threads.
 const PARALLEL_CHUNKS: usize = 8;
 
-/// What a thread gathered, by morsel.
-type LocalRows = Vec<(usize, ColumnDataCollection)>;
+/// Rows by morsel.
+type Batches = Vec<(usize, ColumnDataCollection)>;
+
+/// What a thread gathered.
+#[derive(Default)]
+struct LocalRows {
+    batches: Batches,
+    /// the bytes that count already, for the rows it takes next
+    ahead: usize,
+}
 
 #[derive(Debug)]
 struct Gathered {
@@ -28,7 +36,7 @@ struct Gathered {
     /// the rows after those of `chunks`: of one thread, or of small morsels
     tail: ColumnDataCollection,
     /// the rows of the threads, until their pipeline is done
-    batches: LocalRows,
+    batches: Batches,
 }
 
 impl Gathered {
@@ -93,9 +101,16 @@ impl OrderedRows {
         }
     }
 
-    fn count(&self, chunk: &DataChunk) -> Result<()> {
+    /// Counts the rows of `chunk` before they are kept. `ahead` is what a thread has counted already for its next rows,
+    /// where the operator works on them.
+    fn count(&self, chunk: &DataChunk, ahead: Option<&mut usize>) -> Result<()> {
         if let Some(work) = self.work {
-            self.buffered.add(2 * estimated_bytes(chunk) + chunk.len() * work);
+            let bytes = 2 * estimated_bytes(chunk) + chunk.len() * work;
+            match ahead {
+                Some(ahead) if bytes <= *ahead => *ahead -= bytes,
+                Some(ahead) => *ahead = self.buffered.add_ahead(bytes - *ahead),
+                None => self.buffered.add(bytes),
+            }
             return Ok(());
         }
         self.buffered.add_chunk(chunk);
@@ -105,7 +120,7 @@ impl OrderedRows {
 
     /// The next rows of a pipeline that runs on one thread.
     pub fn sink(&self, chunk: &DataChunk) -> Result<()> {
-        self.count(chunk)?;
+        self.count(chunk, None)?;
         let mut gathered = self.gathered.lock();
         // the rows a join matched nothing with come after those its probe gave on threads
         if !gathered.batches.is_empty() {
@@ -116,13 +131,14 @@ impl OrderedRows {
     }
 
     pub fn start_thread(&self) -> LocalSinkState {
-        Box::new(LocalRows::new())
+        Box::new(LocalRows::default())
     }
 
     /// Rows of morsel `batch`, on the thread of `local`.
     pub fn sink_on_thread(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
-        self.count(chunk)?;
         let local: &mut LocalRows = local.downcast_mut().expect("local rows");
+        self.count(chunk, Some(&mut local.ahead))?;
+        let local = &mut local.batches;
         if local.last().is_none_or(|(last, _)| *last != batch) {
             local.push((batch, ColumnDataCollection::new(self.types.clone())));
         }
@@ -132,7 +148,8 @@ impl OrderedRows {
 
     pub fn end_thread(&self, local: LocalSinkState) {
         let local = *local.downcast::<LocalRows>().expect("local rows");
-        self.gathered.lock().batches.extend(local);
+        self.buffered.give_back(local.ahead);
+        self.gathered.lock().batches.extend(local.batches);
     }
 
     /// The pipelines of one input are done: those of the next count their morsels from the start again.
@@ -176,7 +193,9 @@ impl OrderedRows {
 
 #[cfg(test)]
 mod tests {
+    use super::super::temporary::{QueryMemory, with_memory};
     use super::*;
+    use crate::storage::buffer_pool::BufferPool;
     use pintaildb_common::value::Value;
     use pintaildb_common::vector::Vector;
 
@@ -186,6 +205,27 @@ mod tests {
             *slot = (from + row) as i64;
         }
         DataChunk::from_columns(vec![column], count)
+    }
+
+    /// With a small limit and many threads, the rows count before they are kept, not much more than them does, and
+    /// exactly them once the threads are done.
+    #[test]
+    fn rows_count_before_threads_keep_them() {
+        let limit = 4 << 20;
+        with_memory(QueryMemory::new(BufferPool::new(limit), None, None), || {
+            let rows = OrderedRows::for_work(vec![LogicalType::BIGINT], MemoryTag::Window, 24);
+            let mut locals: Vec<_> = (0..16).map(|_| rows.start_thread()).collect();
+            let mut exact = 0;
+            for batch in 0..200 {
+                let chunk = chunk(batch * 2048, 2048);
+                exact += 2 * estimated_bytes(&chunk) + 2048 * 24;
+                rows.sink_on_thread(&mut locals[batch % 16], batch, &chunk).unwrap();
+                let counted = rows.buffered.bytes();
+                assert!((exact..=exact + limit / 4).contains(&counted), "{counted}, not {exact}");
+            }
+            locals.into_iter().for_each(|local| rows.end_thread(local));
+            assert_eq!(rows.buffered.bytes(), exact);
+        });
     }
 
     /// Morsels of any size, taken by threads in any order, then rows of one thread, then another input.
