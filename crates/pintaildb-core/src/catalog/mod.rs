@@ -1542,10 +1542,10 @@ impl TableCatalogEntry {
         let group_rows = self.row_group_size();
         let total = self.row_count();
         let in_source = self.source_rows();
-        // rows the log has, which a commit has to write as rows, stay
+        // rows the log has stay in memory, in front of the row groups, as after a commit of a large append
         let logged = self.log.lock().logged.len();
         let first = in_source.max(logged);
-        if total <= first + count * group_rows || (self.source.read().is_none() && logged > 0) {
+        if total <= first + count * group_rows {
             return Ok(());
         }
         let ids = self.row_ids(total);
@@ -1609,7 +1609,7 @@ impl TableCatalogEntry {
                     claims.claimed = 0;
                 }
                 let first = self.source_rows().max(logged).max(claims.claimed);
-                if total <= first + flushed || (self.source.read().is_none() && logged > 0) {
+                if total <= first + flushed {
                     return Ok(false);
                 }
                 if claims.next_turn - claims.placing < allowed {
