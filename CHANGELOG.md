@@ -40,6 +40,8 @@
 - **Remote files:** a scan of Parquet files in S3 or on a web server no longer reads only a few row groups ahead for all of its time
   because a few answers were slow. It now makes sure that the line is full, and tries to read further ahead again later
   ([#56](https://github.com/pintaildb/pintaildb/pull/56)).
+- Filters with several parts on a table in a database file are faster when most rows pass and the query doesn't output the
+  filter's columns, as in `SELECT count(*) FROM t WHERE a < 990 AND b < 990`.
 
 ## 0.2.1
 
