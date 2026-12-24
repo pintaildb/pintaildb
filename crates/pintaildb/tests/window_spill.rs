@@ -2,6 +2,8 @@
 //! limit, to the last digit.
 
 use pintaildb::{Connection, Database, StreamItem};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 fn rows(connection: &mut Connection, sql: &str) -> Vec<Vec<String>> {
     let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -542,20 +544,34 @@ fn large_partitions_take_turns() {
         assert_eq!(rows(&mut connection, &sum), expected, "{threads} threads");
         let mut orders = Vec::new();
         for _ in 0..2 {
-            let (mut most, mut calls, mut order) = (0, 0, Vec::new());
-            connection
-                .query_stream(window, |item| {
-                    let StreamItem::Chunk(chunk) = item else {
-                        return Ok(());
-                    };
-                    calls += 1;
-                    if calls % 20 == 1 {
-                        most = most.max(held(&mut other).0);
+            let mut order = Vec::new();
+            let done = AtomicBool::new(false);
+            // looked at from beside the query: its rows may all wait for the reader before that has the first
+            let most = std::thread::scope(|scope| {
+                let looks = scope.spawn(|| {
+                    // since the files grew last: before that, rows gather up to the limit
+                    let (mut most, mut files) = (0, 0);
+                    while !done.load(Ordering::Relaxed) {
+                        let (memory, written) = held(&mut other);
+                        if written > files {
+                            (most, files) = (0, written);
+                        } else {
+                            most = most.max(memory);
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
                     }
-                    order.push(format!("{:?}", chunk.column(0).get_value(0)));
+                    most
+                });
+                let result = connection.query_stream(window, |item| {
+                    if let StreamItem::Chunk(chunk) = item {
+                        order.push(format!("{:?}", chunk.column(0).get_value(0)));
+                    }
                     Ok(())
-                })
-                .unwrap();
+                });
+                done.store(true, Ordering::Relaxed);
+                result.unwrap();
+                looks.join().unwrap()
+            });
             assert!(
                 (1..60_000_000).contains(&most),
                 "{threads} threads: {most} bytes in memory"
