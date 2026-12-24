@@ -2,11 +2,44 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- `count_if` over rows that are all NULL gives NULL, as in DuckDB, not 0. Without any rows it gives NULL, as before; for a
+  0 write `coalesce(count_if(x), 0)` ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- A query that went past `memory_limit` unnoticed can now end with an out-of-memory error: one with `median`, `string_agg`,
+  `list` or an aggregate with ORDER BY where a single group, or the whole table without GROUP BY, does not fit, or with
+  many threads at a limit of a few MB. Raise `memory_limit` or use fewer `threads` for it
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+
 ### New features
 
 - **Workers:** `pintaildb-server worker` takes `--memory-limit`, `--temp-directory` and `--max-temp-directory-size`. Until now,
   each worker on a shared machine took up to 80 % of its memory, whatever the others used
   ([#54](https://github.com/pintaildb/pintaildb/pull/54)).
+
+### Fixes
+
+- `finalize(avg(x) EXPORT_STATE)` of times before 1970 gives what `avg(x)` gives. Before, it could be a microsecond less
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- `median`, the quantiles, `mad`, `string_agg`, `list` and aggregates with ORDER BY keep to `memory_limit`, where they
+  could take many times the limit: with GROUP BY they write to disk what does not fit. They also need much less memory and
+  time without a limit ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- `count_if`, `approx_top_k` and `approx_quantile` no longer keep their rows in memory, and are faster
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- The out-of-memory error says what to do about it: raise `memory_limit` or use fewer `threads`
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+
+### Performance
+
+- Saving tables is faster: `CREATE TABLE AS` and `COPY FROM` of a wide table with numbers, dates and texts take about half the
+  time with one thread and about 0.6 of it with eight, and columns of DOUBLEs are saved 4 to 13 times as fast. The files stay
+  the same ([#46](https://github.com/pintaildb/pintaildb/pull/46)).
+- A filter `column IN (...)` of constants is faster, most of all with two to four or more than 16 of them. So are
+  `IN (SELECT ...)`, `EXISTS` and `NOT EXISTS` with up to 16,384 different values that are integers or short texts
+  ([#47](https://github.com/pintaildb/pintaildb/pull/47)).
+- **Remote files:** a scan of Parquet files in S3 or on a web server no longer reads only a few row groups ahead for all of its time
+  because a few answers were slow. It now makes sure that the line is full, and tries to read further ahead again later
+  ([#56](https://github.com/pintaildb/pintaildb/pull/56)).
 
 ## 0.2.1
 

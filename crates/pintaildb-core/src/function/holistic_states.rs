@@ -11,6 +11,7 @@ use super::holistic::Holistic;
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::{Error, ErrorKind, Result};
+use std::sync::Arc;
 
 fn failure() -> Error {
     Error::new(ErrorKind::InvalidInput, "Invalid aggregate state")
@@ -195,7 +196,7 @@ impl Dev {
         ])
     }
 
-    fn read(value: &Value) -> Result<Dev> {
+    pub(super) fn read(value: &Value) -> Result<Dev> {
         let [count, mean, dsquared] = fields(value)? else {
             return Err(failure());
         };
@@ -237,7 +238,7 @@ impl Dev {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Covar {
     count: u64,
     meanx: f64,
@@ -301,7 +302,7 @@ impl Covar {
 }
 
 /// `SkewState` and `KurtosisState`: online central moments; skewness keeps no fourth one.
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Moments {
     n: u64,
     mean: f64,
@@ -445,6 +446,7 @@ fn kahan_finalize(summed: f64, err: f64) -> f64 {
 }
 
 /// A state, in the form of its layout.
+#[derive(Debug, Clone)]
 enum State {
     Bool(Option<bool>),
     /// `BitState`: unset, or the bits so far
@@ -480,6 +482,103 @@ enum State {
     /// `KahanSumState`: unset, or the sum and its error
     Kahan(Option<(f64, f64)>),
     KahanAvg(u64, f64, f64),
+}
+
+/// Gives numbers of a state to `visit` as 8 bytes each, which it reads or replaces.
+trait Numbers {
+    fn each(&mut self, visit: &mut impl FnMut(&mut u64));
+}
+
+impl Numbers for u64 {
+    fn each(&mut self, visit: &mut impl FnMut(&mut u64)) {
+        visit(self);
+    }
+}
+
+impl Numbers for f64 {
+    fn each(&mut self, visit: &mut impl FnMut(&mut u64)) {
+        let mut bits = self.to_bits();
+        visit(&mut bits);
+        *self = Self::from_bits(bits);
+    }
+}
+
+impl Numbers for i128 {
+    fn each(&mut self, visit: &mut impl FnMut(&mut u64)) {
+        let (mut low, mut high) = (*self as u64, (*self >> 64) as u64);
+        visit(&mut low);
+        visit(&mut high);
+        *self = (i128::from(high as i64) << 64) | i128::from(low);
+    }
+}
+
+impl Numbers for Dev {
+    fn each(&mut self, visit: &mut impl FnMut(&mut u64)) {
+        self.count.each(visit);
+        self.mean.each(visit);
+        self.dsquared.each(visit);
+    }
+}
+
+impl Numbers for Covar {
+    fn each(&mut self, visit: &mut impl FnMut(&mut u64)) {
+        self.count.each(visit);
+        self.meanx.each(visit);
+        self.meany.each(visit);
+        self.co_moment.each(visit);
+    }
+}
+
+impl Numbers for Moments {
+    fn each(&mut self, visit: &mut impl FnMut(&mut u64)) {
+        self.n.each(visit);
+        self.mean.each(visit);
+        self.m2.each(visit);
+        self.m3.each(visit);
+        self.m4.each(visit);
+    }
+}
+
+impl State {
+    /// [`Numbers::each`] of a state that is a fixed number of numbers; false, and none, for the others.
+    fn each_number(&mut self, visit: &mut impl FnMut(&mut u64)) -> bool {
+        macro_rules! each {
+            ($($number:expr),*) => {{ $($number.each(visit);)* }};
+        }
+        match self {
+            Self::Dev(a) => each!(a),
+            Self::Covar(a) => each!(a),
+            Self::Corr(a, b, c) => each!(a, b, c),
+            Self::RegrCount(a) => each!(a),
+            Self::RegrAvg(a, b) => each!(a, b),
+            Self::RegrS(a, b) => each!(a, b),
+            Self::RegrSxy(a, b) => each!(a, b),
+            Self::RegrSlope(a, b) => each!(a, b),
+            Self::RegrIntercept(a, b, c, d, e) => each!(a, b, c, d, e),
+            Self::RegrR2(a, b, c, d, e) => each!(a, b, c, d, e),
+            Self::Moments(a, _) => each!(a),
+            Self::KahanAvg(a, b, c) => each!(a, b, c),
+            Self::AvgDiscrete(a, b) => each!(a, b),
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl Dev {
+    pub(super) fn to_bytes(self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(24);
+        let mut dev = self;
+        dev.each(&mut |number| bytes.extend_from_slice(&number.to_le_bytes()));
+        bytes
+    }
+
+    pub(super) fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let mut dev = Self::default();
+        let mut numbers = bytes.as_chunks::<8>().0.iter();
+        dev.each(&mut |number| *number = numbers.next().map_or(0, |bytes| u64::from_le_bytes(*bytes)));
+        (bytes.len() == 24).then_some(dev).ok_or_else(failure)
+    }
 }
 
 /// `BitAndOperation`, `BitOrOperation` and `BitXorOperation` of two values.
@@ -622,8 +721,12 @@ fn may_start(kind: Holistic, arg: &Value, by: &Value) -> bool {
 
 /// The state the rows update an empty state to.
 fn fold(kind: Holistic, rows: &[Value]) -> Result<State> {
+    fold_more(kind, empty(kind), rows)
+}
+
+/// The state the rows update `state` to.
+fn fold_more(kind: Holistic, mut state: State, rows: &[Value]) -> Result<State> {
     use Holistic::*;
-    let mut state = empty(kind);
     // `ApproxQuantileOperation::Operation`: the values that are finite as doubles
     if let State::Digest(count, digest, fractions) = &mut state {
         for row in rows {
@@ -1179,11 +1282,11 @@ fn add_intervals(
     left: pintaildb_common::types::Interval,
     right: pintaildb_common::types::Interval,
 ) -> Result<pintaildb_common::types::Interval> {
-    let overflow = || Error::new(ErrorKind::OutOfRange, "Overflow in interval addition");
+    let overflow = |ty: &str| Error::new(ErrorKind::OutOfRange, format!("Overflow in addition of {ty}"));
     Ok(pintaildb_common::types::Interval::new(
-        left.months.checked_add(right.months).ok_or_else(overflow)?,
-        left.days.checked_add(right.days).ok_or_else(overflow)?,
-        left.micros.checked_add(right.micros).ok_or_else(overflow)?,
+        left.months.checked_add(right.months).ok_or_else(|| overflow("INT32"))?,
+        left.days.checked_add(right.days).ok_or_else(|| overflow("INT32"))?,
+        left.micros.checked_add(right.micros).ok_or_else(|| overflow("INT64"))?,
     ))
 }
 
@@ -1255,6 +1358,31 @@ fn encode_quantile_input(value: &Value) -> Option<f64> {
         // the sort key of a TIMETZ, which orders the instants
         (L::TimeTz, ValueData::Int64(bits)) => Some(pintaildb_common::types::TimeTz(*bits as u64).sort_key() as f64),
         _ => value.as_i128().map(|v| v as f64),
+    }
+}
+
+/// [`encode_quantile_input`] of the first `count` rows of `input`, which must be flat; anything for a NULL.
+pub(super) fn quantile_inputs(input: &pintaildb_common::vector::Vector, count: usize) -> Vec<f64> {
+    use pintaildb_common::types::PhysicalType as P;
+    macro_rules! numbers {
+        ($ty:ty) => {
+            input.data::<$ty>()[..count].iter().map(|&v| v as f64).collect()
+        };
+    }
+    match input.physical_type() {
+        _ if input.logical_type().id() == LogicalTypeId::TimeTz => (0..count)
+            .map(|row| encode_quantile_input(&input.get_value(row)).unwrap_or(f64::NAN))
+            .collect(),
+        P::Int8 => numbers!(i8),
+        P::Int16 => numbers!(i16),
+        P::Int32 => numbers!(i32),
+        P::Int64 => numbers!(i64),
+        P::Int128 => numbers!(i128),
+        P::Float => numbers!(f32),
+        P::Double => numbers!(f64),
+        _ => (0..count)
+            .map(|row| encode_quantile_input(&input.get_value(row)).unwrap_or(f64::NAN))
+            .collect(),
     }
 }
 
@@ -1336,6 +1464,250 @@ pub fn from_rows(kind: Holistic, rows: &[Value], ty: &LogicalType) -> Result<Val
     write(&fold(kind, rows)?, ty)
 }
 
+/// The aggregates whose result is that of their rows folded into C++'s state, which takes the same room however many
+/// rows there were.
+pub(crate) fn folds(kind: Holistic) -> bool {
+    use Holistic::*;
+    matches!(
+        kind,
+        StddevSamp
+            | StddevPop
+            | VarSamp
+            | VarPop
+            | Sem
+            | CovarPop
+            | CovarSamp
+            | Corr
+            | Skewness
+            | Kurtosis
+            | KurtosisPop
+            | Fsum
+            | Favg
+            | Product
+            | RegrSlope
+            | RegrIntercept
+            | RegrR2
+            | RegrSxx
+            | RegrSyy
+            | RegrSxy
+            | RegrAvgX
+            | RegrAvgY
+            | RegrCount
+            | ApproxCountDistinct
+            | ApproxQuantile
+            | AvgTimestamp
+            | AvgTimeTz
+            | AvgInterval
+    )
+}
+
+/// How many rows a state that folds them gathers before it does, where there are `groups` of them: with many, the rows
+/// would take more than what they fold to, unless that is a sketch or a digest.
+pub(crate) fn fold_rows(kind: Holistic, groups: usize) -> usize {
+    match kind {
+        Holistic::ApproxCountDistinct | Holistic::ApproxQuantile => 256,
+        _ if groups >= 1024 => 1,
+        _ => 256,
+    }
+}
+
+/// What the digest of an `approx_quantile` takes at most, its buffers grown to twice what they hold.
+pub(crate) const DIGEST_BYTES: usize = 2 * 1200 * std::mem::size_of::<super::tdigest::Centroid>();
+
+/// The state of an aggregate that [`folds`] once it had many rows: those before folded, and the last ones as they are.
+/// Folded in their order, they give the state they give when folded all at once, to the last bit.
+#[derive(Debug, Clone)]
+pub struct Folding {
+    kind: Holistic,
+    state: State,
+    /// what the arguments after the first are, which the rows carry (approx_quantile's fractions)
+    constants: Arc<Vec<Option<Value>>>,
+    rows: Vec<Value>,
+}
+
+impl Folding {
+    pub fn new(kind: Holistic, rows: Vec<Value>) -> Result<Self> {
+        let constants = match rows.first().map(Value::data) {
+            Some(ValueData::Struct(values)) if kind == Holistic::ApproxQuantile => {
+                values.iter().map(|v| Some(v.clone())).collect()
+            }
+            _ => Vec::new(),
+        };
+        Ok(Self {
+            kind,
+            state: fold(kind, &rows)?,
+            constants: Arc::new(constants),
+            rows: Vec::new(),
+        })
+    }
+
+    /// The state of an `approx_quantile` before its first value, bound to `constants`, which takes values by
+    /// [`Self::push_number`].
+    pub fn digest(constants: Arc<Vec<Option<Value>>>) -> Self {
+        Self {
+            kind: Holistic::ApproxQuantile,
+            state: empty(Holistic::ApproxQuantile),
+            constants,
+            rows: Vec::new(),
+        }
+    }
+
+    /// `ApproxQuantileOperation::Operation`: adds a value that is finite as a double.
+    pub fn push_number(&mut self, value: f64) {
+        if let State::Digest(count, digest, _) = &mut self.state
+            && value.is_finite()
+        {
+            digest.add_value(value);
+            *count += 1;
+        }
+    }
+
+    /// The state of a digest or sketch as bytes, for [`Self::from_sketch_bytes`]; `None` for the others.
+    pub fn sketch_bytes(&self) -> Option<Vec<u8>> {
+        match &self.state {
+            _ if !self.rows.is_empty() => None,
+            State::Digest(count, digest, None) => {
+                let mut bytes = count.to_le_bytes().to_vec();
+                bytes.extend(digest.clone().write_bytes());
+                Some(bytes)
+            }
+            State::Sketch(sketch) => Some(sketch.registers.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn from_sketch_bytes(kind: Holistic, bytes: &[u8], constants: Arc<Vec<Option<Value>>>) -> Result<Self> {
+        let state = match empty(kind) {
+            State::Digest(..) => {
+                let (count, digest) = bytes.split_first_chunk::<8>().ok_or_else(failure)?;
+                let digest = super::tdigest::TDigest::from_bytes(DIGEST_COMPRESSION, digest).ok_or_else(failure)?;
+                State::Digest(u64::from_le_bytes(*count), digest, None)
+            }
+            State::Sketch(sketch) if sketch.registers.len() == bytes.len() => {
+                State::Sketch(super::hyperloglog::HyperLogLog {
+                    registers: bytes.to_vec(),
+                })
+            }
+            _ => return Err(failure()),
+        };
+        Ok(Self {
+            kind,
+            state,
+            constants,
+            rows: Vec::new(),
+        })
+    }
+
+    /// What the arguments were bound to, which the first row gave.
+    pub fn constants(&self) -> &Arc<Vec<Option<Value>>> {
+        &self.constants
+    }
+
+    fn fold(&mut self) -> Result<()> {
+        if self.rows.is_empty() {
+            return Ok(());
+        }
+        let state = std::mem::replace(&mut self.state, State::RegrCount(0));
+        self.state = fold_more(self.kind, state, &self.rows)?;
+        self.rows.clear();
+        self.rows.shrink_to(256);
+        Ok(())
+    }
+
+    /// Takes a row, and folds those it has once they are `fold_rows` ([`fold_rows`]).
+    pub fn push(&mut self, row: Value, fold_rows: usize) -> Result<()> {
+        if fold_rows == 1 && self.rows.is_empty() {
+            let state = std::mem::replace(&mut self.state, State::RegrCount(0));
+            self.state = fold_more(self.kind, state, std::slice::from_ref(&row))?;
+            return Ok(());
+        }
+        self.rows.push(row);
+        if self.rows.len() >= fold_rows {
+            self.fold()?;
+        }
+        Ok(())
+    }
+
+    /// The state of these rows and then those of `other`.
+    pub fn combine(&mut self, mut other: Self) -> Result<()> {
+        self.fold()?;
+        other.fold()?;
+        let state = std::mem::replace(&mut self.state, State::RegrCount(0));
+        self.state = combine_states(self.kind, state, other.state, &[])?;
+        Ok(())
+    }
+
+    pub fn finish(&self, ty: &LogicalType) -> Result<Value> {
+        if let (State::Digest(count, digest, None), []) = (&self.state, self.rows.as_slice()) {
+            // as it would be read back from an exported state
+            let mut digest = digest.clone();
+            digest.compress();
+            let (min, max) = (digest.min(), digest.max());
+            let centroids = digest.processed().to_vec();
+            let digest = super::tdigest::TDigest::from_parts(DIGEST_COMPRESSION, min, max, centroids);
+            return finalize_state(self.kind, State::Digest(*count, digest, None), ty, &self.constants);
+        }
+        let layout = layout(self.kind, &[], ty).ok_or_else(failure)?;
+        let state = write(&fold_more(self.kind, self.state.clone(), &self.rows)?, &layout)?;
+        finalize(self.kind, &state, ty, &self.constants)
+    }
+
+    /// The state as an exported one, a value of `layout`, as [`from_rows`] gives it.
+    pub fn export(&self, layout: &LogicalType) -> Result<Value> {
+        write(&fold_more(self.kind, self.state.clone(), &self.rows)?, layout)
+    }
+
+    /// The state as a value, with what [`Self::from_value`] reads it back by.
+    pub fn to_value(&self) -> Result<Value> {
+        let layout = layout(self.kind, &[], &LogicalType::DOUBLE).ok_or_else(failure)?;
+        let mut fields = vec![(
+            "state".to_string(),
+            write(&fold_more(self.kind, self.state.clone(), &self.rows)?, &layout)?,
+        )];
+        for (at, constant) in self.constants.iter().enumerate() {
+            fields.push((format!("a{at}"), constant.clone().unwrap_or_else(Value::sql_null)));
+        }
+        Ok(Value::struct_value(fields))
+    }
+
+    /// The state as bytes, for [`Self::from_bytes`]; `None` for one that is not a fixed number of numbers.
+    pub fn to_bytes(&self) -> Result<Option<Vec<u8>>> {
+        let mut state = fold_more(self.kind, self.state.clone(), &self.rows)?;
+        let mut bytes = Vec::new();
+        let written = state.each_number(&mut |number| bytes.extend_from_slice(&number.to_le_bytes()));
+        Ok(written.then_some(bytes))
+    }
+
+    pub fn from_bytes(kind: Holistic, bytes: &[u8]) -> Result<Self> {
+        let mut state = empty(kind);
+        let mut numbers = bytes.as_chunks::<8>().0.iter();
+        let mut read = 0;
+        let fixed = state.each_number(&mut |number| {
+            *number = numbers.next().map_or(0, |bytes| u64::from_le_bytes(*bytes));
+            read += 8;
+        });
+        if !fixed || read != bytes.len() {
+            return Err(failure());
+        }
+        Ok(Self {
+            kind,
+            state,
+            constants: Arc::default(),
+            rows: Vec::new(),
+        })
+    }
+
+    pub fn from_value(kind: Holistic, value: &Value) -> Result<Self> {
+        let (state, constants) = fields(value)?.split_first().ok_or_else(failure)?;
+        Ok(Self {
+            kind,
+            state: read(kind, state)?,
+            constants: Arc::new(constants.iter().map(|constant| Some(constant.clone())).collect()),
+            rows: Vec::new(),
+        })
+    }
+}
+
 /// `Combine`: the state of two states of the layout `ty`, `right` combined into `left`. `constants` are what the
 /// arguments were bound to (string_agg's separator).
 pub fn combine(
@@ -1345,8 +1717,14 @@ pub fn combine(
     ty: &LogicalType,
     constants: &[Option<Value>],
 ) -> Result<Value> {
+    write(
+        &combine_states(kind, read(kind, left)?, read(kind, right)?, constants)?,
+        ty,
+    )
+}
+
+fn combine_states(kind: Holistic, mut target: State, source: State, constants: &[Option<Value>]) -> Result<State> {
     use Holistic::*;
-    let (mut target, source) = (read(kind, left)?, read(kind, right)?);
     match (&mut target, source) {
         (State::Text(target), State::Text(source)) => {
             if let Some(source) = source {
@@ -1475,15 +1853,19 @@ pub fn combine(
         }
         _ => return Err(failure()),
     }
-    write(&target, ty)
+    Ok(target)
 }
 
 /// `Finalize`: the result of the aggregate from a state of its layout; `constants` are what its arguments were bound
 /// to (a quantile's fraction).
 pub fn finalize(kind: Holistic, value: &Value, result: &LogicalType, constants: &[Option<Value>]) -> Result<Value> {
+    finalize_state(kind, read(kind, value)?, result, constants)
+}
+
+fn finalize_state(kind: Holistic, state: State, result: &LogicalType, constants: &[Option<Value>]) -> Result<Value> {
     use Holistic::*;
     let null = || Value::null(result.clone());
-    Ok(match read(kind, value)? {
+    Ok(match state {
         State::Sketch(sketch) => Value::bigint(sketch.count()),
         // `ApproxQuantileScalarOperation::Finalize` and `ApproxQuantileListOperation::Finalize`
         State::Digest(0, ..) => null(),
@@ -1548,7 +1930,7 @@ pub fn finalize(kind: Holistic, value: &Value, result: &LogicalType, constants: 
         State::AvgDiscrete(count, sum) => {
             // `DiscreteAverageOperation::Finalize`: rounded
             let count = i128::from(count);
-            let (quotient, remainder) = (sum.div_euclid(count), sum.rem_euclid(count));
+            let (quotient, remainder) = (sum / count, sum % count);
             let average = quotient + i128::from(remainder > count / 2);
             let average = i64::try_from(average).map_err(|_| overflow())?;
             if kind == AvgTimeTz {

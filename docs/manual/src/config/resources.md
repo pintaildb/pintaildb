@@ -104,7 +104,8 @@ and go on:
 - **ORDER BY** sorts the rows that do not fit into runs that go to files, and merges them on the way out. A
   `ORDER BY ... LIMIT n` keeps only `n` rows and does not need to spill.
 - **GROUP BY** writes the rows of groups that do not fit to files, by the hash of the group, and aggregates each
-  file on its own once the rows in memory are done.
+  file on its own once the rows in memory are done. With aggregates that keep their rows (`median`, `string_agg`,
+  `list`, or any with ORDER BY), it writes what they have so far of every group.
 - **Hash joins** write part of the build side, and the rows of the other side that match those keys, to files,
   and join each part on its own afterwards.
 - **Query results** that are gathered whole are kept partly in files.
@@ -129,8 +130,9 @@ FROM (
 ```
 
 Operators that cannot spill (window functions, nested loop joins, and rows of GEOMETRY or VARIANT values) keep
-their data in memory. When there is no room for it, or no temporary directory to spill to, the query fails with an
-`Out of Memory Error`.
+their data in memory. So does an aggregate that keeps its rows, such as `median` or `string_agg`, for each single
+group: `string_agg(x ORDER BY y)` over a whole table needs room for all of it. When there is no room for it, or no temporary directory to spill to, the query fails with an
+`Out of Memory Error`. Raising `memory_limit` helps, and so can fewer `threads`.
 
 ## Temporary files
 

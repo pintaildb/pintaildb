@@ -1,40 +1,47 @@
-//! `x NOT IN (c1, c2, ...)` of constants as a filter of a scan ([`BoundExprKind::NotInList`]): the constants are put
-//! into a lookup once, when the scan is made, and each row looks its value up, however long the list is.
+//! `x NOT IN (c1, c2, ...)` of constants as a filter of a scan, and `x = c1 OR x = c2 ...` as one above it
+//! ([`BoundExprKind::InList`]): the constants are put into a lookup once, when the operator is made, and each row
+//! looks its value up, however long the list is.
 
-use crate::planner::expression::{BoundExpr, BoundExprKind, BoundOperator};
+use crate::planner::expression::{BoundExpr, BoundExprKind, BoundOperator, in_as_comparisons};
 use hashbrown::HashSet;
 use pintaildb_common::executor;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::value::Value;
 use pintaildb_common::vector::{SelectionVector, Vector, VectorType};
+use pintaildb_parser::ast::ComparisonOp;
 use std::sync::Arc;
 
 /// The widest range of values with a bit each, whatever the number of constants: 32 KiB of bits.
 const MAX_BITS: u64 = 1 << 18;
 
-/// The constants of a NOT IN list.
+/// The constants of an IN or NOT IN list.
 #[derive(Debug)]
-pub struct NotInList {
+pub struct InList {
     /// the type of the input and of the constants
     ty: LogicalType,
     /// the constants as the query has them, for its text
     values: Vec<BoundExpr>,
-    /// written `NOT (x IN (...))`, not `x NOT IN (...)`
-    not_of_in: bool,
-    /// a NULL among the constants: no row passes
+    form: Form,
+    /// a NULL among the constants: no row passes a NOT IN
     has_null: bool,
     lookup: Lookup,
+}
+
+/// How the query has the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// `x NOT IN (...)`
+    NotIn,
+    /// `NOT (x IN (...))`
+    NotOfIn,
+    /// `x = c1 OR x = c2 ...`, which is what a short `x IN (...)` is planned as
+    Equals,
 }
 
 /// The constants that are not NULL. Numbers are looked up by a key ([`Key`]) that is the same for equal values.
 #[derive(Debug)]
 enum Lookup {
-    /// a bit for each value from `min` on, and a last word without any for the values outside
-    Bits {
-        min: u64,
-        words: Vec<u64>,
-    },
-    Keys(Table<u64>),
+    Keys(KeyLookup),
     WideKeys(Table<u128>),
     Strings {
         /// a bit for each length of a constant, the last for all longer ones
@@ -43,16 +50,27 @@ enum Lookup {
     },
 }
 
+/// Keys of 64 bits.
+#[derive(Debug)]
+pub(super) enum KeyLookup {
+    /// a bit for each key from `min` on, and a last word without any for the keys outside
+    Bits {
+        min: u64,
+        words: Vec<u64>,
+    },
+    Table(Table<u64>),
+}
+
 /// A hash table of distinct keys with linear probing, at most half full.
 #[derive(Debug)]
-struct Table<K> {
+pub(super) struct Table<K> {
     /// at most half of them in use, and few for a short list, so that most rows end at a free slot at once
     slots: Vec<K>,
     /// what a free slot holds: a key that is not in the table
     empty: K,
 }
 
-trait TableKey: Copy + Eq + std::hash::Hash {
+pub(super) trait TableKey: Copy + Eq + std::hash::Hash {
     fn from_index(index: usize) -> Self;
     fn hash(self) -> u64;
 }
@@ -80,13 +98,19 @@ impl TableKey for u128 {
 
 impl<K: TableKey> Table<K> {
     const MIN_SLOTS: usize = 1024;
+    /// The slots for each key where they still fit [`Self::ROOMY_SLOTS`]: most rows then end at the first slot they
+    /// look at, which the processor predicts.
+    const ROOMY_SLOTS_PER_KEY: usize = 16;
+    /// 256 KiB of keys of 64 bits, which stay in the caches.
+    const ROOMY_SLOTS: usize = 1 << 15;
 
     fn new(keys: &HashSet<K>) -> Self {
         let empty = (0..=keys.len())
             .map(K::from_index)
             .find(|key| !keys.contains(key))
             .expect("one more candidate than keys");
-        let mut slots = vec![empty; (keys.len() * 2).max(Self::MIN_SLOTS).next_power_of_two()];
+        let roomy = (keys.len() * Self::ROOMY_SLOTS_PER_KEY).min(Self::ROOMY_SLOTS);
+        let mut slots = vec![empty; (keys.len() * 2).max(roomy).max(Self::MIN_SLOTS).next_power_of_two()];
         let mask = slots.len() - 1;
         for &key in keys {
             let mut at = key.hash() as usize & mask;
@@ -99,7 +123,7 @@ impl<K: TableKey> Table<K> {
     }
 
     #[inline]
-    fn contains(&self, key: K) -> bool {
+    pub(super) fn contains(&self, key: K) -> bool {
         let mask = self.slots.len() - 1;
         let mut at = key.hash() as usize & mask;
         loop {
@@ -216,7 +240,7 @@ impl Lookup {
         let physical = ty.physical_type();
         with_key_type!(
             physical,
-            T => return Some(Self::of_keys(&keys_of::<T>(constants))),
+            T => return Some(Lookup::Keys(KeyLookup::new(&keys_of::<T>(constants)))),
             {}
         );
         match physical {
@@ -233,14 +257,16 @@ impl Lookup {
             _ => None,
         }
     }
+}
 
-    fn of_keys(keys: &HashSet<u64>) -> Self {
+impl KeyLookup {
+    pub(super) fn new(keys: &HashSet<u64>) -> Self {
         // as signed numbers, where the keys of -1 and 0 are neighbours
         let min = keys.iter().map(|&key| key as i64).min().unwrap_or(0);
         let max = keys.iter().map(|&key| key as i64).max().unwrap_or(0);
         let span = max.wrapping_sub(min) as u64;
         if span >= MAX_BITS.max(keys.len() as u64 * 64) {
-            return Lookup::Keys(Table::new(keys));
+            return KeyLookup::Table(Table::new(keys));
         }
         let min = min as u64;
         let mut words = vec![0; (span / 64) as usize + 2];
@@ -248,7 +274,16 @@ impl Lookup {
             let at = key.wrapping_sub(min);
             words[(at / 64) as usize] |= 1 << (at % 64);
         }
-        Lookup::Bits { min, words }
+        KeyLookup::Bits { min, words }
+    }
+
+    /// Whether `key` is one of the keys. A loop over many keys tells the two kinds apart outside of it.
+    #[inline]
+    pub(super) fn contains(&self, key: u64) -> bool {
+        match self {
+            KeyLookup::Bits { min, words } => has_bit(*min, words, key),
+            KeyLookup::Table(table) => table.contains(key),
+        }
     }
 }
 
@@ -256,21 +291,33 @@ fn length_bit(string: &[u8]) -> u64 {
     1 << string.len().min(63)
 }
 
+/// Whether `key` is in the [`KeyLookup::Bits`] of `min` and `words`.
 #[inline]
-fn has_bit(min: u64, words: &[u64], key: u64) -> bool {
+pub(super) fn has_bit(min: u64, words: &[u64], key: u64) -> bool {
     let at = key.wrapping_sub(min);
     // the last word has no bits
     let word = words[((at / 64) as usize).min(words.len() - 1)];
     (word >> (at % 64)) & 1 == 1
 }
 
-/// `filter` with a lookup where it is a NOT IN of constants, whose types have one; as it is otherwise.
+/// `filter` of a scan with a lookup where it is a NOT IN of constants, whose types have one; as it is otherwise.
 pub(crate) fn with_lookup(filter: BoundExpr) -> BoundExpr {
-    let Some((child, list)) = NotInList::of(&filter) else {
+    let list = InList::of_not_in(&filter);
+    with_list(filter, list)
+}
+
+/// `filter` above a scan with a lookup where it is an OR of `x = constant`; as it is otherwise.
+pub(crate) fn equals_with_lookup(filter: BoundExpr) -> BoundExpr {
+    let list = InList::of_equals(&filter);
+    with_list(filter, list)
+}
+
+fn with_list(filter: BoundExpr, list: Option<(BoundExpr, InList)>) -> BoundExpr {
+    let Some((child, list)) = list else {
         return filter;
     };
     BoundExpr {
-        kind: BoundExprKind::NotInList {
+        kind: BoundExprKind::InList {
             child: Box::new(child),
             list: Arc::new(list),
         },
@@ -278,14 +325,14 @@ pub(crate) fn with_lookup(filter: BoundExpr) -> BoundExpr {
     }
 }
 
-impl NotInList {
+impl InList {
     /// The input and the list of `expr`, if it is `x NOT IN (...)` or `NOT (x IN (...))` of constants of its type.
-    fn of(expr: &BoundExpr) -> Option<(BoundExpr, Self)> {
-        let (operands, not_of_in) = match &expr.kind {
+    fn of_not_in(expr: &BoundExpr) -> Option<(BoundExpr, Self)> {
+        let (operands, form) = match &expr.kind {
             BoundExprKind::Operator {
                 op: BoundOperator::NotIn,
                 children,
-            } => (children, false),
+            } => (children, Form::NotIn),
             BoundExprKind::Operator {
                 op: BoundOperator::Not,
                 children,
@@ -293,19 +340,58 @@ impl NotInList {
                 BoundExprKind::Operator {
                     op: BoundOperator::In,
                     children,
-                } => (children, true),
+                } => (children, Form::NotOfIn),
                 _ => return None,
             },
             _ => return None,
         };
         let (input, values) = operands.split_first()?;
+        Some((input.clone(), Self::new(input, values.to_vec(), form)?))
+    }
+
+    /// The input and the list of `expr`, if it is an OR of `x = constant` with the same `x` and constants of its type.
+    fn of_equals(expr: &BoundExpr) -> Option<(BoundExpr, Self)> {
+        let BoundExprKind::Conjunction { and: false, children } = &expr.kind else {
+            return None;
+        };
+        let mut input: Option<(&BoundExpr, String)> = None;
+        let mut values = Vec::with_capacity(children.len());
+        for child in children {
+            let BoundExprKind::Comparison {
+                op: ComparisonOp::Equal,
+                left,
+                right,
+            } = &child.kind
+            else {
+                return None;
+            };
+            match &input {
+                None => input = Some((left, format!("{left:?}"))),
+                Some((first, text)) => {
+                    let same = match (&first.kind, &left.kind) {
+                        (BoundExprKind::Reference(first), BoundExprKind::Reference(other)) => first == other,
+                        _ => *text == format!("{left:?}"),
+                    };
+                    if !same {
+                        return None;
+                    }
+                }
+            }
+            values.push(right.as_ref().clone());
+        }
+        let (input, _) = input?;
+        Some((input.clone(), Self::new(input, values, Form::Equals)?))
+    }
+
+    /// The list of `values`, if they are constants of the type of `input`, which has a lookup.
+    fn new(input: &BoundExpr, values: Vec<BoundExpr>, form: Form) -> Option<Self> {
         if values.is_empty() || input.is_volatile() {
             return None;
         }
         let ty = &input.return_type;
         let mut has_null = false;
         let mut constants = Vec::with_capacity(values.len());
-        for value in values {
+        for value in &values {
             let BoundExprKind::Constant(constant) = &value.kind else {
                 return None;
             };
@@ -317,14 +403,14 @@ impl NotInList {
                 return None;
             }
         }
-        let list = Self {
+        let lookup = Lookup::new(ty, &constants)?;
+        Some(Self {
             ty: ty.clone(),
-            lookup: Lookup::new(ty, &constants)?,
-            values: values.to_vec(),
-            not_of_in,
+            lookup,
+            values,
+            form,
             has_null,
-        };
-        Some((input.clone(), list))
+        })
     }
 
     /// The filter as it was, on `child`.
@@ -333,11 +419,16 @@ impl NotInList {
         children.push(child.clone());
         children.extend_from_slice(&self.values);
         let operator = |op, children| BoundExpr::new(BoundExprKind::Operator { op, children }, LogicalType::BOOLEAN);
-        if self.not_of_in {
-            operator(BoundOperator::Not, vec![operator(BoundOperator::In, children)])
-        } else {
-            operator(BoundOperator::NotIn, children)
+        match self.form {
+            Form::NotIn => operator(BoundOperator::NotIn, children),
+            Form::NotOfIn => operator(BoundOperator::Not, vec![operator(BoundOperator::In, children)]),
+            Form::Equals => in_as_comparisons(false, &children),
         }
+    }
+
+    /// Whether the rows that pass are those whose value is not in the list.
+    pub(crate) fn is_negated(&self) -> bool {
+        self.form != Form::Equals
     }
 
     pub(crate) fn has_null(&self) -> bool {
@@ -353,56 +444,61 @@ impl NotInList {
         narrow
             && (min..=max).all(|value| match &self.lookup {
                 // the bounds are values of the type, which a key has the low 64 bits of
-                Lookup::Bits { min, words } => has_bit(*min, words, value as u64),
-                Lookup::Keys(table) => table.contains(value as u64),
+                Lookup::Keys(keys) => keys.contains(value as u64),
                 Lookup::WideKeys(table) => table.contains(value as u128),
                 Lookup::Strings { .. } => false,
             })
     }
 
-    /// The rows of `values[0..count]` that pass: none whose value is NULL, and none at all if the list has a NULL.
+    /// The rows of `values[0..count]` that pass: none whose value is NULL, and none at all of a NOT IN if the list has
+    /// a NULL.
     pub(crate) fn select(&self, values: &Vector, count: usize) -> (SelectionVector, usize) {
+        if !self.is_negated() {
+            return self.select_values::<true>(values, count);
+        }
         if self.has_null {
             return (SelectionVector::from_vec(Vec::new()), 0);
         }
-        self.select_absent(values, count)
+        self.select_values::<false>(values, count)
     }
 
-    /// The rows of `values[0..count]` whose value is neither NULL nor one of the constants.
-    fn select_absent(&self, values: &Vector, count: usize) -> (SelectionVector, usize) {
+    /// The rows of `values[0..count]` whose value is not NULL and is one of the constants (`FOUND`) or none of them.
+    fn select_values<const FOUND: bool>(&self, values: &Vector, count: usize) -> (SelectionVector, usize) {
         debug_assert_eq!(values.physical_type(), self.ty.physical_type());
         match &self.lookup {
-            Lookup::Bits { min, words } => with_key_type!(
+            Lookup::Keys(KeyLookup::Bits { min, words }) => with_key_type!(
                 values.physical_type(),
-                T => executor::select::<T>(values, count, |v| !has_bit(*min, words, v.key())),
+                T => executor::select::<T>(values, count, |v| has_bit(*min, words, v.key()) == FOUND),
                 unreachable!("a type with 64-bit keys")
             ),
-            Lookup::Keys(table) => with_key_type!(
+            Lookup::Keys(KeyLookup::Table(table)) => with_key_type!(
                 values.physical_type(),
-                T => executor::select::<T>(values, count, |v| !table.contains(v.key())),
+                T => executor::select::<T>(values, count, |v| table.contains(v.key()) == FOUND),
                 unreachable!("a type with 64-bit keys")
             ),
             Lookup::WideKeys(table) => match values.physical_type() {
-                PhysicalType::Int128 => executor::select::<i128>(values, count, |v| !table.contains(v.key())),
-                _ => executor::select::<u128>(values, count, |v| !table.contains(v.key())),
+                PhysicalType::Int128 => executor::select::<i128>(values, count, |v| table.contains(v.key()) == FOUND),
+                _ => executor::select::<u128>(values, count, |v| table.contains(v.key()) == FOUND),
             },
-            Lookup::Strings { lengths, strings } => {
-                select_strings(values, count, |s| lengths & length_bit(s) == 0 || !strings.contains(s))
-            }
+            Lookup::Strings { lengths, strings } => select_strings(values, count, |s| {
+                (lengths & length_bit(s) != 0 && strings.contains(s)) == FOUND
+            }),
         }
     }
 
     /// The filter as a BOOLEAN for each row: NULL for a NULL, and for a value that is not in a list with a NULL.
     pub(crate) fn execute(&self, values: &Vector, count: usize) -> Vector {
         let mut result = Vector::new(LogicalType::BOOLEAN, count.max(1));
-        let (absent, kept) = self.select_absent(values, count);
         let nulls = values.to_unified(count);
-        let absent = (0..kept).map(|at| absent.get(at));
         if self.has_null {
-            absent.for_each(|row| result.set_null(row, true));
-        } else {
+            // it may be equal to the NULL
+            let (absent, kept) = self.select_values::<false>(values, count);
+            (0..kept).for_each(|at| result.set_null(absent.get(at), true));
+        }
+        if !(self.has_null && self.is_negated()) {
+            let (rows, kept) = self.select(values, count);
             let passes = result.data_mut::<bool>();
-            absent.for_each(|row| passes[row] = true);
+            (0..kept).for_each(|at| passes[rows.get(at)] = true);
         }
         for row in 0..count {
             if !nulls.is_valid(row) {
