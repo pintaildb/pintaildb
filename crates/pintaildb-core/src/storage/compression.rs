@@ -3538,7 +3538,7 @@ fn align(position: usize, to: usize) -> usize {
 pub trait ValidityRows {
     fn rows(&self) -> usize;
     /// `rows` more, all valid or all not.
-    fn grow(&mut self, rows: usize, valid: bool);
+    fn grow(&mut self, rows: usize, valid: bool) -> Result<()>;
     /// `rows` more, as the bits from the first of `bytes` on.
     fn grow_by_bits(&mut self, bytes: &[u8], rows: usize) -> Result<()>;
     fn set(&mut self, row: usize, valid: bool);
@@ -3549,8 +3549,9 @@ impl ValidityRows for Vec<bool> {
     fn rows(&self) -> usize {
         self.len()
     }
-    fn grow(&mut self, rows: usize, valid: bool) {
+    fn grow(&mut self, rows: usize, valid: bool) -> Result<()> {
         self.resize(self.len() + rows, valid);
+        Ok(())
     }
     fn grow_by_bits(&mut self, bytes: &[u8], rows: usize) -> Result<()> {
         scan_validity(bytes, rows, self)
@@ -3571,9 +3572,12 @@ pub struct ValidityBits {
 }
 
 impl ValidityBits {
-    fn add_rows(&mut self, rows: usize) {
-        debug_assert!(self.rows.is_multiple_of(64), "rows are added at a word's start");
-        self.rows = self.words.len() * 64 + rows;
+    fn add_rows(&mut self, rows: usize) -> Result<()> {
+        if !self.rows.is_multiple_of(64) {
+            return Err(corrupted("Corrupted validity segment: it ends within a vector"));
+        }
+        self.rows += rows;
+        Ok(())
     }
 }
 
@@ -3581,13 +3585,14 @@ impl ValidityRows for ValidityBits {
     fn rows(&self) -> usize {
         self.rows
     }
-    fn grow(&mut self, rows: usize, valid: bool) {
-        self.add_rows(rows);
+    fn grow(&mut self, rows: usize, valid: bool) -> Result<()> {
+        self.add_rows(rows)?;
         self.words.resize(self.rows.div_ceil(64), if valid { -1 } else { 0 });
+        Ok(())
     }
     fn grow_by_bits(&mut self, bytes: &[u8], rows: usize) -> Result<()> {
         let words = validity_words(bytes, rows)?;
-        self.add_rows(rows);
+        self.add_rows(rows)?;
         let words = words.chunks_exact(8);
         self.words
             .extend(words.map(|word| i64::from_le_bytes(word.try_into().expect("8 bytes"))));
@@ -3661,7 +3666,7 @@ pub fn scan_roaring(segment: &[u8], count: usize, out: &mut impl ValidityRows) -
             fits(position, size_in_bytes)?;
             let values = compressed_positions(&body[position..], number * 2, compressed, 2)?;
             position += size_in_bytes;
-            out.grow(size, true);
+            out.grow(size, true)?;
             let mut previous_end = 0;
             for pair in values.chunks_exact(2) {
                 // compressed runs store their end, the others their length less one
@@ -3702,7 +3707,7 @@ pub fn scan_roaring(segment: &[u8], count: usize, out: &mut impl ValidityRows) -
         position += size_in_bytes;
         // inverted arrays list the NULLs, and the others the values
         let listed_valid = container_type & IS_INVERTED == 0;
-        out.grow(size, !listed_valid);
+        out.grow(size, !listed_valid)?;
         for &value in &values {
             if value >= size {
                 return Err(corrupted(
@@ -4328,6 +4333,8 @@ mod tests {
             let bit = |row: usize| bits.words[row / 64] >> (row % 64) & 1 != 0;
             assert!((0..rows).all(|row| bit(row) == valid[row]), "{name} as bits");
             assert_eq!((bits.rows(), bits.words.len()), (rows, rows.div_ceil(64)));
+            // the last segment ended within a word, where no other can go on
+            assert!(!rows.is_multiple_of(64) && bits.grow(1, true).is_err());
         }
     }
 

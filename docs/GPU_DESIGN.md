@@ -1490,3 +1490,14 @@ where main against itself is 0.5 % apart; with 8 threads 236 and 237 ms; the fir
 One scan is slower beyond the noise: `sum` and `count` of a column with scattered NULLs, 1 thread, 84.4 against 82.1 ms (2.8 %, 12 rounds). A profile
 has `scan_validity` level and the difference in `AggregateFunction::update_all`, whose code this branch doesn't change; probably the compiler
 placed it otherwise.
+
+### 12.30 What the GPU's memory counts as (2026-12-24)
+
+- **Against `memory_limit`:** the storage blocks (in the buffer pool, as for the CPU), the table of the groups, and what the CPU decodes for a batch,
+  on a GPU without the process's memory also the copies of blocks. If there is no room, a scan waits for its batches under way, then leaves the query
+  to the CPU.
+- **Not counted:** the buffers of tiles and constants, the partial sums, and up to 64 MB of free buffers that the scanner keeps between scans, for all
+  queries together. Before, it kept every buffer until the process ended: with 3 batches of 32 row groups under way, about 100 MB for each column
+  that the CPU decodes.
+- **Wrapped blocks (Metal):** the scanner's buffers over blocks that are gone are let go when a scan ends, and during a scan each time the number of
+  wrapped blocks has doubled. Whether such a buffer keeps the memory of a block that is evicted after the last scan is still to be measured.

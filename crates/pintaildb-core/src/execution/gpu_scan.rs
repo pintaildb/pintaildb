@@ -43,7 +43,7 @@ use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE, interrupt
 use pintaildb_gpu::device::Gpu;
 use pintaildb_gpu::query::{Op, Program};
 use pintaildb_gpu::scan::{self, DOUBLE_ROWS, Form, Largest, ScanQuery, Scramble, Shape, Size};
-use pintaildb_gpu::scanner::{Batch, FilledTable, GroupTable, Pending, Place};
+use pintaildb_gpu::scanner::{Batch, FilledTable, GroupTable, Pending, Place, Scanner};
 use pintaildb_parser::ast::ComparisonOp;
 
 use super::expression_executor::execute;
@@ -1404,7 +1404,8 @@ fn casts_fit(expr: &BoundExpr, statistics: Option<&[ColumnStatistics]>, min: i12
 }
 
 /// What the GPU does in place of `op`, if it is an aggregate it can run over a table, there is a GPU, and the `gpu`
-/// setting wants it to.
+/// setting wants it to. Not inlined: `create_physical` has a frame on the stack for each level of the plan.
+#[inline(never)]
 pub(super) fn plan(op: &LogicalOperator) -> Option<Box<GpuScanPlan>> {
     let auto = match temporary::current().gpu() {
         GpuMode::Off => return None,
@@ -2019,6 +2020,17 @@ enum Found {
     Values(Vec<i64>),
 }
 
+impl Found {
+    /// What a batch copies of it.
+    fn decoded_bytes(&self) -> usize {
+        let values = match self {
+            Self::Packed(column) => &column.made,
+            Self::Values(values) => values,
+        };
+        size_of_val(values.as_slice())
+    }
+}
+
 /// A column of a row group, as the batch has it.
 enum Placed {
     Packed {
@@ -2057,6 +2069,7 @@ const NOT_FOR_GPU: &str = "a string column without a small dictionary, a NULL th
 const NO_PLACE: &str = "rows in no group the GPU knows";
 const MOSTLY_GROUPS: &str = "nearly every row is a group of its own";
 const NO_MEMORY: &str = "no memory for the table of its groups";
+const NO_ROOM: &str = "no memory for the values the CPU decodes for it";
 const MANY_GROUPS: &str = "more groups than the GPU has sums for";
 
 impl Scan {
@@ -2394,12 +2407,21 @@ struct Progress {
     seconds: f64,
 }
 
-/// A batch the GPU has: how many values each key had, and its rows.
-type UnderWay<'a> = (Vec<u64>, usize, Pending<'a>);
+/// A batch the GPU has: how many values each key had, its rows, and what its copies hold of the query's memory.
+type UnderWay<'a> = (Vec<u64>, usize, Pending<'a>, Held);
+
+/// Has the scanner let go of what it keeps, however the scan ends.
+struct LetGo<'a>(&'a Scanner);
+
+impl Drop for LetGo<'_> {
+    fn drop(&mut self) {
+        self.0.let_go();
+    }
+}
 
 impl Progress {
     /// Waits for a batch and adds it up.
-    fn finish(&mut self, scan: &Scan, (dims, rows, pending): UnderWay<'_>) -> Scanned<()> {
+    fn finish(&mut self, scan: &Scan, (dims, rows, pending, _held): UnderWay<'_>) -> Scanned<()> {
         let (sums, seconds) = pending.wait().map_err(Stop::Gpu)?;
         self.seconds += seconds;
         match &mut self.table {
@@ -2427,7 +2449,8 @@ impl GpuScanPlan {
         let scan = &self.scan;
         let source = scan.table.source().ok_or(Stop::Unfit("the rows are in memory"))?;
         let scanner = self.gpu.scanner();
-        scanner.forget_dead_blocks();
+        // dropped after the batches under way, which give their buffers back to the scanner
+        let _let_go = LetGo(scanner);
         let mut entries = self.start.entries.clone();
         let mut shape = self.start.shape.clone();
         let mut progress = Progress::default();
@@ -2445,6 +2468,13 @@ impl GpuScanPlan {
             // where the values are is in the blocks, so finding it reads a little of each: on all threads, as it takes
             // the CPU longer than adding up takes the GPU
             let found = workers::parts(threads, groups.len(), |at| scan.find(&*source, groups[at]))?;
+            let mut held = temporary::current().held(MemoryTag::ColumnData);
+            let decoded: usize = found.iter().flatten().flatten().map(Found::decoded_bytes).sum();
+            while !held.try_grow(decoded) {
+                // the batches under way have some
+                let done = pending.pop_front().ok_or(Stop::Unfit(NO_ROOM))?;
+                progress.finish(scan, done)?;
+            }
             let mut batch = Batch::of(&scan.query);
             for (&group, found) in groups.iter().zip(found) {
                 let found = found.ok_or(Stop::Unfit(NOT_FOR_GPU))?;
@@ -2452,6 +2482,11 @@ impl GpuScanPlan {
             }
             if batch.vectors() == 0 {
                 continue;
+            }
+            // buffers are of whole powers of two, and a GPU without the process's memory has copies of the blocks too
+            while !held.try_grow(batch.copied_bytes().saturating_sub(held.bytes())) {
+                let done = pending.pop_front().ok_or(Stop::Unfit(NO_ROOM))?;
+                progress.finish(scan, done)?;
             }
             let rows: usize = groups.iter().map(|&group| source.group_rows(group)).sum();
             if progress.table.is_some() {
@@ -2501,7 +2536,7 @@ impl GpuScanPlan {
                 table.under_way += rows;
             }
             progress.batches += 1;
-            pending.push_back((shape.dims.clone(), rows, running));
+            pending.push_back((shape.dims.clone(), rows, running, held));
         }
         for done in pending {
             progress.finish(scan, done)?;

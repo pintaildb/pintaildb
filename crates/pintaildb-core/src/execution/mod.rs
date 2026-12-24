@@ -801,20 +801,15 @@ struct Build {
 }
 
 /// Plans `op` and, first, its children. This is the only frame on the stack for each level of the plan: what is done
-/// before and after the children is in [`prepare`] and [`physical_of`], which are not inlined, as their locals take
-/// kilobytes (a chain of 48 EXCEPTs is 237 levels, and the thread of a Rust client has 2 MiB).
+/// before and after the children is in [`prepare`], [`gpu_scan::plan`] and [`physical_of`], which are not inlined, as
+/// their locals take kilobytes (a chain of 48 EXCEPTs is 237 levels, and the thread of a Rust client has 2 MiB).
 pub(crate) fn create_physical(op: LogicalOperator) -> Box<dyn PhysicalOperator> {
     // an aggregate of a table the GPU can scan itself; what it is planned as without one is kept, for where it can't
-    if let Some(scan) = gpu_scan::plan(&op) {
-        return scan.over(create_physical_on_cpu(op));
-    }
-    create_physical_on_cpu(op)
-}
-
-fn create_physical_on_cpu(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
-    loop {
+    let on_gpu = gpu_scan::plan(&op);
+    let mut op = op;
+    let plan = loop {
         match prepare(op) {
-            Prepared::Planned(plan) => return plan,
+            Prepared::Planned(plan) => break plan,
             Prepared::Child(child) => op = *child,
             Prepared::Build(build) => {
                 let Build {
@@ -827,9 +822,13 @@ fn create_physical_on_cpu(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> 
                 } = *build;
                 let mut children: Vec<_> = children.into_iter().map(create_physical).collect();
                 tell_columns_read(&kind, &mut children);
-                return physical_of(kind, types, children, partitioned, child_cardinality, cte_fanout);
+                break physical_of(kind, types, children, partitioned, child_cardinality, cte_fanout);
             }
         }
+    };
+    match on_gpu {
+        Some(scan) => scan.over(plan),
+        None => plan,
     }
 }
 

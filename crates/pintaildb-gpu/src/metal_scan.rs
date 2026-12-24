@@ -21,6 +21,7 @@ use objc2_metal::{
 };
 
 use crate::PAGE;
+use crate::batch::keep_free;
 pub use crate::batch::{Batch, FilledTable, FilledView, GroupTable, Place};
 use crate::metal::{GpuBuffer, Result, Shared};
 use crate::query::Op;
@@ -30,6 +31,9 @@ const MAX_THREADGROUPS: usize = 1024;
 /// How much of a [`GroupTable`] rows may go to at random in one pass. On an M1 Pro, adding 60 million rows into 2 million groups
 /// took 46 ms for a table of 24 MB, 97 for 40 MB, and 478 for 72 MB; the last 120 in passes of 12 to 32 MB (§12.12).
 const PASS_BYTES: usize = 16 << 20;
+
+/// How many blocks are wrapped at least before a scan looks for those that are gone.
+const MIN_LOOK_AT: usize = 256;
 
 type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
@@ -52,6 +56,15 @@ struct Cache {
     pipelines: HashMap<String, Pipeline>,
     /// buffers of batches that are done, to fill again
     free: Vec<Shared>,
+    /// with so many blocks wrapped, those that are gone are looked for
+    look_at: usize,
+}
+
+impl Cache {
+    fn forget_dead_blocks(&mut self) {
+        self.blocks.retain(|_, w| w.block.strong_count() > 0);
+        self.look_at = (2 * self.blocks.len()).max(MIN_LOOK_AT);
+    }
 }
 
 pub struct Scanner {
@@ -65,6 +78,12 @@ pub struct Scanner {
 pub(crate) struct Held {
     buffers: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     values: Vec<Shared>,
+}
+
+impl Held {
+    pub(crate) fn copied_bytes(&self) -> usize {
+        self.values.iter().map(Shared::len).sum()
+    }
 }
 
 /// A batch the GPU has. Dropping it waits for the GPU.
@@ -164,7 +183,15 @@ impl Scanner {
 
     /// Lets go of the buffers of blocks that are gone.
     pub fn forget_dead_blocks(&self) {
-        self.cache().blocks.retain(|_, w| w.block.strong_count() > 0);
+        self.cache().forget_dead_blocks();
+    }
+
+    /// After a scan: lets go of the buffers of blocks that are gone, and of free buffers but for
+    /// [`KEPT_FREE_BYTES`](crate::batch::KEPT_FREE_BYTES).
+    pub fn let_go(&self) {
+        let mut cache = self.cache();
+        cache.forget_dead_blocks();
+        keep_free(&mut cache.free);
     }
 
     /// How many blocks are wrapped.
@@ -183,6 +210,10 @@ impl Scanner {
         let (buffer, address) = match known {
             Some(wrapped) => (wrapped.buffer.clone(), wrapped.address),
             None => {
+                if cache.blocks.len() >= cache.look_at {
+                    // a scan of more than fits in memory: blocks it read before may be gone
+                    cache.forget_dead_blocks();
+                }
                 let wrapped = self.wrap(block)?;
                 let found = (wrapped.buffer.clone(), wrapped.address);
                 cache.blocks.insert(start, wrapped);

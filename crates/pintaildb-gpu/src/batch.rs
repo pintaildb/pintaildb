@@ -13,6 +13,21 @@ use crate::vulkan::Shared;
 #[cfg(not(target_os = "macos"))]
 use crate::vulkan_scan::Held;
 
+/// What a scanner keeps between scans of the buffers that batches were in: enough for queries that decode little.
+pub const KEPT_FREE_BYTES: usize = 64 << 20;
+
+/// Lets go of the largest of `free` until no more than [`KEPT_FREE_BYTES`] are left.
+pub(crate) fn keep_free(free: &mut Vec<Shared>) {
+    free.sort_unstable_by_key(Shared::len);
+    let mut kept = 0;
+    let fit = free.iter().take_while(|buffer| {
+        kept += buffer.len();
+        kept <= KEPT_FREE_BYTES
+    });
+    let fit = fit.count();
+    free.truncate(fit);
+}
+
 pub type Result<T> = std::result::Result<T, String>;
 
 /// A place in memory that a batch's tiles point into: a storage block (`Scanner::block`) or values the
@@ -77,6 +92,12 @@ impl Batch {
         let &(column, half) = slot.ok_or_else(|| format!("a tile after {} of a vector", self.slots.len()))?;
         let rows = half.map_or(rows, |half| rows.saturating_sub(half * DOUBLE_ROWS).min(DOUBLE_ROWS));
         Ok((column, half, rows))
+    }
+
+    /// The memory of the copies it holds, of values the CPU decoded and, where the GPU cannot read them where they are,
+    /// of blocks.
+    pub fn copied_bytes(&self) -> usize {
+        self.held.copied_bytes()
     }
 
     /// How many vectors it has.

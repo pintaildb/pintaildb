@@ -69,7 +69,7 @@ pub(super) fn packed_validity(buffer: &BufferManager, column: &PersistentColumn)
     if !in_vectors(validity, STANDARD_VECTOR_SIZE) {
         let rows = validity.pointers.iter().map(|p| p.tuple_count).sum();
         let mut made = ValidityBits::default();
-        made.grow(rows, true);
+        made.grow(rows, true)?;
         for (row, _) in scan_validity_column(buffer, validity, rows)?
             .iter()
             .enumerate()

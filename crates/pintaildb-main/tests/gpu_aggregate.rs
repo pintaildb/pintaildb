@@ -1424,3 +1424,87 @@ fn gpu_reads_what_its_query_does_beside_others() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+/// Several connections have the GPU at once, as in a server or a notebook, while queries of one of them are interrupted
+/// at any moment: each result is the CPU's, and so it is after an interrupt. Then with little memory, which the values
+/// that the CPU decodes for the GPU count against.
+#[test]
+fn gpu_serves_several_connections() {
+    let path = std::env::temp_dir().join(format!("pintaildb-gpu-several-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let db = DatabaseInstance::open_file(&path, false).unwrap();
+    let mut context = ClientContext::new(db.clone());
+    for sql in [
+        "CREATE TABLE t AS SELECT (i % 7)::TINYINT AS k, CASE i % 5 WHEN 0 THEN 'A' ELSE 'R' END AS flag, \
+             ((i % 100000) / 100)::DECIMAL(15,2) AS price, ((hash(i) % 2001)::INTEGER - 1000) AS v, \
+             CASE WHEN hash(i) % 9 = 0 THEN NULL ELSE i % 13 END AS n, (i // 1000)::INTEGER AS run, \
+             (hash(i) % 1000000007 * 1000)::BIGINT AS wide \
+         FROM range(1200000) r(i)",
+        "CHECKPOINT",
+    ] {
+        context.query(sql).unwrap();
+    }
+    let queries = [
+        "SELECT flag, sum(price), sum(price * (1 - price)), sum(v), count(*) FROM t GROUP BY flag",
+        "SELECT k, sum(n), count(n), count(*) FROM t WHERE v > -900 GROUP BY k",
+        "SELECT sum(run), min(v), max(v), count(*) FROM t WHERE price BETWEEN 5.5 AND 700",
+        "SELECT run, sum(v), count(*) FROM t GROUP BY run",
+        // into a hash table: a small batch, then the rest
+        "SELECT wide, count(*) FROM t WHERE k < 2 GROUP BY wide",
+    ];
+    gpu(&mut context, "off");
+    let expected = queries.map(|sql| rows(&mut context, sql));
+    gpu(&mut context, "force");
+    if gpu_name().is_ok() {
+        for sql in queries {
+            let plan = explain(&mut context, sql);
+            assert!(plan.contains("Gpu Scan Aggregate"), "{sql}: {plan}");
+        }
+    }
+    std::thread::scope(|scope| {
+        for connection in 0..5 {
+            let (db, expected) = (db.clone(), &expected);
+            scope.spawn(move || {
+                let mut context = ClientContext::new(db);
+                gpu(&mut context, "force");
+                for round in 0..15 {
+                    let at = (connection + round) % queries.len();
+                    let sql = queries[at];
+                    assert_eq!(rows(&mut context, sql), expected[at], "connection {connection}: {sql}");
+                }
+            });
+        }
+        let (db, expected) = (db.clone(), &expected);
+        scope.spawn(move || {
+            let mut context = ClientContext::new(db);
+            gpu(&mut context, "force");
+            let handle = context.interrupt_handle();
+            let mut interrupted = 0;
+            for round in 0..40u32 {
+                let at = round as usize % queries.len();
+                let sql = queries[at];
+                let result = std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_micros(500) * round);
+                        handle.interrupt();
+                    });
+                    context.query(sql).map(|_| ())
+                });
+                if let Err(error) = result {
+                    assert!(error.to_string().contains("Interrupted!"), "{sql}: {error}");
+                    interrupted += 1;
+                }
+                // it may have come after the query's end
+                handle.clear();
+                assert_eq!(rows(&mut context, sql), expected[at], "after an interrupt: {sql}");
+            }
+            assert!(interrupted > 0, "no query was interrupted");
+        });
+    });
+    context.query("SET memory_limit = '40MB'").unwrap();
+    for (sql, expected) in queries.iter().zip(&expected).take(3) {
+        assert_eq!(&rows(&mut context, sql), expected, "with little memory: {sql}");
+    }
+    drop((context, db));
+    let _ = std::fs::remove_file(&path);
+}

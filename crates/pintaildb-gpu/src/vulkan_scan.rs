@@ -18,6 +18,7 @@ use std::time::Instant;
 use ash::vk;
 use pintaildb_common::alloc::regions;
 
+use crate::batch::keep_free;
 pub use crate::batch::{Batch, FilledTable, FilledView, GroupTable, Place};
 use crate::scan::{COUNTS, MAX_SLOTS, ScanQuery, Shape, Tile};
 use crate::scan_wgsl;
@@ -42,6 +43,12 @@ pub(crate) struct Held {
     regions: HashMap<usize, (u64, Arc<Buffer>)>,
     /// memory that copies are in, its number and how much of it is taken
     copies: Vec<(Shared, u64, usize)>,
+}
+
+impl Held {
+    pub(crate) fn copied_bytes(&self) -> usize {
+        self.copies.iter().map(|(buffer, ..)| buffer.len()).sum()
+    }
 }
 
 /// What one submission needs, to be used again once the GPU is done with it.
@@ -240,8 +247,11 @@ impl Scanner {
         scan_wgsl::workgroup_bytes(query, shape) <= self.inner.info.max_shared_memory as usize
     }
 
-    /// Regions are kept, and no other buffer outlives its batch: there is nothing to let go of.
-    pub fn forget_dead_blocks(&self) {}
+    /// After a scan: lets go of free buffers but for [`KEPT_FREE_BYTES`](crate::batch::KEPT_FREE_BYTES). Regions are
+    /// kept: they are the process's until it ends.
+    pub fn let_go(&self) {
+        keep_free(&mut self.cache().free);
+    }
 
     /// How many regions of storage blocks the GPU reads where they are.
     pub fn imported_regions(&self) -> usize {
