@@ -15,6 +15,7 @@
 //! so do the rows of one partition that there is no room for.
 //! Rows that arrive in their order are not sorted ([`in_order`]). The rows leave in the same order as on one thread.
 
+mod blocks;
 mod columns;
 mod distinct;
 mod external;
@@ -37,7 +38,7 @@ use columns::{joined, reordered};
 use frame_index::{morsels, written};
 use parking_lot::Mutex;
 use pintaildb_common::memory_tag::MemoryTag;
-use pintaildb_common::sort_key::{OrderModifiers, SortKeys, create_sort_keys};
+use pintaildb_common::sort_key::{OrderModifiers, SortKeys};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, UnifiedFormat, Vector};
@@ -1578,9 +1579,15 @@ enum Boundary {
     Offsets(Vec<Option<i64>>),
     /// Those where each row has the same.
     Offset(Option<i64>),
-    /// The sort keys of the values `RANGE` searches for; `None` where they are NULL.
-    RangeKeys(Vec<Option<Vec<u8>>>),
+    /// The sort keys of the values `RANGE` searches for, by row wherever it is ([`is_null_key`] tells those of NULLs).
+    RangeKeys(Arc<SortKeys>),
     Fixed,
+}
+
+/// Whether a sort key of one number, date, time or interval is that of NULL: these have a byte for whether they are, and
+/// others for the value.
+fn is_null_key(key: &[u8]) -> bool {
+    key.len() == 1
 }
 
 impl Boundary {
@@ -1633,8 +1640,6 @@ struct Inputs {
     arg_keys: Option<SortKeys>,
     start: Boundary,
     end: Boundary,
-    /// with RANGE: whether the order is NULL
-    null_order: Vec<bool>,
 }
 
 impl Inputs {
@@ -1709,26 +1714,11 @@ impl Inputs {
             }
             // evaluated once: the offset may have effects, as `nextval` does
             let modifiers = window.orders[0].1;
-            let keys = per_chunk(chunks, threads, |chunk| {
-                let column = execute(expr, chunk)?;
-                let keys = create_sort_keys(&[(&column, modifiers)], chunk.len())?;
-                let keys = keys.into_iter().enumerate();
-                Ok(keys
-                    .map(|(row, key)| column.is_valid(row).then_some(key))
-                    .collect::<Vec<Option<Vec<u8>>>>())
-            })?;
-            Ok(Boundary::RangeKeys(keys.into_iter().flatten().collect()))
+            let keys = order_keys(&[(expr, modifiers)], chunks, count, threads)?.keys;
+            Ok(Boundary::RangeKeys(Arc::new(keys)))
         };
         let start = boundary(&window.start_expr, window.start)?;
         let end = boundary(&window.end_expr, window.end)?;
-        let null_order = if is_range(window.start) || is_range(window.end) {
-            evaluate(&window.orders[0].0, chunks, threads)?
-                .iter()
-                .map(Value::is_null)
-                .collect()
-        } else {
-            Vec::new()
-        };
         Ok(Self {
             children,
             input,
@@ -1736,7 +1726,6 @@ impl Inputs {
             arg_keys,
             start,
             end,
-            null_order,
         })
     }
 }
@@ -1788,12 +1777,12 @@ struct Evaluation<'a> {
     arg_keys: Option<Vec<Vec<u8>>>,
     start: Boundary,
     end: Boundary,
-    /// by position, with RANGE: whether the order is NULL
-    null_order: Vec<bool>,
     /// how many threads work on the part
     threads: usize,
     /// how many may where its frames are wide, though its rows are few
     allowed: usize,
+    /// how many rows of the partition come before the part, where it has but some of them ([`blocks`])
+    before: u64,
 }
 
 impl<'a> Evaluation<'a> {
@@ -1829,14 +1818,9 @@ impl<'a> Evaluation<'a> {
                     Ok(())
                 })?),
                 Boundary::Offset(offset) => Boundary::Offset(*offset),
-                Boundary::RangeKeys(keys) => Boundary::RangeKeys(rows.iter().map(|r| keys[*r].clone()).collect()),
+                Boundary::RangeKeys(keys) => Boundary::RangeKeys(keys.clone()),
                 Boundary::Fixed => Boundary::Fixed,
             })
-        };
-        let null_order = if inputs.null_order.is_empty() {
-            Vec::new()
-        } else {
-            rows.iter().map(|r| inputs.null_order[*r]).collect()
         };
         Ok(Self {
             window,
@@ -1852,9 +1836,9 @@ impl<'a> Evaluation<'a> {
             arg_keys: (inputs.arg_keys.as_ref()).map(|keys| rows.iter().map(|r| keys[*r].to_vec()).collect()),
             start: boundary(&inputs.start)?,
             end: boundary(&inputs.end)?,
-            null_order,
             threads,
             allowed: threads,
+            before: 0,
         })
     }
 
@@ -1917,7 +1901,6 @@ impl<'a> Evaluation<'a> {
     }
 
     fn run(&self, naive: bool) -> Result<Pieces> {
-        let count = self.rows.len();
         if is_running_extreme(self.window) {
             return match self.window.return_type.physical_type() {
                 PhysicalType::Int8 => self.running_extreme::<i8>(),
@@ -1943,6 +1926,12 @@ impl<'a> Evaluation<'a> {
                 | WindowFunction::CumeDist
         ) || self.arg_keys.is_some()
             || !matches!((&self.start, &self.end), (Boundary::Fixed, Boundary::Fixed));
+        let frames = if framed { self.all_frames(0)? } else { Vec::new() };
+        self.run_over(&frames, framed, naive)
+    }
+
+    /// The frames of the positions from `from` on; those of the others are empty.
+    fn all_frames(&self, from: usize) -> Result<Vec<(usize, usize)>> {
         // what GROUPS counts, by partition
         let by_groups = |boundary: WindowBoundary| {
             matches!(
@@ -1950,30 +1939,35 @@ impl<'a> Evaluation<'a> {
                 WindowBoundary::ExprPrecedingGroups | WindowBoundary::ExprFollowingGroups
             )
         };
-        let groups_of = |begin: usize, end: usize| self.peer_groups(begin, end);
-        let mut frames = Vec::new();
-        if framed {
-            let groups: Vec<Vec<(usize, usize)>> = if by_groups(self.window.start) || by_groups(self.window.end) {
-                self.partitions
-                    .iter()
-                    .map(|&(begin, end)| groups_of(begin, end))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            frames = written(count, self.threads, |range, frames: &mut [(usize, usize)]| {
-                let first = self.partitions.partition_point(|partition| partition.1 <= range.start);
-                let start = range.start;
-                for (at, (begin, end, positions)) in self.partitions_in(range).enumerate() {
-                    let groups = groups.get(first + at).map_or(&[][..], Vec::as_slice);
-                    let frames = &mut frames[positions.start - start..positions.end - start];
-                    self.frames(begin, end, groups, positions, frames)?;
-                }
-                Ok(())
-            })?;
-            if !naive && let Some(result) = self.indexed(&frames)? {
-                return Ok(result);
+        let groups: Vec<Vec<(usize, usize)>> = if by_groups(self.window.start) || by_groups(self.window.end) {
+            self.partitions
+                .iter()
+                .map(|&(begin, end)| self.peer_groups(begin, end))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        written(self.rows.len(), self.threads, |range, frames: &mut [(usize, usize)]| {
+            let first = self.partitions.partition_point(|partition| partition.1 <= range.start);
+            let start = range.start;
+            for (at, (begin, end, positions)) in self.partitions_in(range).enumerate() {
+                let positions = positions.start.max(from).min(positions.end)..positions.end;
+                let groups = groups.get(first + at).map_or(&[][..], Vec::as_slice);
+                let frames = &mut frames[positions.start - start..positions.end - start];
+                self.frames(begin, end, groups, positions, frames)?;
             }
+            Ok(())
+        })
+    }
+
+    /// The results for all positions, whose `frames` are given if the window is `framed`.
+    fn run_over(&self, frames: &[(usize, usize)], framed: bool, naive: bool) -> Result<Pieces> {
+        let count = self.rows.len();
+        if framed
+            && !naive
+            && let Some(result) = self.indexed(frames)?
+        {
+            return Ok(result);
         }
         if !framed
             && matches!(
@@ -2003,7 +1997,7 @@ impl<'a> Evaluation<'a> {
                 // once, before the threads need them
                 self.input_keys()?;
             }
-            return self.per_work(rows_of(&frames), |range| {
+            return self.per_work(rows_of(frames), |range| {
                 let count = range.len();
                 let mut result = Results::new(self.window, count);
                 for (begin, end, positions) in self.partitions_in(range) {
@@ -2018,7 +2012,8 @@ impl<'a> Evaluation<'a> {
         for &(begin, end) in self.partitions {
             check_at(begin)?;
             let frames = if framed { &frames[begin..end] } else { &[] };
-            self.run_partition(begin, end, begin..end, &groups_of(begin, end), frames, &mut result)?;
+            let groups = self.peer_groups(begin, end);
+            self.run_partition(begin, end, begin..end, &groups, frames, &mut result)?;
         }
         result.flush(self.window)?;
         Ok(vec![(result.column, count)])
@@ -2160,12 +2155,14 @@ impl<'a> Evaluation<'a> {
     ) -> Result<()> {
         let window = self.window;
         // RANGE only looks at the rows with an order
-        let (valid_begin, valid_end) = if self.null_order.is_empty() {
-            (begin, end)
-        } else {
-            let first = (begin..end).find(|p| !self.null_order[*p]).unwrap_or(end);
-            let last = (begin..end).rfind(|p| !self.null_order[*p]).map_or(first, |p| p + 1);
+        let is_null = |position: &usize| is_null_key(&self.order_keys[self.rows[*position]]);
+        let searches = |boundary: &Boundary| matches!(boundary, Boundary::RangeKeys(_));
+        let (valid_begin, valid_end) = if searches(&self.start) || searches(&self.end) {
+            let first = (begin..end).find(|p| !is_null(p)).unwrap_or(end);
+            let last = (begin..end).rfind(|p| !is_null(p)).map_or(first, |p| p + 1);
             (first, last)
+        } else {
+            (begin, end)
         };
         let keys = self.order_keys;
         let mut group = groups.partition_point(|group| group.1 <= positions.start);
@@ -2197,14 +2194,14 @@ impl<'a> Evaluation<'a> {
                 }
                 Ok(Some(offset as usize))
             };
-            let search = |key: &Vec<u8>, after_equals: bool| -> usize {
+            let search = |key: &[u8], after_equals: bool| -> usize {
                 let rows = &self.rows[valid_begin..valid_end];
                 valid_begin
                     + rows.partition_point(|&row| {
                         if after_equals {
-                            &keys[row] <= key.as_slice()
+                            &keys[row] <= key
                         } else {
-                            &keys[row] < key.as_slice()
+                            &keys[row] < key
                         }
                     })
             };
@@ -2270,21 +2267,23 @@ impl<'a> Evaluation<'a> {
     }
 
     /// What a RANGE boundary searches for at `position`, `FindOrderedRangeBound`.
-    fn range_key<'b>(&self, boundary: &'b Boundary, position: usize, preceding: bool) -> Result<Option<&'b Vec<u8>>> {
+    fn range_key<'b>(&self, boundary: &'b Boundary, position: usize, preceding: bool) -> Result<Option<&'b [u8]>> {
         let Boundary::RangeKeys(values) = boundary else {
             unreachable!("the binder gives this boundary an expression");
         };
-        let key = values[position].as_ref();
-        if let Some(key) = key {
-            let own = &self.order_keys[self.rows[position]];
-            if preceding && key.as_slice() > own {
-                return Err(out_of_range("Invalid RANGE PRECEDING value"));
-            }
-            if !preceding && key.as_slice() < own {
-                return Err(out_of_range("Invalid RANGE FOLLOWING value"));
-            }
+        let row = self.rows[position];
+        let key = &values[row];
+        if is_null_key(key) {
+            return Ok(None);
         }
-        Ok(key)
+        let own = &self.order_keys[row];
+        if preceding && key > own {
+            return Err(out_of_range("Invalid RANGE PRECEDING value"));
+        }
+        if !preceding && key < own {
+            return Err(out_of_range("Invalid RANGE FOLLOWING value"));
+        }
+        Ok(Some(key))
     }
 
     /// The parts of a frame that EXCLUDE leaves, `WindowAggregator::EvaluateSubFrames`: none of them empty, and three

@@ -484,7 +484,7 @@ Operators that spill no longer stop at 2 GiB, so a query that failed there now r
 `test/sql/optimizer/plan/test_filter_pushdown_large.test` builds a hash table of a 100 million row cross product that
 way, and passes in about 7 minutes, past the runner's timeout: building one large table is slow (Phase 13).
 
-Windows with PARTITION BY spill by a hash of their partition (`execution/row_spill.rs`). Those without it hand their rows to the external sort and are worked out as the rows come back in order (`execution/window/external.rs`): ranks, `ntile`, `lag`, `lead`, and counts, sums, averages, `min`, `max`, `first_value` and the like over frames that start with the first row. Not ported: spilling other windows without it, nested loop joins and the other blocking operators, which keep the 2 GiB cap, and the `outofcore` tests, which need TPC-H's `dbgen`.
+Windows with PARTITION BY spill by a hash of their partition (`execution/row_spill.rs`). Those without it hand their rows to the external sort and are worked out as the rows come back in order (`execution/window/external.rs`): ranks, `ntile`, `lag`, `lead`, and counts, sums, averages, `min`, `max`, `first_value` and the like over frames that start with the first row. Frames that move with the row are worked out for a block of rows after another, with the rows around it that they have (`execution/window/blocks.rs`), by the code for rows in memory. Not ported: spilling other windows without it (frames up to the last row, `median` or DISTINCT over all rows so far), nested loop joins and the other blocking operators, which keep the 2 GiB cap, and the `outofcore` tests, which need TPC-H's `dbgen`.
 
 ## Phase 9
 

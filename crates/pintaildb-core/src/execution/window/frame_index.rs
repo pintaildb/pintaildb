@@ -58,7 +58,7 @@ pub(super) fn written<T: Copy + Default + Send>(
 }
 
 /// `WindowSegmentTree::TREE_FANOUT`
-const FANOUT: usize = 16;
+pub const FANOUT: usize = 16;
 
 /// The positions that count: those FILTER lets in, and where NULLs are left out, those with a value.
 pub struct Usable {
@@ -186,6 +186,8 @@ impl PrefixSums {
 pub trait Fold: Sync {
     /// Whether a state for each row is little to keep.
     const SMALL: bool = true;
+    /// Whether the last digits of a state depend on how the rows are put together.
+    const ROUNDS: bool = false;
     type State: Copy + Send + Sync;
     fn empty(&self) -> Self::State;
     /// Adds the row at `position`, if it counts.
@@ -307,8 +309,94 @@ impl<F: Fold> SegmentTree<F> {
         state
     }
 
+    /// By how many rows a tree may start later, if at a multiple of it, for frames of up to `width` rows to be put together
+    /// alike: no larger node fits in them.
+    pub fn alignment(width: usize) -> usize {
+        match width {
+            0 => 1,
+            width => FANOUT.pow(width.ilog(FANOUT)),
+        }
+    }
+
     pub fn fold(&self) -> &F {
         &self.fold
+    }
+}
+
+/// The folds of the first rows, one row more each time, as [`SegmentTree::evaluate`] puts them together, without a tree.
+pub struct FirstRows<'a, F: Fold> {
+    fold: &'a F,
+    rows: usize,
+    state: F::State,
+    /// the fold of the whole nodes, before the rows after them
+    whole: F::State,
+    /// of the rows after them
+    node: F::State,
+    /// by level, the last nodes that are in none above
+    nodes: Vec<Vec<F::State>>,
+}
+
+impl<'a, F: Fold> FirstRows<'a, F> {
+    pub fn new(fold: &'a F) -> Self {
+        Self {
+            fold,
+            rows: 0,
+            state: fold.empty(),
+            whole: fold.empty(),
+            node: fold.empty(),
+            nodes: Vec::new(),
+        }
+    }
+
+    /// How many there are.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn state(&self) -> F::State {
+        self.state
+    }
+
+    #[inline]
+    pub fn add(&mut self) {
+        self.fold.add(&mut self.state, self.rows);
+        self.fold.add(&mut self.node, self.rows);
+        self.rows += 1;
+        if self.rows.is_multiple_of(FANOUT) {
+            self.end_node();
+        }
+    }
+
+    fn end_node(&mut self) {
+        let mut node = std::mem::replace(&mut self.node, self.fold.empty());
+        let together = |state: &mut F::State, nodes: &[F::State]| {
+            nodes.iter().for_each(|node| self.fold.combine(state, node));
+        };
+        let mut level = 0;
+        loop {
+            if self.nodes.len() == level {
+                self.nodes.push(Vec::with_capacity(FANOUT));
+            }
+            let nodes = &mut self.nodes[level];
+            nodes.push(node);
+            if nodes.len() < FANOUT {
+                break;
+            }
+            node = self.fold.empty();
+            together(&mut node, nodes);
+            nodes.clear();
+            level += 1;
+        }
+        if level == 0 {
+            self.fold.combine(&mut self.whole, &node);
+        } else {
+            // the nodes of the highest level come first
+            self.whole = self.fold.empty();
+            for nodes in self.nodes.iter().rev() {
+                together(&mut self.whole, nodes);
+            }
+        }
+        self.state = self.whole;
     }
 }
 
@@ -573,6 +661,75 @@ mod tests {
                 assert_eq!(trace.evaluate(None, frame), (frame.0, frame.1, true));
                 let sum: usize = (frame.0..frame.1).map(|p| p * p).sum();
                 assert_eq!(sums.evaluate(Some(3), frame), sum + 9);
+            }
+        }
+    }
+
+    /// What it folds together, in order and with how: the states themselves.
+    struct Steps;
+
+    impl Fold for Steps {
+        type State = u64;
+        fn empty(&self) -> u64 {
+            0
+        }
+        fn add(&self, state: &mut u64, position: usize) {
+            self.combine(state, &murmur(position as u64 + 1));
+        }
+        fn combine(&self, state: &mut u64, other: &u64) {
+            *state = murmur(state.wrapping_mul(31).wrapping_add(*other));
+        }
+    }
+
+    fn murmur(value: u64) -> u64 {
+        pintaildb_common::hash::murmur64(value)
+    }
+
+    /// Of the rows from `from` on.
+    struct Later(usize);
+
+    impl Fold for Later {
+        type State = u64;
+        fn empty(&self) -> u64 {
+            0
+        }
+        fn add(&self, state: &mut u64, position: usize) {
+            Steps.add(state, self.0 + position);
+        }
+        fn combine(&self, state: &mut u64, other: &u64) {
+            Steps.combine(state, other);
+        }
+    }
+
+    #[test]
+    fn the_first_rows_fold_as_in_a_tree() {
+        let count = 70_000;
+        let whole = SegmentTree::new(Steps, count, 1).unwrap();
+        let mut first = FirstRows::new(&Steps);
+        for rows in 1..=count {
+            first.add();
+            assert_eq!(first.rows(), rows);
+            assert_eq!(first.state(), whole.evaluate(None, (0, rows)), "{rows} rows");
+        }
+    }
+
+    #[test]
+    fn a_tree_that_starts_later_folds_alike() {
+        let mut next = random(4);
+        let count = 9000;
+        let whole = SegmentTree::new(Steps, count, 1).unwrap();
+        for width in [1, 15, 16, 17, 255, 256, 257, 300, 4096, 5000] {
+            let alignment = SegmentTree::<Steps>::alignment(width);
+            assert!(alignment <= width);
+            for _ in 0..20 {
+                let from = next((count - width) / alignment + 1) * alignment;
+                let later = SegmentTree::new(Later(from), count - from, 1).unwrap();
+                for _ in 0..50 {
+                    let begin = from + next(count - from);
+                    let end = (begin + 1 + next(width)).min(count);
+                    let frame = (begin - from, end - from);
+                    assert_eq!(later.evaluate(None, frame), whole.evaluate(None, (begin, end)));
+                }
             }
         }
     }
