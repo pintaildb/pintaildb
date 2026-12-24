@@ -11,7 +11,8 @@ use pintaildb_common::sort_key::{OrderModifiers, SortKeys, SortedRows};
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::vector::{ChunkRows, DataChunk, Vector};
 use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// How many files the rows go to: the most, and the fewest, with a small limit and when spilling is forced, as tests do
 /// with few rows.
@@ -44,6 +45,17 @@ pub struct RowSpill {
 struct PartSize {
     rows: AtomicUsize,
     bytes: AtomicUsize,
+    /// the hash of a partition in it, and whether there is another
+    partition: OnceLock<u64>,
+    several: AtomicBool,
+}
+
+impl PartSize {
+    fn add_partition(&self, hash: u64) {
+        if *self.partition.get_or_init(|| hash) != hash {
+            self.several.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl RowSpill {
@@ -127,7 +139,10 @@ impl RowSpill {
             let mut keys = SortKeys::default();
             keys.append(&columns, chunk.len())?;
             for row in 0..chunk.len() {
-                parts[self.part_of(&keys[row])].push(ChunkRows::id(at, row));
+                let hash = hash_bytes(&keys[row]);
+                let part = self.part_of(hash);
+                parts[part].push(ChunkRows::id(at, row));
+                self.sizes[part].add_partition(hash);
             }
         }
         let rows = ChunkRows::new(chunks, &self.types, false);
@@ -146,9 +161,9 @@ impl RowSpill {
         Ok(())
     }
 
-    /// The file of a partition with `key`: other bits of its hash at each level.
-    fn part_of(&self, key: &[u8]) -> usize {
-        let mixed = murmur64(hash_bytes(key) ^ u64::from(self.level + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    /// The file of a partition whose key has `hash`: other bits of it at each level.
+    fn part_of(&self, hash: u64) -> usize {
+        let mixed = murmur64(hash ^ u64::from(self.level + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         (mixed >> 32) as usize % self.sizes.len()
     }
 
@@ -162,6 +177,7 @@ impl RowSpill {
                 rows,
                 bytes: size.bytes.into_inner() + rows / 8,
                 level: self.level,
+                several: size.several.into_inner(),
             })
         });
         Ok(parts.collect())
@@ -175,6 +191,8 @@ pub struct SpilledRows {
     rows: usize,
     bytes: usize,
     level: u32,
+    /// whether they are of more than one partition
+    several: bool,
 }
 
 impl SpilledRows {
@@ -189,7 +207,7 @@ impl SpilledRows {
 
     /// Whether [`Self::split`] may make smaller files of it.
     pub fn can_split(&self) -> bool {
-        self.level < MAX_LEVEL
+        self.several && self.level < MAX_LEVEL
     }
 
     /// The rows by other bits of the hash of their partition, in more files. If most of them stay together, they are

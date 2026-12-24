@@ -409,9 +409,9 @@ impl PhysicalWindow {
         })
     }
 
-    /// What the rows of `file` take in memory with the work on them.
+    /// What the rows of `file` take in memory with the work on them, and with their places as they are read.
     fn needed(&self, file: &SpilledRows) -> usize {
-        2 * file.bytes() + file.len() * work_bytes(&self.windows)
+        2 * file.bytes() + file.len() * (work_bytes(&self.windows) + size_of::<u128>())
     }
 
     /// Splits files that need more than a thread's share, where that helps, and says which are worked on at once.
