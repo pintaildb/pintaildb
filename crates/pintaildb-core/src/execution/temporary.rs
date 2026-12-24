@@ -45,6 +45,113 @@ use crate::storage::temporary_memory_manager::MAXIMUM_MEMORY_LIMIT_RATIO;
 /// number goes on across them, or one would write over another's file.
 static NEXT_SPILL_FILE: AtomicUsize = AtomicUsize::new(0);
 
+/// Whose a spill file is, as its name says it: `pintail_temp_storage_<pid>_<place>_<run>_<n>.tmp`. Processes in
+/// containers or on several machines may share a directory, where an id alone can be that of two of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpillOwner {
+    pid: u32,
+    /// where `pid` is the id of one process ([`process_ids_place`]); 0 if that is not known
+    place: u64,
+    /// a random number of this copy of the engine: a process may have several, and another had its id before
+    run: u64,
+}
+
+impl SpillOwner {
+    /// This process.
+    fn own() -> Self {
+        static OWN: std::sync::OnceLock<SpillOwner> = std::sync::OnceLock::new();
+        *OWN.get_or_init(|| {
+            // the keys of a new hasher are random, from the system
+            let run = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), std::process::id());
+            Self {
+                pid: std::process::id(),
+                place: process_ids_place().unwrap_or(0),
+                run,
+            }
+        })
+    }
+
+    fn file_name(&self, number: usize) -> String {
+        let Self { pid, place, run } = self;
+        let prefix = pintaildb_common::SPILL_FILE_PREFIX;
+        format!("{prefix}{pid}_{place:016x}_{run:016x}_{number}.tmp")
+    }
+
+    /// The owner that `name` says, if it is the name of a spill file.
+    fn of_file(name: &str) -> Option<Self> {
+        let rest = name.strip_prefix(pintaildb_common::SPILL_FILE_PREFIX)?;
+        let parts: Vec<&str> = rest.strip_suffix(".tmp")?.split('_').collect();
+        let [pid, place, run, number] = parts[..] else {
+            return None;
+        };
+        let owner = Self {
+            pid: pid.parse().ok()?,
+            place: u64::from_str_radix(place, 16).ok()?,
+            run: u64::from_str_radix(run, 16).ok()?,
+        };
+        // only a name as this gives it
+        (owner.file_name(number.parse().ok()?) == name).then_some(owner)
+    }
+
+    /// Whether this owner surely has ended. An id says nothing about a process of another container or machine. And one
+    /// with this process's id may be another copy of the engine in it, as a library beside this one.
+    fn ended(&self) -> bool {
+        let own = Self::own();
+        if self.place == 0 || self.place != own.place {
+            return false;
+        }
+        self.pid != own.pid && !process_alive(self.pid)
+    }
+}
+
+/// A number for where the ids of processes are those this process sees; None where that cannot be told.
+///
+/// On Linux, this start of the system (its boot id) and the namespace of the ids, which a container has of its own. The
+/// namespace alone has the same number on all machines, and the machine's id or name can be that of another made from
+/// the same image. So what a power cut left is not found after it: better than to delete what another machine uses.
+#[cfg(target_os = "linux")]
+fn process_ids_place() -> Option<u64> {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let boot = Some(boot.trim()).filter(|boot| !boot.is_empty())?;
+    let namespace = std::fs::read_link("/proc/self/ns/pid").ok()?;
+    Some(place_number(&[boot, namespace.to_str()?]))
+}
+
+/// Elsewhere, the name of the machine: two with the same name that share a directory are not told apart.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_ids_place() -> Option<u64> {
+    let system = rustix::system::uname();
+    let name = system.nodename().to_str().ok().filter(|name| !name.is_empty())?;
+    Some(place_number(&[name]))
+}
+
+#[cfg(not(unix))]
+fn process_ids_place() -> Option<u64> {
+    None
+}
+
+/// The same number for the same `parts` in every process and version (FNV-1a), never 0.
+#[cfg(unix)]
+fn place_number(parts: &[&str]) -> u64 {
+    let bytes = parts.iter().flat_map(|part| part.bytes().chain([0]));
+    let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    hash.max(1)
+}
+
+/// A new spill file of this process in `directory`: never one that is there already.
+fn create_spill_file(directory: &Path) -> (PathBuf, std::io::Result<File>) {
+    loop {
+        let number = NEXT_SPILL_FILE.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(SpillOwner::own().file_name(number));
+        match File::create_new(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            created => return (path, created),
+        }
+    }
+}
+
 /// How many spill files of the process have their writer open ([`SpillWriter`]).
 static OPEN_SPILL_WRITERS: AtomicUsize = AtomicUsize::new(0);
 
@@ -376,25 +483,23 @@ impl QueryMemory {
                 *made = true;
             }
         }
-        let name = format!(
-            "{}{}_{}.tmp",
-            pintaildb_common::SPILL_FILE_PREFIX,
-            std::process::id(),
-            NEXT_SPILL_FILE.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = directory.join(name);
+        let (mut path, mut created) = create_spill_file(directory);
         // another query that made the directory may have removed it, empty, since: once more, with it made again
-        let file = File::create(&path)
-            .or_else(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => std::fs::create_dir_all(directory).and_then(|()| File::create(&path)),
-                _ => Err(e),
-            })
-            .map_err(|e| {
-                Error::new(
-                    ErrorKind::Io,
-                    format!("Failed to create the temporary file \"{}\": {e}", path.display()),
-                )
-            })?;
+        if created
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            (path, created) = match std::fs::create_dir_all(directory) {
+                Ok(()) => create_spill_file(directory),
+                Err(error) => (path, Err(error)),
+            };
+        }
+        let file = created.map_err(|e| {
+            Error::new(
+                ErrorKind::Io,
+                format!("Failed to create the temporary file \"{}\": {e}", path.display()),
+            )
+        })?;
         let encryption = if self.encrypt_files.load(Ordering::Relaxed) {
             Some(crate::storage::encryption::temp_key()?)
         } else {
@@ -732,35 +837,19 @@ impl Drop for QueryMemory {
 }
 
 /// Deletes the spill files in `directory` of processes that have ended, and says how many it deleted. Their names
-/// carry the process's id (`pintail_temp_storage_<pid>_<n>.tmp`); a process that was killed, by the system when it ran
-/// out of memory say, left them, as only a file's owner removes it when done with it. The files of this process and of
-/// any process still running are kept, and so is any other file. Where it cannot tell whether a process runs (not on
-/// Unix), it deletes nothing.
+/// say whose they are ([`SpillOwner`]); a process that was killed, by the system when it ran out of memory say, left
+/// them, as only a file's owner removes it when done with it. The files of this process and of any that may still run
+/// are kept: also those of another container or machine, whose processes this one cannot see, and those of versions up
+/// to 0.2.1, which don't say where they are from. So is any other file. Where it cannot tell whether a process runs
+/// (not on Unix), it deletes nothing.
 pub fn remove_stale_spill_files(directory: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return 0;
     };
-    let own = std::process::id();
     let mut removed = 0;
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(rest) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(pintaildb_common::SPILL_FILE_PREFIX))
-            .and_then(|rest| rest.strip_suffix(".tmp"))
-        else {
-            continue;
-        };
-        let Some((pid, number)) = rest.split_once('_') else {
-            continue;
-        };
-        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(pid) = pid.parse::<u32>() else {
-            continue;
-        };
-        if pid != own && !process_alive(pid) && std::fs::remove_file(entry.path()).is_ok() {
+        let owner = entry.file_name().to_str().and_then(SpillOwner::of_file);
+        if owner.is_some_and(|owner| owner.ended()) && std::fs::remove_file(entry.path()).is_ok() {
             removed += 1;
         }
     }
@@ -1524,6 +1613,30 @@ mod tests {
         assert!(error.contains("max_temp_directory_size"), "{error}");
     }
 
+    /// Whatever has the next names: a process of another container with the same id, say.
+    #[test]
+    fn a_spill_file_never_takes_the_place_of_another() {
+        let directory = std::env::temp_dir().join(format!("pintail-spill-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        // other tests take numbers meanwhile, so there are more files than one
+        let next = NEXT_SPILL_FILE.load(Ordering::Relaxed);
+        let taken: Vec<PathBuf> = (next..next + 1000)
+            .map(|number| directory.join(SpillOwner::own().file_name(number)))
+            .collect();
+        for path in &taken {
+            std::fs::write(path, b"another's rows").unwrap();
+        }
+        let (path, created) = create_spill_file(&directory);
+        std::io::Write::write_all(&mut created.unwrap(), b"rows").unwrap();
+        assert!(!taken.contains(&path), "{path:?}");
+        let kept = taken
+            .iter()
+            .all(|path| std::fs::read(path).unwrap() == b"another's rows");
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(kept);
+    }
+
     #[cfg(unix)]
     #[test]
     fn stale_spill_files_of_ended_processes_are_removed() {
@@ -1536,14 +1649,37 @@ mod tests {
         ended.wait().unwrap();
         let mut running = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         let prefix = pintaildb_common::SPILL_FILE_PREFIX;
-        let own = std::process::id();
+        let own = SpillOwner::own();
+        assert_ne!(own.place, 0, "the test's machine has an id");
+        let of = |pid| SpillOwner { pid, run: 7, ..own };
+        let ended_file = of(ended_pid).file_name(0);
         let names = [
+            ended_file.clone(),
+            of(ended_pid).file_name(17),
+            of(running.id()).file_name(0),
+            own.file_name(usize::MAX),
+            // another copy of the engine in this process
+            of(own.pid).file_name(0),
+            // of another container or machine, where these ids may be of processes that run
+            SpillOwner {
+                place: own.place ^ 1,
+                ..of(ended_pid)
+            }
+            .file_name(0),
+            SpillOwner {
+                place: own.place ^ 1,
+                ..of(own.pid)
+            }
+            .file_name(0),
+            SpillOwner {
+                place: 0,
+                ..of(ended_pid)
+            }
+            .file_name(0),
+            // as versions up to 0.2.1 named them
             format!("{prefix}{ended_pid}_0.tmp"),
-            format!("{prefix}{ended_pid}_17.tmp"),
-            format!("{prefix}{}_0.tmp", running.id()),
-            format!("{prefix}{own}_0.tmp"),
-            format!("{prefix}{ended_pid}_x.tmp"),
-            format!("{prefix}{ended_pid}_0.txt"),
+            ended_file.replace(".tmp", "x.tmp"),
+            ended_file.replace(".tmp", ".txt"),
             "other.tmp".to_string(),
         ];
         for name in &names {

@@ -131,17 +131,22 @@ fn reads_s3_files_with_signed_requests() {
     connection
         .query(&secret("s", "secret", "eu-west-1", ", SCOPE 's3://elsewhere'"))
         .unwrap();
-    assert!(
-        error(&mut connection, "SELECT count(*) FROM 's3://bucket/dir/a.csv'").contains(
-            "Authentication Failure - this is usually caused by invalid or missing credentials.\n* No \
-                       credentials are provided."
-        )
-    );
+    // (the endpoint comes first, or the request would go to Amazon's)
     connection
         .query(&format!(
-            "SET s3_access_key_id = 'key'; SET s3_secret_access_key = 'secret'; SET s3_region = 'eu-west-1'; \
-             SET s3_endpoint = 'http://127.0.0.1:{port}'; SET s3_url_style = 'path'"
+            "SET s3_endpoint = 'http://127.0.0.1:{port}'; SET s3_url_style = 'path'"
         ))
+        .unwrap();
+    let refused = error(&mut connection, "SELECT count(*) FROM 's3://bucket/dir/a.csv'");
+    assert!(
+        refused.contains(
+            "Authentication Failure - this is usually caused by invalid or missing credentials.\n* No \
+             credentials are provided."
+        ),
+        "{refused}"
+    );
+    connection
+        .query("SET s3_access_key_id = 'key'; SET s3_secret_access_key = 'secret'; SET s3_region = 'eu-west-1'")
         .unwrap();
     assert_eq!(
         text(&mut connection, "SELECT count(*) FROM 's3://bucket/dir/a.csv'"),
@@ -3467,7 +3472,7 @@ fn files_of_a_pattern_are_read_further_ahead() {
         let name = path.display();
         connection
             .query(&format!(
-                "COPY (SELECT i, hash(i) AS h FROM range(400000) r(i)) TO '{name}' (FORMAT parquet, ROW_GROUP_SIZE 4096)"
+                "COPY (SELECT i, hash(i) AS h FROM range(200000) r(i)) TO '{name}' (FORMAT parquet, ROW_GROUP_SIZE 4096)"
             ))
             .unwrap();
         server.put(&format!("bucket/ahead/{part}.parquet"), std::fs::read(&path).unwrap());
@@ -3484,23 +3489,63 @@ fn files_of_a_pattern_are_read_further_ahead() {
              PREPARE ahead AS SELECT sum(h % 2 + i) FROM 's3://bucket/ahead/*.parquet'"
         ))
         .unwrap();
-    server.behaviour.get_delay_ms.store(20, Ordering::SeqCst);
+    // long against what a busy machine adds to a request, as a scan reads no further ahead once its reads get slower,
+    // and against the decoding of a row group, as it does so only where it waits for reads
+    server.behaviour.get_delay_ms.store(100, Ordering::SeqCst);
     let mut most = |sql: &str| {
         server.behaviour.most_gets_in_flight.store(0, Ordering::SeqCst);
         connection.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
         server.behaviour.most_gets_in_flight.load(Ordering::SeqCst)
     };
-    let fixed = most("SET read_ahead_depth = 3; SELECT sum(h % 2 + i) FROM ahead");
-    most("SET read_ahead_depth = -1");
     for sql in [
         "SELECT sum(h % 2 + i) FROM 's3://bucket/ahead/*.parquet'",
         "SELECT sum(h % 2 + i) FROM ahead",
         "EXECUTE ahead",
     ] {
         let at_once = most(sql);
-        assert!(
-            at_once > 2 * fixed,
-            "{at_once} at once, {fixed} for three row groups: {sql}"
-        );
+        // the charge alone gives four: those three, and the one the scan waits for
+        assert!(at_once > 8, "{at_once} at once: {sql}");
     }
+}
+
+/// A key that expires while a read is stuck: S3 refuses the repeat, the secret is refreshed, and the query goes on.
+#[test]
+fn a_stuck_read_whose_key_expires_is_signed_anew() {
+    let server = TestServer::start();
+    let accept = |key: &str| {
+        *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+            key_id: key.into(),
+            secret: "secret".into(),
+            region: "us-east-1".into(),
+        });
+    };
+    accept("old");
+    let numbers: String = (0..5000).map(|i| format!("{i}\n")).collect();
+    server.put("bucket/a.csv", format!("i\n{numbers}").into_bytes());
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    connection
+        .query(&format!(
+            "SET s3_endpoint = '127.0.0.1:{}'; SET s3_use_ssl = false; SET s3_url_style = 'path'; \
+             SET s3_region = 'us-east-1'; \
+             CREATE SECRET s (TYPE s3, KEY_ID 'old', SECRET 'secret', \
+             REFRESH_INFO MAP {{'KEY_ID': 'new', 'SECRET': 'secret'}})",
+            server.port
+        ))
+        .unwrap();
+    *server.behaviour.hang_next.lock().unwrap() = Some((Some(100), 1));
+    let start = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while server.behaviour.hanging.load(Ordering::SeqCst) == 0 {
+                assert!(start.elapsed().as_secs() < 25, "no read got stuck");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            accept("new");
+        });
+        assert_eq!(
+            text(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'"),
+            "12497500"
+        );
+    });
+    assert!(start.elapsed().as_secs() < 25, "{:?}", start.elapsed());
 }

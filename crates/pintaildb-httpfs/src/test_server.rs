@@ -106,6 +106,15 @@ pub struct Behaviour {
     /// the GETs of files being answered, and the most there were at once
     pub gets_in_flight: AtomicUsize,
     pub most_gets_in_flight: AtomicUsize,
+    /// the next `.1` answers stop after `.0` bytes of their body, or before their status where that is none, and
+    /// nothing more comes until the client gives up; an answer to HEAD has no body to stop in
+    pub hang_next: Mutex<Option<(Option<usize>, usize)>>,
+    /// the answers that have stopped so, and whose client has not given up
+    pub hanging: AtomicUsize,
+    /// the answers to GETs of files have no `Content-Length`, and come in chunks
+    pub chunked: AtomicBool,
+    /// bodies are sent in pieces of `.0` bytes, one each `.1` ms
+    pub trickle: Mutex<Option<(usize, u64)>>,
     /// the requests with a signature in the URL (presigned) that were let through
     pub presigned: AtomicUsize,
     /// the next this many requests get 503
@@ -368,8 +377,40 @@ impl TestServer {
                     }
                 },
             };
+            let body_at = response
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .map_or(response.len(), |at| at + 4);
+            let hangs = match &mut *self.behaviour.hang_next.lock().unwrap() {
+                Some((after, left)) if *left > 0 && !(head && after.is_some()) => {
+                    *left -= 1;
+                    Some(after.map_or(0, |bytes| (body_at + bytes).min(response.len())))
+                }
+                _ => None,
+            };
+            let trickle = *self.behaviour.trickle.lock().unwrap();
             let stream = reader.get_mut();
-            if stream.write_all(&response).and_then(|()| stream.flush()).is_err() {
+            let mut send = |bytes: &[u8]| stream.write_all(bytes).and_then(|()| stream.flush()).is_ok();
+            if let Some(sent) = hangs {
+                if send(&response[..sent]) {
+                    self.behaviour.hanging.fetch_add(1, Ordering::SeqCst);
+                    // until the client closes the connection
+                    let _ = std::io::copy(&mut reader, &mut std::io::sink());
+                    self.behaviour.hanging.fetch_sub(1, Ordering::SeqCst);
+                }
+                return;
+            }
+            let sent = match trickle {
+                None => send(&response),
+                Some((piece, wait)) => {
+                    send(&response[..body_at])
+                        && response[body_at..].chunks(piece).all(|bytes| {
+                            std::thread::sleep(std::time::Duration::from_millis(wait));
+                            send(bytes)
+                        })
+                }
+            };
+            if !sent {
                 return;
             }
         }
@@ -903,6 +944,18 @@ impl TestServer {
             }
             _ => ("200 OK", &data[..], String::new()),
         };
+        if !head && b.chunked.load(Ordering::SeqCst) {
+            b.body_bytes.fetch_add(body.len(), Ordering::SeqCst);
+            let mut response =
+                format!("HTTP/1.1 {status}\r\n{common}{extra}Transfer-Encoding: chunked\r\n\r\n").into_bytes();
+            for chunk in body.chunks(1000) {
+                response.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                response.extend_from_slice(chunk);
+                response.extend_from_slice(b"\r\n");
+            }
+            response.extend_from_slice(b"0\r\n\r\n");
+            return response;
+        }
         let mut response = format!(
             "HTTP/1.1 {status}\r\n{common}{extra}Content-Length: {}\r\n\r\n",
             body.len()

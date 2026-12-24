@@ -9,11 +9,14 @@
 use super::cast::{int_to_double, uhuge_to_double};
 use super::holistic::{Holistic, finish};
 use super::holistic_states::{Dev, is_deviation};
+use super::kept::{CountedValues, Joined, KeptColumn, KeptQuantile, QuantileArguments};
 use pintaildb_common::alloc::{grow_list, list_bytes};
 use pintaildb_common::comparison::DuckOrd;
 use pintaildb_common::serializer::{BinaryDeserializer, BinarySerializer, SerializationOptions};
 use pintaildb_common::sort_key::{OrderModifiers, SortKeys, create_sort_keys};
-use pintaildb_common::types::{Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType, StringT, bignum};
+use pintaildb_common::types::{
+    Interval, ListEntry, LogicalType, LogicalTypeId, NativeType, PhysicalType, StringT, bignum,
+};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
@@ -391,7 +394,8 @@ fn holistic_functions() -> Vec<AggregateFunctionSet> {
         ),
         of(
             &["count_if", "countif"],
-            vec![(vec![b.clone()], L::HUGEINT, kind(CountIf))],
+            // (`GetSumAggregate(PhysicalType::BOOL)`)
+            vec![(vec![b.clone()], L::HUGEINT, AggregateKind::SumInteger)],
         ),
         of(
             &["histogram"],
@@ -457,8 +461,16 @@ pub enum AggregateState {
     /// then): the one row of its rows that decides its result, as [`Self::Rows`] holds it, and the sort key of the
     /// row's second argument (`None` for a row of `arg_min_nulls_last` without one, kept until a row has one)
     Best(Box<(Option<Vec<u8>>, Value)>),
-    /// the values of a median of integers, from its first value on ([`Self::Rows`] until then)
-    Integers(Vec<i64>),
+    /// the values of a quantile, from its first value on ([`Self::Rows`] until then)
+    Quantile(Box<KeptQuantile>),
+    /// the values of a list, from its first row on ([`Self::List`] until then)
+    Listed(Box<KeptColumn>),
+    /// the texts of a `string_agg`, from its first text on ([`Self::Rows`] until then)
+    Joined(Joined),
+    /// the values of an `approx_top_k`, from its first value on ([`Self::Rows`] until then)
+    Counted(Box<CountedValues>),
+    /// of an aggregate that folds its rows into a state of a fixed size, once it had many ([`Self::Rows`] until then)
+    Folding(Box<super::holistic_states::Folding>),
     /// the state of a [`Holistic`] aggregate as C++ keeps it, read from an `AGGREGATE_STATE`
     /// ([`super::holistic_states`]), as a value of its layout
     Exported(Box<Value>),
@@ -472,7 +484,11 @@ impl AggregateState {
     pub fn values_per_result(&self) -> Option<usize> {
         match self {
             Self::Rows(values) | Self::List(Some(values)) => Some(values.len()),
-            Self::Integers(values) => Some(values.len()),
+            Self::Quantile(kept) => Some(kept.len()),
+            Self::Listed(column) => Some(column.len()),
+            Self::Joined(joined) => Some(joined.len() / 16 + 1),
+            Self::Counted(counted) => Some(counted.len()),
+            Self::Folding(_) => Some(256),
             Self::User(_) => None,
             _ => Some(1),
         }
@@ -2871,6 +2887,7 @@ fn state_to_value_of(
             _ => return Err(state_failure()),
         },
         S::Deviation(dev) => dev.value(),
+        S::Folding(folding) => folding.export(layout)?,
         S::Best(best) => match kind {
             AggregateKind::Holistic(holistic) => {
                 super::holistic_states::from_rows(holistic, std::slice::from_ref(&best.1), layout)?
@@ -2878,7 +2895,8 @@ fn state_to_value_of(
             _ => return Err(state_failure()),
         },
         S::Exported(value) => Value::clone(value),
-        S::Integers(_) | S::User(_) => return Err(state_failure()),
+        // (states to export keep their rows)
+        S::Quantile(_) | S::Listed(_) | S::Joined(_) | S::Counted(_) | S::User(_) => return Err(state_failure()),
     };
     if value.is_null() {
         return Ok(Value::null(ty.clone()));
@@ -3473,7 +3491,11 @@ fn encode_state(state: &AggregateState) -> Result<Vec<u8>> {
         // read back as the rows it stands for
         AggregateState::Best(best) => (9, values_list(std::slice::from_ref(&best.1))?, Value::sql_null()),
         AggregateState::Deviation(_)
-        | AggregateState::Integers(_)
+        | AggregateState::Quantile(_)
+        | AggregateState::Listed(_)
+        | AggregateState::Joined(_)
+        | AggregateState::Counted(_)
+        | AggregateState::Folding(_)
         | AggregateState::Exported(_)
         | AggregateState::User(_) => {
             return Err(state_failure());
@@ -3605,9 +3627,39 @@ pub fn combine_states(kind: AggregateKind, left: AggregateState, right: Aggregat
             a.push(b.1);
             S::Rows(a)
         }
-        (S::Integers(mut a), S::Integers(b)) => {
-            a.extend(b);
-            S::Integers(a)
+        (S::Quantile(mut a), S::Quantile(b)) => {
+            a.append(*b)?;
+            S::Quantile(a)
+        }
+        (S::Listed(mut a), S::Listed(b)) => {
+            a.append(*b)?;
+            S::Listed(a)
+        }
+        (S::Joined(mut a), S::Joined(b)) => {
+            a.append(&b);
+            S::Joined(a)
+        }
+        (S::Counted(mut a), S::Counted(b)) => {
+            a.append(*b);
+            S::Counted(a)
+        }
+        (S::Folding(mut a), S::Folding(b)) => {
+            a.combine(*b)?;
+            S::Folding(a)
+        }
+        (S::Folding(mut a), S::Rows(b)) => {
+            for row in b {
+                a.push(row, 256)?;
+            }
+            S::Folding(a)
+        }
+        (S::Rows(a), S::Folding(b)) if !a.is_empty() => {
+            let AggregateKind::Holistic(holistic) = kind else {
+                return Err(state_failure());
+            };
+            let mut a = super::holistic_states::Folding::new(holistic, a)?;
+            a.combine(*b)?;
+            S::Folding(Box::new(a))
         }
         // a group before its first rows, of an aggregate whose state is then one of numbers
         (S::Rows(rows), other) | (other, S::Rows(rows)) if rows.is_empty() => other,
@@ -5406,44 +5458,614 @@ fn timetz_instants(input: &Vector, count: usize) -> Result<Option<Vector>> {
     Ok(Some(instants))
 }
 
-/// Keeps the values of `rows` that are not NULL in the states of a median, as numbers of 8 bytes rather than as
-/// [`Value`]s. False, with `states` untouched, for an `input` that is not of integers an `i64` holds.
-fn keep_integers(input: &Vector, count: usize, rows: &[(usize, usize)], states: &mut [AggregateState]) -> bool {
-    fn keep<T: NativeType + Into<i64>>(
+/// How the states of an aggregate keep its rows ([`AggregateFunction::kept_form`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeptForm {
+    /// [`AggregateState::Quantile`]
+    Quantile,
+    /// [`AggregateState::Listed`]
+    Listed,
+    /// [`AggregateState::Joined`]
+    Joined,
+    /// not at all, or no more than [`super::holistic_states::fold_rows`] of them
+    Folded,
+    /// a [`Value`] each
+    Values,
+}
+
+/// Whether a state of the aggregate is that of one row with its result so far.
+fn reduces(kind: super::holistic::Holistic) -> bool {
+    use super::holistic::Holistic::*;
+    matches!(kind, BoolAnd | BoolOr | BitAnd | BitOr | BitXor)
+}
+
+/// The members of a STRUCT vector of the arguments of an aggregate, for `count` rows.
+fn packed_arguments(input: &Vector, count: usize) -> Vec<Vector> {
+    let mut packed = input.clone();
+    if packed.vector_type() != VectorType::Flat {
+        packed.flatten(count);
+    }
+    packed.struct_children().to_vec()
+}
+
+/// What a value of `ty` takes in a column, room to grow included, besides the bytes of a text.
+fn kept_width(ty: &LogicalType) -> usize {
+    let width = match ty.physical_type() {
+        PhysicalType::Varchar => std::mem::size_of::<usize>(),
+        physical => physical.size().max(1),
+    };
+    width + width / 2
+}
+
+/// About what the texts of `rows` rows of `input` take.
+pub fn text_bytes(input: &Vector, rows: Option<&[usize]>, count: usize) -> usize {
+    if input.physical_type() != PhysicalType::Varchar {
+        return 0;
+    }
+    let len = |row: usize| input.str_at(row).map_or(0, <[u8]>::len);
+    match rows {
+        Some(rows) => rows.iter().map(|&row| len(row)).sum(),
+        None => (0..count).map(len).sum(),
+    }
+}
+
+impl AggregateFunction {
+    /// How its states keep rows of an `input` of this type; `None` for an aggregate that keeps none.
+    fn kept_form(&self, input: &LogicalType) -> Option<KeptForm> {
+        use super::holistic::Holistic as H;
+        let kind = match self.kind {
+            AggregateKind::List => {
+                let kept = self.export.is_none() && super::kept::KeptData::keeps(input.physical_type());
+                return Some(if kept { KeptForm::Listed } else { KeptForm::Values });
+            }
+            AggregateKind::Holistic(_) if self.kind.keeps_best_row() => return None,
+            AggregateKind::Holistic(H::CombineAggr) => return None,
+            AggregateKind::Holistic(kind) => kind,
+            _ => return None,
+        };
+        // (its state is [`AggregateState::Deviation`])
+        if is_deviation(kind) && input.physical_type() == PhysicalType::Double {
+            return None;
+        }
+        let arguments = match input.id() {
+            LogicalTypeId::Struct => input.struct_children(),
+            _ => &[],
+        };
+        let is_text = |ty: &LogicalType| ty.id() == LogicalTypeId::Varchar;
+        let form = match kind {
+            H::Median if KeptQuantile::orders(input) => KeptForm::Quantile,
+            H::Mad if *input == LogicalType::DOUBLE => KeptForm::Quantile,
+            H::QuantileCont | H::QuantileDisc if arguments.first().is_some_and(|(_, ty)| KeptQuantile::orders(ty)) => {
+                KeptForm::Quantile
+            }
+            H::StringAgg if is_text(input) || (arguments.len() == 2 && arguments.iter().all(|(_, ty)| is_text(ty))) => {
+                KeptForm::Joined
+            }
+            kind if super::holistic_states::folds(kind) => KeptForm::Folded,
+            kind if reduces(kind) && *input == kind.return_type(&LogicalType::BOOLEAN, std::slice::from_ref(input)) => {
+                KeptForm::Folded
+            }
+            _ => KeptForm::Values,
+        };
+        // (the other exported states are made from the rows)
+        let made_from_rows = self.export.is_some() && form != KeptForm::Folded;
+        Some(if made_from_rows { KeptForm::Values } else { form })
+    }
+
+    /// Whether its states grow with the rows of an `input` of this type, whose values they keep.
+    pub fn keeps_values(&self, input: &LogicalType) -> bool {
+        self.kept_form(input).is_some()
+    }
+
+    /// Whether the aggregate keeps values of an `input` of this type and gives the very same result however its rows are
+    /// split between states that are then combined, in any order: the quantiles of values of which equal ones are the
+    /// same, AND, OR and XOR, and `approx_count_distinct`. Not `approx_quantile` and `approx_top_k`, which depend on
+    /// the order of the rows, nor sums of DOUBLEs.
+    pub fn splits_exactly(&self, input: &LogicalType) -> bool {
+        let AggregateKind::Holistic(kind) = self.kind else {
+            return false;
+        };
+        if self.export.is_some() {
+            return false;
+        }
+        match self.kept_form(input) {
+            Some(KeptForm::Quantile) => {
+                let values = match input.id() {
+                    LogicalTypeId::Struct => input.struct_children().first().map(|(_, ty)| ty),
+                    _ => Some(input),
+                };
+                values.is_some_and(KeptQuantile::orders_exactly)
+            }
+            Some(KeptForm::Folded) => reduces(kind) || kind == Holistic::ApproxCountDistinct,
+            _ => false,
+        }
+    }
+
+    /// What a row of an `input` of this type takes until its state folds it, what the state of one of `groups` groups
+    /// takes at most, with the rows it has yet to fold, and what it takes from its first row on. None for the aggregates that fold none.
+    /// A text of the input (a BIT, say) takes `text` bytes besides: it is only asked for aggregates that fold, as adding
+    /// up the texts of the rows takes longer than most others take for them.
+    pub fn folding_bytes(
+        &self,
+        input: &LogicalType,
+        groups: usize,
+        text: impl FnOnce() -> usize,
+    ) -> Option<(usize, usize, usize)> {
+        let (Some(KeptForm::Folded), AggregateKind::Holistic(kind)) = (self.kept_form(input), self.kind) else {
+            return None;
+        };
+        if kind == Holistic::ApproxQuantile && self.export.is_none() {
+            // (the values go into the digest as they come)
+            let state = std::mem::size_of::<super::holistic_states::Folding>() + 32;
+            let row = 2 * std::mem::size_of::<super::tdigest::Centroid>();
+            return Some((row, super::holistic_states::DIGEST_BYTES, state));
+        }
+        let values = match input.id() {
+            LogicalTypeId::Struct => 1 + input.struct_children().len(),
+            _ => 1,
+        };
+        let text = text();
+        let row = values * std::mem::size_of::<Value>() + text;
+        let state = std::mem::size_of::<super::holistic_states::Folding>() + 16 + if reduces(kind) { text } else { 0 };
+        Some((
+            row,
+            state + (super::holistic_states::fold_rows(kind, groups) - 1) * row,
+            0,
+        ))
+    }
+
+    /// Whether its states keep each value once rather than once per row, so that they take less than
+    /// [`Self::kept_bytes`] says, about as much as [`Self::condensed_bytes`].
+    pub fn condenses(&self) -> bool {
+        self.kind == AggregateKind::Holistic(super::holistic::Holistic::ApproxTopK) && self.export.is_none()
+    }
+
+    /// About what the values in `states` take.
+    pub fn condensed_bytes(states: &StateList) -> usize {
+        let StateList::States(states) = states else {
+            return 0;
+        };
+        let bytes = states.iter().map(|state| match state {
+            AggregateState::Counted(counted) => counted.bytes(),
+            _ => 0,
+        });
+        bytes.sum()
+    }
+
+    /// About what a state takes that [`SpilledStates`] wrote as `bytes` bytes.
+    pub fn read_bytes(&self, input: &LogicalType, bytes: usize) -> usize {
+        match self.kept_form(input) {
+            Some(KeptForm::Folded | KeptForm::Values) => bytes * 3,
+            _ => bytes * 3 / 2,
+        }
+    }
+
+    /// Whether [`SpilledStates`] writes its states: not those of a user-defined aggregate, nor of `combine_aggr`, whose
+    /// states are another aggregate's.
+    pub fn can_spill_states(&self) -> bool {
+        !matches!(
+            self.kind,
+            AggregateKind::User | AggregateKind::Holistic(Holistic::CombineAggr)
+        )
+    }
+
+    /// About what its states grow by for `rows` of `input` (all `count` if `None`), besides what each state takes.
+    pub fn kept_bytes(&self, input: &Vector, rows: Option<&[usize]>, count: usize) -> usize {
+        let taken = rows.map_or(count, <[usize]>::len);
+        let ty = input.logical_type();
+        let arguments = |input: &Vector| match ty.id() {
+            LogicalTypeId::Struct => packed_arguments(input, count),
+            _ => vec![input.clone()],
+        };
+        match self.kept_form(ty) {
+            None | Some(KeptForm::Folded) => 0,
+            Some(KeptForm::Listed) => taken * kept_width(ty) + text_bytes(input, rows, count) * 3 / 2,
+            Some(KeptForm::Quantile) => {
+                let values = &arguments(input)[0];
+                taken * kept_width(values.logical_type()) + text_bytes(values, rows, count) * 3 / 2
+            }
+            Some(KeptForm::Joined) => {
+                let texts: usize = arguments(input)
+                    .iter()
+                    .map(|input| text_bytes(input, rows, count))
+                    .sum();
+                (texts + taken) * 3 / 2
+            }
+            // the values, room for more of them, and their copies while the result is worked out
+            Some(KeptForm::Values) => {
+                let arguments = arguments(input);
+                let texts: usize = arguments.iter().map(|input| text_bytes(input, rows, count)).sum();
+                let values = 1 + arguments.len() + usize::from(self.condenses());
+                2 * (taken * values * std::mem::size_of::<Value>() + texts)
+            }
+        }
+    }
+
+    /// [`Self::update`] of the states that keep the values of their rows as they are stored, or their texts joined.
+    /// False, with `states` untouched, for the others.
+    fn keep_rows(
+        &self,
         input: &Vector,
         count: usize,
         rows: &[(usize, usize)],
         states: &mut [AggregateState],
-    ) {
-        let u = input.to_unified(count);
-        let data = u.data::<T>();
-        for &(row, group) in rows {
-            let index = u.sel.get(row);
-            if !u.validity.is_valid(index) {
-                continue;
-            }
-            let state = &mut states[group];
-            if let AggregateState::Rows(_) = state {
-                *state = AggregateState::Integers(Vec::new());
-            }
-            let AggregateState::Integers(values) = state else {
-                unreachable!("the state of a median of integers");
-            };
-            values.push(data[index].into());
+    ) -> Result<bool> {
+        let ty = input.logical_type();
+        // of arguments that do not lie as they are, only the rows asked for are made so: a window asks for a few rows of
+        // the same vector many times
+        if ty.id() == LogicalTypeId::Struct
+            && input.vector_type() != VectorType::Flat
+            && rows.len() < count
+            && matches!(self.kept_form(ty), Some(KeptForm::Quantile | KeptForm::Joined))
+        {
+            let mut taken = input.clone();
+            let of = rows.iter().map(|&(row, _)| row as u32).collect();
+            taken.slice(&SelectionVector::from_vec(of), rows.len());
+            taken.flatten(rows.len());
+            let rows: Vec<(usize, usize)> = rows.iter().map(|&(_, group)| group).enumerate().collect();
+            return self.keep_rows(&taken, rows.len(), &rows, states);
         }
+        let packed = |input: &Vector| match ty.id() {
+            LogicalTypeId::Struct => packed_arguments(input, count),
+            _ => vec![input.clone()],
+        };
+        match self.kept_form(ty) {
+            Some(KeptForm::Quantile) => {
+                let Some(&(first, _)) = rows.first() else {
+                    return Ok(true);
+                };
+                let values = &packed(input)[0];
+                // the fractions are the same in all rows; made once for the states that begin here
+                let mut arguments = None;
+                let row = (ty.id() == LogicalTypeId::Struct).then_some(first);
+                super::kept::keep_values(&values.to_unified(count), rows, states, |state| {
+                    if let AggregateState::Rows(_) = state {
+                        let arguments = arguments.get_or_insert_with(|| {
+                            let row = row.map(|row| input.get_value(row));
+                            Arc::new(QuantileArguments::new(values.logical_type().clone(), row.as_ref()))
+                        });
+                        *state = AggregateState::Quantile(Box::new(KeptQuantile::new(arguments.clone())?));
+                    }
+                    match state {
+                        AggregateState::Quantile(kept) => Ok(kept),
+                        _ => Err(state_failure()),
+                    }
+                })?;
+            }
+            Some(KeptForm::Listed) => {
+                super::kept::keep_column(&input.to_unified(count), rows, states, |state| {
+                    if let AggregateState::List(None) = state {
+                        let column = KeptColumn::new(ty.physical_type()).ok_or_else(state_failure)?;
+                        *state = AggregateState::Listed(Box::new(column));
+                    }
+                    match state {
+                        AggregateState::Listed(column) => Ok(column),
+                        _ => Err(state_failure()),
+                    }
+                })?;
+            }
+            Some(KeptForm::Joined) => {
+                let arguments = packed(input);
+                let texts = arguments[0].to_unified(count);
+                let separators = arguments.get(1).map(|separators| separators.to_unified(count));
+                for &(row, group) in rows {
+                    if !texts.is_valid(row) {
+                        continue;
+                    }
+                    // `StringAggBind`: a NULL separator leaves the bound one, a comma
+                    let separator = match &separators {
+                        Some(separators) if separators.is_valid(row) => separators.str_at(row),
+                        _ => b",",
+                    };
+                    match &mut states[group] {
+                        AggregateState::Joined(joined) => joined.push(separator, texts.str_at(row)),
+                        state => *state = AggregateState::Joined(Joined::new(separator, texts.str_at(row))),
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
-    use LogicalTypeId as L;
-    match input.logical_type().id() {
-        L::TinyInt => keep::<i8>(input, count, rows, states),
-        L::SmallInt => keep::<i16>(input, count, rows, states),
-        L::Integer => keep::<i32>(input, count, rows, states),
-        L::BigInt => keep::<i64>(input, count, rows, states),
-        L::UTinyInt => keep::<u8>(input, count, rows, states),
-        L::USmallInt => keep::<u16>(input, count, rows, states),
-        L::UInteger => keep::<u32>(input, count, rows, states),
-        _ => return false,
+
+    /// [`Self::finalize_list_into`] of states that are not needed afterwards: the values they keep change places, and
+    /// texts and values go into the column without a copy of all of them.
+    pub fn finish_list_into(
+        &self,
+        states: &mut StateList,
+        range: std::ops::Range<usize>,
+        return_type: &LogicalType,
+        input: Option<&LogicalType>,
+        column: &mut Vector,
+    ) -> Result<()> {
+        if self.export.is_none()
+            && let StateList::States(states) = &mut *states
+        {
+            let states = &mut states[range.clone()];
+            let empty = || self.kind.initial_state();
+            if states.iter().any(|state| matches!(state, AggregateState::Joined(_))) {
+                let mut nulls = Vec::new();
+                let mut ends = Vec::with_capacity(states.len());
+                let mut bytes = Vec::new();
+                for (row, state) in states.iter_mut().enumerate() {
+                    match std::mem::replace(state, empty()) {
+                        AggregateState::Joined(joined) if bytes.is_empty() => bytes = joined.into_text(),
+                        AggregateState::Joined(joined) => bytes.extend_from_slice(joined.text()),
+                        _ => nulls.push(row),
+                    }
+                    ends.push(bytes.len());
+                }
+                column.set_strs_owned(bytes, &ends);
+                nulls.into_iter().for_each(|row| column.set_null(row, true));
+                return Ok(());
+            }
+            if let AggregateKind::Holistic(kind) = self.kind
+                && states.iter().any(|state| matches!(state, AggregateState::Quantile(_)))
+            {
+                for (row, state) in states.iter_mut().enumerate() {
+                    let AggregateState::Quantile(mut kept) = std::mem::replace(state, empty()) else {
+                        column.set_null(row, true);
+                        continue;
+                    };
+                    match kept.double(kind, return_type)? {
+                        Some(Some(result)) => column.data_mut::<f64>()[row] = result,
+                        Some(None) => column.set_null(row, true),
+                        None => column.set_value(row, &kept.finish(kind, return_type)?)?,
+                    }
+                }
+                return Ok(());
+            }
+            if states.iter().any(|state| matches!(state, AggregateState::Listed(_))) {
+                return write_lists(states, column);
+            }
+        }
+        self.finalize_list_into(states, range, return_type, input, column)
     }
-    true
+}
+
+/// The lists `states` keep, which give them up, into `column`.
+fn write_lists(states: &mut [AggregateState], column: &mut Vector) -> Result<()> {
+    let total = states.iter().map(|state| match state {
+        AggregateState::Listed(kept) => kept.len(),
+        _ => 0,
+    });
+    let mut at = column.list_size();
+    column.set_list_size(at + total.sum::<usize>());
+    for (row, state) in states.iter_mut().enumerate() {
+        let AggregateState::Listed(kept) = std::mem::replace(state, AggregateState::List(None)) else {
+            column.set_null(row, true);
+            continue;
+        };
+        kept.write(column.list_child_mut(), at);
+        column.data_mut::<ListEntry>()[row] = ListEntry::new(at as u64, kept.len() as u64);
+        at += kept.len();
+    }
+    Ok(())
+}
+
+/// What the arguments of an aggregate were bound to, `None` for those that are not constants.
+type Constants = Arc<Vec<Option<Value>>>;
+
+/// The states of an aggregate on their way to spill files and back: what states have in common, the arguments of a
+/// quantile, is made and read once for as long as it stays the same.
+#[derive(Debug, Default)]
+pub struct SpilledStates {
+    written: Option<(Arc<QuantileArguments>, Vec<u8>)>,
+    read: Option<(Vec<u8>, Arc<QuantileArguments>)>,
+    /// the same of what the arguments of a digest were bound to, read or written last
+    constants: Option<(Constants, Vec<u8>)>,
+}
+
+impl SpilledStates {
+    /// A part of `state`, from `from` on, for a spill file, and where the next one starts if there is more: parts read
+    /// back by [`Self::read`] and combined in their order are the state.
+    pub fn write(&mut self, state: &AggregateState, from: usize) -> Result<(Vec<u8>, Option<usize>)> {
+        use AggregateState as S;
+        let mut out = Vec::new();
+        let serialize = |tag: u8, value: &Value| {
+            let mut bytes = vec![tag];
+            bytes.extend(BinarySerializer::serialize(value, SerializationOptions::default()));
+            bytes
+        };
+        let (taken, len) = match state {
+            S::Quantile(kept) => {
+                out.push(1);
+                let arguments = kept.arguments();
+                if self
+                    .written
+                    .as_ref()
+                    .is_none_or(|(written, _)| !Arc::ptr_eq(written, arguments))
+                {
+                    let value = Value::struct_value(vec![
+                        ("value".into(), Value::null(arguments.ty().clone())),
+                        ("row".into(), arguments.row().clone()),
+                    ]);
+                    let bytes = BinarySerializer::serialize(&value, SerializationOptions::default());
+                    self.written = Some((arguments.clone(), bytes));
+                }
+                let arguments = self.written.as_ref().map_or(&[][..], |(_, bytes)| bytes);
+                out.extend_from_slice(&(arguments.len() as u64).to_le_bytes());
+                out.extend_from_slice(arguments);
+                (kept.put(&mut out, from), kept.len())
+            }
+            S::Joined(joined) => {
+                out.push(2);
+                (joined.put(&mut out, from), joined.len())
+            }
+            S::Listed(column) => {
+                out.push(3);
+                (column.put(&mut out, from), column.len())
+            }
+            S::Deviation(dev) => {
+                out.push(4);
+                out.extend(dev.to_bytes());
+                return Ok((out, None));
+            }
+            S::Folding(folding) if let Some(bytes) = folding.sketch_bytes() => {
+                out.push(13);
+                let constants = folding.constants();
+                if self
+                    .constants
+                    .as_ref()
+                    .is_none_or(|(written, _)| !Arc::ptr_eq(written, constants) && written != constants)
+                {
+                    let values = constants
+                        .iter()
+                        .map(|value| value.clone().unwrap_or_else(Value::sql_null));
+                    let fields = values
+                        .enumerate()
+                        .map(|(at, value)| (format!("a{at}"), value))
+                        .collect();
+                    let bytes =
+                        BinarySerializer::serialize(&Value::struct_value(fields), SerializationOptions::default());
+                    self.constants = Some((constants.clone(), bytes));
+                }
+                let constants = self.constants.as_ref().map_or(&[][..], |(_, bytes)| bytes);
+                out.extend_from_slice(&(constants.len() as u64).to_le_bytes());
+                out.extend_from_slice(constants);
+                out.extend(bytes);
+                return Ok((out, None));
+            }
+            S::Folding(folding) => {
+                let Some(bytes) = folding.to_bytes()? else {
+                    return Ok((serialize(5, &folding.to_value()?), None));
+                };
+                out.push(11);
+                out.extend(bytes);
+                return Ok((out, None));
+            }
+            S::Counted(counted) => return Ok((serialize(12, &counted.to_value()?), None)),
+            S::Exported(value) => return Ok((serialize(6, value), None)),
+            S::Best(best) => {
+                let key = best.0.clone().map_or_else(Value::sql_null, Value::blob);
+                let value = Value::struct_value(vec![("key".into(), key), ("row".into(), best.1.clone())]);
+                return Ok((serialize(7, &value), None));
+            }
+            S::Count(count) => {
+                out.push(8);
+                out.extend_from_slice(&count.to_le_bytes());
+                return Ok((out, None));
+            }
+            S::Integer { sum, count } => {
+                out.push(9);
+                out.extend_from_slice(&sum.to_le_bytes());
+                out.extend_from_slice(&count.to_le_bytes());
+                return Ok((out, None));
+            }
+            S::Double { sum, count } => {
+                out.push(10);
+                out.extend_from_slice(&sum.to_le_bytes());
+                out.extend_from_slice(&count.to_le_bytes());
+                return Ok((out, None));
+            }
+            state => {
+                out.push(0);
+                out.extend(encode_state(state)?);
+                return Ok((out, None));
+            }
+        };
+        let next = from + taken;
+        Ok((out, (next < len).then_some(next)))
+    }
+
+    /// The state [`Self::write`] wrote of an aggregate of `kind`, of an `input` of this type.
+    pub fn read(&mut self, kind: AggregateKind, input: Option<&LogicalType>, bytes: &[u8]) -> Result<AggregateState> {
+        use AggregateState as S;
+        let (&tag, mut bytes) = bytes.split_first().ok_or_else(state_failure)?;
+        let value = |bytes: &[u8]| -> Result<Value> { BinaryDeserializer::deserialize(bytes) };
+        let fields = |value: Value| match value.data() {
+            ValueData::Struct(fields) => Ok(fields.clone()),
+            _ => Err(state_failure()),
+        };
+        Ok(match tag {
+            0 => decode_state(bytes)?,
+            1 => {
+                let (len, rest) = bytes.split_first_chunk::<8>().ok_or_else(state_failure)?;
+                let (arguments, mut rest) = rest
+                    .split_at_checked(u64::from_le_bytes(*len) as usize)
+                    .ok_or_else(state_failure)?;
+                let arguments = match &self.read {
+                    Some((read, made)) if read == arguments => made.clone(),
+                    _ => {
+                        let read = fields(value(arguments)?)?;
+                        let [of, row] = read.as_slice() else {
+                            return Err(state_failure());
+                        };
+                        let made = Arc::new(QuantileArguments::new(of.logical_type().clone(), Some(row)));
+                        self.read = Some((arguments.to_vec(), made.clone()));
+                        made
+                    }
+                };
+                let mut kept = KeptQuantile::new(arguments)?;
+                kept.take(&mut rest)?;
+                S::Quantile(Box::new(kept))
+            }
+            2 => S::Joined(Joined::take(bytes)?),
+            3 => {
+                let physical = input.ok_or_else(state_failure)?.physical_type();
+                S::Listed(Box::new(KeptColumn::take(physical, &mut bytes)?))
+            }
+            4 => S::Deviation(Dev::from_bytes(bytes)?),
+            5 | 11 => {
+                let AggregateKind::Holistic(kind) = kind else {
+                    return Err(state_failure());
+                };
+                use super::holistic_states::Folding;
+                S::Folding(Box::new(match tag {
+                    5 => Folding::from_value(kind, &value(bytes)?)?,
+                    _ => Folding::from_bytes(kind, bytes)?,
+                }))
+            }
+            13 => {
+                let AggregateKind::Holistic(kind) = kind else {
+                    return Err(state_failure());
+                };
+                let (len, rest) = bytes.split_first_chunk::<8>().ok_or_else(state_failure)?;
+                let (constants, sketch) = rest
+                    .split_at_checked(u64::from_le_bytes(*len) as usize)
+                    .ok_or_else(state_failure)?;
+                if self.constants.as_ref().is_none_or(|(_, read)| read != constants) {
+                    let values = fields(value(constants)?)?.into_iter().map(Some).collect();
+                    self.constants = Some((Arc::new(values), constants.to_vec()));
+                }
+                let constants = self
+                    .constants
+                    .as_ref()
+                    .map_or_else(Arc::default, |(values, _)| values.clone());
+                let folding = super::holistic_states::Folding::from_sketch_bytes(kind, sketch, constants)?;
+                S::Folding(Box::new(folding))
+            }
+            12 => S::Counted(Box::new(CountedValues::from_value(&value(bytes)?)?)),
+            6 => S::Exported(Box::new(value(bytes)?)),
+            7 => {
+                let best = fields(value(bytes)?)?;
+                let [key, row] = best.as_slice() else {
+                    return Err(state_failure());
+                };
+                let key = match key.data() {
+                    ValueData::Bytes(key) => Some(key.clone()),
+                    _ => None,
+                };
+                S::Best(Box::new((key, row.clone())))
+            }
+            8 => S::Count(i64::from_le_bytes(bytes.try_into().map_err(|_| state_failure())?)),
+            9 => {
+                let (sum, count) = bytes.split_first_chunk::<16>().ok_or_else(state_failure)?;
+                S::Integer {
+                    sum: i128::from_le_bytes(*sum),
+                    count: u64::from_le_bytes(count.try_into().map_err(|_| state_failure())?),
+                }
+            }
+            10 => {
+                let (sum, count) = bytes.split_first_chunk::<8>().ok_or_else(state_failure)?;
+                S::Double {
+                    sum: f64::from_le_bytes(*sum),
+                    count: u64::from_le_bytes(count.try_into().map_err(|_| state_failure())?),
+                }
+            }
+            _ => return Err(state_failure()),
+        })
+    }
 }
 
 /// Combines `added` into `state`, which is an empty [`AggregateState::Rows`] before the first.
@@ -6463,17 +7085,82 @@ impl AggregateFunction {
                     dev.update(data[index]);
                 }
             }
-            // (an exported state is made from the rows)
-            Holistic(super::holistic::Holistic::Median)
-                if self.export.is_none() && keep_integers(input, count, rows, states) => {}
+            Holistic(_) | List if self.keep_rows(input, count, rows, states)? => {}
             Holistic(super::holistic::Holistic::CombineAggr) if self.add_states(input, count, rows, states)? => {}
             Holistic(_) if self.update_best_rows(input, count, rows, states)? => {}
-            Holistic(_) => {
+            Holistic(super::holistic::Holistic::ApproxQuantile) if self.export.is_none() => {
+                let arguments = packed_arguments(input, count);
+                let [values, fractions] = arguments.as_slice() else {
+                    return Err(state_failure());
+                };
+                let mut values = values.clone();
+                values.flatten(count);
+                let numbers = super::holistic_states::quantile_inputs(&values, count);
+                let valid = values.to_unified(count);
+                // (the fractions are bound to a constant)
+                let mut constants = None;
                 for &(row, group) in rows {
-                    let AggregateState::Rows(state) = &mut states[group] else {
-                        unreachable!("a holistic state");
+                    if !valid.is_valid(row) {
+                        continue;
+                    }
+                    let state = &mut states[group];
+                    if let AggregateState::Rows(_) = state {
+                        let constants =
+                            constants.get_or_insert_with(|| Arc::new(vec![None, Some(fractions.get_value(row))]));
+                        let digest = super::holistic_states::Folding::digest(constants.clone());
+                        *state = AggregateState::Folding(Box::new(digest));
+                    }
+                    let AggregateState::Folding(digest) = state else {
+                        return Err(state_failure());
                     };
-                    state.push(input.get_value(row));
+                    digest.push_number(numbers[row]);
+                }
+            }
+            Holistic(super::holistic::Holistic::ApproxTopK) if self.export.is_none() => {
+                let arguments = packed_arguments(input, count);
+                let [values, top] = arguments.as_slice() else {
+                    return Err(state_failure());
+                };
+                let keys = value_key_buffer(values, count)?;
+                let valid = values.to_unified(count);
+                for &(row, group) in rows {
+                    if !valid.is_valid(row) {
+                        continue;
+                    }
+                    let state = &mut states[group];
+                    if let AggregateState::Rows(_) = state {
+                        *state = AggregateState::Counted(Box::new(CountedValues::new(top.get_value(row))));
+                    }
+                    let AggregateState::Counted(counted) = state else {
+                        return Err(state_failure());
+                    };
+                    counted.add(&keys[row], 1, || values.get_value(row));
+                }
+            }
+            Holistic(holistic) => {
+                let fold_rows = match self.kept_form(input.logical_type()) {
+                    Some(KeptForm::Folded) => super::holistic_states::fold_rows(holistic, states.len()),
+                    _ => usize::MAX,
+                };
+                for &(row, group) in rows {
+                    let state = &mut states[group];
+                    let kept = match state {
+                        AggregateState::Rows(kept) => kept,
+                        AggregateState::Folding(folding) => {
+                            folding.push(input.get_value(row), fold_rows)?;
+                            continue;
+                        }
+                        _ => unreachable!("a holistic state"),
+                    };
+                    kept.push(input.get_value(row));
+                    if kept.len() >= fold_rows {
+                        let kept = std::mem::take(kept);
+                        *state = if reduces(holistic) {
+                            AggregateState::Rows(vec![super::holistic::finish(holistic, &kept, input.logical_type())?])
+                        } else {
+                            AggregateState::Folding(Box::new(super::holistic_states::Folding::new(holistic, kept)?))
+                        };
+                    }
                 }
             }
             CountStar => unreachable!("count_star takes no argument"),
@@ -6832,8 +7519,16 @@ impl AggregateFunction {
                 write_state(state_function(return_type)?.kind, state, return_type)?
             }
             (Holistic(kind), AggregateState::Deviation(dev)) => dev.result(kind).map_or_else(null, Value::double),
-            (Holistic(_), AggregateState::Integers(values)) => {
-                super::holistic::median_of_integers(values).map_or_else(null, Value::double)
+            (Holistic(kind), AggregateState::Quantile(kept)) => kept.clone().finish(kind, return_type)?,
+            (Holistic(_), AggregateState::Joined(joined)) => {
+                Value::varchar(String::from_utf8_lossy(joined.text()).into_owned())
+            }
+            (Holistic(_), AggregateState::Counted(counted)) => counted.finish(return_type)?,
+            (Holistic(_), AggregateState::Folding(folding)) => folding.finish(return_type)?,
+            (_, AggregateState::Listed(kept)) => {
+                let mut list = Vector::new(return_type.clone(), 1);
+                write_lists(&mut [AggregateState::Listed(kept.clone())], &mut list)?;
+                list.get_value(0)
             }
             (Holistic(kind), AggregateState::Exported(value)) => {
                 super::holistic_states::finalize(kind, value, return_type, &[])?
@@ -6892,6 +7587,38 @@ mod tests {
     }
 
     use super::*;
+
+    /// The lengths of texts are added up for the aggregates that fold rows with them, not for `min`, `max` and others
+    /// that keep none.
+    #[test]
+    fn only_folding_aggregates_need_the_lengths_of_texts() {
+        use super::super::holistic::Holistic;
+        let bytes = |kind: AggregateKind, input: LogicalType, text: &dyn Fn() -> usize| {
+            let function = AggregateFunction {
+                name: String::new(),
+                arguments: vec![input.clone()],
+                return_type: input.clone(),
+                kind,
+                export: None,
+                user: None,
+                proven_no_overflow: false,
+            };
+            function.folding_bytes(&input, 1, text)
+        };
+        for kind in [
+            AggregateKind::Min,
+            AggregateKind::Max,
+            AggregateKind::First,
+            AggregateKind::Count,
+            AggregateKind::List,
+        ] {
+            let unasked = || -> usize { panic!("{kind:?} has no use for the lengths") };
+            assert_eq!(bytes(kind, LogicalType::VARCHAR, &unasked), None);
+        }
+        let bits = || LogicalType::new(LogicalTypeId::Bit);
+        let xor = |text: usize| bytes(AggregateKind::Holistic(Holistic::BitXor), bits(), &|| text).unwrap();
+        assert_eq!(xor(100).0, xor(0).0 + 100);
+    }
 
     /// Counts in a [`StateList`] combine as their states do: the groups new to the list take the counts they come
     /// with, a group seen again adds its count, and a gap before a group's id gets counts of 0.

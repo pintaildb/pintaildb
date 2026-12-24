@@ -27,7 +27,9 @@ use crate::execution::result_stream::{ResultSender, StreamItem};
 use crate::execution::run_plan;
 use crate::execution::shared_groups::{SharedGroups, SharedRows};
 use crate::execution::temporary::{self, Buffered, PartitionedSpill, SpillFile};
-use crate::function::aggregates::{AggregateState, ClusteredRows, StateList, combine_states, value_keys};
+use crate::function::aggregates::{
+    AggregateState, ClusteredRows, SpilledStates, StateList, combine_states, value_keys,
+};
 use crate::function::run_states::{PackedStates, RunStates};
 use crate::function::slot_rows::{KeyShape, KeyTable, SlotAggregate, SlotRows, is_key};
 use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind, ColumnBinding};
@@ -35,6 +37,7 @@ use crate::planner::logical::{
     BoundOrderByNode, COLUMN_IDENTIFIER_ROW_ID, COLUMN_IDENTIFIER_ROW_NUMBER, CteKey, LogicalOperator, OnConflict,
     PerfectHashGroup,
 };
+use crate::storage::buffer_pool::Offloadable;
 use crate::storage::log_writer::can_serialize;
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
@@ -48,7 +51,7 @@ use pintaildb_common::sync::SleepingMutex;
 use pintaildb_common::types::{ListEntry, LogicalType, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::VectorCache;
-use pintaildb_common::vector::{DataChunk, SelectionVector, SharedStrs, StringCopy, Vector};
+use pintaildb_common::vector::{ChunkRows, DataChunk, SelectionVector, SharedStrs, StringCopy, Vector};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintaildb_parser::ast::{JoinType, SampleMethod, SampleOptions, sql_identifier};
 use std::any::Any;
@@ -247,6 +250,10 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     /// The thread of `local` sank all of morsel `batch` (`PhysicalOperator::NextBatch`), which may have had no rows.
     fn batch_done_local(&self, _local: &mut LocalSinkState, _batch: usize) -> Result<()> {
         Ok(())
+    }
+    /// How many of the `threads` of a query sink at once, for a sink that keeps the rows of each for a while.
+    fn sink_threads(&self, threads: usize) -> usize {
+        threads
     }
     /// Whether the thread of `local` should stop at the end of its morsel, until [`Self::wait_resume`] returns: a
     /// sink that can't take more rows for now (an exchange that holds too many). Clears the request.
@@ -1154,6 +1161,8 @@ struct FilterConjunct<'a> {
     positions: Vec<usize>,
     /// of a column of integers compared with constants, the range of values it keeps
     range: Option<(i64, i64)>,
+    /// those of `positions` that neither a later conjunct nor the output reads
+    last_read: Vec<usize>,
 }
 
 /// The rows of a row group a filtered scan reads and filters at once: a few vectors, so that a thread holds a part of
@@ -1394,11 +1403,20 @@ impl PhysicalTableScan {
                 column => self.table.columns[column].ty.clone(),
             }
         };
+        let reads: Vec<Vec<usize>> = merged.iter().map(|(_, positions)| positions.clone()).collect();
+        let in_output = |position: usize| self.projection.as_ref().is_none_or(|p| p.contains(&position));
         // comparisons of a column of integers with constants: the values it has are a range, which a loop over
         // them keeps (C++'s `ConstantFilter` in the scan)
         let merged = merged
             .into_iter()
-            .map(|(conjunct, positions)| {
+            .enumerate()
+            .map(|(at, (conjunct, positions))| {
+                let read_later = |position: usize| reads[at + 1..].iter().any(|later| later.contains(&position));
+                let last_read = positions
+                    .iter()
+                    .copied()
+                    .filter(|&position| !in_output(position) && !read_later(position))
+                    .collect();
                 let range = match positions.as_slice() {
                     [position] => constant_range(&conjunct, *position),
                     _ => None,
@@ -1407,6 +1425,7 @@ impl PhysicalTableScan {
                     expr: conjunct,
                     positions,
                     range,
+                    last_read,
                 }
             })
             .collect();
@@ -1452,6 +1471,7 @@ impl PhysicalTableScan {
             expr: conjunct,
             positions,
             range,
+            last_read,
         } in &plan.merged
         {
             let range = *range;
@@ -1463,14 +1483,7 @@ impl PhysicalTableScan {
             if let (Some(range), [position]) = (range, positions.as_slice()) {
                 let vector = fetched[*position].as_ref().expect("fetched above");
                 if let Some(kept) = select_range(vector, selection.len(), range) {
-                    if kept.len() < selection.len() {
-                        let kept = Arc::new(kept);
-                        let keep = SelectionVector::Explicit(Arc::clone(&kept));
-                        for vector in fetched.iter_mut().flatten() {
-                            vector.slice(&keep, kept.len());
-                        }
-                        selection = narrowed(&selection, kept);
-                    }
+                    keep_rows(&mut fetched, last_read, &mut selection, kept);
                     if selection.is_empty() {
                         return Ok(());
                     }
@@ -1489,15 +1502,8 @@ impl PhysicalTableScan {
                 && matches!(child.kind, BoundExprKind::Reference(p) if p == *position)
             {
                 let vector = fetched[*position].as_ref().expect("fetched above");
-                if let Some(kept) = filter.select(vector, selection.len(), *keep_null)
-                    && kept.len() < selection.len()
-                {
-                    let kept = Arc::new(kept);
-                    let keep = SelectionVector::Explicit(Arc::clone(&kept));
-                    for vector in fetched.iter_mut().flatten() {
-                        vector.slice(&keep, kept.len());
-                    }
-                    selection = narrowed(&selection, kept);
+                if let Some(kept) = filter.select(vector, selection.len(), *keep_null) {
+                    keep_rows(&mut fetched, last_read, &mut selection, kept);
                 }
                 if selection.is_empty() {
                     return Ok(());
@@ -1521,14 +1527,7 @@ impl PhysicalTableScan {
                     None => kept.extend((0..matched).map(|i| (start + sel.get(i)) as u32)),
                 }
             }
-            if kept.len() < selection.len() {
-                let kept = Arc::new(kept);
-                let keep = SelectionVector::Explicit(Arc::clone(&kept));
-                for vector in fetched.iter_mut().flatten() {
-                    vector.slice(&keep, kept.len());
-                }
-                selection = narrowed(&selection, kept);
-            }
+            keep_rows(&mut fetched, last_read, &mut selection, kept);
             if selection.is_empty() {
                 return Ok(());
             }
@@ -1642,6 +1641,23 @@ fn stored_as_number(ty: pintaildb_common::types::PhysicalType) -> bool {
     )
 }
 
+/// Leaves of the rows `selection` those at the positions `kept` (ascending), and of the columns `fetched` for them these
+/// rows, but none of `last_read`: nothing reads those columns any more.
+fn keep_rows(fetched: &mut [Option<Vector>], last_read: &[usize], selection: &mut Arc<Vec<u32>>, kept: Vec<u32>) {
+    for &position in last_read {
+        fetched[position] = None;
+    }
+    if kept.len() == selection.len() {
+        return;
+    }
+    let kept = Arc::new(kept);
+    let keep = SelectionVector::Explicit(Arc::clone(&kept));
+    for vector in fetched.iter_mut().flatten() {
+        vector.slice(&keep, kept.len());
+    }
+    *selection = narrowed(selection, kept);
+}
+
 /// The rows of a group that `kept` (positions in `selection`, ascending) are. `selection` is ascending, so where it is
 /// one run of rows (a window of the group, none of its vectors skipped) each is its first row plus the position:
 /// `kept` itself from row 0, without a lookup per row otherwise.
@@ -1748,7 +1764,8 @@ fn constant_range(conjunct: &BoundExpr, position: usize) -> Option<(i64, i64)> {
 /// The rows of the first `count` of `vector` whose values are in `lower..=upper`, if it holds integers.
 fn select_range(vector: &Vector, count: usize, (lower, upper): (i64, i64)) -> Option<Vec<u32>> {
     let unified = vector.to_unified(count);
-    let mut kept = Vec::with_capacity(count);
+    // room for the 64 rows past the last that `select_blocks` writes before it cuts them back
+    let mut kept = Vec::with_capacity(count + 64);
     macro_rules! keep {
         ($t:ty) => {{
             // the bounds in the column's type: no value lies past what that holds
@@ -2624,7 +2641,10 @@ impl PhysicalOperator for PhysicalExpressionScan {
 #[derive(Debug)]
 pub struct PhysicalFilter {
     pub types: Vec<LogicalType>,
+    /// the condition as the query has it, for its text
     pub condition: BoundExpr,
+    /// the condition as it is evaluated, with lookups for its lists of constants
+    pub test: BoundExpr,
     pub children: Vec<Box<dyn PhysicalOperator>>,
 }
 
@@ -2652,7 +2672,7 @@ impl PhysicalOperator for PhysicalFilter {
         parallel_expression(&self.condition)
     }
     fn execute(&self, mut input: DataChunk) -> Result<DataChunk> {
-        let (sel, count) = select(&self.condition, &input)?;
+        let (sel, count) = select(&self.test, &input)?;
         if count != input.len() {
             input.slice(&sel, count);
         }
@@ -4958,6 +4978,10 @@ const MIN_MERGE_TASK_GROUPS: usize = 8192;
 /// How many partitions the rows of an aggregate past the memory limit go into.
 const AGGREGATE_PARTITIONS: usize = 64;
 
+/// States of fewer bytes, or of a thread's share of half the memory limit, are kept rather than written to the files of so
+/// many partitions ([`PhysicalAggregate::spill_states`]) while the limit has room for them.
+const MIN_SPILLED_STATES: usize = 4 << 20;
+
 /// The most bytes the state of a thread takes of the memory limit before it needs them.
 const RESERVE_AHEAD: usize = 1 << 20;
 
@@ -4989,6 +5013,11 @@ struct AggregateSpill {
 struct SpillTarget {
     level: u32,
     files: PartitionedSpill,
+    /// in place of rows, by partition the states of its groups each time there was no room for more
+    /// ([`PhysicalAggregate::spill_states`]), a lock each as threads write theirs at once; none until the first
+    states: Vec<Mutex<Option<SpillFile>>>,
+    /// whether any states were written
+    wrote_states: AtomicBool,
 }
 
 impl SpillTarget {
@@ -4996,6 +5025,8 @@ impl SpillTarget {
         Self {
             level,
             files: PartitionedSpill::new(AGGREGATE_PARTITIONS, MemoryTag::HashTable),
+            states: (0..AGGREGATE_PARTITIONS).map(|_| Mutex::default()).collect(),
+            wrote_states: AtomicBool::new(false),
         }
     }
 
@@ -5023,9 +5054,36 @@ impl SpillTarget {
         self.files.write(partition, chunk)
     }
 
-    /// The files that rows went to, by partition.
+    /// The files that rows, or states, went to, by partition.
     fn take(&self) -> Result<Vec<Option<SpillFile>>> {
+        if self.wrote_states.swap(false, Ordering::AcqRel) {
+            return Ok(self.states.iter().map(|file| file.lock().take()).collect());
+        }
         self.files.take()
+    }
+
+    fn has_states(&self) -> bool {
+        self.wrote_states.load(Ordering::Acquire)
+    }
+
+    /// Writes `chunk`, of states, to `partition`.
+    fn write_states(&self, partition: usize, chunk: &DataChunk) -> Result<()> {
+        let mut file = self.states[partition].lock();
+        self.wrote_states.store(true, Ordering::Release);
+        match &mut *file {
+            Some(file) => file.write(chunk),
+            file => file
+                .insert(temporary::current().spill_file(MemoryTag::HashTable)?)
+                .write(chunk),
+        }
+    }
+
+    /// The file of `partition` waits for more, or to be read: it holds no file descriptor meanwhile.
+    fn park_states(&self, partition: usize) -> Result<()> {
+        match &mut *self.states[partition].lock() {
+            Some(file) => file.park(),
+            None => Ok(()),
+        }
     }
 }
 
@@ -5091,7 +5149,11 @@ struct AggregateSinkState {
     /// per aggregate, per group, the values a DISTINCT aggregate has seen
     distinct_seen: Vec<HashSet<(usize, Vec<u8>)>>,
     /// per aggregate with ORDER BY, its rows, which it sees once they can be put in order
-    ordered: Vec<Vec<OrderedRow>>,
+    ordered: Vec<HeldRows>,
+    /// what of `bytes` is for rows that wait to be folded
+    folding: FoldingRows,
+    /// what of `bytes` is for states that keep a row per value ([`PhysicalAggregate::recount_condensed`])
+    condensed: CondensedRows,
     /// roughly what the groups and states hold, and what of that the memory limit gave them
     bytes: usize,
     reserved: usize,
@@ -5314,6 +5376,7 @@ impl AggregateSinkState {
     fn new(group_types: Vec<LogicalType>, aggregates: &[BoundAggregate]) -> Self {
         // a set without groups has its one group from the start, so it has a row for no input
         let group_count = usize::from(group_types.is_empty());
+        let grouped = !group_types.is_empty();
         Self {
             group_ids: RowKeyMap::default(),
             ordered_keys: Vec::new(),
@@ -5328,7 +5391,9 @@ impl AggregateSinkState {
                 })
                 .collect(),
             distinct_seen: vec![HashSet::new(); aggregates.len()],
-            ordered: aggregates.iter().map(|_| Vec::new()).collect(),
+            ordered: aggregates.iter().map(|_| HeldRows { rows: None, grouped }).collect(),
+            folding: FoldingRows::default(),
+            condensed: CondensedRows::default(),
             bytes: 0,
             reserved: 0,
             full: false,
@@ -5562,13 +5627,159 @@ impl OrderedRun {
     }
 }
 
-/// A row an aggregate with ORDER BY has yet to see.
-#[derive(Debug)]
-struct OrderedRow {
-    group: usize,
-    key: Vec<u8>,
-    /// the aggregate's input; `None` for `count(*)`
-    value: Option<Value>,
+/// What the first `count` sort keys take in a vector, besides what one that is inlined does.
+fn key_bytes<'a>(count: usize, key: impl Fn(usize) -> &'a [u8]) -> usize {
+    (0..count)
+        .map(|row| key(row).len())
+        .filter(|&len| len > pintaildb_common::types::StringT::INLINE_LENGTH)
+        .sum()
+}
+
+/// The rows an aggregate with ORDER BY has yet to see, as they came.
+#[derive(Debug, Default)]
+struct HeldRows {
+    /// the sort key of each row (BLOB), the aggregate's input (none for `count(*)`), and its group (BIGINT) if `grouped`
+    rows: Option<ColumnDataCollection>,
+    /// whether there is more than the one group of an aggregate without GROUP BY
+    grouped: bool,
+}
+
+/// The rows that states which fold them ([`crate::function::aggregates::AggregateFunction::folding_bytes`]) may still
+/// have as they came: all of them in groups of few rows, and up to so many a group.
+#[derive(Debug, Default)]
+struct FoldingRows {
+    groups: usize,
+    rows: usize,
+    bytes: usize,
+}
+
+impl FoldingRows {
+    /// What they take more once `rows` came, of `row_bytes` each, into a state that has `groups` now, of no more than
+    /// `group_bytes` each, and `state_bytes` besides from its first row on.
+    fn add(&mut self, rows: usize, row_bytes: usize, groups: usize, group_bytes: usize, state_bytes: usize) -> usize {
+        if groups < self.groups {
+            // the state gave its groups away
+            *self = Self::default();
+        }
+        self.groups = groups;
+        self.rows += rows;
+        let bytes = (self.rows * row_bytes).min(groups * group_bytes) + groups.min(self.rows) * state_bytes;
+        let bytes = bytes.max(self.bytes);
+        bytes - std::mem::replace(&mut self.bytes, bytes)
+    }
+}
+
+/// How much the states that keep a row per value are counted to take before it is looked up what they do take.
+const RECOUNT_BYTES: usize = 1 << 20;
+
+/// What the states that keep a row per value ([`crate::function::aggregates::AggregateFunction::condenses`]) were counted
+/// to take, by the rows they saw, since what they do take was last looked up.
+#[derive(Debug, Default)]
+struct CondensedRows {
+    groups: usize,
+    bytes: usize,
+    /// at how many `bytes` to look again
+    look_at: usize,
+}
+
+/// A chunk of an aggregate's input for each group: the input, and the group of each row.
+type HeldChunk = (Option<Vector>, Vec<(usize, usize)>);
+
+impl HeldRows {
+    /// Adds a row for each of `rows`, (row of the chunk, group), whose key is `key` of the row of the chunk.
+    fn append<'a>(&mut self, rows: &[(usize, usize)], key: impl Fn(usize) -> &'a [u8], input: Option<&Vector>) {
+        if rows.is_empty() {
+            return;
+        }
+        let mut keys = Vector::new(LogicalType::BLOB, rows.len());
+        keys.set_strs(rows.iter().map(|&(row, _)| key(row)));
+        let mut columns = vec![keys];
+        if let Some(input) = input {
+            let mut input = input.clone();
+            let taken = rows.iter().map(|&(row, _)| row as u32).collect();
+            input.slice(&SelectionVector::from_vec(taken), rows.len());
+            columns.push(input);
+        }
+        if self.grouped {
+            columns.push(Vector::from_fn::<i64>(LogicalType::BIGINT, rows.len(), |at| {
+                rows[at].1 as i64
+            }));
+        }
+        let chunk = DataChunk::from_columns(columns, rows.len());
+        self.rows
+            .get_or_insert_with(|| ColumnDataCollection::new(chunk.types()))
+            .append_dense(&chunk);
+    }
+
+    fn len(&self) -> usize {
+        self.rows.as_ref().map_or(0, ColumnDataCollection::len)
+    }
+
+    /// The rows by the numbers [`ChunkRows::id`] gives them.
+    fn into_rows(self) -> Option<ChunkRows> {
+        let rows = self.rows?;
+        let types = rows.types().to_vec();
+        Some(ChunkRows::new(rows.chunks().cloned().collect(), &types, false))
+    }
+
+    /// The numbers of `rows` in the order they came.
+    fn ids(rows: &ChunkRows) -> impl Iterator<Item = u32> + '_ {
+        let chunks = rows.chunks().iter().enumerate();
+        chunks.flat_map(|(chunk, rows)| (0..rows.len()).map(move |row| ChunkRows::id(chunk, row)))
+    }
+
+    /// Gives `take` the rows in the order of their keys, those of equal keys as they came. The keys are gone by then.
+    fn in_order(self, mut take: impl FnMut(HeldChunk) -> Result<()>) -> Result<()> {
+        let (len, grouped) = (self.len(), self.grouped);
+        let Some(rows) = self.into_rows() else {
+            return Ok(());
+        };
+        // most keys differ in their first bytes, which a comparison then need not look up
+        let mut order: Vec<(u64, u32)> = Vec::with_capacity(len);
+        for id in Self::ids(&rows) {
+            let (chunk, row) = ChunkRows::position(id);
+            let key = rows.chunks()[chunk].column(0).str_at(row).unwrap_or_default();
+            let mut start = [0; 8];
+            let len = key.len().min(8);
+            start[..len].copy_from_slice(&key[..len]);
+            order.push((u64::from_be_bytes(start), id));
+        }
+        let key = |id: u32| {
+            let (chunk, row) = ChunkRows::position(id);
+            rows.chunks()[chunk].column(0).str_at(row)
+        };
+        order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| key(a.1).cmp(&key(b.1))).then(a.1.cmp(&b.1)));
+        let values: Vec<DataChunk> = rows
+            .chunks()
+            .iter()
+            .map(|chunk| DataChunk::from_columns(chunk.columns()[1..].to_vec(), chunk.len()))
+            .collect();
+        drop(rows);
+        let types = values.first().map_or_else(Vec::new, DataChunk::types);
+        let rows = (!types.is_empty()).then(|| ChunkRows::new(values, &types, false));
+        for part in order.chunks(STANDARD_VECTOR_SIZE) {
+            super::interrupt::check()?;
+            let Some(rows) = &rows else {
+                // `count(*)` of the one group
+                take((None, (0..part.len()).map(|row| (row, 0)).collect()))?;
+                continue;
+            };
+            let ids: Vec<u32> = part.iter().map(|&(_, id)| id).collect();
+            for chunk in rows.gather(&ids) {
+                let mut columns = chunk.columns().to_vec();
+                let groups = match grouped.then(|| columns.pop()).flatten() {
+                    Some(groups) => groups.data::<i64>()[..chunk.len()]
+                        .iter()
+                        .enumerate()
+                        .map(|(row, &group)| (row, group as usize))
+                        .collect(),
+                    None => (0..chunk.len()).map(|row| (row, 0)).collect(),
+                };
+                take((columns.pop(), groups))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The condition and the column of an aggregate of `CASE WHEN condition THEN column END`, where it is the aggregate of
@@ -5767,6 +5978,16 @@ impl PhysicalAggregate {
         2 * list.state_size() + 32 + apart
     }
 
+    /// Whether an aggregate keeps values of its rows or holds them back, other than those DISTINCT has seen.
+    fn keeps_values(&self) -> bool {
+        self.aggregates.iter().any(|a| {
+            !a.order_by.is_empty()
+                || a.children
+                    .first()
+                    .is_some_and(|child| a.function.keeps_values(&child.return_type))
+        })
+    }
+
     /// Roughly what the states hold for each input row, besides the groups: rows that an
     /// aggregate keeps, the values DISTINCT has seen, and the rows ORDER BY holds back.
     fn bytes_per_row(&self) -> usize {
@@ -5777,25 +5998,98 @@ impl PhysicalAggregate {
             * (std::mem::size_of::<Value>() + 16)
     }
 
-    /// What the aggregates that keep their rows' values take for `rows` rows of `inputs`: a value
-    /// each, and the bytes of a string or BLOB (or BIT) past what a value holds inline.
+    /// What the states grow by for `rows` rows of `inputs`: the values an aggregate keeps, those DISTINCT has seen, and
+    /// the rows ORDER BY holds back.
     fn bytes_of(&self, inputs: &[AggregateInput], rows: usize) -> usize {
-        let mut bytes = rows * self.bytes_per_row();
+        let mut bytes = 0;
         for (aggregate, input) in self.aggregates.iter().zip(inputs) {
-            let keeps = aggregate.distinct || !aggregate.order_by.is_empty() || keeps_rows(aggregate.function.kind);
-            let Some(vector) = input.input.as_ref().filter(|_| keeps) else {
-                continue;
-            };
-            if vector.logical_type().physical_type() != pintaildb_common::types::PhysicalType::Varchar {
-                continue;
+            let vector = input.input.as_ref();
+            let filtered = input.filtered.as_deref();
+            let taken = filtered.map_or(rows, <[usize]>::len);
+            // (what DISTINCT has seen can't spill without groups, and is not counted then)
+            if aggregate.distinct && self.spill.is_some() {
+                bytes += taken * (std::mem::size_of::<Value>() + 16)
+                    + vector.map_or(0, |vector| {
+                        crate::function::aggregates::text_bytes(vector, filtered, rows)
+                    });
             }
-            let count = |row: usize| vector.str_at(row).map_or(0, <[u8]>::len);
-            bytes += match &input.filtered {
-                Some(filtered) => filtered.iter().map(|&row| count(row)).sum::<usize>(),
-                None => (0..rows).map(count).sum::<usize>(),
-            };
+            if let Some(keys) = &input.order_keys {
+                bytes += Self::ordered_bytes(vector, filtered, rows, !self.groups.is_empty())
+                    + key_bytes(taken, |row| keys[filtered.map_or(row, |rows| rows[row])].as_slice());
+            } else if let Some(vector) = vector
+                && !aggregate.distinct
+            {
+                bytes += aggregate.function.kept_bytes(vector, filtered, rows);
+            }
         }
         bytes
+    }
+
+    /// Takes off what `state` was counted to take for states that keep a row per value, not one per row, once that has
+    /// doubled. The bytes of the last chunk, whose inputs are `inputs`, are not part of `state.bytes` yet.
+    fn recount_condensed(&self, state: &mut AggregateSinkState, inputs: &[AggregateInput], rows: usize) {
+        let condenses = |aggregate: &BoundAggregate| {
+            aggregate.function.condenses() && !aggregate.distinct && aggregate.order_by.is_empty()
+        };
+        if !self.aggregates.iter().any(condenses) {
+            return;
+        }
+        let groups = state.states.first().map_or(1, StateList::len);
+        if groups < state.condensed.groups || state.bytes < state.condensed.bytes {
+            // the state gave its groups away
+            state.condensed = CondensedRows::default();
+        }
+        state.condensed.groups = groups;
+        let of = || {
+            self.aggregates
+                .iter()
+                .enumerate()
+                .filter(|(_, aggregate)| condenses(aggregate))
+        };
+        for (i, aggregate) in of() {
+            if let Some(vector) = &inputs[i].input {
+                let filtered = inputs[i].filtered.as_deref();
+                state.condensed.bytes += aggregate.function.kept_bytes(vector, filtered, rows);
+            }
+        }
+        if state.condensed.bytes < state.condensed.look_at.max(RECOUNT_BYTES) {
+            return;
+        }
+        let taken: usize = of()
+            .map(|(i, _)| crate::function::aggregates::AggregateFunction::condensed_bytes(&state.states[i]))
+            .sum();
+        let counted = std::mem::replace(&mut state.condensed.bytes, taken);
+        state.condensed.look_at = taken * 2;
+        state.bytes = state.bytes.saturating_sub(counted.saturating_sub(taken));
+    }
+
+    /// What `rows` rows add to those that states of `state` have yet to fold.
+    fn folding_bytes(&self, state: &mut AggregateSinkState, inputs: &[AggregateInput], rows: usize) -> usize {
+        self.recount_condensed(state, inputs, rows);
+        let groups = state.states.first().map_or(1, StateList::len);
+        let (mut row_bytes, mut group_bytes, mut state_bytes) = (0, 0, 0);
+        for (aggregate, input) in self.aggregates.iter().zip(inputs) {
+            let vector = input
+                .input
+                .as_ref()
+                .filter(|_| !aggregate.distinct && aggregate.order_by.is_empty());
+            let Some(vector) = vector else {
+                continue;
+            };
+            let filtered = input.filtered.as_deref();
+            let taken = filtered.map_or(rows, <[usize]>::len).max(1);
+            let text = || crate::function::aggregates::text_bytes(vector, filtered, rows) / taken;
+            let folding = aggregate.function.folding_bytes(vector.logical_type(), groups, text);
+            if let Some((row, group, state)) = folding {
+                row_bytes += row;
+                group_bytes += group;
+                state_bytes += state;
+            }
+        }
+        match row_bytes {
+            0 => 0,
+            _ => state.folding.add(rows, row_bytes, groups, group_bytes, state_bytes),
+        }
     }
 
     /// Sinks `chunk` into `states`. Past the memory limit, the rows of groups the state does not
@@ -5812,8 +6106,11 @@ impl PhysicalAggregate {
         let Some(target) = target.filter(|_| totals.is_none()) else {
             let inputs = self.sink_inputs(chunk)?;
             self.sink_into(chunk, &inputs, states)?;
+            // each grouping set keeps the rows, counted with the first
+            let sets = states.len();
             let state = &mut states[0];
-            state.bytes += self.bytes_of(&inputs.1, chunk.len());
+            state.bytes +=
+                sets * (self.bytes_of(&inputs.1, chunk.len()) + self.folding_bytes(state, &inputs.1, chunk.len()));
             // a scan's totals can't spill, but where it can give rows instead, the state is full once the limit
             // gives no more, and the scan gives the rows of the row groups it starts from then on, whose new groups
             // spill: only those of the row groups already started go past what the state was given
@@ -5826,6 +6123,13 @@ impl PhysicalAggregate {
             }
             return Ok(());
         };
+        if self.spills_states() {
+            let inputs = self.sink_inputs(chunk)?;
+            self.sink_into(chunk, &inputs, states)?;
+            states[0].bytes +=
+                self.bytes_of(&inputs.1, chunk.len()) + self.folding_bytes(&mut states[0], &inputs.1, chunk.len());
+            return self.charge_or_spill_states(&mut states[0], Some(target));
+        }
         // the chunk, or the rows of it whose groups are known while the others spill: copied only for those
         let mut known = std::borrow::Cow::Borrowed(chunk);
         if states[0].full {
@@ -5878,9 +6182,38 @@ impl PhysicalAggregate {
         let inputs = self.sink_inputs(&known)?;
         self.sink_into(&known, &inputs, states)?;
         let state = &mut states[0];
+        state.bytes += self.bytes_of(&inputs.1, known.len()) + self.folding_bytes(state, &inputs.1, known.len());
         if !state.full {
-            state.bytes += self.bytes_of(&inputs.1, known.len());
             self.charge_states(state, true)?;
+        } else if self.keeps_values() {
+            // the rows of the groups it has take memory still, which the limit gives or not
+            self.charge_states(state, false)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::charge_states`] of an aggregate that [`Self::spills_states`], which it does to `target` when the limit
+    /// gives no more.
+    fn charge_or_spill_states(&self, state: &mut AggregateSinkState, target: Option<&SpillTarget>) -> Result<()> {
+        let Some(target) = target else {
+            return self.charge_states(state, false);
+        };
+        self.charge_states(state, true)?;
+        // a few rows a file, over and over, take far longer than the memory is worth
+        if state.full
+            && let Some(spill) = &self.spill
+        {
+            let memory = temporary::current();
+            let kept = (memory.limit() / 2 / memory.threads().max(1)).min(MIN_SPILLED_STATES);
+            let more = state.bytes.saturating_sub(state.reserved);
+            if state.bytes < kept && spill.memory.try_hold(more) {
+                state.reserved += more;
+                spill.reserved.fetch_add(more, Ordering::Relaxed);
+                state.full = false;
+            }
+        }
+        if state.full {
+            self.spill_states(state, target)?;
         }
         Ok(())
     }
@@ -6032,19 +6365,277 @@ impl PhysicalAggregate {
         Ok(taken)
     }
 
-    /// What ORDER BY held back goes in now, a row at a time, in order (stably, like the C++ baseline).
+    /// What ORDER BY held back goes in now, in order (stably, like the C++ baseline).
     fn finish_ordered(&self, state: &mut AggregateSinkState) -> Result<()> {
         for (i, aggregate) in self.aggregates.iter().enumerate() {
-            let mut rows = std::mem::take(&mut state.ordered[i]);
-            rows.sort_by(|a, b| a.key.cmp(&b.key));
-            for row in rows {
-                let input = row.value.as_ref().map(Vector::constant);
+            let grouped = state.ordered[i].grouped;
+            let rows = std::mem::replace(&mut state.ordered[i], HeldRows { rows: None, grouped });
+            // once in order, they need no keys
+            let mut keys = rows.len() * std::mem::size_of::<pintaildb_common::types::StringT>();
+            rows.in_order(|(input, rows)| {
+                state.bytes = state.bytes.saturating_sub(std::mem::take(&mut keys));
                 aggregate
                     .function
-                    .update_list(input.as_ref(), 1, &[(0, row.group)], &mut state.states[i])?;
-            }
+                    .update_list(input.as_ref(), rows.len(), &rows, &mut state.states[i])?;
+                if let Some(input) = &input {
+                    state.bytes += aggregate.function.kept_bytes(input, None, rows.len());
+                }
+                self.charge_states(state, false)
+            })?;
         }
         Ok(())
+    }
+
+    /// Whether the aggregate, out of room, writes the states of its groups to files and starts anew
+    /// ([`Self::spill_states`]), rather than keep its groups and write the rows of new ones: where it keeps the values
+    /// of rows, those of the groups it has would go on taking memory. DISTINCT needs the values it has seen, which are
+    /// not written.
+    fn spills_states(&self) -> bool {
+        self.spill.is_some()
+            && self.keeps_values()
+            && self
+                .aggregates
+                .iter()
+                .all(|a| !a.distinct && a.function.can_spill_states())
+            && can_serialize(&self.state_types())
+    }
+
+    /// The columns of [`Self::spill_states`]: the groups; for each aggregate a part of the state; for each with ORDER
+    /// BY the sort key and the input of a row it holds back; and which of those aggregates the row is of, or -1 for a
+    /// row of states.
+    fn state_types(&self) -> Vec<LogicalType> {
+        let set = &self.grouping_sets[0];
+        let groups = set.groups.iter().map(|&g| self.groups[g].return_type.clone());
+        let states = self.aggregates.iter().map(|_| LogicalType::BLOB);
+        let ordered = self.aggregates.iter().filter(|a| !a.order_by.is_empty()).flat_map(|a| {
+            std::iter::once(LogicalType::BLOB).chain(a.children.first().map(|child| child.return_type.clone()))
+        });
+        groups
+            .chain(states)
+            .chain(ordered)
+            .chain(std::iter::once(LogicalType::BIGINT))
+            .collect()
+    }
+
+    /// Writes the groups of `state` with their states, and the rows ORDER BY holds back, to the partitions of `target`,
+    /// and leaves it empty, with nothing taken from the limit. The states of a group written each time are combined in
+    /// that order when its partition is read ([`Self::read_states`]), which gives what it would have been in memory.
+    fn spill_states(&self, state: &mut AggregateSinkState, target: &SpillTarget) -> Result<()> {
+        /// About as much goes into a chunk of a file.
+        const CHUNK_BYTES: usize = 1 << 20;
+        let types = state.group_values.types().to_vec();
+        let old = std::mem::replace(state, AggregateSinkState::new(types.clone(), &self.aggregates));
+        if let Some(spill) = &self.spill {
+            let given = old.reserved.min(spill.reserved.load(Ordering::Relaxed));
+            spill.reserved.fetch_sub(given, Ordering::Relaxed);
+        }
+        let reserved = old.reserved;
+        let (partitions, values): (Vec<usize>, Vec<DataChunk>) = match &old.table {
+            Some(table) => {
+                // (groups that came in order have no hash in the table)
+                let values: Vec<DataChunk> = table.scan().collect();
+                let mut partitions = Vec::with_capacity(table.len());
+                for chunk in &values {
+                    let hashes = GroupTable::hash(chunk)?;
+                    partitions.extend(hashes.into_iter().map(|hash| target.partition_of_hash(hash)));
+                }
+                (partitions, values)
+            }
+            None => {
+                let mut partitions = vec![0; old.group_count];
+                for (key, &group) in &old.group_ids {
+                    partitions[group] = target.partition(key);
+                }
+                (partitions, old.group_values.chunks().cloned().collect())
+            }
+        };
+        let values = ChunkRows::new(values, &types, false);
+        let ids: Vec<u32> = values
+            .chunks()
+            .iter()
+            .enumerate()
+            .flat_map(|(chunk, rows)| (0..rows.len()).map(move |row| ChunkRows::id(chunk, row)))
+            .collect();
+        let all_types = self.state_types();
+        // a chunk of the groups `groups`, with `columns` at their places and the others NULL
+        let write = |partition: usize, groups: &[u32], mut columns: Vec<(usize, Vector)>| -> Result<()> {
+            let gathered = values.gather(groups);
+            let mut all: Vec<Vector> = all_types.iter().cloned().map(Vector::constant_null).collect();
+            for chunk in gathered {
+                for (at, column) in chunk.into_columns().into_iter().enumerate() {
+                    all[at] = column;
+                }
+            }
+            for (at, column) in columns.drain(..) {
+                all[at] = column;
+            }
+            target.write_states(partition, &DataChunk::from_columns(all, groups.len()))
+        };
+        let mut by_partition: Vec<Vec<usize>> = vec![Vec::new(); AGGREGATE_PARTITIONS];
+        for (group, &partition) in partitions.iter().enumerate() {
+            by_partition[partition].push(group);
+        }
+        let mut states: Vec<Vec<AggregateState>> = old.states.into_iter().map(StateList::into_states).collect();
+        let mut spilled = SpilledStates::default();
+        let marker = all_types.len() - 1;
+        for (partition, groups) in by_partition.iter().enumerate() {
+            super::interrupt::check()?;
+            let mut rows: Vec<u32> = Vec::new();
+            let mut parts: Vec<Vec<Option<Vec<u8>>>> = vec![Vec::new(); states.len()];
+            let mut bytes = 0;
+            let end = |rows: &mut Vec<u32>, parts: &mut Vec<Vec<Option<Vec<u8>>>>| -> Result<()> {
+                if rows.is_empty() {
+                    return Ok(());
+                }
+                let mut columns = vec![(marker, Vector::constant(&Value::bigint(-1)))];
+                for (i, parts) in parts.iter_mut().enumerate() {
+                    let mut column = Vector::new(LogicalType::BLOB, parts.len());
+                    column.set_strs(parts.iter().map(|part| part.as_deref().unwrap_or_default()));
+                    for (row, _) in parts.iter().enumerate().filter(|(_, part)| part.is_none()) {
+                        column.set_null(row, true);
+                    }
+                    columns.push((types.len() + i, column));
+                    parts.clear();
+                }
+                write(partition, rows, columns)?;
+                rows.clear();
+                Ok(())
+            };
+            for &group in groups {
+                let taken: Vec<AggregateState> = states
+                    .iter_mut()
+                    .zip(&self.aggregates)
+                    .map(|(states, a)| std::mem::replace(&mut states[group], a.function.kind.initial_state()))
+                    .collect();
+                let mut from: Vec<Option<usize>> = vec![Some(0); taken.len()];
+                while rows.last() != Some(&ids[group]) || from.iter().any(Option::is_some) {
+                    rows.push(ids[group]);
+                    for ((state, from), parts) in taken.iter().zip(&mut from).zip(&mut parts) {
+                        let part = match *from {
+                            Some(at) => {
+                                let (part, next) = spilled.write(state, at)?;
+                                *from = next;
+                                bytes += part.len();
+                                Some(part)
+                            }
+                            None => None,
+                        };
+                        parts.push(part);
+                    }
+                    if rows.len() == STANDARD_VECTOR_SIZE || bytes >= CHUNK_BYTES {
+                        end(&mut rows, &mut parts)?;
+                        bytes = 0;
+                        if from.iter().all(Option::is_none) {
+                            break;
+                        }
+                    }
+                }
+            }
+            end(&mut rows, &mut parts)?;
+            target.park_states(partition)?;
+        }
+        drop(states);
+        let mut at = types.len() + self.aggregates.len();
+        for (i, (aggregate, ordered)) in self.aggregates.iter().zip(old.ordered).enumerate() {
+            if aggregate.order_by.is_empty() {
+                continue;
+            }
+            if let Some(held) = ordered.into_rows() {
+                let last = held.chunks()[0].column_count() - 1;
+                let group_of = |id: u32| {
+                    let (chunk, row) = ChunkRows::position(id);
+                    held.chunks()[chunk].column(last).data::<i64>()[row] as usize
+                };
+                let mut rows: Vec<Vec<u32>> = vec![Vec::new(); AGGREGATE_PARTITIONS];
+                for id in HeldRows::ids(&held) {
+                    rows[partitions[group_of(id)]].push(id);
+                }
+                for (partition, rows) in rows.iter().enumerate() {
+                    for rows in rows.chunks(STANDARD_VECTOR_SIZE) {
+                        let groups: Vec<u32> = rows.iter().map(|&id| ids[group_of(id)]).collect();
+                        for chunk in held.gather(rows) {
+                            let mut columns = vec![(marker, Vector::constant(&Value::bigint(i as i64)))];
+                            columns.extend(
+                                chunk
+                                    .into_columns()
+                                    .into_iter()
+                                    .take(last)
+                                    .enumerate()
+                                    .map(|(column, vector)| (at + column, vector)),
+                            );
+                            write(partition, &groups, columns)?;
+                        }
+                    }
+                    target.park_states(partition)?;
+                }
+            }
+            at += 1 + aggregate.children.len().min(1);
+        }
+        if let Some(spill) = &self.spill {
+            spill.memory.release(reserved);
+        }
+        Ok(())
+    }
+
+    /// Combines a chunk [`Self::spill_states`] wrote into `state`.
+    fn read_states(&self, chunk: &DataChunk, state: &mut AggregateSinkState) -> Result<()> {
+        let set = &self.grouping_sets[0];
+        let mut vectors: Vec<Vector> = self
+            .groups
+            .iter()
+            .map(|group| Vector::constant_null(group.return_type.clone()))
+            .collect();
+        for (at, &group) in set.groups.iter().enumerate() {
+            vectors[group] = chunk.column(at).clone();
+        }
+        let found = self.find_groups(set, &vectors, chunk.len(), state)?;
+        let ids = found.ids();
+        let marker = chunk.column(chunk.column_count() - 1).to_unified(chunk.len());
+        // the rows of a chunk are all of states, or all held back by one aggregate
+        let of = marker.data::<i64>()[marker.sel.get(0)];
+        let mut spilled = SpilledStates::default();
+        let mut at = set.groups.len() + self.aggregates.len();
+        for (i, aggregate) in self.aggregates.iter().enumerate() {
+            let input = aggregate.children.first().map(|child| &child.return_type);
+            if of < 0 {
+                let parts = chunk.column(set.groups.len() + i).to_unified(chunk.len());
+                for (row, &group) in ids.iter().enumerate() {
+                    if !parts.is_valid(row) {
+                        continue;
+                    }
+                    let part = parts.str_at(row);
+                    let kind = aggregate.function.kind;
+                    let read = spilled.read(kind, input, part)?;
+                    state.states[i].combine_at(group, read, kind)?;
+                    state.bytes += input.map_or(0, |input| aggregate.function.read_bytes(input, part.len()));
+                }
+            }
+            if aggregate.order_by.is_empty() {
+                continue;
+            }
+            if of == i as i64 {
+                let keys = chunk.column(at).to_unified(chunk.len());
+                let rows: Vec<(usize, usize)> = ids.iter().copied().enumerate().collect();
+                let input = input.map(|_| chunk.column(at + 1));
+                state.ordered[i].append(&rows, |row| keys.str_at(row), input);
+                state.bytes +=
+                    Self::ordered_bytes(input, None, chunk.len(), true) + key_bytes(rows.len(), |row| keys.str_at(row));
+            }
+            at += 1 + usize::from(input.is_some());
+        }
+        Ok(())
+    }
+
+    /// What rows that ORDER BY holds back take, besides their sort keys, and while they are put in order.
+    fn ordered_bytes(input: Option<&Vector>, rows: Option<&[usize]>, count: usize, grouped: bool) -> usize {
+        // the key of a row; its place in the order, with what it is compared by first; and its group
+        let row = 16 + 16 + if grouped { 8 } else { 0 };
+        let taken = rows.map_or(count, <[usize]>::len);
+        let value = input.map_or(0, |input| match input.physical_type() {
+            _ if input.logical_type().is_nested() => 64,
+            physical => physical.size(),
+        });
+        taken * (row + value) + input.map_or(0, |input| crate::function::aggregates::text_bytes(input, rows, count))
     }
 
     /// The partitions that rows spilled to at `target`, each with its groups in memory when
@@ -6055,6 +6646,10 @@ impl PhysicalAggregate {
         target: &SpillTarget,
         threads: bool,
     ) -> Result<Vec<PendingPartition>> {
+        // what states are in memory still come after those in the files
+        if target.has_states() {
+            self.spill_states(state, target)?;
+        }
         let files = target.take()?;
         let wanted: Vec<bool> = files.iter().map(|file| threads && file.is_some()).collect();
         let mut groups = self.take_partitions(state, target, &wanted)?;
@@ -6105,8 +6700,14 @@ impl PhysicalAggregate {
         let mut states = vec![state];
         let target = (partition.level <= MAX_AGGREGATE_SPILL_LEVEL).then(|| SpillTarget::new(partition.level));
         let mut reader = partition.file.into_reader()?;
+        let of_states = self.spills_states();
         while let Some(chunk) = reader.next_chunk()? {
-            self.sink_chunk(&chunk, &mut states, target.as_ref())?;
+            if of_states {
+                self.read_states(&chunk, &mut states[0])?;
+                self.charge_or_spill_states(&mut states[0], target.as_ref())?;
+            } else {
+                self.sink_chunk(&chunk, &mut states, target.as_ref())?;
+            }
         }
         drop(reader);
         let mut state = states.pop().expect("one state");
@@ -6115,7 +6716,7 @@ impl PhysicalAggregate {
         }
         self.finish_ordered(&mut state)?;
         let mut output = Vec::new();
-        self.set_output(set, &state, &mut output)?;
+        self.set_output(set, &mut state, &mut output)?;
         Ok((output, state.reserved))
     }
 
@@ -7172,34 +7773,35 @@ impl PhysicalAggregate {
 
     /// The rows of a grouping set: its groups, NULL for the others, then the aggregates and the
     /// results of the GROUPING calls.
-    fn set_output(&self, set: &GroupingSet, state: &AggregateSinkState, output: &mut Vec<DataChunk>) -> Result<()> {
+    fn set_output(&self, set: &GroupingSet, state: &mut AggregateSinkState, output: &mut Vec<DataChunk>) -> Result<()> {
         match &state.table {
-            Some(table) => self.set_output_of(set, state, table.scan().map(GroupValues::Chunk), output),
+            Some(table) => self.set_output_of(set, &mut state.states, table.scan().map(GroupValues::Chunk), output),
             None => self.set_output_of(
                 set,
-                state,
+                &mut state.states,
                 state.group_values.chunks().cloned().map(GroupValues::Chunk),
                 output,
             ),
         }
     }
 
-    /// [`Self::set_output`] of a state whose groups have the values `values`, in the order of their ids.
+    /// [`Self::set_output`] of the states `states`, which are not needed afterwards, of groups that have the values
+    /// `values`, in the order of their ids.
     fn set_output_of(
         &self,
         set: &GroupingSet,
-        state: &AggregateSinkState,
+        states: &mut [StateList],
         values: impl Iterator<Item = GroupValues>,
         output: &mut Vec<DataChunk>,
     ) -> Result<()> {
-        let finalize = |group: usize, count: usize| -> Result<Vec<Vector>> {
+        let mut finalize = |group: usize, count: usize| -> Result<Vec<Vector>> {
             self.aggregates
                 .iter()
-                .zip(&state.states)
+                .zip(states.iter_mut())
                 .map(|(aggregate, states)| {
                     let mut column = Vector::new(aggregate.return_type.clone(), count);
                     let input = aggregate.children.first().map(|c| &c.return_type);
-                    aggregate.function.finalize_list_into(
+                    aggregate.function.finish_list_into(
                         states,
                         group..group + count,
                         &aggregate.return_type,
@@ -7210,7 +7812,7 @@ impl PhysicalAggregate {
                 })
                 .collect()
         };
-        let row_chunk = |group_columns: &[Vector], group: usize, count: usize| -> Result<DataChunk> {
+        let mut row_chunk = |group_columns: &[Vector], group: usize, count: usize| -> Result<DataChunk> {
             let mut columns: Vec<Vector> = self
                 .groups
                 .iter()
@@ -7295,13 +7897,8 @@ impl PhysicalOperator for PhysicalAggregate {
         true
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
-        if self.spill.is_some() {
-            let mut states = self.state.lock();
-            return self.sink_chunk(chunk, &mut states, self.spill.as_ref().map(|s| &s.target));
-        }
-        let inputs = self.sink_inputs(chunk)?;
         let mut states = self.state.lock();
-        self.sink_into(chunk, &inputs, &mut states)
+        self.sink_chunk(chunk, &mut states, self.spill.as_ref().map(|s| &s.target))
     }
     fn parallel_sink(&self) -> bool {
         self.grouping_sets.len() == 1
@@ -7312,6 +7909,8 @@ impl PhysicalOperator for PhysicalAggregate {
                     // `combine_aggr` keeps its states and combines them at the end, which threads can each keep
                     // a part of: the states it is planned for combine in any order (`CanCombineAggregateState`)
                     && (a.function.kind.is_order_independent()
+                        || (self.has_few_groups()
+                            && a.children.first().is_some_and(|input| a.function.splits_exactly(&input.return_type)))
                         // `arg_min` and `arg_max` of groups: a thread's best row of a group, the better of them kept,
                         // as C++'s threads combine `ArgMinMaxState`s. Without groups they see their rows in order, as
                         // C++'s ungrouped aggregate does an aggregate that depends on it (`SinkOrderDependent`)
@@ -7331,7 +7930,8 @@ impl PhysicalOperator for PhysicalAggregate {
             .map(|set| {
                 let types = set.groups.iter().map(|&g| self.groups[g].return_type.clone()).collect();
                 let mut state = AggregateSinkState::new(types, &self.aggregates);
-                state.may_flush = true;
+                // (states that keep values stay in the table, from which they go to files when there is no more room)
+                state.may_flush = !self.keeps_values();
                 state
             })
             .collect();
@@ -7388,6 +7988,17 @@ impl PhysicalOperator for PhysicalAggregate {
             let local = local.pop().expect("one state");
             let mut states = self.state.lock();
             return self.combine_slots(&mut states[0], local);
+        }
+        // once a thread wrote states to files, those of the others follow, each written by its thread
+        if let Some(spill) = &self.spill
+            && local.len() == 1
+            && self.spills_states()
+            && spill.target.has_states()
+        {
+            if !local[0].is_fresh() {
+                self.spill_states(&mut local[0], &spill.target)?;
+            }
+            return Ok(());
         }
         // a state that never spilled waits for the others, to be put together by partition; so does one that spilled,
         // when its groups are in a table: they then wait in their pieces for the partitions they are of
@@ -7456,6 +8067,26 @@ impl PhysicalOperator for PhysicalAggregate {
             }
         }
         if let Some(spill) = &self.spill
+            && !locals.is_empty()
+            && spill.target.has_states()
+        {
+            // states of threads that were done before another wrote its states to files: they go there too, so that the
+            // groups of a partition are all in its file
+            super::workers::each(
+                std::mem::take(&mut locals)
+                    .into_iter()
+                    .map(|local| {
+                        move || -> Result<()> {
+                            let types = local.group_values.types().to_vec();
+                            let mut state = AggregateSinkState::new(types, &self.aggregates);
+                            self.merge_groups(&mut state, local)?;
+                            self.spill_states(&mut state, &spill.target)
+                        }
+                    })
+                    .collect(),
+            )?;
+        }
+        if let Some(spill) = &self.spill
             && locals.iter().any(|local| local.full)
             && !self.merged_locals.load(Ordering::Relaxed)
             && states.len() == 1
@@ -7479,6 +8110,7 @@ impl PhysicalOperator for PhysicalAggregate {
                 }
                 locals.push(state);
             }
+            let held: usize = locals.iter().map(|local| local.reserved).sum();
             // one thread's table that went into its partitions once has each group once there: they are the
             // output as they are, without a table to find them in again
             let empty = states[0].group_count == 0
@@ -7498,6 +8130,8 @@ impl PhysicalOperator for PhysicalAggregate {
                     spill.spilled.store(false, Ordering::Relaxed);
                     spill.pending.lock().clear();
                     spill.memory.release(spill.reserved.swap(0, Ordering::Relaxed));
+                } else {
+                    temporary::current().release(MemoryTag::HashTable, held);
                 }
                 *self.output.lock() = output;
                 return Ok(());
@@ -7509,6 +8143,8 @@ impl PhysicalOperator for PhysicalAggregate {
                     spill.spilled.store(false, Ordering::Relaxed);
                     spill.pending.lock().clear();
                     spill.memory.release(spill.reserved.swap(0, Ordering::Relaxed));
+                } else {
+                    temporary::current().release(MemoryTag::HashTable, held);
                 }
                 *self.output.lock() = output;
                 return Ok(());
@@ -7528,10 +8164,11 @@ impl PhysicalOperator for PhysicalAggregate {
         for (set, state) in self.grouping_sets.iter().zip(states.iter_mut()) {
             self.finish_ordered(state)?;
             self.set_output(set, state, &mut output)?;
-            if self.spill.is_some() {
-                // the output has what it held, and the partitions need the room
-                let types = state.group_values.types().to_vec();
-                *state = AggregateSinkState::new(types, &self.aggregates);
+            // the output has what it held, and the partitions need the room
+            let types = state.group_values.types().to_vec();
+            let old = std::mem::replace(state, AggregateSinkState::new(types, &self.aggregates));
+            if self.spill.is_none() {
+                temporary::current().release(MemoryTag::HashTable, old.reserved);
             }
         }
         *self.output.lock() = output;
@@ -7695,6 +8332,19 @@ fn slots_of_one(ranges: &[PerfectHashGroup], column: &Vector, count: usize, rows
 }
 
 impl PhysicalAggregate {
+    /// Whether there are surely few groups: none are asked for, or the bounds of their values allow no more than some
+    /// thousands (`perfect_ht_threshold` by default). Only then do threads each keep states with the values of their
+    /// rows: with many groups of few rows, most groups would have a state in every thread, which takes more memory and
+    /// time than one thread's states.
+    fn has_few_groups(&self) -> bool {
+        const FEW_GROUP_BITS: u32 = 12;
+        self.groups.is_empty()
+            || self
+                .perfect_hash
+                .as_ref()
+                .is_some_and(|ranges| ranges.iter().map(|range| range.bits).sum::<u32>() <= FEW_GROUP_BITS)
+    }
+
     /// The ranges of a perfect hash aggregate whose states sit by slot, as C++'s `PerfectAggregateHashTable` keeps
     /// them: a row's slot is its group, found without a table. Only for ranges of few slots, as each thread has a
     /// state for every one, and aggregates that keep no rows of their own (DISTINCT, ORDER BY, `list`).
@@ -8202,7 +8852,7 @@ impl PhysicalAggregate {
                                 state.states = table.lists(slots);
                                 let keys = GroupValues::Chunk(keys_chunk(&table, &texts, types, slots));
                                 let values = std::iter::once(keys);
-                                self.set_output_of(&self.grouping_sets[0], &state, values, &mut output)?;
+                                self.set_output_of(&self.grouping_sets[0], &mut state.states, values, &mut output)?;
                             }
                             if let Some(spare) = spare {
                                 spare.keep(table);
@@ -8559,7 +9209,7 @@ impl PhysicalAggregate {
             GroupValues::Chunk(DataChunk::from_columns(columns, slots.len()))
         });
         let mut output = Vec::new();
-        self.set_output_of(&self.grouping_sets[0], &state, values, &mut output)?;
+        self.set_output_of(&self.grouping_sets[0], &mut state.states, values, &mut output)?;
         Ok(output)
     }
 
@@ -8859,7 +9509,7 @@ impl PhysicalAggregate {
                             self.merge_groups(&mut merged, part)?;
                         }
                         let mut output = Vec::new();
-                        self.set_output(set, &merged, &mut output)?;
+                        self.set_output(set, &mut merged, &mut output)?;
                         Ok(output)
                     }
                 })
@@ -9065,7 +9715,7 @@ impl PhysicalAggregate {
             let mut state = AggregateSinkState::new(types.clone(), &self.aggregates);
             state.group_count = part.hashes.len();
             state.states = part.take_states();
-            self.set_output_of(set, &state, values.into_iter(), &mut output)?;
+            self.set_output_of(set, &mut state.states, values.into_iter(), &mut output)?;
         }
         Ok(output)
     }
@@ -9159,7 +9809,7 @@ impl PhysicalAggregate {
                 first += count;
             }
             let mut output = Vec::new();
-            self.set_output_of(set, &merged, values.into_iter(), &mut output)?;
+            self.set_output_of(set, &mut merged.states, values.into_iter(), &mut output)?;
             Ok(output)
         };
         // as many threads as the query has (`threads`), not one per core: with every core, the merge took 16 threads
@@ -9244,13 +9894,18 @@ impl PhysicalAggregate {
                                 first = groups.end;
                                 state.states = packed.iter().map(|packed| packed.range(groups.clone())).collect();
                                 let values = std::iter::once(GroupValues::Chunk(chunk));
-                                self.set_output_of(set, &state, values, &mut output)?;
+                                self.set_output_of(set, &mut state.states, values, &mut output)?;
                             }
                             return Ok(output);
                         }
                         let (values, states) = run.into_lists();
                         state.states = states;
-                        self.set_output_of(set, &state, values.into_iter().map(GroupValues::Chunk), &mut output)?;
+                        self.set_output_of(
+                            set,
+                            &mut state.states,
+                            values.into_iter().map(GroupValues::Chunk),
+                            &mut output,
+                        )?;
                         Ok(output)
                     }
                 })
@@ -9322,6 +9977,9 @@ impl PhysicalAggregate {
 
     /// `CombineStates`: the groups of a thread go into `state`.
     fn merge_groups(&self, state: &mut AggregateSinkState, mut local: AggregateSinkState) -> Result<()> {
+        // what the groups hold of the limit goes with them
+        state.bytes += std::mem::take(&mut local.bytes);
+        state.reserved += std::mem::take(&mut local.reserved);
         // a table whose rows are in partitions gives its groups to its pieces, and the rows with them
         if local.table.as_ref().is_some_and(GroupTable::has_partitions) {
             self.flush_table(&mut local, false)?;
@@ -9563,15 +10221,7 @@ impl PhysicalAggregate {
                     distinct.keep_new(&mut rows, &mut state.distinct_seen[i])?;
                 }
                 if let Some(keys) = &input.order_keys {
-                    let ordered = &mut state.ordered[i];
-                    for &(row, group) in &rows {
-                        ordered.push(OrderedRow {
-                            group,
-                            key: keys[row].clone(),
-                            value: input.input.as_ref().map(|input| input.get_value(row)),
-                        });
-                    }
-                    check_buffered_rows(&[LogicalType::HUGEINT, LogicalType::HUGEINT], ordered.len())?;
+                    state.ordered[i].append(&rows, |row| keys[row].as_slice(), input.input.as_ref());
                     continue;
                 }
                 aggregate
@@ -10271,6 +10921,189 @@ pub struct PhysicalInsert {
 pub struct InsertBatches {
     waiting: Mutex<Waiting>,
     appending: Mutex<()>,
+    /// the rows of the table in memory while threads save them, against `memory_limit`
+    memory: Mutex<Option<Offloadable>>,
+    /// One thread reads all morsels, so in their order: its rows go to the table as they come (`append_alone`). Set
+    /// before the threads start, as `memory_limit` can change while they run.
+    alone: AtomicBool,
+}
+
+impl InsertBatches {
+    /// The morsels of the next pipeline count from 0. All of the one before are appended.
+    fn start_over(&self) -> Result<()> {
+        self.check_all_appended()?;
+        self.waiting.lock().0 = 0;
+        Ok(())
+    }
+
+    /// An error where morsels still wait for one that never came, rather than a table without their rows.
+    fn check_all_appended(&self) -> Result<()> {
+        let waiting = self.waiting.lock();
+        match waiting.1.first_key_value() {
+            None => Ok(()),
+            Some((batch, _)) => Err(Error::new(
+                ErrorKind::Internal,
+                format!(
+                    "morsel {} of the rows to save is missing, before morsel {batch}",
+                    waiting.0
+                ),
+            )),
+        }
+    }
+
+    /// How many of `threads` sink the rows to save in `table`.
+    fn sink_threads(&self, table: &TableCatalogEntry, threads: usize) -> usize {
+        let readers = readers(table, threads);
+        self.alone.store(readers == 1, Ordering::Relaxed);
+        readers
+    }
+
+    /// Whether the only thread that reads appended a chunk by `append`; else it is one of its morsel.
+    fn append_alone(&self, table: &TableCatalogEntry, append: impl FnOnce() -> Result<()>) -> Result<bool> {
+        if !self.alone.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        append()?;
+        if table.row_bytes_in_memory() > most_held(table) {
+            write_claimed(table, temporary::current().threads())?;
+        }
+        Ok(true)
+    }
+
+    /// Morsel `batch` of a thread that finished it, appended to `table` by `append` as in [`Self::finish`], and the row
+    /// groups that are full by now written. The thread encodes what is claimed before it goes on to read more, and with
+    /// too many rows in memory, it waits for some to be written.
+    fn save(
+        &self,
+        table: &TableCatalogEntry,
+        batch: usize,
+        chunks: Vec<DataChunk>,
+        append: &dyn Fn(&DataChunk) -> Result<()>,
+    ) -> Result<()> {
+        let most = most_held(table);
+        // the threads that read help to encode; where few of them read, encoding takes threads of its own
+        let threads = temporary::current().threads();
+        let encoding = if readers(table, threads) < threads { threads } else { 1 };
+        let make_room = || {
+            write_claimed(table, encoding)?;
+            table.wait_for_room(most)
+        };
+        self.finish(
+            batch,
+            chunks,
+            append,
+            &|| table.row_bytes_in_memory() <= most,
+            &make_room,
+        )?;
+        if table.written_to_file() {
+            self.count(table);
+        }
+        make_room()
+    }
+
+    /// Counts the rows of `table` in memory, for the other operators and queries to see.
+    fn count(&self, table: &TableCatalogEntry) {
+        let mut memory = self.memory.lock();
+        let memory = memory
+            .get_or_insert_with(|| Offloadable::new(temporary::current().pool().clone(), MemoryTag::InMemoryTable));
+        let limit = memory.operators_limit();
+        memory.set(table.row_bytes_in_memory(), limit);
+    }
+
+    /// The rows left are written, or are the table's to count.
+    fn count_no_more(&self) {
+        self.memory.lock().take();
+    }
+
+    /// Morsel `batch` of a thread that finished it, and with it those that are next, appended in order by `append`,
+    /// each chunk of them. The rows wait for another thread that appends now where many wait already, and are left to
+    /// it otherwise.
+    fn finish(
+        &self,
+        batch: usize,
+        chunks: Vec<DataChunk>,
+        append: &dyn Fn(&DataChunk) -> Result<()>,
+        has_room: &dyn Fn() -> bool,
+        make_room: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let waiting = {
+            let mut waiting = self.waiting.lock();
+            waiting.1.insert(batch, chunks);
+            waiting.1.len()
+        };
+        self.append_waiting(waiting > WAITING_BATCHES, append, has_room, make_room)
+    }
+
+    /// The morsels that are next, appended in order; `wait` for another thread that appends them now, or leave
+    /// them to it. After a morsel that leaves no room, `make_room` comes before the next one, with nothing locked, so
+    /// that the threads that come meanwhile help to encode rather than wait for the lock.
+    fn append_waiting(
+        &self,
+        wait: bool,
+        append: &dyn Fn(&DataChunk) -> Result<()>,
+        has_room: &dyn Fn() -> bool,
+        make_room: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        loop {
+            let appending = if wait {
+                self.appending.lock()
+            } else {
+                match self.appending.try_lock() {
+                    Some(appending) => appending,
+                    None => return Ok(()),
+                }
+            };
+            let full = loop {
+                let chunks = {
+                    let mut waiting = self.waiting.lock();
+                    let next = waiting.0;
+                    match waiting.1.remove(&next) {
+                        Some(chunks) => {
+                            waiting.0 += 1;
+                            chunks
+                        }
+                        None => break false,
+                    }
+                };
+                for chunk in &chunks {
+                    append(chunk)?;
+                }
+                if !has_room() {
+                    break true;
+                }
+            };
+            drop(appending);
+            if full {
+                make_room()?;
+            }
+            // the next may have come while this thread appended, and its thread left it to this one
+            let waiting = self.waiting.lock();
+            if !waiting.1.contains_key(&waiting.0) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// The rows of the morsel a thread sinks, for [`InsertBatches`]: what cannot be shared with the table is copied here, on
+/// the thread, as the table takes rows from one thread at a time.
+#[derive(Default)]
+struct MorselRows(Vec<ColumnDataCollection>);
+
+impl MorselRows {
+    fn push(&mut self, chunk: &DataChunk) {
+        let types = chunk.types();
+        // an untyped NULL column can make the types of a chunk others than those before
+        if self.0.last().is_none_or(|rows| rows.types() != types) {
+            self.0.push(ColumnDataCollection::new(types));
+        }
+        self.0.last_mut().expect("just ensured").append_dense(chunk);
+    }
+
+    fn take(&mut self) -> Vec<DataChunk> {
+        let rows = std::mem::take(&mut self.0);
+        rows.iter().flat_map(|rows| rows.chunks().cloned()).collect()
+    }
 }
 
 /// The next morsel to append, and the morsels by their index.
@@ -10289,6 +11122,33 @@ fn reads_file(mut op: &dyn PhysicalOperator) -> bool {
         }
     }
     matches!(op.name(), "READ_CSV" | "READ_PARQUET")
+}
+
+/// What the rows of `table` in memory may take while threads save them, roughly, claimed or not: two row groups for each
+/// thread keep all of them busy, and a small `memory_limit` allows less. Wide rows stay within `MAX_BUFFERED_BYTES`.
+fn most_held(table: &TableCatalogEntry) -> usize {
+    let memory = temporary::current();
+    let groups = (2 * memory.threads()).max(8);
+    (groups * table.row_group_size())
+        .saturating_mul(table.row_bytes())
+        .min(memory.limit() / 4)
+        .min(MAX_BUFFERED_BYTES / 2)
+}
+
+/// How many of `threads` read rows to save in `table`: each holds a row group of its own while it reads, all of them an
+/// eighth of `memory_limit` at most.
+fn readers(table: &TableCatalogEntry, threads: usize) -> usize {
+    let group = (table.row_group_size() * table.row_bytes()).max(1);
+    (temporary::current().limit() / 8 / group).clamp(1, threads.max(1))
+}
+
+/// The row groups that threads appended to `table` in full, each claimed by one thread, encoded on it, and placed in
+/// order.
+/// `threads` is 1 where the threads of the append help, and their number where this thread is alone.
+fn write_claimed(table: &TableCatalogEntry, threads: usize) -> Result<()> {
+    let budget = most_held(table);
+    while table.write_claimed_row_groups(crate::storage::writer::WRITE_BUFFER_ROW_GROUP_COUNT, budget, threads)? {}
+    Ok(())
 }
 
 impl PhysicalInsert {
@@ -10330,52 +11190,6 @@ impl PhysicalInsert {
         }
         Ok(())
     }
-
-    /// The row groups that threads appended in full, each claimed by one thread, encoded on it, and placed in order.
-    fn write_claimed(&self) -> Result<()> {
-        while self
-            .table
-            .write_claimed_row_groups(crate::storage::writer::WRITE_BUFFER_ROW_GROUP_COUNT)?
-        {}
-        Ok(())
-    }
-
-    /// The morsels that are next, appended in order; `wait` for another thread that appends them now, or leave
-    /// them to it.
-    fn append_waiting(&self, wait: bool) -> Result<()> {
-        loop {
-            let appending = if wait {
-                self.batches.appending.lock()
-            } else {
-                match self.batches.appending.try_lock() {
-                    Some(appending) => appending,
-                    None => return Ok(()),
-                }
-            };
-            loop {
-                let chunks = {
-                    let mut waiting = self.batches.waiting.lock();
-                    let next = waiting.0;
-                    match waiting.1.remove(&next) {
-                        Some(chunks) => {
-                            waiting.0 += 1;
-                            chunks
-                        }
-                        None => break,
-                    }
-                };
-                for chunk in &chunks {
-                    self.append(chunk, false)?;
-                }
-            }
-            drop(appending);
-            // the next may have come while this thread appended, and its thread left it to this one
-            let waiting = self.batches.waiting.lock();
-            if !waiting.1.contains_key(&waiting.0) {
-                return Ok(());
-            }
-        }
-    }
 }
 
 impl PhysicalOperator for PhysicalInsert {
@@ -10397,31 +11211,38 @@ impl PhysicalOperator for PhysicalInsert {
     fn parallel_sink(&self) -> bool {
         reads_file(self.children[0].as_ref())
     }
+    fn sink_threads(&self, threads: usize) -> usize {
+        if self.table.written_to_file() {
+            return self.batches.sink_threads(&self.table, threads);
+        }
+        threads
+    }
     fn local_sink_state(&self) -> LocalSinkState {
-        Box::new(Vec::<DataChunk>::new())
+        Box::new(MorselRows::default())
     }
     fn sink_local(&self, local: &mut LocalSinkState, _batch: usize, chunk: &DataChunk) -> Result<()> {
-        let local: &mut Vec<DataChunk> = local.downcast_mut().expect("insert local state");
-        local.push(chunk.clone());
+        let local: &mut MorselRows = local.downcast_mut().expect("insert local state");
+        if !self.batches.append_alone(&self.table, || self.append(chunk, false))? {
+            local.push(chunk);
+        }
         Ok(())
     }
     fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
-        let local: &mut Vec<DataChunk> = local.downcast_mut().expect("insert local state");
-        let waiting = {
-            let mut waiting = self.batches.waiting.lock();
-            waiting.1.insert(batch, std::mem::take(local));
-            waiting.1.len()
-        };
-        self.append_waiting(waiting > WAITING_BATCHES)?;
-        self.write_claimed()
+        let local: &mut MorselRows = local.downcast_mut().expect("insert local state");
+        self.batches
+            .save(&self.table, batch, local.take(), &|chunk| self.append(chunk, false))
     }
     fn combine_local(&self, _local: LocalSinkState) -> Result<()> {
-        Ok(())
+        // it has read all, and others may still have row groups to encode
+        self.table.wait_for_room(0)
     }
     fn finalize(&self) -> Result<()> {
-        self.append_waiting(true)?;
-        self.write_claimed()?;
+        self.batches
+            .append_waiting(true, &|chunk| self.append(chunk, false), &|| true, &|| Ok(()))?;
+        self.batches.check_all_appended()?;
+        write_claimed(&self.table, temporary::current().threads())?;
         self.table.end_claims();
+        self.batches.count_no_more();
         if let Some(action) = &self.on_conflict {
             let (count, rows) = upsert(&self.table, action, &self.pending.lock(), self.returning)?;
             *self.inserted.lock() = count;
@@ -10473,22 +11294,14 @@ pub struct PhysicalCreateTableAs {
     pub on_conflict: OnCreateConflict,
     pub children: Vec<Box<dyn PhysicalOperator>>,
     pub data: Mutex<ColumnDataCollection>,
-    /// The row groups of `data` written to blocks as they filled (`OptimisticDataWriter`), out of memory, with the
-    /// table they were written for, which takes their blocks.
-    #[allow(
-        clippy::type_complexity,
-        reason = "the table, its written row groups and their rows, taken together"
-    )]
-    pub written: Mutex<
-        Option<(
-            Arc<TableCatalogEntry>,
-            Vec<Arc<crate::storage::writer::WrittenGroup>>,
-            usize,
-        )>,
-    >,
+    /// Of a table of a database file, the rows instead of `data`: a table that isn't in the catalog, whose row groups
+    /// go to blocks as they fill, and out of memory (`OptimisticDataWriter`). The new table takes over what it has.
+    pub unlisted: std::sync::OnceLock<Arc<TableCatalogEntry>>,
+    /// The morsels that threads sank into `unlisted`, until they are appended in their order.
+    pub batches: InsertBatches,
     /// The rows threads sank, in the order of the source, where it runs on threads.
     pub ordered: Mutex<OrderedParts>,
-    /// The rows in `ordered`.
+    /// The rows in `ordered`, and those that went to `unlisted`.
     pub parallel_rows: std::sync::atomic::AtomicUsize,
 }
 
@@ -10611,38 +11424,25 @@ impl PhysicalCreateTableAs {
         self.ordered.lock().pending.insert(batch, (rows, stats, Some(vectors)));
     }
 
-    /// `WriteNewRowGroup`: once `data` has `WRITE_BUFFER_ROW_GROUP_COUNT` full row groups and more, they go to blocks.
-    fn write_full_row_groups(&self, data: &mut ColumnDataCollection) -> Result<()> {
-        let Some(writer) = self.schema.ahead_writer() else {
-            return Ok(());
-        };
-        let mut written = self.written.lock();
-        let (table, groups, rows) = written.get_or_insert_with(|| {
-            // the table as it will be, which only says how its rows are written
-            let table = TableCatalogEntry::new(
-                self.schema.name.clone(),
-                self.table_name.clone(),
-                self.columns.clone(),
-                ColumnDataCollection::new(data.types().to_vec()),
-                Vec::new(),
-            );
-            table
-                .row_group_rows
-                .store(self.schema.row_group_size(), std::sync::atomic::Ordering::Relaxed);
-            (Arc::new(table), Vec::new(), 0)
-        });
-        let count = crate::storage::writer::WRITE_BUFFER_ROW_GROUP_COUNT * table.row_group_size();
-        while data.len() > count {
-            let full = crate::storage::appended::collection_between(data, 0, count);
-            let new = writer.write(table, &full, 0, *rows as u64, false)?;
-            if new.is_empty() {
-                return Ok(());
-            }
-            groups.extend(new.into_iter().map(Arc::new));
-            *rows += count;
-            *data = crate::storage::appended::collection_between(data, count, data.len());
-        }
-        Ok(())
+    /// Whether the rows go to a database file.
+    fn in_file(&self) -> bool {
+        self.schema.ahead_writer().is_some()
+    }
+
+    /// The table that rows for a database file go to until the new one is made.
+    fn unlisted(&self) -> &Arc<TableCatalogEntry> {
+        self.unlisted
+            .get_or_init(|| Arc::new(self.schema.unlisted_table(&self.table_name, self.columns.clone())))
+    }
+
+    /// A chunk appended to `unlisted`, after those before it.
+    fn append_unlisted(&self, chunk: &DataChunk) -> Result<()> {
+        let table = self.unlisted();
+        // a full chunk is kept as it is, sharing its vectors, rather than copied
+        table.append_storage()?.append_dense(&self.typed_chunk(chunk));
+        self.parallel_rows
+            .fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
+        check_buffered_rows(&table.types(), table.rows_in_memory())
     }
 }
 
@@ -10660,19 +11460,35 @@ impl PhysicalOperator for PhysicalCreateTableAs {
         true
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
+        if self.in_file() {
+            self.append_unlisted(chunk)?;
+            return self.unlisted().write_ahead_when_full();
+        }
         let mut data = self.data.lock();
         // a full chunk is kept as it is, sharing its vectors, rather than copied
         data.append_dense(&self.typed_chunk(chunk));
-        self.write_full_row_groups(&mut data)?;
         let parallel = self.parallel_rows.load(std::sync::atomic::Ordering::Relaxed);
         check_buffered_rows(data.types(), data.len() + parallel)
     }
-    /// Threads sink the rows of a table in memory, each morsel of the source into rows of its own; a table of a
-    /// database file writes its row groups as they fill, in order, on one thread.
+    /// Threads sink the rows of a table in memory, each morsel of the source into rows of its own. Those of a table of
+    /// a database file are appended in the order of the morsels, as they come, and the row groups they fill are
+    /// written by the threads.
     fn parallel_sink(&self) -> bool {
-        self.schema.ahead_writer().is_none()
+        // the morsels are numbered without gaps, also those of a materialized CTE: as it takes no rows from elsewhere
+        // (`ExternalInput::Unsupported`), it reads the stored rows
+        true
+    }
+    fn sink_threads(&self, threads: usize) -> usize {
+        if self.in_file() {
+            return self.batches.sink_threads(self.unlisted(), threads);
+        }
+        threads
     }
     fn local_sink_state(&self) -> LocalSinkState {
+        if self.in_file() {
+            self.ordered.lock().active += 1;
+            return Box::new(MorselRows::default());
+        }
         let mut ordered = self.ordered.lock();
         if ordered.active == 0 {
             // a pipeline starts: the rows sunk without threads so far go before its own
@@ -10689,6 +11505,13 @@ impl PhysicalOperator for PhysicalCreateTableAs {
         Box::new(CreateTableLocal::None)
     }
     fn sink_local(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
+        if let Some(rows) = local.downcast_mut::<MorselRows>() {
+            let unlisted = self.unlisted();
+            if !self.batches.append_alone(unlisted, || self.append_unlisted(chunk))? {
+                rows.push(&self.typed_chunk(chunk));
+            }
+            return Ok(());
+        }
         let local: &mut CreateTableLocal = local.downcast_mut().expect("create table local state");
         if local.as_ref().is_some_and(|(current, _)| *current != batch)
             && let Some((current, rows)) = local.take()
@@ -10706,7 +11529,13 @@ impl PhysicalOperator for PhysicalCreateTableAs {
             + chunk.len();
         check_buffered_rows(rows.types(), total + self.data.lock().len())
     }
-    fn batch_done_local(&self, local: &mut LocalSinkState, _batch: usize) -> Result<()> {
+    fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
+        if let Some(rows) = local.downcast_mut::<MorselRows>() {
+            let rows = rows.take();
+            return self
+                .batches
+                .save(self.unlisted(), batch, rows, &|chunk| self.append_unlisted(chunk));
+        }
         let local: &mut CreateTableLocal = local.downcast_mut().expect("create table local state");
         if let Some((batch, rows)) = local.take() {
             self.finish_morsel(batch, rows);
@@ -10714,6 +11543,18 @@ impl PhysicalOperator for PhysicalCreateTableAs {
         Ok(())
     }
     fn combine_local(&self, mut local: LocalSinkState) -> Result<()> {
+        if local.is::<MorselRows>() {
+            // it has read all, and others may still have row groups to encode
+            self.unlisted().wait_for_room(0)?;
+            let mut ordered = self.ordered.lock();
+            ordered.active -= 1;
+            if ordered.active == 0 {
+                // every morsel of the pipeline is appended; those of the next one (the rows of a RIGHT or FULL join
+                // that nothing matched) count from 0 again
+                self.batches.start_over()?;
+            }
+            return Ok(());
+        }
         self.batch_done_local(&mut local, 0)?;
         let mut ordered = self.ordered.lock();
         ordered.active -= 1;
@@ -10725,6 +11566,15 @@ impl PhysicalOperator for PhysicalCreateTableAs {
         Ok(())
     }
     fn finalize(&self) -> Result<()> {
+        if self.in_file() {
+            let unlisted = self.unlisted();
+            self.batches
+                .append_waiting(true, &|chunk| self.append_unlisted(chunk), &|| true, &|| Ok(()))?;
+            self.batches.check_all_appended()?;
+            write_claimed(unlisted, temporary::current().threads())?;
+            unlisted.end_claims();
+            self.batches.count_no_more();
+        }
         let table = self.schema.create_table(
             &self.table_name,
             self.columns.clone(),
@@ -10732,28 +11582,27 @@ impl PhysicalOperator for PhysicalCreateTableAs {
             Vec::new(),
             self.on_conflict,
         )?;
-        let written = self.written.lock().clone();
         if let Some(table) = table {
             table.from_query.store(true, std::sync::atomic::Ordering::Relaxed);
-            // the row groups written so far are its first rows, and the blocks still open its own
-            if let Some((scratch, groups, rows)) = written.filter(|(_, groups, _)| !groups.is_empty()) {
-                let ids = crate::catalog::RowIds::of_ranges([(0, rows)], rows as u64);
-                let parts = groups
-                    .into_iter()
-                    .map(crate::storage::appended::AppendedPart::Written)
-                    .collect();
-                let source =
-                    crate::storage::appended::AppendedTable::new(parts, ids, table.types(), table.row_group_size());
-                table.set_appended(Arc::new(source));
-                *table.append_blocks.lock() = std::mem::take(&mut *scratch.append_blocks.lock());
+            let mut data = self.data.lock();
+            // the row groups written so far are its first rows, the blocks still open its own, and the rest in memory
+            if let Some(unlisted) = self.unlisted.get() {
+                let rows = ColumnDataCollection::new(table.types());
+                *data = std::mem::replace(&mut *unlisted.append_storage()?, rows);
+                // without rows in memory, only what is in blocks
+                if let Some(source) = unlisted.source() {
+                    table.set_appended(source);
+                }
+                *table.append_blocks.lock() = std::mem::take(&mut *unlisted.append_blocks.lock());
             }
             let parts = std::mem::take(&mut self.ordered.lock().parts);
-            let mut data = self.data.lock();
             if parts.is_empty() {
                 // the rows move into the table, whose memory would otherwise be needed twice; `get_data` counts them
                 let rows = std::mem::replace(&mut *data, ColumnDataCollection::new(table.types()));
-                self.parallel_rows
-                    .fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed);
+                if self.unlisted.get().is_none() {
+                    self.parallel_rows
+                        .fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed);
+                }
                 table.append_storage()?.combine(rows);
                 crate::optimizer::statistics::note_appended_rows(&table, 0);
                 super::zone_map::gather_appended_statistics(&table, temporary::current().threads(), &[]);
@@ -10813,8 +11662,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
         }
         *done = true;
         let mut chunk = DataChunk::new(&self.types);
-        let flushed = self.written.lock().as_ref().map_or(0, |(_, _, rows)| *rows)
-            + self.parallel_rows.load(std::sync::atomic::Ordering::Relaxed);
+        let flushed = self.parallel_rows.load(std::sync::atomic::Ordering::Relaxed);
         chunk.append_row(&[Value::bigint((self.data.lock().len() + flushed) as i64)])?;
         Ok(Some(chunk))
     }
@@ -11333,6 +12181,23 @@ fn replace_subtree(expr: &mut BoundExpr, subtree: &BoundExpr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rows to save behind a morsel that never came are an error, not left out.
+    #[test]
+    fn a_missing_morsel_to_save_is_an_error() {
+        let batches = InsertBatches::default();
+        let finish = |batch| batches.finish(batch, Vec::new(), &|_| Ok(()), &|| true, &|| Ok(()));
+        finish(0).unwrap();
+        batches.check_all_appended().unwrap();
+        finish(2).unwrap();
+        let error = batches.start_over().expect_err("morsel 1 is missing");
+        assert_eq!(error.kind, ErrorKind::Internal);
+        finish(1).unwrap();
+        batches.start_over().unwrap();
+        // the next pipeline counts from 0
+        finish(0).unwrap();
+        batches.check_all_appended().unwrap();
+    }
 
     /// A thread whose rows are nearly all of groups of their own stops looking them up, but not where they come in the
     /// order of their group, when they are not looked up anyway.

@@ -65,7 +65,7 @@ These settings apply to every remote file: HTTP, S3, GCS and R2.
 | Setting | Type | Default | Meaning |
 |---|---|---|---|
 | `http_timeout` | UBIGINT | `30` | Timeout of a connection, read or write, in seconds |
-| `http_retries` | UBIGINT | `3` | How often a request that fails is sent again; five times more if the server asks for fewer requests (`SlowDown`) |
+| `http_retries` | UBIGINT | `3` | How often a request that fails is sent again; five times more if the server asks for fewer requests (`SlowDown`). A read of which nothing arrives for 5 seconds, or next to nothing while others go on, is sent again too, as often as this says; `0` turns both off |
 | `http_retry_wait_ms` | UBIGINT | `100` | Time before the first retry, in milliseconds |
 | `http_retry_backoff` | FLOAT | `4.0` | Factor the wait grows by with each retry |
 | `http_keep_alive` | BOOLEAN | `true` | Keep connections open between requests |
@@ -98,9 +98,9 @@ SELECT current_setting('extra_http_headers');
 
 Each request to a remote store has to wait for its answer, so a Parquet file is read with many requests at once. How
 many PintailDB finds out while it reads: it doubles the row groups it reads ahead, up to 32, for as long as the query
-waits for data and each request stays about as fast, and goes back once the connection is full. The files' data that
-waits to be used takes about an eighth of `memory_limit` at most, and no more than 64 MiB for each thread; what the
-query makes of it comes on top. To choose the number of row groups yourself, set `read_ahead_depth`.
+waits for data and each request stays about as fast. It goes back once the connection is full, and tries again later.
+The files' data that waits to be used takes about an eighth of `memory_limit` at most, and no more than 64 MiB for each
+thread; what the query makes of it comes on top. To choose the number of row groups yourself, set `read_ahead_depth`.
 
 To see how many requests a query sends, run `EXPLAIN ANALYZE` on it. Once a connection has read or written a file over
 HTTP or S3, a box above the plan gives the number of requests by method and the bytes received and sent. Retries count.

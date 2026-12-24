@@ -2,12 +2,111 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- `count_if` over rows that are all NULL gives NULL, as in DuckDB, not 0. Without any rows it gives NULL, as before; for a
+  0 write `coalesce(count_if(x), 0)` ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- A query that went past `memory_limit` unnoticed can now end with an out-of-memory error: one with `median`, `string_agg`,
+  `list` or an aggregate with ORDER BY where a single group, or the whole table without GROUP BY, does not fit, or with
+  many threads at a limit of a few MB. Raise `memory_limit` or use fewer `threads` for it
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+
 ### New features
 
 - Experimental: on Apple silicon, `SET gpu = 'auto'` runs large aggregates over a table in a database file on the GPU
   where that is expected to be faster: TPC-H Q1 at scale 10 takes 24 instead of 105 ms. The default is `'off'`; on Linux
   and Windows, `'force'` tries a GPU that shares the processor's memory
   ([#2](https://github.com/pintaildb/pintaildb/pull/2)).
+- **Workers:** `pintaildb-server worker` takes `--memory-limit`, `--temp-directory` and `--max-temp-directory-size`. Until now,
+  each worker on a shared machine took up to 80 % of its memory, whatever the others used
+  ([#54](https://github.com/pintaildb/pintaildb/pull/54)).
+
+### Fixes
+
+- `finalize(avg(x) EXPORT_STATE)` of times before 1970 gives what `avg(x)` gives. Before, it could be a microsecond less
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- `median`, the quantiles, `mad`, `string_agg`, `list` and aggregates with ORDER BY keep to `memory_limit`, where they
+  could take many times the limit: with GROUP BY they write to disk what does not fit. They also need much less memory and
+  time without a limit ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- `count_if`, `approx_top_k` and `approx_quantile` no longer keep their rows in memory, and are faster
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- The out-of-memory error says what to do about it: raise `memory_limit` or use fewer `threads`
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- Two processes in containers, or on different machines, that share a `temp_directory` could write over or delete each other's
+  spill files, which could give wrong rows or errors. Each process now has names of its own. Files that versions up to 0.2.1
+  left there after a crash (`pintail_temp_storage_*`) are no longer removed: delete them by hand while nothing uses the folder
+  ([#55](https://github.com/pintaildb/pintaildb/pull/55)).
+- `COPY` of a Parquet file into a table that has rows already, on eight threads with a `memory_limit` of 200 MB, no longer fails
+  with "Out of Memory Error: failed to allocate data of size 960.0 KiB"
+  ([#58](https://github.com/pintaildb/pintaildb/pull/58)).
+- A query on several threads no longer ends with an out-of-memory error while tables in memory could still give room, because
+  another thread took the room that was just made for it
+  ([#63](https://github.com/pintaildb/pintaildb/pull/63)).
+
+### Performance
+
+- Saving tables is faster: `CREATE TABLE AS` and `COPY FROM` of a wide table with numbers, dates and texts take about half the
+  time with one thread and about 0.6 of it with eight, and columns of DOUBLEs are saved 4 to 13 times as fast. The files stay
+  the same ([#46](https://github.com/pintaildb/pintaildb/pull/46)).
+- A filter `column IN (...)` of constants is faster, most of all with two to four or more than 16 of them. So are
+  `IN (SELECT ...)`, `EXISTS` and `NOT EXISTS` with up to 16,384 different values that are integers or short texts
+  ([#47](https://github.com/pintaildb/pintaildb/pull/47)).
+- **Remote files:** a scan of Parquet files in S3 or on a web server no longer reads only a few row groups ahead for all of its time
+  because a few answers were slow. It now makes sure that the line is full, and tries to read further ahead again later
+  ([#56](https://github.com/pintaildb/pintaildb/pull/56)).
+- `CREATE TABLE AS` of a Parquet or CSV file uses all threads: with eight, a wide table of 6 million rows in a Parquet file is
+  saved in about 0.6 of the time. `COPY` needs less memory at a small `memory_limit`, for which it takes somewhat longer
+  ([#58](https://github.com/pintaildb/pintaildb/pull/58)).
+- Filters with several parts on a table in a database file are faster when most rows pass and the query doesn't output the
+  filter's columns, as in `SELECT count(*) FROM t WHERE a < 990 AND b < 990`
+  ([#61](https://github.com/pintaildb/pintaildb/pull/61)).
+- Filters with OR are faster, above all when their parts compare columns of numbers with constants, such as
+  `x = 5 OR y = 7` or `(a > 10 AND b < 5) OR c IN (1, 2)`
+  ([#57](https://github.com/pintaildb/pintaildb/pull/57)).
+- `median`, the quantiles, `mad`, `bool_and`, `bool_or`, `bit_and`, `bit_or`, `bit_xor` and `approx_count_distinct` read
+  their rows on all threads, not one, without GROUP BY or when the groups have a small known range. Of `-0.0` and `0.0`,
+  which are equal, a quantile now always takes `-0.0` first
+  ([#63](https://github.com/pintaildb/pintaildb/pull/63)).
+- `CREATE TABLE AS` and `COPY` of a Parquet file on eight threads take another fifth less time: each thread copies the rows it
+  reads ([#62](https://github.com/pintaildb/pintaildb/pull/62)).
+
+## 0.2.1
+
+### Changes that may need attention
+
+- **A crash or power cut at the wrong moment could leave a database file that doesn't open, in 0.2.0 and earlier,** and a power
+  cut right after a large insert could lose its rows. Everyone who keeps data in a database file should update. Each checkpoint
+  and each large insert waits for the disk once more, about 4 ms on a Mac and less on Linux. See Fixes.
+
+### Fixes
+
+- A process that is killed, or a power cut, in the middle of a checkpoint no longer can leave a database file that doesn't open
+  ("computed checksum ... does not match stored checksum"). Such a file now opens with everything that was committed. A
+  file that an earlier version left damaged still does not open
+  ([#52](https://github.com/pintaildb/pintaildb/pull/52)).
+- After a crash, opening a database whose log has a large insert behind smaller ones could write over the rows of that insert:
+  a second crash during that opening then lost them, or gave an error
+  ([#52](https://github.com/pintaildb/pintaildb/pull/52)).
+- A power cut right after a large `INSERT`, `COPY` or `CREATE TABLE AS` was confirmed could lose its rows or leave a file with
+  damaged blocks. Such a commit now waits until its rows are on the disk
+  ([#52](https://github.com/pintaildb/pintaildb/pull/52)).
+- A filter such as `kind = 3 OR text::INTEGER = 4`, whose first part keeps the cast away from texts that are no numbers, no longer
+  gives a conversion error. It did when every part was `= constant`
+  ([#48](https://github.com/pintaildb/pintaildb/pull/48)).
+- **Remote files:** a read from S3 or a web server that gets stuck no longer holds up its query until `http_timeout` (30 seconds): if
+  nothing arrives for 5 seconds, or next to nothing while other reads go on, it is sent again for the part that is missing.
+  `http_retries` limits how often
+  ([#49](https://github.com/pintaildb/pintaildb/pull/49)).
+
+### Performance
+
+- A filter `column NOT IN (...)` with many constants no longer takes longer with each constant
+  ([#45](https://github.com/pintaildb/pintaildb/pull/45)).
+- Filters that compare two columns of dates, timestamps or integers with each other, such as `shipped < received`, are faster
+  ([#44](https://github.com/pintaildb/pintaildb/pull/44)).
+- DOUBLE and FLOAT columns of evenly spaced decimals, such as prices in steps of 0.05, take much less space in a database file: a
+  column with the numbers 0.0, 0.1, 0.2 and so on is about a quarter of its size before
+  ([#37](https://github.com/pintaildb/pintaildb/pull/37)).
 
 ## 0.2.0
 

@@ -1273,6 +1273,58 @@ mod tests {
         }
     }
 
+    /// The rest of a stuck read is asked for with the same signature, in a header or in the URL.
+    #[test]
+    fn a_stuck_read_goes_on_with_its_signature() {
+        struct Settings(u16);
+        impl FileOpener for Settings {
+            fn setting(&self, name: &str) -> Option<Value> {
+                Some(Value::varchar(match name {
+                    "s3_endpoint" => format!("127.0.0.1:{}", self.0),
+                    "s3_url_style" => "path".into(),
+                    "s3_use_ssl" => "false".into(),
+                    "s3_region" => "eu-west-1".into(),
+                    "s3_access_key_id" => "key".into(),
+                    "s3_secret_access_key" => "secret".into(),
+                    _ => return None,
+                }))
+            }
+        }
+        let server = TestServer::start();
+        let data: Vec<u8> = (0..20_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        server.put("bucket/f", data.clone());
+        *server.behaviour.credentials.lock().unwrap() = Some(crate::test_server::S3Credentials {
+            key_id: "key".into(),
+            secret: "secret".into(),
+            region: "eu-west-1".into(),
+        });
+        let path = "s3://bucket/f".to_string();
+        let minutes = std::time::Duration::from_secs(300);
+        let grants = S3FileSystem::grants(std::slice::from_ref(&path), minutes, false, &Settings(server.port));
+        let params = HttpParams {
+            stalled_after_ms: 300,
+            ..HttpParams::default()
+        };
+        let mut requester = Requester::new(&path, &Settings(server.port)).unwrap();
+        requester.http.stalled_after_ms = 300;
+        let range = [("Range".to_string(), "bytes=100-9999".to_string())];
+        let hang = || *server.behaviour.hang_next.lock().unwrap() = Some((Some(1000), 1));
+        hang();
+        let in_url = client::request(Method::Get, &grants.unwrap().unwrap()[0].get, &range, &params).unwrap();
+        hang();
+        let in_header = requester.send(&path, Operation::Get, &[], &range).unwrap();
+        for response in [in_url, in_header] {
+            assert_eq!((response.status, &response.body[..]), (206, &data[100..10_000]));
+        }
+        let requests = server.behaviour.requests.lock().unwrap();
+        let ranges: Vec<_> = requests
+            .iter()
+            .flat_map(|(_, headers)| headers.iter().filter(|(name, _)| name == "range"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(ranges, ["bytes=100-9999", "bytes=1100-9999"].repeat(2));
+    }
+
     #[test]
     fn a_download_of_another_generation_is_not_read_by_a_handle_that_opened_this_one() {
         let server = TestServer::start();

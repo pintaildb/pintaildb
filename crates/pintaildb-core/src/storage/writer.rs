@@ -179,7 +179,7 @@ struct StringStatsOut {
 }
 
 impl StringStatsOut {
-    fn of(strings: impl Iterator<Item = Vec<u8>>, varchar: bool) -> Self {
+    fn of<'a>(strings: impl Iterator<Item = &'a [u8]>, varchar: bool) -> Self {
         let mut result = Self {
             bounds: None,
             cut: (false, false),
@@ -188,20 +188,16 @@ impl StringStatsOut {
             min_length: u32::MAX,
             total_length: Some(0),
         };
+        let mut bounds: Option<(&[u8], &[u8])> = None;
         for string in strings {
             let length = u32::try_from(string.len()).unwrap_or(u32::MAX);
             result.max_length = result.max_length.max(length);
             result.min_length = result.min_length.min(length);
             result.total_length = result.total_length.and_then(|t| t.checked_add(string.len() as u64));
-            result.has_unicode |= varchar && string.iter().any(|b| *b >= 0x80);
-            result.bounds = Some(match result.bounds.take() {
-                None => (string.clone(), string),
-                Some((min, max)) => (
-                    if string < min { string.clone() } else { min },
-                    if string > max { string } else { max },
-                ),
-            });
+            result.has_unicode |= varchar && !string.is_ascii();
+            bounds = Some(bounds.map_or((string, string), |(min, max)| (min.min(string), max.max(string))));
         }
+        result.bounds = bounds.map(|(min, max)| (min.to_vec(), max.to_vec()));
         result
     }
 
@@ -507,16 +503,26 @@ pub(super) fn compare(physical: PhysicalType, a: &[u8; 16], b: &[u8; 16]) -> Ord
 
 /// The values of a flat vector as a segment has them.
 pub(super) fn raw_bytes(vector: &Vector, count: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    append_raw_bytes(vector, count, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// `raw_bytes`, at the end of `out`.
+fn append_raw_bytes(vector: &Vector, count: usize, out: &mut Vec<u8>) -> Result<()> {
+    let at = out.len();
     macro_rules! plain {
-        ($t:ty) => {
-            vector.data::<$t>()[..count]
-                .iter()
-                .flat_map(|value| value.to_le_bytes())
-                .collect()
-        };
+        ($t:ty) => {{
+            const WIDTH: usize = size_of::<$t>();
+            out.resize(at + count * WIDTH, 0);
+            let (slots, _) = out[at..].as_chunks_mut::<WIDTH>();
+            for (slot, value) in slots.iter_mut().zip(&vector.data::<$t>()[..count]) {
+                *slot = value.to_le_bytes();
+            }
+        }};
     }
-    Ok(match vector.physical_type() {
-        PhysicalType::Bool => vector.data::<bool>()[..count].iter().map(|&b| u8::from(b)).collect(),
+    match vector.physical_type() {
+        PhysicalType::Bool => out.extend(vector.data::<bool>()[..count].iter().map(|&b| u8::from(b))),
         PhysicalType::Int8 => plain!(i8),
         PhysicalType::UInt8 => plain!(u8),
         PhysicalType::Int16 => plain!(i16),
@@ -529,22 +535,70 @@ pub(super) fn raw_bytes(vector: &Vector, count: usize) -> Result<Vec<u8>> {
         PhysicalType::Double => plain!(f64),
         PhysicalType::Int128 => plain!(i128),
         PhysicalType::UInt128 => plain!(u128),
-        PhysicalType::Interval => vector.data::<Interval>()[..count]
-            .iter()
-            .flat_map(|v| {
-                let mut bytes = [0; 16];
-                bytes[..4].copy_from_slice(&v.months.to_le_bytes());
-                bytes[4..8].copy_from_slice(&v.days.to_le_bytes());
-                bytes[8..].copy_from_slice(&v.micros.to_le_bytes());
-                bytes
-            })
-            .collect(),
+        PhysicalType::Interval => {
+            for value in &vector.data::<Interval>()[..count] {
+                out.extend_from_slice(&value.months.to_le_bytes());
+                out.extend_from_slice(&value.days.to_le_bytes());
+                out.extend_from_slice(&value.micros.to_le_bytes());
+            }
+        }
         other => return Err(internal(&format!("no fixed width for {other:?}"))),
-    })
+    }
+    Ok(())
 }
 
 /// The smallest and largest value of the rows that aren't NULL.
 fn bounds(physical: PhysicalType, data: &[u8], width: usize, valid: &[bool]) -> Option<([u8; 16], [u8; 16])> {
+    /// `less` as `compare` has it, over values of one type; of equal ones the first stays.
+    fn typed<T: Copy>(mut values: impl Iterator<Item = T>, less: impl Fn(T, T) -> bool) -> Option<(T, T)> {
+        let first = values.next()?;
+        Some(values.fold((first, first), |(min, max), value| {
+            (
+                if less(value, min) { value } else { min },
+                if less(max, value) { value } else { max },
+            )
+        }))
+    }
+    macro_rules! typed {
+        ($t:ty, $less:expr) => {{
+            const WIDTH: usize = size_of::<$t>();
+            let values = data
+                .as_chunks::<WIDTH>()
+                .0
+                .iter()
+                .map(|bytes| <$t>::from_le_bytes(*bytes));
+            let bounds = if valid.iter().all(|valid| *valid) {
+                typed(values, $less)
+            } else {
+                typed(
+                    values.zip(valid).filter(|(_, valid)| **valid).map(|(value, _)| value),
+                    $less,
+                )
+            };
+            return bounds.map(|(min, max)| {
+                let mut bytes = ([0; 16], [0; 16]);
+                bytes.0[..WIDTH].copy_from_slice(&min.to_le_bytes());
+                bytes.1[..WIDTH].copy_from_slice(&max.to_le_bytes());
+                bytes
+            });
+        }};
+    }
+    match physical {
+        PhysicalType::Bool | PhysicalType::UInt8 => typed!(u8, |a, b| a < b),
+        PhysicalType::Int8 => typed!(i8, |a, b| a < b),
+        PhysicalType::Int16 => typed!(i16, |a, b| a < b),
+        PhysicalType::UInt16 => typed!(u16, |a, b| a < b),
+        PhysicalType::Int32 => typed!(i32, |a, b| a < b),
+        PhysicalType::UInt32 => typed!(u32, |a, b| a < b),
+        PhysicalType::Int64 => typed!(i64, |a, b| a < b),
+        PhysicalType::UInt64 => typed!(u64, |a, b| a < b),
+        PhysicalType::Int128 => typed!(i128, |a, b| a < b),
+        PhysicalType::UInt128 => typed!(u128, |a, b| a < b),
+        // NaN is above everything else, as in `compare_floats`
+        PhysicalType::Float => typed!(f32, |a: f32, b: f32| a < b || (b.is_nan() && !a.is_nan())),
+        PhysicalType::Double => typed!(f64, |a: f64, b: f64| a < b || (b.is_nan() && !a.is_nan())),
+        _ => {}
+    }
     let mut result: Option<([u8; 16], [u8; 16])> = None;
     for (value, _) in data.chunks_exact(width).zip(valid).filter(|(_, valid)| **valid) {
         let mut bytes = [0; 16];
@@ -2215,7 +2269,10 @@ impl<'a> Writer<'a> {
         }
         let mut packed_groups = None;
         let mut best: Option<(u8, usize)> = None;
+        // what ALP or ALPRD encoded to for its score, as long as it is the best
+        let mut floats = None;
         for method in methods {
+            let mut encoded = None;
             let score = match method {
                 COMPRESSION_UNCOMPRESSED => Some(width * count),
                 COMPRESSION_RLE => Some(rle_score(data, valid, width)),
@@ -2225,8 +2282,14 @@ impl<'a> Writer<'a> {
                     packed_groups = groups;
                     score
                 }
-                COMPRESSION_ALP => Some(encoded_size(&encode_alp(data, width, self.block_size, fallback))),
-                COMPRESSION_ALPRD => Some(encoded_size(&encode_alprd(data, width, self.block_size, fallback))),
+                COMPRESSION_ALP => {
+                    let segments = encoded.insert(encode_alp(data, width, self.block_size, fallback));
+                    Some(encoded_size(segments))
+                }
+                COMPRESSION_ALPRD => {
+                    let segments = encoded.insert(encode_alprd(data, width, self.block_size, fallback));
+                    Some(encoded_size(segments))
+                }
                 _ => {
                     let bits: Vec<bool> = data
                         .iter()
@@ -2240,6 +2303,7 @@ impl<'a> Writer<'a> {
             let is_forced = Some(method) == forced;
             if best.is_none_or(|(_, best)| score < best) || is_forced {
                 best = Some((method, score));
+                floats = encoded;
             }
             if is_forced {
                 break;
@@ -2250,8 +2314,7 @@ impl<'a> Writer<'a> {
         let segments = match method {
             COMPRESSION_RLE => encode_rle(data, width, self.block_size),
             COMPRESSION_BITPACKING => bitpacking::segments(packed_groups.expect("analyzed"), self.block_size),
-            COMPRESSION_ALP => encode_alp(data, width, self.block_size, fallback),
-            COMPRESSION_ALPRD => encode_alprd(data, width, self.block_size, fallback),
+            COMPRESSION_ALP | COMPRESSION_ALPRD => floats.expect("encoded for its score"),
             COMPRESSION_ROARING => roaring(),
             _ => {
                 let rows = self.block_size / width;
@@ -2268,7 +2331,7 @@ impl<'a> Writer<'a> {
         let width = fixed_width(physical).ok_or_else(|| write_not_ported(&format!("a column of type {ty}")))?;
         let mut data = Vec::with_capacity(valid.len() * width);
         for part in parts {
-            data.extend_from_slice(&raw_bytes(&part.vector, part.count)?);
+            append_raw_bytes(&part.vector, part.count, &mut data)?;
         }
         let stored = if valid.iter().all(|v| *v) {
             data
@@ -2817,7 +2880,11 @@ impl<'a> Writer<'a> {
         let rows = parts.iter().map(|part| part.count).sum();
         let mut valid = Vec::with_capacity(rows);
         for part in parts {
-            valid.extend((0..part.count).map(|row| part.vector.is_valid(row)));
+            if part.vector.validity().all_valid() {
+                valid.resize(valid.len() + part.count, true);
+            } else {
+                valid.extend((0..part.count).map(|row| part.vector.is_valid(row)));
+            }
         }
         let physical = ty.physical_type();
         // the data of a column is analyzed before its validity, which DICT_FSST covers
@@ -2929,14 +2996,12 @@ impl<'a> Writer<'a> {
                 let data = part.vector.data::<StringT>();
                 (0..part.count).map(move |row| {
                     // SAFETY: the row is valid, so its string lives in the heap of the vector
-                    part.vector
-                        .is_valid(row)
-                        .then(|| unsafe { data[row].as_bytes() }.to_vec())
+                    part.vector.is_valid(row).then(|| unsafe { data[row].as_bytes() })
                 })
             });
             for segment in &mut segments {
-                let strings: Vec<Vec<u8>> = values.by_ref().take(segment.tuple_count).flatten().collect();
-                segment.stats.strings = Some(StringStatsOut::of(strings.into_iter(), varchar));
+                let strings = values.by_ref().take(segment.tuple_count).flatten();
+                segment.stats.strings = Some(StringStatsOut::of(strings, varchar));
             }
             if segments.is_empty() {
                 stats.strings = Some(StringStatsOut::of(std::iter::empty(), varchar));
@@ -3831,15 +3896,23 @@ impl<'a> Writer<'a> {
         let mut stream = MetaStream::default();
         let free_list = self.pointer(&mut stream).block_pointer;
         self.write_metadata(&mut stream, &list);
-        // `MetadataManager::Flush`: the blocks written to, past their sub-blocks zeros
+        // `MetadataManager::Flush`: the blocks written to, past their sub-blocks zeros. Those the file had already, with
+        // sub-blocks that the last header needs until the next one is written, are written over (`write_over`)
         let blocks = self.buffer.block_manager();
         let end = metadata_block_size(self.block_size) * METADATA_BLOCK_COUNT;
+        let in_file = blocks.metadata_blocks();
+        let mut written_over: Vec<(u64, &[u8])> = Vec::new();
         for (block, state) in self.meta.iter_mut().filter(|(_, state)| state.dirty) {
             let data = state.data.as_mut().expect("written");
             data[end..].fill(0);
-            blocks.write_block(*block, data)?;
+            if in_file.contains_key(block) {
+                written_over.push((*block, data));
+            } else {
+                blocks.write_block(*block, data)?;
+            }
         }
-        blocks.set_metadata_blocks(self.meta.iter().map(|(block, state)| (*block, state.free)).collect());
+        // past every block that this checkpoint, the last one or the log has
+        blocks.write_over(&written_over, self.next_block)?;
         const FLAG: &str = "because of PRAGMA checkpoint_abort flag";
         check_abort(
             &self.abort,
@@ -3864,6 +3937,7 @@ impl<'a> Writer<'a> {
             ..blocks.header()
         })?;
         blocks.set_free_list(free.into_iter().collect(), multi_use.into_iter().collect());
+        blocks.set_metadata_blocks(self.meta.iter().map(|(block, state)| (*block, state.free)).collect());
         check_abort(
             &self.abort,
             "before_truncate",
@@ -4119,16 +4193,23 @@ pub struct EncodedAhead {
     batches: Vec<EncodedBatch>,
 }
 
-/// `WRITE_BUFFER_ROW_GROUP_COUNT` row groups of an [`EncodedAhead`]: their rows, the parts of each of their columns,
-/// and of each column of each (`tasks`), what encoding it on a thread of its own gave.
+/// `WRITE_BUFFER_ROW_GROUP_COUNT` row groups of an [`EncodedAhead`]: where each starts and ends among the rows, and
+/// each column of each, a column of all the row groups and then the next (`RowGroup::WriteToDisk`).
 #[derive(Debug)]
 struct EncodedBatch {
     bounds: Vec<(usize, usize)>,
-    parts: Vec<Vec<Vec<Part>>>,
-    tasks: Vec<(usize, usize)>,
-    deferred: Vec<Option<(ColumnOut, Deferred)>>,
-    /// per row group, the `DistinctStatistics` of each column, as appending its rows updates them in C++
-    distinct: Vec<Vec<Option<DistinctState>>>,
+    columns: Vec<EncodedColumn>,
+}
+
+/// A column of a row group of an [`EncodedBatch`].
+#[derive(Debug)]
+struct EncodedColumn {
+    /// what encoding it on a thread of its own gave
+    encoded: Option<(ColumnOut, Deferred)>,
+    /// its values, where they are still to be encoded
+    parts: Vec<Part>,
+    /// its `DistinctStatistics`, as appending its rows updates them in C++
+    distinct: Option<DistinctState>,
 }
 
 /// The encoding of [`write_ahead`], each column of each row group on a thread of its own where there are threads.
@@ -4143,71 +4224,235 @@ pub fn encode_ahead(
     let size = table.row_group_size();
     let total = rows.len();
     let types = table.types();
-    // the parts of each column of the row group of rows [start, end)
-    let parts_of = |start: usize, end: usize| -> Vec<Vec<Part>> {
-        let mut parts: Vec<Vec<Part>> = types.iter().map(|_| Vec::new()).collect();
-        let mut chunk_index = start / STANDARD_VECTOR_SIZE;
-        while chunk_index * STANDARD_VECTOR_SIZE < end {
-            let chunk = rows.chunk(chunk_index);
-            let chunk_start = chunk_index * STANDARD_VECTOR_SIZE;
-            let from = start.saturating_sub(chunk_start);
-            let to = (end - chunk_start).min(chunk.len());
-            let mut piece = chunk.clone();
-            if from > 0 || to < chunk.len() {
-                piece.slice(
-                    &SelectionVector::from_vec((from as u32..to as u32).collect()),
-                    to - from,
-                );
-            }
-            for (column, parts) in parts.iter_mut().enumerate() {
-                parts.push(Part::new(piece.column(column), to - from));
-            }
-            chunk_index += 1;
-        }
-        parts
-    };
     let bounds: Vec<(usize, usize)> = (first..total)
         .step_by(size)
         .map(|start| (start, (start + size).min(total)))
         .collect();
+    let threads = crate::execution::temporary::current().threads();
+    let rows = Arc::new(rows.clone());
     let batches = bounds
         .chunks(WRITE_BUFFER_ROW_GROUP_COUNT)
         .map(|batch| {
-            let parts: Vec<Vec<Vec<Part>>> = batch.iter().map(|&(start, end)| parts_of(start, end)).collect();
-            // `RowGroup::WriteToDisk`: a column of all the row groups, then the next
-            let tasks: Vec<(usize, usize)> = (0..types.len())
-                .flat_map(|column| (0..batch.len()).map(move |group| (column, group)))
-                .collect();
-            let deferred = encode_deferred(buffer, catalog, table, options, &parts, &tasks);
-            let distinct = parts.iter().map(|group| parts_distinct(group, &types)).collect();
-            EncodedBatch {
-                bounds: batch.to_vec(),
-                parts,
-                tasks,
-                deferred,
-                distinct,
+            let job = EncodingJob::new(rows.clone(), &types, batch.to_vec());
+            let threads = threads.min(job.tasks.len());
+            // one thread encodes them on the writer of the file, which has to hold nothing back
+            if threads < 2 {
+                return job.unencoded();
             }
+            job.run_on(threads, buffer, catalog, table, options);
+            job.encoded().expect("every task is done")
         })
         .collect();
     EncodedAhead { first, batches }
 }
 
-/// The `DistinctStatistics` of each column of a row group, from its parts.
-fn parts_distinct(parts: &[Vec<Part>], types: &[LogicalType]) -> Vec<Option<DistinctState>> {
-    parts
-        .iter()
-        .zip(types)
-        .map(|(parts, ty)| {
-            if !type_is_supported(ty) {
-                return None;
+/// Row groups to encode, `WRITE_BUFFER_ROW_GROUP_COUNT` at most: each column of each is a task, which any thread can
+/// take. What a task would place is held back, so the row groups are placed in order when all tasks are done.
+#[derive(Debug)]
+pub struct EncodingJob {
+    rows: Arc<ColumnDataCollection>,
+    types: Vec<LogicalType>,
+    bounds: Vec<(usize, usize)>,
+    /// a column of all the row groups and then the next, as they are placed
+    tasks: Vec<EncodingTask>,
+    /// the tasks as they are taken, the longest first, so that no thread is left alone with a long one at the end
+    order: Vec<usize>,
+    next: std::sync::atomic::AtomicUsize,
+    finished: std::sync::atomic::AtomicUsize,
+    results: Vec<parking_lot::Mutex<Option<EncodedColumn>>>,
+}
+
+/// A column of the rows [start, end) of a row group to encode.
+#[derive(Debug, Clone, Copy)]
+struct EncodingTask {
+    column: usize,
+    bounds: (usize, usize),
+}
+
+impl EncodingJob {
+    /// The row groups of all of `rows`, which are as many as are written at once.
+    pub fn of_rows(rows: ColumnDataCollection, table: &TableCatalogEntry) -> Self {
+        let (size, total) = (table.row_group_size(), rows.len());
+        let bounds: Vec<(usize, usize)> = (0..total)
+            .step_by(size)
+            .map(|start| (start, (start + size).min(total)))
+            .collect();
+        debug_assert!(bounds.len() <= WRITE_BUFFER_ROW_GROUP_COUNT);
+        Self::new(Arc::new(rows), &table.types(), bounds)
+    }
+
+    fn new(rows: Arc<ColumnDataCollection>, types: &[LogicalType], bounds: Vec<(usize, usize)>) -> Self {
+        let tasks: Vec<EncodingTask> = (0..types.len())
+            .flat_map(|column| bounds.iter().map(move |&bounds| EncodingTask { column, bounds }))
+            .collect();
+        let costs: Vec<usize> = tasks
+            .iter()
+            .map(|task| encoding_cost(&rows, task.column, task.bounds))
+            .collect();
+        let mut order: Vec<usize> = (0..tasks.len()).collect();
+        order.sort_by_key(|&index| std::cmp::Reverse(costs[index]));
+        Self {
+            rows,
+            types: types.to_vec(),
+            bounds,
+            order,
+            next: Default::default(),
+            finished: Default::default(),
+            results: tasks.iter().map(|_| parking_lot::Mutex::new(None)).collect(),
+            tasks,
+        }
+    }
+
+    /// Whether there are tasks that no thread has taken.
+    pub fn has_tasks(&self) -> bool {
+        self.next.load(std::sync::atomic::Ordering::Relaxed) < self.tasks.len()
+    }
+
+    /// Whether every task is done.
+    pub fn is_done(&self) -> bool {
+        self.finished.load(std::sync::atomic::Ordering::Acquire) == self.tasks.len()
+    }
+
+    /// The values a task encodes, with their distinct count.
+    fn prepare(&self, task: EncodingTask) -> EncodedColumn {
+        let parts = parts_of(&self.rows, task.column, task.bounds.0, task.bounds.1);
+        let distinct = parts_distinct(&parts, &self.types[task.column]);
+        EncodedColumn {
+            encoded: None,
+            parts,
+            distinct,
+        }
+    }
+
+    /// Encodes on this thread as long as there are tasks. A column whose encoding failed, or needs blocks of its own,
+    /// keeps its values, for the writer of the file to encode.
+    pub fn run(
+        &self,
+        buffer: &BufferManager,
+        catalog: &Catalog,
+        table: &TableCatalogEntry,
+        options: CheckpointOptions,
+    ) {
+        use std::sync::atomic::Ordering;
+        /// Counts the task also where it panics, so that nobody waits for it.
+        struct Finished<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Finished<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Release);
             }
-            let mut state = DistinctState::default();
-            parts
-                .iter()
-                .all(|part| state.update(ty, &part.vector, part.count))
-                .then_some(state)
+        }
+        let mut writer = Writer::new(buffer, catalog, String::new(), options);
+        writer.append = true;
+        while let Some(&index) = self.order.get(self.next.fetch_add(1, Ordering::Relaxed)) {
+            let _finished = Finished(&self.finished);
+            let task = self.tasks[index];
+            let mut column = self.prepare(task);
+            writer.deferred = Some(Deferred::default());
+            let out = writer.encode_column(table, task.column, &column.parts);
+            let held = writer.deferred.take().expect("just set");
+            if let Ok(out) = out
+                && !held.failed
+            {
+                column.encoded = Some((out, held));
+                column.parts = Vec::new();
+            }
+            *self.results[index].lock() = Some(column);
+        }
+    }
+
+    /// [`Self::run`] on `threads` threads of its own, until all is done.
+    pub fn run_on(
+        &self,
+        threads: usize,
+        buffer: &BufferManager,
+        catalog: &Catalog,
+        table: &TableCatalogEntry,
+        options: CheckpointOptions,
+    ) {
+        std::thread::scope(|scope| {
+            for _ in 0..threads.min(self.tasks.len()) {
+                scope.spawn(|| self.run(buffer, catalog, table, options));
+            }
+        });
+    }
+
+    /// The row groups, for [`place_ahead`], once every task is done; an error where the thread of one panicked.
+    pub fn finish(&self) -> Result<EncodedAhead> {
+        let batch = self
+            .encoded()
+            .ok_or_else(|| Error::new(ErrorKind::Internal, "a thread that encoded rows to save failed"))?;
+        Ok(EncodedAhead {
+            first: 0,
+            batches: vec![batch],
+        })
+    }
+
+    fn encoded(&self) -> Option<EncodedBatch> {
+        let columns = self.results.iter().map(|result| result.lock().take());
+        Some(EncodedBatch {
+            bounds: self.bounds.clone(),
+            columns: columns.collect::<Option<_>>()?,
+        })
+    }
+
+    fn unencoded(&self) -> EncodedBatch {
+        EncodedBatch {
+            bounds: self.bounds.clone(),
+            columns: self.tasks.iter().map(|&task| self.prepare(task)).collect(),
+        }
+    }
+}
+
+/// Roughly what encoding rows [start, end) of `column` takes, compared with others: texts by their length, which the
+/// first chunk tells, and most for nested values.
+fn encoding_cost(rows: &ColumnDataCollection, column: usize, (start, end): (usize, usize)) -> usize {
+    const FIXED: usize = 4;
+    const TEXT: usize = 8;
+    const NESTED: usize = 64;
+    let chunk = rows.chunk(start / STANDARD_VECTOR_SIZE);
+    let vector = chunk.column(column);
+    let each = match vector.logical_type().physical_type() {
+        PhysicalType::Varchar => {
+            let texts = (0..chunk.len()).filter_map(|row| vector.str_at(row));
+            TEXT + texts.map(<[u8]>::len).sum::<usize>() / chunk.len().max(1)
+        }
+        PhysicalType::List | PhysicalType::Array | PhysicalType::Struct => NESTED,
+        _ => FIXED,
+    };
+    each * (end - start)
+}
+
+/// The values of `column` in rows [start, end).
+fn parts_of(rows: &ColumnDataCollection, column: usize, start: usize, end: usize) -> Vec<Part> {
+    (start / STANDARD_VECTOR_SIZE..end.div_ceil(STANDARD_VECTOR_SIZE))
+        .map(|index| {
+            let chunk = rows.chunk(index);
+            let chunk_start = index * STANDARD_VECTOR_SIZE;
+            let from = start.saturating_sub(chunk_start);
+            let to = (end - chunk_start).min(chunk.len());
+            if from == 0 && to == chunk.len() {
+                return Part::new(chunk.column(column), to);
+            }
+            let mut piece = chunk.column(column).clone();
+            piece.slice(
+                &SelectionVector::from_vec((from as u32..to as u32).collect()),
+                to - from,
+            );
+            Part::new(&piece, to - from)
         })
         .collect()
+}
+
+/// The `DistinctStatistics` of a column of a row group, from its parts.
+fn parts_distinct(parts: &[Part], ty: &LogicalType) -> Option<DistinctState> {
+    if !type_is_supported(ty) {
+        return None;
+    }
+    let mut state = DistinctState::default();
+    parts
+        .iter()
+        .all(|part| state.update(ty, &part.vector, part.count))
+        .then_some(state)
 }
 
 /// The placing of [`write_ahead`]: the columns of `encoded` placed in their order, those that couldn't be encoded
@@ -4230,16 +4475,21 @@ pub fn place_ahead(
     let types = table.types();
     let first = encoded.first;
     let mut groups = Vec::new();
-    for mut batch in encoded.batches {
-        let mut columns: Vec<Vec<ColumnOut>> = batch.bounds.iter().map(|_| Vec::with_capacity(types.len())).collect();
-        for (index, &(column, group)) in batch.tasks.iter().enumerate() {
-            let out = match batch.deferred.get_mut(index).and_then(Option::take) {
-                Some((out, held)) if !held.failed => writer.place_deferred(out, held)?,
-                _ => writer.encode_column(table, column, &batch.parts[group][column])?,
+    for batch in encoded.batches {
+        let count = batch.bounds.len();
+        let mut columns: Vec<Vec<ColumnOut>> = (0..count).map(|_| Vec::with_capacity(types.len())).collect();
+        let mut distinct: Vec<Vec<Option<DistinctState>>> =
+            (0..count).map(|_| Vec::with_capacity(types.len())).collect();
+        for (index, encoded) in batch.columns.into_iter().enumerate() {
+            let (column, group) = (index / count, index % count);
+            let out = match encoded.encoded {
+                Some((out, held)) => writer.place_deferred(out, held)?,
+                None => writer.encode_column(table, column, &encoded.parts)?,
             };
             columns[group].push(out);
+            distinct[group].push(encoded.distinct);
         }
-        for ((&(start, end), columns), distinct) in batch.bounds.iter().zip(columns).zip(batch.distinct) {
+        for ((&(start, end), columns), distinct) in batch.bounds.iter().zip(columns).zip(distinct) {
             groups.push((first_id + (start - first) as u64, end - start, columns, distinct));
         }
     }
@@ -4258,46 +4508,6 @@ pub fn place_ahead(
             Ok(group)
         })
         .collect()
-}
-
-/// The columns `tasks` (a column and a row group of `parts` each) encoded on threads at once, each with what it
-/// would place held back: `None` of one whose encoding failed. Empty if there is one thread, which encodes them on
-/// the writer of the file.
-fn encode_deferred(
-    buffer: &BufferManager,
-    catalog: &Catalog,
-    table: &TableCatalogEntry,
-    options: CheckpointOptions,
-    parts: &[Vec<Vec<Part>>],
-    tasks: &[(usize, usize)],
-) -> Vec<Option<(ColumnOut, Deferred)>> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let threads = crate::execution::temporary::current().threads().min(tasks.len());
-    if threads < 2 {
-        return Vec::new();
-    }
-    let results: Vec<parking_lot::Mutex<Option<(ColumnOut, Deferred)>>> =
-        tasks.iter().map(|_| parking_lot::Mutex::new(None)).collect();
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                let mut writer = Writer::new(buffer, catalog, String::new(), options);
-                writer.append = true;
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(&(column, group)) = tasks.get(index) else {
-                        break;
-                    };
-                    writer.deferred = Some(Deferred::default());
-                    let out = writer.encode_column(table, column, &parts[group][column]);
-                    let held = writer.deferred.take().expect("just set");
-                    *results[index].lock() = out.ok().map(|out| (out, held));
-                }
-            });
-        }
-    });
-    results.into_iter().map(parking_lot::Mutex::into_inner).collect()
 }
 
 /// `TableStatistics` of row groups written ahead of a checkpoint: the statistics of their columns merged, as a
@@ -4450,10 +4660,21 @@ fn encoded_size(segments: &[Encoded]) -> usize {
 /// `RLEFinalAnalyze`: a count and a value for each run; a NULL goes on with the run before it, and a
 /// run ends at the most a count holds.
 fn rle_score(data: &[u8], valid: &[bool], width: usize) -> usize {
+    match width {
+        1 => rle_score_of::<1>(data, valid),
+        2 => rle_score_of::<2>(data, valid),
+        4 => rle_score_of::<4>(data, valid),
+        8 => rle_score_of::<8>(data, valid),
+        16 => rle_score_of::<16>(data, valid),
+        _ => unreachable!("a value of {width} bytes"),
+    }
+}
+
+fn rle_score_of<const WIDTH: usize>(data: &[u8], valid: &[bool]) -> usize {
     let mut seen_count = 0usize;
-    let mut last: Option<&[u8]> = None;
+    let mut last: Option<&[u8; WIDTH]> = None;
     let mut last_seen = 0u32;
-    for (value, valid) in data.chunks_exact(width).zip(valid) {
+    for (value, valid) in data.as_chunks::<WIDTH>().0.iter().zip(valid) {
         if *valid {
             match last {
                 None => {
@@ -4478,7 +4699,7 @@ fn rle_score(data: &[u8], valid: &[bool], width: usize) -> usize {
             seen_count += 1;
         }
     }
-    (2 + width) * seen_count
+    (2 + WIDTH) * seen_count
 }
 
 /// The name `force_compression` gives a method.

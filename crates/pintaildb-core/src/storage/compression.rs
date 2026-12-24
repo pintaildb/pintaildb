@@ -1934,16 +1934,47 @@ pub fn select_bitpacking_rows(
         // rows taken from it
         scratch.clear();
         scan_bitpacking_groups(segment, count, width, index..index + 1, &mut scratch)?;
-        for (slot, &row) in target.chunks_exact_mut(width).zip(local) {
-            let at = row.wrapping_add(local_delta) as usize * width;
-            slot.copy_from_slice(
-                scratch
-                    .get(at..at + width)
-                    .ok_or_else(|| corrupted("Corrupted bitpacking segment: a group has fewer values than its rows"))?,
-            );
+        if !take_rows(&scratch, local, local_delta, width, target) {
+            return Err(corrupted(
+                "Corrupted bitpacking segment: a group has fewer values than its rows",
+            ));
         }
     }
     Ok(())
+}
+
+/// Puts the values of `rows` (`delta` added) of `values`, of `width` bytes each, in `out`: whether each row is one of
+/// them. Each copied as an array of its width, a load and a store, where a copy of a width known only as it runs is a
+/// call (TPC-H Q12 spent 3% of its time in those).
+fn take_rows(values: &[u8], rows: &[u32], delta: u32, width: usize, out: &mut [u8]) -> bool {
+    fn take<const W: usize>(values: &[u8], rows: &[u32], delta: u32, out: &mut [u8]) -> bool {
+        let (values, _) = values.as_chunks::<W>();
+        let (slots, _) = out.as_chunks_mut::<W>();
+        for (slot, &row) in slots.iter_mut().zip(rows) {
+            match values.get(row.wrapping_add(delta) as usize) {
+                Some(value) => *slot = *value,
+                None => return false,
+            }
+        }
+        true
+    }
+    match width {
+        1 => take::<1>(values, rows, delta, out),
+        2 => take::<2>(values, rows, delta, out),
+        4 => take::<4>(values, rows, delta, out),
+        8 => take::<8>(values, rows, delta, out),
+        16 => take::<16>(values, rows, delta, out),
+        _ => {
+            for (slot, &row) in out.chunks_exact_mut(width).zip(rows) {
+                let at = row.wrapping_add(delta) as usize * width;
+                match values.get(at..at + width) {
+                    Some(value) => slot.copy_from_slice(value),
+                    None => return false,
+                }
+            }
+            true
+        }
+    }
 }
 
 /// Puts the value of each of `rows` (`delta` added), all within a group and each past the one before, in `out`. Where most rows of

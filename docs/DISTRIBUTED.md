@@ -686,8 +686,8 @@ which nobody else reads.
     workers and to how many: those it expects to take longer than `target_ms` (1 s) on one node, and to gain from more
     over a network of `network_gbps` (10). A plan the workers
     cannot run (it reads a table, or a file they can't be granted) is planned for one node again, without exchanges,
-    and `EXPLAIN` says so; with fewer than two workers every query is. A worker's memory and threads are its own, not
-    those of the tenant whose query it runs. Databases with files of their own stay with the server: workers read
+    and `EXPLAIN` says so; with fewer than two workers every query is. A worker's memory and threads are its own (`--memory-limit`,
+    `--temp-directory`, `--max-temp-directory-size`, `--threads`), not those of the tenant whose query it runs. Databases with files of their own stay with the server: workers read
     Parquet, CSV and JSON only.
   - **On other machines**: the coordinator calls a worker back before it takes it, as one that cannot be called (a
     firewall) would fail every query; the worker says so and tries again. A worker called at an address that is not

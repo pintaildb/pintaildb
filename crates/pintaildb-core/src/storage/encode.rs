@@ -3,6 +3,7 @@
 //! The encoders of the codecs that `compression.rs` decodes. Each takes the fixed-size values of
 //! rows and makes segments that fit in a block, with how many rows each holds.
 
+use super::bitpacking::pack_words;
 use super::compression::{ALP_FRAC_F32, ALP_FRAC_F64};
 use super::fsst::SymbolTable;
 use pintaildb_common::types::PhysicalType;
@@ -75,19 +76,9 @@ pub fn encode_rle(data: &[u8], width: usize, block_size: usize) -> Vec<Encoded> 
     segments
 }
 
+/// Values of `bits` bits each, after one another, as `BitpackingPrimitives::PackBuffer` leaves them.
 pub(super) fn pack(values: &[u128], bits: usize) -> Vec<u8> {
-    let rows = values.len().next_multiple_of(PACKING_ROWS);
-    let mut packed = vec![0u8; (rows * bits).div_ceil(8)];
-    for (row, value) in values.iter().enumerate() {
-        let start = row * bits;
-        for bit in 0..bits {
-            if value >> bit & 1 != 0 {
-                let at = start + bit;
-                packed[at / 8] |= 1 << (at % 8);
-            }
-        }
-    }
-    packed
+    super::bitpacking::pack(values, bits as u32)
 }
 
 /// One Roaring container: arrays of the rows that are the exception, or a bitset. C++ also has
@@ -336,8 +327,12 @@ pub fn encode_old_fsst(
 
 /// `AlpConstants::ALP_VECTOR_SIZE`.
 const ALP_VECTOR_ROWS: usize = 1024;
-/// How many values of a vector decide which of the candidates it takes.
+/// `AlpConstants::RG_SAMPLES`: how many vectors of a row group its candidates come from.
+const ALP_SAMPLED_VECTORS: usize = 8;
+/// `AlpConstants::SAMPLES_PER_VECTOR`: how many values stand for a vector.
 const ALP_SAMPLES: usize = 32;
+/// The exponent, the factor, the number of exceptions, the lowest value and the width, before what is packed.
+const ALP_VECTOR_HEADER: usize = 1 + 1 + 2 + 8 + 1;
 /// How many pairs of exponent and factor a row group keeps.
 const ALP_CANDIDATES: usize = 5;
 
@@ -346,8 +341,9 @@ trait AlpFloat: Copy {
     const WIDTH: usize;
     const MAX_EXPONENT: u8;
     fn read(bytes: &[u8]) -> Self;
-    /// `AlpCompression::EncodeValue`, if the value has a chance.
-    fn encode(self, exponent: u8, factor: u8) -> Option<i64>;
+    /// `AlpCompression::EncodeValue`, if the value has a chance: `up` is 10 to the exponent and `down` 10 to the
+    /// negative factor.
+    fn encode(self, up: f64, down: f64) -> Option<i64>;
     /// As `scan_alp` does it: what comes back has to be this value, bit for bit.
     fn decode(encoded: i64, exponent: u8, factor: u8) -> Self;
     fn same_bits(self, other: Self) -> bool;
@@ -361,8 +357,8 @@ macro_rules! alp_float {
             fn read(bytes: &[u8]) -> Self {
                 <$t>::from_le_bytes(bytes.try_into().expect("the width of the type"))
             }
-            fn encode(self, exponent: u8, factor: u8) -> Option<i64> {
-                let scaled = f64::from(self) * 10f64.powi(i32::from(exponent)) * 10f64.powi(-i32::from(factor));
+            fn encode(self, up: f64, down: f64) -> Option<i64> {
+                let scaled = f64::from(self) * up * down;
                 if !scaled.is_finite() || scaled.abs() >= 9.0e18 {
                     return None;
                 }
@@ -383,11 +379,13 @@ alp_float!(f32, 4, 10, ALP_FRAC_F32);
 
 /// What a pair of exponent and factor makes of some values: the integers, or `None` for exceptions.
 fn alp_try<T: AlpFloat>(values: &[T], exponent: u8, factor: u8) -> Vec<Option<i64>> {
+    // once, as they take longer than the rest of a value
+    let (up, down) = (10f64.powi(i32::from(exponent)), 10f64.powi(-i32::from(factor)));
     values
         .iter()
         .map(|&value| {
             value
-                .encode(exponent, factor)
+                .encode(up, down)
                 .filter(|&encoded| T::decode(encoded, exponent, factor).same_bits(value))
         })
         .collect()
@@ -410,59 +408,97 @@ fn alp_cost<T: AlpFloat>(encoded: &[Option<i64>]) -> usize {
     bits * encoded.len() + exceptions * (T::WIDTH + 2) * 8
 }
 
-/// `AlpCompression::FindTopKCombinations`: over a sample of the values.
+/// Values that stand for a vector: one from each of `ALP_SAMPLES` equal parts of it, at places without a pattern. C++
+/// takes every 32nd value, but in a column such as `i / 4` those are all whole numbers, and nothing shows its decimals.
+/// `state` carries on from vector to vector, so that each has other places; the same data gives the same file.
+fn alp_sample<T: AlpFloat>(values: &[T], state: &mut u64) -> Vec<T> {
+    if values.len() <= ALP_SAMPLES {
+        return values.to_vec();
+    }
+    (0..ALP_SAMPLES)
+        .map(|part| {
+            let start = part * values.len() / ALP_SAMPLES;
+            let end = (part + 1) * values.len() / ALP_SAMPLES;
+            // Knuth's MMIX generator, whose high bits are the good ones
+            *state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            values[start + (*state >> 33) as usize % (end - start)]
+        })
+        .collect()
+}
+
+/// `AlpCompression::FindTopKCombinations`: the best pair of exponent and factor for each of some vectors spread over the
+/// row group, the most frequent first.
 fn alp_candidates<T: AlpFloat>(values: &[T]) -> Vec<(u8, u8)> {
-    let step = (values.len() / 512).max(1);
-    let sample: Vec<T> = values.iter().copied().step_by(step).collect();
-    let mut scored = Vec::new();
-    for exponent in 0..=T::MAX_EXPONENT {
-        for factor in 0..=exponent {
-            scored.push((alp_cost::<T>(&alp_try(&sample, exponent, factor)), exponent, factor));
+    let vectors: Vec<&[T]> = values.chunks(ALP_VECTOR_ROWS).collect();
+    let sampled = vectors.len().min(ALP_SAMPLED_VECTORS);
+    let mut state = 0;
+    let mut wins: Vec<((u8, u8), usize)> = Vec::new();
+    for index in 0..sampled {
+        let sample = alp_sample(vectors[index * vectors.len() / sampled], &mut state);
+        let best = (0..=T::MAX_EXPONENT)
+            .flat_map(|exponent| (0..=exponent).map(move |factor| (exponent, factor)))
+            .filter_map(|(exponent, factor)| {
+                let encoded = alp_try(&sample, exponent, factor);
+                // a pair that suits a single value does so by chance
+                let suits = encoded.iter().flatten().count() >= sample.len().min(2);
+                suits.then(|| (alp_cost::<T>(&encoded), std::cmp::Reverse((exponent, factor))))
+            })
+            // for the same cost the larger exponent and factor, as C++ prefers
+            .min()
+            .map_or((T::MAX_EXPONENT, T::MAX_EXPONENT), |(_, pair)| pair.0);
+        match wins.iter_mut().find(|(pair, _)| *pair == best) {
+            Some((_, count)) => *count += 1,
+            None => wins.push((best, 1)),
         }
     }
-    // for the same cost the larger exponent and factor, as C++ prefers
-    scored.sort_by_key(|&(cost, exponent, factor)| (cost, std::cmp::Reverse((exponent, factor))));
-    scored.truncate(ALP_CANDIDATES);
-    scored
-        .into_iter()
-        .map(|(_, exponent, factor)| (exponent, factor))
-        .collect()
+    wins.sort_by_key(|&(pair, count)| std::cmp::Reverse((count, pair)));
+    wins.truncate(ALP_CANDIDATES);
+    wins.into_iter().map(|(pair, _)| pair).collect()
 }
 
 fn alp_vector<T: AlpFloat>(values: &[T], raw: &[u8], candidates: &[(u8, u8)], fallback: bool) -> Vec<u8> {
     const UNCOMPRESSED: u8 = 255;
-    let step = (values.len() / ALP_SAMPLES).max(1);
-    let sample: Vec<T> = values.iter().copied().step_by(step).collect();
-    let &(exponent, factor) = candidates
-        .iter()
-        .min_by_key(|&&(exponent, factor)| alp_cost::<T>(&alp_try(&sample, exponent, factor)))
-        .expect("a row group has candidates");
+    let &(exponent, factor) = match candidates {
+        [only] => only,
+        _ => {
+            let sample = alp_sample(values, &mut 0);
+            candidates
+                .iter()
+                .min_by_key(|&&(exponent, factor)| alp_cost::<T>(&alp_try(&sample, exponent, factor)))
+                .expect("a row group has candidates")
+        }
+    };
     let encoded = alp_try(values, exponent, factor);
     let filler = encoded.iter().flatten().next().copied().unwrap_or(0);
     let low = encoded.iter().flatten().copied().min().unwrap_or(0);
     let high = encoded.iter().flatten().copied().max().unwrap_or(0);
     let bits = bit_width(high.wrapping_sub(low) as u64);
-    let differences: Vec<u128> = encoded
-        .iter()
-        .map(|value| u128::from(value.unwrap_or(filler).wrapping_sub(low) as u64))
-        .collect();
     let exceptions: Vec<usize> = (0..values.len()).filter(|&row| encoded[row].is_none()).collect();
+    // the size comes first: values that are no decimals can take many bits each, and packing them only to store them as
+    // they are would be most of the work
+    let size = ALP_VECTOR_HEADER + packed_bytes(values.len(), bits) + exceptions.len() * (T::WIDTH + 2);
+    if fallback && size > raw.len() {
+        let mut plain = vec![UNCOMPRESSED];
+        plain.extend_from_slice(raw);
+        return plain;
+    }
+    let differences = encoded
+        .iter()
+        .map(|value| value.unwrap_or(filler).wrapping_sub(low) as u64);
     let mut vector = vec![exponent, factor];
     vector.extend_from_slice(&(exceptions.len() as u16).to_le_bytes());
     vector.extend_from_slice(&low.to_le_bytes());
     vector.push(bits as u8);
-    vector.extend_from_slice(&pack(&differences, bits));
+    pack_words(differences, bits as u32, &mut vector);
     for &row in &exceptions {
         vector.extend_from_slice(&raw[row * T::WIDTH..(row + 1) * T::WIDTH]);
     }
     for &row in &exceptions {
         vector.extend_from_slice(&(row as u16).to_le_bytes());
     }
-    if fallback && vector.len() > raw.len() {
-        let mut plain = vec![UNCOMPRESSED];
-        plain.extend_from_slice(raw);
-        return plain;
-    }
+    debug_assert_eq!(vector.len(), size, "{} values of {bits} bits", values.len());
     vector
 }
 
@@ -522,15 +558,23 @@ pub fn encode_alp(data: &[u8], width: usize, block_size: usize, fallback: bool) 
     }
 }
 
-/// The left parts that are most common, for this cut of the bits.
-fn alprd_dictionary(values: &[u64], right: usize) -> Vec<u16> {
+/// The left parts that are most common, for this cut of the bits. `counts` has a zero for each `u16`, and gets them back.
+fn alprd_dictionary(values: &[u64], right: usize, counts: &mut [u32]) -> Vec<u16> {
     const DICTIONARY_SIZE: usize = 8;
-    let mut counts: HashMap<u16, usize> = HashMap::new();
+    let mut seen = Vec::new();
     for value in values {
-        *counts.entry((value >> right) as u16).or_default() += 1;
+        let left = (value >> right) as u16;
+        let count = &mut counts[usize::from(left)];
+        if *count == 0 {
+            seen.push(left);
+        }
+        *count += 1;
     }
-    let mut common: Vec<(u16, usize)> = counts.into_iter().collect();
-    common.sort_by_key(|&(left, count)| (std::cmp::Reverse(count), left));
+    let mut common: Vec<(u16, u32)> = seen
+        .into_iter()
+        .map(|left| (left, std::mem::take(&mut counts[usize::from(left)])))
+        .collect();
+    common.sort_unstable_by_key(|&(left, count)| (std::cmp::Reverse(count), left));
     common.truncate(DICTIONARY_SIZE);
     common.into_iter().map(|(left, _)| left).collect()
 }
@@ -541,6 +585,9 @@ pub fn encode_alprd(data: &[u8], width: usize, block_size: usize, fallback: bool
     /// `AlpRDConstants::CUTTING_LIMIT`.
     const CUTTING_LIMIT: usize = 16;
     const UNCOMPRESSED: u16 = u16::MAX;
+    /// In `positions`, for left parts that aren't in the dictionary.
+    const EXCEPTION: u8 = u8::MAX;
+    const LEFTS: usize = 1 << u16::BITS;
     let bits = width * 8;
     let values: Vec<u64> = data
         .chunks_exact(width)
@@ -551,8 +598,9 @@ pub fn encode_alprd(data: &[u8], width: usize, block_size: usize, fallback: bool
         })
         .collect();
     let sample: Vec<u64> = values.iter().copied().step_by((values.len() / 1024).max(1)).collect();
-    let cost = |right: usize| {
-        let dictionary = alprd_dictionary(&sample, right);
+    let mut counts = vec![0; LEFTS];
+    let mut cost = |right: usize| {
+        let dictionary = alprd_dictionary(&sample, right, &mut counts);
         let misses = sample
             .iter()
             .filter(|value| !dictionary.contains(&((*value >> right) as u16)))
@@ -562,50 +610,49 @@ pub fn encode_alprd(data: &[u8], width: usize, block_size: usize, fallback: bool
     let right = ((bits - CUTTING_LIMIT)..bits)
         .min_by_key(|&right| cost(right))
         .expect("a range of cuts");
-    let dictionary = alprd_dictionary(&values, right);
+    let dictionary = alprd_dictionary(&values, right, &mut counts);
     let left_bits = bit_width(dictionary.len() as u64 - 1);
-    let positions: HashMap<u16, usize> = dictionary
-        .iter()
-        .enumerate()
-        .map(|(index, &left)| (left, index))
-        .collect();
+    let mut positions = vec![EXCEPTION; LEFTS];
+    for (index, &left) in dictionary.iter().enumerate() {
+        positions[usize::from(left)] = index as u8;
+    }
     let mut header = vec![0; 4];
     header.extend_from_slice(&[right as u8, left_bits as u8, dictionary.len() as u8]);
     for entry in &dictionary {
         header.extend_from_slice(&entry.to_le_bytes());
     }
-    let right_mask = (1u64 << right) - 1;
     let vectors = values
         .chunks(ALP_VECTOR_ROWS)
         .zip(data.chunks(ALP_VECTOR_ROWS * width))
         .map(|(values, raw)| {
-            let mut lefts = Vec::with_capacity(values.len());
-            let mut rights = Vec::with_capacity(values.len());
+            let left = |value: &u64| (value >> right) as u16;
             let mut exceptions = Vec::new();
             for (row, value) in values.iter().enumerate() {
-                let left = (value >> right) as u16;
-                match positions.get(&left) {
-                    Some(&index) => lefts.push(index as u128),
-                    None => {
-                        lefts.push(0);
-                        exceptions.push((row, left));
-                    }
+                if positions[usize::from(left(value))] == EXCEPTION {
+                    exceptions.push((row as u16, left(value)));
                 }
-                rights.push(u128::from(value & right_mask));
             }
+            let size =
+                2 + packed_bytes(values.len(), left_bits) + packed_bytes(values.len(), right) + exceptions.len() * 4;
+            if fallback && size > raw.len() + 1 {
+                let mut vector = UNCOMPRESSED.to_le_bytes().to_vec();
+                vector.extend_from_slice(raw);
+                return (vector, values.len());
+            }
+            let lefts = values.iter().map(|value| match positions[usize::from(left(value))] {
+                EXCEPTION => 0,
+                index => u64::from(index),
+            });
             let mut vector = (exceptions.len() as u16).to_le_bytes().to_vec();
-            vector.extend_from_slice(&pack(&lefts, left_bits));
-            vector.extend_from_slice(&pack(&rights, right));
+            pack_words(lefts, left_bits as u32, &mut vector);
+            pack_words(values.iter().copied(), right as u32, &mut vector);
             for (_, left) in &exceptions {
                 vector.extend_from_slice(&left.to_le_bytes());
             }
             for (row, _) in &exceptions {
-                vector.extend_from_slice(&(*row as u16).to_le_bytes());
+                vector.extend_from_slice(&row.to_le_bytes());
             }
-            if fallback && vector.len() > raw.len() + 1 {
-                vector = UNCOMPRESSED.to_le_bytes().to_vec();
-                vector.extend_from_slice(raw);
-            }
+            debug_assert_eq!(vector.len(), size);
             (vector, values.len())
         })
         .collect();
@@ -641,4 +688,58 @@ pub fn is_signed(physical: PhysicalType) -> bool {
             | PhysicalType::Int64
             | PhysicalType::Int128
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The size that decides whether a vector is packed at all is the size it has when packed, also at the edges: 0 and
+    /// 64 bits, exceptions only, and one value.
+    #[test]
+    fn alp_vectors_have_the_size_worked_out_before_packing() {
+        fn check<T: AlpFloat>(what: &str, values: &[T], raw: &[u8], bits: u8, exceptions: usize) {
+            assert_eq!(raw.len(), values.len() * T::WIDTH);
+            let packed = alp_vector(values, raw, &[(0, 0)], false);
+            let count = usize::from(u16::from_le_bytes([packed[2], packed[3]]));
+            assert_eq!((packed[12], count), (bits, exceptions), "{what}");
+            let size = 13 + packed_bytes(values.len(), usize::from(bits)) + exceptions * (T::WIDTH + 2);
+            assert_eq!(packed.len(), size, "{what}");
+            // with the fallback the smaller one, and the packed one of equals
+            let chosen = alp_vector(values, raw, &[(0, 0)], true);
+            if packed.len() > raw.len() {
+                assert_eq!((chosen[0], &chosen[1..]), (255, raw), "{what}");
+            } else {
+                assert_eq!(chosen, packed, "{what}");
+            }
+        }
+        for rows in [1usize, 2, 31, 32, 33, 1000, 1024] {
+            let wide = |row: usize| if row.is_multiple_of(2) { -8.5e18 } else { 8.5e18 };
+            let mixed = |row: usize| if row % 3 == 1 { 0.5 } else { row as f64 };
+            let highest = (0..rows).filter(|row| row % 3 != 1).max().unwrap_or(0);
+            let cases: [(&str, Vec<f64>, u8, usize); 4] = [
+                ("one number", vec![7.0; rows], 0, 0),
+                (
+                    "64 bits",
+                    (0..rows).map(wide).collect(),
+                    if rows == 1 { 0 } else { 64 },
+                    0,
+                ),
+                ("exceptions only", vec![f64::NAN; rows], 0, rows),
+                (
+                    "some exceptions",
+                    (0..rows).map(mixed).collect(),
+                    bit_width(highest as u64) as u8,
+                    (0..rows).filter(|row| row % 3 == 1).count(),
+                ),
+            ];
+            for (what, doubles, bits, exceptions) in cases {
+                let raw: Vec<u8> = doubles.iter().flat_map(|value| value.to_le_bytes()).collect();
+                check(&format!("{rows} doubles, {what}"), &doubles, &raw, bits, exceptions);
+                let floats: Vec<f32> = doubles.iter().map(|&value| value as f32).collect();
+                let raw: Vec<u8> = floats.iter().flat_map(|value| value.to_le_bytes()).collect();
+                check(&format!("{rows} floats, {what}"), &floats, &raw, bits, exceptions);
+            }
+        }
+    }
 }

@@ -6,6 +6,7 @@
 //! their condition and keep the rows where it is true (the C++ baseline's specialized `Select` paths
 //! are a later optimization).
 
+use super::or_filter::{self, AsSelection, Keep};
 use crate::catalog::SequenceCatalogEntry;
 use crate::execution::run_plan;
 use crate::function::cast::{CastMode, cast_vector};
@@ -543,7 +544,7 @@ fn null_check(input: &Vector, count: usize, is_null: bool) -> Vector {
 }
 
 /// The rows of `input` listed in `rows`.
-fn slice_rows(input: &DataChunk, rows: &[u32]) -> DataChunk {
+pub(super) fn slice_rows(input: &DataChunk, rows: &[u32]) -> DataChunk {
     let mut chunk = input.clone();
     if rows.len() != input.len() {
         chunk.slice(&SelectionVector::from_vec(rows.to_vec()), rows.len());
@@ -1191,6 +1192,7 @@ fn execute_nested(expr: &BoundExpr, input: &DataChunk) -> Result<Vector> {
             let values = execute(child, input)?;
             execute(&passes, &DataChunk::from_columns(vec![values], count))
         }
+        BoundExprKind::InList { child, list } => Ok(list.execute(&execute(child, input)?, count)),
         BoundExprKind::ListLambda {
             kind,
             list,
@@ -1483,6 +1485,13 @@ pub fn select(expr: &BoundExpr, input: &DataChunk) -> Result<(SelectionVector, u
             if remaining.is_empty() {
                 break;
             }
+            // a comparison of two columns tests the rows kept so far where they are, without a copy of them
+            if remaining.len() < input.len()
+                && let Some(kept) = select_column_pair(child, input, Some(&remaining))
+            {
+                remaining = kept;
+                continue;
+            }
             let (selected, count) = if remaining.len() == input.len() {
                 select(child, input)?
             } else {
@@ -1496,46 +1505,12 @@ pub fn select(expr: &BoundExpr, input: &DataChunk) -> Result<(SelectionVector, u
         let count = remaining.len();
         return Ok((SelectionVector::from_vec(remaining), count));
     }
-    // `SelectOr`: each disjunct sees only the rows the ones before it did not select, so that a
-    // guard (`g LIKE 'ke%' OR CAST(s AS ..) = ..`) keeps the others from failing on its rows
+    // `SelectOr`: a disjunct that may fail sees only the rows the ones before it did not select, so that a
+    // guard (`g LIKE 'ke%' OR CAST(s AS ..) = ..`) keeps it from failing on the others
     if let BoundExprKind::Conjunction { and: false, children } = &expr.kind
-        && children.len() > 1
-        && !children.iter().all(|c| {
-            matches!(&c.kind, BoundExprKind::Comparison { op: pintaildb_parser::ast::ComparisonOp::Equal, right, .. }
-                if matches!(right.kind, BoundExprKind::Constant(_)))
-        })
+        && or_filter::part_by_part(false, children)
     {
-        let mut remaining: Vec<u32> = (0..input.len() as u32).collect();
-        let mut chosen = Vec::new();
-        for child in children {
-            if remaining.is_empty() {
-                break;
-            }
-            let (selected, count) = if remaining.len() == input.len() {
-                select(child, input)?
-            } else {
-                select(child, &slice_rows(input, &remaining))?
-            };
-            if count == 0 {
-                continue;
-            }
-            let mut picked = vec![false; remaining.len()];
-            for i in 0..count {
-                picked[selected.get(i)] = true;
-            }
-            let mut rest = Vec::with_capacity(remaining.len() - count);
-            for (row, picked) in remaining.into_iter().zip(picked) {
-                if picked {
-                    chosen.push(row);
-                } else {
-                    rest.push(row);
-                }
-            }
-            remaining = rest;
-        }
-        chosen.sort_unstable();
-        let count = chosen.len();
-        return Ok((SelectionVector::from_vec(chosen), count));
+        return or_filter::select_or(children, input);
     }
     if let BoundExprKind::JoinFilter {
         child,
@@ -1555,6 +1530,9 @@ pub fn select(expr: &BoundExpr, input: &DataChunk) -> Result<(SelectionVector, u
             ),
         });
     }
+    if let BoundExprKind::InList { child, list } = &expr.kind {
+        return Ok(list.select(&execute(child, input)?, input.len()));
+    }
     if let BoundExprKind::TopNFilter { child, filter } = &expr.kind {
         let Some(passes) = filter.expression() else {
             return Ok((
@@ -1565,8 +1543,12 @@ pub fn select(expr: &BoundExpr, input: &DataChunk) -> Result<(SelectionVector, u
         let values = execute(child, input)?;
         return select(&passes, &DataChunk::from_columns(vec![values], input.len()));
     }
-    if let Some(selected) = select_column_constant(expr, input)? {
+    if let Some(selected) = select_column_constant(expr, input, AsSelection)? {
         return Ok(selected);
+    }
+    if let Some(kept) = select_column_pair(expr, input, None) {
+        let count = kept.len();
+        return Ok((SelectionVector::from_vec(kept), count));
     }
     let result = execute(expr, input)?;
     Ok(executor::select::<bool>(&result, input.len(), |b| b))
@@ -1575,7 +1557,7 @@ pub fn select(expr: &BoundExpr, input: &DataChunk) -> Result<(SelectionVector, u
 /// The rows for which a column of integers or floats compares as asked with a constant, or is between two:
 /// what most filters of a scan are. The comparison is known outside the loop over the rows, and no
 /// vector of booleans is made. `None` for anything else.
-fn select_column_constant(expr: &BoundExpr, input: &DataChunk) -> Result<Option<(SelectionVector, usize)>> {
+pub(super) fn select_column_constant<K: Keep>(expr: &BoundExpr, input: &DataChunk, keep: K) -> Result<Option<K::Kept>> {
     use pintaildb_parser::ast::ComparisonOp as C;
     let constant = |e: &BoundExpr| matches!(e.kind, BoundExprKind::Constant(_));
     let (column, op, low, high) = match &expr.kind {
@@ -1622,13 +1604,14 @@ fn select_column_constant(expr: &BoundExpr, input: &DataChunk) -> Result<Option<
     if !same_type(&low) || !high.as_ref().is_none_or(|(high, _)| same_type(high)) {
         return Ok(None);
     }
-    fn run<T: NativeType + PartialOrd>(
+    fn run<T: NativeType + PartialOrd, K: Keep>(
+        keep: K,
         values: &Vector,
         count: usize,
         op: C,
         low: &Vector,
         high: Option<&(Vector, bool)>,
-    ) -> Option<(SelectionVector, usize)> {
+    ) -> Option<K::Kept> {
         let constant = |v: &Vector| {
             let unified = v.to_unified(1);
             let at = unified.sel.get(0);
@@ -1638,32 +1621,33 @@ fn select_column_constant(expr: &BoundExpr, input: &DataChunk) -> Result<Option<
         if let Some((high, upper_inclusive)) = high {
             let high = constant(high)?;
             return Some(match (op == C::GreaterThanOrEqual, *upper_inclusive) {
-                (true, true) => executor::select::<T>(values, count, |a| a >= low && a <= high),
-                (true, false) => executor::select::<T>(values, count, |a| a >= low && a < high),
-                (false, true) => executor::select::<T>(values, count, |a| a > low && a <= high),
-                (false, false) => executor::select::<T>(values, count, |a| a > low && a < high),
+                (true, true) => keep.keep::<T>(values, count, |a| a >= low && a <= high),
+                (true, false) => keep.keep::<T>(values, count, |a| a >= low && a < high),
+                (false, true) => keep.keep::<T>(values, count, |a| a > low && a <= high),
+                (false, false) => keep.keep::<T>(values, count, |a| a > low && a < high),
             });
         }
         Some(match op {
-            C::Equal => executor::select::<T>(values, count, |a| a == low),
-            C::NotEqual => executor::select::<T>(values, count, |a| a != low),
-            C::LessThan => executor::select::<T>(values, count, |a| a < low),
-            C::LessThanOrEqual => executor::select::<T>(values, count, |a| a <= low),
-            C::GreaterThan => executor::select::<T>(values, count, |a| a > low),
-            C::GreaterThanOrEqual => executor::select::<T>(values, count, |a| a >= low),
+            C::Equal => keep.keep::<T>(values, count, |a| a == low),
+            C::NotEqual => keep.keep::<T>(values, count, |a| a != low),
+            C::LessThan => keep.keep::<T>(values, count, |a| a < low),
+            C::LessThanOrEqual => keep.keep::<T>(values, count, |a| a <= low),
+            C::GreaterThan => keep.keep::<T>(values, count, |a| a > low),
+            C::GreaterThanOrEqual => keep.keep::<T>(values, count, |a| a >= low),
             _ => return None,
         })
     }
     /// `run` for floats, which order as `duck_cmp` does: NaN above every number, -0 and 0 equal. Plain comparisons
     /// do that for a bound that is a number, but for a NaN that a lower bound keeps; a NaN bound is left to `None`.
     #[allow(clippy::eq_op, reason = "x != x only for NaN")]
-    fn run_float<T: NativeType + PartialOrd>(
+    fn run_float<T: NativeType + PartialOrd, K: Keep>(
+        keep: K,
         values: &Vector,
         count: usize,
         op: C,
         low: &Vector,
         high: Option<&(Vector, bool)>,
-    ) -> Option<(SelectionVector, usize)> {
+    ) -> Option<K::Kept> {
         let number = |v: &Vector| {
             let unified = v.to_unified(1);
             let at = unified.sel.get(0);
@@ -1675,37 +1659,113 @@ fn select_column_constant(expr: &BoundExpr, input: &DataChunk) -> Result<Option<
             // a NaN is above the upper bound, which is a number
             let high = number(high)?;
             return Some(match (op == C::GreaterThanOrEqual, *upper_inclusive) {
-                (true, true) => executor::select::<T>(values, count, |a| a >= low && a <= high),
-                (true, false) => executor::select::<T>(values, count, |a| a >= low && a < high),
-                (false, true) => executor::select::<T>(values, count, |a| a > low && a <= high),
-                (false, false) => executor::select::<T>(values, count, |a| a > low && a < high),
+                (true, true) => keep.keep::<T>(values, count, |a| a >= low && a <= high),
+                (true, false) => keep.keep::<T>(values, count, |a| a >= low && a < high),
+                (false, true) => keep.keep::<T>(values, count, |a| a > low && a <= high),
+                (false, false) => keep.keep::<T>(values, count, |a| a > low && a < high),
             });
         }
         Some(match op {
-            C::Equal => executor::select::<T>(values, count, |a| a == low),
-            C::NotEqual => executor::select::<T>(values, count, |a| a != low),
-            C::LessThan => executor::select::<T>(values, count, |a| a < low),
-            C::LessThanOrEqual => executor::select::<T>(values, count, |a| a <= low),
-            C::GreaterThan => executor::select::<T>(values, count, |a| a > low || a != a),
-            C::GreaterThanOrEqual => executor::select::<T>(values, count, |a| a >= low || a != a),
+            C::Equal => keep.keep::<T>(values, count, |a| a == low),
+            C::NotEqual => keep.keep::<T>(values, count, |a| a != low),
+            C::LessThan => keep.keep::<T>(values, count, |a| a < low),
+            C::LessThanOrEqual => keep.keep::<T>(values, count, |a| a <= low),
+            C::GreaterThan => keep.keep::<T>(values, count, |a| a > low || a != a),
+            C::GreaterThanOrEqual => keep.keep::<T>(values, count, |a| a >= low || a != a),
             _ => return None,
         })
     }
     let high = high.as_ref();
     Ok(match values.physical_type() {
-        PhysicalType::Float => run_float::<f32>(values, count, op, &low, high),
-        PhysicalType::Double => run_float::<f64>(values, count, op, &low, high),
-        PhysicalType::Int8 => run::<i8>(values, count, op, &low, high),
-        PhysicalType::Int16 => run::<i16>(values, count, op, &low, high),
-        PhysicalType::Int32 => run::<i32>(values, count, op, &low, high),
-        PhysicalType::Int64 => run::<i64>(values, count, op, &low, high),
-        PhysicalType::Int128 => run::<i128>(values, count, op, &low, high),
-        PhysicalType::UInt8 => run::<u8>(values, count, op, &low, high),
-        PhysicalType::UInt16 => run::<u16>(values, count, op, &low, high),
-        PhysicalType::UInt32 => run::<u32>(values, count, op, &low, high),
-        PhysicalType::UInt64 => run::<u64>(values, count, op, &low, high),
+        PhysicalType::Float => run_float::<f32, K>(keep, values, count, op, &low, high),
+        PhysicalType::Double => run_float::<f64, K>(keep, values, count, op, &low, high),
+        PhysicalType::Int8 => run::<i8, K>(keep, values, count, op, &low, high),
+        PhysicalType::Int16 => run::<i16, K>(keep, values, count, op, &low, high),
+        PhysicalType::Int32 => run::<i32, K>(keep, values, count, op, &low, high),
+        PhysicalType::Int64 => run::<i64, K>(keep, values, count, op, &low, high),
+        PhysicalType::Int128 => run::<i128, K>(keep, values, count, op, &low, high),
+        PhysicalType::UInt8 => run::<u8, K>(keep, values, count, op, &low, high),
+        PhysicalType::UInt16 => run::<u16, K>(keep, values, count, op, &low, high),
+        PhysicalType::UInt32 => run::<u32, K>(keep, values, count, op, &low, high),
+        PhysicalType::UInt64 => run::<u64, K>(keep, values, count, op, &low, high),
         _ => None,
     })
+}
+
+/// The rows, of `rows` or else of all of `input`, for which two flat columns of integers of the same type without
+/// NULLs compare as asked (TPC-H Q12's `l_commitdate < l_receiptdate`): the comparison is known outside the loop over
+/// the rows, and no vector of booleans is made. `None` for anything else.
+pub(super) fn select_column_pair(expr: &BoundExpr, input: &DataChunk, rows: Option<&[u32]>) -> Option<Vec<u32>> {
+    use pintaildb_parser::ast::ComparisonOp as C;
+    let BoundExprKind::Comparison { op, left, right } = &expr.kind else {
+        return None;
+    };
+    let (BoundExprKind::Reference(left), BoundExprKind::Reference(right)) = (&left.kind, &right.kind) else {
+        return None;
+    };
+    let (left, right) = (input.column(*left), input.column(*right));
+    let count = input.len();
+    let flat = |v: &Vector| v.vector_type() == VectorType::Flat && v.validity().count_valid(count) == count;
+    if left.logical_type() != right.logical_type() || !flat(left) || !flat(right) {
+        return None;
+    }
+    /// The rows for which `pred` holds of both columns' values: each row's index written, and kept by counting it.
+    fn kept<T: NativeType>(a: &[T], b: &[T], rows: Option<&[u32]>, pred: impl Fn(T, T) -> bool) -> Vec<u32> {
+        match rows {
+            None => {
+                let mut kept = vec![0u32; a.len()];
+                let mut n = 0;
+                for (i, (&a, &b)) in a.iter().zip(b).enumerate() {
+                    kept[n] = i as u32;
+                    n += usize::from(pred(a, b));
+                }
+                kept.truncate(n);
+                kept
+            }
+            Some(rows) => {
+                let mut kept = vec![0u32; rows.len()];
+                let mut n = 0;
+                for &row in rows {
+                    kept[n] = row;
+                    n += usize::from(pred(a[row as usize], b[row as usize]));
+                }
+                kept.truncate(n);
+                kept
+            }
+        }
+    }
+    fn run<T: NativeType + PartialOrd>(
+        left: &Vector,
+        right: &Vector,
+        count: usize,
+        op: C,
+        rows: Option<&[u32]>,
+    ) -> Option<Vec<u32>> {
+        let (a, b) = (&left.data::<T>()[..count], &right.data::<T>()[..count]);
+        Some(match op {
+            C::Equal => kept(a, b, rows, |a, b| a == b),
+            C::NotEqual => kept(a, b, rows, |a, b| a != b),
+            C::LessThan => kept(a, b, rows, |a, b| a < b),
+            C::LessThanOrEqual => kept(a, b, rows, |a, b| a <= b),
+            C::GreaterThan => kept(a, b, rows, |a, b| a > b),
+            C::GreaterThanOrEqual => kept(a, b, rows, |a, b| a >= b),
+            _ => return None,
+        })
+    }
+    let op = *op;
+    // floats are left out: they order NaN as `duck_cmp` does, which plain comparisons don't
+    match left.physical_type() {
+        PhysicalType::Int8 => run::<i8>(left, right, count, op, rows),
+        PhysicalType::Int16 => run::<i16>(left, right, count, op, rows),
+        PhysicalType::Int32 => run::<i32>(left, right, count, op, rows),
+        PhysicalType::Int64 => run::<i64>(left, right, count, op, rows),
+        PhysicalType::Int128 => run::<i128>(left, right, count, op, rows),
+        PhysicalType::UInt8 => run::<u8>(left, right, count, op, rows),
+        PhysicalType::UInt16 => run::<u16>(left, right, count, op, rows),
+        PhysicalType::UInt32 => run::<u32>(left, right, count, op, rows),
+        PhysicalType::UInt64 => run::<u64>(left, right, count, op, rows),
+        _ => None,
+    }
 }
 
 /// `ExpressionExecutor::TryEvaluateScalar`: the value of an expression without columns, or

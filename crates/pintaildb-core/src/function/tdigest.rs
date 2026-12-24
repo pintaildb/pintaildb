@@ -249,6 +249,41 @@ impl TDigest {
         td
     }
 
+    /// The digest as bytes, for [`Self::from_bytes`]. One that waits to process many centroids does so first, which
+    /// leaves far fewer.
+    pub fn write_bytes(&mut self) -> Vec<u8> {
+        if self.unprocessed.len() > self.max_processed {
+            self.process();
+        }
+        let mut bytes = Vec::with_capacity(24 + 16 * self.total_size());
+        bytes.extend_from_slice(&(self.processed.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&self.min.to_le_bytes());
+        bytes.extend_from_slice(&self.max.to_le_bytes());
+        for centroid in self.processed.iter().chain(&self.unprocessed) {
+            bytes.extend_from_slice(&centroid.mean.to_le_bytes());
+            bytes.extend_from_slice(&centroid.weight.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// The digest [`Self::write_bytes`] gave the bytes of; `None` for other bytes.
+    pub fn from_bytes(compression: f64, bytes: &[u8]) -> Option<Self> {
+        let (header, centroids) = bytes.split_first_chunk::<24>()?;
+        let number = |bytes: &[u8]| f64::from_le_bytes(bytes.try_into().expect("8 bytes"));
+        let processed = u64::from_le_bytes(header[..8].try_into().expect("8 bytes")) as usize;
+        let (centroids, []) = centroids.as_chunks::<16>() else {
+            return None;
+        };
+        let (processed, unprocessed) = centroids.split_at_checked(processed)?;
+        let read = |centroids: &[[u8; 16]]| {
+            let centroid = |bytes: &[u8; 16]| Centroid::new(number(&bytes[..8]), number(&bytes[8..]));
+            centroids.iter().map(centroid).collect()
+        };
+        let mut digest = Self::from_centroids(read(processed), read(unprocessed), compression, 0, 0);
+        digest.set_min_max(number(&header[8..16]), number(&header[16..]));
+        Some(digest)
+    }
+
     /// `TDigest::weight(centroids)`: sequential sum of the weights.
     pub fn weight_of(centroids: &[Centroid]) -> f64 {
         let mut w = 0.0;

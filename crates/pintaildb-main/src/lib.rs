@@ -290,12 +290,24 @@ impl pintaildb_core::catalog::AheadWriter for FileAheadWriter {
     fn encode(
         &self,
         table: &pintaildb_core::catalog::TableCatalogEntry,
-        rows: &pintaildb_common::column_data::ColumnDataCollection,
-    ) -> Result<Option<storage::writer::EncodedAhead>> {
-        let Some(db) = self.db.upgrade() else {
-            return Ok(None);
-        };
-        db.encode_ahead(table, rows)
+        rows: pintaildb_common::column_data::ColumnDataCollection,
+    ) -> Result<Option<storage::writer::EncodingJob>> {
+        match self.db.upgrade() {
+            Some(db) if db.writes_ahead(table)? => Ok(Some(storage::writer::EncodingJob::of_rows(rows, table))),
+            _ => Ok(None),
+        }
+    }
+
+    fn run(
+        &self,
+        table: &pintaildb_core::catalog::TableCatalogEntry,
+        job: &storage::writer::EncodingJob,
+        threads: usize,
+    ) -> Result<()> {
+        match self.db.upgrade() {
+            Some(db) => db.run_encoding(table, job, threads),
+            None => Ok(()),
+        }
     }
 
     fn place(
@@ -1406,6 +1418,24 @@ impl DatabaseInstance {
         }
     }
 
+    /// For tests: what was done to the file of the attached `database` since the last call, which starts recording it.
+    #[doc(hidden)]
+    pub fn record_file_changes(&self, database: &str) -> Vec<storage::block_manager::FileChange> {
+        let attached = self.attached.read();
+        let file = attached.get(database).and_then(|database| database.file.as_ref());
+        file.map(|file| file.buffer.block_manager().record_changes())
+            .unwrap_or_default()
+    }
+
+    /// For tests: the next sync of the file of the attached `database` fails.
+    #[doc(hidden)]
+    pub fn fail_next_sync(&self, database: &str) {
+        let attached = self.attached.read();
+        if let Some(file) = attached.get(database).and_then(|database| database.file.as_ref()) {
+            file.buffer.block_manager().fail_next_sync();
+        }
+    }
+
     /// Makes a commit durable, in the log of the file, and checkpoints if the log has grown past
     /// `threshold` bytes and nobody is in the middle of a transaction. A checkpoint that fails is the error it
     /// returns, with whether the commit is durable anyway, being in the log (`DuckTransactionManager::CommitTransaction`).
@@ -1475,10 +1505,11 @@ impl DatabaseInstance {
             blocks.block_size(),
             ahead,
             !crash,
-            &mut || {
+            &mut |names_blocks| {
                 if let Some(writing) = held.take() {
                     reading = Some(writing.into_reading());
                 }
+                if names_blocks { blocks.sync_blocks() } else { Ok(()) }
             },
         );
         match logged {
@@ -1661,29 +1692,40 @@ impl DatabaseInstance {
         )
     }
 
-    /// The encoding of [`Self::write_ahead`] of all of `rows`, with no lock held: `None` where nothing is written.
-    fn encode_ahead(
-        &self,
-        table: &pintaildb_core::catalog::TableCatalogEntry,
-        rows: &pintaildb_common::column_data::ColumnDataCollection,
-    ) -> Result<Option<storage::writer::EncodedAhead>> {
+    /// Whether [`Self::write_ahead`] writes rows of `table`.
+    fn writes_ahead(&self, table: &pintaildb_core::catalog::TableCatalogEntry) -> Result<bool> {
         let Some(file) = self
             .file
             .as_ref()
             .filter(|file| self.file_access.is_none() && !file.no_wal_writes)
         else {
-            return Ok(None);
+            return Ok(false);
         };
-        let settings = self.checkpoint_settings(file)?;
-        if !settings.optimistic_write && table.append_blocks.lock().is_empty() {
-            return Ok(None);
-        }
-        let options = settings.options("");
-        let encoded = storage::writer::encode_ahead(&file.buffer, &self.catalog, table, rows, 0, options);
-        Ok(Some(encoded))
+        Ok(self.checkpoint_settings(file)?.optimistic_write || !table.append_blocks.lock().is_empty())
     }
 
-    /// The placing of [`Self::write_ahead`], of what [`Self::encode_ahead`] encoded.
+    /// The tasks of `job` that nobody took, on this thread, or on `threads` threads until all of it is done; with no
+    /// lock held.
+    fn run_encoding(
+        &self,
+        table: &pintaildb_core::catalog::TableCatalogEntry,
+        job: &storage::writer::EncodingJob,
+        threads: usize,
+    ) -> Result<()> {
+        let Some(file) = self.file.as_ref() else {
+            return Ok(());
+        };
+        let settings = self.checkpoint_settings(file)?;
+        let options = settings.options("");
+        if threads > 1 {
+            job.run_on(threads, &file.buffer, &self.catalog, table, options);
+        } else {
+            job.run(&file.buffer, &self.catalog, table, options);
+        }
+        Ok(())
+    }
+
+    /// The placing of [`Self::write_ahead`], of what [`Self::run_encoding`] encoded.
     fn place_ahead(
         &self,
         table: &pintaildb_core::catalog::TableCatalogEntry,
@@ -5265,7 +5307,11 @@ impl ClientContext {
             .parse()
             .unwrap_or(0);
         let valid = || self.check_valid(database);
-        match database.log_commit(held, self.checkpoint_threshold(), entry_limit, &abort, &valid)? {
+        // the row groups that go to blocks with the commit are encoded on threads, as those of the statement were
+        let committed = pintaildb_core::execution::temporary::with_threads(self.thread_count(), || {
+            database.log_commit(held, self.checkpoint_threshold(), entry_limit, &abort, &valid)
+        })?;
+        match committed {
             None => Ok(()),
             Some((error, true)) => Err(self.autocheckpoint_error(database, error)),
             // `error.Merge`: with nothing in the log, the commit failed (`TransactionContext::Commit`)

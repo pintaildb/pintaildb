@@ -295,6 +295,27 @@ impl FileEncryption {
         self.open(self.cipher, &nonce, &mut block[delta..], &tag)
     }
 
+    /// Decrypts just the end of a block of `size` bytes, whose encryption header is at the front of `header`: `end`, a
+    /// multiple of 16 bytes long. Nothing says whether it is what was written, as the tag is of the whole block.
+    pub fn decrypt_block_end(&self, header: &[u8], size: usize, end: &mut [u8]) {
+        let nonce = self.full_nonce(&header[..self.version.nonce_len()]);
+        let delta = ENCRYPTED_BLOCK_HEADER_SIZE - CHECKSUM_SIZE;
+        // how many steps the counter has taken by then
+        let steps = (size - delta - end.len()) / 16;
+        match self.cipher {
+            Cipher::Ctr => {
+                let start = u128::from_be_bytes(nonce.try_into().expect("a counter block of 16 bytes"));
+                ctr_full(&self.aes, start.wrapping_add(steps as u128).to_be_bytes(), end);
+            }
+            Cipher::Gcm => {
+                let (mut counter, _) = gcm_start(&self.aes, &nonce);
+                let low = u32::from_be_bytes(counter[12..].try_into().expect("4 bytes"));
+                counter[12..].copy_from_slice(&low.wrapping_add(1 + steps as u32).to_be_bytes());
+                ctr_with(&self.aes, counter, end, inc32);
+            }
+        }
+    }
+
     /// `ChecksumWriter::FlushEncrypted`: an entry of the log as it goes into the file, after its size: the nonce, the
     /// encrypted checksum and entry, and GCM's tag.
     pub fn encrypt_log_entry(&self, checksum: u64, entry: &[u8]) -> Result<Vec<u8>> {
@@ -700,6 +721,9 @@ mod tests {
             let mut opened = block.clone();
             encryption.decrypt_block(&mut opened).unwrap();
             assert_eq!(opened[32..], plain[32..]);
+            let mut end = block[4096 - 48..].to_vec();
+            encryption.decrypt_block_end(&block[..40], 4096, &mut end);
+            assert_eq!(end, plain[4096 - 48..]);
             if cipher == Cipher::Gcm {
                 block[100] ^= 1;
                 assert!(encryption.decrypt_block(&mut block).is_err());

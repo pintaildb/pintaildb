@@ -31,6 +31,7 @@ pub mod roaring;
 pub mod serialization;
 pub mod snappy;
 pub mod statistics;
+mod string_table;
 pub mod table_data;
 pub mod temporary_memory_manager;
 pub mod wal;

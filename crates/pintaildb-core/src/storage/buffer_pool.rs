@@ -301,7 +301,13 @@ impl BufferPool {
         if self.try_add(tag, bytes, limit) {
             return true;
         }
-        self.offload(bytes, limit) && self.try_add(tag, bytes, limit)
+        // the room made here is for anyone: another thread may take it first, so this goes on until there is none to make
+        while self.offload(bytes, limit) {
+            if self.try_add(tag, bytes, limit) {
+                return true;
+            }
+        }
+        false
     }
 
     /// [`Offloadable::set`].
@@ -323,14 +329,16 @@ impl BufferPool {
     }
 
     /// `EvictBlocks` of the blocks C++ could write to a temporary file ([`Offloadable`]): what they count in memory
-    /// goes to what they count as offloaded until `bytes` more fit within `limit`. False if they had nothing to give.
+    /// goes to what they count as offloaded until `bytes` more fit within `limit`. False if they had nothing to give and
+    /// there is no room.
     fn offload(&self, bytes: usize, limit: usize) -> bool {
         let mut offloadable = self.offloadable.lock();
         let mut moved = false;
         for (tag, resident, offloaded) in offloadable.values_mut() {
             let over = (self.used_memory() + bytes).saturating_sub(limit);
             if over == 0 {
-                break;
+                // (seen once is enough: whoever asked tries for it, and asks again if another thread was faster)
+                return true;
             }
             let take = over.min(*resident);
             if take == 0 {
@@ -342,7 +350,7 @@ impl BufferPool {
             *offloaded += take;
             moved = true;
         }
-        moved
+        moved || self.used_memory().saturating_add(bytes) <= limit
     }
 
     /// [`Self::try_reserve_within`] the limit.
@@ -359,12 +367,14 @@ impl BufferPool {
         Err(self.out_of_memory(&what()))
     }
 
-    /// The out-of-memory error of `EvictBlocksOrThrow`, after `what`.
+    /// The out-of-memory error of `EvictBlocksOrThrow`, after `what`, with what a user can do about it
+    /// (`ExtendOutOfMemoryError`).
     pub fn out_of_memory(&self, what: &str) -> Error {
         Error::new(
             ErrorKind::OutOfMemory,
             format!(
-                "{what} ({}/{} used){}",
+                "{what} ({}/{} used){}\n\nPossible solutions:\n* Increasing the memory limit (SET \
+                 memory_limit='...GB')\n* Reducing the number of threads (SET threads=X)",
                 bytes_to_human_readable(self.used_memory() as u64),
                 bytes_to_human_readable(self.max_memory() as u64),
                 self.in_memory_warning()
@@ -497,6 +507,30 @@ impl Drop for BufferPoolReservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Threads that ask at once each get room as long as an [`Offloadable`] has some to give, also when another thread
+    /// takes what was just made.
+    #[test]
+    fn threads_do_not_take_each_others_room() {
+        for _ in 0..200 {
+            let pool = BufferPool::new(100_000);
+            let mut table = Offloadable::new(pool.clone(), MemoryTag::InMemoryTable);
+            table.set(100_000, 100_000);
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        start.wait();
+                        for _ in 0..125 {
+                            assert!(pool.try_reserve(MemoryTag::HashTable, 100));
+                        }
+                    });
+                }
+            });
+            assert_eq!(pool.used_by(MemoryTag::HashTable), 100_000);
+            assert!(!pool.try_reserve(MemoryTag::HashTable, 1));
+        }
+    }
 
     #[test]
     fn reservations_share_the_limit_and_come_back() {

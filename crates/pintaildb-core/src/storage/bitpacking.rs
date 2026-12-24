@@ -162,12 +162,14 @@ fn required_size(count: usize, width: u32) -> usize {
 
 /// `PackBuffer`: `width` bits of each value, after one another from the lowest bit, in groups of
 /// 32 values (the last one filled up with zeros).
-fn pack(values: &[u128], width: u32) -> Vec<u8> {
+pub(super) fn pack(values: &[u128], width: u32) -> Vec<u8> {
+    if width <= u64::BITS {
+        let mut packed = Vec::new();
+        pack_words(values.iter().map(|value| *value as u64), width, &mut packed);
+        return packed;
+    }
     let size = required_size(values.len(), width);
     let width = width as usize;
-    if width == 0 {
-        return vec![0u8; size];
-    }
     let mask = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
     // the bits of each value in turn from the lowest, a word at a time: a value spans up to three words
     let mut words = vec![0u64; (values.len() * width).div_ceil(64) + 2];
@@ -187,6 +189,29 @@ fn pack(values: &[u128], width: u32) -> Vec<u8> {
     packed
 }
 
+/// `pack` for widths of up to 64 bits, at the end of `out`: the bits gather in a buffer of two words, whose lower one is
+/// written when full.
+pub(super) fn pack_words(values: impl ExactSizeIterator<Item = u64>, width: u32, out: &mut Vec<u8>) {
+    debug_assert!(width <= u64::BITS);
+    let end = out.len() + required_size(values.len(), width);
+    if width > 0 {
+        out.reserve((end - out.len()).next_multiple_of(8));
+        let mask = u64::MAX >> (u64::BITS - width);
+        let (mut buffer, mut filled) = (0u128, 0);
+        for value in values {
+            buffer |= u128::from(value & mask) << filled;
+            filled += width;
+            if filled >= u64::BITS {
+                out.extend_from_slice(&(buffer as u64).to_le_bytes());
+                buffer >>= u64::BITS;
+                filled -= u64::BITS;
+            }
+        }
+        out.extend_from_slice(&(buffer as u64).to_le_bytes()[..filled.div_ceil(8) as usize]);
+    }
+    out.resize(end, 0);
+}
+
 /// A group as it is stored: its mode, its bytes, and what `total_size` counts for it.
 #[derive(Debug)]
 pub struct Group {
@@ -196,7 +221,163 @@ pub struct Group {
     pub rows: usize,
 }
 
-/// `BitpackingState::Flush` of one group. `None` where the group can't be bitpacked.
+/// `flush_group` for types of up to 64 bits. A signed value is extended to 64 bits, an unsigned one is its bits.
+fn flush_words(values: &[i64], valid: &[bool], kind: Kind, mode: Mode, deltas: &mut Vec<i64>) -> Option<Group> {
+    let width = kind.width;
+    let raw = |value: i64| value.to_le_bytes()[..width].to_vec();
+    let rows = values.len();
+    let all_valid = valid.iter().all(|v| *v);
+    let all_invalid = !valid.iter().any(|v| *v);
+    let (low, high) = kind.signed_bounds();
+    let (low, high) = (low as i64, high as i64);
+    // the bounds of the valid rows, from the largest value of the type and the smallest
+    fn bounds<T: Ord + Copy>(values: impl Iterator<Item = T>, start: (T, T)) -> (T, T) {
+        values.fold(start, |(minimum, maximum), value| {
+            (minimum.min(value), maximum.max(value))
+        })
+    }
+    let valid_values = || {
+        values
+            .iter()
+            .zip(valid)
+            .filter(|(_, valid)| **valid)
+            .map(|(value, _)| *value)
+    };
+    let (minimum, maximum) = if kind.signed {
+        if all_valid {
+            bounds(values.iter().copied(), (high, low))
+        } else {
+            bounds(valid_values(), (high, low))
+        }
+    } else {
+        let start = (kind.mask() as u64, 0);
+        let (minimum, maximum) = if all_valid {
+            bounds(values.iter().map(|value| *value as u64), start)
+        } else {
+            bounds(valid_values().map(|value| value as u64), start)
+        };
+        (minimum as i64, maximum as i64)
+    };
+    if (all_invalid || maximum == minimum) && matches!(mode, Mode::Auto | Mode::Constant) {
+        return Some(Group {
+            mode: MODE_CONSTANT,
+            bytes: raw(maximum),
+            analyzed_size: width + METADATA_SIZE,
+            rows,
+        });
+    }
+    // `TrySubtractOperator` in `T_S`
+    let signed_sub = |a: i64, b: i64| a.checked_sub(b).filter(|result| (low..=high).contains(result));
+    // `CalculateFORStats`
+    let min_max_diff = if kind.signed {
+        signed_sub(maximum, minimum).map(|difference| difference as u64)
+    } else {
+        (maximum as u64).checked_sub(minimum as u64)
+    };
+    let can_do_for = min_max_diff.is_some();
+    let min_max_diff = min_max_diff.unwrap_or(0);
+
+    // `CalculateDeltaStats`
+    let delta = (|| {
+        if !kind.signed && maximum as u64 > high as u64 || rows < 2 || !all_valid {
+            return None;
+        }
+        deltas.clear();
+        deltas.push(0);
+        // below 0 once a difference has left the 64 bits
+        let mut overflow = 0;
+        deltas.extend(values.iter().zip(&values[1..]).map(|(previous, value)| {
+            let difference = value.wrapping_sub(*previous);
+            overflow |= (value ^ previous) & (value ^ difference);
+            difference
+        }));
+        let (minimum_delta, maximum_delta) = bounds(deltas[1..].iter().copied(), (i64::MAX, i64::MIN));
+        if overflow < 0 || minimum_delta < low || maximum_delta > high {
+            return None;
+        }
+        deltas[0] = minimum_delta;
+        let min_max_delta_diff = signed_sub(maximum_delta, minimum_delta)?;
+        let delta_offset = signed_sub(values[0], minimum_delta)?;
+        Some((minimum_delta, maximum_delta, min_max_delta_diff, delta_offset))
+    })();
+
+    if let Some((minimum_delta, maximum_delta, min_max_delta_diff, delta_offset)) = delta {
+        if maximum_delta == minimum_delta && !matches!(mode, Mode::For | Mode::DeltaFor) {
+            let mut bytes = raw(values[0]);
+            bytes.extend(raw(maximum_delta));
+            return Some(Group {
+                mode: MODE_CONSTANT_DELTA,
+                bytes,
+                analyzed_size: 2 * width + METADATA_SIZE,
+                rows,
+            });
+        }
+        let delta_width = kind.minimum_bit_width(min_max_delta_diff as u128, false);
+        let regular_width = kind.minimum_bit_width(u128::from(min_max_diff), kind.signed);
+        let prefer_for = can_do_for && delta_width >= regular_width;
+        if !prefer_for && mode != Mode::For {
+            let mut bytes = raw(minimum_delta);
+            bytes.extend(raw(i64::from(delta_width)));
+            bytes.extend(raw(delta_offset));
+            let packed = deltas.iter().map(|delta| delta.wrapping_sub(minimum_delta) as u64);
+            pack_words(packed, delta_width, &mut bytes);
+            return Some(Group {
+                mode: MODE_DELTA_FOR,
+                bytes,
+                analyzed_size: width + ALIGNED_WIDTH_SIZE + width + required_size(rows, delta_width),
+                rows,
+            });
+        }
+    }
+    if can_do_for {
+        let for_width = kind.minimum_bit_width(u128::from(min_max_diff), false);
+        let mut bytes = raw(minimum);
+        bytes.extend(raw(i64::from(for_width)));
+        if all_valid {
+            let packed = values.iter().map(|value| value.wrapping_sub(minimum) as u64);
+            pack_words(packed, for_width, &mut bytes);
+        } else {
+            // the rows that are NULL hold whatever was there; the minimum packs as nothing
+            let packed = values.iter().zip(valid).map(
+                |(value, valid)| {
+                    if *valid { value.wrapping_sub(minimum) as u64 } else { 0 }
+                },
+            );
+            pack_words(packed, for_width, &mut bytes);
+        }
+        return Some(Group {
+            mode: MODE_FOR,
+            bytes,
+            analyzed_size: required_size(rows, for_width) + width + ALIGNED_WIDTH_SIZE,
+            rows,
+        });
+    }
+    None
+}
+
+/// The values of a group for `flush_words`.
+fn read_words(data: &[u8], kind: Kind, words: &mut Vec<i64>) {
+    macro_rules! read {
+        ($t:ty) => {{
+            let (values, _) = data.as_chunks::<{ size_of::<$t>() }>();
+            words.extend(values.iter().map(|bytes| <$t>::from_le_bytes(*bytes) as i64));
+        }};
+    }
+    words.clear();
+    match (kind.width, kind.signed) {
+        (1, true) => read!(i8),
+        (1, false) => read!(u8),
+        (2, true) => read!(i16),
+        (2, false) => read!(u16),
+        (4, true) => read!(i32),
+        (4, false) => read!(u32),
+        (8, _) => read!(i64),
+        (width, _) => unreachable!("a value of {width} bytes in a word"),
+    }
+}
+
+/// `BitpackingState::Flush` of one group. `None` where the group can't be bitpacked. Types of up to 64 bits take
+/// `flush_words`, which gives the same.
 fn flush_group(values: &[u128], valid: &[bool], kind: Kind, mode: Mode) -> Option<Group> {
     let width = kind.width;
     let raw = |value: u128| value.to_le_bytes()[..width].to_vec();
@@ -322,7 +503,13 @@ pub fn groups(data: &[u8], valid: &[bool], kind: Kind, mode: Mode, block_size: u
     }
     let width = kind.width;
     let mut result = Vec::with_capacity(valid.len().div_ceil(GROUP_ROWS));
+    let (mut words, mut deltas) = (Vec::new(), Vec::new());
     for (chunk, valid) in data.chunks(GROUP_ROWS * width).zip(valid.chunks(GROUP_ROWS)) {
+        if width <= 8 {
+            read_words(chunk, kind, &mut words);
+            result.push(flush_words(&words, valid, kind, mode, &mut deltas)?);
+            continue;
+        }
         let values: Vec<u128> = chunk
             .chunks_exact(width)
             .map(|bytes| {
@@ -562,7 +749,79 @@ mod tests {
         assert_eq!(BIGINT.minimum_bit_width(255, true), 9);
     }
 
-    /// The packing a word at a time sets the bits that setting them one at a time does.
+    /// With 64-bit arithmetic a group is what it is with that of 128 bits: for each type, mode and kind of data, up to
+    /// the limits of the type, with and without NULLs.
+    #[test]
+    fn groups_of_words_are_the_groups_of_any_width() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for (width, signed) in [1, 2, 4, 8]
+            .into_iter()
+            .flat_map(|width| [(width, true), (width, false)])
+        {
+            let kind = Kind { width, signed };
+            let highest = kind.signed_bounds().1 as u64;
+            for rows in [1usize, 2, 33, 2048] {
+                let patterns: [&mut dyn FnMut(u64) -> u64; 11] = [
+                    &mut |_| 7,
+                    &mut |_| highest + 1,
+                    &mut |row| 3 * row,
+                    &mut |row| 0u64.wrapping_sub(5 * row),
+                    &mut |row| 1000 * row + row % 3,
+                    &mut |row| if row % 2 == 0 { highest } else { highest + 1 },
+                    &mut |row| if row % 2 == 0 { 0 } else { highest },
+                    &mut |row| if row % 2 == 0 { 0 } else { u64::MAX },
+                    &mut |row| highest - row % 9,
+                    &mut |row| (row * 7919) % 100,
+                    &mut |_| random(),
+                ];
+                for (pattern, value) in patterns.into_iter().enumerate() {
+                    let data: Vec<u8> = (0..rows as u64)
+                        .flat_map(|row| value(row).to_le_bytes()[..width].to_vec())
+                        .collect();
+                    for nulls in [0, 1, 3, rows] {
+                        let valid: Vec<bool> = (0..rows)
+                            .map(|row| nulls == 0 || row % nulls != 0 && nulls != rows)
+                            .collect();
+                        let (mut words, mut deltas) = (Vec::new(), Vec::new());
+                        read_words(&data, kind, &mut words);
+                        let wide: Vec<u128> = data
+                            .chunks_exact(width)
+                            .map(|bytes| {
+                                let mut value = [0u8; 16];
+                                value[..width].copy_from_slice(bytes);
+                                u128::from_le_bytes(value)
+                            })
+                            .collect();
+                        for mode in [
+                            Mode::Auto,
+                            Mode::Constant,
+                            Mode::ConstantDelta,
+                            Mode::DeltaFor,
+                            Mode::For,
+                        ] {
+                            let parts = |group: Option<Group>| {
+                                group.map(|group| (group.mode, group.bytes, group.analyzed_size, group.rows))
+                            };
+                            let narrow = parts(flush_words(&words, &valid, kind, mode, &mut deltas));
+                            let message = format!("{kind:?}, {rows} rows, pattern {pattern}, nulls {nulls}, {mode:?}");
+                            assert_eq!(narrow, parts(flush_group(&wide, &valid, kind, mode)), "{message}");
+                            seen.insert(narrow.map(|group| group.0));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(seen.len(), 5, "each mode, and what can't be packed: {seen:?}");
+    }
+
+    /// Both ways of packing set the bits that setting them one at a time does, for up to 64 bits and for more.
     #[test]
     fn pack_matches_bit_by_bit() {
         let bit_by_bit = |values: &[u128], width: u32| {
@@ -578,7 +837,7 @@ mod tests {
             packed
         };
         let mut seed = 0x9e37_79b9_7f4a_7c15u128;
-        for width in [0, 1, 3, 7, 8, 13, 31, 32, 33, 63, 64, 65, 100, 127, 128] {
+        for width in 0..=128 {
             for count in [1, 31, 32, 33, 100, 2048] {
                 let values: Vec<u128> = (0..count)
                     .map(|_| {

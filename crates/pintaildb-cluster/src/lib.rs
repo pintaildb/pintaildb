@@ -23,7 +23,7 @@ mod worker;
 pub use coordinator::Cluster;
 pub use pintaildb_core::optimizer::distribute_cost::ClusterProfile;
 pub use security::{MIN_SECRET_BYTES, SecurityOptions, TlsFiles};
-pub use worker::{WorkerOptions, run_worker};
+pub use worker::{WorkerLimits, WorkerOptions, run_worker};
 
 use pintaildb_common::{Error, ErrorKind};
 

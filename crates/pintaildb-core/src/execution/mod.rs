@@ -25,6 +25,7 @@ pub mod gpu_aggregate;
 pub mod gpu_scan;
 pub mod group_table;
 pub mod gzip_writer;
+pub mod in_list;
 pub mod interrupt;
 pub mod join;
 pub mod join_filter;
@@ -35,6 +36,7 @@ pub mod match_recognize;
 pub mod metric_catalog;
 mod morsel_order;
 pub mod multi_file;
+mod or_filter;
 mod ordered_rows;
 pub mod parquet;
 pub mod parquet_copy;
@@ -944,6 +946,8 @@ fn physical_of(
             extracts,
             ..
         } => {
+            // the zones of each vector are checked against a NOT IN list as well
+            let filters: Vec<_> = filters.into_iter().map(in_list::with_lookup).collect();
             // a Top-N's filter, whose boundary moves while the scan runs, skips no row groups here
             let all: Vec<_> = filters
                 .iter()
@@ -971,7 +975,9 @@ fn physical_of(
         LogicalOperatorKind::JsonScan { scan, .. } => Box::new(json_scan::PhysicalJsonScan { types, scan }),
         LogicalOperatorKind::ParquetScan { scan, .. } => {
             // an optional filter only skips row groups (`OptionalFilter`): the rows are filtered elsewhere
-            let filter = (!scan.filters.is_empty()).then(|| crate::optimizer::conjunction_of(scan.filters.clone()));
+            let filter = (!scan.filters.is_empty()).then(|| {
+                crate::optimizer::conjunction_of(scan.filters.iter().cloned().map(in_list::with_lookup).collect())
+            });
             // the join filters, which have no values yet, skip no row groups here
             let all: Vec<_> = scan
                 .filters
@@ -1042,7 +1048,8 @@ fn physical_of(
                 data: Mutex::new(pintaildb_common::column_data::ColumnDataCollection::new(
                     types_of_columns,
                 )),
-                written: Mutex::default(),
+                unlisted: std::sync::OnceLock::new(),
+                batches: Default::default(),
                 ordered: Mutex::default(),
                 parallel_rows: Default::default(),
             })
@@ -1097,7 +1104,8 @@ fn physical_of(
         LogicalOperatorKind::ExpressionGet { expressions, .. } => {
             Box::new(PhysicalExpressionScan { types, expressions })
         }
-        LogicalOperatorKind::Filter { mut expressions } => {
+        LogicalOperatorKind::Filter { expressions } => {
+            let mut expressions = expressions;
             // several conditions all have to hold
             let condition = if expressions.len() == 1 {
                 expressions.pop().unwrap()
@@ -1112,6 +1120,7 @@ fn physical_of(
             };
             Box::new(PhysicalFilter {
                 types,
+                test: in_list::equals_with_lookup(condition.clone()),
                 condition,
                 children,
             })
@@ -2022,7 +2031,7 @@ impl Pipeline<'_> {
         if schedule.fed[me] {
             // fed by the CTE's pipelines
         } else if let Some((shared, morsels)) = self.parallel_source(threads) {
-            self.run_parallel(threads, shared, morsels, &direct, me)?;
+            self.run_parallel(self.sink.sink_threads(threads), shared, morsels, &direct, me)?;
         } else {
             let mut state = self.source.source_state();
             let mut operator_states = self.operator_states(true);

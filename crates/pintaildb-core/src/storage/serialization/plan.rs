@@ -662,6 +662,7 @@ impl PlanWriter {
             BoundExprKind::JoinFilter { child, .. } | BoundExprKind::TopNFilter { child, .. } => {
                 self.expr_body(s, child)
             }
+            BoundExprKind::InList { child, list } => self.expr_body(s, &list.expression(child)),
             BoundExprKind::Constant(value) => {
                 Self::header(s, "BOUND_CONSTANT", "VALUE_CONSTANT", alias);
                 s.write_property(200, "value", value);

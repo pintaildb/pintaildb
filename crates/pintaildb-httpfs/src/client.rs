@@ -7,10 +7,12 @@
 //! engine's threads are not async: a request is sent on the runtime and its thread waits for the answer, which works
 //! from any thread, also one inside another runtime (the server's). Requests go through `http_proxy` where one is set.
 //! Connections are kept per host and used again (`http_keep_alive`), redirects are followed, and a request that fails
-//! to connect, or gets a status that may pass, is sent again (`http_retries`, see [`crate::retry`]). The
+//! to connect, or gets a status that may pass, is sent again (`http_retries`, see [`crate::retry`]), as is a read
+//! nothing comes of ([`crate::stalled`]). The
 //! thread that waits for the answer checks what stops its query meanwhile ([`pintaildb_common::interrupt`]).
 
 use crate::retry::{Retries, is_throttled};
+use crate::stalled::{Ended, Progress, Watched};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::client::conn::http1::SendRequest;
@@ -61,6 +63,8 @@ pub struct HttpParams {
     /// ignored, as the client asked to cache them (`enable_external_file_cache` set, or
     /// `validate_external_file_cache = NO_VALIDATION`)
     pub override_response_cache_policy: bool,
+    /// after how long without anything coming a GET or HEAD is sent again (see [`crate::stalled`])
+    pub stalled_after_ms: u64,
 }
 
 /// An HTTP proxy (`http_proxy`, `http_proxy_username`, `http_proxy_password`): plain HTTP requests go to it in
@@ -220,6 +224,7 @@ impl Default for HttpParams {
             logger: Logger::default(),
             log_redaction: None,
             override_response_cache_policy: false,
+            stalled_after_ms: 5000,
         }
     }
 }
@@ -277,6 +282,37 @@ impl Response {
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
+    }
+}
+
+/// A response without its body.
+#[derive(Debug, Clone)]
+pub(crate) struct Head {
+    pub status: u16,
+    pub reason: String,
+    pub headers: Vec<(String, String)>,
+    pub url: String,
+}
+
+impl Head {
+    pub fn of(response: &Response) -> Self {
+        Self {
+            status: response.status,
+            reason: response.reason.clone(),
+            headers: response.headers.clone(),
+            url: response.url.clone(),
+        }
+    }
+
+    pub fn with_body(self, body: Bytes) -> Response {
+        Response {
+            status: self.status,
+            headers: self.headers,
+            body,
+            url: self.url,
+            reason: self.reason,
+            throttled_retries: 0,
+        }
     }
 }
 
@@ -505,8 +541,8 @@ impl Target {
 }
 
 /// A connection to `target`: an idle one, or a new one.
-async fn connect(target: &Target, params: &HttpParams) -> Result<Sender, RequestError> {
-    if params.keep_alive {
+async fn connect(target: &Target, params: &HttpParams, new_connection: bool) -> Result<Sender, RequestError> {
+    if params.keep_alive && !new_connection {
         let idle = client()
             .idle
             .lock()
@@ -589,15 +625,20 @@ where
     Ok(sender)
 }
 
-/// One attempt: the request and its whole body, within `http_timeout`.
+/// One attempt: the request to `url`, which is `target`, and its whole body, within `http_timeout`. `progress` is told
+/// of what comes.
+#[allow(clippy::too_many_arguments, reason = "what a request is made of")]
 async fn attempt(
     method: Method,
+    url: &str,
     target: &Target,
     headers: &[(String, String)],
     body: &Bytes,
     params: &HttpParams,
-) -> Result<(u16, String, Vec<(String, String)>, Bytes), RequestError> {
-    let mut sender = connect(target, params).await?;
+    new_connection: bool,
+    progress: &Progress,
+) -> Result<Response, RequestError> {
+    let mut sender = connect(target, params, new_connection).await?;
     let mut request = hyper::Request::builder()
         .method(match method {
             Method::Head => hyper::Method::HEAD,
@@ -653,12 +694,20 @@ async fn attempt(
             )
         })
         .collect();
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|error| RequestError(format!("Failed to read connection ({error})")))?
-        .to_bytes();
+    let head = Head {
+        status,
+        reason,
+        headers,
+        url: url.to_string(),
+    };
+    progress.head(&head);
+    let mut body = response.into_body();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|error| RequestError(format!("Failed to read connection ({error})")))?;
+        if let Ok(chunk) = frame.into_data() {
+            progress.chunk(chunk);
+        }
+    }
     if params.keep_alive && !sender.is_closed() {
         client()
             .idle
@@ -667,7 +716,7 @@ async fn attempt(
             .or_default()
             .push(sender);
     }
-    Ok((status, reason, headers, body))
+    Ok(head.with_body(progress.take_body()))
 }
 
 /// The `User-Agent` of every request.
@@ -739,30 +788,52 @@ async fn request_with_retries(
 ) -> Result<Response, RequestError> {
     let mut retries = Retries::default();
     let logger = params.logger.0.clone().filter(|logger| logger.should_log());
-    loop {
-        // `SendRequestOnce`: an attempt is timed and logged where requests are
-        let (start, tick) = (std::time::SystemTime::now(), std::time::Instant::now());
-        let result = follow_redirects(method, &url, &headers, &body, &params).await;
+    // `SendRequestOnce`: an attempt is timed and logged where requests are
+    let ended = |ended: Ended<'_>| {
         if let Some(counters) = &params.counters.0 {
-            count(counters, method, body.len() as u64, result.as_ref().ok());
+            count(counters, method, body.len() as u64, ended.received);
         }
         if let Some(logger) = &logger {
             let mut sent = vec![("User-Agent".to_string(), USER_AGENT.to_string())];
-            sent.extend(headers.iter().cloned());
+            sent.extend(ended.headers.iter().cloned());
             let attempt = crate::log::Attempt {
                 method,
                 url: &url,
                 headers: &sent,
-                start,
-                duration: tick.elapsed(),
+                start: ended.start,
+                duration: ended.duration,
                 body_length: body.len() as u64,
-                outcome: result.as_ref(),
+                outcome: ended.outcome,
             };
             logger.log(&match &params.log_redaction {
                 Some(named) => crate::log::message_hiding(&attempt, named),
                 None => crate::log::message(&attempt, logger.redact()),
             });
         }
+    };
+    loop {
+        let result = if matches!(method, Method::Get | Method::Head) && body.is_empty() {
+            let watched = Watched {
+                method,
+                url: &url,
+                headers: &headers,
+                params: &params,
+                ended: &ended,
+            };
+            watched.send(&mut retries).await
+        } else {
+            let (start, tick) = (std::time::SystemTime::now(), std::time::Instant::now());
+            let progress = Progress::default();
+            let result = follow_redirects(method, &url, &headers, &body, &params, false, &progress).await;
+            ended(Ended {
+                headers: &headers,
+                start,
+                duration: tick.elapsed(),
+                received: result.as_ref().map_or(0, |response| response.body.len() as u64),
+                outcome: result.as_ref(),
+            });
+            result
+        };
         let throttled_by = result.as_ref().ok().filter(|response| is_throttled(response));
         let retry = method.idempotent()
             && match &result {
@@ -771,7 +842,7 @@ async fn request_with_retries(
                 }
                 Err(_) => true,
             };
-        let tries = retries.used;
+        let tries = retries.used + retries.stalled;
         let wait = if retry && !stopped.load(Ordering::Relaxed) {
             retries.next_wait(&params, throttled_by)
         } else {
@@ -804,7 +875,7 @@ async fn request_with_retries(
 }
 
 /// What `HTTPFSCurlClient` records of an attempt, answered or not: its method and the bytes of the two bodies.
-fn count(counters: &pintaildb_common::file_system::HttpCounters, method: Method, sent: u64, answer: Option<&Response>) {
+fn count(counters: &pintaildb_common::file_system::HttpCounters, method: Method, sent: u64, received: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let requests = match method {
         Method::Head => &counters.head,
@@ -817,31 +888,30 @@ fn count(counters: &pintaildb_common::file_system::HttpCounters, method: Method,
     };
     requests.fetch_add(1, Relaxed);
     counters.bytes_sent.fetch_add(sent, Relaxed);
-    let received = answer.map_or(0, |response| response.body.len() as u64);
     counters.bytes_received.fetch_add(received, Relaxed);
 }
 
-async fn follow_redirects(
+/// `method` of `url` and of what it redirects to, once.
+pub(crate) async fn follow_redirects(
     method: Method,
     url: &str,
     headers: &[(String, String)],
     body: &Bytes,
     params: &HttpParams,
+    new_connection: bool,
+    progress: &Progress,
 ) -> Result<Response, RequestError> {
     let mut url = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         let target = Target::parse(&url)?;
-        let (status, reason, response_headers, body) = tokio::time::timeout(
+        let response = tokio::time::timeout(
             Duration::from_secs(params.timeout.max(1)),
-            attempt(method, &target, headers, body, params),
+            attempt(method, &url, &target, headers, body, params, new_connection, progress),
         )
         .await
         .map_err(|_| RequestError("Timeout".into()))??;
-        let location = response_headers
-            .iter()
-            .find(|(name, _)| name == "location")
-            .map(|(_, value)| value.clone());
-        match (status, location) {
+        let location = response.header("location").map(str::to_string);
+        match (response.status, location) {
             (301 | 302 | 303 | 307 | 308, Some(location)) => {
                 url = if location.contains("://") {
                     location
@@ -852,16 +922,7 @@ async fn follow_redirects(
                     format!("{base}/{location}")
                 };
             }
-            _ => {
-                return Ok(Response {
-                    status,
-                    headers: response_headers,
-                    body,
-                    url,
-                    reason,
-                    throttled_retries: 0,
-                });
-            }
+            _ => return Ok(response),
         }
     }
     Err(RequestError(format!("Too many redirects for \"{url}\"")))
