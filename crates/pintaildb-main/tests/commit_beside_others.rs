@@ -341,7 +341,12 @@ fn a_refused_statement_takes_back_nothing_of_others() {
 /// A DEFERRED key that another connection made while a statement waited is checked like any other.
 #[test]
 fn a_deferred_key_made_meanwhile_is_checked() {
-    for _ in 0..3 {
+    // on a busy machine the INSERT can come before the CREATE TABLE, which says nothing
+    let mut checked = 0;
+    for _ in 0..50 {
+        if checked == 3 {
+            break;
+        }
         let db = DatabaseInstance::new();
         let mut one = ClientContext::new(db.clone());
         let after = |millis: u64, sql: &'static str| {
@@ -359,8 +364,13 @@ fn a_deferred_key_made_meanwhile_is_checked() {
         );
         made.join().unwrap().unwrap();
         let error = added.join().unwrap().expect_err("a duplicate went in");
+        if error.contains("does not exist") {
+            continue;
+        }
+        checked += 1;
         assert!(error.contains("duplicate key"), "{error}");
         let rows = one.query("SELECT count(*) FROM d").unwrap();
         assert_eq!(rows.value(0, 0).try_to_string().unwrap(), "0");
     }
+    assert_eq!(checked, 3, "the INSERT never came after the CREATE TABLE");
 }
