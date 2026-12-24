@@ -33,7 +33,7 @@
   Compute saved states again if they are of `min` or `max` over a text with a collation, or of `arg_min` or `arg_max` by one:
   they can hold the wrong value. Those of `arg_min` and `arg_max` still combine with new ones, without an error, and the result
   can then be wrong too
-  (#NN).
+  ([#92](https://github.com/pintaildb/pintaildb/pull/92)).
 
 ### New features
 
@@ -55,7 +55,7 @@
   where it gave the least text without the collation. The same goes for `max`, for `arg_min` and `arg_max` by a value with a
   collation, and for ORDER BY in an aggregate. DuckDB can combine these states, those of `min` and `max` over VARIANT and those
   of aggregates with ORDER BY with its own, and PintailDB those of DuckDB. `EXPLAIN (SQL)` can write queries with such states
-  (#NN).
+  ([#92](https://github.com/pintaildb/pintaildb/pull/92)).
 - A transaction that adds rows to a large table no longer reads the whole table into memory when it commits: one row added to
   6 million takes 13 MB and 0.02 s, where it took 1.7 GB and 0.9 s. A large `INSERT` into a table that a transaction made
   keeps to `memory_limit` right after the commit, not only once the database is opened again
