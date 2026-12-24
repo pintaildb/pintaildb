@@ -747,7 +747,7 @@ mod tests {
     /// in memory gives, with ties as they came in, also where all keys are equal.
     #[test]
     fn parts_of_a_merge_have_the_rows_of_a_sort_in_memory() {
-        const MORSELS: usize = 90;
+        const MORSELS: usize = 130;
         let directory = std::env::temp_dir().join(format!("pintail-sort-parts-{}", std::process::id()));
         let types = vec![LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::BIGINT];
         let morsel = |morsel: usize| {
@@ -762,10 +762,13 @@ mod tests {
                 } else {
                     Value::integer((mixed % 300) as i32)
                 };
-                chunk.columns_mut()[0].set_value(row, &key);
+                chunk.columns_mut()[0].set_value(row, &key).unwrap();
                 chunk.columns_mut()[1]
-                    .set_value(row, &Value::varchar(format!("a text of some length {}", mixed % 999)));
-                chunk.columns_mut()[2].set_value(row, &Value::bigint(number as i64));
+                    .set_value(row, &Value::varchar(format!("a text of some length {}", mixed % 999)))
+                    .unwrap();
+                chunk.columns_mut()[2]
+                    .set_value(row, &Value::bigint(number as i64))
+                    .unwrap();
             }
             chunk.set_len(count);
             chunk

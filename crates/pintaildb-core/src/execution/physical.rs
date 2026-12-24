@@ -4437,20 +4437,20 @@ impl PhysicalOperator for PhysicalOrder {
         let (rows, morsels) = match self.rows.sorted() {
             Some(rows) => {
                 let morsels = rows.len().div_ceil(MORSEL_ROWS);
-                (OrderedRows::Sorted(rows), morsels)
+                (SortOutput::Sorted(rows), morsels)
             }
             None => {
                 let merge = self.rows.merged()?;
                 let morsels = merge.parts();
-                (OrderedRows::Merged(merge), morsels)
+                (SortOutput::Merged(merge), morsels)
             }
         };
         (morsels > 1).then(|| (Box::new(rows) as SharedSourceState, morsels))
     }
     fn source_threads(&self, state: &SharedSourceState, threads: usize) -> usize {
         match state.downcast_ref().expect("sorted rows") {
-            OrderedRows::Sorted(_) => threads,
-            OrderedRows::Merged(merge) => threads.min(merge.at_once()),
+            SortOutput::Sorted(_) => threads,
+            SortOutput::Merged(merge) => threads.min(merge.at_once()),
         }
     }
     fn parallel_chunks(
@@ -4460,18 +4460,18 @@ impl PhysicalOperator for PhysicalOrder {
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<()> {
         let chunks = match state.downcast_ref().expect("sorted rows") {
-            OrderedRows::Sorted(rows) => {
+            SortOutput::Sorted(rows) => {
                 let start = index * MORSEL_ROWS;
                 rows.gather(start..rows.len().min(start + MORSEL_ROWS))
             }
-            OrderedRows::Merged(merge) => merge.part(index)?,
+            SortOutput::Merged(merge) => merge.part(index)?,
         };
         chunks.into_iter().try_for_each(emit)
     }
 }
 
 /// What threads read of a sort: its rows in memory, or the merge of its runs.
-enum OrderedRows {
+enum SortOutput {
     Sorted(Arc<SortedRows>),
     Merged(Arc<Merge>),
 }
