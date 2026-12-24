@@ -45,6 +45,8 @@
 
 ### Fixes
 
+- Rows that a transaction inserted after a `DELETE` or `UPDATE` of the same table were missing after its commit, if another
+  connection had changed the table meanwhile ([#89](https://github.com/pintaildb/pintaildb/pull/89)).
 - While a transaction or a streamed result was open, a large `INSERT` of another connection could write over rows that were still
   read, after these were dropped or changed and a checkpoint ran. Queries then failed with "Corrupt database file" or returned
   wrong values, which later statements could save. Such an `INSERT` now writes elsewhere until nobody reads the old rows
