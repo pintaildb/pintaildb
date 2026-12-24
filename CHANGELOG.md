@@ -117,6 +117,9 @@
   ([#75](https://github.com/pintaildb/pintaildb/pull/75)).
 - `sum` and `avg` of whole numbers and small DECIMALs without GROUP BY are faster behind a filter on a table in a database
   file ([#79](https://github.com/pintaildb/pintaildb/pull/79)).
+- `bit_and`, `bit_or`, `bit_xor`, `bool_and`, `bool_or`, `corr`, `covar_pop`, `covar_samp`, the `regr_` functions, `skewness`,
+  `kurtosis`, `product`, `fsum` and `favg` are faster, above all with many groups
+  ([#80](https://github.com/pintaildb/pintaildb/pull/80)).
 
 ## 0.2.1
 

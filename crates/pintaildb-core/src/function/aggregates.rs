@@ -3114,6 +3114,8 @@ enum StateNumbers {
     Deviation(Dev),
     /// what an `approx_count_distinct` comes to
     Sketch(i64),
+    /// what an aggregate of [`AggregateFunction::folds_numbers`] comes to
+    Folded(Option<f64>),
     Other,
 }
 
@@ -3133,9 +3135,11 @@ impl ReadState for AggregateState {
                 sum: sum.value(),
                 count: *count,
             },
-            Self::Folding(folding) => folding
-                .distinct_count()
-                .map_or(StateNumbers::Other, StateNumbers::Sketch),
+            Self::Folding(folding) => match (folding.distinct_count(), folding.double_result()) {
+                (Some(count), _) => StateNumbers::Sketch(count),
+                (_, Some(result)) => StateNumbers::Folded(result),
+                _ => StateNumbers::Other,
+            },
             state => deviation(state).map_or(StateNumbers::Other, StateNumbers::Deviation),
         }
     }
@@ -3384,6 +3388,43 @@ fn finalize_states_typed<R: ReadState>(
                 S::Deviation(Dev { count: 0, .. }) => Some(Ok(Some(0))),
                 _ => None,
             })
+        }
+        Holistic(holistic)
+            if (super::holistic_states::takes_numbers(holistic) || super::holistic_states::takes_pairs(holistic))
+                && *return_type == LogicalType::DOUBLE =>
+        {
+            write_typed::<f64, R>(states, column, |state| match state.numbers() {
+                S::Folded(result) => Some(Ok(result)),
+                // (a group before its first row)
+                S::Deviation(Dev { count: 0, .. }) => Some(Ok(None)),
+                _ => None,
+            })
+        }
+        Holistic(holistic) if reduces(holistic) => {
+            macro_rules! bits {
+                ($t:ty, $of:expr) => {
+                    write_typed::<$t, R>(states, column, |state| match state.numbers() {
+                        S::Integer { sum: bits, .. } => Some(Ok(Some($of(bits)))),
+                        // (a group before its first value)
+                        S::Deviation(Dev { count: 0, .. }) => Some(Ok(None)),
+                        _ => None,
+                    })
+                };
+            }
+            match return_type.physical_type() {
+                PhysicalType::Bool => bits!(bool, |bits: i128| bits != 0),
+                PhysicalType::Int8 => bits!(i8, |bits: i128| bits as i8),
+                PhysicalType::Int16 => bits!(i16, |bits: i128| bits as i16),
+                PhysicalType::Int32 => bits!(i32, |bits: i128| bits as i32),
+                PhysicalType::Int64 => bits!(i64, |bits: i128| bits as i64),
+                PhysicalType::Int128 => bits!(i128, |bits: i128| bits),
+                PhysicalType::UInt8 => bits!(u8, |bits: i128| bits as u8),
+                PhysicalType::UInt16 => bits!(u16, |bits: i128| bits as u16),
+                PhysicalType::UInt32 => bits!(u32, |bits: i128| bits as u32),
+                PhysicalType::UInt64 => bits!(u64, |bits: i128| bits as u64),
+                PhysicalType::UInt128 => bits!(u128, |bits: i128| bits as u128),
+                _ => Ok(false),
+            }
         }
         Holistic(holistic) if is_deviation(holistic) && *return_type == LogicalType::DOUBLE => {
             write_typed::<f64, R>(states, column, |state| match state.numbers() {
@@ -3822,6 +3863,16 @@ pub fn combine_states(kind: AggregateKind, left: AggregateState, right: Aggregat
     }
     Ok(match (left, right) {
         (S::Count(a), S::Count(b)) => S::Count(a.checked_add(b).ok_or_else(overflow)?),
+        // the bits of [`AggregateFunction::reduces_bits`]; not the sums of a `combine_aggr`, which add up below
+        (S::Integer { sum: a, .. }, S::Integer { sum: b, .. })
+            if let AggregateKind::Holistic(holistic) = kind
+                && reduces(holistic) =>
+        {
+            S::Integer {
+                sum: reduce_bits(holistic, a, b),
+                count: 1,
+            }
+        }
         (S::Integer { sum: a, count: x }, S::Integer { sum: b, count: y }) => S::Integer {
             sum: a.checked_add(b).ok_or_else(overflow)?,
             count: x.checked_add(y).ok_or_else(overflow)?,
@@ -5740,6 +5791,39 @@ fn reduces(kind: super::holistic::Holistic) -> bool {
     matches!(kind, BoolAnd | BoolOr | BitAnd | BitOr | BitXor)
 }
 
+/// `BitAndOperation`, `BitOrOperation` and `BitXorOperation`, and `BoolAndFunction` and `BoolOrFunction` of 0 and 1.
+#[inline]
+fn reduce_bits(kind: super::holistic::Holistic, a: i128, b: i128) -> i128 {
+    use super::holistic::Holistic::*;
+    match kind {
+        BoolAnd | BitAnd => a & b,
+        BoolOr | BitOr => a | b,
+        BitXor => a ^ b,
+        _ => unreachable!("{kind:?} keeps no bits"),
+    }
+}
+
+/// The numbers of the state of an aggregate that [`AggregateFunction::folds_numbers`], started with its first row; the
+/// `constants` of such states are none, shared by all.
+#[inline]
+fn numbers_of<'a>(
+    kind: super::holistic::Holistic,
+    state: &'a mut AggregateState,
+    constants: &mut Option<Arc<Vec<Option<Value>>>>,
+) -> Result<&'a mut super::holistic_states::Folding> {
+    if let AggregateState::Rows(rows) = state
+        && rows.is_empty()
+    {
+        let constants = Arc::clone(constants.get_or_insert_with(Arc::default));
+        let numbers = super::holistic_states::Folding::numbers(kind, constants);
+        *state = AggregateState::Folding(Box::new(numbers));
+    }
+    match state {
+        AggregateState::Folding(numbers) => Ok(numbers),
+        _ => Err(state_failure()),
+    }
+}
+
 /// The members of a STRUCT vector of the arguments of an aggregate, for `count` rows.
 fn packed_arguments(input: &Vector, count: usize) -> Vec<Vector> {
     let mut packed = input.clone();
@@ -5771,6 +5855,39 @@ pub fn text_bytes(input: &Vector, rows: Option<&[usize]>, count: usize) -> usize
 }
 
 impl AggregateFunction {
+    /// Whether its state is the bits of an `input` of this type so far, in an [`AggregateState::Integer`] with a count
+    /// that is not 0: `bit_and`, `bit_or` and `bit_xor` of integers, `bool_and` and `bool_or`. Its rows may come in any
+    /// order and split in any way.
+    pub fn reduces_bits(&self, input: &LogicalType) -> bool {
+        use PhysicalType::*;
+        let AggregateKind::Holistic(kind) = self.kind else {
+            return false;
+        };
+        self.export.is_none()
+            && reduces(kind)
+            && *input == kind.return_type(&LogicalType::BOOLEAN, std::slice::from_ref(input))
+            && matches!(
+                input.physical_type(),
+                Bool | Int8 | Int16 | Int32 | Int64 | Int128 | UInt8 | UInt16 | UInt32 | UInt64 | UInt128
+            )
+    }
+
+    /// Whether the DOUBLEs of an `input` of this type go into its state as they come, an
+    /// [`AggregateState::Folding`] of numbers.
+    pub fn folds_numbers(&self, input: &LogicalType) -> bool {
+        use super::holistic_states::{takes_numbers, takes_pairs};
+        let AggregateKind::Holistic(kind) = self.kind else {
+            return false;
+        };
+        match input.id() {
+            LogicalTypeId::Struct => {
+                let arguments = input.struct_children();
+                takes_pairs(kind) && arguments.len() == 2 && arguments.iter().all(|(_, ty)| *ty == LogicalType::DOUBLE)
+            }
+            _ => takes_numbers(kind) && *input == LogicalType::DOUBLE,
+        }
+    }
+
     /// How its states keep rows of an `input` of this type; `None` for an aggregate that keeps none.
     fn kept_form(&self, input: &LogicalType) -> Option<KeptForm> {
         use super::holistic::Holistic as H;
@@ -5786,6 +5903,9 @@ impl AggregateFunction {
         };
         // (its state is [`AggregateState::Deviation`])
         if is_deviation(kind) && input.physical_type() == PhysicalType::Double {
+            return None;
+        }
+        if self.reduces_bits(input) || self.folds_numbers(input) {
             return None;
         }
         let arguments = match input.id() {
@@ -5823,6 +5943,9 @@ impl AggregateFunction {
     /// same, AND, OR and XOR, and `approx_count_distinct`. Not `approx_quantile` and `approx_top_k`, which depend on
     /// the order of the rows, nor sums of DOUBLEs.
     pub fn splits_exactly(&self, input: &LogicalType) -> bool {
+        if self.reduces_bits(input) {
+            return true;
+        }
         let AggregateKind::Holistic(kind) = self.kind else {
             return false;
         };
@@ -7429,6 +7552,91 @@ impl AggregateFunction {
                     digest.push_number(numbers[row]);
                 }
             }
+            Holistic(holistic) if self.reduces_bits(input.logical_type()) => {
+                let u = input.to_unified(count);
+                let all_valid = u.validity.all_valid();
+                macro_rules! reduce {
+                    ($t:ty) => {{
+                        let data = u.data::<$t>();
+                        for &(row, group) in rows {
+                            let index = u.sel.get(row);
+                            if !all_valid && !u.validity.is_valid(index) {
+                                continue;
+                            }
+                            let value = data[index] as i128;
+                            match &mut states[group] {
+                                AggregateState::Integer { sum: bits, .. } => {
+                                    *bits = reduce_bits(holistic, *bits, value);
+                                }
+                                // (a group before its first value)
+                                state => match state {
+                                    AggregateState::Rows(rows) if rows.is_empty() => {
+                                        *state = AggregateState::Integer {
+                                            sum: value,
+                                            count: 1,
+                                        };
+                                    }
+                                    _ => return Err(state_failure()),
+                                },
+                            }
+                        }
+                    }};
+                }
+                match input.physical_type() {
+                    PhysicalType::Bool => reduce!(bool),
+                    PhysicalType::Int8 => reduce!(i8),
+                    PhysicalType::Int16 => reduce!(i16),
+                    PhysicalType::Int32 => reduce!(i32),
+                    PhysicalType::Int64 => reduce!(i64),
+                    PhysicalType::Int128 => reduce!(i128),
+                    PhysicalType::UInt8 => reduce!(u8),
+                    PhysicalType::UInt16 => reduce!(u16),
+                    PhysicalType::UInt32 => reduce!(u32),
+                    PhysicalType::UInt64 => reduce!(u64),
+                    PhysicalType::UInt128 => reduce!(u128),
+                    _ => return Err(state_failure()),
+                }
+            }
+            Holistic(holistic) if self.folds_numbers(input.logical_type()) => {
+                // of arguments that do not lie as they are, only the rows asked for are made so (as in `keep_rows`)
+                if input.logical_type().id() == LogicalTypeId::Struct
+                    && input.vector_type() != VectorType::Flat
+                    && rows.len() < count
+                {
+                    let mut taken = input.clone();
+                    let of = rows.iter().map(|&(row, _)| row as u32).collect();
+                    taken.slice(&SelectionVector::from_vec(of), rows.len());
+                    taken.flatten(rows.len());
+                    let rows: Vec<(usize, usize)> = rows.iter().map(|&(_, group)| group).enumerate().collect();
+                    return self.update_keyed(Some(&taken), rows.len(), &rows, states, None);
+                }
+                let mut constants = None;
+                let whole = input.to_unified(count);
+                let whole_valid = whole.validity.all_valid();
+                if input.logical_type().id() != LogicalTypeId::Struct {
+                    let data = whole.data::<f64>();
+                    for &(row, group) in rows {
+                        let index = whole.sel.get(row);
+                        if whole_valid || whole.validity.is_valid(index) {
+                            numbers_of(holistic, &mut states[group], &mut constants)?.add_number(data[index]);
+                        }
+                    }
+                    return Ok(());
+                }
+                let arguments = packed_arguments(input, count);
+                let [ys, xs] = arguments.as_slice() else {
+                    return Err(state_failure());
+                };
+                let (ys, xs) = (ys.to_unified(count), xs.to_unified(count));
+                let (y_data, x_data) = (ys.data::<f64>(), xs.data::<f64>());
+                let all_valid = whole_valid && ys.validity.all_valid() && xs.validity.all_valid();
+                for &(row, group) in rows {
+                    if all_valid || (whole.is_valid(row) && ys.is_valid(row) && xs.is_valid(row)) {
+                        let (y, x) = (y_data[ys.sel.get(row)], x_data[xs.sel.get(row)]);
+                        numbers_of(holistic, &mut states[group], &mut constants)?.add_pair(y, x);
+                    }
+                }
+            }
             Holistic(super::holistic::Holistic::ApproxCountDistinct) => {
                 let mut hashes = pintaildb_common::hash::hash_vector(input, count)?;
                 hashes.flatten(count);
@@ -7871,6 +8079,9 @@ impl AggregateFunction {
             // what `add_states` added up
             (Holistic(super::holistic::Holistic::CombineAggr), state) => {
                 write_state(state_function(return_type)?.kind, state, return_type)?
+            }
+            (Holistic(kind), AggregateState::Integer { sum: bits, .. }) if reduces(kind) => {
+                super::holistic::bits_value(*bits as u128, return_type)?
             }
             (Holistic(kind), AggregateState::Deviation(dev)) => dev.result(kind).map_or_else(null, Value::double),
             (Holistic(kind), AggregateState::Quantile(kept)) => kept.clone().finish(kind, return_type)?,

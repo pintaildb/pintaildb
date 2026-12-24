@@ -719,6 +719,96 @@ fn may_start(kind: Holistic, arg: &Value, by: &Value) -> bool {
     }
 }
 
+/// The aggregates of a DOUBLE whose states [`add_number`] adds to, but for those of a [`Dev`], which are kept as it is.
+pub(crate) fn takes_numbers(kind: Holistic) -> bool {
+    use Holistic::*;
+    matches!(kind, Product | Skewness | Kurtosis | KurtosisPop | Fsum | Favg)
+}
+
+/// The aggregates of two DOUBLEs, whose states [`add_pair`] adds to.
+pub(crate) fn takes_pairs(kind: Holistic) -> bool {
+    use Holistic::*;
+    matches!(
+        kind,
+        CovarPop
+            | CovarSamp
+            | Corr
+            | RegrSlope
+            | RegrIntercept
+            | RegrR2
+            | RegrSxx
+            | RegrSyy
+            | RegrSxy
+            | RegrAvgX
+            | RegrAvgY
+            | RegrCount
+    )
+}
+
+/// The update of the state of an aggregate of one number that is not NULL.
+#[inline]
+fn add_number(state: &mut State, input: f64) {
+    match state {
+        State::Product(value) => *value = Some(value.unwrap_or(1.0) * input),
+        State::Dev(dev) => dev.update(input),
+        State::Moments(moments, _) => moments.update(input),
+        State::Kahan(state) => {
+            let (summed, err) = state.get_or_insert((0.0, 0.0));
+            kahan_add(input, summed, err);
+        }
+        State::KahanAvg(count, summed, err) => {
+            *count += 1;
+            kahan_add(input, summed, err);
+        }
+        _ => unreachable!("the state of an aggregate of a number"),
+    }
+}
+
+/// The update of the state of an aggregate of two numbers, neither NULL.
+#[inline]
+fn add_pair(kind: Holistic, state: &mut State, y: f64, x: f64) {
+    match state {
+        State::Covar(covar) => covar.update(y, x),
+        State::Corr(covar, dev_x, dev_y) => {
+            covar.update(y, x);
+            dev_x.update(x);
+            dev_y.update(y);
+        }
+        State::RegrCount(count) => *count += 1,
+        State::RegrAvg(sum, count) => {
+            *sum += if kind == Holistic::RegrAvgX { x } else { y };
+            *count += 1;
+        }
+        State::RegrS(count, dev) => {
+            *count += 1;
+            dev.update(if kind == Holistic::RegrSxx { x } else { y });
+        }
+        State::RegrSxy(count, covar) => {
+            *count += 1;
+            covar.update(y, x);
+        }
+        State::RegrSlope(covar, var) => {
+            covar.update(y, x);
+            var.update(x);
+        }
+        State::RegrIntercept(count, sum_x, sum_y, covar, var) => {
+            *count += 1;
+            *sum_x += x;
+            *sum_y += y;
+            covar.update(y, x);
+            var.update(x);
+        }
+        State::RegrR2(covar, dev_x, dev_y, var_x, var_y) => {
+            covar.update(y, x);
+            dev_x.update(x);
+            dev_y.update(y);
+            var_x.update(x);
+            var_y.update(y);
+        }
+        _ => unreachable!("the state of an aggregate of two numbers"),
+    }
+}
+
 /// The state the rows update an empty state to.
 fn fold(kind: Holistic, rows: &[Value]) -> Result<State> {
     fold_more(kind, empty(kind), rows)
@@ -821,27 +911,23 @@ fn fold_more(kind: Holistic, mut state: State, rows: &[Value]) -> Result<State> 
                     current || *input
                 });
             }
-            State::Product(value) => {
-                let Some(input) = number(row) else { continue };
-                *value = Some(value.unwrap_or(1.0) * input);
+            State::Product(_) | State::Dev(_) | State::Moments(..) | State::Kahan(_) | State::KahanAvg(..) => {
+                if let Some(input) = number(row) {
+                    add_number(&mut state, input);
+                }
             }
-            State::Dev(dev) => {
-                let Some(input) = number(row) else { continue };
-                dev.update(input);
-            }
-            State::Covar(covar) => {
-                let Some((y, x)) = pair(row) else { continue };
-                covar.update(y, x);
-            }
-            State::Corr(covar, dev_x, dev_y) => {
-                let Some((y, x)) = pair(row) else { continue };
-                covar.update(y, x);
-                dev_x.update(x);
-                dev_y.update(y);
-            }
-            State::Moments(moments, _) => {
-                let Some(input) = number(row) else { continue };
-                moments.update(input);
+            State::Covar(_)
+            | State::Corr(..)
+            | State::RegrCount(_)
+            | State::RegrAvg(..)
+            | State::RegrS(..)
+            | State::RegrSxy(..)
+            | State::RegrSlope(..)
+            | State::RegrIntercept(..)
+            | State::RegrR2(..) => {
+                if let Some((y, x)) = pair(row) {
+                    add_pair(kind, &mut state, y, x);
+                }
             }
             State::Sketch(_) | State::Digest(..) => unreachable!("folded above"),
             State::Buffer(values) => {
@@ -886,57 +972,6 @@ fn fold_more(kind: Holistic, mut state: State, rows: &[Value]) -> Result<State> 
                 };
                 *count += 1;
                 *value = add_intervals(*value, *input)?;
-            }
-            State::RegrCount(count) => {
-                if pair(row).is_some() {
-                    *count += 1;
-                }
-            }
-            State::RegrAvg(sum, count) => {
-                let Some((y, x)) = pair(row) else { continue };
-                *sum += if kind == RegrAvgX { x } else { y };
-                *count += 1;
-            }
-            State::RegrS(count, dev) => {
-                let Some((y, x)) = pair(row) else { continue };
-                *count += 1;
-                dev.update(if kind == RegrSxx { x } else { y });
-            }
-            State::RegrSxy(count, covar) => {
-                let Some((y, x)) = pair(row) else { continue };
-                *count += 1;
-                covar.update(y, x);
-            }
-            State::RegrSlope(covar, var) => {
-                let Some((y, x)) = pair(row) else { continue };
-                covar.update(y, x);
-                var.update(x);
-            }
-            State::RegrIntercept(count, sum_x, sum_y, covar, var) => {
-                let Some((y, x)) = pair(row) else { continue };
-                *count += 1;
-                *sum_x += x;
-                *sum_y += y;
-                covar.update(y, x);
-                var.update(x);
-            }
-            State::RegrR2(covar, dev_x, dev_y, var_x, var_y) => {
-                let Some((y, x)) = pair(row) else { continue };
-                covar.update(y, x);
-                dev_x.update(x);
-                dev_y.update(y);
-                var_x.update(x);
-                var_y.update(y);
-            }
-            State::Kahan(state) => {
-                let Some(input) = number(row) else { continue };
-                let (summed, err) = state.get_or_insert((0.0, 0.0));
-                kahan_add(input, summed, err);
-            }
-            State::KahanAvg(count, summed, err) => {
-                let Some(input) = number(row) else { continue };
-                *count += 1;
-                kahan_add(input, summed, err);
             }
         }
     }
@@ -1570,6 +1605,42 @@ impl Folding {
             state: empty(Holistic::ApproxCountDistinct),
             constants,
             rows: Vec::new(),
+        }
+    }
+
+    /// The state of an aggregate that [`takes_numbers`] or [`takes_pairs`] before its first row. `constants` are none,
+    /// shared by all its states.
+    pub fn numbers(kind: Holistic, constants: Arc<Vec<Option<Value>>>) -> Self {
+        Self {
+            kind,
+            state: empty(kind),
+            constants,
+            rows: Vec::new(),
+        }
+    }
+
+    /// Adds a row of one number to a state of [`Self::numbers`].
+    #[inline]
+    pub fn add_number(&mut self, input: f64) {
+        add_number(&mut self.state, input);
+    }
+
+    /// Adds a row of two numbers to a state of [`Self::numbers`].
+    #[inline]
+    pub fn add_pair(&mut self, y: f64, x: f64) {
+        add_pair(self.kind, &mut self.state, y, x);
+    }
+
+    /// The result of an aggregate of numbers whose rows are all in its state, if it is a DOUBLE or NULL.
+    pub fn double_result(&self) -> Option<Option<f64>> {
+        if !self.rows.is_empty() || !(takes_numbers(self.kind) || takes_pairs(self.kind)) {
+            return None;
+        }
+        let result = finalize_state(self.kind, self.state.clone(), &LogicalType::DOUBLE, &self.constants).ok()?;
+        match result.data() {
+            ValueData::Double(value) => Some(Some(*value)),
+            ValueData::Null => Some(None),
+            _ => None,
         }
     }
 
