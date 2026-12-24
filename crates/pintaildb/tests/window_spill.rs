@@ -190,6 +190,16 @@ fn moving_frames_past_the_limit_give_the_same() {
     let partition = "SELECT i, avg(d) OVER w, stddev(d) OVER w, max(s) OVER w FROM t
         WINDOW w AS (PARTITION BY i >= 0 ORDER BY i ROWS BETWEEN 60 PRECEDING AND 5 FOLLOWING) ORDER BY i";
     same_past_the_limit(&spilling, &mut connection, partition);
+    // what rounds, over partitions of one row fewer than the frame has, as many and one more: all rows, or 50 each
+    for (partition, preceding) in [("", [19998, 19999, 20000]), ("PARTITION BY i // 50", [48, 49, 50])] {
+        for preceding in preceding {
+            let sql = format!(
+                "SELECT i, stddev(d) OVER w, var_pop(d) OVER w, sem(d) OVER w, product(1 + d / 1e7) OVER w
+                FROM t WHERE i < 20000 WINDOW w AS ({partition} ORDER BY i ROWS {preceding} PRECEDING) ORDER BY i"
+            );
+            same_past_the_limit(&spilling, &mut connection, &sql);
+        }
+    }
     connection.query("SET debug_force_external = true").unwrap();
     for (frame, message) in [
         ("ROWS (i - 50000) PRECEDING", "cannot be negative"),
