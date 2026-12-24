@@ -50,6 +50,8 @@
 - `CREATE TABLE AS` of a Parquet or CSV file uses all threads: with eight, a wide table of 6 million rows in a Parquet file is
   saved in about 0.6 of the time. `COPY` needs less memory at a small `memory_limit`, for which it takes somewhat longer
   ([#58](https://github.com/pintaildb/pintaildb/pull/58)).
+- `CREATE TABLE AS` and `COPY` of a Parquet file on eight threads take another fifth less time: each thread copies the rows it
+  reads.
 
 ## 0.2.1
 
