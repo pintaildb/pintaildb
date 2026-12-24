@@ -568,6 +568,8 @@ impl Run {
             if end - start < chunk.len() {
                 let sel = SelectionVector::from_vec((start as u32..end as u32).collect());
                 chunk.slice(&sel, end - start);
+                // the rows of the parts beside this one go now, not when all runs are read
+                chunk.flatten();
             }
             chunks.push(chunk);
         }
