@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Performance
+
+- **Remote files:** a scan of Parquet files in S3 or on a web server no longer reads only a few row groups ahead for all of its time
+  because a few answers were slow. It now makes sure that the line is full, and tries to read further ahead again later
+  ([#0](https://github.com/pintaildb/pintaildb/pull/0)).
+
 ## 0.2.1
 
 ### Changes that may need attention
@@ -32,9 +38,6 @@
 
 ### Performance
 
-- **Remote files:** a scan of Parquet files in S3 or on a web server no longer reads only a few row groups ahead for all of its time
-  because a few answers were slow. It now makes sure that the line is full, and tries to read further ahead again later
-  ([#0](https://github.com/pintaildb/pintaildb/pull/0)).
 - A filter `column NOT IN (...)` with many constants no longer takes longer with each constant
   ([#45](https://github.com/pintaildb/pintaildb/pull/45)).
 - Filters that compare two columns of dates, timestamps or integers with each other, such as `shipped < received`, are faster
