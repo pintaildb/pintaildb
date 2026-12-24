@@ -23,6 +23,10 @@
 - Rows that a transaction inserted after a `DELETE` or `UPDATE` of the same table were missing after its commit, without an
   error, if another connection had changed the table meanwhile. Tables with a primary key were not affected
   ([#NN](https://github.com/pintaildb/pintaildb/pull/NN)).
+- An `ALTER TABLE` or `COMMENT ON` in a transaction dropped, without an error, what other connections had committed to the table
+  since the transaction started. Now their changes are kept. If the transaction changed rows of the table too, or others
+  changed rows after the `ALTER`, its `COMMIT` fails with a transaction conflict and changes nothing: run it again
+  ([#NN](https://github.com/pintaildb/pintaildb/pull/NN)).
 
 ## 0.2.1
 
