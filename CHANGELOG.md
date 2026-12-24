@@ -110,7 +110,7 @@
   ([#75](https://github.com/pintaildb/pintaildb/pull/75)).
 - `bit_and`, `bit_or`, `bit_xor`, `bool_and`, `bool_or`, `corr`, `covar_pop`, `covar_samp`, the `regr_` functions, `skewness`,
   `kurtosis`, `product`, `fsum` and `favg` are faster, above all with many groups
-  ([#MM](https://github.com/pintaildb/pintaildb/pull/MM)).
+  ([#80](https://github.com/pintaildb/pintaildb/pull/80)).
 
 ## 0.2.1
 
