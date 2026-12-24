@@ -646,7 +646,7 @@ mod tests {
                 };
                 for part in parts {
                     let count = part.len();
-                    let chunks = part.read().unwrap();
+                    let chunks = part.read(1 + at % 5).unwrap();
                     assert_eq!(chunks.iter().map(DataChunk::len).sum::<usize>(), count);
                     let values = |column: usize| -> Vec<i64> {
                         let of = |chunk: &DataChunk| chunk.column(column).data::<i64>()[..chunk.len()].to_vec();

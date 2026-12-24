@@ -1118,6 +1118,11 @@ impl SpillFile {
 
     /// Reads the chunk that `reader` stands at: its length, then its bytes, decrypted if they were encrypted.
     fn read_record(&self, reader: &mut impl Read) -> Result<DataChunk> {
+        self.decoded(self.read_bytes(reader)?)
+    }
+
+    /// The bytes of the chunk that `reader` stands at, for [`Self::decoded`].
+    fn read_bytes(&self, reader: &mut impl Read) -> Result<Vec<u8>> {
         let mut length = [0; 8];
         let mut read = || -> std::io::Result<Vec<u8>> {
             reader.read_exact(&mut length)?;
@@ -1125,7 +1130,7 @@ impl SpillFile {
             reader.read_exact(&mut bytes)?;
             Ok(bytes)
         };
-        self.decoded(read().map_err(|e| self.read_error(e))?)
+        read().map_err(|e| self.read_error(e))
     }
 
     /// The chunk of `bytes` as the file has them, decrypted if they were encrypted.
@@ -1160,6 +1165,18 @@ impl SpillFile {
     }
 }
 
+impl SpillFile {
+    /// [`Self::into_reader`] for threads that take the chunks one after another.
+    pub fn into_queue(self) -> Result<ChunkQueue> {
+        let SpillReader { file, reader, left } = self.into_reader()?;
+        Ok(ChunkQueue {
+            file,
+            chunks: left,
+            next: Mutex::new((reader, 0)),
+        })
+    }
+}
+
 impl Drop for SpillFile {
     fn drop(&mut self) {
         self.writer = None;
@@ -1188,6 +1205,32 @@ impl SpillReader {
         let chunk = self.file.read_record(&mut self.reader)?;
         self.left -= 1;
         Ok(Some(chunk))
+    }
+}
+
+/// Gives the chunks of a [`SpillFile`] to any number of threads, each chunk to one of them.
+#[derive(Debug)]
+pub struct ChunkQueue {
+    file: SpillFile,
+    chunks: usize,
+    /// the reader, and how many chunks it has read
+    next: Mutex<(BufReader<File>, usize)>,
+}
+
+impl ChunkQueue {
+    /// The next chunk, and how many were written before it. Threads wait for one another only while its bytes are read.
+    pub fn next_chunk(&self) -> Result<Option<(usize, DataChunk)>> {
+        let (index, bytes) = {
+            let mut next = self.next.lock();
+            let (reader, index) = &mut *next;
+            if *index == self.chunks {
+                return Ok(None);
+            }
+            let bytes = self.file.read_bytes(reader)?;
+            *index += 1;
+            (*index - 1, bytes)
+        };
+        Ok(Some((index, self.file.decoded(bytes)?)))
     }
 }
 
@@ -1750,6 +1793,33 @@ mod tests {
         assert!(reader.next_chunk().unwrap().is_none());
         drop(reader);
         assert!(!path.exists());
+        drop(memory);
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    fn threads_take_the_chunks_of_a_spill_file_once_each() {
+        let directory = std::env::temp_dir().join(format!("pintail_spill_queue_{}", std::process::id()));
+        let memory = QueryMemory::new(BufferPool::new(1000), Some(directory.clone()), None);
+        let mut file = memory.spill_file(MemoryTag::Window).unwrap();
+        for i in 0..200 {
+            let mut chunk = DataChunk::new(&[LogicalType::INTEGER]);
+            chunk.append_row(&[Value::integer(i)]).unwrap();
+            file.write(&chunk).unwrap();
+        }
+        let queue = file.into_queue().unwrap();
+        let taken = super::super::workers::scoped(4, |_| {
+            let mut taken = Vec::new();
+            while let Some((index, chunk)) = queue.next_chunk().unwrap() {
+                assert_eq!(chunk.get_value(0, 0), Value::integer(index as i32));
+                taken.push(index);
+            }
+            taken
+        });
+        let mut taken = taken.concat();
+        taken.sort_unstable();
+        assert_eq!(taken, (0..200).collect::<Vec<_>>());
+        drop(queue);
         drop(memory);
         assert!(!directory.exists());
     }
