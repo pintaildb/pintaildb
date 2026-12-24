@@ -58,7 +58,7 @@ pub(super) fn written<T: Copy + Default + Send>(
 }
 
 /// `WindowSegmentTree::TREE_FANOUT`
-const FANOUT: usize = 16;
+pub const FANOUT: usize = 16;
 
 /// The positions that count: those FILTER lets in, and where NULLs are left out, those with a value.
 pub struct Usable {
@@ -320,6 +320,83 @@ impl<F: Fold> SegmentTree<F> {
 
     pub fn fold(&self) -> &F {
         &self.fold
+    }
+}
+
+/// The folds of the first rows, one row more each time, as [`SegmentTree::evaluate`] puts them together, without a tree.
+pub struct FirstRows<'a, F: Fold> {
+    fold: &'a F,
+    rows: usize,
+    state: F::State,
+    /// the fold of the whole nodes, before the rows after them
+    whole: F::State,
+    /// of the rows after them
+    node: F::State,
+    /// by level, the last nodes that are in none above
+    nodes: Vec<Vec<F::State>>,
+}
+
+impl<'a, F: Fold> FirstRows<'a, F> {
+    pub fn new(fold: &'a F) -> Self {
+        Self {
+            fold,
+            rows: 0,
+            state: fold.empty(),
+            whole: fold.empty(),
+            node: fold.empty(),
+            nodes: Vec::new(),
+        }
+    }
+
+    /// How many there are.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn state(&self) -> F::State {
+        self.state
+    }
+
+    #[inline]
+    pub fn add(&mut self) {
+        self.fold.add(&mut self.state, self.rows);
+        self.fold.add(&mut self.node, self.rows);
+        self.rows += 1;
+        if self.rows.is_multiple_of(FANOUT) {
+            self.end_node();
+        }
+    }
+
+    fn end_node(&mut self) {
+        let mut node = std::mem::replace(&mut self.node, self.fold.empty());
+        let together = |state: &mut F::State, nodes: &[F::State]| {
+            nodes.iter().for_each(|node| self.fold.combine(state, node));
+        };
+        let mut level = 0;
+        loop {
+            if self.nodes.len() == level {
+                self.nodes.push(Vec::with_capacity(FANOUT));
+            }
+            let nodes = &mut self.nodes[level];
+            nodes.push(node);
+            if nodes.len() < FANOUT {
+                break;
+            }
+            node = self.fold.empty();
+            together(&mut node, nodes);
+            nodes.clear();
+            level += 1;
+        }
+        if level == 0 {
+            self.fold.combine(&mut self.whole, &node);
+        } else {
+            // the nodes of the highest level come first
+            self.whole = self.fold.empty();
+            for nodes in self.nodes.iter().rev() {
+                together(&mut self.whole, nodes);
+            }
+        }
+        self.state = self.whole;
     }
 }
 
@@ -621,6 +698,18 @@ mod tests {
         }
         fn combine(&self, state: &mut u64, other: &u64) {
             Steps.combine(state, other);
+        }
+    }
+
+    #[test]
+    fn the_first_rows_fold_as_in_a_tree() {
+        let count = 70_000;
+        let whole = SegmentTree::new(Steps, count, 1).unwrap();
+        let mut first = FirstRows::new(&Steps);
+        for rows in 1..=count {
+            first.add();
+            assert_eq!(first.rows(), rows);
+            assert_eq!(first.state(), whole.evaluate(None, (0, rows)), "{rows} rows");
         }
     }
 

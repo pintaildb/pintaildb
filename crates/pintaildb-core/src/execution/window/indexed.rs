@@ -6,7 +6,9 @@
 
 use super::columns::with_fixed;
 use super::distinct::{DistinctTree, Occurrences, Sliding};
-use super::frame_index::{Fold, PrefixSums, RankIndex, SegmentTree, Usable, distinct_sums, morsels, written};
+use super::frame_index::{
+    FANOUT, FirstRows, Fold, PrefixSums, RankIndex, SegmentTree, Usable, distinct_sums, morsels, written,
+};
 use super::moving::{DistinctSum, Kinds, Mode, Moving};
 use super::{Evaluation, Pieces, Results, SubFrames, Work, check_at, ntile, rows_of, sort_by_ranges};
 use crate::execution::{interrupt, workers};
@@ -1564,10 +1566,9 @@ impl Evaluation<'_> {
                 0
             };
             let fold = Partition { fold, begin, missing };
-            // From the frame before, each takes the rows it adds. Where that rounds, it goes by what the frames are of,
-            // not by how many rows there happen to be.
+            // from the frame before, each takes the rows it adds
             if !F::SMALL
-                || (F::ROUNDS && !from_start)
+                || (F::ROUNDS && self.before > 0)
                 || self.window.exclude != WindowExclude::NoOther
                 || frames.iter().any(|frame| frame.0 != begin)
                 || frames.windows(2).any(|pair| pair[0].1 > pair[1].1)
@@ -1578,8 +1579,19 @@ impl Evaluation<'_> {
                     self.threads,
                 )?));
             }
-            let (mut state, mut added) = (fold.empty(), 0);
             let mut grown = Vec::with_capacity(frames.len());
+            // Where that rounds, it goes by what the frames are of, not by how many rows there happen to be: frames that
+            // move are put together as the tree does.
+            if F::ROUNDS && !from_start && end - begin >= FANOUT {
+                let mut first = FirstRows::new(&fold);
+                for (row, frame) in frames.iter().enumerate() {
+                    check_at(begin + row)?;
+                    (first.rows()..frame.1 - begin).for_each(|_| first.add());
+                    grown.push(first.state());
+                }
+                return Ok(Folds::Grown(grown));
+            }
+            let (mut state, mut added) = (fold.empty(), 0);
             for (row, frame) in frames.iter().enumerate() {
                 check_at(begin + row)?;
                 let to = frame.1 - begin;
