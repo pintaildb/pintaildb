@@ -898,10 +898,53 @@ fn tell_columns_read(kind: &LogicalOperatorKind, children: &mut [Box<dyn Physica
                 aggregate.order_by.iter().for_each(|(key, _)| read(key));
                 aggregate.distinct_key.iter().for_each(&mut read);
             }
+            if groups.is_empty() {
+                child.set_columns_summed(&columns_summed(aggregates, child.types()));
+            }
         }
         _ => return,
     }
     child.set_columns_read(&reads);
+}
+
+/// Which of the columns of `types` nothing but sums and averages of the column itself reads, of `aggregates` without
+/// groups: [`crate::function::aggregates::AggregateFunction::update_all`] takes each vector of these at once.
+fn columns_summed(
+    aggregates: &[crate::planner::expression::BoundAggregate],
+    types: &[pintaildb_common::types::LogicalType],
+) -> Vec<bool> {
+    use crate::function::aggregates::AggregateKind::*;
+    use pintaildb_common::types::PhysicalType::{Int16, Int32, Int64};
+    let mut summed = vec![false; types.len()];
+    let mut read_otherwise = vec![false; types.len()];
+    for aggregate in aggregates {
+        let plain = aggregate.filter.is_none()
+            && !aggregate.distinct
+            && aggregate.distinct_key.is_none()
+            && aggregate.order_by.is_empty()
+            && aggregate.function.user.is_none()
+            && matches!(
+                aggregate.function.kind,
+                SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal
+            );
+        match aggregate.children.as_slice() {
+            [child] if plain && matches!(child.kind, BoundExprKind::Reference(at) if at < types.len()) => {
+                mark_columns_read(child, &mut summed);
+            }
+            children => {
+                children.iter().for_each(|e| mark_columns_read(e, &mut read_otherwise));
+                aggregate
+                    .filter
+                    .iter()
+                    .chain(&aggregate.distinct_key)
+                    .chain(aggregate.order_by.iter().map(|(key, _)| key))
+                    .for_each(|e| mark_columns_read(e, &mut read_otherwise));
+            }
+        }
+    }
+    (summed.iter().zip(&read_otherwise).zip(types))
+        .map(|((&summed, &otherwise), ty)| summed && !otherwise && matches!(ty.physical_type(), Int16 | Int32 | Int64))
+        .collect()
 }
 
 /// Marks in `reads` the columns `expr` reads of the chunk it is for.
@@ -963,6 +1006,7 @@ fn physical_of(
                 rows_read: std::sync::atomic::AtomicU64::new(0),
                 vector_prune: std::sync::OnceLock::new(),
                 vector_zones: std::sync::OnceLock::new(),
+                summed: Vec::new(),
             })
         }
         LogicalOperatorKind::CsvScan { scan, .. } => Box::new(PhysicalCsvScan { types, scan }),
