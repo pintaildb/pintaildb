@@ -251,6 +251,13 @@ pub(crate) fn is_worker() -> bool {
     rayon::current_thread_index().is_some()
 }
 
+/// Checks in debug builds that the calling thread may wait for an exchange, for rows or for room: not one of a pool, as
+/// the fragments that make the rows or read them may need that thread. A pipeline waits on the thread that runs it, which
+/// for a fragment is one of its own. Only a gather may wait on a pool's thread: its fragments use none of that pool.
+pub(crate) fn assert_may_wait() {
+    debug_assert!(!is_worker(), "a thread that fragments share waits for an exchange");
+}
+
 /// Where [`scope`] gives the threads tasks.
 pub(crate) struct Scope<'a, 'scope> {
     scope: &'a rayon::Scope<'scope>,

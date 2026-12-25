@@ -373,6 +373,15 @@ impl PhysicalOperator for PhysicalExchangeSource {
         })
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
+        crate::execution::workers::assert_may_wait();
+        self.read(state)
+    }
+}
+
+impl PhysicalExchangeSource {
+    /// The next chunk, waiting for it: for the fragment that reads the partition ([`PhysicalOperator::get_data`]), or a
+    /// gather.
+    pub(super) fn read(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let SourceRead { next, decoded } = state.downcast_mut::<SourceRead>().expect("exchange source state");
         loop {
             if let Some(chunk) = decoded.pop_front() {
@@ -418,6 +427,7 @@ impl ArrivingSource for PhysicalExchangeSource {
         })
     }
     fn wait(&self, number: usize, timeout: Duration) {
+        crate::execution::workers::assert_may_wait();
         self.transport
             .wait_readable(self.id, self.partition, number as u64, timeout);
     }

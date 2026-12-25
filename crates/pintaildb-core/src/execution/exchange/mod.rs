@@ -228,6 +228,7 @@ const WAIT_SLICE: Duration = Duration::from_millis(10);
 
 /// Waits until a producer of `id` may push again, or the query is interrupted.
 pub(crate) fn wait_writable(transport: &dyn ExchangeTransport, id: ExchangeId) -> Result<()> {
+    super::workers::assert_may_wait();
     while !transport.wait_writable(id, WAIT_SLICE) {
         interrupt::check()?;
     }

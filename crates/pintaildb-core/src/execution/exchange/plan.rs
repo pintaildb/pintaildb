@@ -740,7 +740,7 @@ impl PhysicalOperator for PhysicalFragmentGather {
                 state.run = Some(run);
             }
             let reader = state.run.as_ref().and_then(|run| run.reader.as_ref());
-            let read = reader.unwrap_or(&self.reader).get_data(&mut state.reader);
+            let read = reader.unwrap_or(&self.reader).read(&mut state.reader);
             if let Ok(Some(chunk)) = read {
                 state.given |= !chunk.is_empty();
                 return Ok(Some(chunk));
