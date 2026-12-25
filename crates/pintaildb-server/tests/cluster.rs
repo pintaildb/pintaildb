@@ -663,8 +663,8 @@ fn plans_with_the_memory_limits_that_are_set() {
     let security = plain(&secret());
     let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &security).unwrap();
     cluster.set_profile(Some(pintaildb_cluster::ClusterProfile::default()));
-    let _workers = [["--memory-limit", "300MB"], ["--memory-limit", "200MB"]]
-        .map(|limit| WorkerProcess::start(cluster.address(), &security, &limit));
+    let start = |limit: &str| WorkerProcess::start(cluster.address(), &security, &["--memory-limit", limit]);
+    let _workers = ["300MB", "200MB"].map(start);
     assert!(cluster.wait_for_workers(2, Duration::from_secs(60)));
     let mut connection = connection(&cluster);
     connection.query("SET explain_output = 'optimized_only'").unwrap();
@@ -682,6 +682,21 @@ fn plans_with_the_memory_limits_that_are_set() {
     let large = plan("SET memory_limit = '1GB'");
     assert!(large.contains("1000 MB here, 200 MB on a worker"), "{large}");
     assert!(large.contains(" 0.0 MB spilled"), "{large}");
+    let unlimited = plan("SET memory_limit = 'none'");
+    assert!(unlimited.contains("no limit here, 200 MB on a worker"), "{unlimited}");
+    // a worker that joins counts from the next query on, and one that is gone no more
+    let third = start("100MB");
+    assert!(cluster.wait_for_workers(3, Duration::from_secs(60)));
+    let joined = plan("SET memory_limit = '1GB'");
+    assert!(joined.contains("1000 MB here, 100 MB on a worker"), "{joined}");
+    drop(third);
+    let until = Instant::now() + Duration::from_secs(60);
+    while cluster.worker_count() > 2 {
+        assert!(Instant::now() < until, "the worker that ended still counts");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let left = plan("SET memory_limit = '1GB'");
+    assert!(left.contains("1000 MB here, 200 MB on a worker"), "{left}");
     // with nowhere to spill to, this process can't run what does not fit
     plan("SET temp_directory = ''");
     let nowhere = plan("SET memory_limit = '4MB'");

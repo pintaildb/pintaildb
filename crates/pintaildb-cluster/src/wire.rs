@@ -96,11 +96,11 @@ pub struct Register {
     #[prost(uint64, tag = "4")]
     pub threads: u64,
     /// its memory limit in bytes, for all the queries it runs
-    #[prost(uint64, tag = "5")]
-    pub memory: u64,
+    #[prost(uint64, optional, tag = "5")]
+    pub memory: Option<u64>,
     /// whether it has somewhere to spill to beyond that
-    #[prost(bool, tag = "6")]
-    pub spills: bool,
+    #[prost(bool, optional, tag = "6")]
+    pub spills: Option<bool>,
 }
 
 #[derive(Clone, PartialEq, Message)]

@@ -149,8 +149,8 @@ pub fn run_worker(options: WorkerOptions, ready: impl FnOnce(SocketAddr)) -> Res
             build: worker.capabilities.build.clone(),
             directory: directory.to_string_lossy().into_owned(),
             threads: worker.threads as u64,
-            memory: memory.limit() as u64,
-            spills: memory.can_spill(),
+            memory: Some(memory.limit() as u64),
+            spills: Some(memory.can_spill()),
         };
         let service = Service {
             answers: WorkerAnswers(Arc::new(Shared {

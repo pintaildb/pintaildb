@@ -126,10 +126,18 @@ struct Member {
     here: bool,
     directory: PathBuf,
     threads: usize,
-    /// its memory limit, and whether it can spill what is beyond it
-    memory: u64,
+    /// its memory limit, if it said one, and whether it can spill what is beyond it
+    memory: Option<u64>,
     spills: bool,
     heard: Instant,
+}
+
+/// The memory limit to plan with for workers that said `limits`: the least, as they get shares of about the same size
+/// and the one with the least is the first to spill. One that said none is taken to have `unknown`.
+fn least_memory(limits: impl Iterator<Item = Option<u64>>, unknown: f64) -> f64 {
+    limits
+        .map(|limit| limit.map_or(unknown, |bytes| bytes as f64))
+        .fold(f64::INFINITY, f64::min)
 }
 
 impl Members {
@@ -209,8 +217,8 @@ impl Cluster {
     }
 
     /// Lets the cost model send queries to the workers, with `profile` for what each is like and how long a query
-    /// should take; its `nodes`, `threads` and memory limits are those of the workers there are, and of this process, when a query is planned. Without a profile, as at first,
-    /// only the test modes of the distributed planner send them any.
+    /// should take; its `nodes`, `threads` and memory limits are those of the workers there are, and of this process,
+    /// when a query is planned. Without a profile, as at first, only the test modes of the distributed planner send them any.
     pub fn set_profile(&self, profile: Option<ClusterProfile>) {
         *self.profile.lock() = profile;
     }
@@ -701,8 +709,7 @@ impl Workers for Cluster {
         (members.len() > 1).then(|| ClusterProfile {
             nodes: members.len(),
             threads: members.values().map(|member| member.threads).min().unwrap_or(1),
-            // shares are about the same: the worker with the least memory is the first to spill
-            memory_bytes: members.values().map(|member| member.memory).min().unwrap_or(0) as f64,
+            memory_bytes: least_memory(members.values().map(|member| member.memory), profile.memory_bytes),
             spills: members.values().all(|member| member.spills),
             ..profile
         })
@@ -812,14 +819,15 @@ impl CoordinatorAnswers {
             directory: register.directory.into(),
             threads: register.threads.max(1) as usize,
             memory: register.memory,
-            spills: register.spills,
+            // most can
+            spills: register.spills.unwrap_or(true),
             heard: Instant::now(),
         };
-        tracing::info!(
-            "a worker registered: {address}, {} threads, a memory limit of {} MB",
-            register.threads,
-            register.memory / 1_000_000
+        let limit = register.memory.map_or_else(
+            || "an unknown memory limit".to_string(),
+            |bytes| format!("a memory limit of {} MB", bytes / 1_000_000),
         );
+        tracing::info!("a worker registered: {address}, {} threads, {limit}", register.threads);
         // it may have started again, elsewhere
         self.members
             .looked
@@ -847,6 +855,42 @@ mod tests {
         let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &security).unwrap();
         assert_eq!(cluster.worker_count(), 0);
         assert!(!cluster.wait_for_workers(1, Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn plans_with_the_least_memory_of_the_workers() {
+        let least = |limits: &[Option<u64>]| least_memory(limits.iter().copied(), 16e9);
+        assert_eq!(least(&[Some(3_000), Some(2_000)]), 2e3);
+        assert_eq!(least(&[None, Some(2_000)]), 2e3);
+        assert_eq!(least(&[None, Some(u64::MAX)]), 16e9);
+        assert_eq!(least(&[None, None]), 16e9);
+    }
+
+    #[test]
+    fn a_worker_of_another_build_is_refused() {
+        let options = SecurityOptions {
+            secret: "0123456789abcdef".to_string(),
+            tls: None,
+        };
+        let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &options).unwrap();
+        let register = Register {
+            address: "127.0.0.1:1".to_string(),
+            build: "another".to_string(),
+            ..Register::default()
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let refused = runtime.block_on(async {
+            let security = Security::read(&options).unwrap();
+            let peer = Peer::new(&cluster.address().to_string(), &security).unwrap();
+            peer.act::<Registered>(REGISTER, &register).await.unwrap_err()
+        });
+        assert!(
+            refused
+                .message()
+                .contains("its build is another, and the coordinator's is"),
+            "{refused}"
+        );
+        assert_eq!(cluster.worker_count(), 0);
     }
 
     #[test]
