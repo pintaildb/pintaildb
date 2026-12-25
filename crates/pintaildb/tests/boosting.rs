@@ -302,6 +302,17 @@ fn small_models() {
     assert_eq!(one(&mut con, sql), "0.1");
 }
 
+/// The largest numbers that can be predicted, whose sums are far from the largest DOUBLE.
+#[test]
+fn large_numbers() {
+    let mut con = connect();
+    let sql = "SELECT bool_and(abs(gradient_boosting_predict(m, [v]) / y - 1) < 1e-9) FROM \
+               (SELECT v, CASE WHEN v < 5 THEN -1e280 ELSE 1e280 END AS y FROM range(10) t(v)), \
+               (SELECT gradient_boosting_regression(CASE WHEN v < 5 THEN -1e280 ELSE 1e280 END, [v], 2, 1) AS m \
+               FROM range(10) t(v))";
+    assert_eq!(one(&mut con, sql), "true");
+}
+
 /// Models without a tree differ only in where they start.
 #[test]
 fn many_models_of_nothing() {
@@ -416,6 +427,11 @@ fn errors_say_what_is_wrong() {
             "SELECT gradient_boosting_regression('inf'::DOUBLE, [a]) FROM points",
             "inf",
         ),
+        (
+            "SELECT gradient_boosting_regression(1e300, [a]) FROM points",
+            "the numbers to predict are too large",
+        ),
+        ("SELECT gradient_boosting(a, [b]) FROM points", "explicit type casts"),
         (
             "SELECT gradient_boosting_predict(m, [a]) FROM points, models",
             "the model has 2 inputs, got 1",

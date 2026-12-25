@@ -235,6 +235,25 @@ ones can be left out.
 | `min_rows` | 1 | the fewest rows that an answer comes from; more make a tree smaller and less sure of rare cases |
 | `seed` | 0 | another one gives other trees |
 
+| Field | Meaning |
+|---|---|
+| `classes` | the labels, sorted; not in a model of numbers |
+| `trees` | for each tree four lists with a place for each node: `input` (which input it looks at, 0 for an answer), `threshold` (rows up to it go on to the next node), `above` (the node for the others) and `value` (the share of each class, or the average) |
+| `importance` | how much each input helps to tell the rows apart; adds up to 1 |
+| `n` | how many rows it was fitted on |
+
+- A single tree with a large `max_depth` learns its rows by heart. Judge it on rows it has not seen, as above.
+- An input with more than 256 different values is put into 256 ranges, and a tree only asks for the ends of these.
+- A forest is large: 100 trees on many rows can take many megabytes. Fewer trees or a smaller `max_depth` make it smaller and faster.
+- Labels of another type, such as `DOUBLE`, `DECIMAL`, `DATE` or a sum of whole numbers (`HUGEINT`), need a cast:
+  `decision_tree(label::BIGINT, x)`, or `label::VARCHAR`. The number of a `_regression` can be of any numeric type.
+- A fit leaves out rows with a `NULL` in the label or in an input, and a prediction gives `NULL` where an input is `NULL`. NaN and
+  infinity are errors in both, and so are numbers to predict beyond 1e280. A model has 1000 inputs and 1000 classes at most.
+- The rows are read several times. Those that don't fit into half of `memory_limit` wait in the temporary directory, which takes longer.
+  Choosing the ranges takes up to 25 MB, or up to 100 MB with 1000 inputs. This counts towards `memory_limit`, and without room for it the
+  query ends with an out-of-memory error.
+- A tree can't go beyond what it has seen: for a number it never predicts more than the largest one.
+
 ## Gradient boosting
 
 `gradient_boosting(label, x)` also grows many trees, but one after another: each corrects what those before got wrong. With the right
@@ -270,24 +289,12 @@ The settings follow `x` in the order `rounds, learning_rate, max_depth, min_rows
 
 Too many rounds learn the rows by heart. Compare a few settings on rows that the model has not seen, as above.
 
-| Field | Meaning |
-|---|---|
-| `classes` | the labels, sorted; not in a model of numbers |
-| `trees` | for each tree four lists with a place for each node: `input` (which input it looks at, 0 for an answer), `threshold` (rows up to it go on to the next node), `above` (the node for the others) and `value` (the share of each class, or the average) |
-| `importance` | how much each input helps to tell the rows apart; adds up to 1 |
-| `n` | how many rows it was fitted on |
+A model has the fields of a forest and one more, `start`: the score of a row before the first tree, one for a number or for two
+classes, otherwise one for each class. `value` is what a tree adds to the score.
 
-- A single tree with a large `max_depth` learns its rows by heart. Judge it on rows it has not seen, as above.
-- An input with more than 256 different values is put into 256 ranges, and a tree only asks for the ends of these.
-- A forest is large: 100 trees on many rows can take many megabytes. Fewer trees or a smaller `max_depth` make it smaller and faster.
-- Labels of another type, such as `DOUBLE`, `DECIMAL`, `DATE` or a sum of whole numbers (`HUGEINT`), need a cast:
-  `decision_tree(label::BIGINT, x)`, or `label::VARCHAR`. The number of a `_regression` can be of any numeric type.
-- A fit leaves out rows with a `NULL` in the label or in an input, and a prediction gives `NULL` where an input is `NULL`. NaN and
-  infinity are errors in both, and so are numbers to predict beyond 1e280. A model has 1000 inputs and 1000 classes at most.
-- The rows are read several times. Those that don't fit into half of `memory_limit` wait in the temporary directory, which takes longer.
-  Choosing the ranges takes up to 25 MB, or up to 100 MB with 1000 inputs. This counts towards `memory_limit`, and without room for it the
-  query ends with an out-of-memory error.
-- A tree can't go beyond what it has seen: for a number it never predicts more than the largest one.
+- The labels, `NULL`, NaN and the limits are as for trees. Rows and what is counted of them stay in memory if they take up to a
+  quarter of `memory_limit`. Otherwise they are read again for each level of each tree, which takes much longer.
+- For two classes the score is the logarithm of the odds of the second. Use `gradient_boosting_proba` for the probabilities.
 
 ## Groups of rows
 
