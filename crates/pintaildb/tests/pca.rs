@@ -92,6 +92,19 @@ const TRANSFORMED: [f64; 4] = [
     -1.6480117261910463,
 ];
 
+/// of the three rows of [`more_inputs_than_rows`]
+const FEW_COMPONENTS: [f64; 8] = [
+    -0.2865886281124455,
+    -0.47420492548942106,
+    0.6440924295380956,
+    -0.5273913054743247,
+    -0.6704569545145163,
+    -0.2315398481898968,
+    0.10228097529802842,
+    0.6974348521083559,
+];
+const FEW_VARIANCE: [f64; 2] = [9.555050463303894, 3.444949536696106];
+
 #[test]
 fn the_model_is_that_of_scikit_learn() {
     let mut con = connect();
@@ -189,6 +202,33 @@ fn nulls_constants_and_few_rows() {
     assert_eq!(row(&mut con, sql), ["[0.707106781187, -0.707106781187, 0.0]", "1.0"]);
 }
 
+/// Three rows vary along two directions at most, however many inputs they have.
+#[test]
+fn more_inputs_than_rows() {
+    let mut con = connect();
+    let sql = "SELECT m.components[1:2], m.variance[1:2], list_transform(m.variance[3:], lambda v: v < 1e-14), \
+               len(m.components) FROM (SELECT pca(x) AS m FROM (VALUES ([1, 2, 3, 4]), ([2, 1, 5, 0]), ([4, 4, 1, 3])) t(x))";
+    let model = row(&mut con, sql);
+    near(&model[0], &FEW_COMPONENTS);
+    near(&model[1], &FEW_VARIANCE);
+    assert_eq!(model[2..], ["[true, true]", "4"]);
+}
+
+/// What the models of many groups take counts: they fit or end with an error, and give back what they took.
+#[test]
+fn many_groups_keep_to_the_limit() {
+    let mut con = connect();
+    con.query("SET threads = 4").unwrap();
+    con.query("SET memory_limit = '50MB'").unwrap();
+    con.query("SET temp_directory = ''").unwrap();
+    // 3000 groups of 40 inputs: some 160 MB
+    let sql = "SELECT count(m) FROM (SELECT n, pca(list_resize([a, b, c, e], 40, 1), 2) AS m FROM d GROUP BY n)";
+    let error = error(&mut con, sql);
+    assert!(error.contains("Out of Memory"), "{error}");
+    let held = "SELECT memory_usage_bytes FROM pintaildb_memory() WHERE tag = 'HASH_TABLE'";
+    assert_eq!(one(&mut con, held), "0");
+}
+
 #[test]
 fn errors_say_what_is_wrong() {
     let mut con = connect();
@@ -199,6 +239,10 @@ fn errors_say_what_is_wrong() {
             "the same length, got",
         ),
         ("SELECT pca([a, 'inf'::DOUBLE]) FROM d", "input 2 is inf"),
+        (
+            "SELECT pca(list_resize([a], 1001, 1)) FROM d",
+            "1000 inputs at most, got 1001",
+        ),
         ("SELECT pca([a, b], 0) FROM d", "at least 1, got 0"),
         ("SELECT pca([a, b], 3) FROM d", "2 inputs have no 3 components"),
         (
