@@ -19,7 +19,7 @@ Postgres driver or a BI tool, or write SQL in the notebook in your browser.
 ## Tags
 
 - `latest`: the newest release
-- `0.2.3` and so on: one release. Use one of these in production.
+- `0.2.4` and so on: one release. Use one of these in production.
 
 Every tag is for `linux/amd64` and `linux/arm64`. What changed in each release is in the
 [release notes](https://pintaildb.github.io/pintaildb/more/release-notes.html).

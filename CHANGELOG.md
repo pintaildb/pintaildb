@@ -2,6 +2,60 @@
 
 ## Unreleased
 
+## 0.2.4
+
+### Changes that may need attention
+
+- **Writing to a database file could leave it unreadable, in all versions up to 0.2.3,** for PintailDB and for DuckDB, if the file
+  is in the storage format of v1.0.0, v1.2.0 or v1.4.0 and has a view or macro with `UNION`, `EXCEPT` or `INTERSECT`. Files that
+  DuckDB made are affected too. Files in the default format of this version are not. This version opens the damaged files, with
+  all their tables; only the text of the view or macro is lost, and using it says so. Create it again with `CREATE OR REPLACE`.
+  If DuckDB made the file, the old text is often still in it: before you write to the file again, look in a copy with
+  `strings COPY.db | grep "CREATE VIEW"`.
+- **Statements that use an attached database could read or change the wrong table, in all versions up to 0.2.3,** if the same name
+  exists in both databases or as a temporary table. Everyone who uses `ATTACH` with a second database should update; sessions
+  with one database are not affected. Until you can update: write every table with its database and schema (`shop.main.t`,
+  `second.main.t`), and don't give a temporary table or a macro a name that an attached database uses. The update doesn't repair
+  rows that were written to the wrong table or removed from it: check tables that you changed with such statements.
+- **A database file with several schemas could fail to open again, in 0.2.3 and earlier,** with an error such as "Sequence with
+  name s does not exist!", if a table uses a sequence, macro or type of another schema in a default, a check, a generated
+  column or an index. The data is all there: this version opens such files, and you don't need to repair anything.
+- A statement whose names now mean two databases, where it wrote only one by mistake, can be an error: for example
+  `SELECT nextval('s'), nextval('second.s')` with a sequence `s` in both, as one transaction can't write two databases.
+
+### Fixes
+
+- When a statement named an attached database, as in `second.t`, its other names were looked up in `second` first.
+  `UPDATE second.w SET x = 'new' WHERE i IN (SELECT i FROM t)` read `second.t` instead of your own `t` and could change the wrong
+  rows, and `SELECT abs(-1), second.f(1)` could call a macro `abs` of `second`. These names now follow the search path. One that
+  is found nowhere else is still looked up in `second`
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- With a temporary table `t`, `INSERT INTO second.t`, `UPDATE`, `DELETE`, `TRUNCATE`, `ALTER TABLE` and `DROP TABLE` changed the
+  temporary table, and so did appenders and triggers that write to such a table
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- Views and generated columns of an attached database could use a macro of the same name from your own database, and gave wrong
+  results. They are computed when they are read, so they are right after the update
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- If a file has a schema `shop` and a database is also called `shop`, `shop.t` in a saved macro and `nextval('shop.s')` in a view
+  could mean that database. They mean the file's own schema now
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- `PREPARE` of an `INSERT`, `UPDATE` or `DELETE` of a table of an attached database no longer fails with "schema does not exist"
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- A database file opens whatever the order of its schemas; the defaults, checks, generated columns and indexes of a table can use
+  sequences, macros and types of any of them
+  ([#115](https://github.com/pintaildb/pintaildb/pull/115)).
+- A database file also opens if a macro or type that a table uses is gone, such as a temporary one. Only statements that need it
+  fail, and say what is missing. If an index needs it, the file can only be read; `EXPORT DATABASE` and `IMPORT DATABASE` into a
+  new file, without that `CREATE INDEX` in `schema.sql`, make it writable again
+  ([#115](https://github.com/pintaildb/pintaildb/pull/115)).
+- Views and macros with `UNION`, `EXCEPT` or `INTERSECT` are saved in full in files of older storage formats
+  ([#112](https://github.com/pintaildb/pintaildb/pull/112)).
+- A checkpoint checks that what it wrote of the tables, views and macros can be read before the file switches to it. If not, the
+  file keeps its last state
+  ([#112](https://github.com/pintaildb/pintaildb/pull/112)).
+- `SHOW ALL TABLES` no longer fails if a view can't be used, for example because its table was dropped
+  ([#112](https://github.com/pintaildb/pintaildb/pull/112)).
+
 ## 0.2.3
 
 ### Changes that may need attention
