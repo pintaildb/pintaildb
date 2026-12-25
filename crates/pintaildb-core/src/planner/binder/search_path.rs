@@ -165,6 +165,33 @@ impl Binder<'_> {
             .to_string()
     }
 
+    /// Whether `name` is this binder's database or an attached one.
+    pub(super) fn is_database(&self, name: &str) -> bool {
+        self.database().is_some_and(|own| own.eq_ignore_ascii_case(name))
+            || (self.session.as_ref()).is_some_and(|session| (session.attached_catalog)(name).is_some())
+    }
+
+    /// What qualifies `name` as an entry of the system catalog, which is in no other database.
+    /// One qualified by a database is found there too: tools ask for `db.sqlite_master` and
+    /// `db.information_schema.tables`, which are the views of all databases. The C++ baseline has no such entry.
+    pub(super) fn system_qualification<'a>(&self, name: &'a QualifiedName) -> Vec<&'a str> {
+        let mut parts: Vec<&str> = (name.qualification.iter().map(String::as_str))
+            .filter(|part| !part.is_empty())
+            .collect();
+        let is_schema =
+            |part: &str| part.eq_ignore_ascii_case(DEFAULT_SCHEMA) || crate::catalog::defaults::is_default_schema(part);
+        // (neither the temporary database nor the system one, whose schemas have to be named)
+        let is_internal = |part: &str| part.eq_ignore_ascii_case(TEMP_SCHEMA) || part.eq_ignore_ascii_case("system");
+        if let Some(first) = parts.first()
+            && (parts.len() > 1 || !is_schema(first))
+            && !is_internal(first)
+            && self.is_database(first)
+        {
+            parts.remove(0);
+        }
+        parts
+    }
+
     /// `CatalogEntryRetriever::GetEntry` of a name without a qualification: what `find` finds in the first schema on
     /// the search path that has it.
     /// The body of a macro of an attached database looks in that database last. The C++ baseline does not, and gives an
