@@ -11015,6 +11015,9 @@ pub struct PhysicalInsert {
     pub output: Mutex<ColumnDataCollection>,
     /// The morsels of a parallel input, until they are appended in their order.
     pub batches: InsertBatches,
+    /// Whether threads sink the rows (`PhysicalBatchInsert`): their query doesn't read or write this table, which would
+    /// change under it, or it is a scan of files.
+    pub on_threads: bool,
 }
 
 /// `PhysicalBatchInsert`: of a parallel input, the morsels that threads sank and that wait for the ones before them
@@ -11031,9 +11034,28 @@ pub struct InsertBatches {
     /// (`append_alone`). Set before the threads start, as `memory_limit` can change while they run, and what the rows
     /// take is known better once there are some.
     readers: AtomicUsize,
+    /// The threads of the pipeline that runs which haven't combined their states yet.
+    active: AtomicUsize,
 }
 
 impl InsertBatches {
+    /// A thread starts to read, before it takes its first morsel.
+    fn local_state(&self) -> LocalSinkState {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        Box::new(MorselRows::default())
+    }
+
+    /// A thread has read all, and others may still have row groups of `table` to encode. After the last of them, every
+    /// morsel of the pipeline is appended; those of the next one (the rows of a RIGHT or FULL join that nothing
+    /// matched) count from 0 again.
+    fn combine(&self, table: &TableCatalogEntry) -> Result<()> {
+        table.wait_for_room(0)?;
+        if self.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.start_over()?;
+        }
+        Ok(())
+    }
+
     /// The morsels of the next pipeline count from 0. All of the one before are appended.
     fn start_over(&self) -> Result<()> {
         self.check_all_appended()?;
@@ -11222,8 +11244,8 @@ type Waiting = (usize, std::collections::BTreeMap<usize, Vec<DataChunk>>);
 const WAITING_BATCHES: usize = 8;
 
 /// Whether `op` streams the rows of a CSV or Parquet scan: of morsels numbered from 0 in the files' order, which
-/// `PhysicalBatchInsert` appends in that order. (Not a table scan, which may be of the table inserted into.)
-fn reads_file(mut op: &dyn PhysicalOperator) -> bool {
+/// `PhysicalBatchInsert` appends in that order.
+pub(super) fn reads_file(mut op: &dyn PhysicalOperator) -> bool {
     while !op.is_source() {
         match op.children().first() {
             Some(child) if !op.is_sink() => op = child.as_ref(),
@@ -11340,7 +11362,7 @@ impl PhysicalOperator for PhysicalInsert {
         self.append(chunk, true)
     }
     fn parallel_sink(&self) -> bool {
-        reads_file(self.children[0].as_ref())
+        self.on_threads
     }
     fn sink_threads(&self, threads: usize) -> usize {
         if self.table.written_to_file() {
@@ -11349,7 +11371,7 @@ impl PhysicalOperator for PhysicalInsert {
         threads
     }
     fn local_sink_state(&self) -> LocalSinkState {
-        Box::new(MorselRows::default())
+        self.batches.local_state()
     }
     fn sink_local(&self, local: &mut LocalSinkState, _batch: usize, chunk: &DataChunk) -> Result<()> {
         let local: &mut MorselRows = local.downcast_mut().expect("insert local state");
@@ -11364,8 +11386,7 @@ impl PhysicalOperator for PhysicalInsert {
             .save(&self.table, batch, local.take(), &|chunk| self.append(chunk, false))
     }
     fn combine_local(&self, _local: LocalSinkState) -> Result<()> {
-        // it has read all, and others may still have row groups to encode
-        self.table.wait_for_room(0)
+        self.batches.combine(&self.table)
     }
     fn finalize(&self) -> Result<()> {
         self.batches
@@ -11624,8 +11645,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
     }
     fn local_sink_state(&self) -> LocalSinkState {
         if self.in_file() {
-            self.ordered.lock().active += 1;
-            return Box::new(MorselRows::default());
+            return self.batches.local_state();
         }
         let mut ordered = self.ordered.lock();
         if ordered.active == 0 {
@@ -11682,16 +11702,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
     }
     fn combine_local(&self, mut local: LocalSinkState) -> Result<()> {
         if local.is::<MorselRows>() {
-            // it has read all, and others may still have row groups to encode
-            self.unlisted().wait_for_room(0)?;
-            let mut ordered = self.ordered.lock();
-            ordered.active -= 1;
-            if ordered.active == 0 {
-                // every morsel of the pipeline is appended; those of the next one (the rows of a RIGHT or FULL join
-                // that nothing matched) count from 0 again
-                self.batches.start_over()?;
-            }
-            return Ok(());
+            return self.batches.combine(self.unlisted());
         }
         self.batch_done_local(&mut local, 0)?;
         let mut ordered = self.ordered.lock();

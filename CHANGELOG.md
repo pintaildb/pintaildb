@@ -176,6 +176,11 @@
 - `first`, `last` and `any_value` with ORDER BY several columns are about 3 to 4 times as fast, and so are `arg_min` and
   `arg_max` of DOUBLE, FLOAT, BOOLEAN and INTERVAL values
   ([#118](https://github.com/pintaildb/pintaildb/pull/118)).
+- `INSERT … SELECT` of many rows writes them on all threads, as `CREATE TABLE AS` does, in the order in which the query gives
+  them (without an `ORDER BY`, that can change from run to run for some joins and groups, as before). It stays on one thread
+  where the query reads the table it inserts into, for a table with a foreign key to itself, and with `RETURNING` or
+  `ON CONFLICT`
+  ([#121](https://github.com/pintaildb/pintaildb/pull/121)).
 - Saving tables is faster: `CREATE TABLE AS` and `COPY FROM` of a wide table with numbers, dates and texts take about half the
   time with one thread and about 0.6 of it with eight, and columns of DOUBLEs are saved 4 to 13 times as fast. The files stay
   the same ([#46](https://github.com/pintaildb/pintaildb/pull/46)).
