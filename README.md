@@ -81,7 +81,7 @@ yourself: `CALL dbgen(sf = 1)`, then `PRAGMA tpch(1)` ... `PRAGMA tpch(22)` in t
 
 ## Status
 
-Version 0.2.1. 6,019 of the 6,287 files of the SQL test suite that run pass (**95.7%**); the numbers per
+Version 0.2.2. 6,019 of the 6,287 files of the SQL test suite that run pass (**95.7%**); the numbers per
 directory are in [`docs/STATUS.md`](docs/STATUS.md). What is left is in
 [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md), and what changed in [`CHANGELOG.md`](CHANGELOG.md). To help, see
 [`CONTRIBUTING.md`](CONTRIBUTING.md).

@@ -55,18 +55,6 @@
 
 ### Fixes
 
-- A transaction that altered, renamed or commented on a table dropped what other connections had committed to it since the
-  transaction started. It now keeps those rows, or its commit fails with a transaction conflict if it had changed rows of the
-  table itself ([#90](https://github.com/pintaildb/pintaildb/pull/90)).
-- In a database with a `DEFERRED` key, a statement that the key refused at its commit could also take back rows that another
-  connection had committed while it waited, and a key made meanwhile was not checked
-  ([#95](https://github.com/pintaildb/pintaildb/pull/95)).
-- Rows that a transaction inserted after a `DELETE` or `UPDATE` of the same table were missing after its commit, if another
-  connection had changed the table meanwhile ([#89](https://github.com/pintaildb/pintaildb/pull/89)).
-- While a transaction or a streamed result was open, a large `INSERT` of another connection could write over rows that were still
-  read, after these were dropped or changed and a checkpoint ran. Queries then failed with "Corrupt database file" or returned
-  wrong values, which later statements could save. Such an `INSERT` now writes elsewhere until nobody reads the old rows
-  ([#88](https://github.com/pintaildb/pintaildb/pull/88)).
 - A transaction that adds rows to a large table no longer reads the whole table into memory when it commits: one row added to
   6 million takes 13 MB and 0.02 s, where it took 1.7 GB and 0.9 s. A large `INSERT` into a table that a transaction made
   keeps to `memory_limit` right after the commit, not only once the database is opened again
@@ -188,6 +176,41 @@
   `approx_count_distinct` 0.07 s instead of 8. A `string_agg` state that `combine_aggr(s, n)` would repeat to more than 4 GB
   of text is an error
   ([#93](https://github.com/pintaildb/pintaildb/pull/93)).
+
+## 0.2.2
+
+### Changes that may need attention
+
+- **Data could be lost or saved wrong, in all versions up to 0.2.1, where several connections of one program use a database at
+  the same time.** Most of it needs a transaction or a streamed result that is open meanwhile, or a table with a `DEFERRED` key.
+  Everyone who works that way, the server included, should update; see Fixes for what had to come together. One connection alone
+  is not affected, and databases in memory only by the problems with `ALTER TABLE`, `COMMENT ON` and `DEFERRED` keys. Until you
+  can update: don't run these two in a transaction while others write to the table, insert new rows before you delete or update
+  others in the same transaction, don't drop or empty tables while a transaction or a streamed result is open, and let only one
+  connection at a time write to a database that has a `DEFERRED` key.
+- A transaction that changes both the rows of a table and its definition (`ALTER TABLE`, `COMMENT ON`) now reads the table into
+  memory at its commit, if another connection made a checkpoint meanwhile.
+
+### Fixes
+
+- While a transaction or a streamed result was open, a large `INSERT` of another connection could write over rows that were still
+  read, after their table was dropped, emptied or changed and a checkpoint ran. Queries then failed with "Corrupt database file"
+  or returned wrong values, which later statements could save. Such an `INSERT` now writes elsewhere until nobody reads the old
+  rows. A table was also affected if a transaction changed its rows and altered, renamed or commented on it, and committed after
+  a checkpoint of another connection ([#88](https://github.com/pintaildb/pintaildb/pull/88)).
+- Rows that a transaction inserted after a `DELETE` or `UPDATE` of the same table were missing after its commit, without an
+  error, if another connection had changed the table meanwhile. Tables with a primary key were not affected
+  ([#89](https://github.com/pintaildb/pintaildb/pull/89)).
+- An `ALTER TABLE` or `COMMENT ON` in a transaction dropped, without an error, what other connections had committed to the table
+  since the transaction started; in a database in memory, only if the transaction had changed rows of the table before that. Now
+  their changes are kept. If the transaction changed rows of the table too, or others changed rows after the `ALTER`, its
+  `COMMIT` fails with a transaction conflict and changes nothing: run it again. A `MERGE` or an
+  `INSERT ... ON CONFLICT DO NOTHING` of others counts as a change even if it changed no row
+  ([#90](https://github.com/pintaildb/pintaildb/pull/90)).
+- In a database that has a table with a `DEFERRED` key, a statement that waited for another connection's and was then refused
+  because of that key also took back what the other had just committed, in any table and without an error. Now it takes back
+  only its own changes. And if another connection created the table while the statement waited, the key was not checked, so a
+  duplicate could get in ([#87](https://github.com/pintaildb/pintaildb/pull/87)).
 
 ## 0.2.1
 
