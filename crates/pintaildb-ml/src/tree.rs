@@ -33,8 +33,12 @@ pub struct Settings {
 pub enum Target {
     /// One of so many classes; a row has the number of its class.
     Classes(usize),
-    /// A number. For the splits it is taken as a whole number, its distance from `middle` times `scale`.
+    /// A number. For the splits it is taken as a whole number, its distance from `middle` times `scale`. A node predicts the
+    /// mean of its rows.
     Number { middle: f64, scale: f64 },
+    /// What is left of a class, 1 or 0, after taking away its probability; `scale` is as for a number. A node predicts by how
+    /// much to change the score of the class: one step of Newton's method times `factor`.
+    Rest { scale: f64, factor: f64 },
 }
 
 impl Target {
@@ -52,11 +56,26 @@ impl Target {
         }
     }
 
+    /// For what is left of classes, of `rows` rows.
+    pub fn rest(factor: f64, rows: u64) -> Self {
+        let bits = 58 - (64 - rows.leading_zeros() as i32);
+        let scale = 2f64.powi(bits.min(52));
+        Self::Rest { scale, factor }
+    }
+
+    /// The whole number that 1 is.
+    pub fn scale(self) -> f64 {
+        match self {
+            Self::Classes(_) => 1.0,
+            Self::Number { scale, .. } | Self::Rest { scale, .. } => scale,
+        }
+    }
+
     /// How many numbers are kept of the rows of a bin: the rows of each class, or the rows and their sum.
     fn width(self) -> usize {
         match self {
             Self::Classes(classes) => classes,
-            Self::Number { .. } => 2,
+            Self::Number { .. } | Self::Rest { .. } => 2,
         }
     }
 
@@ -64,7 +83,7 @@ impl Target {
     pub fn values(self) -> usize {
         match self {
             Self::Classes(classes) => classes,
-            Self::Number { .. } => 1,
+            Self::Number { .. } | Self::Rest { .. } => 1,
         }
     }
 
@@ -72,6 +91,7 @@ impl Target {
         match self {
             Self::Classes(_) => value as i64,
             Self::Number { middle, scale } => ((value - middle) * scale).round() as i64,
+            Self::Rest { scale, .. } => (value * scale).round() as i64,
         }
     }
 
@@ -80,7 +100,7 @@ impl Target {
     fn add(self, cell: &mut [i64], whole: i64, times: i64) {
         match self {
             Self::Classes(_) => cell[whole as usize] += times,
-            Self::Number { .. } => {
+            Self::Number { .. } | Self::Rest { .. } => {
                 cell[0] += times;
                 cell[1] += times * whole;
             }
@@ -90,7 +110,7 @@ impl Target {
     fn rows(self, cell: &[i64]) -> i64 {
         match self {
             Self::Classes(_) => cell.iter().sum(),
-            Self::Number { .. } => cell[0],
+            Self::Number { .. } | Self::Rest { .. } => cell[0],
         }
     }
 
@@ -108,7 +128,7 @@ impl Target {
                 }
                 a / rows_left as f64 + b / rows_right as f64 - c / rows as f64
             }
-            Self::Number { .. } => {
+            Self::Number { .. } | Self::Rest { .. } => {
                 let by = (i128::from(left[1]) * i128::from(rows) - i128::from(all[1]) * i128::from(rows_left)) as f64;
                 by / rows as f64 * (by / rows_left as f64 / rows_right as f64)
             }
@@ -117,9 +137,11 @@ impl Target {
 }
 
 /// The rows as the trees read them: the bins of the inputs, six in a DOUBLE, then what to predict and, for drawing rows, a hash.
-struct Binned {
-    reader: KeptRowsReader,
+pub struct Binned {
+    pub reader: KeptRowsReader,
     inputs: usize,
+    /// how many columns there are to predict: one for all trees, or one for each
+    targets: usize,
 }
 
 const IN_ONE: usize = 6;
@@ -127,8 +149,26 @@ const IN_ONE: usize = 6;
 impl Binned {
     /// Of rows whose first columns are the inputs, and the next what to predict, which `target` turns into what the trees do.
     fn new(rows: KeptRowsReader, bins: &[Bins], target: impl Fn(f64) -> f64 + Sync, draw: bool) -> Result<Self> {
+        let write = |values: &[f64], to: &mut [f64]| {
+            for (to, value) in to.iter_mut().zip(values) {
+                *to = target(*value);
+            }
+        };
+        Self::with(rows, bins, 1, 1, write, draw)
+    }
+
+    /// The same with `more` columns after the bins, of which the first `targets` are to be predicted, by one tree each. `write`
+    /// gets the last column of some rows and fills these columns, one after another.
+    pub fn with(
+        rows: KeptRowsReader,
+        bins: &[Bins],
+        targets: usize,
+        more: usize,
+        write: impl Fn(&[f64], &mut [f64]) + Sync,
+        draw: bool,
+    ) -> Result<Self> {
         let inputs = bins.len();
-        let columns = inputs.div_ceil(IN_ONE) + 1 + usize::from(draw);
+        let columns = inputs.div_ceil(IN_ONE) + more + usize::from(draw);
         let start = || (KeptRows::default(), Vec::new(), Vec::new());
         let parts = rows.read(start, |(kept, values, hashes), block| {
             values.clear();
@@ -141,30 +181,36 @@ impl Binned {
                 }
             }
             let at = inputs.div_ceil(IN_ONE) * block.rows;
-            for (to, value) in values[at..].iter_mut().zip(block.column(inputs)) {
-                *to = target(*value);
-            }
+            let (to, last) = values[at..].split_at_mut(more * block.rows);
+            write(block.column(inputs), to);
             if draw {
                 sample::hash(block, inputs + 1, 0, hashes);
-                for (to, hash) in values[at + block.rows..].iter_mut().zip(&*hashes) {
+                for (to, hash) in last.iter_mut().zip(&*hashes) {
                     *to = (hash >> 12) as f64;
                 }
             }
             kept.add(columns, values)
         })?;
         drop(rows);
-        let mut all = KeptRows::default();
-        for (mut part, ..) in parts {
-            all.append(&mut part)?;
-        }
         Ok(Self {
-            reader: all.into_reader()?,
+            reader: together(parts.into_iter().map(|(part, ..)| part))?,
             inputs,
+            targets,
         })
     }
 
+    /// The same with other rows, of the same columns.
+    pub fn with_rows(self, reader: KeptRowsReader) -> Self {
+        Self { reader, ..self }
+    }
+
+    /// The column of the first one to predict.
+    pub fn first(&self) -> usize {
+        self.inputs.div_ceil(IN_ONE)
+    }
+
     /// The bins of a block, input by input.
-    fn unpack(&self, block: RowsBlock<'_>, bins: &mut Vec<u8>) {
+    pub fn unpack(&self, block: RowsBlock<'_>, bins: &mut Vec<u8>) {
         bins.clear();
         for input in 0..self.inputs {
             let shift = 8 * (input % IN_ONE);
@@ -173,8 +219,13 @@ impl Binned {
         }
     }
 
-    fn target<'a>(&self, block: &RowsBlock<'a>) -> &'a [f64] {
-        block.column(self.inputs.div_ceil(IN_ONE))
+    /// Which of the columns to predict is that of `tree`.
+    fn target_of(&self, tree: usize) -> usize {
+        if self.targets == 1 { 0 } else { tree }
+    }
+
+    fn target<'a>(&self, block: &RowsBlock<'a>, target: usize) -> &'a [f64] {
+        block.column(self.first() + target)
     }
 
     /// How often `tree` has each row of a block.
@@ -185,9 +236,18 @@ impl Binned {
             return;
         }
         let of_tree = mix(settings.seed.wrapping_add(GOLDEN.wrapping_mul(tree as u64 + 1)));
-        let hashes = block.column(self.inputs.div_ceil(IN_ONE) + 1);
+        let hashes = block.column(self.first() + 1);
         times.extend(hashes.iter().map(|hash| draws(mix(*hash as u64 ^ of_tree))));
     }
+}
+
+/// The rows that the threads kept.
+pub fn together(parts: impl Iterator<Item = KeptRows>) -> Result<KeptRowsReader> {
+    let mut all = KeptRows::default();
+    for mut part in parts {
+        all.append(&mut part)?;
+    }
+    all.into_reader()
 }
 
 /// How often a row is drawn when as many are drawn as there are (the Poisson distribution with the mean 1), by a random number.
@@ -225,11 +285,11 @@ struct Branch {
 
 /// A tree while it grows. The first node is the root.
 #[derive(Default)]
-struct Growing {
+pub struct Growing {
     /// `None` for a leaf, or a node not looked at yet
     nodes: Vec<Option<Branch>>,
     /// what each node predicts
-    values: Vec<f64>,
+    pub values: Vec<f64>,
 }
 
 impl Growing {
@@ -237,6 +297,11 @@ impl Growing {
         self.nodes.push(None);
         self.values.resize(self.nodes.len() * values, 0.0);
         self.nodes.len() - 1
+    }
+
+    /// Whether it is more than a leaf.
+    pub fn has_split(&self) -> bool {
+        self.nodes[0].is_some()
     }
 
     fn bytes(&self) -> usize {
@@ -253,6 +318,12 @@ pub struct Tree {
     /// the node of the rows above the threshold, from 1 on; 0 for a leaf
     pub above: Vec<i32>,
     pub value: Vec<f64>,
+}
+
+impl Tree {
+    pub fn bytes(&self) -> usize {
+        self.input.capacity() * 2 * size_of::<(i32, f64)>()
+    }
 }
 
 /// A node still to be split, or to become a leaf.
@@ -276,6 +347,8 @@ struct Whole {
     low: i64,
     high: i64,
     sum: ExactSum,
+    /// for [`Target::Rest`]: how much the probabilities change with the score
+    slope: ExactSum,
 }
 
 impl Whole {
@@ -285,6 +358,7 @@ impl Whole {
             low: i64::MAX,
             high: i64::MIN,
             sum: ExactSum::default(),
+            slope: ExactSum::default(),
         }
     }
 
@@ -292,8 +366,14 @@ impl Whole {
         target.add(&mut self.cell, whole, i64::from(times));
         self.low = self.low.min(whole);
         self.high = self.high.max(whole);
-        if matches!(target, Target::Number { .. }) {
-            (0..times).for_each(|_| self.sum.add(value));
+        match target {
+            Target::Classes(_) => {}
+            Target::Number { .. } => (0..times).for_each(|_| self.sum.add(value)),
+            Target::Rest { .. } => {
+                self.sum.add(value);
+                // the probability times what is left to 1
+                self.slope.add(value.abs() * (1.0 - value.abs()));
+            }
         }
     }
 
@@ -304,6 +384,7 @@ impl Whole {
         self.low = self.low.min(other.low);
         self.high = self.high.max(other.high);
         self.sum.combine(&other.sum);
+        self.slope.combine(&other.slope);
     }
 
     fn write(&self, target: Target, values: &mut [f64]) {
@@ -315,6 +396,14 @@ impl Whole {
                 }
             }
             Target::Number { .. } => values[0] = self.sum.value() / rows,
+            Target::Rest { factor, .. } => {
+                let slope = self.slope.value();
+                values[0] = match slope > 1e-150 {
+                    true => factor * self.sum.value() / slope,
+                    // all rows are sure already
+                    false => 0.0,
+                };
+            }
         }
     }
 }
@@ -366,6 +455,40 @@ fn grow_with(
     few: u64,
     limit: usize,
 ) -> Result<Forest> {
+    let mut importance = vec![0.0; bins.len()];
+    let trees = grow_trees(rows, bins, target, settings, few, limit)?;
+    let trees = trees.iter().map(|tree| {
+        let (tree, gains) = finished(tree, target.values(), bins.len());
+        let sum: f64 = gains.iter().sum();
+        if sum > 0.0 {
+            for (share, gain) in importance.iter_mut().zip(gains) {
+                *share += gain / sum;
+            }
+        }
+        tree
+    });
+    let trees = trees.collect();
+    shares(&mut importance);
+    Ok(Forest { trees, importance })
+}
+
+/// Makes numbers add up to 1, if they are not all 0.
+pub fn shares(values: &mut [f64]) {
+    let sum: f64 = values.iter().sum();
+    if sum > 0.0 {
+        values.iter_mut().for_each(|value| *value /= sum);
+    }
+}
+
+/// Grows trees, bringing nodes of up to `few` rows to memory, in about `limit` bytes.
+pub fn grow_trees(
+    rows: &Binned,
+    bins: &[Bins],
+    target: Target,
+    settings: Settings,
+    few: u64,
+    limit: usize,
+) -> Result<Vec<Growing>> {
     let grower = Grower {
         rows,
         bins,
@@ -395,7 +518,9 @@ fn grow_with(
     let few = few.min((room / grower.bytes_of_row(1)) as u64).min((1 << 28) - 1);
     let mut small: Vec<Open> = Vec::new();
     loop {
-        let (less, large): (Vec<Open>, Vec<Open>) = open.into_iter().partition(|open| open.rows <= few);
+        // (for nodes that will be leaves a pass has little to do, less than bringing their rows to memory)
+        let leaves = small.is_empty() && open.iter().all(|open| open.depth >= settings.max_depth);
+        let (less, large): (Vec<Open>, Vec<Open>) = open.into_iter().partition(|open| !leaves && open.rows <= few);
         small.extend(less);
         if large.is_empty() {
             break;
@@ -412,17 +537,7 @@ fn grow_with(
         grower.finish(&mut trees, batch)?;
         count(&mut held, &trees)?;
     }
-
-    let mut importance = vec![0.0; bins.len()];
-    let trees: Vec<Tree> = trees
-        .into_iter()
-        .map(|tree| finished(&tree, target.values(), &mut importance))
-        .collect();
-    let sum: f64 = importance.iter().sum();
-    if sum > 0.0 {
-        importance.iter_mut().for_each(|share| *share /= sum);
-    }
-    Ok(Forest { trees, importance })
+    Ok(trees)
 }
 
 /// Counts what the trees take towards `memory_limit`.
@@ -433,10 +548,10 @@ fn count(held: &mut Held, trees: &[Growing]) -> Result<()> {
     })
 }
 
-/// The tree with its nodes in the order of a model. Adds the shares of its inputs to `importance`.
-fn finished(growing: &Growing, values: usize, importance: &mut [f64]) -> Tree {
+/// The tree with its nodes in the order of a model, and how much the splits by each input help.
+pub fn finished(growing: &Growing, values: usize, inputs: usize) -> (Tree, Vec<f64>) {
     let mut tree = Tree::default();
-    let mut gains = vec![0.0; importance.len()];
+    let mut gains = vec![0.0; inputs];
     // the nodes to come, and of which node each is the right side
     let mut next = vec![(0, None)];
     while let Some((node, parent)) = next.pop() {
@@ -460,13 +575,7 @@ fn finished(growing: &Growing, values: usize, importance: &mut [f64]) -> Tree {
             }
         }
     }
-    let sum: f64 = gains.iter().sum();
-    if sum > 0.0 {
-        for (share, gain) in importance.iter_mut().zip(gains) {
-            *share += gain / sum;
-        }
-    }
-    tree
+    (tree, gains)
 }
 
 /// Of a node in a pass: where its numbers are, and the inputs tried.
@@ -481,6 +590,9 @@ const NONE: u32 = u32::MAX;
 impl Grower<'_> {
     /// The inputs to try next for a node, in order.
     fn inputs_of(&self, open: &Open) -> Vec<u32> {
+        if open.depth >= self.settings.max_depth {
+            return Vec::new();
+        }
         let tried = self.settings.tried;
         if tried >= self.varying.len() {
             return match open.tried {
@@ -614,8 +726,8 @@ impl Grower<'_> {
         let growing: &[Growing] = trees;
         let parts = self.rows.reader.read(start, |own, block| {
             self.rows.unpack(block, &mut own.bins);
-            let values = self.rows.target(&block);
             for (tree, places) in places.iter().enumerate().filter(|(_, places)| !places.is_empty()) {
+                let values = self.rows.target(&block, self.rows.target_of(tree));
                 self.rows.times(&block, tree, &self.settings, &mut own.times);
                 for (row, &times) in own.times.iter().enumerate().filter(|(_, times)| **times > 0) {
                     let place = places[find(&growing[tree], &own.bins, block.rows, row)];
@@ -707,7 +819,7 @@ impl Grower<'_> {
 
     /// The bytes that a row takes in memory in `nodes` nodes at once. Twice, as the threads' parts are put together.
     fn bytes_of_row(&self, nodes: usize) -> usize {
-        2 * (self.rows.inputs + 2 * size_of::<f64>() + nodes * size_of::<u32>())
+        2 * (self.rows.inputs + 2 * self.rows.targets * size_of::<f64>() + nodes * size_of::<u32>())
     }
 
     /// How many of the nodes `open` can be in memory together, at least one.
@@ -744,7 +856,7 @@ impl Grower<'_> {
             at: Vec<u32>,
         }
         let start = || Own {
-            memory: InMemory::new(self.rows.inputs),
+            memory: InMemory::new(self.rows.inputs, self.rows.targets),
             rows: vec![Vec::new(); open.len()],
             bins: Vec::new(),
             times: Vec::new(),
@@ -754,7 +866,7 @@ impl Grower<'_> {
             self.rows.unpack(block, &mut own.bins);
             own.at.clear();
             own.at.resize(block.rows, NONE);
-            let mut next = own.memory.values.len() as u32;
+            let mut next = own.memory.rows() as u32;
             for (tree, places) in places.iter().enumerate().filter(|(_, places)| !places.is_empty()) {
                 self.rows.times(&block, tree, &self.settings, &mut own.times);
                 for (row, &times) in own.times.iter().enumerate().filter(|(_, times)| **times > 0) {
@@ -775,13 +887,13 @@ impl Grower<'_> {
                 .filter(|(at, _)| *at != NONE)
                 .collect();
             found.sort_unstable();
-            own.memory.add(self, &own.bins, self.rows.target(&block), &found);
+            own.memory.add(self, &own.bins, &block, &found);
             Ok(())
         })?;
-        let mut memory = InMemory::new(self.rows.inputs);
+        let mut memory = InMemory::new(self.rows.inputs, self.rows.targets);
         let mut rows: Vec<Vec<u32>> = vec![Vec::new(); open.len()];
         for part in parts {
-            let from = memory.values.len() as u32;
+            let from = memory.rows() as u32;
             memory.append(part.memory);
             for (rows, part) in rows.iter_mut().zip(part.rows) {
                 rows.extend(part.into_iter().map(|row| row + from));
@@ -835,9 +947,10 @@ impl Grower<'_> {
     ) -> Result<()> {
         interrupt::check()?;
         let mut whole = Whole::new(self.target);
+        let targets = &memory.targets[self.rows.target_of(open.tree)];
         for &row in rows.iter() {
             let (row, times) = parts_of(row);
-            whole.add(self.target, memory.values[row], memory.wholes[row], times);
+            whole.add(self.target, targets.values[row], targets.wholes[row], times);
         }
         let values = self.target.values();
         whole.write(self.target, &mut tree.values[open.node * values..][..values]);
@@ -853,7 +966,15 @@ impl Grower<'_> {
             }
             tried += inputs.len();
             for input in inputs {
-                self.look_in_memory(memory, rows, input, &whole, buffers, &mut best);
+                self.look_in_memory(
+                    &memory.bins[input as usize],
+                    &targets.wholes,
+                    rows,
+                    input,
+                    &whole,
+                    buffers,
+                    &mut best,
+                );
             }
         }
         let Some(split) = best else { return Ok(()) };
@@ -883,9 +1004,11 @@ impl Grower<'_> {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn look_in_memory(
         &self,
-        memory: &InMemory,
+        bins: &[u8],
+        wholes: &[i64],
         rows: &[u32],
         input: u32,
         whole: &Whole,
@@ -893,7 +1016,6 @@ impl Grower<'_> {
         best: &mut Option<Split>,
     ) {
         let width = self.target.width();
-        let bins = &memory.bins[input as usize];
         let Buffers { cells, left } = buffers;
         cells.resize(MAX_BINS * width, 0);
         // which bins have rows: only those are looked at and cleared, as most nodes have few rows
@@ -903,7 +1025,7 @@ impl Grower<'_> {
             let bin = usize::from(bins[row]);
             present[bin / 64] |= 1 << (bin % 64);
             let cell = &mut cells[bin * width..][..width];
-            self.target.add(cell, memory.wholes[row], i64::from(times));
+            self.target.add(cell, wholes[row], i64::from(times));
         }
         self.look(input, cells, ones(present), whole, left, best);
         for bin in ones(present) {
@@ -927,7 +1049,7 @@ fn ones(words: [u64; 4]) -> impl Iterator<Item = usize> {
 
 /// The node of `tree` that a row of a block comes to, whose bins are input by input.
 #[inline]
-fn find(tree: &Growing, bins: &[u8], rows: usize, row: usize) -> usize {
+pub fn find(tree: &Growing, bins: &[u8], rows: usize, row: usize) -> usize {
     let mut node = 0;
     while let Some(branch) = &tree.nodes[node] {
         let bin = bins[branch.input as usize * rows + row];
@@ -955,38 +1077,52 @@ struct Buffers {
 struct InMemory {
     /// for each input
     bins: Vec<Vec<u8>>,
-    /// what to predict, as it is and as a whole number
+    /// for each column to predict
+    targets: Vec<Predicted>,
+}
+
+/// What to predict, as it is and as a whole number.
+#[derive(Clone, Default)]
+struct Predicted {
     values: Vec<f64>,
     wholes: Vec<i64>,
 }
 
 impl InMemory {
-    fn new(inputs: usize) -> Self {
+    fn new(inputs: usize, targets: usize) -> Self {
         Self {
             bins: vec![Vec::new(); inputs],
-            values: Vec::new(),
-            wholes: Vec::new(),
+            targets: vec![Predicted::default(); targets],
         }
     }
 
+    fn rows(&self) -> usize {
+        self.targets[0].values.len()
+    }
+
     /// Adds rows of a block, by the second numbers of `found`.
-    fn add(&mut self, grower: &Grower<'_>, bins: &[u8], values: &[f64], found: &[(u32, u32)]) {
-        let of = |input: usize| -> Range<usize> { input * values.len()..(input + 1) * values.len() };
+    fn add(&mut self, grower: &Grower<'_>, bins: &[u8], block: &RowsBlock<'_>, found: &[(u32, u32)]) {
+        let of = |input: usize| -> Range<usize> { input * block.rows..(input + 1) * block.rows };
         for (input, to) in self.bins.iter_mut().enumerate() {
             let column = &bins[of(input)];
             to.extend(found.iter().map(|(_, row)| column[*row as usize]));
         }
-        self.values.extend(found.iter().map(|(_, row)| values[*row as usize]));
-        self.wholes
-            .extend(found.iter().map(|(_, row)| grower.target.whole(values[*row as usize])));
+        for (target, to) in self.targets.iter_mut().enumerate() {
+            let values = grower.rows.target(block, target);
+            to.values.extend(found.iter().map(|(_, row)| values[*row as usize]));
+            to.wholes
+                .extend(found.iter().map(|(_, row)| grower.target.whole(values[*row as usize])));
+        }
     }
 
     fn append(&mut self, other: Self) {
         for (to, other) in self.bins.iter_mut().zip(other.bins) {
             to.extend_from_slice(&other);
         }
-        self.values.extend_from_slice(&other.values);
-        self.wholes.extend_from_slice(&other.wholes);
+        for (to, other) in self.targets.iter_mut().zip(other.targets) {
+            to.values.extend_from_slice(&other.values);
+            to.wholes.extend_from_slice(&other.wholes);
+        }
     }
 }
 

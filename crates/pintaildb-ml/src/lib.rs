@@ -11,6 +11,7 @@
 //!   `naive_bayes_proba` to use it,
 //! - `decision_tree(label, x)` and `random_forest(label, x)`, aggregates that give one or many trees, their forms with
 //!   `_regression` for numbers, and `_predict` and `_proba` to use them,
+//! - `gradient_boosting(label, x)`, an aggregate that gives trees that each correct those before, with the same forms,
 //! - `kmeans(x, k)`, an aggregate that puts the rows into k groups, and `kmeans_predict(model, x)`,
 //! - `pca(x, k)`, an aggregate that gives the directions in which the rows vary most, and `pca_transform(model, x)`,
 //! - `fit_scaler(x)` and `scale(scaler, x)`, which bring inputs to the same size,
@@ -25,6 +26,7 @@
 
 mod bayes;
 mod bins;
+mod boosting;
 mod columns;
 mod eigen;
 mod forest;
