@@ -1653,7 +1653,7 @@ SELECT upper('Grüße, world');
 ```
 
 ```text
-GRÜSSE, WORLD
+GRÜẞE, WORLD
 ```
 
 ## url_decode
