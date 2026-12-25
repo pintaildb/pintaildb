@@ -10,7 +10,7 @@ use super::aggregates::{AggregateFunction, AggregateFunctionSet};
 use super::cast_rules::implicit_cast;
 use super::holistic::check_quantile_parameter;
 use super::nested::bind_struct_pack;
-use super::{ScalarFunction, ScalarFunctionSet};
+use super::{BuiltinFunctions, ScalarFunction, ScalarFunctionSet};
 use crate::execution::expression_executor::evaluate_scalar;
 use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind};
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
@@ -311,6 +311,41 @@ thread_local! {
     static TRY_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Whether a PREPARE is being bound, which does not run, so no expression state is initialized.
     static PREPARING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a definition that a database file holds is being bound, or a function that was bound before.
+    static BOUND_BEFORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Binds `f` as what was bound before: the CHECKs, defaults, generated columns, index keys and `EXPORT_STATE` values of
+/// a database file, and the aggregate of a list as it runs. `bit_and` and its kin then take every type, as they did up
+/// to 0.2.x, so that a file that uses them over another type still opens and its tables can still be written.
+pub fn as_bound_before<T>(f: impl FnOnce() -> T) -> T {
+    /// Sets the flag back, also when `f` panics: the thread may go on to bind other statements.
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BOUND_BEFORE.with(|bound| bound.set(self.0));
+        }
+    }
+    let _reset = Reset(BOUND_BEFORE.with(|bound| bound.replace(true)));
+    f()
+}
+
+/// The `bit_and`, `bit_or` or `bit_xor` of any type, for what was bound before ([`as_bound_before`]).
+fn bits_of_any_type(set: &AggregateFunctionSet, arguments: &[LogicalType]) -> Option<Arc<AggregateFunction>> {
+    let bits = matches!(set.name.as_str(), "bit_and" | "bit_or" | "bit_xor");
+    if !bits || arguments.len() != 1 || !BOUND_BEFORE.with(std::cell::Cell::get) {
+        return None;
+    }
+    let any = LogicalType::new(LogicalTypeId::Any);
+    Some(Arc::new(AggregateFunction {
+        name: set.name.clone(),
+        arguments: vec![any.clone()],
+        return_type: any,
+        kind: set.functions[0].kind,
+        export: None,
+        user: None,
+        proven_no_overflow: false,
+    }))
 }
 
 /// Binds `f` as the statement of a PREPARE: the errors that C++ raises when an expression's state is
@@ -672,7 +707,17 @@ pub fn bind_aggregate_function_unpacked(
         children = histogram_bin_arguments(&set.name, children)?;
     }
     let arguments: Vec<LogicalType> = children.iter().map(expression_return_type).collect();
-    let function: Arc<AggregateFunction> = select_overload(&set.name, &set.functions, |f| &f.arguments, &arguments)?;
+    let function: Arc<AggregateFunction> = select_overload(&set.name, &set.functions, |f| &f.arguments, &arguments)
+        .or_else(|error| bits_of_any_type(set, &arguments).ok_or(error))?;
+    // `SumNoOverflowBind`: an integer that only the DECIMAL overload is wide enough for (UBIGINT, HUGEINT, UHUGEINT)
+    // is summed as `sum` does
+    if set.name == "sum_no_overflow"
+        && function.kind == AggregateKind::SumDecimal
+        && arguments[0].id() != LogicalTypeId::Decimal
+    {
+        let sum = BuiltinFunctions::get().aggregate("sum").expect("a built-in aggregate");
+        return bind_aggregate_function_unpacked(sum, children, filter, distinct);
+    }
     let children: Vec<BoundExpr> = children
         .into_iter()
         .zip(&function.arguments)
@@ -707,7 +752,6 @@ pub fn bind_aggregate_function_unpacked(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::function::BuiltinFunctions;
 
     #[test]
     fn picks_the_cheapest_overload() {
@@ -725,5 +769,123 @@ mod tests {
             "Binder Error: No function matches the given name and argument types '+(VARCHAR, INTEGER)'. You might \
              need to add explicit type casts."
         );
+    }
+
+    /// The aggregate `name` over a value of `ty`: the function it is bound to, the type it casts to and its result.
+    fn bound(name: &str, ty: &LogicalType) -> std::result::Result<(String, LogicalType, LogicalType), String> {
+        let set = BuiltinFunctions::get().aggregate(name).unwrap();
+        let argument = BoundExpr::new(BoundExprKind::Reference(0), ty.clone());
+        bind_aggregate_function(set, vec![argument], None, false)
+            .map(|bound| {
+                (
+                    bound.function.name.clone(),
+                    bound.children[0].return_type.clone(),
+                    bound.return_type,
+                )
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    fn no_match(name: &str, ty: &LogicalType) -> String {
+        format!(
+            "Binder Error: No function matches the given name and argument types '{name}({ty})'. You might need to add \
+             explicit type casts."
+        )
+    }
+
+    /// The types that are not integers.
+    fn other_types() -> Vec<LogicalType> {
+        use LogicalTypeId::*;
+        let mut types: Vec<LogicalType> = [
+            Boolean,
+            Bignum,
+            Float,
+            Double,
+            Date,
+            Time,
+            TimeTz,
+            TimeNs,
+            Timestamp,
+            TimestampSec,
+            TimestampMs,
+            TimestampNs,
+            TimestampTz,
+            Interval,
+            Uuid,
+            Varchar,
+            Blob,
+        ]
+        .map(LogicalType::new)
+        .to_vec();
+        types.push(LogicalType::VARCHAR.with_alias("JSON"));
+        types.push(LogicalType::list(LogicalType::INTEGER));
+        types.push(LogicalType::struct_type(vec![("a".into(), LogicalType::INTEGER)]));
+        types.push(LogicalType::map(LogicalType::INTEGER, LogicalType::INTEGER));
+        types
+    }
+
+    #[test]
+    fn bit_aggregates_take_integers_and_bits() {
+        use LogicalTypeId::*;
+        for name in ["bit_and", "bit_or", "bit_xor"] {
+            for id in [
+                TinyInt, SmallInt, Integer, BigInt, HugeInt, UTinyInt, USmallInt, UInteger, UBigInt, UHugeInt, Bit,
+            ] {
+                let ty = LogicalType::new(id);
+                assert_eq!(bound(name, &ty), Ok((name.to_string(), ty.clone(), ty)));
+            }
+            // these have no bits of their own, and take the widest of the usual integers
+            for ty in [LogicalType::SQLNULL, LogicalType::new(Variant)] {
+                let bigint = LogicalType::BIGINT;
+                assert_eq!(bound(name, &ty), Ok((name.to_string(), bigint.clone(), bigint)));
+            }
+            let decimals = [(2, 1), (9, 1), (18, 3), (38, 0)].map(|(width, scale)| LogicalType::decimal(width, scale));
+            for ty in other_types().iter().chain(&decimals) {
+                assert_eq!(bound(name, ty), Err(no_match(name, ty)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_panic_ends_what_was_bound_before() {
+        let date = LogicalType::DATE;
+        let any = Ok(("bit_or".to_string(), date.clone(), date.clone()));
+        assert_eq!(as_bound_before(|| bound("bit_or", &date)), any);
+        assert_eq!(bound("bit_or", &date), Err(no_match("bit_or", &date)));
+        // one inside of another leaves the outer one on
+        as_bound_before(|| {
+            as_bound_before(|| ());
+            assert_eq!(bound("bit_or", &date), any);
+        });
+        std::panic::catch_unwind(|| as_bound_before(|| panic!("while binding"))).unwrap_err();
+        assert_eq!(bound("bit_or", &date), Err(no_match("bit_or", &date)));
+    }
+
+    #[test]
+    fn sum_no_overflow_of_wide_integers_is_a_sum() {
+        use LogicalTypeId::*;
+        let name = "sum_no_overflow";
+        let result =
+            |function: &str, argument: LogicalType, sum: LogicalType| Ok((function.to_string(), argument, sum));
+        let expected = result(name, LogicalType::INTEGER, LogicalType::HUGEINT);
+        assert_eq!(bound(name, &LogicalType::INTEGER), expected);
+        // (of the two, BIGINT is the cheaper to cast to)
+        for id in [TinyInt, SmallInt, UTinyInt, USmallInt, UInteger, BigInt] {
+            let expected = result(name, LogicalType::BIGINT, LogicalType::HUGEINT);
+            assert_eq!(bound(name, &LogicalType::new(id)), expected, "{id:?}");
+        }
+        for id in [UBigInt, HugeInt] {
+            let expected = result("sum", LogicalType::HUGEINT, LogicalType::HUGEINT);
+            assert_eq!(bound(name, &LogicalType::new(id)), expected, "{id:?}");
+        }
+        let expected = result("sum", LogicalType::DOUBLE, LogicalType::DOUBLE);
+        assert_eq!(bound(name, &LogicalType::UHUGEINT), expected);
+        let expected = result(name, LogicalType::decimal(9, 2), LogicalType::decimal(38, 2));
+        assert_eq!(bound(name, &LogicalType::decimal(9, 2)), expected);
+        for ty in &other_types() {
+            assert_eq!(bound(name, ty), Err(no_match(name, ty)));
+        }
+        let bit = LogicalType::new(Bit);
+        assert_eq!(bound(name, &bit), Err(no_match(name, &bit)));
     }
 }

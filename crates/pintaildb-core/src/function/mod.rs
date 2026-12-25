@@ -15,6 +15,7 @@ pub mod combine_types;
 pub(crate) mod dates;
 pub mod description;
 pub use dates::date_part_call_of;
+pub use exact_sum::ExactSum;
 pub(crate) mod exact_sum;
 pub mod extras;
 pub mod generic;

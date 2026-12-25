@@ -256,7 +256,8 @@ impl Binder<'_> {
                     .map(|c| c.generated.as_deref().map(|e| qualify(e, table)))
                     .collect(),
             });
-            let mut bound = binder.bind_expression(&qualify(expr, table))?;
+            let ty = types[index].clone().unwrap_or(LogicalType::SQLNULL);
+            let mut bound = self.or_unresolved(binder.bind_expression(&qualify(expr, table)), expr, &ty)?;
             if types[index].is_none() {
                 types[index] = Some(normalize_type(&expression_return_type(&bound)));
             }

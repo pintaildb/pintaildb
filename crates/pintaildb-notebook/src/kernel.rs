@@ -1239,7 +1239,9 @@ mod tests {
         let (db, kernel) = kernel(Limits::default());
         std::thread::scope(|scope| {
             let running = scope.spawn(|| kernel.run_as(LONG, 10, Some("a")));
-            while lock(&kernel.turns).current.is_none() {
+            // its number comes after it looked whether it was stopped: a restart before that ends it at once, and the
+            // mark that keeps the rest of the run from going on is gone with it
+            while lock(&kernel.results).latest == 0 {
                 std::thread::yield_now();
             }
             let waiting = scope.spawn(|| kernel.run_as("SELECT 1::BIGINT", 10, Some("b")));

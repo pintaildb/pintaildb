@@ -2564,9 +2564,18 @@ dependencies = [
  "pintaildb-httpfs",
  "pintaildb-iceberg",
  "pintaildb-inet",
+ "pintaildb-ml",
  "pintaildb-parser",
  "pintaildb-tpcds",
  "pintaildb-tpch",
+]
+
+[[package]]
+name = "pintaildb-ml"
+version = "0.2.1"
+dependencies = [
+ "pintaildb-common",
+ "pintaildb-core",
 ]
 
 [[package]]
