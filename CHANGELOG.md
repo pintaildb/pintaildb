@@ -214,6 +214,8 @@
 
 ### Performance
 
+- `approx_quantile` without GROUP BY uses all threads, and so do sums and other aggregates in the same SELECT. The result stays
+  that of one thread ([#155](https://github.com/pintaildb/pintaildb/pull/155)).
 - `first`, `last`, `any_value`, `arg_min` and `arg_max` without GROUP BY use all threads, and so do sums and other aggregates in
   the same SELECT. The result stays that of one thread
   ([#131](https://github.com/pintaildb/pintaildb/pull/131)).
