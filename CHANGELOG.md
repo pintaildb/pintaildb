@@ -156,7 +156,11 @@
 - An aggregate over a field of a STRUCT, UNION or MAP column of the outer query gave wrong results in a subquery: `SELECT (SELECT
   sum(m.a)) FROM t` gave one row for each row of `t`, not the sum, and an error with GROUP BY. The same happened when only its
   FILTER or ORDER BY names a column of the outer query, as in `(SELECT count(*) FILTER (WHERE x > 2))`. `sum(x) FILTER (WHERE q > 1)`
-  with `x` of the outer query and `q` of the subquery was an error
+  with `x` of the outer query and `q` of the subquery was an error.
+  Such a query is an aggregate query now, so some that ran before are errors, as in DuckDB: with another column beside it that is not
+  in GROUP BY, as in `SELECT x, (SELECT sum(m.a)) FROM t`, and in WHERE, JOIN ON, GROUP BY, UPDATE SET, another aggregate, or a
+  LATERAL join over its left side alone. `SELECT x, m.a FROM t` gives the rows from before. A database file with such a view, macro
+  or trigger opens, but using it is an error, and `IMPORT DATABASE` and `COPY FROM DATABASE` stop at such a view or macro
   ([#151](https://github.com/pintaildb/pintaildb/pull/151)).
 - A query in parentheses with its own WITH clause uses its own tables, not those of the same name outside it
   ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
