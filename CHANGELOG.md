@@ -40,7 +40,7 @@
   `second.name`, or add the database to `search_path`, whose attached databases are now all searched. A table macro of an
   attached database that reads a table `t` without its database now reads that of the current database if there is one:
   create the macro again with `second.t`
-  ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
 
 ### New features
 
@@ -64,7 +64,7 @@
 - Statements that name an attached database could read or change a table of the same name in another database, or a temporary
   one, since 0.1.0. With a temporary table `t`, `INSERT INTO second.t` and `DELETE FROM second.t` changed the temporary table,
   and views and subqueries beside a table of `second` read `second.t` instead of the `t` they name
-  ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
 - A crash or power cut during a checkpoint could leave a database file that did not open, with "Corrupt database file", if the
   checkpoint before it, in the same session, had made the file smaller, for example after a large table was dropped. Such a
   file now opens with all that was committed, also one that version 0.2.1 or 0.2.2 left
