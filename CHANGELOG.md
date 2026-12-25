@@ -165,6 +165,8 @@
 - `lead` and `lag` with ORDER BY and IGNORE NULLS inside the function give the right row, and a window with
   `RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING` ordered by its own PARTITION BY column no longer ends in an error
   ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
+- `list_bit_and`, `list_bit_or` and `list_bit_xor` over DECIMAL no longer give a wrong number: `list_bit_and([6.0])` was 60.0
+  ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
 
 ### Performance
 
@@ -245,6 +247,9 @@
 - ARRAY columns of numbers are read faster from a database file, above all when a filter keeps few rows: with 1 in 1000 rows of
   arrays of ten numbers, a query takes 0.2 to 0.3 of the time. Threads now share the work on a large row group, and less memory is
   needed ([#119](https://github.com/pintaildb/pintaildb/pull/119)).
+- `list_sum`, `list_max` and the other aggregates of lists, `list_contains` and `list_position` are much faster: over lists and
+  arrays of ten numbers, queries that spend most of their time on them take about a tenth of the time on one thread, and
+  less than a third on 8 ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
 
 ## 0.2.3
 
