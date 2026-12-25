@@ -21,6 +21,7 @@ use crate::planner::expression::{BoundExpr, BoundExprKind};
 use parking_lot::Mutex;
 use pintaildb_common::hash::{combine_hash, hash_vector};
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
+use pintaildb_common::string_util;
 use pintaildb_common::types::{Interval, ListEntry, LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, SelectionVector, UnifiedFormat, Vector, VectorType};
@@ -291,6 +292,19 @@ fn value_length(args: &DataChunk, result: &mut Vector) -> Result<()> {
             } else {
                 result.set_null(row, true);
             }
+        }
+        return Ok(());
+    }
+    if let [arrays] = args.columns()
+        && let Some(size) = arrays.logical_type().array_size()
+        && result.physical_type() == PhysicalType::Int64
+    {
+        // the length is the type's, for each row that is not NULL
+        result.prepare_flat(count.max(1));
+        result.data_mut::<i64>()[..count].fill(size.into());
+        let arrays = arrays.to_unified(count);
+        if !arrays.validity.all_valid() {
+            result.validity_mut().set_range(0, count, |row| arrays.is_valid(row));
         }
         return Ok(());
     }
@@ -1331,14 +1345,15 @@ pub fn bind_generic_function(name: &str, children: Vec<BoundExpr>) -> Result<Bou
             ))
         }
         "len" | "array_length" | "length" | "char_length" | "character_length" => {
-            let child = as_list(single(&children)?);
+            // an ARRAY is not read as a LIST: its length is in its type
+            let child = single(&children)?;
             let id = child.return_type.id();
             if id == LogicalTypeId::Bit && lower == "length" {
                 return Ok(bound_function(&lower, vec![child], LogicalType::BIGINT, bit_length));
             }
             if !matches!(
                 id,
-                LogicalTypeId::List | LogicalTypeId::Varchar | LogicalTypeId::SqlNull
+                LogicalTypeId::List | LogicalTypeId::Array | LogicalTypeId::Varchar | LogicalTypeId::SqlNull
             ) {
                 return Err(no_match(&lower, &children));
             }
@@ -1742,11 +1757,15 @@ fn cardinality(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 fn upper(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| Ok(Value::varchar(text_of(&row[0]).to_uppercase())))
+    strict_rows(args, result, |row| {
+        Ok(Value::varchar(string_util::upper(&text_of(&row[0]))))
+    })
 }
 
 fn lower(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| Ok(Value::varchar(text_of(&row[0]).to_lowercase())))
+    strict_rows(args, result, |row| {
+        Ok(Value::varchar(string_util::lower(&text_of(&row[0]))))
+    })
 }
 
 /// The bytes of a string, where `length` counts its characters.
@@ -2035,7 +2054,7 @@ fn like_rows(args: &DataChunk, result: &mut Vector, ignore_case: bool, negated: 
         let pattern = patterns.str_at(row);
         if compiled.as_ref().is_none_or(|(bytes, _)| bytes != pattern) {
             let folded = if ignore_case {
-                String::from_utf8_lossy(pattern).to_lowercase().into_bytes()
+                string_util::lower(&String::from_utf8_lossy(pattern)).into_bytes()
             } else {
                 pattern.to_vec()
             };
@@ -2044,7 +2063,7 @@ fn like_rows(args: &DataChunk, result: &mut Vector, ignore_case: bool, negated: 
         let (_, like) = compiled.as_ref().expect("just compiled");
         let text = texts.str_at(row);
         let matched = if ignore_case {
-            like.matches(String::from_utf8_lossy(text).to_lowercase().as_bytes())
+            like.matches(string_util::lower(&String::from_utf8_lossy(text)).as_bytes())
         } else {
             like.matches(text)
         };

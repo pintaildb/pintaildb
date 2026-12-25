@@ -1644,7 +1644,7 @@ SELECT [unicode('€'), unicode('A'), unicode('')];
 upper(string VARCHAR) → VARCHAR
 ```
 
-Returns `string` with every letter changed to its upper-case form. Some characters expand, e.g. `ß` becomes `SS`.
+Returns `string` with every letter changed to its upper-case form. Each character gives one character, e.g. `ß` becomes `ẞ`.
 
 Also: `ucase`.
 
@@ -1653,7 +1653,7 @@ SELECT upper('Grüße, world');
 ```
 
 ```text
-GRÜSSE, WORLD
+GRÜẞE, WORLD
 ```
 
 ## url_decode

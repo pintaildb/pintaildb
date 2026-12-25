@@ -554,8 +554,8 @@ struct ClaimState {
     jobs: Vec<Arc<crate::storage::writer::EncodingJob>>,
 }
 
-/// Where the [`AheadWriter`] of a database is, which its schemas and tables share; empty in memory and in the copies
-/// of a transaction.
+/// Where the [`AheadWriter`] of a database is, which its schemas and tables share, and the copies that a transaction has
+/// of these tables; empty in memory and for the tables that a transaction makes.
 pub type AheadSlot = Arc<RwLock<Option<Arc<dyn AheadWriter>>>>;
 
 /// A row of `pragma_storage_info`.
@@ -1800,10 +1800,91 @@ impl TableCatalogEntry {
         Ok(())
     }
 
-    /// Where the rows start, of `total`, that the log doesn't have: by their ids, as some that it has may be gone.
+    /// Where the rows start, of `total`, that the log doesn't have: by their ids, as some that it has may be gone. In a
+    /// transaction, where those start that only it has.
     fn first_not_logged(&self, total: usize) -> usize {
+        if self.origin.is_some() {
+            return self.row_ids(total).first_from(MAX_ROW_ID);
+        }
         let next = self.log.lock().logged.next();
         self.row_ids(total).first_from(next)
+    }
+
+    /// Before a transaction commits: what is left in memory of the rows it added goes to blocks too, if these are at
+    /// least a row group (`LocalStorage::Flush`), as do the blocks still open, and row groups of them that it changed
+    /// after they were written. Nobody else has anything of it yet, so that an error here is one of the commit, with
+    /// nothing done.
+    pub(crate) fn write_rest_ahead(&self) -> Result<()> {
+        let slot = self.ahead.read().clone();
+        let Some(writer) = slot.and_then(|slot| slot.read().clone()) else {
+            return Ok(());
+        };
+        if self.origin.is_none() || !self.appends_after_source() {
+            return Ok(());
+        }
+        let total = self.row_count();
+        let local = self.first_not_logged(total);
+        let ids = self.row_ids(total);
+        let mut current = self.source.write();
+        let mut storage = self.storage.write();
+        let in_blocks = current
+            .as_ref()
+            .is_some_and(crate::storage::appended::has_uncommitted_groups);
+        if !in_blocks && total - local < self.row_group_size() {
+            return Ok(());
+        }
+        // (their ids are given at the commit)
+        let mut write = |rows: &ColumnDataCollection| writer.write(self, rows, 0, MAX_ROW_ID, false);
+        let group_rows = self.row_group_size();
+        let source = crate::storage::appended::rewrite_changed_groups(
+            current.as_ref(),
+            &storage,
+            &ids,
+            local,
+            group_rows,
+            &mut write,
+        )?;
+        writer.write(self, &ColumnDataCollection::new(self.types()), 0, MAX_ROW_ID, true)?;
+        *storage = ColumnDataCollection::new(self.types());
+        *current = Some(Arc::new(source));
+        Ok(())
+    }
+
+    /// Row groups that a transaction wrote to blocks come after the rows of the table, at its commit.
+    pub(crate) fn append_written(&self, groups: &[Arc<crate::storage::writer::WrittenGroup>]) {
+        use crate::storage::appended::{AppendedPart, AppendedTable};
+        let first_new = self.row_count();
+        let mut ids = (*self.row_ids(first_new)).clone();
+        drop(self.write_loaded_storage());
+        {
+            let mut current = self.source.write();
+            let mut storage = self.storage.write();
+            let mut parts = current.as_ref().map(AppendedTable::parts_of).unwrap_or_default();
+            if !storage.is_empty() {
+                let rows = std::mem::replace(&mut *storage, ColumnDataCollection::new(self.types()));
+                parts.push(AppendedPart::Memory(Arc::new(rows)));
+            }
+            for group in groups {
+                parts.push(AppendedPart::Written(Arc::new(group.numbered_from(ids.next()))));
+                ids.fill(ids.len() + group.rows);
+            }
+            let source = AppendedTable::new(parts, ids, self.types(), self.row_group_size());
+            self.set_row_ids(source.row_ids());
+            *current = Some(Arc::new(source));
+        }
+        self.rows_appended(first_new);
+    }
+
+    /// The rows that only its transaction has are in memory, also those of row groups it wrote to blocks.
+    pub(crate) fn uncommitted_in_memory(&self) -> Result<()> {
+        let mut current = self.source.write();
+        if let Some(source) = current.as_ref()
+            && crate::storage::appended::has_uncommitted_groups(source)
+        {
+            let source = crate::storage::appended::uncommitted_in_memory(source)?;
+            *current = Some(source);
+        }
+        Ok(())
     }
 
     /// [`Self::write_full_row_groups`] of `count` row groups, for threads that append at once: the rows are claimed,
@@ -2185,16 +2266,19 @@ impl TableCatalogEntry {
 
     /// The blocks still open, that row groups were written to ahead of a checkpoint, go: their rows do too.
     fn drop_open_blocks(&self) {
-        use crate::storage::appended::{AppendedPart, AppendedTable};
-        let source = self.source.read().clone();
-        let buffer = source.and_then(|source| {
-            AppendedTable::parts_of(&source).iter().find_map(|part| match part {
-                AppendedPart::Written(group) => Some(group.buffer()),
-                _ => None,
-            })
+        self.append_blocks.lock().clear();
+    }
+
+    /// [`Self::drop_open_blocks`] where only the first `rows` rows stay: not where earlier statements of a transaction
+    /// have row groups in them.
+    fn drop_open_blocks_after(&self, source: &Arc<dyn TableSource>, rows: usize) {
+        let mut end = 0;
+        let in_use = crate::storage::appended::AppendedTable::parts_of(source).iter().any(|part| {
+            end += part.rows();
+            matches!(part, crate::storage::appended::AppendedPart::Written(group) if end <= rows && !group.is_in_file())
         });
-        if let Some(buffer) = buffer {
-            self.append_blocks.lock().clear(&buffer);
+        if !in_use {
+            self.drop_open_blocks();
         }
     }
 
@@ -2232,7 +2316,7 @@ impl TableCatalogEntry {
                     end += part_rows;
                     kept.push(part);
                 }
-                self.drop_open_blocks();
+                self.drop_open_blocks_after(&source, rows);
                 let mut ids = (*self.row_ids(self.row_count())).clone();
                 ids.truncate(rows);
                 let source: Arc<dyn TableSource> = match kept.as_slice() {
@@ -2242,7 +2326,7 @@ impl TableCatalogEntry {
                 *self.source.write() = Some(source);
                 *self.storage.write() = ColumnDataCollection::new(self.types());
             } else {
-                self.drop_open_blocks();
+                self.drop_open_blocks_after(&source, rows);
                 self.storage.write().truncate(rows - in_source);
             }
             Arc::make_mut(&mut self.row_ids.lock()).truncate(rows);
@@ -2860,6 +2944,8 @@ impl SchemaCatalogEntry {
 
     /// `AlterEntry`: `table` takes the place of the entry called `old_name`.
     pub fn replace_table(&self, old_name: &str, table: Arc<TableCatalogEntry>) {
+        // (an ALTER makes it anew, and large inserts into it go to blocks as before)
+        table.set_ahead(self);
         let mut tables = self.tables.write();
         tables.remove(&key(old_name));
         Self::register_foreign_keys(&tables, &table);
@@ -4125,7 +4211,7 @@ impl Catalog {
 
     /// `Catalog::CreateMissingEntryException`: suggests the most similar table, and one in a schema
     /// off the search path, qualified, when that one is much closer.
-    fn missing_table(&self, schema: Option<&str>, search_first: Option<&str>, name: &str) -> Error {
+    pub(crate) fn missing_table(&self, schema: Option<&str>, search_first: Option<&str>, name: &str) -> Error {
         const UNSEEN_PENALTY: f64 = 0.2;
         let searched: Vec<String> = match schema {
             Some(schema) => vec![schema.to_string()],

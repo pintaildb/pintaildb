@@ -5,7 +5,10 @@
 //! in memory are sorted, on all threads, and gathered as they are asked for; if there are runs they are merged with
 //! them ([`Merge`]), in parts that threads do at once. Ties keep the order the rows came in: the order of their morsels,
 //! which the rows of a run have with them as a column after their own. What sorting them will take counts with them as
-//! they come. If there are too many runs to merge at once, they are merged into fewer first.
+//! they come. Once there are as many runs as can be merged at once, threads write long ones together ([`shared`]); if
+//! there are still too many in the end, the shortest are merged into one first.
+
+mod shared;
 
 use super::physical::check_buffered_rows;
 use super::temporary::{Buffered, OperatorMemory, SharedFile, SpillFile, current, estimated_bytes};
@@ -19,6 +22,7 @@ use pintaildb_common::sort_key::{OrderModifiers, PARALLEL_SORT_ROWS, SortedRows,
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
+use shared::SharedRuns;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,6 +30,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// The threads' runs together have at least this many rows, however little memory there is, so that there are not
 /// too many of them.
 const MIN_RUN_ROWS: usize = 16 * STANDARD_VECTOR_SIZE;
+
+/// With forced spilling ([`QueryMemory::forces_spill`]), a run has at least this many rows, and threads write runs
+/// together once there are this many: so that small sorts do all of it, too.
+///
+/// [`QueryMemory::forces_spill`]: super::temporary::QueryMemory::forces_spill
+const FORCED_RUN_ROWS: usize = 64;
+const FORCED_OWN_RUNS: usize = 2;
 
 /// How many runs are merged at once, at most and at least. Each has a chunk and its keys in memory: more than
 /// [`MIN_MERGE_WIDTH`] only as far as they take [`MERGE_SHARE`] of the memory limit.
@@ -72,6 +83,11 @@ fn threaded_width(room: usize, width: usize, threads: usize) -> usize {
 /// written again.
 fn next_merge(runs: usize, width: usize) -> usize {
     (runs - width + 1).min(width)
+}
+
+/// How many files each of `width` runs may have open at once, in a process that may open `files`.
+fn run_files(files: usize, width: usize) -> usize {
+    (files / 4 / width.max(1)).max(1)
 }
 
 /// How many chunks the parts of a merge that are done at once may hold, of rows that take `row_bytes`.
@@ -135,6 +151,8 @@ pub struct SortRows {
     buffered: Buffered,
     buffered_rows: AtomicUsize,
     gathered: Mutex<Gathered>,
+    /// the runs that threads write together
+    shared: SharedRuns,
     /// the rows of a sort that fit in memory, once the input is done
     sorted: Mutex<Option<Arc<SortedRows>>>,
 }
@@ -150,6 +168,7 @@ impl SortRows {
             buffered: Buffered::new(MemoryTag::OrderBy),
             buffered_rows: AtomicUsize::new(0),
             gathered: Mutex::default(),
+            shared: SharedRuns::default(),
             sorted: Mutex::default(),
         }
     }
@@ -254,6 +273,10 @@ impl SortRows {
             local.ahead += taken - bytes;
             return Ok(());
         }
+        let run_rows = match current().forces_spill() {
+            true => run_rows.min(FORCED_RUN_ROWS),
+            false => run_rows,
+        };
         if local.count < run_rows {
             return Ok(());
         }
@@ -271,13 +294,52 @@ impl SortRows {
         chunk.len() * SortedRows::KEYED_ROW_BYTES + estimated_bytes(&keys)
     }
 
-    /// Sorts the rows of `local` into a run of their own.
+    /// How many runs of rows that take `row_bytes` are merged at once, and how many files each may have open meanwhile.
+    fn width(row_bytes: usize) -> (usize, usize) {
+        let memory = current();
+        let open_files = file_descriptor_limit().map_or(usize::MAX, |limit| limit as usize);
+        let width = merge_width(memory.limit(), row_bytes, open_files);
+        let width = threaded_width(parts_room(memory.limit(), row_bytes), width, memory.threads());
+        (width, run_files(open_files, width))
+    }
+
+    /// Sorts the rows of `local` into a run of their own, or gives them to one of all threads once there are as many
+    /// runs as are merged at once.
     fn spill(&self, local: &mut LocalRows) -> Result<()> {
+        let row_bytes = std::mem::take(&mut local.bytes).div_ceil(local.count.max(1));
+        let (runs, row_bytes) = {
+            let mut gathered = self.gathered.lock();
+            gathered.row_bytes = gathered.row_bytes.max(row_bytes);
+            (gathered.runs.len(), gathered.row_bytes)
+        };
+        let (width, files) = Self::width(row_bytes);
+        let own_runs = match current().forces_spill() {
+            true => FORCED_OWN_RUNS,
+            false => width,
+        };
+        let own = match runs < own_runs {
+            true => Some(StoredRun::new(&self.run_orders())?),
+            false => None,
+        };
         let batches = std::mem::take(&mut local.batches);
         let last = batches.last().expect("there are rows to spill");
-        let (position, first_row) = (last.position, last.first_row + last.rows.len());
-        let mut run = StoredRun::new(&self.run_orders())?;
+        // the rest of the morsel comes after what goes to the run
+        local.batches.push(Batch {
+            position: last.position,
+            first_row: last.first_row + last.rows.len(),
+            rows: ColumnDataCollection::new(self.types.clone()),
+        });
+        local.count = 0;
+        local.ahead = 0;
+        let bytes = std::mem::take(&mut local.reserved);
         let sorted = self.sorted_run(batches, false)?;
+        let done = |run| self.gathered.lock().runs.push(run);
+        let Some(mut run) = own else {
+            let (types, orders) = (self.run_types(), self.run_orders());
+            return self
+                .shared
+                .add(sorted, bytes, &self.memory, (&types, &orders), files, done);
+        };
         let mut at = 0;
         while at < sorted.rows.len() {
             let end = sorted.rows.len().min(at + WRITE_ROWS);
@@ -288,22 +350,9 @@ impl SortRows {
         }
         drop(sorted);
         // there may be hundreds of runs before they are merged: none of them keeps its file open
-        run.file.park()?;
-        let row_bytes = std::mem::take(&mut local.bytes).div_ceil(local.count.max(1));
-        {
-            let mut gathered = self.gathered.lock();
-            gathered.runs.push(run);
-            gathered.row_bytes = gathered.row_bytes.max(row_bytes);
-        }
-        // the rest of the morsel comes after what went to the run
-        local.batches.push(Batch {
-            position,
-            first_row,
-            rows: ColumnDataCollection::new(self.types.clone()),
-        });
-        local.count = 0;
-        local.ahead = 0;
-        self.memory.release(std::mem::take(&mut local.reserved));
+        run.park()?;
+        done(run);
+        self.memory.release(bytes);
         Ok(())
     }
 
@@ -363,20 +412,19 @@ impl SortRows {
         }
         let sort = || self.sorted_run(batches, parallel);
         let rows = if parallel { workers::install(sort) } else { sort() }?;
-        let merge = self.merge(runs, rows)?;
+        let mut in_memory = self.shared.rest();
+        in_memory.push(rows);
+        let merge = self.merge(runs, in_memory)?;
         self.gathered.lock().merge = Some(Arc::new(merge));
         self.memory.finish();
         Ok(())
     }
 
-    /// The merge of the runs in `files` and of `rows`.
-    fn merge(&self, mut files: Vec<StoredRun>, rows: SortedRun) -> Result<Merge> {
-        let memory = current();
+    /// The merge of the runs in `files` and of those of `rows`.
+    fn merge(&self, mut files: Vec<StoredRun>, rows: Vec<SortedRun>) -> Result<Merge> {
         let orders = self.run_orders();
         let row_bytes = self.gathered.lock().row_bytes;
-        let open_files = file_descriptor_limit().map_or(usize::MAX, |limit| limit as usize);
-        let width = merge_width(memory.limit(), row_bytes, open_files);
-        let width = threaded_width(parts_room(memory.limit(), row_bytes), width, memory.threads());
+        let (width, _) = Self::width(row_bytes);
         // only the files of the merge at hand are open
         let open = |files: Vec<StoredRun>| files.into_iter().map(StoredRun::open).collect::<Result<Vec<Run>>>();
         // the smallest runs into one, until few enough are left
@@ -389,12 +437,12 @@ impl SortRows {
             while let Some(chunk) = scan.next_chunk(&merge)? {
                 merged.write(&chunk)?;
             }
-            merged.file.park()?;
+            merged.park()?;
             files = rest;
             files.push(merged);
         }
         let mut runs = open(files)?;
-        if !rows.rows.is_empty() {
+        for rows in rows.into_iter().filter(|rows| !rows.rows.is_empty()) {
             runs.push(Run::in_memory(rows, &orders)?);
         }
         let mut merge = Merge::new(runs, self.run_types(), orders, row_bytes);
@@ -481,26 +529,39 @@ impl SortedRun {
         };
         self.rows.gather(range).into_iter().map(with_places).collect()
     }
+
+    /// The key of row `row` of the order.
+    fn key(&self, row: usize, orders: &[(usize, OrderModifiers)]) -> Result<Vec<u8>> {
+        key_of(&self.gather(row..row + 1)[0], 0, orders)
+    }
 }
 
-/// A run that is written to its file.
+/// Where a chunk of a run is: in which of its files, and from where to where in it.
+#[derive(Debug, Clone, Copy)]
+struct ChunkPlace {
+    file: usize,
+    start: u64,
+    end: u64,
+}
+
+/// A run that is written to its files: one, unless threads wrote it together.
 #[derive(Debug)]
 struct StoredRun {
-    file: SpillFile,
+    files: Vec<SpillFile>,
     orders: Vec<(usize, OrderModifiers)>,
-    /// the key of the first row of each chunk, and where the chunk is in the file
+    /// the key of the first row of each chunk, and where the chunk is
     keys: Vec<Vec<u8>>,
-    positions: Vec<u64>,
+    places: Vec<ChunkPlace>,
 }
 
 impl StoredRun {
     /// A run of rows in the order of `orders`, none yet.
     fn new(orders: &[(usize, OrderModifiers)]) -> Result<Self> {
         Ok(Self {
-            file: current().spill_file(MemoryTag::OrderBy)?,
+            files: vec![current().spill_file(MemoryTag::OrderBy)?],
             orders: orders.to_vec(),
             keys: Vec::new(),
-            positions: Vec::new(),
+            places: Vec::new(),
         })
     }
 
@@ -509,17 +570,26 @@ impl StoredRun {
             return Ok(());
         }
         self.keys.push(key_of(chunk, 0, &self.orders)?);
-        self.positions.push(self.file.position());
-        self.file.write(chunk)
+        let file = &mut self.files[0];
+        let start = file.position();
+        file.write(chunk)?;
+        let end = file.position();
+        self.places.push(ChunkPlace { file: 0, start, end });
+        Ok(())
     }
 
-    fn open(mut self) -> Result<Run> {
-        self.positions.push(self.file.position());
+    /// Closes its files until the run is read.
+    fn park(&mut self) -> Result<()> {
+        self.files.iter_mut().try_for_each(|file| file.park())
+    }
+
+    fn open(self) -> Result<Run> {
+        let files = self.files.into_iter().map(SpillFile::into_shared);
         Ok(Run {
             keys: self.keys,
             rows: RunRows::File {
-                file: self.file.into_shared()?,
-                positions: self.positions,
+                files: files.collect::<Result<_>>()?,
+                places: self.places,
             },
         })
     }
@@ -550,8 +620,11 @@ struct Run {
 
 #[derive(Debug)]
 enum RunRows {
-    /// where each chunk is in the file, and where the last one ends
-    File { file: SharedFile, positions: Vec<u64> },
+    /// where each chunk is
+    File {
+        files: Vec<SharedFile>,
+        places: Vec<ChunkPlace>,
+    },
     /// chunks that are full but for the last
     Memory(SortedRun),
 }
@@ -570,7 +643,10 @@ impl Run {
 
     fn chunk(&self, index: usize) -> Result<DataChunk> {
         match &self.rows {
-            RunRows::File { file, positions } => file.read_at(positions[index], positions[index + 1]),
+            RunRows::File { files, places } => {
+                let ChunkPlace { file, start, end } = places[index];
+                files[file].read_at(start, end)
+            }
             RunRows::Memory(rows) => {
                 let start = index * STANDARD_VECTOR_SIZE;
                 let end = rows.rows.len().min(start + STANDARD_VECTOR_SIZE);
@@ -752,6 +828,10 @@ mod tests {
         // what a process may open by default on macOS, and hardly any
         assert_eq!(merge_width(1_000_000_000, 170, 256), 64);
         assert_eq!(merge_width(1_000_000_000, 170, 64), MIN_MERGE_WIDTH);
+        // the files of those runs, too, are at most a quarter of what it may open
+        assert_eq!(run_files(256, 64), 1);
+        assert_eq!(run_files(1024, 64), 4);
+        assert_eq!(run_files(64, MIN_MERGE_WIDTH), 1);
     }
 
     #[test]
@@ -786,7 +866,8 @@ mod tests {
             }
             let gathered = rows.gathered.lock();
             assert_eq!(gathered.runs.len(), 2);
-            assert!(gathered.runs.iter().all(|run| run.file.is_closed()));
+            let mut files = gathered.runs.iter().flat_map(|run| &run.files);
+            assert!(files.all(SpillFile::is_closed));
             assert!((2000..2200).contains(&gathered.row_bytes), "{}", gathered.row_bytes);
         });
     }
@@ -845,6 +926,177 @@ mod tests {
                     chunks.flat_map(|number| number * STANDARD_VECTOR_SIZE..(number + 1) * STANDARD_VECTOR_SIZE);
                 assert!(expected.map(|place| place as i64).eq(places), "limit {limit}");
             });
+        }
+    }
+
+    const MORSELS: usize = 60;
+    const MORSEL_CHUNKS: usize = 10;
+
+    /// The input of [`rows_on_threads`]: five keys, and the place of each row.
+    fn chunk_of(morsel: usize, number: usize) -> DataChunk {
+        let first = (morsel * MORSEL_CHUNKS + number) * STANDARD_VECTOR_SIZE;
+        let mut key = Vector::new(LogicalType::BIGINT, STANDARD_VECTOR_SIZE);
+        let mut place = Vector::new(LogicalType::BIGINT, STANDARD_VECTOR_SIZE);
+        for row in 0..STANDARD_VECTOR_SIZE {
+            key.data_mut::<i64>()[row] = ((first + row) * 7919 % 5) as i64;
+            place.data_mut::<i64>()[row] = (first + row) as i64;
+        }
+        DataChunk::from_columns(vec![key, place], STANDARD_VECTOR_SIZE)
+    }
+
+    /// Gives a sort the morsels from `threads` threads, each to whoever is free, and calls `each` before each. The last
+    /// thread takes one only, so that the others don't wait for it.
+    fn rows_on_threads(threads: usize, each: impl Fn(&SortRows) + Sync) -> (SortRows, Result<Vec<()>>) {
+        let types = vec![LogicalType::BIGINT, LogicalType::BIGINT];
+        let rows = SortRows::new(types, vec![(0, OrderModifiers::ASC_NULLS_LAST)]);
+        let next = AtomicUsize::new(0);
+        let result = workers::parts(threads, threads, |thread| {
+            let mut local = rows.rows_of(1);
+            loop {
+                let morsel = next.fetch_add(1, Ordering::Relaxed);
+                if morsel >= MORSELS {
+                    break;
+                }
+                each(&rows);
+                for number in 0..MORSEL_CHUNKS {
+                    rows.sink_on_thread(&mut local, morsel, &chunk_of(morsel, number))?;
+                }
+                if threads > 1 && thread + 1 == threads {
+                    break;
+                }
+            }
+            rows.add(local);
+            Ok(())
+        });
+        (rows, result)
+    }
+
+    /// Whether the rows of [`rows_on_threads`] come out complete and in order.
+    fn is_sorted_input(rows: &SortRows) -> bool {
+        rows.finish().unwrap();
+        let mut found = Vec::new();
+        while let Some(chunk) = rows.next_merged().unwrap() {
+            let (keys, places) = (chunk.column(0).data::<i64>(), chunk.column(1).data::<i64>());
+            found.extend((0..chunk.len()).map(|row| (keys[row], places[row])));
+        }
+        let mut expected: Vec<(i64, i64)> = (0..MORSELS * MORSEL_CHUNKS * STANDARD_VECTOR_SIZE)
+            .map(|place| ((place * 7919 % 5) as i64, place as i64))
+            .collect();
+        expected.sort_unstable();
+        found == expected
+    }
+
+    /// A run is complete only when all threads have handed over what they wrote, however late they do.
+    #[test]
+    fn a_shared_run_has_the_parts_of_slow_threads() {
+        for threads in [2, 16] {
+            let directory = std::env::temp_dir().join(format!("pintail-sort-slow-{threads}-{}", std::process::id()));
+            let memory = QueryMemory::new(BufferPool::new(1000), Some(directory), None);
+            memory.set_threads(threads);
+            with_memory(memory, || {
+                let (rows, result) = rows_on_threads(threads, |rows| rows.shared.hand_over_late());
+                result.unwrap();
+                assert!(rows.shared.runs() > 0, "{threads} threads");
+                assert!(is_sorted_input(&rows), "{threads} threads");
+            });
+        }
+    }
+
+    /// Rows with equal keys keep their place in runs that threads write together, too.
+    #[test]
+    fn threads_write_runs_together_once_there_are_many() {
+        for (threads, limit) in [(1, 1000), (2, 1000), (4, 1 << 20), (16, 4 << 20), (16, 1000)] {
+            let directory =
+                std::env::temp_dir().join(format!("pintail-sort-shared-{threads}-{limit}-{}", std::process::id()));
+            let memory = QueryMemory::new(BufferPool::new(limit), Some(directory), None);
+            memory.set_threads(threads);
+            with_memory(memory, || {
+                let (rows, result) = rows_on_threads(threads, |_| ());
+                result.unwrap();
+                assert!(rows.shared.runs() > 0, "{threads} threads, limit {limit}");
+                assert!(is_sorted_input(&rows), "{threads} threads, limit {limit}");
+            });
+        }
+    }
+
+    /// Forced spilling has small sorts write runs together, on one thread and on several.
+    #[test]
+    fn forced_spilling_writes_runs_together() {
+        for threads in [1, 4] {
+            let directory = std::env::temp_dir().join(format!("pintail-sort-forced-{threads}-{}", std::process::id()));
+            let memory = QueryMemory::new(BufferPool::new(1 << 30), Some(directory), None);
+            memory.set_threads(threads);
+            memory.set_force_spill(true);
+            with_memory(memory, || {
+                let types = vec![LogicalType::BIGINT, LogicalType::BIGINT];
+                let rows = SortRows::new(types, vec![(0, OrderModifiers::ASC_NULLS_LAST)]);
+                for number in 0..12 {
+                    rows.sink(&chunk_of(0, number)).unwrap();
+                }
+                assert!(rows.shared.runs() > 0, "{threads} threads");
+                rows.finish().unwrap();
+                let mut found = Vec::new();
+                while let Some(chunk) = rows.next_merged().unwrap() {
+                    found.extend_from_slice(&chunk.column(1).data::<i64>()[..chunk.len()]);
+                }
+                let mut expected: Vec<i64> = (0..12 * STANDARD_VECTOR_SIZE as i64).collect();
+                expected.sort_by_key(|place| place * 7919 % 5);
+                assert!(found == expected, "{threads} threads");
+            });
+        }
+    }
+
+    /// A query that is cancelled, or past its time, writes no run to its end, and no thread waits on.
+    #[test]
+    fn a_stopped_query_writes_no_more_shared_runs() {
+        use crate::execution::interrupt::{InterruptHandle, InterruptState, with_state};
+        for (threads, late) in [(1, false), (2, false), (16, false), (1, true), (16, true)] {
+            let directory =
+                std::env::temp_dir().join(format!("pintail-sort-stop-{threads}-{late}-{}", std::process::id()));
+            let memory = QueryMemory::new(BufferPool::new(1000), Some(directory.clone()), None);
+            memory.set_threads(threads);
+            let handle = InterruptHandle::new();
+            let state = InterruptState {
+                deadline: late.then(std::time::Instant::now),
+                handle: Some(handle.clone()),
+            };
+            with_memory(memory, || {
+                let (rows, result) = with_state(state, || {
+                    rows_on_threads(threads, |rows| {
+                        if rows.shared.runs() > 0 {
+                            handle.interrupt();
+                        }
+                    })
+                });
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, pintaildb_common::ErrorKind::Interrupt, "{error}");
+                assert!(rows.shared.failed(), "{threads} threads");
+                assert_eq!(rows.shared.runs() == 0, late, "{threads} threads");
+                drop(rows);
+            });
+            let left = std::fs::read_dir(&directory).map_or(0, |files| files.count());
+            assert_eq!(left, 0, "{threads} threads");
+        }
+    }
+
+    /// When a run that threads write together cannot be written to its end, all of them stop with that error, and the
+    /// files are gone.
+    #[test]
+    fn a_shared_run_without_room_on_disk_ends_all_threads() {
+        // room for the runs that threads write on their own, which are longer with fewer threads, and for some after them
+        for (threads, room) in [(1, 35 << 20), (4, 24 << 20), (16, 24 << 20)] {
+            let directory = std::env::temp_dir().join(format!("pintail-sort-full-{threads}-{}", std::process::id()));
+            let memory = QueryMemory::new(BufferPool::new(1000), Some(directory.clone()), Some(room));
+            memory.set_threads(threads);
+            with_memory(memory, || {
+                let (rows, result) = rows_on_threads(threads, |_| ());
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("max_temp_directory_size"), "{error}");
+                assert!(rows.shared.failed(), "{threads} threads: {error}");
+                drop(rows);
+            });
+            let left = std::fs::read_dir(&directory).map_or(0, |files| files.count());
+            assert_eq!(left, 0, "{threads} threads");
         }
     }
 

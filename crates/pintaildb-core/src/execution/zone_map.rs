@@ -1236,7 +1236,7 @@ pub fn never_true_with_variants(
 
 impl Group<'_> {
     fn zone(&self, index: usize) -> Option<ColumnZone> {
-        (self.zone)(index)
+        (self.zone)(index).filter(|zone| !zone.unknown)
     }
 
     fn column_range(&self, index: usize) -> Range {
@@ -1962,11 +1962,12 @@ impl Group<'_> {
                             {
                                 arguments.push(BoundExpr::constant(min))
                             }
-                            // a group of only NULLs
+                            // a group of only NULLs; a nested column has no bounds of its own, only its elements do
                             Some(ColumnZone {
                                 min: None,
                                 max: None,
                                 has_null: true,
+                                elements: None,
                                 ..
                             }) => arguments.push(BoundExpr::constant(Value::null(child.return_type.clone()))),
                             _ => return Range::Unknown,
@@ -2815,5 +2816,35 @@ mod tests {
         }
         // every column of every chunk but the one with a NULL among its numbers
         assert_eq!(derived, 4 * types.len() - 1);
+    }
+
+    /// A function of a column is NULL in all of a row group only where the column is: not where the zone of one with
+    /// NULLs has no bounds because it is unknown, or is of a nested column.
+    #[test]
+    fn nulls_without_bounds_are_not_only_nulls() {
+        let list = LogicalType::list(LogicalType::BIGINT);
+        let column = BoundExpr::new(BoundExprKind::Reference(0), list);
+        let function = crate::function::generic::bind_generic_function("list_reverse", vec![column]).unwrap();
+        let filter = BoundExpr::new(
+            BoundExprKind::Operator {
+                op: BoundOperator::IsNotNull,
+                children: vec![function],
+            },
+            LogicalType::BOOLEAN,
+        );
+        let nulls = ColumnZone {
+            has_null: true,
+            ..ColumnZone::default()
+        };
+        let skips = |zone: &ColumnZone| never_true(&|_| Some(zone.clone()), &filter);
+        assert!(skips(&nulls));
+        assert!(!skips(&ColumnZone {
+            unknown: true,
+            ..nulls.clone()
+        }));
+        assert!(!skips(&ColumnZone {
+            elements: Some(Box::default()),
+            ..nulls
+        }));
     }
 }
