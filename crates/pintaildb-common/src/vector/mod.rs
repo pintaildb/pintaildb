@@ -8,6 +8,7 @@ mod chunk;
 pub mod codec;
 mod copy;
 mod gather;
+mod interleave;
 mod selection;
 mod shared_strs;
 mod validity;

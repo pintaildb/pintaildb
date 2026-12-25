@@ -1,6 +1,7 @@
 //! The storage engine: the C++ baseline's `src/storage`, in step with its file format (see Phase 9 in
 //! `docs/ARCHITECTURE.md`). For now it reads database files, into memory.
 
+pub mod ahead;
 pub mod appended;
 pub mod bitpacking;
 pub mod block_manager;

@@ -494,6 +494,19 @@ impl Display for CastType {
     }
 }
 
+/// How a CASE is written, with an operand of its own or not. Not part of what it is: `CASE a WHEN 1 THEN 2 END` is equal
+/// to `CASE WHEN a = 1 THEN 2 END`, so that a GROUP BY or DISTINCT ON of one finds the other. A saved CASE doesn't have it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SimpleCase(pub bool);
+
+impl PartialEq for SimpleCase {
+    fn eq(&self, _: &SimpleCase) -> bool {
+        true
+    }
+}
+
+impl Eq for SimpleCase {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprKind {
     Constant(Literal),
@@ -523,6 +536,8 @@ pub enum ExprKind {
     Case {
         checks: Vec<(Expr, Expr)>,
         else_expr: Box<Expr>,
+        /// `CASE x WHEN a THEN ...`: the left sides of all comparisons in `checks` are the one `x`.
+        simple: SimpleCase,
     },
     Cast {
         child: Box<Expr>,
@@ -976,7 +991,7 @@ impl Expr {
             }
             ExprKind::Operator { op, children } => fmt_operator(*op, children, f),
             ExprKind::Between { input, lower, upper } => write!(f, "({input} BETWEEN {lower} AND {upper})"),
-            ExprKind::Case { checks, else_expr } => {
+            ExprKind::Case { checks, else_expr, .. } => {
                 f.write_str("CASE ")?;
                 for (when, then) in checks {
                     write!(f, " WHEN ({when}) THEN ({then})")?;

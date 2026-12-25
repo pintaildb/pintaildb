@@ -2271,6 +2271,24 @@ impl StateList {
         map_list!(self, list => list.split_off(at))
     }
 
+    /// Adds the states of `other`, a part of the same list, after these.
+    pub fn append(&mut self, other: Self) {
+        match (&mut *self, other) {
+            (Self::Counts(list), Self::Counts(others)) => list.extend(others),
+            (Self::IntegerSums(list), Self::IntegerSums(others)) => list.extend(others),
+            (Self::NarrowSums(list), Self::NarrowSums(others)) => list.extend(others),
+            (Self::DoubleSums(list), Self::DoubleSums(others)) => list.extend(others),
+            (Self::Extremes(list, _), Self::Extremes(others, _)) => list.extend(others),
+            (Self::Values(list, _), Self::Values(others, _)) => {
+                both_values!(list, others, list, others => list.extend(others));
+            }
+            (Self::Bests(list, _), Self::Bests(others, _)) => {
+                both_best!(list, others, list, others => list.extend(others), unreachable!("the states of one aggregate"));
+            }
+            (_, others) => self.states_mut().extend(others.into_states()),
+        }
+    }
+
     /// `len` states, those past the ones it has the initial state of `kind`.
     pub fn resize(&mut self, len: usize, kind: AggregateKind) {
         /// grows past a megabyte into a block that is not copied as it grows ([`grow_list`])
@@ -5680,7 +5698,41 @@ impl GroupedRows for [(usize, usize)] {
         <[(usize, usize)]>::len(self)
     }
     fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.iter().copied()
+        Pairs(self.iter())
+    }
+}
+
+/// The pairs of a slice. An iterator of its own, as [`Groups`] is: the compiler left the `next` of `copied()` a function that
+/// was called for every row, and a GROUP BY took 8% longer where that function lay across two cache lines.
+struct Pairs<'a>(std::slice::Iter<'a, (usize, usize)>);
+
+impl Iterator for Pairs<'_> {
+    type Item = (usize, usize);
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        let pair = self.0.next()?;
+        Some(*pair)
+    }
+}
+
+/// The rows from 0 on with the group of each.
+struct Groups<'a> {
+    row: usize,
+    groups: &'a [usize],
+}
+
+impl Iterator for Groups<'_> {
+    type Item = (usize, usize);
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.row >= self.groups.len() {
+            return None;
+        }
+        let pair = (self.row, self.groups[self.row]);
+        self.row += 1;
+        Some(pair)
     }
 }
 
@@ -5692,7 +5744,7 @@ impl GroupedRows for EachRow<'_> {
         self.0.len()
     }
     fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.0.iter().copied().enumerate()
+        Groups { row: 0, groups: self.0 }
     }
 }
 

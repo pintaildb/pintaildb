@@ -56,10 +56,16 @@
   with `GROUP BY`, and `linear_predict(model, [a, b])` uses it. A model is a value that a table can keep, and is the same on every
   run
 - **Aggregates written in Rust** (`pintaildb::udf`) can run on all threads and count towards `memory_limit`: implement
-  `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before.
+  `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before
+  ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
 
 ### Fixes
 
+- Large inserts inside `BEGIN … COMMIT` go to the database file as they run, instead of staying in memory until the commit: 20
+  million rows take 63 MB at a `memory_limit` of 1 GB, where they took 2.6 GB. Tables with keys or indexes still need their
+  rows in memory, and so do `ALTER TABLE`, `MERGE`, and `UPDATE` or `DELETE` with `RETURNING` later in the same transaction.
+  Large inserts after an `ALTER TABLE` no longer stay in memory until the database is opened again
+  ([#117](https://github.com/pintaildb/pintaildb/pull/117)).
 - A transaction that adds rows to a large table no longer reads the whole table into memory when it commits: one row added to
   6 million takes 13 MB and 0.02 s, where it took 1.7 GB and 0.9 s. A large `INSERT` into a table that a transaction made
   keeps to `memory_limit` right after the commit, not only once the database is opened again
@@ -121,6 +127,22 @@
   collation, and for ORDER BY in an aggregate. DuckDB can combine these states, those of `min` and `max` over VARIANT and those
   of aggregates with ORDER BY with its own, and PintailDB those of DuckDB. `EXPLAIN (SQL)` can write queries with such states
   ([#92](https://github.com/pintaildb/pintaildb/pull/92)).
+- Filters on a TIMESTAMP WITH TIME ZONE cast to a DATE or TIMESTAMP, or the other way round, could leave out rows around the
+  days on which the clocks change. So could filters on `date_trunc`, `date_diff`, `date_sub`, `last_day`, `time_bucket` by days
+  and parts such as `hour` or `month` of such columns, and on `date_trunc` of DATE columns. They now keep all their rows
+  ([#103](https://github.com/pintaildb/pintaildb/pull/103)).
+- `year`, `month`, `day` and the other date parts of a TIMESTAMP_NS in the last nanoseconds of a day gave those of the next
+  day, and a text whose time zone offset ends in a colon was read as a timestamp ([#103](https://github.com/pintaildb/pintaildb/pull/103)).
+- `GROUP BY 1, x`, where `x` is the alias of the first column, gave wrong groups or an error, as did an alias that is a number
+  such as `"0"`. `GROUP BY GROUPING SETS ((), ())` without aggregates gives one row for each set
+  ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
+- A query in parentheses with its own WITH clause uses its own tables, not those of the same name outside it
+  ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
+- `~` after another operator binds to the value that follows it: `5 + ~ 2 & 12` is `(5 + (~2)) & 12`. Saved views keep the
+  meaning they were created with ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
+- `false IN (1 IN (SELECT 2))` compares with the inner result. `CASE nextval('s') WHEN 1 THEN ... WHEN 2 THEN ...` evaluates its
+  operand once per row, not once per WHEN; with a subquery or a window function inside the CASE, and in a view after the
+  database is opened again, still once per WHEN ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
 
 ### Performance
 
@@ -184,6 +206,34 @@
 - Window functions whose rows went to disk read each large partition back with several threads: with 60 million rows in 50
   partitions, a `memory_limit` of 1 GB and 16 threads, a query takes two thirds of the time
   ([#99](https://github.com/pintaildb/pintaildb/pull/99)).
+- Aggregates with ORDER BY inside, such as `list(x ORDER BY y)` and `string_agg(name, ', ' ORDER BY id)`, are 4 to 10 times as
+  fast with GROUP BY over many groups, and 3 times without GROUP BY
+  ([#104](https://github.com/pintaildb/pintaildb/pull/104)).
+- A large ORDER BY, or a window function over many rows, that goes to disk with many threads writes fewer rows twice: with
+  60 million rows, a `memory_limit` of 1 GB and 16 threads it takes about a tenth less time and writes 30 % less
+  ([#105](https://github.com/pintaildb/pintaildb/pull/105)).
+- Lists made from columns, as in `max([a, b])` or `len([a, b, c])`, are built much faster: queries that spend most of their time
+  on it take about a fifth of the time or less. `array_value(a, b, c)` gains too ([#111](https://github.com/pintaildb/pintaildb/pull/111)).
+- `len` of an ARRAY takes its length from the type instead of reading the elements, and list functions such as `list_sum` and
+  `list_contains` read an ARRAY without copying it value by value: over arrays of ten numbers, `len` takes about 1/20 of the
+  time and the others 60% ([#116](https://github.com/pintaildb/pintaildb/pull/116)).
+- `GROUP BY` with many groups is faster on one thread: `sum`, `avg` and `count` over 20 million rows in 2 million groups take 0.8 of the
+  time ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
+
+## 0.2.3
+
+### Changes that may need attention
+
+- **A crash or power cut during a checkpoint could leave a database file that doesn't open, in 0.2.2 and earlier,** if the
+  checkpoint before it, in the same session, had made the file smaller. It is rare, but everyone who keeps data in a database
+  file should update. A file that 0.2.1 or 0.2.2 left in this state can be opened with this version. Until you can update: close
+  the database and open it again after you dropped a large table or deleted many rows.
+
+### Fixes
+
+- A database file no longer fails to open with "Corrupt database file" after a crash or power cut during a checkpoint, if the
+  checkpoint before it, in the same session, had made the file smaller, for example after a large table was dropped. All that
+  was committed is there ([#101](https://github.com/pintaildb/pintaildb/pull/101)).
 
 ## 0.2.2
 
