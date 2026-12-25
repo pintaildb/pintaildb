@@ -32,6 +32,8 @@ fn row_values(chunk: &DataChunk, row: usize) -> Vec<Value> {
 
 /// The rows of one side of a join, gathered before the other side runs: in the order one thread would have given them,
 /// in memory while the query's memory lets them be and in a temporary file past that, as a result's are.
+///
+/// An INSERT whose query reads its table again keeps its rows in one too.
 #[derive(Debug)]
 pub struct GatheredSide {
     types: Vec<LogicalType>,
@@ -58,7 +60,7 @@ impl std::fmt::Debug for SideRows {
 }
 
 impl GatheredSide {
-    fn new(types: Vec<LogicalType>) -> Self {
+    pub(super) fn new(types: Vec<LogicalType>) -> Self {
         let spills = crate::storage::log_writer::can_serialize(&types);
         Self {
             types,
@@ -96,7 +98,8 @@ impl GatheredSide {
         }
     }
 
-    fn append_serial(&self, chunk: &DataChunk) -> Result<()> {
+    /// Adds rows after those before, from one thread at a time.
+    pub(super) fn append_serial(&self, chunk: &DataChunk) -> Result<()> {
         let mut serial = self.serial.lock();
         self.append(serial.get_or_insert_with(|| self.new_rows()), 0, chunk)
     }
@@ -116,7 +119,7 @@ impl GatheredSide {
     }
 
     /// All rows, in order.
-    fn finish(&self) -> Result<ResultCollection> {
+    pub(super) fn finish(&self) -> Result<ResultCollection> {
         let mut result = ResultCollection::new(self.types.clone());
         if let Some(serial) = self.serial.lock().take() {
             for (_, rows) in self.finish_rows(serial)? {

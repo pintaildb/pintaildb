@@ -167,6 +167,9 @@
   ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
 - `list_bit_and`, `list_bit_or` and `list_bit_xor` over DECIMAL no longer give a wrong number: `list_bit_and([6.0])` was 60.0
   ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
+- An `INSERT` could store wrong values, or never end, when its query read the table it writes to in the right side of a
+  `LATERAL` or in the recursive part of a `WITH RECURSIVE`: those parts also found the rows the statement had added so
+  far. They now see the table as it was before the statement ([#124](https://github.com/pintaildb/pintaildb/pull/124)).
 
 ### Performance
 
