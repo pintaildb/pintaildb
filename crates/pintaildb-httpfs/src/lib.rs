@@ -442,6 +442,7 @@ fn status_error(response: &Response, method: Method, url: &str) -> Error {
             status_message(response.status)
         ),
     )
+    .with_status(response.status)
 }
 
 /// `HTTPFileInfoParser::TryParseContentRange`: the size of the whole file in `bytes a-b/size`.
