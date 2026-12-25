@@ -295,6 +295,24 @@ fn holistic_functions() -> Vec<AggregateFunctionSet> {
     let unary_double = |h| vec![(vec![d.clone()], d.clone(), kind(h))];
     let binary_double = |h| vec![(vec![d.clone(), d.clone()], d.clone(), kind(h))];
     let same = |h| vec![(vec![any()], any(), kind(h))];
+    // `BitAndFun::GetFunctions` and its kin: the integers (`LogicalType::Integral`) and BIT
+    let bits = |h| {
+        [
+            L::TINYINT,
+            L::SMALLINT,
+            L::INTEGER,
+            L::BIGINT,
+            L::HUGEINT,
+            L::UTINYINT,
+            L::USMALLINT,
+            L::UINTEGER,
+            L::UBIGINT,
+            L::UHUGEINT,
+            L::new(LogicalTypeId::Bit),
+        ]
+        .map(|ty| (vec![ty.clone()], ty, kind(h)))
+        .to_vec()
+    };
     let quantile = |h| vec![(vec![any()], any(), kind(h)), (vec![any(), any()], any(), kind(h))];
     let groups = vec![
         of(
@@ -306,9 +324,9 @@ fn holistic_functions() -> Vec<AggregateFunctionSet> {
         ),
         of(&["bool_and"], vec![(vec![b.clone()], b.clone(), kind(BoolAnd))]),
         of(&["bool_or"], vec![(vec![b.clone()], b.clone(), kind(BoolOr))]),
-        of(&["bit_and"], same(BitAnd)),
-        of(&["bit_or"], same(BitOr)),
-        of(&["bit_xor"], same(BitXor)),
+        of(&["bit_and"], bits(BitAnd)),
+        of(&["bit_or"], bits(BitOr)),
+        of(&["bit_xor"], bits(BitXor)),
         of(&["product"], unary_double(Product)),
         of(&["mode"], same(Mode)),
         of(&["median"], same(Median)),
@@ -4099,7 +4117,8 @@ pub fn resolve_state(ty: &LogicalType) -> Result<(Arc<AggregateFunction>, Logica
             None => BoundExpr::constant(Value::null(argument.clone())),
         })
         .collect();
-    let bound = super::binder::bind_aggregate_function(set, placeholders, None, false)?;
+    let bound =
+        super::binder::as_bound_before(|| super::binder::bind_aggregate_function(set, placeholders, None, false))?;
     let mut result = bound.return_type;
     // the state of a list is its result; with ORDER BY it is the list of its rows
     if bound.function.kind == AggregateKind::List {
@@ -4294,7 +4313,8 @@ fn finalize_sorted(value: &Value, ty: &LogicalType) -> Result<Value> {
             None => BoundExpr::constant(Value::null(argument.clone())),
         })
         .collect();
-    let bound = super::binder::bind_aggregate_function(set, placeholders, None, false)?;
+    let bound =
+        super::binder::as_bound_before(|| super::binder::bind_aggregate_function(set, placeholders, None, false))?;
     // an empty buffer (NULL) is the aggregate of no rows: count's is 0
     let empty = Vec::new();
     let items = match value.data() {

@@ -2086,7 +2086,8 @@ impl Binder<'_> {
                 if self.bind_context.bind_column_ref(names).is_ok()
                     && let Some(generated) = self.bind_context.generated_expression(names)
                 {
-                    return self.bind_expression(&generated);
+                    // (checked when the column was made, maybe by an older version)
+                    return crate::function::binder::as_bound_before(|| self.bind_expression(&generated));
                 }
                 let (binding, ty, name) = match names.as_slice() {
                     [column] => match self.bind_context.bind_column(column) {

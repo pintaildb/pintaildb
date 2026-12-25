@@ -5,7 +5,7 @@
 
 use super::BuiltinFunctions;
 use super::aggregates::value_keys;
-use super::binder::{bind_aggregate_function, expression_return_type};
+use super::binder::{as_bound_before, bind_aggregate_function, expression_return_type};
 use super::bit_functions::strict_rows;
 use super::combine_types::force_max_logical_type;
 use super::nested::{bound_function, row_wise};
@@ -404,7 +404,7 @@ fn list_aggr(args: &DataChunk, result: &mut Vector) -> Result<()> {
         let element = row[0].logical_type().child_type().expect("a list").clone();
         let mut children: Vec<BoundExpr> = vec![BoundExpr::constant(Value::null(element.clone()))];
         children.extend(row[2..].iter().map(|extra| BoundExpr::constant(extra.clone())));
-        let bound = bind_aggregate_function(set, children, None, false)?;
+        let bound = as_bound_before(|| bind_aggregate_function(set, children, None, false))?;
         let values = items(&row[0]);
         // `BindMinMax`: a collated string compares by its collated key (`arg_min`/`arg_max`)
         if matches!(set.name.as_str(), "min" | "max")
