@@ -646,7 +646,7 @@ fn run_isolated(args: &Args, root: &std::path::Path, file: &str, index: usize) -
     let err = err_reader.join().unwrap_or_default();
     let Some(status) = status else {
         let mut message = format!("{} {}s", downloads::TIMED_OUT, args.timeout);
-        if downloads::is_download(file) {
+        if downloads::prints_requests(file) {
             message = format!("{message}; {}", downloads::last_requests(&out));
         }
         return error(message);
