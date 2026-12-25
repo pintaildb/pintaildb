@@ -248,7 +248,7 @@ ones can be left out.
 - Labels of another type, such as `DOUBLE`, `DECIMAL`, `DATE` or a sum of whole numbers (`HUGEINT`), need a cast:
   `decision_tree(label::BIGINT, x)`, or `label::VARCHAR`. The number of a `_regression` can be of any numeric type.
 - A fit leaves out rows with a `NULL` in the label or in an input, and a prediction gives `NULL` where an input is `NULL`. NaN and
-  infinity are errors in both. A model has 1000 inputs and 1000 classes at most.
+  infinity are errors in both, and so are numbers to predict beyond 1e280. A model has 1000 inputs and 1000 classes at most.
 - The rows are read several times. Those that don't fit into half of `memory_limit` wait in the temporary directory, which takes longer.
   Choosing the ranges takes up to 25 MB, or up to 100 MB with 1000 inputs. This counts towards `memory_limit`, and without room for it the
   query ends with an out-of-memory error.
