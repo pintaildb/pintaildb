@@ -187,6 +187,8 @@
   ([#127](https://github.com/pintaildb/pintaildb/pull/127)).
 - `list_contains` and other searches in filters on a list column of a Parquet file find their rows where the lists have many NULL
   elements ([#127](https://github.com/pintaildb/pintaildb/pull/127)).
+- A remote file whose server keeps asking for fewer requests (HTTP 429 or 503) gives its error in half the time, and the error
+  says how long the server asked to wait ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
 
 ### Performance
 
