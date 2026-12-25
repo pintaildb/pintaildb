@@ -6580,12 +6580,18 @@ impl AggregateFunction {
         }
         let all_valid = valid.validity.all_valid();
         let taken = |&row: &usize| (all_valid || valid.is_valid(row)) && numbers[row].is_finite();
-        let out = &mut collected.values;
-        match rows {
-            None if all_valid && numbers.iter().all(|number| number.is_finite()) => out.extend_from_slice(&numbers),
-            None => out.extend((0..count).filter(taken).map(|row| numbers[row])),
-            Some(rows) => out.extend(rows.iter().map(|&(row, _)| row).filter(taken).map(|row| numbers[row])),
+        if rows.is_none() && all_valid && numbers.iter().all(|number| number.is_finite()) {
+            collected.extend_from_slice(&numbers);
+            return Ok(());
         }
+        let numbers: Vec<f64> = match rows {
+            None => (0..count).filter(taken).map(|row| numbers[row]).collect(),
+            Some(rows) => {
+                let rows = rows.iter().map(|&(row, _)| row);
+                rows.filter(taken).map(|row| numbers[row]).collect()
+            }
+        };
+        collected.extend_from_slice(&numbers);
         Ok(())
     }
 

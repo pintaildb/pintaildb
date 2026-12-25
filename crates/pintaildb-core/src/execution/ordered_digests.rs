@@ -20,7 +20,7 @@ use crate::function::holistic_states::{DigestInput, Folding, OpenDigest};
 use crate::function::tdigest::{DIGEST_BLOCK, sort_block};
 
 /// How many blocks a thread sorts or folds at once.
-const RUN_BLOCKS: usize = 32;
+const RUN_BLOCKS: usize = DigestInput::PIECE / DIGEST_BLOCK;
 
 /// From how many values on those of a morsel go to a file when they take too much memory; fewer do when there is none.
 const FILE_VALUES: usize = 1 << 16;
@@ -70,7 +70,7 @@ impl Drop for Room {
 #[derive(Debug)]
 pub(super) struct Collected {
     file: Option<SpillFile>,
-    values: Vec<f64>,
+    pieces: Vec<Vec<f64>>,
     room: Room,
 }
 
@@ -141,7 +141,7 @@ impl OrderedDigest {
     pub fn collect(&self) -> Collected {
         Collected {
             file: None,
-            values: Vec::new(),
+            pieces: Vec::new(),
             room: Room {
                 held: temporary::current().held(MemoryTag::HashTable),
                 waiting: Arc::clone(&self.waiting),
@@ -156,8 +156,8 @@ impl OrderedDigest {
     }
 
     /// Takes what a thread collected of the morsel `batch`, all of it, and sorts and folds what is there to be.
-    pub fn done(&self, batch: usize, input: DigestInput, mut collected: Collected) -> Result<()> {
-        collected.values = input.values;
+    pub fn done(&self, batch: usize, mut input: DigestInput, mut collected: Collected) -> Result<()> {
+        collected.pieces = input.take_pieces();
         {
             let mut order = self.order.lock();
             if order.fractions.is_none() {
@@ -211,7 +211,10 @@ impl OrderedDigest {
             }
             self.cut(order, &read, &room);
         }
-        self.cut(order, &morsel.values, &room);
+        // (each piece goes once its values are in runs, so that there is no more than one of them twice)
+        for piece in morsel.pieces {
+            self.cut(order, &piece, &room);
+        }
         Ok(())
     }
 
@@ -274,14 +277,14 @@ impl OrderedDigest {
 impl Collected {
     /// Counts what `input`, the values of the morsel so far, takes; puts them in a file when that is too much.
     pub fn count(&mut self, input: &mut DigestInput) -> Result<()> {
-        let bytes = input.values.capacity() * size_of::<f64>();
+        let bytes = input.bytes();
         let held = self.room.held.bytes();
         if bytes <= held {
             return Ok(());
         }
         let memory = temporary::current();
         let more = bytes - held;
-        let many = input.values.len() >= FILE_VALUES
+        let many = input.count() >= FILE_VALUES
             && self.room.waiting.load(Ordering::Relaxed) + more > memory.limit() / FILE_SHARE;
         if !(many && memory.can_spill()) && self.room.try_grow(more) {
             return Ok(());
@@ -289,8 +292,9 @@ impl Collected {
         if !memory.can_spill() {
             return self.room.set(bytes);
         }
-        self.write(&memory, &input.values)?;
-        input.values = Vec::new();
+        for piece in input.take_pieces() {
+            self.write(&memory, &piece)?;
+        }
         self.room.set(0)
     }
 
@@ -332,7 +336,7 @@ mod tests {
                 let (mut input, mut collected) = (DigestInput::default(), digest.collect());
                 for part in morsel.chunks(STANDARD_VECTOR_SIZE) {
                     input.fractions = Some(Value::float(0.5));
-                    input.values.extend_from_slice(part);
+                    input.extend_from_slice(part);
                     collected.count(&mut input).unwrap();
                 }
                 wrote.fetch_add(usize::from(collected.file.is_some()), Ordering::Relaxed);
@@ -350,6 +354,35 @@ mod tests {
         assert_eq!(digest.waiting.load(Ordering::Relaxed), 0);
         let state = result.into_inner().expect("the state of the last thread");
         (state.sketch_bytes().unwrap(), wrote.into_inner() > 0)
+    }
+
+    /// The values of a morsel take hardly more than they need, and lie in pieces that go one after another.
+    #[test]
+    fn collected_values_lie_in_pieces() {
+        for (count, step) in [
+            (0, 1),
+            (3, 1),
+            (5000, 7),
+            (200_000, 2048),
+            (DigestInput::PIECE, 100),
+            (300_000, 150_001),
+        ] {
+            let values: Vec<f64> = (0..count).map(|at| at as f64).collect();
+            let mut input = DigestInput::default();
+            for part in values.chunks(step) {
+                input.extend_from_slice(part);
+                let (count, bytes) = (input.count(), input.bytes());
+                let piece = DigestInput::PIECE * size_of::<f64>();
+                assert!(bytes >= count * 8 && bytes <= 2 * count * 8, "{bytes} for {count}");
+                assert!(bytes <= count * 8 + piece, "{bytes} for {count}");
+            }
+            assert_eq!(input.count(), count);
+            let pieces = input.take_pieces();
+            assert_eq!(input.bytes(), 0);
+            let whole = pieces.len().saturating_sub(1);
+            assert!(pieces[..whole].iter().all(|piece| piece.len() == DigestInput::PIECE));
+            assert_eq!(pieces.concat(), values);
+        }
     }
 
     #[test]

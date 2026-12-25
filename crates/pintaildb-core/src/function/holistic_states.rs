@@ -1644,9 +1644,56 @@ pub(crate) const DIGEST_BYTES: usize = 2 * 1200 * std::mem::size_of::<super::tdi
 /// The values of an `approx_quantile` that a thread collects for a digest that takes them in order, all of them finite.
 #[derive(Debug, Clone, Default)]
 pub struct DigestInput {
-    pub values: Vec<f64>,
+    /// in order, in pieces of [`DigestInput::PIECE`] but for the last one, so that each can go once it was used
+    pieces: Vec<Vec<f64>>,
     /// the fractions, once there was a row that is not NULL
     pub fractions: Option<Value>,
+}
+
+impl DigestInput {
+    /// How many values a piece has.
+    pub const PIECE: usize = 32 * super::tdigest::DIGEST_BLOCK;
+
+    /// Adds values, all of them finite.
+    pub fn extend_from_slice(&mut self, mut values: &[f64]) {
+        while !values.is_empty() {
+            let first = self.pieces.is_empty();
+            if self.pieces.last().is_none_or(|piece| piece.len() == Self::PIECE) {
+                // (a morsel may have only a few values)
+                let room = if first {
+                    values.len().min(Self::PIECE)
+                } else {
+                    Self::PIECE
+                };
+                self.pieces.push(Vec::with_capacity(room));
+            }
+            let Some(piece) = self.pieces.last_mut() else {
+                return;
+            };
+            let (now, later) = values.split_at(values.len().min(Self::PIECE - piece.len()));
+            if piece.capacity() < piece.len() + now.len() {
+                let double = piece.len().max(now.len()).min(Self::PIECE - piece.len());
+                piece.reserve_exact(double);
+            }
+            piece.extend_from_slice(now);
+            values = later;
+        }
+    }
+
+    /// How many values there are.
+    pub fn count(&self) -> usize {
+        self.pieces.iter().map(Vec::len).sum()
+    }
+
+    /// What the values take.
+    pub fn bytes(&self) -> usize {
+        self.pieces.iter().map(Vec::capacity).sum::<usize>() * size_of::<f64>()
+    }
+
+    /// Takes the values out.
+    pub fn take_pieces(&mut self) -> Vec<Vec<f64>> {
+        std::mem::take(&mut self.pieces)
+    }
 }
 
 /// The digest of an `approx_quantile` that takes its values by whole blocks.
