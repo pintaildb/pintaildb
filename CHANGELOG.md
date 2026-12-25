@@ -275,7 +275,7 @@
 - `GROUP BY` with many groups is faster on one thread: `sum`, `avg` and `count` over 20 million rows in 2 million groups take 0.8 of the
   time ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
 - `md5`, `md5_number`, `sha1`, `sha256`, `hex` of a text and `to_base64` are several times faster
-  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+  ([#137](https://github.com/pintaildb/pintaildb/pull/137)).
 
 ## 0.2.3
 
