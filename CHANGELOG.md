@@ -264,6 +264,9 @@
 - `len` of an ARRAY takes its length from the type instead of reading the elements, and list functions such as `list_sum` and
   `list_contains` read an ARRAY without copying it value by value: over arrays of ten numbers, `len` takes about 1/20 of the
   time and the others 60% ([#116](https://github.com/pintaildb/pintaildb/pull/116)).
+- The first filter on the elements of a LIST, ARRAY or MAP column of a database file, such as `list_contains(l, 5)`, no longer
+  reads the whole column beforehand to find out which row groups it can skip, in most cases
+  ([#141](https://github.com/pintaildb/pintaildb/pull/141)).
 - ARRAY columns of numbers are read faster from a database file, above all when a filter keeps few rows: with 1 in 1000 rows of
   arrays of ten numbers, a query takes 0.2 to 0.3 of the time. Threads now share the work on a large row group, and less memory is
   needed ([#119](https://github.com/pintaildb/pintaildb/pull/119)).

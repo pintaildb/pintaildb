@@ -1779,6 +1779,11 @@ pub(super) fn column_zone(stored: &PersistentColumn, ty: &LogicalType) -> Result
         has_null,
         ..ColumnZone::default()
     };
+    if matches!(ty.id(), LogicalTypeId::List | LogicalTypeId::Array | LogicalTypeId::Map) {
+        zone.elements = elements_zone(stored, ty, has_null)?.map(Box::new);
+        zone.unknown = zone.elements.is_none();
+        return Ok(zone);
+    }
     // only NULLs: there are no bounds to know
     if !has_valid {
         return Ok(zone);
@@ -1833,6 +1838,41 @@ pub(super) fn column_zone(stored: &PersistentColumn, ty: &LogicalType) -> Result
     }
     zone.unknown |= zone.min.is_none();
     Ok(zone)
+}
+
+/// What the statistics of a stored LIST or ARRAY column say of its elements in a row group, and of a MAP of its values;
+/// `None` where they don't tell. The elements of NULL lists aren't stored, but those of NULL arrays are.
+fn elements_zone(stored: &PersistentColumn, ty: &LogicalType, has_null: bool) -> Result<Option<ColumnZone>> {
+    let (Some(child), Some(child_type)) = (stored.children.first(), ty.child_type()) else {
+        return Ok(None);
+    };
+    if ty.id() == LogicalTypeId::Array && has_null {
+        return Ok(None);
+    }
+    let (child, child_type) = if ty.id() == LogicalTypeId::Map {
+        let has_null = |column: &PersistentColumn| {
+            (column.validity.as_ref()).is_none_or(|v| v.pointers.iter().any(|p| p.statistics.has_null))
+        };
+        let (Some(values), Some((_, value_type))) = (child.children.get(1), child_type.struct_children().get(1)) else {
+            return Ok(None);
+        };
+        if has_null(child) {
+            return Ok(None);
+        }
+        (values, value_type)
+    } else {
+        (child, child_type)
+    };
+    // only elements with bounds of their own
+    if child_type.child_type().is_some() || !child_type.struct_children().is_empty() {
+        return Ok(None);
+    }
+    let zone = column_zone(child, child_type)?;
+    Ok((!zone.unknown).then_some(ColumnZone {
+        lengths: None,
+        has_unicode: false,
+        ..zone
+    }))
 }
 
 /// Whether a bound of the strings of a segment may be a prefix of the string (`TRUNCATED_STATS`).
