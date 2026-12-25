@@ -868,6 +868,10 @@ fn equal_or_is_null(equal: &BoundExpr, nulls: &BoundExpr) -> Option<BoundExprKin
     else {
         return None;
     };
+    // the IS NULL tests evaluate a volatile side again
+    if equal.is_volatile() {
+        return None;
+    }
     let BoundExprKind::Conjunction { and: true, children } = &nulls.kind else {
         return None;
     };

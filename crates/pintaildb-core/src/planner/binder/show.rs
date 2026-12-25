@@ -541,11 +541,7 @@ impl Binder<'_> {
                 .map(|(n, t)| plain_column_info(n, t))
                 .collect());
         }
-        let entry = match self.catalog.get_entry(
-            super::schema_of(name)?.as_deref(),
-            self.search_schema.as_deref(),
-            &name.name,
-        ) {
+        let entry = match self.entry_in_catalog(name)? {
             Ok(entry) => entry,
             // the views of the system catalog (`information_schema`, `pg_catalog`) bind as a reference does
             Err(error) => {
@@ -968,14 +964,7 @@ impl Binder<'_> {
         // own, the rows can differ between runs
         let native_table = !(name.qualification.is_empty()
             && self.ctes.iter().any(|(n, ..)| n.eq_ignore_ascii_case(&name.name)))
-            && matches!(
-                self.catalog.get_entry(
-                    super::schema_of(name)?.as_deref(),
-                    self.search_schema.as_deref(),
-                    &name.name
-                ),
-                Ok(TableOrView::Table(_))
-            );
+            && matches!(self.entry_in_catalog(name)?, Ok(TableOrView::Table(_)));
         let described = self.describe_entry(name)?;
         let mark = |mut op: LogicalOperator| {
             if let LogicalOperatorKind::ExpressionGet { volatile, .. } = &mut op.kind {

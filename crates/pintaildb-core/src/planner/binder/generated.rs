@@ -5,7 +5,7 @@
 //! Generated columns. They are not stored: a reference to one binds its expression instead.
 
 use super::{Binder, Binding, binder_error};
-use crate::catalog::{GeneratedColumn, TableCatalogEntry};
+use crate::catalog::{Catalog, DEFAULT_SCHEMA, GeneratedColumn, SchemaCatalogEntry, TEMP_SCHEMA, TableCatalogEntry};
 use crate::function::binder::expression_return_type;
 use crate::function::combine_types::normalize_type;
 use crate::planner::column_binding_resolver::resolve_expression;
@@ -98,6 +98,77 @@ pub(super) fn table_binding(
 }
 
 impl Binder<'_> {
+    /// [`Self::name_own_entries`] of a table of the database this binder binds in.
+    pub(super) fn name_entries_of_this_database(&self, binding: &mut Binding, table: &TableCatalogEntry) {
+        if let Some(database) = self.database() {
+            self.name_own_entries(binding, table, self.catalog, database);
+        }
+    }
+
+    /// The generated columns of a table of `database` use its macros and types without its name. A statement binds
+    /// them where it reads the column, so they get the name unless that is the connection's default database. (The C++
+    /// baseline does not find them there.)
+    pub(super) fn name_own_entries(
+        &self,
+        binding: &mut Binding,
+        table: &TableCatalogEntry,
+        catalog: &Catalog,
+        database: &str,
+    ) {
+        let is_default = self
+            .session
+            .as_ref()
+            .is_none_or(|session| session.default_database.eq_ignore_ascii_case(database));
+        if table.schema == TEMP_SCHEMA {
+            return;
+        }
+        // a schema of its database, also where a database has the same name
+        let is_database = |name: &str| {
+            let session = self.session.as_ref();
+            name.eq_ignore_ascii_case(database) || session.is_some_and(|s| (s.attached_catalog)(name).is_some())
+        };
+        let is_schema = |qualification: &[String]| matches!(qualification, [first] if !first.is_empty() && catalog.get_schema(first).is_some() && is_database(first));
+        let schema_with = |has: &dyn Fn(&SchemaCatalogEntry) -> bool| {
+            [table.schema.as_str(), DEFAULT_SCHEMA]
+                .into_iter()
+                .find(|schema| catalog.get_schema(schema).is_some_and(|schema| has(&schema)))
+        };
+        let name_type = |e: &mut Expr| {
+            if let ExprKind::Type(ty) = &mut e.kind
+                && is_schema(&ty.name.qualification)
+            {
+                ty.name.qualification.insert(0, database.to_string());
+            }
+            if let ExprKind::Type(ty) = &mut e.kind
+                && !is_default
+                && ty.name.qualification.is_empty()
+                && let Some(schema) = schema_with(&|schema| schema.get_type(&ty.name.name).is_some())
+            {
+                ty.name.qualification = vec![database.to_string(), schema.to_string()];
+            }
+        };
+        for expr in binding.generated.iter_mut().flatten() {
+            visit_expr_mut(expr, &mut |e| match &mut e.kind {
+                ExprKind::Function(call) if is_schema(&call.name.qualification) => {
+                    call.name.qualification.insert(0, database.to_string());
+                }
+                ExprKind::Function(call) if !is_default && call.name.qualification.is_empty() => {
+                    let is_own = |schema: &SchemaCatalogEntry| {
+                        (schema.get_macro(&call.name.name, false)).is_some_and(|entry| !entry.internal)
+                    };
+                    if let Some(schema) = schema_with(&is_own) {
+                        call.name.qualification = vec![database.to_string(), schema.to_string()];
+                    }
+                }
+                ExprKind::Cast {
+                    target: ast::CastType::Parsed(target),
+                    ..
+                } => visit_expr_mut(target, &mut |e| name_type(e)),
+                _ => {}
+            });
+        }
+    }
+
     /// `BindGeneratedColumns`: for `parsed`, a whole column list; each column is bound after what it reads.
     pub(super) fn bind_generated_columns(
         &self,

@@ -107,12 +107,16 @@ impl BufferManager {
         self.provisional.lock().insert(id, Provisional::Flushed(block));
     }
 
-    /// The blocks of an append that went: nothing reads them any more.
-    pub fn drop_provisional(&self, ids: &[u64]) {
-        let mut provisional = self.provisional.lock();
-        for id in ids {
-            provisional.remove(id);
-        }
+    /// Block `id` of an append went: nothing reads it by this id any more.
+    pub fn drop_provisional(&self, id: u64) {
+        let gone = self.provisional.lock().remove(&id);
+        drop(gone);
+    }
+
+    /// For tests: how many blocks of appends it knows by an id of their own.
+    #[doc(hidden)]
+    pub fn provisional_blocks(&self) -> usize {
+        self.provisional.lock().len()
     }
 
     /// The block of the file that `id` is, where it is one an append wrote; `id` itself otherwise or while it isn't

@@ -16,7 +16,7 @@ use crate::function::math::bind_decimal_round;
 use crate::function::nested::{bind_nested_function, is_nested_function};
 use crate::function::variant::{bind_variant_function, is_variant_function};
 use crate::function::{BuiltinFunctions, typeof_constant};
-use crate::optimizer::optimize;
+use crate::optimizer::{equals, optimize};
 use crate::planner::column_binding_resolver::resolve_column_bindings;
 use crate::planner::expression::{
     BoundExpr, BoundExprKind, BoundOperator, BoundSubquery, ColumnBinding, SequenceOp, SubqueryKind,
@@ -418,19 +418,35 @@ impl Binder<'_> {
         }
     }
 
+    /// The user type of a schema or database that `name` is qualified by.
+    fn type_in_schema(&self, name: &ast::QualifiedName) -> Result<Option<LogicalType>> {
+        self.check_ambiguous(name)?;
+        if let Some((catalog, schema, _)) = self.other_database_of(name) {
+            return catalog.get_type(Some(&schema), None, &name.name);
+        }
+        let found = match self.schema_of(name)? {
+            Some(schema) => self.catalog.get_type(Some(&schema), None, &name.name)?,
+            None => self
+                .find_in_own_database(|schema| schema.get_type(&name.name))
+                .map(|found| found.entry),
+        };
+        if found.is_some() {
+            self.note_used_type(&name.name);
+        }
+        Ok(found)
+    }
+
     fn bind_type_located(&self, target: &CastType) -> Result<LogicalType> {
-        let (original, children): (&str, &[Expr]) =
-            match target {
-                CastType::Resolved(ty) if ty.contains_unbound() => return self.bind_named_type(ty),
-                CastType::Resolved(ty) => return Ok(ty.clone()),
-                CastType::Builtin(name) => (&**name, &[]),
-                CastType::Parsed(expr) => match &expr.kind {
-                    ExprKind::Type(TypeExpr { name, children }) => {
-                        if !name.qualification.is_empty() {
-                            let schema = self.schema_of(name)?;
-                            // `Catalog::LookupEntry`: a missing schema is a missing type, except that a nested
-                            // schema path is named
-                            let found = self.catalog.get_type(schema.as_deref(), None, &name.name).or_else(|error| {
+        let (original, children): (&str, &[Expr]) = match target {
+            CastType::Resolved(ty) if ty.contains_unbound() => return self.bind_named_type(ty),
+            CastType::Resolved(ty) => return Ok(ty.clone()),
+            CastType::Builtin(name) => (&**name, &[]),
+            CastType::Parsed(expr) => match &expr.kind {
+                ExprKind::Type(TypeExpr { name, children }) => {
+                    if !name.qualification.is_empty() {
+                        // `Catalog::LookupEntry`: a missing schema is a missing type, except that a nested
+                        // schema path is named
+                        let found = self.type_in_schema(name).or_else(|error| {
                             if error.kind != ErrorKind::Catalog || !error.message.starts_with("Schema with name") {
                                 return Err(error);
                             }
@@ -447,70 +463,59 @@ impl Binder<'_> {
                             }
                             Ok(None)
                         })?;
-                            if let Some(ty) = found {
-                                self.note_used_type(&name.name);
+                        if let Some(ty) = found {
+                            return Ok(ty);
+                        }
+                        // `catalog.type`: a name that is no schema can be a database
+                        if let [catalog] = name.qualification.as_slice() {
+                            // without a session (a stored definition) the database is this one
+                            let attached = if catalog.eq_ignore_ascii_case(&self.catalog.name)
+                                || self
+                                    .database()
+                                    .is_none_or(|database| database.eq_ignore_ascii_case(catalog))
+                            {
+                                self.catalog.get_type(Some("main"), None, &name.name)?
+                            } else {
+                                self.session
+                                    .as_ref()
+                                    .and_then(|session| (session.attached_catalog)(catalog))
+                                    .map(|attached| attached.get_type(Some("main"), None, &name.name))
+                                    .transpose()?
+                                    .flatten()
+                            };
+                            if let Some(ty) = attached {
                                 return Ok(ty);
                             }
-                            // `catalog.type`: a name that is no schema can be a database
-                            if let [catalog] = name.qualification.as_slice() {
-                                // without a session (a stored definition) the database is this one
-                                let attached = if catalog.eq_ignore_ascii_case(&self.catalog.name)
-                                    || self
-                                        .session
-                                        .as_ref()
-                                        .is_none_or(|s| s.database.eq_ignore_ascii_case(catalog))
-                                {
-                                    self.catalog.get_type(Some("main"), None, &name.name)?
-                                } else {
-                                    self.session
-                                        .as_ref()
-                                        .and_then(|session| (session.attached_catalog)(catalog))
-                                        .map(|attached| attached.get_type(Some("main"), None, &name.name))
-                                        .transpose()?
-                                        .flatten()
-                                };
-                                if let Some(ty) = attached {
-                                    return Ok(ty);
-                                }
-                            }
-                            // the built-in types are found in `main` too
-                            let in_main = name
-                                .qualification
-                                .iter()
-                                .rev()
-                                .find(|q| !q.is_empty())
-                                .is_some_and(|q| q.eq_ignore_ascii_case("main"));
-                            if !in_main || builtin_type(&name.name.to_lowercase()).is_none() {
-                                return Err(Error::new(
-                                    ErrorKind::Catalog,
-                                    format!("Type with name {} does not exist!", name.name),
-                                ));
-                            }
                         }
-                        (name.name.as_str(), children.as_slice())
-                    }
-                    _ => return Err(crate::unported(format!("type expression {expr}"))),
-                },
-            };
-        let name = original.to_lowercase();
-        // and else along the search path, which for a statement routed to another database has the default one
-        let found = match self.catalog.get_type(None, self.search_schema.as_deref(), &name)? {
-            Some(ty) => {
-                self.note_used_type(&name);
-                Some(ty)
-            }
-            None => match &self.session {
-                Some(session) if !session.default_database.eq_ignore_ascii_case(&session.database) => {
-                    match (session.attached_catalog)(&session.default_database) {
-                        Some(default) if !std::ptr::eq(Arc::as_ptr(&default), self.catalog) => {
-                            default.get_type(None, None, &name)?
+                        // the built-in types are found in `main` too
+                        let in_main = name
+                            .qualification
+                            .iter()
+                            .rev()
+                            .find(|q| !q.is_empty())
+                            .is_some_and(|q| q.eq_ignore_ascii_case("main"));
+                        let built_in = |name: &str| builtin_type(name).is_some() || name == "json";
+                        // (or by a database alone, as the views of the system catalog)
+                        let in_system = in_main || self.system_qualification(name).is_empty();
+                        if !in_system || !built_in(&name.name.to_lowercase()) {
+                            return Err(Error::new(
+                                ErrorKind::Catalog,
+                                format!("Type with name {} does not exist!", name.name),
+                            ));
                         }
-                        _ => None,
                     }
+                    (name.name.as_str(), children.as_slice())
                 }
-                _ => None,
+                _ => return Err(crate::unported(format!("type expression {expr}"))),
             },
         };
+        let name = original.to_lowercase();
+        let found = self.find_on_path(|schema| schema.get_type(&name)).map(|found| {
+            if found.other.is_none() {
+                self.note_used_type(&name);
+            }
+            found.entry
+        });
         // the types a client registered are in the system catalog, at the end of the search path
         let found = found.or_else(|| self.user_type(&name));
         if let Some(ty) = found {
@@ -2178,7 +2183,14 @@ impl Binder<'_> {
                 child.return_type = LogicalType::varchar_collation(collation);
                 child
             }
-            ExprKind::Case { checks, else_expr } => self.bind_case(checks, else_expr)?,
+            ExprKind::Case {
+                checks,
+                else_expr,
+                simple,
+            } => match simple.0.then(|| self.bind_volatile_case(checks, else_expr)).flatten() {
+                Some(bound) => bound,
+                None => self.bind_case(checks, else_expr)?,
+            },
             ExprKind::Between { input, lower, upper } => self.bind_between(input, lower, upper)?,
             ExprKind::Operator {
                 op: op @ (OperatorType::In | OperatorType::NotIn),
@@ -2401,9 +2413,8 @@ impl Binder<'_> {
                             [catalog, schema]
                                 if (catalog.eq_ignore_ascii_case(DEFAULT_CATALOG)
                                     || self
-                                        .session
-                                        .as_ref()
-                                        .is_some_and(|s| catalog.eq_ignore_ascii_case(&s.database)))
+                                        .database()
+                                        .is_some_and(|database| catalog.eq_ignore_ascii_case(database)))
                                     && self.catalog.get_schema(schema).is_some() =>
                             {
                                 Some(schema.as_str())
@@ -3438,21 +3449,11 @@ impl Binder<'_> {
                 .is_some_and(|version| version < pintaildb_common::serializer::StorageVersion::V2_0_0)
         };
         let session = self.session.as_ref();
-        // `BindSchemaOrCatalog`: a lone qualifier that names both a schema here and another database is ambiguous
-        if let (Some(session), [first]) = (session, name.qualification.as_slice())
-            && self.catalog.get_schema(first).is_some()
-            && !first.eq_ignore_ascii_case(&session.database)
-            && (session.attached_catalog)(first).is_some_and(|other| !std::ptr::eq(Arc::as_ptr(&other), self.catalog))
-        {
-            return Err(binder_error(format!(
-                "Ambiguous reference to catalog or schema \"{first}\" - use a fully qualified path like '{}.{}'",
-                pintaildb_parser::ast::sql_identifier(&session.database),
-                pintaildb_parser::ast::sql_identifier(first),
-            )));
-        }
-        if let Some((catalog, schema)) = self.other_database_of(name) {
-            let sequence = catalog.get_sequence(schema.as_deref(), None, &name.name)?;
-            return Ok((sequence, name.qualification.first().cloned(), prior_to_v2(&catalog)));
+        let own_database = self.database().map(str::to_string);
+        self.check_ambiguous(name)?;
+        if let Some((catalog, schema, database)) = self.other_database_of(name) {
+            let sequence = catalog.get_sequence(Some(&schema), None, &name.name)?;
+            return Ok((sequence, Some(database), prior_to_v2(&catalog)));
         }
         let mut schema = self.schema_of(name)?;
         // a stored DEFAULT bound as the file loads, before it has the name it is attached by: what
@@ -3472,37 +3473,40 @@ impl Binder<'_> {
                 .and_then(|temp| temp.get_sequence(&sequence.name))
                 .is_some_and(|temp| Arc::ptr_eq(&temp, sequence))
         };
-        match self
-            .catalog
-            .get_sequence(schema.as_deref(), self.search_schema.as_deref(), &name.name)
-        {
-            Ok(sequence) => {
-                // a temporary sequence is stored nowhere
-                let stored = !temporary(&sequence);
-                let database = stored.then(|| session.map(|s| s.database.clone())).flatten();
-                Ok((sequence, database, stored && prior_to_v2(self.catalog)))
+        let (sequence, other) = if name.qualification.is_empty() {
+            match self.find_on_path(|schema| schema.get_sequence(&name.name)) {
+                Some(found) => (found.entry, found.other),
+                None => return Err(crate::catalog::missing_entry("Sequence", &name.name)),
             }
-            Err(error) => {
-                // past the search path of this database comes that of the connection's default one
-                let fallback = session
-                    .filter(|_| name.qualification.is_empty())
-                    .filter(|s| !s.default_database.eq_ignore_ascii_case(&s.database))
-                    .and_then(|s| Some(((s.attached_catalog)(&s.default_database)?, s.default_database.clone())))
-                    .and_then(|(catalog, database)| {
-                        let sequence = catalog.get_sequence(None, None, &name.name).ok()?;
-                        Some((sequence, Some(database), prior_to_v2(&catalog)))
-                    });
-                fallback.ok_or(error)
-            }
+        } else {
+            let sequence = match schema.as_deref() {
+                Some(schema) => self.catalog.get_sequence(Some(schema), None, &name.name)?,
+                None => self
+                    .find_in_own_database(|schema| schema.get_sequence(&name.name))
+                    .map(|found| found.entry)
+                    .ok_or_else(|| crate::catalog::missing_entry("Sequence", &name.name))?,
+            };
+            (sequence, None)
+        };
+        if let Some((catalog, database)) = other {
+            return Ok((sequence, Some(database), prior_to_v2(&catalog)));
         }
+        // a temporary sequence is stored nowhere
+        let stored = !temporary(&sequence);
+        let database = own_database.filter(|_| stored);
+        Ok((sequence, database, stored && prior_to_v2(self.catalog)))
     }
 
-    /// `BaseSelectBinder::TryBindGroup` + `BindGroup`: a reference to the group `expr` matches.
+    /// `BaseSelectBinder::TryBindGroup`: a reference to the group `expr` matches.
     pub(super) fn try_bind_group(&self, expr: &Expr) -> Option<BoundExpr> {
         let group = self.find_group(expr)?;
-        let state = self.aggregates.as_ref()?;
         // `BindGroup` names the reference after the expression (`GetName`)
-        let name = super::statements::expression_name(expr);
+        Some(self.bind_group(group, super::statements::expression_name(expr)))
+    }
+
+    /// `BaseSelectBinder::BindGroup`: a reference to the group at `group`.
+    pub(super) fn bind_group(&self, group: usize, name: String) -> BoundExpr {
+        let state = self.aggregates.as_ref().expect("groups are bound in a SELECT");
         if let Some((_, aggregate)) = state.collated_groups.iter().find(|(g, _)| *g == group) {
             let return_type = state.aggregates[*aggregate].return_type.clone();
             let first = BoundExpr::column_ref(
@@ -3511,7 +3515,7 @@ impl Binder<'_> {
                 name.clone(),
             );
             if state.grouping_set_count <= 1 {
-                return Some(first);
+                return first;
             }
             // with grouping sets, NULL where the set does not have the group
             let collated = BoundExpr::column_ref(
@@ -3527,22 +3531,20 @@ impl Binder<'_> {
                 LogicalType::BOOLEAN,
             );
             let null = BoundExpr::constant(Value::null(return_type.clone()));
-            return Some(
-                BoundExpr::new(
-                    BoundExprKind::Case {
-                        checks: vec![(is_null, null)],
-                        else_expr: Box::new(first),
-                    },
-                    return_type,
-                )
-                .with_alias(name.clone()),
-            );
+            return BoundExpr::new(
+                BoundExprKind::Case {
+                    checks: vec![(is_null, null)],
+                    else_expr: Box::new(first),
+                },
+                return_type,
+            )
+            .with_alias(name.clone());
         }
-        Some(BoundExpr::column_ref(
+        BoundExpr::column_ref(
             ColumnBinding::new(state.group_index, group),
             state.groups[group].return_type.clone(),
             name.clone(),
-        ))
+        )
     }
 
     /// `BaseSelectBinder::TryBindGroup`: the group `expr` matches.
@@ -3721,7 +3723,7 @@ impl Binder<'_> {
             );
         }
         let (default_database, set_paths) = match &self.session {
-            Some(session) => (session.database.clone(), session.search_entries.clone()),
+            Some(session) => (session.default_database.clone(), session.search_entries.clone()),
             None => (self.catalog.name.clone(), Vec::new()),
         };
         let set_paths = if set_paths.is_empty() {
@@ -3804,7 +3806,7 @@ impl Binder<'_> {
             let database = self
                 .session
                 .as_ref()
-                .map_or_else(|| self.catalog.name.clone(), |s| s.database.clone());
+                .map_or_else(|| self.catalog.name.clone(), |s| s.default_database.clone());
             return Ok(Some(BoundExpr::constant(Value::varchar(database))));
         }
         if name == "current_schema" && function.args.is_empty() {
@@ -4026,19 +4028,6 @@ impl Binder<'_> {
             (1, "quantile_cont" | "quantile_disc") => 2,
             _ => 0,
         };
-        if ordered_set == 2
-            && let Some(parameter) = children.last_mut()
-            && parameter.is_foldable()
-        {
-            let value = evaluate_scalar(parameter)?;
-            if matches!(value.data(), ValueData::List(items) if items.is_empty()) {
-                return Err(binder_error("Empty list in percentile not allowed"));
-            }
-            let node = &function.order_by[0];
-            let order = self.options.resolve_order(node.order, node.nulls).order;
-            let descending = order == pintaildb_common::sort_key::OrderType::Descending;
-            *parameter = BoundExpr::constant(negate_fractions(&value, descending)?);
-        }
         let mut order_by = Vec::with_capacity(function.order_by.len());
         for node in &function.order_by {
             if !self.options.order_by_non_integer_literal
@@ -4052,6 +4041,30 @@ impl Binder<'_> {
             }
             let expr = self.bind_expression(&node.expr)?;
             order_by.push((expr, self.options.resolve_order(node.order, node.nulls)));
+        }
+        if ordered_set == 2 {
+            // a descending order turns the fraction around, but only the order of the values themselves: another one
+            // has no effect. Bound subqueries are never equal, so equal expressions as written count too.
+            fn uncast(expr: &BoundExpr) -> &BoundExpr {
+                match &expr.kind {
+                    BoundExprKind::Cast { child, .. } if child.return_type == expr.return_type => uncast(child),
+                    _ => expr,
+                }
+            }
+            let order_as_written = &function.order_by[0].expr;
+            let orders_input = children.len() < ordered_set
+                || function.args[0].expr == *order_as_written
+                || equals(uncast(&children[0]), uncast(&order_by[0].0));
+            let descending = orders_input && order_by[0].1.order == pintaildb_common::sort_key::OrderType::Descending;
+            if let Some(parameter) = children.last_mut()
+                && parameter.is_foldable()
+            {
+                let value = evaluate_scalar(parameter)?;
+                if matches!(value.data(), ValueData::List(items) if items.is_empty()) {
+                    return Err(binder_error("Empty list in percentile not allowed"));
+                }
+                *parameter = BoundExpr::constant(negate_fractions(&value, descending)?);
+            }
         }
         if ordered_set > 0 {
             if children.len() < ordered_set {
@@ -4377,6 +4390,80 @@ fn try_comparison_type(left: &LogicalType, right: &LogicalType, is_equality: boo
 }
 
 impl Binder<'_> {
+    /// `CASE x WHEN a THEN ... WHEN b THEN ...` of a volatile `x`, which every comparison must see the same value of:
+    /// `list_transform([x], lambda v: CASE WHEN v = a THEN ... END)[1]`. None where one comparison or an `x` that is
+    /// not volatile makes that needless, and where a lambda can't hold the rest (subqueries, windows, aggregates).
+    fn bind_volatile_case(&mut self, checks: &[(Expr, Expr)], else_expr: &Expr) -> Option<BoundExpr> {
+        use super::pivot::{has_subquery, has_window};
+        fn comparisons(when: &mut Expr) -> &mut [Expr] {
+            if !matches!(when.kind, ExprKind::Conjunction { and: false, .. }) {
+                return std::slice::from_mut(when);
+            }
+            match &mut when.kind {
+                ExprKind::Conjunction { children, .. } => children,
+                _ => unreachable!("a conjunction"),
+            }
+        }
+        let mut checks = checks.to_vec();
+        // a name that none of the expressions has
+        let written = |name: &str| {
+            let has = |e: &Expr| e.to_string().contains(name);
+            has(else_expr) || checks.iter().any(|(when, then)| has(when) || has(then))
+        };
+        let mut name = "__case_operand".to_string();
+        while written(&name) {
+            name.push('_');
+        }
+        let mut operand = None;
+        let mut count = 0;
+        for (when, _) in &mut checks {
+            for comparison in comparisons(when) {
+                let ExprKind::Comparison { left, .. } = &mut comparison.kind else {
+                    return None;
+                };
+                let left = std::mem::replace(&mut **left, Expr::column(vec![name.clone()]));
+                operand.get_or_insert(left);
+                count += 1;
+            }
+        }
+        let operand = operand.filter(|_| count > 1)?;
+        let (mut has_call, mut has_unnest) = (false, false);
+        visit_expr_mut(&mut operand.clone(), &mut |e| {
+            if let ExprKind::Function(function) = &e.kind {
+                has_call = true;
+                has_unnest |= function.name.name.eq_ignore_ascii_case("unnest");
+            }
+        });
+        let rest = || checks.iter().flat_map(|(when, then)| [when, then]).chain([else_expr]);
+        if !has_call || has_unnest || has_window(&operand) || rest().any(|e| has_subquery(e) || has_window(e)) {
+            return None;
+        }
+        // what is bound for nothing leaves no aggregates behind
+        let (aggregates, scopes) = (self.aggregates.clone(), self.lambda_scopes.len());
+        let bind = || {
+            if !self.bind_expression(&operand).ok()?.is_volatile() {
+                return None;
+            }
+            let body = ExprKind::Case {
+                checks,
+                else_expr: Box::new(else_expr.clone()),
+                simple: Default::default(),
+            };
+            let list = FunctionExpr::new("list_value", vec![operand]).into();
+            let lambda = Expr::lambda(&[name], body.into());
+            let results = FunctionExpr::new("list_transform", vec![list, lambda]).into();
+            let first = Expr::constant(Literal::integer(1));
+            self.bind_expression(&FunctionExpr::new("list_extract", vec![results, first]).into())
+                .ok()
+        };
+        let bound = bind();
+        if bound.is_none() {
+            self.aggregates = aggregates;
+            self.lambda_scopes.truncate(scopes);
+        }
+        bound
+    }
+
     /// `ExpressionBinder::BindExpression(CaseExpression)`.
     fn bind_case(&mut self, checks: &[(Expr, Expr)], else_expr: &Expr) -> Result<BoundExpr> {
         let mut bound = Vec::with_capacity(checks.len());

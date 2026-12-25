@@ -17,7 +17,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Weak;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub const FILE_HEADER_SIZE: usize = 4096;
 /// `sizeof(idx_t)`: the checksum in front of a block.
@@ -377,6 +377,8 @@ pub struct SingleFileBlockManager {
     steps: Steps,
     /// see [`Self::fail_next_sync`]
     failing: AtomicBool,
+    /// see [`Self::leave_room`]
+    room: AtomicUsize,
 }
 
 thread_local! {
@@ -631,6 +633,7 @@ impl SingleFileBlockManager {
             recorded: Mutex::new(None),
             steps: Steps::default(),
             failing: AtomicBool::new(false),
+            room: AtomicUsize::new(usize::MAX),
         };
         blocks.find_copies(size);
         if !read_only {
@@ -1161,6 +1164,7 @@ impl SingleFileBlockManager {
         let mut buffer = vec![0; alloc_size];
         buffer[header_size..].copy_from_slice(data);
         let location = BLOCK_START + block_id * alloc_size as u64;
+        self.take_room()?;
         write_checked(
             &mut *self.writer()?,
             &self.path,
@@ -1357,6 +1361,20 @@ impl SingleFileBlockManager {
     #[doc(hidden)]
     pub fn fail_next_sync(&self) {
         self.failing.store(true, Ordering::SeqCst);
+    }
+
+    /// For tests: the disk takes `blocks` more blocks, and then it is full, until it has room again.
+    #[doc(hidden)]
+    pub fn leave_room(&self, blocks: usize) {
+        self.room.store(blocks, Ordering::SeqCst);
+    }
+
+    fn take_room(&self) -> Result<()> {
+        if self.room.load(Ordering::Relaxed) == usize::MAX {
+            return Ok(());
+        }
+        let left = (self.room).fetch_update(Ordering::SeqCst, Ordering::SeqCst, |room| room.checked_sub(1));
+        (left.map(|_| ())).map_err(|_| io_error(&self.path, std::io::ErrorKind::StorageFull.into()))
     }
 
     /// For tests: records what is done to the file from now on, and gives what was since the last call.
