@@ -225,6 +225,9 @@
 - `first`, `last`, `any_value`, `arg_min` and `arg_max` without GROUP BY use all threads, and so do sums and other aggregates in
   the same SELECT. The result stays that of one thread
   ([#131](https://github.com/pintaildb/pintaildb/pull/131)).
+- Queries on workers use all threads of each worker, also for the rows that workers send each other: joins and GROUP BY
+  behind such an exchange ran on one thread before
+  ([#132](https://github.com/pintaildb/pintaildb/pull/132)).
 - `first`, `last` and `any_value` with ORDER BY several columns are about 3 to 4 times as fast, and so are `arg_min` and
   `arg_max` of DOUBLE, FLOAT, BOOLEAN and INTERVAL values
   ([#118](https://github.com/pintaildb/pintaildb/pull/118)).
