@@ -266,6 +266,8 @@
 
 ### Performance
 
+- After a `DELETE` of a few rows from a table in a file, a filter still skips the row groups that can't have a match. Until now
+  it read its column in all of them, up to the next checkpoint.
 - `median`, `quantile_cont` and `quantile_disc` of many numbers, dates and times find their values on all threads, and no
   longer copy them all into one list first
   ([#148](https://github.com/pintaildb/pintaildb/pull/148)).

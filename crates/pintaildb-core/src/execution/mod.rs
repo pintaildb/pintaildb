@@ -1122,6 +1122,7 @@ fn physical_of(
                 sample,
                 extracts,
                 rows_read: std::sync::atomic::AtomicU64::new(0),
+                groups_read: parking_lot::Mutex::new(None),
                 vector_prune: std::sync::OnceLock::new(),
                 vector_zones: std::sync::OnceLock::new(),
                 summed: Vec::new(),
