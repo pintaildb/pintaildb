@@ -182,6 +182,11 @@
   so do GROUP BY, DISTINCT, joins and ORDER BY: `İ` equals `i`, and `ΑΣ` equals `ασ`. If a UNIQUE index on `lower(...)`
   or `upper(...)` now has two equal texts, writing to the file gives a "Duplicate key" error until one of the rows or the index
   is dropped ([#108](https://github.com/pintaildb/pintaildb/pull/108)).
+- Filters by a function of a LIST or MAP column with NULLs, such as `len(l) = 3` or `list_sum(l) > 0`, find all their rows. They
+  could find none, also in Parquet files without NULLs, and DELETE and UPDATE with such a filter left rows out
+  ([#127](https://github.com/pintaildb/pintaildb/pull/127)).
+- `list_contains` and other searches in filters on a list column of a Parquet file find their rows where the lists have many NULL
+  elements ([#127](https://github.com/pintaildb/pintaildb/pull/127)).
 
 ### Performance
 
