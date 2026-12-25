@@ -42,6 +42,11 @@ impl<T> MorselOrder<T> {
         self.threads = self.threads.saturating_sub(1);
     }
 
+    /// Whether no thread is at work.
+    pub fn is_idle(&self) -> bool {
+        self.threads == 0
+    }
+
     /// Whether what is made of `batch` goes next.
     pub fn is_next(&self, batch: usize) -> bool {
         self.next == batch

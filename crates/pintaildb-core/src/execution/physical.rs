@@ -5005,6 +5005,9 @@ pub struct PhysicalAggregate {
     /// whether the state of a thread went into `state` (one that spilled), so that `state` has more
     /// than what pipelines on one thread sank
     merged_locals: AtomicBool,
+    /// of an aggregate that goes by the order of its rows ([`Self::merges_in_order`]), the states of morsels that were
+    /// done before an earlier one was
+    morsels: Mutex<super::morsel_order::MorselOrder<AggregateSinkState>>,
     output: Mutex<Vec<DataChunk>>,
     /// where rows go past the memory limit, for an aggregate that can spill
     spill: Option<AggregateSpill>,
@@ -5985,6 +5988,7 @@ impl PhysicalAggregate {
             state: Mutex::new(state),
             locals: Mutex::default(),
             merged_locals: AtomicBool::new(false),
+            morsels: Mutex::default(),
             output: Mutex::default(),
         }
         .with_spill()
@@ -8017,7 +8021,8 @@ impl PhysicalAggregate {
 impl PhysicalOperator for PhysicalAggregate {
     /// `PhysicalHashAggregate`, `PhysicalPerfectHashAggregate` and `PhysicalUngroupedAggregate`
     fn external_input(&self) -> ExternalInput {
-        if self.partitioned {
+        // (rows pushed from the threads of a CTE or of the branches of a UNION come in no order)
+        if self.partitioned || self.merges_in_order() {
             ExternalInput::Unsupported
         } else {
             ExternalInput::Pipelined
@@ -8048,6 +8053,8 @@ impl PhysicalOperator for PhysicalAggregate {
         self.sink_chunk(chunk, &mut states, self.spill.as_ref().map(|s| &s.target))
     }
     fn parallel_sink(&self) -> bool {
+        use crate::function::aggregates::AggregateKind::{AnyValue, First, Last};
+        let in_order = self.merges_in_order();
         self.grouping_sets.len() == 1
             && self.groups.iter().all(parallel_expression)
             && self.aggregates.iter().all(|a| {
@@ -8060,9 +8067,9 @@ impl PhysicalOperator for PhysicalAggregate {
                         || (self.has_few_groups()
                             && a.children.first().is_some_and(|input| a.function.splits_exactly(&input.return_type)))
                         // `arg_min` and `arg_max` of groups: a thread's best row of a group, the better of them kept,
-                        // as C++'s threads combine `ArgMinMaxState`s. Without groups they see their rows in order, as
-                        // C++'s ungrouped aggregate does an aggregate that depends on it (`SinkOrderDependent`)
-                        || (a.function.kind.keeps_best_row() && !self.groups.is_empty())
+                        // as C++'s threads combine `ArgMinMaxState`s
+                        || (a.function.kind.keeps_best_row() && (in_order || !self.groups.is_empty()))
+                        || (in_order && matches!(a.function.kind, First | Last | AnyValue))
                         || a.function.kind
                             == crate::function::aggregates::AggregateKind::Holistic(
                                 crate::function::holistic::Holistic::CombineAggr,
@@ -8086,15 +8093,24 @@ impl PhysicalOperator for PhysicalAggregate {
         if let Some(spill) = &self.spill {
             spill.threads.store(true, Ordering::Relaxed);
         }
+        if self.merges_in_order() {
+            self.morsels.lock().start_thread();
+        }
         Box::new(states)
     }
     fn sink_local(&self, local: &mut LocalSinkState, _batch: usize, chunk: &DataChunk) -> Result<()> {
         let states: &mut Vec<AggregateSinkState> = local.downcast_mut().expect("aggregate local state");
         self.sink_chunk(chunk, states, self.spill.as_ref().map(|s| &s.target))
     }
-    fn batch_done_local(&self, local: &mut LocalSinkState, _batch: usize) -> Result<()> {
+    fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
         // the groups of the next morsel are not known to go on from those of this one
         let states: &mut Vec<AggregateSinkState> = local.downcast_mut().expect("aggregate local state");
+        if self.merges_in_order() {
+            let morsel = std::mem::replace(&mut states[0], AggregateSinkState::new(Vec::new(), &self.aggregates));
+            // held until they are combined: another thread may be done with the next ones
+            let mut order = self.morsels.lock();
+            return self.merge_morsels(order.done(batch, morsel));
+        }
         for table in states.iter_mut().filter_map(|state| state.table.as_mut()) {
             table.cut();
         }
@@ -8104,6 +8120,13 @@ impl PhysicalOperator for PhysicalAggregate {
         let mut local = *local
             .downcast::<Vec<AggregateSinkState>>()
             .expect("aggregate local state");
+        if self.merges_in_order() {
+            // each of its morsels is done and went to the others
+            let mut order = self.morsels.lock();
+            order.end_thread();
+            let rest = if order.is_idle() { order.rest() } else { Vec::new() };
+            return self.merge_morsels(rest);
+        }
         for state in &mut local {
             self.flush_entries(state)?;
         }
@@ -8462,6 +8485,35 @@ fn slots_of_one(ranges: &[PerfectHashGroup], column: &Vector, count: usize, rows
 }
 
 impl PhysicalAggregate {
+    /// Whether threads keep a state per morsel, and the states of the morsels are combined in the order of the input: an
+    /// aggregate without groups whose result can depend on which row came first (`first`, `last`, `any_value`, and
+    /// `arg_min` and `arg_max` where keys are equal), so that it gives what one thread would. C++ gives such an
+    /// aggregate its rows on one thread (`SinkOrderDependent`).
+    fn merges_in_order(&self) -> bool {
+        use crate::function::aggregates::AggregateKind::{AnyValue, First, Last};
+        self.groups.is_empty()
+            && self.grouping_sets.len() == 1
+            && self
+                .aggregates
+                .iter()
+                .any(|a| a.function.kind.keeps_best_row() || matches!(a.function.kind, First | Last | AnyValue))
+            // states of a value per row would be as many as before, and may have to go to files
+            && !self.keeps_values()
+    }
+
+    /// Combines the states of morsels, which come in the order of the input, into the aggregate's.
+    fn merge_morsels(&self, morsels: Vec<AggregateSinkState>) -> Result<()> {
+        if morsels.is_empty() {
+            return Ok(());
+        }
+        self.merged_locals.store(true, Ordering::Relaxed);
+        let mut states = self.state.lock();
+        for morsel in morsels {
+            self.merge_groups(&mut states[0], morsel)?;
+        }
+        Ok(())
+    }
+
     /// Whether there are surely few groups: none are asked for, or the bounds of their values allow no more than some
     /// thousands (`perfect_ht_threshold` by default). Only then do threads each keep states with the values of their
     /// rows: with many groups of few rows, most groups would have a state in every thread, which takes more memory and
