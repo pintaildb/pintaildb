@@ -2422,6 +2422,7 @@ impl Exporter<'_> {
                     ExprKind::Case {
                         checks: vec![(Expr::operator(OperatorType::IsNull, vec![position.clone()]), fallback)],
                         else_expr: Box::new(element),
+                        simple: Default::default(),
                     }
                     .into()
                 } else {
@@ -2997,6 +2998,7 @@ impl Exporter<'_> {
         Ok(ExprKind::Case {
             checks,
             else_expr: Box::new(Expr::constant(Literal::boolean(false))),
+            simple: Default::default(),
         }
         .into())
     }
@@ -3267,6 +3269,7 @@ impl Exporter<'_> {
                 ExprKind::Case {
                     checks: sql,
                     else_expr: Box::new(self.expr(scope, else_expr)?),
+                    simple: Default::default(),
                 }
                 .into()
             }
@@ -3730,6 +3733,7 @@ fn nested_value(ty: &LogicalType, value: Option<&Value>) -> Res<Expr> {
         return Ok(ExprKind::Case {
             checks: vec![(Expr::constant(Literal::boolean(false)), witness)],
             else_expr: Box::new(otherwise),
+            simple: Default::default(),
         }
         .into());
     }
@@ -3974,6 +3978,7 @@ fn from_value(value: &Value) -> Res<(Expr, bool)> {
                     ExprKind::Case {
                         checks: vec![(Expr::constant(Literal::boolean(false)), result)],
                         else_expr: Box::new(Expr::constant(Literal::null())),
+                        simple: Default::default(),
                     }
                     .into(),
                     true,

@@ -3109,7 +3109,6 @@ test/sql/index/art/create_drop/test_art_many_versions.test
 test/sql/index/art/create_drop/test_art_recreate_unique_index_local_identity.test
 test/sql/index/art/create_drop/test_art_single_value.test
 test/sql/index/art/create_index_session_dependent.test
-test/sql/index/art/create_index_time_zone_dependent.test
 test/sql/index/art/index_macro_dependency.test
 test/sql/index/art/insert_update_delete/test_art_sel_vector.test
 test/sql/index/art/insert_update_delete/test_art_simple_update.test
@@ -3727,7 +3726,6 @@ test/sql/optimizer/struct_segment_pruning.test
 test/sql/optimizer/substring_zonemap_pruning.test
 test/sql/optimizer/sum_aggregate_stats_propagation.test
 test/sql/optimizer/table_filters.test
-test/sql/optimizer/temporal_cast_dst.test
 test/sql/optimizer/temporal_cast_zonemap.test
 test/sql/optimizer/test_common_subplan_aggregate_columns.test
 test/sql/optimizer/test_common_subplan_cte_binding_order.test

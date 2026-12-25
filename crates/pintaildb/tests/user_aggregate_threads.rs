@@ -214,6 +214,9 @@ fn states_past_the_limit_are_an_error() {
         for sql in [
             "SELECT heavy(i) FROM t",
             "SELECT g % 3 AS k, heavy(i) FROM t GROUP BY k",
+            // the rows go in at the end, in order
+            "SELECT heavy(i ORDER BY i DESC) FROM t",
+            "SELECT g % 3 AS k, heavy(i ORDER BY i DESC) FROM t GROUP BY k",
         ] {
             let error = connection.query(sql).unwrap_err();
             assert_eq!(error.kind, ErrorKind::OutOfMemory, "{sql}: {error}");

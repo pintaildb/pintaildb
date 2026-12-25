@@ -588,6 +588,10 @@ pub fn encode_alprd(data: &[u8], width: usize, block_size: usize, fallback: bool
     /// In `positions`, for left parts that aren't in the dictionary.
     const EXCEPTION: u8 = u8::MAX;
     const LEFTS: usize = 1 << u16::BITS;
+    // such as the elements of lists that are all empty
+    if data.is_empty() {
+        return Vec::new();
+    }
     let bits = width * 8;
     let values: Vec<u64> = data
         .chunks_exact(width)

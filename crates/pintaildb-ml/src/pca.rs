@@ -29,7 +29,7 @@ fn model_type() -> LogicalType {
 }
 
 pub(crate) fn register(functions: &UserFunctions) -> Result<()> {
-    let fits = [vec![inputs_type()], vec![inputs_type(), LogicalType::INTEGER]];
+    let fits = [vec![inputs_type()], vec![inputs_type(), LogicalType::BIGINT]];
     let fits = fits.map(|arguments| user_aggregate_function("pca", arguments, model_type(), Arc::new(Pca)));
     functions.register_aggregate(user_aggregate_set("pca", fits.into()))?;
     functions.register_scalar(ScalarUdfSet {
@@ -53,11 +53,11 @@ struct Pca;
 struct PcaState {
     moments: Moments,
     /// how many components it gives, where that was said
-    components: Option<i32>,
+    components: Option<i64>,
 }
 
 impl PcaState {
-    fn set_components(&mut self, components: i32) -> Result<()> {
+    fn set_components(&mut self, components: i64) -> Result<()> {
         if components < 1 {
             return Err(invalid(format!(
                 "pca: the number of components must be at least 1, got {components}"
@@ -92,9 +92,9 @@ struct Model {
 }
 
 /// The model of rows, of which there is one at least.
-fn fit(moments: &Moments, components: Option<i32>) -> Result<Model> {
+fn fit(moments: &Moments, components: Option<i64>) -> Result<Model> {
     let inputs = moments.columns();
-    let count = components.map_or(inputs, |count| count as usize);
+    let count = components.map_or(inputs, |count| usize::try_from(count).unwrap_or(usize::MAX));
     if count > inputs {
         return Err(invalid(format!("pca: {inputs} inputs have no {count} components")));
     }
@@ -184,7 +184,7 @@ impl AggregateUdf for Pca {
                 if !components.is_valid(row) {
                     continue;
                 }
-                let components = components.data::<i32>()[components.sel.get(row)];
+                let components = components.data::<i64>()[components.sel.get(row)];
                 state_mut::<PcaState>(states[of])?.set_components(components)?;
             }
             taken.push(Taken { of, row, values });

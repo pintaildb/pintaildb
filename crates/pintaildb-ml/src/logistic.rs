@@ -46,8 +46,9 @@ fn model_type() -> LogicalType {
 
 pub(crate) fn register(functions: &UserFunctions) -> Result<()> {
     let mut fits = Vec::new();
-    for label in [LogicalType::BOOLEAN, LogicalType::BIGINT] {
-        let numbers = label == LogicalType::BIGINT;
+    // (numbers of all types become DOUBLEs without a cast in the query, and none but 0 gets 0)
+    for label in [LogicalType::BOOLEAN, LogicalType::DOUBLE] {
+        let numbers = label == LogicalType::DOUBLE;
         for penalty in [false, true] {
             let mut arguments = vec![label.clone(), inputs_type()];
             arguments.extend(penalty.then_some(LogicalType::DOUBLE));
@@ -132,6 +133,9 @@ impl AggregateUdf for LogisticRegression {
             let Some(values) = x.range(row).filter(|_| labels.is_valid(row)) else {
                 continue;
             };
+            if self.numbers && double(&labels, row).is_some_and(f64::is_nan) {
+                return Err(invalid(format!("{FIT}: a label is NaN")));
+            }
             if let Some(alpha) = &alpha {
                 let Some(alpha) = double(alpha, row) else {
                     continue;
@@ -146,7 +150,7 @@ impl AggregateUdf for LogisticRegression {
             values.extend(group.iter().map(|taken| {
                 let at = labels.sel.get(taken.row);
                 let label = match self.numbers {
-                    true => labels.data::<i64>()[at] != 0,
+                    true => labels.data::<f64>()[at] != 0.0,
                     false => labels.data::<bool>()[at],
                 };
                 f64::from(u8::from(label))
