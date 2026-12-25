@@ -62,6 +62,9 @@
   stop at such a view or macro: change it first, or in the `schema.sql` of the export. After the update,
   `SELECT view_name FROM pintaildb_views() WHERE NOT internal AND column_count IS NULL` lists the views that no longer work
   ([#151](https://github.com/pintaildb/pintaildb/pull/151)).
+- `trim`, `ltrim` and `rtrim` without a second argument take only spaces off, as in DuckDB, and leave tabs and line breaks;
+  for those write `trim(s, chr(9) || chr(10) || chr(13) || ' ')`. `reverse` of an ASCII text also swaps a carriage return
+  and the line feed after it ([#154](https://github.com/pintaildb/pintaildb/pull/154)).
 
 ### New features
 
