@@ -17,7 +17,8 @@ use pintaildb_core::function::udf::{
 
 use crate::moments::{Buffers, Column, add_to};
 use crate::rows::{
-    Lists, Taken, add_list, by_state, different_lengths, inputs_type, invalid, set_list, state_mut, working_memory,
+    Lists, Taken, add_list, by_state, different_lengths, inputs_type, invalid, set_list, state_mut, take_rows,
+    working_memory,
 };
 use crate::sample::{Random, Sample, compare, row_of};
 
@@ -73,6 +74,8 @@ struct KMeans {
 #[derive(Default)]
 struct KMeansState {
     rows: KeptRows,
+    /// whether a fit took the rows
+    used: bool,
     /// k and the seed
     settings: Option<(i64, i64)>,
 }
@@ -150,12 +153,12 @@ impl AggregateUdf for KMeans {
     fn finalize(&self, states: &mut [&mut UdfState], result: &mut Vector) -> Result<()> {
         for (row, state) in states.iter_mut().enumerate() {
             let state = state_mut::<KMeansState>(state)?;
-            let Some((k, seed)) = state.settings.filter(|_| state.rows.rows() > 0) else {
+            let rows = take_rows(FIT, &mut state.rows, &mut state.used)?;
+            let (Some(rows), Some((k, seed))) = (rows, state.settings) else {
                 result.set_null(row, true);
                 continue;
             };
-            let reader = std::mem::take(&mut state.rows).into_reader()?;
-            let model = fit(&reader, k as usize, seed)?;
+            let model = fit(&rows.into_reader()?, k as usize, seed)?;
             let [centers, n, inertia, iterations, converged] = result.struct_children_mut() else {
                 return Err(Error::new(ErrorKind::Internal, "a model has five fields"));
             };

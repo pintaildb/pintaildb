@@ -204,6 +204,17 @@ fn nulls() {
     assert_eq!(row(&mut con, sql), ["2", "1", "NULL", "NULL", "NULL"]);
 }
 
+/// In a window with one frame for a partition, its rows get their group's model. A frame that grows would need a fit for each row.
+#[test]
+fn models_of_windows() {
+    let mut con = connect();
+    let sql = "SELECT count(*), bool_and(w.m = g.m) FROM (SELECT n % 5 AS k, kmeans([a, b], 3) OVER (PARTITION BY n % 5) AS m \
+               FROM points) w JOIN (SELECT n % 5 AS k, kmeans([a, b], 3) AS m FROM points GROUP BY k) g USING (k)";
+    assert_eq!(row(&mut con, sql), ["3000", "true"]);
+    let error = error(&mut con, "SELECT kmeans([a, b], 3) OVER (ORDER BY n) FROM points");
+    assert!(error.contains("a window whose frame grows"), "{error}");
+}
+
 #[test]
 fn errors_say_what_is_wrong() {
     let mut con = connect();

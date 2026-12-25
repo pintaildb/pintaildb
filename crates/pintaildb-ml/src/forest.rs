@@ -19,6 +19,7 @@ use crate::boosting::{self, boost, outputs, probabilities};
 use crate::label::{Label, write_maps};
 use crate::rows::{
     Lists, Taken, add_list, by_state, different_lengths, double, inputs_type, invalid, not_finite, set_list, state_mut,
+    take_rows,
 };
 use crate::tree::{Settings, Target, Tree, grow};
 
@@ -208,6 +209,8 @@ struct Fit {
 struct FitState {
     /// the inputs, and the number to predict, or the hash of the label
     rows: KeptRows,
+    /// whether a fit took the rows
+    used: bool,
     settings: Option<Vec<Value>>,
     /// the labels by their hash
     classes: BTreeMap<u64, Label<'static>>,
@@ -279,7 +282,7 @@ impl Fit {
         }
     }
 
-    fn grow(&self, state: &mut FitState) -> Result<Grown> {
+    fn grow(&self, state: &FitState, rows: KeptRows) -> Result<Grown> {
         let set = |name: &str| {
             let settings = self.kind.settings();
             let at = settings.iter().position(|(have, ..)| *have == name)?;
@@ -289,9 +292,9 @@ impl Fit {
             Some(Whole(value)) => value,
             _ => otherwise,
         };
-        let inputs = state.rows.columns() - 1;
+        let inputs = rows.columns() - 1;
         let (max_depth, min_rows) = (whole("max_depth", 1) as u32, whole("min_rows", 1) as u64);
-        let rows = std::mem::take(&mut state.rows).into_reader()?;
+        let rows = rows.into_reader()?;
         let mut sorted: Vec<(&Label<'_>, u64)> = state.classes.iter().map(|(hash, label)| (label, *hash)).collect();
         sorted.sort();
         let numbers: HashMap<u64, usize> = sorted.iter().enumerate().map(|(at, (_, hash))| (*hash, at)).collect();
@@ -441,12 +444,12 @@ impl AggregateUdf for Fit {
     fn finalize(&self, states: &mut [&mut UdfState], result: &mut Vector) -> Result<()> {
         for (row, state) in states.iter_mut().enumerate() {
             let state = state_mut::<FitState>(state)?;
-            let rows = state.rows.rows();
-            if rows == 0 {
+            let Some(kept) = take_rows(self.name, &mut state.rows, &mut state.used)? else {
                 result.set_null(row, true);
                 continue;
-            }
-            let model = self.grow(state)?;
+            };
+            let rows = kept.rows();
+            let model = self.grow(state, kept)?;
             let mut fields = result.struct_children_mut();
             if !self.numbers {
                 let Some((classes, others)) = fields.split_first_mut() else {
