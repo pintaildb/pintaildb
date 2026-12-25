@@ -216,7 +216,8 @@ impl Moments {
     }
 }
 
-fn too_large() -> Error {
+/// The error of values whose products, or what is made of them, are too large for a DOUBLE.
+pub fn too_large() -> Error {
     Error::new(
         ErrorKind::OutOfRange,
         "The values of a model are too large to multiply: divide them by a constant first",

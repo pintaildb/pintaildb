@@ -183,7 +183,7 @@ component. These are scikit-learn's `components_`, `explained_variance_` and `ex
   reasons of §4.3. They take 0.5 ms for 100 inputs, 12 ms for 300 and 0.43 s for 1000 (x86_64).
 - **Inputs are not scaled**, as the unit of an input is part of the question. For inputs of different units, `scale` comes first.
 - `k` must be the same in all rows, from 1 to the number of inputs. The rules for NULLs, NaN and lists are those of §3.1.
-- With one row, or rows that are all the same, every `variance` and `ratio` is 0.
+- With one row, or rows that are all the same, every `variance` and `ratio` is 0. A `variance` too large for a `DOUBLE` is an error.
 
 ## 4. How the fit works
 

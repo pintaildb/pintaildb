@@ -11,7 +11,7 @@ use pintaildb_core::function::udf::{
 };
 
 use crate::eigen::eigen;
-use crate::moments::{Buffers, Moments};
+use crate::moments::{Buffers, Moments, too_large};
 use crate::rows::{Lists, Taken, add_list, by_state, different_lengths, inputs_type, invalid, set_list, state_mut};
 use crate::solve::{check_digits, dot};
 use crate::wide::Scaled;
@@ -156,9 +156,12 @@ fn fit(moments: &Moments, components: Option<i64>) -> Result<Model> {
         let value = found.values[at].max(0.0);
         let pairs = rows as f64 * rows.saturating_sub(1).max(1) as f64;
         let variance = Scaled::new(value, power);
-        model
-            .variance
-            .push(Scaled::new(variance.mantissa / pairs, variance.exponent).value());
+        let variance = Scaled::new(variance.mantissa / pairs, variance.exponent).value();
+        // (the squares of the inputs may fit where the variance, that of a sample and of several inputs, does not)
+        if !variance.is_finite() {
+            return Err(too_large());
+        }
+        model.variance.push(variance);
         model
             .ratio
             .push(if total > 0.0 { (value / total).min(1.0) } else { 0.0 });
