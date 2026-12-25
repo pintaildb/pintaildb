@@ -273,8 +273,8 @@ runs the pass for N and estimates `time(N)` from the written estimates: scan byt
 part below a split scan or a hash, round-robin or broadcast exchange `0.2 + 0.8 ÷ N` of it, and what the
 exchanges send over the network (`(N − 1) ÷ N` of a hash, round-robin or gather exchange, `N − 1` copies of a
 broadcast) at its rate, plus a fixed overhead; `cost(N) = N × price × time(N)`. It also estimates the largest hash
-table or sort a node holds. What of that is beyond the node's memory limit is written to disk and read again, which adds
-its time; a node with nowhere to spill to cannot run such a plan. The limits are those that are set: the session's
+table or sort a node holds, at two bytes of memory for each byte of its rows. An operator that does not fit in the node's
+memory limit writes all it takes in to disk (a join both of its sides) and reads it again, which adds its time; a node with nowhere to spill to cannot run such a plan. The limits are those that are set: the session's
 `memory_limit` for one node, and for more the least that a worker reported when it registered. A query stays single when
 one node meets the latency target; otherwise it takes the fewest nodes that meet it, or, when none does, adds nodes from
 the fewest that can run it, one or several at once, while they still speed it up by `alpha` each. Joins run
