@@ -16,7 +16,7 @@ use pintaildb_core::function::udf::{
 
 use crate::columns::Columns;
 use crate::moments::Buffers;
-use crate::rows::{Lists, Taken, by_state, different_lengths, inputs_type, invalid, set_list, state_mut};
+use crate::rows::{Lists, Taken, add_list, by_state, different_lengths, inputs_type, invalid, set_list, state_mut};
 
 /// The most classes of a model: more is most likely an id given as the label.
 const MAX_CLASSES: usize = 1000;
@@ -244,14 +244,6 @@ impl AggregateUdf for NaiveBayes {
         let of = state.downcast_ref::<BayesState>();
         of.map_or(0, |of| size_of::<BayesState>() + of.bytes())
     }
-}
-
-/// Makes the list of `row`, not set before, one of `count` values, which are still to be set. Gives the place of the first.
-fn add_list(lists: &mut Vector, row: usize, count: usize) -> usize {
-    let from = lists.list_size();
-    lists.set_list_size(from + count);
-    lists.data_mut::<ListEntry>()[row] = ListEntry::new(from as u64, count as u64);
-    from
 }
 
 /// `naive_bayes_predict(model, x)`, the most likely class, and with `probabilities` `naive_bayes_proba(model, x)`, a map

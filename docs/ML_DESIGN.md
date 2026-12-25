@@ -153,6 +153,32 @@ STRUCT(classes T[], n BIGINT[], mean DOUBLE[][], var DOUBLE[][])
 - **1000 classes at most**, as more is almost always an ID given as the label by mistake.
 - Between classes that are equally likely, the first wins.
 
+### 3.5 Principal components
+
+| Function | Kind | Result |
+|---|---|---|
+| `pca(x)`, `pca(x, k)` | aggregate | model of all components, or of the first `k` |
+| `pca_transform(model, x)` | scalar | `DOUBLE[]`: where the row lies along each component |
+
+The model:
+
+```sql
+STRUCT(mean DOUBLE[], components DOUBLE[][], variance DOUBLE[], ratio DOUBLE[], n BIGINT)
+```
+
+A component is a direction of length 1, a weight for each input. They come in the order of how much the rows vary along them:
+`variance`, as of a sample (divided by `n - 1`), and `ratio`, its share of the whole. `pca_transform` takes the mean away and multiplies by each
+component. These are scikit-learn's `components_`, `explained_variance_` and `explained_variance_ratio_`.
+
+- **From the sums of §4**, so the covariances are exact until they are rounded once, and the result does not depend on the threads.
+- **A direction and its opposite** are equally right. As in scikit-learn, the largest weight is positive; of weights that are equal
+  up to rounding, the first is.
+- **Eigenvalues** come from Householder's reduction to three diagonals and the QL method (`eigen.rs`): plain Rust on one thread, for the
+  reasons of §4.3.
+- **Inputs are not scaled**, as the unit of an input is part of the question. For inputs of different units, `scale` comes first.
+- `k` must be the same in all rows, from 1 to the number of inputs. The rules for NULLs, NaN and lists are those of §3.1.
+- With one row, or rows that are all the same, every `variance` and `ratio` is 0.
+
 ## 4. How the fit works
 
 ### 4.1 One pass
@@ -258,12 +284,14 @@ src/solve.rs       centring, scaling, Cholesky
 src/linear.rs      linear_regression, ridge_regression, linear_predict
 src/columns.rs     the sums of each input alone
 src/scaler.rs      fit_scaler, scale
+src/eigen.rs       eigenvalues and eigenvectors of a symmetric matrix
+src/pca.rs         pca, pca_transform
 src/bayes.rs       naive_bayes, naive_bayes_predict, naive_bayes_proba
 src/metrics.rs     r2_score, roc_auc
 ```
 
 It depends on `pintaildb-common` and `pintaildb-core`; `ExactSum` has to be public from the core. `moments.rs` is also what PCA
-needs later.
+uses.
 
 A database that has its own macro named `rmse` keeps it: a user's macro is found before a built-in function (tried with `stem`).
 A saved model is a plain STRUCT, so a file with models opens without the feature.
@@ -288,8 +316,9 @@ Each is a pull request that is useful alone.
 | 2 | `feat(sql): linear and ridge regression` | the crate, `linear_regression`, `ridge_regression`, `linear_predict`; §7 passes; speed measured for 10 and 100 inputs |
 | 3 | `feat(sql): metrics and data preparation` | §3.2 and §3.3, with a page in the manual |
 | 4 | `feat(sql): naive Bayes` | §3.4, checked against scikit-learn |
+| 5 | `feat(sql): principal components` | §3.5, checked against scikit-learn; the time for 1000 inputs measured |
 
-2 needs 1, for its threads and memory. 3 needs the crate of 2, and 4 the sums of `fit_scaler` in 3.
+2 needs 1, for its threads and memory. 3 needs the crate of 2, and 4 the sums of `fit_scaler` in 3. 5 needs the sums of 2.
 
 ## 9. Decisions needed
 
@@ -307,7 +336,7 @@ Each is a pull request that is useful alone.
 
 ## 10. After this
 
-1. **From the same sums:** PCA, linear discriminant analysis. Small additions to `moments.rs`.
+1. **From the same sums:** linear discriminant analysis, with the eigenvectors of `pca`.
 2. **Several passes over the data:** logistic regression and k-means. These need an operator that reads its input again, from
    memory or disk, until the model settles. That is a design of its own.
 3. **Trees:** decision tree, random forest, gradient boosting, on the operator of 2.

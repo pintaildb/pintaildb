@@ -57,7 +57,12 @@ impl Moments {
         self.rows
     }
 
-    /// How many inputs its rows have; `None` before the first.
+    /// How many columns its rows have, y among them where there is one; 0 before the first.
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+
+    /// How many inputs its rows have beside y; `None` before the first.
     pub fn inputs(&self) -> Option<usize> {
         self.columns.checked_sub(1)
     }
