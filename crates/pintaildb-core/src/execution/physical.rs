@@ -16,6 +16,7 @@ use super::held_rows::HeldRows;
 use super::join_filter::{mask_of, select_blocks};
 use super::ordered_rows::OrderedRows;
 use super::result_collection::{Ends, Gatherer, ResultCollection};
+use super::special_joins::GatheredSide;
 use super::temporary::OperatorMemory;
 use super::upsert::upsert;
 use super::zone_map::groups_to_scan;
@@ -11090,6 +11091,9 @@ pub struct PhysicalInsert {
     pub first_new_row: Mutex<Option<usize>>,
     pub returning: bool,
     pub on_conflict: Option<OnConflict>,
+    /// Where the query reads the table in a part that runs while its rows come, they wait here for its end, so that it
+    /// doesn't find them in the table: in memory as far as `memory_limit` lets them, and then in a temporary file.
+    pub aside: Option<GatheredSide>,
     /// With `on_conflict`, the rows wait here for the statement's end.
     pub pending: Mutex<ColumnDataCollection>,
     /// With `returning`, the rows to return.
@@ -11376,21 +11380,29 @@ impl PhysicalInsert {
             self.pending.lock().append(&row);
             return Ok(());
         }
-        constraints::verify_not_null(&self.table, &row)?;
+        if let Some(aside) = &self.aside {
+            return aside.append_serial(&row);
+        }
+        self.append_row(&row, write_ahead)
+    }
+
+    /// `row`, a chunk of the table's columns, checked and appended to the table.
+    fn append_row(&self, row: &DataChunk, write_ahead: bool) -> Result<()> {
+        constraints::verify_not_null(&self.table, row)?;
         let mut storage = self.table.append_storage()?;
         let first_new_row = *self.first_new_row.lock().get_or_insert(storage.len());
-        constraints::verify_append(&self.table, &storage, &row, first_new_row)?;
+        constraints::verify_append(&self.table, &storage, row, first_new_row)?;
         // the chunk is the insert's own, written to by nobody after: kept as it is where it is mostly full
-        storage.append_dense(&row);
+        storage.append_dense(row);
         drop(storage);
         // `LocalStorage::Append`: full row groups go to blocks, and out of memory
         if write_ahead {
             self.table.write_ahead_when_full(written_at_once(&self.table))?;
         }
         check_buffered_rows(&self.table.types(), self.table.rows_in_memory())?;
-        *self.inserted.lock() += chunk.len() as u64;
+        *self.inserted.lock() += row.len() as u64;
         if self.returning {
-            self.output.lock().append(&row);
+            self.output.lock().append(row);
         }
         Ok(())
     }
@@ -11447,6 +11459,12 @@ impl PhysicalOperator for PhysicalInsert {
         write_claimed(&self.table, temporary::current().threads())?;
         self.table.end_claims();
         self.batches.count_no_more();
+        if let Some(aside) = &self.aside {
+            // the query has read all it reads
+            for row in aside.finish()?.chunks() {
+                self.append_row(&*row?, true)?;
+            }
+        }
         if let Some(action) = &self.on_conflict {
             let (count, rows) = upsert(&self.table, action, &self.pending.lock(), self.returning)?;
             *self.inserted.lock() = count;
