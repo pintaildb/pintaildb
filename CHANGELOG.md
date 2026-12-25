@@ -296,6 +296,8 @@
 - `count(*)` with a filter no longer reads the LIST, ARRAY and MAP columns of a table that it doesn't use. In a
   database file of 5 million rows, a list column beside the filtered one made such a query take about 660 ms instead of 14
   ([#130](https://github.com/pintaildb/pintaildb/pull/130)).
+- Database files with deleted rows open faster: finding the ids of the rows no longer takes a step for each row that is left
+  ([#134](https://github.com/pintaildb/pintaildb/pull/134)).
 
 ## 0.2.3
 
