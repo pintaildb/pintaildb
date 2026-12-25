@@ -702,6 +702,7 @@ impl ListAggregate {
             &bound.return_type,
             Some(input_type),
             result,
+            &super::ranks::alone,
         )
     }
 
