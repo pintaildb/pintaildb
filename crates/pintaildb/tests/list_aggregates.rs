@@ -105,7 +105,7 @@ fn named_types_and_views() {
         }
     };
     {
-        let mut conn = Database::open(path).unwrap().connect().unwrap();
+        let mut conn = Database::open(path, false).unwrap().connect().unwrap();
         for sql in [
             "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
             "CREATE TYPE number AS INTEGER",
@@ -137,15 +137,16 @@ fn named_types_and_views() {
         }
         assert_eq!(one(&mut conn, "SELECT max(list_max(c)) FROM t"), "C2");
     }
-    let mut conn = Database::open(path).unwrap().connect().unwrap();
+    let mut conn = Database::open(path, false).unwrap().connect().unwrap();
     for column in columns {
         for aggregate in aggregates {
             wrong(&mut conn, column, aggregate);
         }
     }
+    // (`avg` of a DECIMAL can differ from `list_avg` in the last digit)
     let sums = "SELECT count(*) FROM sums JOIN (SELECT i, sum(y) AS d, avg(y) AS e, sum(z) AS f
                     FROM (SELECT i, unnest(m) AS y, unnest(x) AS z FROM t) GROUP BY i) USING (i)
-                WHERE a IS DISTINCT FROM d OR b IS DISTINCT FROM e OR c IS DISTINCT FROM f";
+                WHERE a IS DISTINCT FROM d OR abs(b - e) > 1e-9 OR c IS DISTINCT FROM f";
     assert_eq!(one(&mut conn, sums), "0");
     drop(conn);
     std::fs::remove_dir_all(&folder).unwrap();
