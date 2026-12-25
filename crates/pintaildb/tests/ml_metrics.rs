@@ -373,6 +373,21 @@ fn a_plain_name_beside_one_of_an_attached_database() {
     assert_eq!(row(&mut con, sql), ["0.0", "second", "1", "second"]);
 }
 
+/// A macro of an attached database uses the macros beside it, as it does when its file is opened alone: attaching a file
+/// must not change what its macros compute. What is not beside it is the function of the system.
+#[test]
+fn a_macro_of_an_attached_database_uses_those_beside_it() {
+    let mut con = connect();
+    con.query("ATTACH ':memory:' AS second").unwrap();
+    con.query("CREATE MACRO second.accuracy(a, b) AS 'second'").unwrap();
+    con.query("CREATE MACRO second.judge(a, b) AS accuracy(a, b) || ' ' || mse(a, b)")
+        .unwrap();
+    let sql = "SELECT second.judge(1, 2), accuracy(1, 2)";
+    assert_eq!(row(&mut con, sql), ["second 1.0", "0.0"]);
+    con.query("USE second").unwrap();
+    assert_eq!(one(&mut con, "SELECT judge(1, 2)"), "second 1.0");
+}
+
 /// Saved views and macros mean the same when the file is opened again.
 #[test]
 fn saved_views_and_macros() {
