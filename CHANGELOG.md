@@ -255,6 +255,9 @@
   less than a third on 8 ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
 - An element of a list or an array by its index, as in `a[3]` or `list_extract(l, -1)`, is read without reading the others
   ([#125](https://github.com/pintaildb/pintaildb/pull/125)).
+- `count(*)` with a filter no longer reads the LIST, ARRAY and MAP columns of a table that it doesn't use. In a
+  database file of 5 million rows, a list column beside the filtered one made such a query take about 660 ms instead of 14
+  ([#130](https://github.com/pintaildb/pintaildb/pull/130)).
 
 ## 0.2.3
 
