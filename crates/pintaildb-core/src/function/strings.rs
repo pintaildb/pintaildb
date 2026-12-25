@@ -443,23 +443,30 @@ fn translate(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
-fn hex_pair(byte: u8, digits: &[u8; 16]) -> [u8; 2] {
-    [digits[usize::from(byte >> 4)], digits[usize::from(byte & 15)]]
+/// The two hexadecimal digits of `byte`, with those from ten on counted from `ten`. Worked out rather than looked up,
+/// so that a loop over bytes becomes one over vectors of them.
+#[inline(always)]
+fn hex_pair(byte: u8, ten: u8) -> [u8; 2] {
+    let digit = |half: u8| half + if half < 10 { b'0' } else { ten - 10 };
+    [digit(byte >> 4), digit(byte & 15)]
 }
 
 /// The digits of a digest of `N` bytes, in lower case; `M` is twice `N`.
 pub(super) fn hex_digest<const N: usize, const M: usize>(digest: [u8; N]) -> [u8; M] {
     const { assert!(M == 2 * N) };
     let mut text = [0; M];
-    for (pair, byte) in text.chunks_exact_mut(2).zip(digest) {
-        pair.copy_from_slice(&hex_pair(byte, b"0123456789abcdef"));
+    for i in 0..N {
+        [text[2 * i], text[2 * i + 1]] = hex_pair(digest[i], b'a');
     }
     text
 }
 
 fn hex(args: &DataChunk, result: &mut Vector) -> Result<()> {
     executor::unary_str_to_str(args.column(0), result, args.len(), |input, out| {
-        out.extend(input.iter().flat_map(|&byte| hex_pair(byte, b"0123456789ABCDEF")));
+        out.resize(2 * input.len(), 0);
+        for (pair, &byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(input) {
+            *pair = hex_pair(byte, b'A');
+        }
     });
     Ok(())
 }
@@ -862,7 +869,10 @@ fn md5(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 fn encode(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| Ok(Value::blob(bytes_of(&row[0]).to_vec())))
+    executor::unary_str_to_str(args.column(0), result, args.len(), |input, out| {
+        out.extend_from_slice(input)
+    });
+    Ok(())
 }
 
 const DECODE_ERROR: &str = "Failure in decode: could not convert blob to UTF8 string, the blob contained invalid UTF8 \

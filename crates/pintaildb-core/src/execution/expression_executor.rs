@@ -169,7 +169,7 @@ fn compare_joined_strings(
     if child.logical_type().id() != LogicalTypeId::Varchar
         || constant.logical_type().id() != LogicalTypeId::Varchar
         || !value.is_valid(0)
-        || !(cache.get().is_some() || cache.worth_filling(count))
+        || !cache.worth_deriving(count)
     {
         return Ok(false);
     }
@@ -224,7 +224,7 @@ fn function_of_joined_rows(
         || function.null_on_zero
         || function.error_on_zero
         || nested
-        || !(cache.get().is_some() || cache.worth_filling(count))
+        || !cache.worth_deriving(count)
         || expr.is_volatile()
         || crate::optimizer::rewriter::can_throw(expr)
     {

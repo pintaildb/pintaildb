@@ -143,3 +143,42 @@ fn constants_and_repeated_texts() {
         ]
     );
 }
+
+/// A stored column is read with its dictionary, which functions go through by entry only where texts repeat.
+#[test]
+fn stored_texts_give_what_computed_ones_do() {
+    let file = std::env::temp_dir().join(format!("pintaildb-digests-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let computed = "(SELECT i, i::VARCHAR AS a, (i // 2)::VARCHAR AS b, (i % 1000)::VARCHAR AS c, \
+                     (CASE WHEN i % 7 > 0 THEN i END)::VARCHAR AS d FROM range(150000) r(i))";
+    {
+        let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+        let mut rows = |sql: String| {
+            let result = connection.query(&sql).unwrap();
+            (0..result.collection.len())
+                .map(|row| result.collection.row(row).unwrap())
+                .collect::<Vec<_>>()
+        };
+        rows(format!("ATTACH '{}' AS stored", file.display()));
+        rows(format!("CREATE TABLE stored.t AS FROM {computed}"));
+        rows("CHECKPOINT stored".into());
+        let compression = rows(
+            "SELECT DISTINCT compression FROM pragma_storage_info('stored.t') WHERE segment_type = 'VARCHAR'".into(),
+        );
+        assert_eq!(compression.len(), 1);
+        assert_eq!(compression[0][0].try_to_string().unwrap(), "DICT_FSST");
+        for column in ["a", "b", "c", "d"] {
+            let mut of = |from: &str| {
+                rows(format!(
+                    "SELECT i, md5({column}), hex({column}), encode({column}), {column} < '5' FROM {from} \
+                     WHERE i % 10007 = 0 OR md5({column}) < '0008' ORDER BY i"
+                ))
+            };
+            let (found, expected) = (of("stored.t"), of(computed));
+            assert!(expected.len() >= 15, "{column}");
+            assert_eq!(found, expected, "{column}");
+        }
+        rows("DETACH stored".into());
+    }
+    std::fs::remove_file(&file).unwrap();
+}

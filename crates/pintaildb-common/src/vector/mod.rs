@@ -93,6 +93,8 @@ pub struct DictionaryHashes {
     /// what no other cache has, also after this one is gone
     id: u64,
     rows: usize,
+    /// how many rows have one of the child's, all slices together, as far as known, or else `usize::MAX`
+    uses: usize,
     /// the rows hashed without the cache so far
     asked: std::sync::atomic::AtomicUsize,
     hashes: std::sync::OnceLock<Vec<u64>>,
@@ -106,10 +108,16 @@ impl DictionaryHashes {
 
     /// A cache for a child of `rows` rows.
     pub fn new(rows: usize) -> Arc<Self> {
+        Self::with_uses(rows, usize::MAX)
+    }
+
+    /// [`Self::new`] where all slices of the dictionary together have `uses` rows, for [`Self::worth_deriving`].
+    pub fn with_uses(rows: usize, uses: usize) -> Arc<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Arc::new(DictionaryHashes {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             rows,
+            uses,
             asked: std::sync::atomic::AtomicUsize::new(0),
             hashes: std::sync::OnceLock::new(),
             derived: std::sync::Mutex::default(),
@@ -131,7 +139,7 @@ impl DictionaryHashes {
         if derived.len() >= Self::MAX_DERIVED {
             return Ok(None);
         }
-        let (values, cache) = (compute()?, Self::new(self.rows));
+        let (values, cache) = (compute()?, Self::with_uses(self.rows, self.uses));
         derived.push((name.into(), values.clone(), cache.clone()));
         Ok(Some((values, cache)))
     }
@@ -151,6 +159,13 @@ impl DictionaryHashes {
     pub fn worth_filling(&self, count: usize) -> bool {
         let asked = self.asked.fetch_add(count, std::sync::atomic::Ordering::Relaxed) + count;
         asked >= self.rows / 2
+    }
+
+    /// Whether a function of `count` more rows should be worked out for every row of the child ([`Self::derived`]):
+    /// as [`Self::worth_filling`] says, but never for a child whose rows are hardly used more than once (a column of
+    /// different strings). Those worked out by row until then would be worked out again, and nothing saved after it.
+    pub fn worth_deriving(&self, count: usize) -> bool {
+        self.uses / 3 >= self.rows / 2 && (self.get().is_some() || self.worth_filling(count))
     }
 
     /// The hashes, if computed.
