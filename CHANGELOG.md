@@ -259,6 +259,10 @@
   FILTER or ORDER BY names a column of the outer query, as in `(SELECT count(*) FILTER (WHERE x > 2))`. `sum(x) FILTER (WHERE q > 1)`
   with `x` of the outer query and `q` of the subquery was an error
   ([#151](https://github.com/pintaildb/pintaildb/pull/151)).
+- **A `MERGE` that deletes rows** of a table without constraints, or only CHECK, no longer loses its updates and the rows inserted
+  later when the file is opened again, outside a transaction. Up to 0.2.4 a filter could also miss the updated rows, checkpoints
+  after it failed, and in some cases the file did not open. Check the tables that such a `MERGE` changed
+  ([#163](https://github.com/pintaildb/pintaildb/pull/163)).
 
 ### Performance
 
