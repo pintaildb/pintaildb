@@ -124,7 +124,8 @@ The model is a `STRUCT` with these fields, each a list with a place for every cl
 | `n` | how many rows the class has; a class with more of them is more likely before the inputs are seen |
 | `mean`, `var` | the mean and the variance of each input in the class |
 
-- Rows with a `NULL` in the label or in an input are left out. NaN and infinity are errors.
+- `naive_bayes` leaves out rows with a `NULL` in the label or in an input, and a prediction gives `NULL` where an input is `NULL`. NaN and
+  infinity are errors in both.
 - Labels of another type, such as `DOUBLE`, `DECIMAL`, `DATE` or a sum of whole numbers (`HUGEINT`), need a cast:
   `naive_bayes(label::BIGINT, x)`, or `label::VARCHAR`.
 - A model has 1000 classes at most.
