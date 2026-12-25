@@ -52,6 +52,8 @@
 - **`lttb(x, y, n)`** reduces a series of points to at most `n` that keep the shape of its line, for charts of many rows:
   `SELECT unnest(lttb(ts, price, 500 ORDER BY ts)) FROM trades`. `x` is a number or a timestamp, `y` a number
   ([#96](https://github.com/pintaildb/pintaildb/pull/96)).
+- **Aggregates written in Rust** (`pintaildb::udf`) can run on all threads and count towards `memory_limit`: implement
+  `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before.
 
 ### Fixes
 

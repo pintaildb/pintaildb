@@ -6399,6 +6399,23 @@ impl AggregateFunction {
         self.kind == AggregateKind::Holistic(super::holistic::Holistic::ApproxTopK) && self.export.is_none()
     }
 
+    /// What the states in `states` of a user-defined aggregate took on the heap when they were last counted; 0 for those
+    /// of others.
+    pub fn user_bytes(states: &StateList) -> usize {
+        let StateList::States(states) = states else {
+            return 0;
+        };
+        // (the states of a list are all of one aggregate)
+        if !matches!(states.first(), Some(AggregateState::User(_))) {
+            return 0;
+        }
+        let bytes = states.iter().map(|state| match state {
+            AggregateState::User(Some(state)) => state.bytes(),
+            _ => 0,
+        });
+        bytes.sum()
+    }
+
     /// About what the values in `states` take.
     pub fn condensed_bytes(states: &StateList) -> usize {
         let StateList::States(states) = states else {
@@ -7045,6 +7062,28 @@ impl AggregateFunction {
             return Ok(());
         }
         self.update(input, count, rows, states.states_mut())
+    }
+
+    /// [`Self::update_list`], and by how many bytes the states grew that say what they take: those of a user-defined
+    /// aggregate ([`super::udf::AggregateUdf::state_bytes`]).
+    pub fn update_list_counted(
+        &self,
+        input: Option<&Vector>,
+        count: usize,
+        rows: &[(usize, usize)],
+        states: &mut StateList,
+    ) -> Result<isize> {
+        match &self.user {
+            Some(user) if self.kind == AggregateKind::User => {
+                user.update(self, input, count, rows, states.states_mut())
+            }
+            _ => self.update_list(input, count, rows, states).map(|()| 0),
+        }
+    }
+
+    /// Whether it is a user-defined aggregate that gives the same however its rows are split between threads.
+    pub fn is_order_independent_user(&self) -> bool {
+        self.user.as_ref().is_some_and(|user| user.0.order_independent())
     }
 
     /// [`Self::update_list`] of every row of a chunk in turn, `groups[row]` the group of each, where the list keeps
@@ -7982,7 +8021,7 @@ impl AggregateFunction {
         use AggregateKind::*;
         if self.kind == User && input.is_none() {
             let user = self.user.as_ref().expect("a user-defined aggregate has its callbacks");
-            return user.update(self, None, count, rows, states);
+            return user.update(self, None, count, rows, states).map(|_| ());
         }
         let Some(input) = input else {
             // count_star counts rows, whatever they hold: for few groups, counted apart and then added to the states
@@ -8014,7 +8053,7 @@ impl AggregateFunction {
         match self.kind {
             User => {
                 let user = self.user.as_ref().expect("a user-defined aggregate has its callbacks");
-                return user.update(self, Some(input), count, rows, states);
+                return user.update(self, Some(input), count, rows, states).map(|_| ());
             }
             Holistic(holistic) if is_deviation(holistic) && input.physical_type() == PhysicalType::Double => {
                 let u = input.to_unified(count);
