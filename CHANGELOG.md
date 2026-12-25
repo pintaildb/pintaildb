@@ -211,6 +211,8 @@
 - A database file also opens when a macro or type that a table uses is gone, for example a temporary one: only statements that
   need it fail, and say what is missing. With an index over such a macro the file can only be read
   ([#115](https://github.com/pintaildb/pintaildb/pull/115)).
+- Notebook: when a file dropped on the page is refused, for example for its name, the page shows the reason. With a large file it
+  could show a lost connection instead ([#139](https://github.com/pintaildb/pintaildb/pull/139)).
 
 ### Performance
 
