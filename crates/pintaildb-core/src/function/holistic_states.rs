@@ -1641,6 +1641,44 @@ pub(crate) fn fold_rows(kind: Holistic, groups: usize) -> usize {
 /// What the digest of an `approx_quantile` takes at most, its buffers grown to twice what they hold.
 pub(crate) const DIGEST_BYTES: usize = 2 * 1200 * std::mem::size_of::<super::tdigest::Centroid>();
 
+/// The values of an `approx_quantile` that a thread collects for a digest that takes them in order, all of them finite.
+#[derive(Debug, Clone, Default)]
+pub struct DigestInput {
+    pub values: Vec<f64>,
+    /// the fractions, once there was a row that is not NULL
+    pub fractions: Option<Value>,
+}
+
+/// The digest of an `approx_quantile` that takes its values by whole blocks.
+#[derive(Debug)]
+pub struct OpenDigest(super::tdigest::TDigest);
+
+impl Default for OpenDigest {
+    fn default() -> Self {
+        Self(super::tdigest::TDigest::new(DIGEST_COMPRESSION))
+    }
+}
+
+impl OpenDigest {
+    /// Adds a block of values that [`super::tdigest::sort_block`] sorted.
+    pub fn fold_block(&mut self, block: &[f64]) {
+        self.0.fold_block(block);
+    }
+
+    /// The state of the aggregate once `values`, fewer than a block, came too, `count` in all.
+    pub fn close(mut self, values: &[f64], count: u64, fractions: Value) -> Folding {
+        for &value in values {
+            self.0.add_value(value);
+        }
+        Folding {
+            kind: Holistic::ApproxQuantile,
+            state: State::Digest(count, self.0, None),
+            constants: Arc::new(vec![None, Some(fractions)]),
+            rows: Vec::new(),
+        }
+    }
+}
+
 /// The state of an aggregate that [`folds`] once it had many rows: those before folded, and the last ones as they are.
 /// Folded in their order, they give the state they give when folded all at once, to the last bit.
 #[derive(Debug, Clone)]
@@ -1687,6 +1725,17 @@ impl Folding {
             digest.add_value(value);
             *count += 1;
         }
+    }
+
+    /// What the digest of an `approx_quantile` goes on from ([`OpenDigest::close`]): its processed values, those it has
+    /// yet to process, how many there are of both, and the fractions.
+    pub fn open_digest(self) -> Result<(OpenDigest, Vec<f64>, u64, Option<Value>)> {
+        let State::Digest(count, mut digest, None) = self.state else {
+            return Err(failure());
+        };
+        let values = digest.take_values().ok_or_else(failure)?;
+        let fractions = self.constants.get(1).cloned().flatten();
+        Ok((OpenDigest(digest), values, count, fractions))
     }
 
     /// The state of an `approx_count_distinct` before its first value, which takes values by [`Self::push_hashes`].

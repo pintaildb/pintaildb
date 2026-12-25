@@ -48,7 +48,7 @@ mod strftime;
 mod string_nested;
 mod strings;
 pub(crate) mod strptime;
-mod tdigest;
+pub(crate) mod tdigest;
 pub mod test_all_types;
 pub mod test_vector_types;
 pub(crate) mod time_casts;
