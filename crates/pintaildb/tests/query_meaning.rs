@@ -503,6 +503,11 @@ fn a_schema_table_column_and_fields_of_one_name() {
             ] {
                 assert_eq!(rows(conn, &sql), expected, "{sql}");
             }
+            for group in ["t", name] {
+                let value = &expected["[{'r': ".len()..expected.len() - "}]".len()];
+                let sql = format!("SELECT sum(x) AS r FROM t.t GROUP BY {group} HAVING {name} = {value}");
+                assert_eq!(rows(conn, &sql), "[{'r': 3}]", "{sql}");
+            }
         }
         let sql = "SELECT t.t.t.t.t AS r FROM t.t GROUP BY t.t.t.t";
         assert_eq!(rows(conn, sql), nested);

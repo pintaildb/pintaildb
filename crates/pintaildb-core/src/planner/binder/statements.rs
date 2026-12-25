@@ -2103,12 +2103,18 @@ impl Binder<'_> {
                 let mut column = Expr::column(names[..start].to_vec());
                 self.qualify_column_names(&mut column);
                 // (a USING column of a FULL join is an expression, which has no name to put before the field's)
-                if let ExprKind::ColumnRef(mut qualified) = column.kind {
-                    let fields = qualified.len();
+                if let ExprKind::ColumnRef(column) = column.kind {
+                    let mut qualified = column.clone();
                     qualified.extend_from_slice(&names[start..]);
                     // with a schema, table, column and field of one name, `t.t.t.t` would become `t.t.t`, the column:
-                    // a name that would mean something else stays as it is written
-                    if self.bind_context.struct_field_start(&qualified) == Some(fields) {
+                    // both names are bound, and one that would mean something else stays as it is written
+                    let bind = |column: &[String]| self.bind_context.bind_column_ref(column).ok().map(|bound| bound.0);
+                    let written = (bind(&column), &names[start..]);
+                    let fields = self
+                        .bind_context
+                        .struct_field_start(&qualified)
+                        .unwrap_or(qualified.len());
+                    if written.0.is_some() && written == (bind(&qualified[..fields]), &qualified[fields..]) {
                         *names = qualified;
                     }
                 }
