@@ -199,6 +199,10 @@ fn nulls_constants_and_few_rows() {
                naive_bayes_predict(m, [5, 77]), naive_bayes_predict(m, [1e200, 1]) IN ('a', 'b') \
                FROM (SELECT naive_bayes(l, [x, 1]) AS m FROM (VALUES ('a', 1), ('a', 2), ('b', 5)) t(l, x))";
     assert_eq!(row(&mut con, sql), ["[0.0, 0.0]", "a", "b", "true"]);
+    // an input whose variance is all but 0 gives no NaN
+    let sql = "SELECT p['a'] + p['b'] FROM (SELECT naive_bayes_proba(naive_bayes(l, [x, y]), [1.4, 1e-157]) AS p FROM \
+               (VALUES ('a', 1, 1e-157::DOUBLE), ('a', 2, 2e-157), ('b', 5, 3e-157)) t(l, x, y))";
+    assert_eq!(one(&mut con, sql), "1.0");
     // one row
     let sql = "SELECT naive_bayes_predict(m, [8]), naive_bayes_proba(m, [8]) FROM (SELECT naive_bayes('a', [3]) AS m)";
     assert_eq!(row(&mut con, sql), ["a", "{a=1.0}"]);

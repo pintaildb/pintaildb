@@ -355,7 +355,8 @@ impl Models {
                 if !mean.is_finite() || !var.is_finite() || var < 0.0 {
                     return None;
                 }
-                if var == 0.0 {
+                // (1 / variance is too large for a DOUBLE below this)
+                if var < f64::MIN_POSITIVE {
                     distributions.push((mean, 0.0));
                 } else {
                     constant -= 0.5 * (std::f64::consts::TAU.ln() + var.ln());
