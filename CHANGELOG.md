@@ -6,6 +6,28 @@
 
 ### Changes that may need attention
 
+- **A `MERGE` that deletes rows could lose changes for good, in all versions up to 0.2.4.** It affects tables in a database file
+  that have no constraints, or only CHECK, if the `MERGE` runs outside `BEGIN` ... `COMMIT`. A primary key, UNIQUE or NOT NULL
+  keeps a table safe. Until the database was closed, the rows looked right. Once it was opened again:
+  - rows that the same `MERGE` updated had their old values;
+  - rows inserted into that table later could be missing;
+  - in some cases, the file didn't open: "a log names a row that does not exist".
+
+  Checkpoints failed after such a `MERGE` too, also the one at closing, with an error such as "index out of bounds". The rows
+  it should delete were deleted. A `MERGE` that inserts at least as many rows as it deletes, and updates none, is not
+  affected.
+
+  **If a program with an older version still has such a database open, save its data before you close it.** Everything is still
+  there: `ATTACH 'new.db' AS new; COPY FROM DATABASE old TO new`, where `old` is the name of the open database, and use the new
+  file from then on. Comments and triggers are not copied.
+
+  **What to check otherwise:** tables that such a `MERGE` changed, and what was inserted into them after it. Lost changes are
+  not in the file; run the `MERGE` and the inserts again, or go back to a backup. If the file doesn't open, copy both files,
+  then move the log, `a.db.wal`, away: the database opens as it was at its last checkpoint, without everything that came
+  after it.
+
+  **Until you can update:** put `BEGIN` and `COMMIT` around every `MERGE` that deletes rows. Splitting it in two doesn't help.
+
 - **Reports with `GROUP BY` and a subquery could show wrong numbers or wrong groups, in all versions up to 0.2.4,** without an
   error, if three things come together:
   - the query groups by an expression such as `month(o.d)`, also as `GROUP BY 1` or by its alias, and not by a plain column;
@@ -55,6 +77,8 @@
 
 ### Fixes
 
+- A `MERGE` that deletes rows of a table without constraints no longer loses its updates and the rows inserted later when the file is
+  opened again, and checkpoints after it work ([#163](https://github.com/pintaildb/pintaildb/pull/163)).
 - In a correlated subquery of a query with `GROUP BY`, an expression over a column of the subquery's own is no longer taken for
   the same expression in the outer `GROUP BY`. This also holds for a table of the subquery that has the name of an outer one, for
   the parameter of a lambda, and for subqueries in subqueries ([#143](https://github.com/pintaildb/pintaildb/pull/143)).
