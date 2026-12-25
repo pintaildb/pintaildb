@@ -6,6 +6,7 @@
 //! groups, and the table's are theirs in turn. What is in blocks is read from them when a scan needs it, so that an
 //! append of more rows than fit in memory goes through.
 
+use super::layered::LayeredTable;
 use super::writer::WrittenGroup;
 use crate::catalog::{ColumnStatistics, ColumnZone, RowIds, SegmentInfo, TableSource};
 use pintaildb_common::column_data::ColumnDataCollection;
@@ -76,6 +77,32 @@ pub fn collection_between(rows: &ColumnDataCollection, start: usize, end: usize)
         at = next;
     }
     result
+}
+
+/// `source` with ids `ids` for its rows, that those of a transaction have from its commit on. What changes the table
+/// later takes the ids of its source, also the one that the next row gets.
+pub fn with_committed_ids(source: &Arc<dyn TableSource>, ids: RowIds) -> Arc<dyn TableSource> {
+    if let Some(layered) = source.as_any().downcast_ref::<LayeredTable>() {
+        return Arc::new(layered.clone().with_ids(ids));
+    }
+    let Some(appended) = source.as_any().downcast_ref::<AppendedTable>() else {
+        return source.clone();
+    };
+    let mut parts = appended.parts.clone();
+    if let Some(AppendedPart::Source(first)) = parts.first_mut()
+        && first.as_any().is::<LayeredTable>()
+    {
+        let mut own = ids.clone();
+        own.truncate(first.row_count());
+        let own = own.with_stored_groups(first.row_ids().stored_groups().to_vec());
+        *first = with_committed_ids(first, own);
+    }
+    Arc::new(AppendedTable::new(
+        parts,
+        ids,
+        appended.types.clone(),
+        appended.group_rows,
+    ))
 }
 
 impl AppendedTable {

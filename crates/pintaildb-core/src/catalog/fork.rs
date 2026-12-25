@@ -17,6 +17,7 @@ use super::{
     TableCatalogEntry, TableConstraint, TableOrView, key,
 };
 use crate::execution::constraints;
+use crate::storage::appended;
 use crate::storage::block_manager::BlockReader;
 use parking_lot::{Mutex, RwLock};
 use pintaildb_common::column_data::ColumnDataCollection;
@@ -1270,8 +1271,9 @@ impl TableOrigin {
             TableChange::ReplaceSource(source, ids) => {
                 table.rows_rewritten();
                 let next = table.row_ids(table.row_count()).next();
-                table.keep_in_file(source);
-                table.set_row_ids(ids.committed(next));
+                let ids = ids.committed(next);
+                table.keep_in_file(appended::with_committed_ids(&source, ids.clone()));
+                table.set_row_ids(ids);
             }
         }
         // others can have changed them too: only what this transaction did goes
