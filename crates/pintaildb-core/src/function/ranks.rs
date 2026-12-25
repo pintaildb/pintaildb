@@ -20,9 +20,12 @@ pub(crate) trait Help {
     /// failed.
     fn run(&self, parts: usize, task: &Task) -> Result<()>;
 
-    /// Room for so many bytes within the memory limit, given back when it is dropped; `None` if there is none.
-    fn room(&self, bytes: usize) -> Option<Box<dyn std::any::Any>>;
+    /// Room for so many bytes within the memory limit, or the out-of-memory error.
+    fn room(&self, bytes: usize) -> Result<Room>;
 }
+
+/// Memory that is given back when this is dropped.
+pub(crate) type Room = Box<dyn std::any::Any>;
 
 /// A function that runs the tasks, where nobody counts the memory.
 impl<F: Fn(usize, &Task) -> Result<()>> Help for F {
@@ -30,8 +33,8 @@ impl<F: Fn(usize, &Task) -> Result<()>> Help for F {
         self(parts, task)
     }
 
-    fn room(&self, _bytes: usize) -> Option<Box<dyn std::any::Any>> {
-        Some(Box::new(()))
+    fn room(&self, _bytes: usize) -> Result<Room> {
+        Ok(Box::new(()))
     }
 }
 
@@ -47,6 +50,8 @@ const SAMPLED: usize = 8192;
 /// How many values of the sample on each side of the wanted place lie between the two: about 4 standard deviations of
 /// how far off the sample is at the median, where it is off the most.
 const MARGIN: usize = 192;
+/// The least of them, where there is little room for the values between the two. The search may take some passes then.
+const LEAST_MARGIN: usize = 12;
 /// How many values a task reads: about as many as a core's cache holds.
 const PART: usize = 1 << 17;
 /// How many values are compared at a time.
@@ -66,7 +71,8 @@ pub(crate) struct Ranks<'a, T> {
     run: Run<'a>,
     /// some of the values, in order
     sample: Vec<T>,
-    around: Option<Around<T>>,
+    /// with the room its values take
+    around: Option<(Around<T>, Room)>,
     /// the values [`Self::look_for`] found, by their places
     found: Vec<(usize, T)>,
 }
@@ -115,14 +121,14 @@ impl<'a, T: KeptNumber + Send + Sync> Ranks<'a, T> {
         let sampled = self.sample.len();
         let least = 2 * MARGIN;
         let mut most = (sampled / COPIED).max(least).min(places.len().saturating_mul(least));
-        // smaller passes where the memory limit leaves no room for that, down to one that is around a single place
+        // smaller passes where the memory limit leaves no room for that. Where it leaves none for the smallest,
+        // `value` looks for each place on its own, which takes less
         let _room = loop {
-            let copied = most as u128 * self.count as u128 / sampled.max(1) as u128;
-            let room = self.run.room(copied as usize * HELD * size_of::<T>());
-            if room.is_some() || most <= least {
-                break room;
+            match self.run.room(self.copies(most)) {
+                Ok(room) => break room,
+                Err(_) if most <= least => return Ok(()),
+                Err(_) => most = (most / 2).max(least),
             }
-            most = (most / 2).max(least);
         };
         // the stretches of the sample the places are in, those of a pass at a time
         let (mut stretches, mut first): (Vec<(usize, usize)>, usize) = (Vec::new(), 0);
@@ -225,25 +231,59 @@ impl<'a, T: KeptNumber + Send + Sync> Ranks<'a, T> {
         if let Ok(found) = self.found.binary_search_by_key(&at, |&(at, _)| at) {
             return Ok(self.found[found].1);
         }
-        let mut margin = MARGIN;
-        loop {
-            if let Some(value) = self.around.as_mut().and_then(|around| around.value(at)) {
-                return Ok(value);
-            }
-            self.around = Some(self.look_around(at, margin)?);
-            // (once it reaches both ends of the sample, all values are between)
-            margin *= 4;
+        if let Some(value) = self.around.as_mut().and_then(|(around, _)| around.value(at)) {
+            return Ok(value);
         }
-    }
-
-    fn look_around(&mut self, at: usize, margin: usize) -> Result<Around<T>> {
         if self.sample.is_empty() {
             self.sample = self.sample();
         }
         let sampled = self.sample.len();
         let near = (at as u128 * sampled as u128 / self.count.max(1) as u128) as usize;
-        let low = near.checked_sub(margin).map(|at| self.sample[at]);
-        let high = self.sample.get(near + margin).copied();
+        let mut margin = MARGIN;
+        // the place in the sample the value is known to be below, or above, once a pass did not find it
+        let (mut under, mut over): (Option<usize>, Option<usize>) = (None, None);
+        loop {
+            // (what the last pass copied is of no use)
+            self.around = None;
+            let room = loop {
+                match self.run.room(self.copies(2 * margin)) {
+                    Ok(room) => break room,
+                    Err(error) if margin <= LEAST_MARGIN => return Err(error),
+                    Err(_) => margin = (margin / 2).max(LEAST_MARGIN),
+                }
+            };
+            let (low, high) = match (under, over) {
+                (Some(under), _) => (under.saturating_sub(2 * margin), under),
+                (_, Some(over)) => (over, over + 2 * margin),
+                _ => (near.saturating_sub(margin), near + margin),
+            };
+            let mut around = self.look_around(low, high)?;
+            if let Some(value) = around.value(at) {
+                self.around = Some((around, room));
+                return Ok(value);
+            }
+            // each pass goes on where the last one ended, so that the search gets to an end of the sample at the
+            // latest, past which there is no bound
+            (under, over) = if at < around.below {
+                (Some(low), None)
+            } else {
+                (None, Some(high))
+            };
+            margin *= 4;
+        }
+    }
+
+    /// What the copies of the values take that lie between so many of the sample.
+    fn copies(&self, sampled: usize) -> usize {
+        let copied = sampled as u128 * self.count as u128 / self.sample.len().max(1) as u128;
+        (copied as usize).min(self.count) * HELD * size_of::<T>()
+    }
+
+    /// Counts and copies the values around those at the places `low` and `high` of the sample. Its first place and those
+    /// past its end are no bounds.
+    fn look_around(&self, low: usize, high: usize) -> Result<Around<T>> {
+        let low = (low > 0).then(|| self.sample[low]);
+        let high = self.sample.get(high).copied();
         let parts: Vec<&[T]> = self.lists.iter().flat_map(|list| list.chunks(PART)).collect();
         let found: Vec<parking_lot::Mutex<Option<Around<T>>>> =
             parts.iter().map(|_| parking_lot::Mutex::new(None)).collect();
@@ -252,15 +292,16 @@ impl<'a, T: KeptNumber + Send + Sync> Ranks<'a, T> {
             *found[part].lock() = Some(Around::of(parts[part], low, high));
             Ok(())
         })?;
+        let found: Vec<Around<T>> = found.into_iter().filter_map(parking_lot::Mutex::into_inner).collect();
         let mut all = Around {
             low,
             high,
             below: 0,
             lows: 0,
             highs: 0,
-            between: Vec::new(),
+            between: Vec::with_capacity(found.iter().map(|part| part.between.len()).sum()),
         };
-        for part in found.into_iter().filter_map(parking_lot::Mutex::into_inner) {
+        for part in found {
             all.below += part.below;
             all.lows += part.lows;
             all.highs += part.highs;
@@ -490,48 +531,83 @@ mod tests {
         }
     }
 
+    /// A limit on memory, and what the searches asked of it.
+    struct Tight {
+        limit: usize,
+        given: std::cell::Cell<usize>,
+        passes: std::cell::Cell<usize>,
+    }
+
+    impl Tight {
+        fn new(limit: usize) -> Self {
+            Self {
+                limit,
+                given: std::cell::Cell::default(),
+                passes: std::cell::Cell::default(),
+            }
+        }
+    }
+
+    impl Help for Tight {
+        fn run(&self, parts: usize, task: &Task) -> Result<()> {
+            self.passes.set(self.passes.get() + 1);
+            alone(parts, task)
+        }
+
+        fn room(&self, bytes: usize) -> Result<Room> {
+            if bytes > self.limit {
+                return Err(pintaildb_common::Error::new(
+                    pintaildb_common::ErrorKind::OutOfMemory,
+                    "no room",
+                ));
+            }
+            self.given.set(self.given.get().max(bytes));
+            Ok(Box::new(()))
+        }
+    }
+
     /// Little room makes for more passes, and changes no value.
     #[test]
     fn passes_fit_the_room_there_is() {
-        struct Tight {
-            limit: usize,
-            given: std::cell::Cell<usize>,
-            passes: std::cell::Cell<usize>,
-        }
-        impl Help for Tight {
-            fn run(&self, parts: usize, task: &Task) -> Result<()> {
-                self.passes.set(self.passes.get() + 1);
-                alone(parts, task)
-            }
-            fn room(&self, bytes: usize) -> Option<Box<dyn std::any::Any>> {
-                (bytes <= self.limit).then(|| {
-                    self.given.set(bytes);
-                    Box::new(()) as Box<dyn std::any::Any>
-                })
-            }
-        }
         const N: usize = 400_000;
         let values: Vec<i64> = (0..N as i64).map(|i| i * 7919 % N as i64).collect();
         let places: Vec<usize> = (0..N).step_by(N / 101).collect();
         let mut passes = Vec::new();
-        for limit in [usize::MAX, N * 2, 0] {
-            let help = Tight {
-                limit,
-                given: std::cell::Cell::default(),
-                passes: std::cell::Cell::default(),
-            };
+        // (3.2 MB of values)
+        for limit in [usize::MAX, 800_000, 40_000] {
+            let help = Tight::new(limit);
             let mut ranks = Ranks::new(vec![&values], &help);
             ranks.look_for(&places).unwrap();
-            assert!(help.given.get() <= limit && (limit == 0 || help.given.get() > 0));
-            passes.push(help.passes.get());
             for &at in &places {
                 assert_eq!(ranks.value(at).unwrap(), at as i64);
             }
+            assert!(help.given.get() <= limit && help.given.get() > 0);
+            passes.push(help.passes.get());
         }
-        assert!(
-            passes.is_sorted() && passes[0] < passes[1] && passes[1] < passes[2],
-            "{passes:?}"
-        );
+        assert!(passes[0] < passes[1] && passes[1] < passes[2], "{passes:?}");
+        // and without any room the query fails
+        let help = Tight::new(0);
+        assert!(Ranks::new(vec![&values], &help).value(N / 2).is_err());
+    }
+
+    /// A sample that is far off: the search goes on from where it ended, up or down, and gets there with little room too.
+    #[test]
+    fn a_search_goes_on_where_it_ended() {
+        const N: i64 = 400_000;
+        let values: Vec<i64> = (0..N).map(|i| i * 7919 % N).collect();
+        let (dense_below, dense_above) = (|i: i64| i * i * 2 / 5, |i: i64| N - 1 - (999 - i) * (999 - i) * 2 / 5);
+        for (limit, most) in [(usize::MAX, 3), (240_000, 20)] {
+            for sample in [dense_below as fn(i64) -> i64, dense_above] {
+                for at in [0, 100_000, 200_000, 300_000, N as usize - 1] {
+                    let help = Tight::new(limit);
+                    let mut ranks = Ranks::new(vec![&values], &help);
+                    ranks.sample = (0..1000).map(sample).collect();
+                    assert_eq!(ranks.value(at).unwrap(), at as i64);
+                    assert!(help.given.get() <= limit);
+                    assert!(help.passes.get() <= most, "{} passes for {at}", help.passes.get());
+                }
+            }
+        }
     }
 
     #[test]

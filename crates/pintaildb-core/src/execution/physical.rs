@@ -5325,9 +5325,10 @@ impl crate::function::ranks::Help for FinishHelp {
         super::workers::parts(threads, parts, task).map(|_| ())
     }
 
-    fn room(&self, bytes: usize) -> Option<Box<dyn std::any::Any>> {
+    fn room(&self, bytes: usize) -> Result<crate::function::ranks::Room> {
         let mut held = super::temporary::current().held(MemoryTag::HashTable);
-        held.try_grow(bytes).then(|| Box::new(held) as Box<dyn std::any::Any>)
+        held.set(bytes, || super::temporary::block_error(bytes))?;
+        Ok(Box::new(held))
     }
 }
 
