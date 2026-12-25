@@ -682,7 +682,9 @@ impl ClientContext {
     fn bind_body(&mut self, statement: &Statement) -> Result<()> {
         if let Some((database, routed)) = self.route_to_database(statement)? {
             let previous = std::mem::replace(&mut self.db, database);
+            let was_routed = self.routed_from.replace(previous.name.clone());
             let result = self.bind_body(&routed);
+            self.routed_from = was_routed;
             self.db = previous;
             return result;
         }

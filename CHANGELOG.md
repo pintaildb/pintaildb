@@ -35,6 +35,11 @@
   an aggregate of something other than the text it orders by, still combine with new ones without an error, and the result can
   then be wrong too
   ([#92](https://github.com/pintaildb/pintaildb/pull/92)).
+- A statement that names an attached database no longer finds that database's macros, tables, views, types and sequences without
+  its name, which gave wrong results: after `CREATE MACRO second.abs(a) AS 'second'`, `SELECT abs(-1), second.abs(-1)`
+  returned `second` twice. Views read in such a statement could read the tables of the wrong database. Write `second.name`,
+  or add the database to `search_path`, whose attached databases are now all searched
+  ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
 
 ### New features
 
@@ -55,6 +60,9 @@
 
 ### Fixes
 
+- `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `ALTER` and `DROP` of a table of an attached database, such as `second.t`, no longer
+  change the temporary table `t` instead when there is one, and `SELECT ... FROM second.t` no longer reads it
+  ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
 - A crash or power cut during a checkpoint could leave a database file that did not open, with "Corrupt database file", if the
   checkpoint before it, in the same session, had made the file smaller, for example after a large table was dropped. Such a
   file now opens with all that was committed, also one that version 0.2.1 or 0.2.2 left

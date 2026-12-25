@@ -2187,49 +2187,6 @@ fn cast_type_name(e: &Expr) -> Option<&QualifiedName> {
     }
 }
 
-/// A type named with its database, which a statement that runs there doesn't have any more.
-fn strip_database(statement: &mut Statement, database: &str) {
-    // (a column qualified by the database finds its table by the catalog of the binding, and `db.f()` a macro of the
-    // database: the binder reads `db` as the database it binds in, which has none of the system's functions,
-    // `BindSchemaOrCatalog`)
-    let mut strip = |e: &mut Expr| {
-        if let ExprKind::Cast {
-            target: pintaildb_parser::ast::CastType::Parsed(target),
-            ..
-        } = &mut e.kind
-            && let ExprKind::Type(ty) = &mut target.kind
-            && ty
-                .name
-                .qualification
-                .first()
-                .is_some_and(|first| first.eq_ignore_ascii_case(database))
-        {
-            ty.name.qualification.remove(0);
-        }
-    };
-    let mut visit = |e: &mut Expr| pintaildb_parser::transformer::visit_expr_mut(e, &mut strip);
-    match statement {
-        Statement::Select(select) => {
-            pintaildb_parser::transformer::visit_query_node_exprs_mut(&mut select.node, &mut |e: &mut Expr| {
-                visit(e);
-            });
-        }
-        Statement::Insert(insert) => {
-            if let Some(info) = insert
-                .on_conflict
-                .as_mut()
-                .and_then(|conflict| conflict.set_info.as_mut())
-            {
-                info.expressions.iter_mut().for_each(&mut visit);
-                info.condition.iter_mut().for_each(|e| visit(e));
-            }
-        }
-        Statement::Update(update) => update.set_info.expressions.iter_mut().for_each(&mut visit),
-        Statement::Delete(delete) => delete.condition.iter_mut().for_each(|e| visit(e)),
-        _ => {}
-    }
-}
-
 /// `RemotePushdownOptimizer::StripCatalogName`: `database` taken off the names of `query` that start with it.
 fn strip_view_catalog(query: &mut pintaildb_parser::ast::SelectStatement, database: &str, catalog: &Catalog) {
     // (a schema of the same name is what the name is, not the database)
@@ -2956,61 +2913,6 @@ fn written_name(statement: &Statement) -> Option<&QualifiedName> {
         Statement::Copy(info) if info.is_from => Some(&info.table),
         _ => None,
     }
-}
-
-/// The names of the CTEs anywhere in a statement, which unqualified table names may refer to.
-fn cte_names(statement: &Statement) -> Vec<String> {
-    use pintaildb_parser::ast::{QueryNode, QueryNodeKind, TableRef, TableRefKind};
-    fn in_table(table: &mut TableRef, names: &mut Vec<String>) {
-        match &mut table.kind {
-            TableRefKind::Join(join) => {
-                in_table(&mut join.left, names);
-                in_table(&mut join.right, names);
-            }
-            TableRefKind::Subquery(query) => in_query(&mut query.node, names),
-            _ => {}
-        }
-    }
-    fn in_query(node: &mut QueryNode, names: &mut Vec<String>) {
-        for (name, cte) in &mut node.cte_map.0 {
-            names.push(name.clone());
-            in_query(&mut cte.query, names);
-        }
-        match &mut node.kind {
-            QueryNodeKind::Select(select) => in_table(&mut select.from_table, names),
-            QueryNodeKind::SetOperation(set) => set.children.iter_mut().for_each(|child| in_query(child, names)),
-            _ => {}
-        }
-        pintaildb_parser::transformer::visit_query_node_exprs_mut(node, &mut |e: &mut Expr| {
-            if let ExprKind::Subquery { subquery, .. } = &mut e.kind {
-                in_query(&mut subquery.node, names);
-            }
-        });
-    }
-    let mut names = Vec::new();
-    let mut statement = statement.clone();
-    match &mut statement {
-        Statement::Select(select) => in_query(&mut select.node, &mut names),
-        Statement::Insert(insert) => {
-            if let pintaildb_parser::ast::InsertValues::Select(query) = &mut insert.values {
-                in_query(&mut query.node, &mut names);
-            }
-        }
-        Statement::CreateTable(info) => {
-            if let Some(query) = &mut info.query {
-                in_query(&mut query.node, &mut names);
-            }
-        }
-        Statement::Update(update) => in_table(&mut update.table, &mut names),
-        Statement::Delete(delete) => in_table(&mut delete.table, &mut names),
-        Statement::Copy(info) => {
-            if let Some(query) = &mut info.select {
-                in_query(query, &mut names);
-            }
-        }
-        _ => {}
-    }
-    names
 }
 
 /// `StatementTypeToString`, of a statement that `is_write`.
@@ -3806,6 +3708,11 @@ impl ClientContext {
                 })
             },
             search_path: self.search_path.iter().map(|entry| entry.schema.clone()).collect(),
+            search_databases: self
+                .search_path
+                .iter()
+                .map(|entry| (entry.database.clone(), entry.schema.clone()))
+                .collect(),
             search_entries: self
                 .search_path
                 .iter()
@@ -5595,11 +5502,21 @@ impl ClientContext {
     }
 
     fn fork(&self) -> Option<&Fork> {
+        self.fork_of(&self.db)
+    }
+
+    fn fork_of(&self, database: &DatabaseInstance) -> Option<&Fork> {
         let forks = &self.transaction.as_ref()?.forks;
         forks
             .iter()
             .map(|(_, fork)| fork)
-            .find(|fork| fork.is_of(&self.db.catalog))
+            .find(|fork| fork.is_of(&database.catalog))
+    }
+
+    /// The catalog of `database` as the transaction sees it.
+    fn catalog_in_transaction(&self, database: &DatabaseInstance) -> Arc<Catalog> {
+        self.fork_of(database)
+            .map_or_else(|| database.catalog.clone(), |fork| fork.catalog.clone())
     }
 
     /// `DataTable::IsMainTable`: an INSERT, UPDATE, DELETE or CREATE INDEX of a table that another transaction altered or dropped,
@@ -6326,37 +6243,77 @@ impl ClientContext {
             },
             None => first,
         };
-        let prefix = database.name.clone();
-        // a name the default database resolves stays there: it is qualified by that database
-        if !Arc::ptr_eq(&database, &self.db) {
-            let ctes = cte_names(statement);
-            let here = self.db.name.clone();
-            for_each_table_name(&mut routed, &mut |name| {
-                // (the temporary tables are the connection's: any catalog finds them)
-                let temporary = self
-                    .catalog()
-                    .get_schema(TEMP_SCHEMA)
-                    .is_some_and(|temp| temp.get_entry(&name.name).is_some());
-                if name.qualification.is_empty()
-                    && !temporary
-                    && !ctes.iter().any(|cte| cte.eq_ignore_ascii_case(&name.name))
-                    && self.catalog().get_entry(None, None, &name.name).is_ok()
-                {
-                    name.qualification.push(here.clone());
+        self.name_target_by_schema(&mut routed, &database);
+        Ok(Some((database, routed)))
+    }
+
+    /// The entry that `statement` writes, creates or drops loses the name of `database`, where the statement runs from
+    /// now on. It keeps a schema, as a temporary entry of that name would come first without one. The names a statement
+    /// reads stay as they were written: the binder looks them up from the connection's default database.
+    fn name_target_by_schema(&self, statement: &mut Statement, database: &Arc<DatabaseInstance>) {
+        let name = match statement {
+            Statement::Explain { statement, .. } => return self.name_target_by_schema(statement, database),
+            Statement::Copy(info) if !info.is_from => return,
+            Statement::Select(_) => return,
+            _ => {
+                let mut first = None;
+                for_each_table_name(statement, &mut |name| {
+                    first.get_or_insert_with(|| name.clone());
+                });
+                match first {
+                    Some(name) => name,
+                    None => return,
                 }
-            });
+            }
+        };
+        if !(name.qualification.first()).is_some_and(|first| first.eq_ignore_ascii_case(&database.name)) {
+            return;
         }
-        for_each_table_name(&mut routed, &mut |name| {
-            if name
-                .qualification
-                .first()
-                .is_some_and(|first| first.eq_ignore_ascii_case(&prefix))
+        use pintaildb_core::catalog::SchemaCatalogEntry;
+        use pintaildb_parser::ast::AlterKind;
+        let has_entry = |schema: &SchemaCatalogEntry, name: &str| {
+            schema.get_entry(name).is_some()
+                || schema.get_sequence(name).is_some()
+                || schema.get_type(name).is_some()
+                || schema.get_index(name).is_some()
+                || schema.get_macro(name, false).is_some()
+                || schema.get_macro(name, true).is_some()
+        };
+        // the entry that is there already, to find the schema by; what is created goes to the default schema
+        let existing = match statement {
+            Statement::Create(info) => match &info.kind {
+                CreateKind::Index { table, .. } => Some(table.clone()),
+                _ => None,
+            },
+            Statement::CreateTable(_) => None,
+            Statement::Drop(info) if info.entry_type == "SCHEMA" => None,
+            Statement::Alter(info)
+                if matches!(
+                    info.kind,
+                    AlterKind::SetSchemaOptions(_) | AlterKind::ResetSchemaOptions(_)
+                ) || matches!(&info.kind, AlterKind::SetComment { entry_type, .. } if matches!(*entry_type, "SCHEMA" | "DATABASE")) =>
             {
-                name.qualification.remove(0);
+                None
+            }
+            _ => Some(name.name.clone()),
+        };
+        let mut qualification = name.qualification[1..].to_vec();
+        if qualification.is_empty()
+            && let Some(existing) = existing
+        {
+            let catalog = self.catalog_in_transaction(database);
+            let schemas = self.search_path_for(&database.name).schemas;
+            let schema = schemas
+                .into_iter()
+                .find(|schema| (catalog.get_schema(schema)).is_some_and(|schema| has_entry(&schema, &existing)));
+            qualification.push(schema.unwrap_or_else(|| pintaildb_core::catalog::DEFAULT_SCHEMA.to_string()));
+        }
+        let mut is_first = true;
+        for_each_table_name(statement, &mut |name| {
+            if std::mem::take(&mut is_first) {
+                name.qualification.clone_from(&qualification);
             }
         });
-        strip_database(&mut routed, &prefix);
-        Ok(Some((database, routed)))
     }
 
     /// `CatalogSearchPath::Set`: the entries of `target` (one for `SET schema`), each a schema of the default
@@ -7567,7 +7524,9 @@ impl ClientContext {
     fn export_sql(&mut self, statement: &Statement, allow_unsupported: bool) -> Result<Option<String>> {
         if let Some((database, routed)) = self.route_to_database(statement)? {
             let previous = std::mem::replace(&mut self.db, database);
+            let was_routed = self.routed_from.replace(previous.name.clone());
             let result = self.export_sql(&routed, allow_unsupported);
+            self.routed_from = was_routed;
             self.db = previous;
             return result;
         }
@@ -8720,6 +8679,7 @@ impl ClientContext {
                     check_alter_dependents(&catalog, &schema.ident(), &info.name.name)?;
                 }
                 let mut binder = Binder::with_options(&catalog, self.bind_options());
+                binder.session = Some(self.session_values());
                 let alter = binder.bind_alter(info)?;
                 execute_alter(alter)?;
                 self.alter_triggers(info);

@@ -50,6 +50,7 @@ mod parquet;
 mod pivot;
 pub use pivot::has_subquery;
 pub mod read_pintaildb;
+mod search_path;
 mod show;
 pub use show::{extension_suggestions, human_readable_bytes};
 mod star;
@@ -828,6 +829,8 @@ pub struct SessionValues {
     pub remote_block_cache: Option<RemoteBlockCacheRows>,
     /// `CatalogSearchPath::GetSetPaths`: the schemas of the search path that was set
     pub search_path: Vec<String>,
+    /// the search path that was set, as (database, schema)
+    pub search_databases: Vec<(String, String)>,
     /// `CatalogSearchPath::GetSetPaths` as (catalog, schema), the catalog empty where it is not given
     pub search_entries: Vec<(String, String)>,
     /// `current_query()`
@@ -1239,6 +1242,13 @@ pub struct Binder<'a> {
     /// The schema unqualified tables are looked up in before the default one: the schema of the
     /// view being bound (`GetSearchPath`).
     search_schema: Option<String>,
+    /// The database `catalog` is, where that is not the one the statement runs in: that of a view being bound.
+    view_database: Option<String>,
+    /// The attached database of the macro whose body is being bound, which names that nothing else has are looked up
+    /// in last.
+    macro_database: Option<String>,
+    /// The next table to be bound is the one the statement writes, which is in this database.
+    binding_write_target: bool,
     /// the database files `read_pintaildb` opened, by the names its query gives them
     foreign_databases: Vec<read_pintaildb::ForeignDatabase>,
     /// the tables and views (schema and name) that what is bound reads, for the dependencies of a view
@@ -1386,6 +1396,9 @@ impl<'a> Binder<'a> {
             subquery_group_expressions: false,
             bound_views: Vec::new(),
             search_schema: None,
+            view_database: None,
+            macro_database: None,
+            binding_write_target: false,
             foreign_databases: Vec::new(),
             read_entries: Arc::default(),
             used_types: Arc::default(),
@@ -1499,7 +1512,14 @@ impl<'a> Binder<'a> {
     /// `Binder::CreateBinder` for a query inside of this one: it numbers tables on from here and
     /// knows what is being bound around it, but none of the columns.
     fn child_binder(&self) -> Binder<'a> {
-        let mut binder = Binder::with_options(self.catalog, self.options.clone());
+        self.child_binder_in(self.catalog)
+    }
+
+    /// [`Self::child_binder`] for what is defined in another catalog.
+    fn child_binder_in<'b>(&self, catalog: &'b Catalog) -> Binder<'b> {
+        let mut binder = Binder::with_options(catalog, self.options.clone());
+        binder.view_database = self.view_database.clone();
+        binder.macro_database = self.macro_database.clone();
         binder.next_table_index = self.next_table_index;
         binder.query_depth = self.query_depth;
         binder.levels = self.levels;
