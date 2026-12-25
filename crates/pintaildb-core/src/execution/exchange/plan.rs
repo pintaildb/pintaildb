@@ -19,6 +19,7 @@ use super::{
 use crate::execution::execute_plan_with;
 use crate::execution::file_system::with_file_system;
 use crate::execution::physical::{PhysicalOperator, SharedSourceState, SourceState};
+use crate::execution::workers;
 use crate::logging::with_file_logger;
 use crate::planner::envelope::{Cut, CutPlan, ForWorkers, FragmentEnvelope};
 use crate::planner::logical::{ExchangePartitioning, LogicalOperator, LogicalOperatorKind};
@@ -650,37 +651,43 @@ impl PhysicalFragmentGather {
         let (transport, fragments) = (Arc::clone(&run.transport), Arc::clone(&self.fragments));
         let reads = Arc::clone(&self.reads);
         let interrupt = pintaildb_common::interrupt::state();
+        let own = workers::for_fragments();
         let handle = std::thread::Builder::new()
             .name("pintaildb-fragments".into())
             .spawn(move || {
-                if let Some((workers, work)) = remote {
-                    // workers in this process read files as the statement does, and log that where it does
-                    return with_file_system(context.file_system.clone(), || {
-                        with_file_logger(context.file_logger.clone(), || {
-                            match workers.run(&work, interrupt.clone())? {
-                                Ran::OnWorkers => Ok(()),
-                                Ran::Nowhere => run_here(&work, &transport, Arc::clone(&context.memory), &interrupt),
-                            }
-                        })
-                    });
-                }
-                context.enter(|| {
-                    let fragments: Vec<Fragment<'_>> = fragments
-                        .iter()
-                        .zip(reads.iter())
-                        .map(|(fragment, reads)| {
-                            let transport = &transport;
-                            Box::new(move || {
-                                let ran = execute_plan_with(fragment.as_ref(), threads);
-                                for &(id, partition) in reads {
-                                    transport.leave(id, partition);
+                let run = || {
+                    if let Some((workers, work)) = remote {
+                        // workers in this process read files as the statement does, and log that where it does
+                        return with_file_system(context.file_system.clone(), || {
+                            with_file_logger(context.file_logger.clone(), || {
+                                match workers.run(&work, interrupt.clone())? {
+                                    Ran::OnWorkers => Ok(()),
+                                    Ran::Nowhere => {
+                                        run_here(&work, &transport, Arc::clone(&context.memory), &interrupt)
+                                    }
                                 }
-                                ran
-                            }) as Fragment<'_>
-                        })
-                        .collect();
-                    run_fragments(transport.as_ref(), &exchanges, fragments)
-                })
+                            })
+                        });
+                    }
+                    context.enter(|| {
+                        let fragments: Vec<Fragment<'_>> = fragments
+                            .iter()
+                            .zip(reads.iter())
+                            .map(|(fragment, reads)| {
+                                let transport = &transport;
+                                Box::new(move || {
+                                    let ran = execute_plan_with(fragment.as_ref(), threads);
+                                    for &(id, partition) in reads {
+                                        transport.leave(id, partition);
+                                    }
+                                    ran
+                                }) as Fragment<'_>
+                            })
+                            .collect();
+                        run_fragments(transport.as_ref(), &exchanges, fragments)
+                    })
+                };
+                workers::with_threads(own, run)
             })
             .map_err(|e| {
                 pintaildb_common::Error::new(

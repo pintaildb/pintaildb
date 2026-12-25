@@ -1220,3 +1220,34 @@ fn an_error_of_the_thread_that_waits_stops_the_readers() {
     assert_eq!(failed.unwrap_err().message, "only here");
     assert_eq!(run(|| panic!("only here")).unwrap_err(), "panicked");
 }
+
+/// Fragments that one of the shared threads starts don't use them, as all of these could wait for fragments.
+#[test]
+fn fragments_a_shared_thread_waits_for_run_without_the_others() {
+    let run = || {
+        let transport: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::new());
+        transport.open(ID, spec(1, 1, 4_000)).unwrap();
+        let source = Morsels {
+            types: vec![LogicalType::BIGINT],
+            chunks: Arc::new(input(20_000, 250)),
+        };
+        let sink = PhysicalExchangeSink::new(Box::new(source), Arc::clone(&transport), ID, Partitioning::Gather, 1);
+        let mut consumer = CollectBatches::of_partition(&transport, ID, 0);
+        consumer.at = Some((1000, || match crate::execution::workers::has_own_threads() {
+            true => Ok(()),
+            false => Err(Error::new(ErrorKind::Executor, "on a shared thread")),
+        }));
+        run_fragments(
+            transport.as_ref(),
+            &[ID],
+            vec![
+                Box::new(|| execute_plan_with(&sink, 4)),
+                Box::new(|| execute_plan_with(&consumer, 4)),
+            ],
+        )
+        .map(|()| sorted(consumer.values()))
+    };
+    let below = crate::execution::workers::scoped(1, |_| run()).remove(0);
+    assert_eq!(below.unwrap(), (0..20_000).collect::<Vec<_>>());
+    assert_eq!(run().unwrap_err().message, "on a shared thread", "elsewhere they do");
+}
