@@ -225,6 +225,18 @@ fn nulls_constants_and_few_rows() {
     assert_eq!(row(&mut con, sql), ["a", "{a=1.0}"]);
 }
 
+/// In a window, each row gets the model of its frame, also where that grows from row to row.
+#[test]
+fn models_of_windows() {
+    let mut con = connect();
+    let sql = "SELECT count(*), bool_and(w.m = (SELECT naive_bayes(kind, [a, b]) FROM mails WHERE n <= w.n)) FROM \
+               (SELECT n, naive_bayes(kind, [a, b]) OVER (ORDER BY n) AS m FROM mails WHERE n < 40) w";
+    assert_eq!(row(&mut con, sql), ["40", "true"]);
+    let sql = "SELECT bool_and(w.m = g.m) FROM (SELECT n % 5 AS k, naive_bayes(kind, [a, b]) OVER (PARTITION BY n % 5) AS m \
+               FROM mails) w JOIN (SELECT n % 5 AS k, naive_bayes(kind, [a, b]) AS m FROM mails GROUP BY k) g USING (k)";
+    assert_eq!(one(&mut con, sql), "true");
+}
+
 /// What the models of many groups take counts: they fit or end with an error, and give back what they took.
 #[test]
 fn many_groups_keep_to_the_limit() {
