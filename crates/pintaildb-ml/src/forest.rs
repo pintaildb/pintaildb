@@ -17,6 +17,7 @@ use pintaildb_core::function::udf::{
 use crate::label::{Label, write_maps};
 use crate::rows::{
     Lists, Taken, add_list, by_state, different_lengths, double, inputs_type, invalid, not_finite, set_list, state_mut,
+    take_rows,
 };
 use crate::tree::{Forest, Settings, Target, grow};
 
@@ -129,6 +130,8 @@ struct Fit {
 struct FitState {
     /// the inputs, and the number to predict, or the hash of the label
     rows: KeptRows,
+    /// whether a fit took the rows
+    used: bool,
     settings: Option<Vec<i64>>,
     /// the labels by their hash
     classes: BTreeMap<u64, Label<'static>>,
@@ -199,12 +202,12 @@ impl Fit {
         }
     }
 
-    fn grow(&self, state: &mut FitState) -> Result<Forest> {
+    fn grow(&self, state: &FitState, rows: KeptRows) -> Result<Forest> {
         let set = |name: &str| {
             let at = self.settings.iter().position(|(have, ..)| *have == name)?;
             Some(state.settings.as_ref()?[at])
         };
-        let inputs = state.rows.columns() - 1;
+        let inputs = rows.columns() - 1;
         let settings = Settings {
             trees: set("trees").unwrap_or(1) as usize,
             max_depth: set("max_depth").unwrap_or(DEPTH.1) as u32,
@@ -217,7 +220,7 @@ impl Fit {
                 false => inputs,
             },
         };
-        let rows = std::mem::take(&mut state.rows).into_reader()?;
+        let rows = rows.into_reader()?;
         if !self.numbers {
             let mut sorted: Vec<(&Label<'_>, u64)> = state.classes.iter().map(|(hash, label)| (label, *hash)).collect();
             sorted.sort();
@@ -322,12 +325,12 @@ impl AggregateUdf for Fit {
     fn finalize(&self, states: &mut [&mut UdfState], result: &mut Vector) -> Result<()> {
         for (row, state) in states.iter_mut().enumerate() {
             let state = state_mut::<FitState>(state)?;
-            let rows = state.rows.rows();
-            if rows == 0 {
+            let Some(kept) = take_rows(self.name, &mut state.rows, &mut state.used)? else {
                 result.set_null(row, true);
                 continue;
-            }
-            let forest = self.grow(state)?;
+            };
+            let rows = kept.rows();
+            let forest = self.grow(state, kept)?;
             let mut fields = result.struct_children_mut();
             if !self.numbers {
                 let Some((classes, others)) = fields.split_first_mut() else {
