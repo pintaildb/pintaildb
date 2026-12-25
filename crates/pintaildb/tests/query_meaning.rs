@@ -421,6 +421,60 @@ fn fields_of_a_grouped_struct_in_other_clauses() {
 }
 
 #[test]
+fn fields_of_grouped_values_of_other_kinds() {
+    each_way(|conn| {
+        table_with_struct(conn);
+        for (sql, expected) in [
+            (
+                "SELECT m.a, sum(m.a) AS s FROM t GROUP BY m ORDER BY 1",
+                "[{'a': 1, 's': 2}, {'a': 2, 's': 2}]",
+            ),
+            (
+                "SELECT m.a, sum(m.b.c + m.a) AS s FROM t GROUP BY m.a ORDER BY 1",
+                "[{'a': 1, 's': 22}, {'a': 2, 's': 22}]",
+            ),
+            (
+                "SELECT m.a, x, count(*) AS c FROM t GROUP BY ROLLUP (m, x) ORDER BY ALL",
+                "[{'a': 1, 'x': 1, 'c': 2}, {'a': 1, 'x': NULL, 'c': 2}, {'a': 2, 'x': 3, 'c': 1}, \
+                 {'a': 2, 'x': NULL, 'c': 1}, {'a': NULL, 'x': NULL, 'c': 3}]",
+            ),
+            // a table and its column with one name
+            (
+                "SELECT m.a, sum(x) AS s FROM t AS m GROUP BY m.m ORDER BY 1",
+                "[{'a': 1, 's': 2}, {'a': 2, 's': 3}]",
+            ),
+            (
+                "SELECT m.m.a, sum(x) AS s FROM t AS m GROUP BY m ORDER BY 1",
+                "[{'a': 1, 's': 2}, {'a': 2, 's': 3}]",
+            ),
+            // NULL structs, and structs with a NULL field, are groups of their own
+            (
+                "SELECT n.a, n IS NULL AS e, count(*) AS c FROM (SELECT unnest([{'a': 1}, NULL, {'a': NULL}, NULL]) AS n) \
+                 GROUP BY n ORDER BY ALL",
+                "[{'a': 1, 'e': false, 'c': 1}, {'a': NULL, 'e': false, 'c': 1}, {'a': NULL, 'e': true, 'c': 2}]",
+            ),
+            (
+                "SELECT n.k, count(*) AS c FROM (SELECT MAP {'k': 5} AS n) GROUP BY n",
+                "[{'k': 5, 'c': 1}]",
+            ),
+            (
+                "SELECT n.k, count(*) AS c FROM (SELECT union_value(k := 5) AS n) GROUP BY n",
+                "[{'k': 5, 'c': 1}]",
+            ),
+            (
+                "SELECT n.k::INTEGER AS k, count(*) AS c FROM (SELECT {'k': 5}::VARIANT AS n) GROUP BY n",
+                "[{'k': 5, 'c': 1}]",
+            ),
+        ] {
+            assert_eq!(rows(conn, sql), expected, "{sql}");
+        }
+        run(conn, "PREPARE p AS SELECT m.a + $1 FROM t GROUP BY m HAVING m.a = $2");
+        assert_eq!(one(conn, "EXECUTE p(10, 2)"), "12");
+        assert_eq!(one(conn, "EXECUTE p(10, 1)"), "11");
+    });
+}
+
+#[test]
 fn fields_of_a_struct_that_is_no_group() {
     each_way(|conn| {
         table_with_struct(conn);
