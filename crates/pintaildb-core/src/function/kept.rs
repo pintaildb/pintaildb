@@ -69,8 +69,8 @@ kept_number!(u16, UInt16, Ord::cmp, u16, |v| v);
 kept_number!(u32, UInt32, Ord::cmp, u32, |v| v);
 kept_number!(u64, UInt64, Ord::cmp, u64, |v| v);
 kept_number!(u128, UInt128, Ord::cmp, u128, |v| v);
-// as their sort keys order, with NaN the greatest; of the zeros, which are equal, -0.0 comes first, so that which of them
-// a quantile gives follows from the values and not from the order they came in
+// as their sort keys order, with NaN the greatest; of the zeros, which are equal, -0.0 comes first, so that which of
+// them a quantile gives follows from the values and not from the order they came in
 // (the bits of numbers of one sign order as the numbers or against them, as `f64::total_cmp` has it)
 kept_number!(
     f32,

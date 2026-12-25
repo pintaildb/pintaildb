@@ -1,8 +1,8 @@
 //! The value at a place in the order of many numbers that lie in several lists, as the threads of an aggregate leave
 //! them. A selection in place would need them in one list first, and then has one thread move them about. Here a sample
 //! says between which two values the wanted one is, and one pass that only reads counts the values below those two and
-//! copies the few between them; threads each take a part of it. C++ selects in one list (`QuantileOperation`); the value
-//! at a place is the same, as those that order as equal are the same ([`KeptNumber::EXACT`]).
+//! copies the few between them; threads each take a part of it. C++ selects in one list (`QuantileOperation`); the
+//! value at a place is the same, as those that order as equal are the same ([`KeptNumber::EXACT`]).
 
 use super::kept::KeptNumber;
 use pintaildb_common::Result;
