@@ -1128,7 +1128,7 @@ impl<'a> Replay<'a> {
         schema.attach_type_dependencies(&entry, &type_dependencies);
         entry.set_source(disk.clone());
         // the deleted rows of the file are known only by scanning it
-        let ids = crate::catalog::TableSource::row_ids(&*disk);
+        let ids = entry.row_ids(0);
         let stored: usize = ids.stored_groups().iter().map(|&(_, rows)| rows).sum();
         entry
             .unloaded_deletes

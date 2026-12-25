@@ -1353,6 +1353,14 @@ impl DiskTable {
     }
 }
 
+/// The ids of the rows `alive` (ascending) of a row group whose first row has the id `first`: a range for each run of rows
+/// with none deleted between them.
+fn id_ranges(first: u64, alive: &[u32]) -> impl Iterator<Item = (u64, usize)> + '_ {
+    alive
+        .chunk_by(|row, next| row + 1 == *next)
+        .map(move |run| (first + u64::from(run[0]), run.len()))
+}
+
 impl TableSource for DiskTable {
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -1467,7 +1475,7 @@ impl TableSource for DiskTable {
         for (row_group, alive) in self.table.row_groups.iter().zip(&self.alive) {
             let first = row_group.row_start;
             match alive {
-                Some(alive) => ranges.extend(alive.iter().map(|&row| (first + u64::from(row), 1))),
+                Some(alive) => ranges.extend(id_ranges(first, alive)),
                 None => ranges.push((first, row_group.tuple_count as usize)),
             }
         }
@@ -1932,4 +1940,54 @@ pub(super) fn scan_row_group(buffer: &BufferManager, row_group: &PersistentRowGr
         .map(|(ty, column)| scan_column(buffer, column, ty, rows))
         .collect::<Result<Vec<_>>>()?;
     Ok(DataChunk::from_columns(columns, rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// The ids by `id_ranges`, against a range for each row.
+    fn same_ids(groups: &[Vec<u32>], next: u64) -> bool {
+        let rows = u64::from(u16::MAX);
+        let first = |group: usize| group as u64 * rows;
+        let by_run = groups
+            .iter()
+            .enumerate()
+            .flat_map(|(g, alive)| id_ranges(first(g), alive));
+        let by_row = groups
+            .iter()
+            .enumerate()
+            .flat_map(|(g, alive)| alive.iter().map(move |&row| (first(g) + u64::from(row), 1)));
+        format!("{:?}", RowIds::of_ranges(by_run, next)) == format!("{:?}", RowIds::of_ranges(by_row, next))
+    }
+
+    #[test]
+    fn id_ranges_are_the_runs_of_rows() {
+        let ranges = |alive: &[u32]| id_ranges(100, alive).collect::<Vec<_>>();
+        assert_eq!(ranges(&[]), []);
+        assert_eq!(ranges(&[0, 1, 2]), [(100, 3)]);
+        // the first and the last of six rows deleted, and one between
+        assert_eq!(ranges(&[1, 2, 4]), [(101, 2), (104, 1)]);
+        assert_eq!(ranges(&[5]), [(105, 1)]);
+        assert_eq!(ranges(&[0, 2, 4]), [(100, 1), (102, 1), (104, 1)]);
+    }
+
+    proptest! {
+        #[test]
+        fn id_ranges_give_the_ids_of_each_row(
+            groups in proptest::collection::vec(proptest::collection::vec(any::<bool>(), 0..200), 0..6),
+            whole in any::<bool>(),
+        ) {
+            let mut groups: Vec<Vec<u32>> = groups
+                .iter()
+                .map(|alive| (0..alive.len() as u32).filter(|&row| alive[row as usize]).collect())
+                .collect();
+            // a group whose last row is next to the first of the one after it
+            if whole {
+                groups.insert(0, (0..u32::from(u16::MAX)).collect());
+            }
+            prop_assert!(same_ids(&groups, 7 * u64::from(u16::MAX)));
+        }
+    }
 }

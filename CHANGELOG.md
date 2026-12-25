@@ -260,6 +260,8 @@
   ([#125](https://github.com/pintaildb/pintaildb/pull/125)).
 - `GROUP BY` with many groups is faster on one thread: `sum`, `avg` and `count` over 20 million rows in 2 million groups take 0.8 of the
   time ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
+- Database files with deleted rows open faster: finding the ids of the rows no longer takes a step for each row that is left
+  ([#134](https://github.com/pintaildb/pintaildb/pull/134)).
 
 ## 0.2.3
 
