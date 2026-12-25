@@ -702,12 +702,16 @@ fn execute_case(
 fn subquery_result(subquery: &BoundSubquery, key: &[u8], values: &[Value]) -> Arc<Result<SubqueryResult>> {
     if values.is_empty() {
         // an uncorrelated subquery runs once, while the threads of a parallel pipeline that ask for
-        // it at the same time wait
+        // it at the same time wait. While it runs, this thread must take no other task, which could ask for
+        // the same lock (`workers::on_own_threads`)
         let mut results = subquery.results.lock();
         if let Some(result) = results.get(key) {
             return result.clone();
         }
-        let result = Arc::new(run_subquery(subquery, values));
+        let threads = crate::execution::temporary::current().threads();
+        let result = Arc::new(crate::execution::workers::on_own_threads(threads, || {
+            run_subquery(subquery, values)
+        }));
         results.insert(key.to_vec(), result.clone());
         return result;
     }

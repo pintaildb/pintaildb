@@ -64,7 +64,7 @@ base="${PINTAILDB_REMOTE_DIR:-}"
 root="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "remote.sh: not in a git checkout" >&2; exit 2; }
 name="$(basename "$root")"
 parent="$(dirname "$root")"
-ssh_options=(-o BatchMode=yes -o ConnectTimeout=3 -o ServerAliveInterval=30)
+ssh_options=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30)
 
 say() { echo "remote.sh: $*" >&2; }
 # Sets `host` to the first address of the build machine that answers: PINTAILDB_REMOTE, then those of
@@ -72,7 +72,8 @@ say() { echo "remote.sh: $*" >&2; }
 find_host() {
     local address
     # unquoted: a list separated by spaces
-    for address in "$host" ${PINTAILDB_REMOTE_FALLBACK:-}; do
+    # twice: a laptop under load has taken more than 3 s for a connection, and the build then ran there, on top of it
+    for address in "$host" ${PINTAILDB_REMOTE_FALLBACK:-} "$host"; do
         if ssh "${ssh_options[@]}" "$address" true 2>/dev/null; then
             [ "$address" = "$host" ] || say "$host does not answer, using $address"
             host="$address"
@@ -384,6 +385,9 @@ copy="$base/$(printf %q "$name")"
 jobs="${PINTAILDB_REMOTE_JOBS:-10}"
 env_vars="CARGO_INCREMENTAL=0 SCCACHE_BASEDIRS=$copy CARGO_BUILD_JOBS=$jobs"
 env_vars+=" CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=unpacked CARGO_PROFILE_TEST_SPLIT_DEBUGINFO=unpacked"
+# Two compiles of pintaildb-core at once reach the memory cap of builds.slice, so they take turns.
+[ -x "$root/tools/one_core_compile.sh" ] &&
+    env_vars+=" RUSTC_WRAPPER=$copy/tools/one_core_compile.sh PINTAILDB_CORE_LOCK=$base/core-compile.lock"
 # Each time cargo rebuilds a test or example program it writes it under a new name (name-<hash>) and keeps the old one,
 # so a copy's target/ grew to 143 GB, 98 GB of it old copies that nothing runs. After the command, every such program
 # but the newest of its name is deleted. A program still running keeps its file until it ends, so this is safe while

@@ -323,6 +323,8 @@ impl UsingColumnSet {
 pub struct BindContext {
     pub bindings: Vec<Binding>,
     pub using_columns: Vec<UsingColumnSet>,
+    /// For a subquery: the groups of this query, each with the name of the column that stands for it there.
+    groups: Arc<[(ast::Expr, String)]>,
 }
 
 fn binder_error(message: impl Into<String>) -> Error {
@@ -593,6 +595,14 @@ impl BindContext {
                 .iter()
                 .zip(&given)
                 .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+
+    /// Whether `names` is a column of this scope, a field of one, or a name that several of its tables have.
+    fn has_column(&self, names: &[String]) -> bool {
+        self.struct_field_start(names).is_some()
+            || self
+                .bind_column_ref(names)
+                .map_or_else(|error| error.message.starts_with("Ambiguous"), |_| true)
     }
 
     /// `Binder::QualifyColumnName`: where the struct fields of a dotted name start, if it has
@@ -1236,6 +1246,8 @@ pub struct Binder<'a> {
     pub(super) null_extended: std::collections::HashSet<usize>,
     /// binding the argument of a TRY or HAS_ERROR, where aggregates and windows are refused
     pub(super) inside_try: bool,
+    /// Binding an entry of a file that is being opened ([`Self::or_unresolved`]).
+    loading: bool,
     /// binding the correlated columns of a subquery (`depth > 0` in C++'s binders)
     pub(super) binding_correlated: bool,
     /// rebinding a subquery whose expressions of this query's groups stand for the groups
@@ -1400,6 +1412,7 @@ impl<'a> Binder<'a> {
             left_of_join: Vec::new(),
             null_extended: std::collections::HashSet::new(),
             inside_try: false,
+            loading: false,
             binding_correlated: false,
             subquery_group_expressions: false,
             bound_views: Vec::new(),

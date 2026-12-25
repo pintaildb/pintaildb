@@ -675,26 +675,53 @@ const MAX_NOTEBOOK_BYTES: usize = 16 * 1024 * 1024;
 
 /// `PUT /api/files/{name}`: keeps the body, a data file dropped on the page, in the notebook folder (see [`upload`]);
 /// answers `{"name": ...}`, the name a cell reads it by.
-async fn add_file(State(app): State<Arc<App>>, Path(name): Path<String>, body: axum::body::Body) -> Response {
-    if let Err(message) = upload::check_name(&name) {
-        return error(StatusCode::BAD_REQUEST, &message);
-    }
-    let dir = app.folder.root().to_path_buf();
-    let temporary = upload::temporary(&dir);
-    if let Err((status, message)) = write_body(&temporary, body).await {
-        let _ = tokio::fs::remove_file(&temporary).await;
-        return error(status, &message);
-    }
-    match tokio::task::spawn_blocking(move || upload::place(&dir, &temporary, &name)).await {
-        Ok(Ok(name)) => Json(serde_json::json!({ "name": name })).into_response(),
-        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("can't keep the file: {e}")),
-        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "keeping the file failed"),
+async fn add_file(State(app): State<Arc<App>>, Path(name): Path<String>, mut body: axum::body::Body) -> Response {
+    match keep_file(&app, name, &mut body).await {
+        Ok(name) => Json(serde_json::json!({ "name": name })).into_response(),
+        Err((status, message)) => {
+            drop_rest(&mut body).await;
+            error(status, &message)
+        }
     }
 }
 
+/// Keeps `body` under `name`, and answers the name it got, or why it is refused.
+async fn keep_file(app: &App, name: String, body: &mut axum::body::Body) -> Result<String, (StatusCode, String)> {
+    upload::check_name(&name).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    let dir = app.folder.root().to_path_buf();
+    let temporary = upload::temporary(&dir);
+    if let Err(refused) = write_body(&temporary, body).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(refused);
+    }
+    let failed = |message: String| (StatusCode::INTERNAL_SERVER_ERROR, message);
+    match tokio::task::spawn_blocking(move || upload::place(&dir, &temporary, &name)).await {
+        Ok(Ok(name)) => Ok(name),
+        Ok(Err(e)) => Err(failed(format!("can't keep the file: {e}"))),
+        Err(_) => Err(failed("keeping the file failed".into())),
+    }
+}
+
+/// Reads what is left of a refused file, and drops it. A connection closed while bytes of the body are still coming is
+/// reset, and the browser then shows that in place of the answer. Not without an end: a file larger than
+/// [`upload::MAX_DROPPED`], or a slow one, does get its connection closed.
+async fn drop_rest(body: &mut axum::body::Body) {
+    use http_body_util::BodyExt;
+    let rest = async {
+        let mut dropped = 0;
+        while let Some(Ok(frame)) = body.frame().await {
+            dropped += frame.data_ref().map_or(0, |data| data.len() as u64);
+            if dropped > upload::MAX_DROPPED {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(upload::DROP_TIME, rest).await;
+}
+
 /// Writes a request's body to a new file, up to [`upload::MAX_BYTES`].
-async fn write_body(file: &FilePath, body: axum::body::Body) -> Result<(), (StatusCode, String)> {
-    use axum::body::HttpBody;
+async fn write_body(file: &FilePath, body: &mut axum::body::Body) -> Result<(), (StatusCode, String)> {
+    use http_body_util::BodyExt;
     use tokio::io::AsyncWriteExt;
     let failed = |e: std::io::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("can't write the file: {e}"));
     let mut out = tokio::fs::OpenOptions::new()
@@ -703,9 +730,8 @@ async fn write_body(file: &FilePath, body: axum::body::Body) -> Result<(), (Stat
         .open(file)
         .await
         .map_err(failed)?;
-    let mut body = std::pin::pin!(body);
     let mut total = 0u64;
-    while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+    while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|e| (StatusCode::BAD_REQUEST, format!("the file didn't arrive whole: {e}")))?;
         let Ok(data) = frame.into_data() else { continue };
         total += data.len() as u64;

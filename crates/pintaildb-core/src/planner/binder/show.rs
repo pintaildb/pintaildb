@@ -681,18 +681,22 @@ impl Binder<'_> {
                 TableOrView::Table(table) => {
                     let columns = table.logical_columns();
                     (
-                        columns.iter().map(|c| c.name.to_string()).collect(),
+                        columns.iter().map(|c| text(c.name)).collect::<Vec<_>>(),
                         columns.iter().map(|c| c.ty.clone()).collect(),
                     )
                 }
-                TableOrView::View(view) => self.listed_view_columns(&listed, view)?,
+                TableOrView::View(view) => match self.listed_view_columns(&listed, view) {
+                    Ok((names, types)) => (names.into_iter().map(Value::varchar).collect(), types),
+                    // the placeholder column that `pintaildb_columns()` has for a view that doesn't bind
+                    Err(_) => (vec![null_text()], vec![LogicalType::INVALID]),
+                },
             };
             let temporary = listed.schema.name.eq_ignore_ascii_case(TEMP_SCHEMA);
             rows.push(vec![
                 text(&listed.database),
                 text(if temporary { "main" } else { &listed.schema.name }),
                 text(listed.entry.name()),
-                Value::list(LogicalType::VARCHAR, names.into_iter().map(Value::varchar).collect())?,
+                Value::list(LogicalType::VARCHAR, names)?,
                 Value::list(
                     LogicalType::VARCHAR,
                     types.iter().map(|t| Value::varchar(t.to_string())).collect(),

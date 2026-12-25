@@ -626,7 +626,10 @@ impl ClientContext {
             ..Default::default()
         };
         let select = Statement::Select(pintaildb_parser::ast::SelectStatement { node: select.into() });
-        trigger_scope::with_scope(Some(Arc::new(scope)), || self.run_statement(&select))
+        // (the expressions were checked when the columns were made, maybe by an older version)
+        trigger_scope::with_scope(Some(Arc::new(scope)), || {
+            pintaildb_core::function::binder::as_bound_before(|| self.run_statement(&select))
+        })
     }
 
     /// Runs the body of `trigger` with what it sees.
