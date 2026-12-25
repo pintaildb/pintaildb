@@ -115,12 +115,27 @@ pub(super) fn try_execute(op: &LogicalOperator) -> Option<LogicalOperator> {
                         column != COLUMN_IDENTIFIER_ROW_ID && !table.is_generated(&table.columns[column].name)
                     })
             };
+            // the columns whose zones decide: those of the aggregates and of the filters
+            let mut needed = vec![false; column_ids.len()];
             for want in &wanted {
                 if let Wanted::Min(column) | Wanted::Max(column) = want {
                     columns(column.binding)?;
+                    needed[column.binding.column_index] = true;
                 }
             }
-            table_partitions(table, column_ids)?
+            for filter in &filters {
+                if !table_filter(filter, *table_index) {
+                    return None;
+                }
+                (*filter).clone().walk_mut(&mut |e| {
+                    if let BoundExprKind::ColumnRef { binding, depth: 0 } = e.kind
+                        && let Some(needed) = needed.get_mut(binding.column_index)
+                    {
+                        *needed = true;
+                    }
+                });
+            }
+            table_partitions(table, column_ids, &needed)?
         }
         K::ParquetScan { table_index, scan } => {
             // one file: `union_by_name` reads it with its own types
@@ -464,8 +479,9 @@ fn extreme(partitions: &[&Partition], column: &Column, keep: Ordering) -> Option
     crate::execution::expression_executor::try_evaluate_scalar(&cast)
 }
 
-/// `RowGroup::GetPartitionStats` of the row groups of a table, with a zone of each column of the scan.
-fn table_partitions(table: &TableCatalogEntry, column_ids: &[usize]) -> Option<Vec<Partition>> {
+/// `RowGroup::GetPartitionStats` of the row groups of a table, with a zone of each column of the scan that is `needed`:
+/// to find those of a nested column, all of it may have to be read.
+fn table_partitions(table: &TableCatalogEntry, column_ids: &[usize], needed: &[bool]) -> Option<Vec<Partition>> {
     let rows = table.row_count();
     let size = table.row_group_size().max(1);
     let ids = table.row_ids(rows);
@@ -485,7 +501,10 @@ fn table_partitions(table: &TableCatalogEntry, column_ids: &[usize]) -> Option<V
     let groups = zone_map::row_group_count(table, rows);
     let zones: Vec<Option<std::sync::Arc<Vec<ColumnZone>>>> = column_ids
         .iter()
-        .map(|&column| (column != COLUMN_IDENTIFIER_ROW_ID).then(|| zone_map::zones_of(table, column)))
+        .zip(needed)
+        .map(|(&column, &needed)| {
+            (needed && column != COLUMN_IDENTIFIER_ROW_ID).then(|| zone_map::zones_of(table, column))
+        })
         .collect();
     Some(
         (0..groups)
