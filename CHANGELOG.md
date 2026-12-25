@@ -65,6 +65,12 @@
 - `trim`, `ltrim` and `rtrim` without a second argument take only spaces off, as in DuckDB, and leave tabs and line breaks;
   for those write `trim(s, chr(9) || chr(10) || chr(13) || ' ')`. `reverse` of an ASCII text also swaps a carriage return
   and the line feed after it ([#154](https://github.com/pintaildb/pintaildb/pull/154)).
+- A database on S3, Azure or a web server is no longer opened if the server refuses its log (`.wal`) or does not answer. Until now
+  it opened without its newest changes, and nothing said so. The log of an address with parameters, such as `a.db?token=x`, was
+  not found at all; it is read now. A 403 is an error as well, also where there is no log. S3 gives it if the key may not list
+  the bucket: give the key that right (`s3:ListBucket`). S3 also gives it for signed links: use an `s3://` address with a secret
+  instead, or download the file. A web server that answers 403 for files that aren't there has to answer 404 for the `.wal`
+  ([#158](https://github.com/pintaildb/pintaildb/pull/158)).
 
 ### New features
 
