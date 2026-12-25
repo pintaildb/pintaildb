@@ -137,13 +137,14 @@ impl HeldRows {
     }
 
     /// Gives `function` the rows of each group in the order of their keys, those of equal keys as they came, on up to
-    /// `threads` threads: `states` has the state of each group. Calls `taken` with each chunk of its input that went in.
+    /// `threads` threads: `states` has the state of each group. Calls `taken` with each chunk of its input that went
+    /// in, and by how many bytes the states grew that say what they take.
     pub fn update(
         self,
         function: &AggregateFunction,
         states: &mut StateList,
         threads: usize,
-        taken: impl Fn(Option<&Vector>, usize) -> Result<()> + Sync,
+        taken: impl Fn(Option<&Vector>, usize, isize) -> Result<()> + Sync,
     ) -> Result<()> {
         let (grouped, groups) = (self.grouped, states.len());
         let Some(rows) = self.into_rows() else {
@@ -175,8 +176,8 @@ impl HeldRows {
                 let Some(values) = &values else {
                     // `count(*)` of the one group
                     let rows: Vec<(usize, usize)> = (0..part.len()).map(|row| (row, 0)).collect();
-                    function.update_list(None, part.len(), &rows, states)?;
-                    taken(None, part.len())?;
+                    let grown = function.update_list_counted(None, part.len(), &rows, states)?;
+                    taken(None, part.len(), grown)?;
                     continue;
                 };
                 let ids: Vec<u32> = part.iter().map(|row| row.id).collect();
@@ -192,8 +193,8 @@ impl HeldRows {
                         None => (0..count).map(|row| (row, 0)).collect(),
                     };
                     let input = columns.pop();
-                    function.update_list(input.as_ref(), count, &rows, states)?;
-                    taken(input.as_ref(), count)?;
+                    let grown = function.update_list_counted(input.as_ref(), count, &rows, states)?;
+                    taken(input.as_ref(), count, grown)?;
                 }
             }
             Ok(())

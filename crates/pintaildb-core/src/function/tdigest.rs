@@ -240,8 +240,18 @@ impl TDigest {
 
     /// Import path used by `ApproxQuantileImportState`: `TDigest(std::move(centroids), {},
     /// compression, 0, 0)` followed by `setMinMax(min, max)`.
+    ///
+    /// Before 0.3.0, as in the C++ baseline, an empty digest started with the smallest positive number as its `max`, so
+    /// saved states without a value above zero have that. For them the mean of the last centroid is the `max`: the
+    /// largest value itself if that centroid has only one, else an estimate below it. A state whose largest value really
+    /// is that number can't be told apart only where it shares the last centroid with values below zero.
     pub fn from_parts(compression: f64, min: f64, max: f64, centroids: Vec<Centroid>) -> Self {
         let mut td = TDigest::from_centroids(centroids, Vec::new(), compression, 0, 0);
+        let max = if max == f64::MIN_POSITIVE && td.max <= 0.0 {
+            td.max
+        } else {
+            max
+        };
         td.set_min_max(min, max);
         td
     }
@@ -760,6 +770,30 @@ mod tests {
             .iter()
             .map(|c| (c.mean().to_bits(), c.weight().to_bits()))
             .collect()
+    }
+
+    /// The `max` of states that older versions saved of no value above zero, on their own and merged.
+    #[test]
+    fn a_state_with_the_old_start_as_its_max() {
+        let state = |max: f64, means: &[f64]| {
+            let centroids = means.iter().map(|&mean| Centroid::new(mean, 1.0)).collect();
+            TDigest::from_parts(100.0, means.first().copied().unwrap_or(f64::MAX), max, centroids)
+        };
+        let old = state(f64::MIN_POSITIVE, &[-3.0, -2.0, -1.0]);
+        assert_eq!((old.max(), old.quantile_processed(1.0)), (-1.0, -1.0));
+        assert_eq!(state(f64::MIN_POSITIVE, &[-1.0, 0.0]).max(), 0.0);
+        // another `max` stays, also above the last centroid
+        assert_eq!(state(5.0, &[-3.0, 4.0]).max(), 5.0);
+        // so does that number where it is the largest value
+        for means in [&[-1.0, f64::MIN_POSITIVE][..], &[f64::MIN_POSITIVE], &[5e-324]] {
+            assert_eq!(state(f64::MIN_POSITIVE, means).max(), f64::MIN_POSITIVE);
+        }
+        let none = state(f64::MIN_POSITIVE, &[]);
+        for (other, max) in [(&[-7.0, -5.0], -1.0), (&[-7.0, 5.0], 5.0)] {
+            let mut merged = TDigest::new(100.0);
+            merged.merge_many(&[&none, &old, &state(other[1], other)]);
+            assert_eq!((merged.max(), merged.quantile(1.0)), (max, max));
+        }
     }
 
     #[test]
