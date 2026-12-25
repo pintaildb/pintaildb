@@ -190,6 +190,9 @@
 
 ### Performance
 
+- `median`, `quantile_cont` and `quantile_disc` of many numbers, dates and times find their values on all threads, and no
+  longer copy them all into one list first
+  ([#148](https://github.com/pintaildb/pintaildb/pull/148)).
 - `first`, `last` and `any_value` with ORDER BY several columns are about 3 to 4 times as fast, and so are `arg_min` and
   `arg_max` of DOUBLE, FLOAT, BOOLEAN and INTERVAL values
   ([#118](https://github.com/pintaildb/pintaildb/pull/118)).
