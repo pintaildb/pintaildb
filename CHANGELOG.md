@@ -357,6 +357,9 @@
 - ARRAY columns of numbers are read faster from a database file, above all when a filter keeps few rows: with 1 in 1000 rows of
   arrays of ten numbers, a query takes 0.2 to 0.3 of the time. Threads now share the work on a large row group, and less memory is
   needed ([#119](https://github.com/pintaildb/pintaildb/pull/119)).
+- `md5`, `md5_number`, `sha1`, `sha256` and `hex` of a text are 4 to 7 times faster over short texts: `max(md5(s))` over 5 million
+  rows takes 1.3 instead of 8.6 s on one thread. `to_base64` takes about 0.6 of the time
+  ([#137](https://github.com/pintaildb/pintaildb/pull/137)).
 - `list_sum`, `list_max` and the other aggregates of lists, `list_contains` and `list_position` are much faster: over lists and
   arrays of ten numbers, queries that spend most of their time on them take about a tenth of the time on one thread, and
   less than a third on 8 ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
