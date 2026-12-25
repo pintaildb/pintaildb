@@ -245,6 +245,10 @@
   FILTER or ORDER BY names a column of the outer query, as in `(SELECT count(*) FILTER (WHERE x > 2))`. `sum(x) FILTER (WHERE q > 1)`
   with `x` of the outer query and `q` of the subquery was an error
   ([#151](https://github.com/pintaildb/pintaildb/pull/151)).
+- A subquery's own aggregate was taken for one of the outer query written the same way, which gave wrong results or an error: in
+  `SELECT (SELECT sum(x) + (SELECT sum(x) FROM u)) FROM t`, the inner `sum(x)` was that of `t`, not of `u`. Aggregates of the outer
+  query also work in derived tables and CTEs of a subquery, and with a subquery in their FILTER; both were errors
+  ([#167](https://github.com/pintaildb/pintaildb/pull/167)).
 
 ### Performance
 
