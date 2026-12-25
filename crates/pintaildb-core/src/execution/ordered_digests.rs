@@ -4,6 +4,7 @@
 //! is known where they start, and one thread at a time folds sorted blocks, in order.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -31,7 +32,7 @@ const FILE_SHARE: usize = 4;
 /// Threads stop taking morsels while the values that wait take more than this part of the memory limit, or
 /// [`PAUSE_BYTES`].
 const PAUSE_SHARE: usize = 8;
-const PAUSE_BYTES: usize = 256 << 20;
+const PAUSE_BYTES: usize = 64 << 20;
 
 /// What the values of a morsel take of the memory limit, given back once they are folded.
 #[derive(Debug)]
@@ -74,10 +75,15 @@ pub(super) struct Collected {
     room: Room,
 }
 
-/// Whole blocks of values that follow each other.
+/// Whole blocks of values that follow each other. The values stay where a thread collected them, but for those of a block
+/// that is of two pieces.
 #[derive(Debug)]
 struct Run {
+    /// the first block, if a part of it was left from the piece before
+    joined: Vec<f64>,
     values: Vec<f64>,
+    /// where the other blocks are in `values`
+    blocks: Range<usize>,
     /// that of the morsel the last of them are of
     _room: Arc<Room>,
 }
@@ -203,45 +209,46 @@ impl OrderedDigest {
                 read.extend_from_slice(&chunk.column(0).data::<f64>()[..chunk.len()]);
                 if read.len() >= RUN_BLOCKS * DIGEST_BLOCK {
                     super::interrupt::check()?;
-                    self.cut(order, &read, &room);
-                    read.clear();
+                    let more = Vec::with_capacity(read.capacity());
+                    self.cut(order, std::mem::replace(&mut read, more), &room);
                     // so that no more than some runs of the file are in memory
                     self.work()?;
                 }
             }
-            self.cut(order, &read, &room);
+            self.cut(order, read, &room);
         }
-        // (each piece goes once its values are in runs, so that there is no more than one of them twice)
         for piece in morsel.pieces {
-            self.cut(order, &piece, &room);
+            self.cut(order, piece, &room);
         }
         Ok(())
     }
 
-    fn cut(&self, order: &mut Order, mut values: &[f64], room: &Arc<Room>) {
+    /// Makes a run of `values` and those left before them.
+    fn cut(&self, order: &mut Order, values: Vec<f64>, room: &Arc<Room>) {
         order.count += values.len() as u64;
-        let mut runs = Vec::new();
-        loop {
-            let blocks = ((order.tail.len() + values.len()) / DIGEST_BLOCK).min(RUN_BLOCKS);
-            if blocks == 0 {
-                break;
+        debug_assert!(order.tail.len() < DIGEST_BLOCK);
+        let (mut joined, mut from) = (Vec::new(), 0);
+        if !order.tail.is_empty() {
+            from = (DIGEST_BLOCK - order.tail.len()).min(values.len());
+            order.tail.extend_from_slice(&values[..from]);
+            if order.tail.len() < DIGEST_BLOCK {
+                return;
             }
-            let (now, later) = values.split_at(blocks * DIGEST_BLOCK - order.tail.len());
-            let mut run = Vec::with_capacity(blocks * DIGEST_BLOCK);
-            run.append(&mut order.tail);
-            run.extend_from_slice(now);
-            runs.push((
-                order.runs,
-                Run {
-                    values: run,
-                    _room: Arc::clone(room),
-                },
-            ));
-            order.runs += 1;
-            values = later;
+            joined = std::mem::take(&mut order.tail);
         }
-        order.tail.extend_from_slice(values);
-        self.work.lock().unsorted.extend(runs);
+        let to = from + (values.len() - from) / DIGEST_BLOCK * DIGEST_BLOCK;
+        order.tail.extend_from_slice(&values[to..]);
+        if joined.is_empty() && from == to {
+            return;
+        }
+        let run = Run {
+            joined,
+            values,
+            blocks: from..to,
+            _room: Arc::clone(room),
+        };
+        self.work.lock().unsorted.push_back((order.runs, run));
+        order.runs += 1;
     }
 
     /// Sorts and folds runs until there is none left that no other thread works on. A thread that sorts a run looks
@@ -255,8 +262,10 @@ impl OrderedDigest {
                 && let Some(mut digest) = work.digest.take()
             {
                 drop(work);
-                for block in run.values.chunks_exact(DIGEST_BLOCK) {
-                    digest.fold_block(block);
+                for values in [&run.joined, &run.values[run.blocks.clone()]] {
+                    values
+                        .chunks_exact(DIGEST_BLOCK)
+                        .for_each(|block| digest.fold_block(block));
                 }
                 drop(run);
                 work = self.work.lock();
@@ -264,7 +273,9 @@ impl OrderedDigest {
                 work.next += 1;
             } else if let Some((at, mut run)) = work.unsorted.pop_front() {
                 drop(work);
-                run.values.chunks_exact_mut(DIGEST_BLOCK).for_each(sort_block);
+                for values in [&mut run.joined, &mut run.values[run.blocks.clone()]] {
+                    values.chunks_exact_mut(DIGEST_BLOCK).for_each(sort_block);
+                }
                 work = self.work.lock();
                 work.sorted.insert(at, run);
             } else {

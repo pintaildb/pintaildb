@@ -103,6 +103,9 @@ impl Weighted for f64 {
 /// Sorts values that are not NaN as a stable sort does. Values that compare equal are the same but for `-0.0` and `0.0`,
 /// which stay in the order they came in.
 pub fn sort_block(values: &mut [f64]) {
+    if values.is_sorted() {
+        return;
+    }
     let is_negative_zero = |v: &f64| v.to_bits() == (-0.0_f64).to_bits();
     let zeros: Vec<f64> = if values.iter().any(is_negative_zero) {
         values.iter().copied().filter(|&v| v == 0.0).collect()
