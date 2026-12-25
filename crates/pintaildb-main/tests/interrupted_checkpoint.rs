@@ -7,8 +7,9 @@ mod checkpoints;
 
 use checkpoints::*;
 use pintaildb_core::storage::block_manager::FileChange;
-use pintaildb_main::ClientContext;
+use pintaildb_main::{ClientContext, DatabaseInstance};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Every kind of file, each at many more points. After a change to checkpoints, run it with
 /// `cargo test -p pintaildb-main --test interrupted_checkpoint -- --ignored`.
@@ -21,6 +22,13 @@ fn every_point_of_every_kind() {
     damaged(&KINDS);
     recovered(&KINDS);
     large_commits(&KINDS, 8);
+    let all = [
+        AfterCut::Little,
+        AfterCut::Growth,
+        AfterCut::AnotherCut,
+        AfterCut::AnotherCrash,
+    ];
+    crashes_after_cut(cut_kinds().flat_map(|kind| all.map(|then| (kind, then))), 500);
 }
 
 #[test]
@@ -346,6 +354,241 @@ fn a_commit_whose_sync_fails_is_not_confirmed() {
         );
         for read_only in [true, false, true] {
             assert_eq!(contents(&kind.attach(&path, read_only).unwrap()).unwrap(), expected);
+        }
+    }
+}
+
+/// What comes between a checkpoint that cuts the file and the one that is stopped, in the same session.
+#[derive(Clone, Copy, Debug)]
+enum AfterCut {
+    /// a row
+    Little,
+    /// more rows than were cut off, in blocks that only the log names
+    Growth,
+    /// the same, saved and cut off too
+    AnotherCut,
+    /// a crash, after which the next session's checkpoint stops too
+    AnotherCrash,
+}
+
+/// The header counts the blocks that its checkpoint then cut off the file, so the copies that the next one makes are
+/// before where that count ends.
+#[test]
+fn a_crash_after_the_file_was_cut_loses_nothing() {
+    let kinds = cut_kinds().map(|kind| (kind, AfterCut::Little));
+    let more = [AfterCut::Growth, AfterCut::AnotherCut].map(|then| (Kind::new(16384, None), then));
+    let twice = FEW_KINDS.map(|kind| (kind, AfterCut::AnotherCrash));
+    crashes_after_cut(kinds.chain(more).chain(twice), 200);
+}
+
+/// Each size of blocks, those that are used most plain and with both ciphers.
+fn cut_kinds() -> impl Iterator<Item = Kind> {
+    let ciphers = [None, Some("CTR"), Some("GCM")];
+    [16384, 262144]
+        .into_iter()
+        .flat_map(move |size| ciphers.map(|cipher| Kind::new(size, cipher)))
+        .chain([Kind::new(65536, None)])
+}
+
+/// `least` points are tried, so that a change that skips some shows.
+fn crashes_after_cut(cases: impl Iterator<Item = (Kind, AfterCut)>, least: usize) {
+    let points: usize = cases.map(|(kind, then)| stopped_after_cut(kind, then)).sum();
+    println!("{points} points");
+    assert!(points >= least, "only {points} points");
+}
+
+/// Makes a large table and drops it, until a checkpoint has cut the file at `path`.
+fn cut(db: &Arc<DatabaseInstance>, path: &Path) {
+    let size = || std::fs::metadata(path).unwrap().len();
+    run(
+        db,
+        "CREATE TABLE m.large AS SELECT i, md5(i::VARCHAR) AS a, md5((i + 1)::VARCHAR) AS b FROM range(60000) r(i)",
+    );
+    run(db, "CHECKPOINT m");
+    let large = size();
+    run(db, "DROP TABLE m.large; CHECKPOINT m");
+    // the metadata at the end moves to the blocks that are free now, which takes another checkpoint where blocks are small
+    for _ in 0..5 {
+        if size() < large / 2 {
+            return;
+        }
+        for table in 0..6 {
+            run(db, &format!("INSERT INTO m.t{table}(i, s) VALUES (-2, 'moves')"));
+        }
+        run(db, "CHECKPOINT m");
+    }
+    panic!("the file is not cut: it has {} bytes, and had {large}", size());
+}
+
+fn stopped_after_cut(kind: Kind, then: AfterCut) -> usize {
+    let name = format!("cut_{}_{}_{then:?}", kind.block_size, kind.cipher.unwrap_or("plain"));
+    let path = file(&name);
+    let db = kind.attach(&path, false).unwrap();
+    let columns: String = (0..14).map(|column| format!(", i * {column} AS c{column}")).collect();
+    for table in 0..6 {
+        run(
+            &db,
+            &format!("CREATE TABLE m.t{table} AS SELECT i, 'text ' || i AS s{columns} FROM range(20) r(i)"),
+        );
+    }
+    run(&db, "CHECKPOINT m");
+    cut(&db, &path);
+    if let AfterCut::AnotherCut = then {
+        cut(&db, &path);
+    }
+    let old = contents(&db).unwrap();
+    let small = std::fs::metadata(&path).unwrap().len();
+    run(&db, "INSERT INTO m.t1(i, s) VALUES (-1, 'in the log')");
+    match then {
+        AfterCut::Growth => {
+            run(
+                &db,
+                "CREATE TABLE m.larger AS SELECT i, md5(i::VARCHAR) AS a, md5((i + 2)::VARCHAR) AS b
+                 FROM range(90000) r(i)",
+            );
+            assert!(std::fs::metadata(&path).unwrap().len() > 3 * small, "it grows");
+        }
+        AfterCut::Little | AfterCut::AnotherCut | AfterCut::AnotherCrash => {}
+    }
+    let new = contents(&db).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    db.record_file_changes("m");
+    run(&db, "SET debug_checkpoint_abort='before_wal_finish'");
+    assert!(ClientContext::new(db.clone()).query("CHECKPOINT m").is_err());
+    let changes = db.record_file_changes("m");
+    drop(db);
+    let checkpoint = Checkpoint {
+        kind,
+        before,
+        log: std::fs::read(with(&path, ".wal")).unwrap(),
+        changes,
+        old,
+        new,
+    };
+    let points = match then {
+        AfterCut::AnotherCrash => stopped_again(&checkpoint, &name),
+        _ => checkpoint.stopped(&format!("{then:?}")),
+    };
+    remove(&path);
+    points
+}
+
+/// The file that a crash left is opened, without the log, and the next checkpoint under the same header stops too. The
+/// copies of the first are then still in the file, or partly so.
+fn stopped_again(first: &Checkpoint, name: &str) -> usize {
+    let (_, over) = last_over(first);
+    let FileChange::Write { location, bytes } = &first.changes[over] else {
+        unreachable!()
+    };
+    let mut torn = first.up_to(over);
+    apply(&mut torn, *location as usize, &bytes[..PAGE]);
+    let whole = first.up_to(over + 1);
+    let mut points = 0;
+    for (left, bytes) in [("torn", torn), ("whole", whole)] {
+        let path = file(&format!("{name}_{left}"));
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(contents(&first.kind.attach(&path, true).unwrap()).unwrap(), first.old);
+        assert!(std::fs::read(&path).unwrap() == bytes, "opened read-only, it changed");
+        let more = "INSERT INTO m.t2(i, s) VALUES (7, 'more');
+             CREATE TABLE m.ahead AS SELECT i, md5(i::VARCHAR) AS a FROM range(6000) r(i)";
+        let second = checkpoint(first.kind, &path, more);
+        assert_eq!(second.old, first.old);
+        points += second.stopped(&format!("after a crash that left a block {left}"));
+        // the rows of a commit that never got to the log are at the end of the file, and nobody knows of them
+        remove(&path);
+        std::fs::write(&path, &second.before).unwrap();
+        let third = checkpoint(first.kind, &path, "INSERT INTO m.t2(i, s) VALUES (8, 'more')");
+        assert_eq!(third.old, first.old);
+        points += third.stopped(&format!("after rows without a log, a block left {left}"));
+
+        // and where opening the file replays the log, that checkpoint stops before its header
+        remove(&path);
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(with(&path, ".wal"), &first.log).unwrap();
+        drop(first.kind.attach(&path, false).unwrap());
+        assert!(!with(&path, ".wal").exists(), "the log is recovered");
+        let after = std::fs::read(&path).unwrap();
+        let mut stopped = bytes.clone();
+        apply(&mut stopped, HEADERS, &after[HEADERS..]);
+        std::fs::write(&path, &stopped).unwrap();
+        std::fs::write(with(&path, ".wal"), &first.log).unwrap();
+        for read_only in [true, false, true] {
+            let db = first.kind.attach(&path, read_only).unwrap();
+            assert_eq!(contents(&db).unwrap(), first.new, "{left}, read-only: {read_only}");
+            points += 1;
+        }
+        remove(&path);
+    }
+    points
+}
+
+impl Checkpoint {
+    /// Stops it between any two changes that are not just rows, and within each block that it writes over.
+    fn stopped(&self, name: &str) -> usize {
+        let state = file(&format!(
+            "stopped_{}_{}",
+            self.kind.block_size,
+            self.kind.cipher.unwrap_or("plain")
+        ));
+        let (mut points, mut torn) = (0, 0);
+        let mut see = |when: String, bytes: Vec<u8>| {
+            self.check(&state, &format!("{name}, {when}"), &bytes);
+            points += 1;
+        };
+        for (at, change) in self.changes.iter().enumerate() {
+            // whole blocks of rows one after the other are nothing new
+            let over = matches!(change, FileChange::Write { location, .. } if self.writes_over(*location));
+            if at < 2 || over || at + 20 > self.changes.len() {
+                see(format!("stopped before change {at}"), self.up_to(at));
+            }
+            if let FileChange::Write { location, bytes } = change
+                && over
+                && bytes.len() == self.kind.block_size
+            {
+                torn += 1;
+                for part in [PAGE, bytes.len() / 2] {
+                    let mut left = self.up_to(at);
+                    apply(&mut left, *location as usize, &bytes[..part]);
+                    see(format!("stopped {part} bytes into change {at}"), left);
+                }
+            }
+        }
+        see("stopped after all".to_string(), self.up_to(self.changes.len()));
+        assert!(torn > 0, "{:?}, {name}: no block is written over", self.kind);
+        remove(&state);
+        points
+    }
+}
+
+/// The copies are gone again after each checkpoint, also where the file was cut and grew before.
+#[test]
+fn copies_do_not_stay_in_the_file() {
+    for kind in [KINDS[0], KINDS[2]] {
+        let path = file(&format!("size_{}", kind.block_size));
+        let db = kind.attach(&path, false).unwrap();
+        for table in 0..6 {
+            run(
+                &db,
+                &format!("CREATE TABLE m.t{table}(i INTEGER, s VARCHAR); INSERT INTO m.t{table} VALUES (1, 'a')"),
+            );
+        }
+        for round in 0..3 {
+            cut(&db, &path);
+            let mut sizes = Vec::new();
+            for i in 0..10 {
+                run(
+                    &db,
+                    &format!("INSERT INTO m.t{} VALUES ({i}, 'row'); CHECKPOINT m", i % 6),
+                );
+                sizes.push(std::fs::metadata(&path).unwrap().len());
+            }
+            // each table gets a block for its rows, and then there is room for more
+            let most = sizes[..6].iter().max();
+            assert!(sizes[6..].iter().max() <= most, "{kind:?}, round {round}: {sizes:?}");
+            let expected = contents(&db).unwrap();
+            let read = file(&format!("size_{}_read", kind.block_size));
+            std::fs::copy(&path, &read).unwrap();
+            assert_eq!(contents(&kind.attach(&read, true).unwrap()).unwrap(), expected);
         }
     }
 }

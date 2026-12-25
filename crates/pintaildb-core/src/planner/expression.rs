@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use pintaildb_common::Result;
 use pintaildb_common::sort_key::OrderModifiers;
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
-use pintaildb_common::value::Value;
+use pintaildb_common::value::{Value, ValueData};
 use pintaildb_parser::ast::{ComparisonOp, WindowBoundary, WindowExclude};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -348,11 +348,15 @@ pub(crate) fn is_consistent_within_query(
     }
 }
 
-/// Whether ICU leaves the monotonicity of a call on TIMESTAMPTZ as the core function has it. ICU years are years of
-/// an era, which skip year 0 and count down in era 0 (the only era of some calendars): ICU registers `year`,
-/// `decade`, `century`, `millennium` and `yearweek` without `ArgProperties`, and its binds clear them for
-/// `date_trunc` to a decade, century, millennium or era, `date_diff` of decades, centuries and millennia, and
-/// `date_sub` of eras.
+/// Whether a call on TIMESTAMPTZ follows the order of its arguments where the core function does. What reads the
+/// local time does not: that moves backwards when the clocks do, by an hour as a rule, and over midnight, into the
+/// month, year or ISO week before, where they change just after it. ICU years are also years of an era, which skip
+/// year 0 and count down in era 0. What is left:
+/// - `epoch`, `epoch_ms`, `epoch_us` and `epoch_ns` read the instant
+/// - `date_trunc` to a second or less, as offsets are whole seconds
+/// - `date_diff` and `date_sub` in parts of elapsed time, which are taken between the instants, whichever comes first
+/// - `time_bucket` of a width without months or days, also between the instants
+/// - `era` and `isoyear`, as no clock went back over the start of year 1, nor over that of an ISO year in any zone
 pub(crate) fn icu_monotone(name: &str, children: &[BoundExpr], types: &[LogicalType]) -> bool {
     let zoned = types
         .iter()
@@ -369,11 +373,19 @@ pub(crate) fn icu_monotone(name: &str, children: &[BoundExpr], types: &[LogicalT
         _ => None,
     };
     use pintaildb_common::types::DatePart as P;
+    let elapsed = |part| crate::function::icu::functions::is_elapsed(part);
     match name {
-        "year" | "decade" | "century" | "millennium" | "yearweek" => false,
-        "date_trunc" | "datetrunc" => !matches!(part(), Some(P::Decade | P::Century | P::Millennium | P::Era)),
-        "date_diff" | "datediff" => !matches!(part(), Some(P::Decade | P::Century | P::Millennium)),
-        "date_sub" | "datesub" => part() != Some(P::Era),
+        "year" | "decade" | "century" | "millennium" | "yearweek" | "quarter" | "month" | "week" | "weekofyear"
+        | "day" | "dayofmonth" | "dayofyear" | "doy" | "hour" | "minute" | "second" | "millisecond" | "microsecond"
+        | "nanosecond" | "last_day" => false,
+        "date_trunc" | "datetrunc" => matches!(part(), Some(P::Second | P::Epoch | P::Milliseconds | P::Microseconds)),
+        "date_diff" | "datediff" | "date_sub" | "datesub" => part().is_some_and(elapsed),
+        "time_bucket" => {
+            let width = children.first().map(|c| &c.kind);
+            children.len() == 2
+                && matches!(width, Some(BoundExprKind::Constant(value))
+                    if matches!(value.data(), ValueData::Interval(width) if width.months == 0 && width.days == 0))
+        }
         _ => true,
     }
 }

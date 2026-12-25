@@ -151,7 +151,7 @@ zero is `NULL`.
 | `log_loss(label, probability)` | the average of `-ln` of the probability given to what is true, which is kept 1e-15 away from 0 and 1 |
 | `roc_auc(label, score)` | how likely a `TRUE` row has a higher score than a `FALSE` one |
 
-Labels are `BOOLEAN`, or numbers where 0 is `FALSE`.
+Labels are `BOOLEAN`, or numbers of any type where 0 is `FALSE`.
 
 ```sql
 CREATE TABLE answers(spam BOOLEAN, score DOUBLE);
@@ -196,6 +196,10 @@ true|true|2
 
 `ml_split` goes by the key, so a row stays on its side when the query runs again or the table grows. To keep all rows of a customer
 together, give the customer as the key. Another `seed` gives another split.
+
+Whole numbers from 0 up are on the same side whatever integer type they have. A negative one can change sides with its type, and so can a
+number kept as `DOUBLE` or text. Where a key may have another type, as in an export of the table, give it the same one in both places:
+`ml_split(id::BIGINT, 0.8)`.
 
 Linear regression doesn't need scaled inputs. For ridge regression, scaling makes the penalty the same for all of them:
 

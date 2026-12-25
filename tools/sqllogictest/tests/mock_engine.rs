@@ -78,6 +78,7 @@ fn run(name: &str, body: &str) -> Outcome {
         continue_on_failure: false,
         vector_size: 2048,
         any_order: false,
+        print_requests: false,
     };
     let report = run_file(&config, &MockEngine, &file, 0);
     let _ = std::fs::remove_dir_all(PathBuf::from(&dir));
