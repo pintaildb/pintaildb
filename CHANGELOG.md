@@ -23,6 +23,16 @@
   **Until you can update:** write the column with its table, here `month(refunds.d)`. A lambda parameter with the name of the
   column has the same fault; give it another name.
 
+- **DuckDB could refuse, or read wrongly, some columns of files that PintailDB wrote, in all versions up to 0.2.4.** DuckDB 2.0
+  stopped at BOOLEAN, TINYINT and UTINYINT columns with "Corrupted RLE segment: array offset is misaligned", and a filter on the
+  values of a MAP column, such as `m['a'] = 5`, could leave out rows without an error. PintailDB itself reads these files
+  correctly, so you only need to act if DuckDB opens them too.
+
+  New files are right. The data in a file written before stays as it is until it is written again, with this version of
+  PintailDB; a checkpoint or `VACUUM` doesn't do that:
+  `ATTACH 'old.db' AS old (READ_ONLY); ATTACH 'new.db' AS new; COPY FROM DATABASE old TO new`. Comments and triggers are not
+  copied; create them again in the new file.
+
 - **Known fault: a subquery that aggregates a field of the outer query can give wrong numbers, in all versions up to this one,**
   without an error. `SELECT (SELECT sum(m.a)) FROM t`, where `m` is a STRUCT, UNION or MAP column of `t`, gives one row for each row
   of `t` instead of one row with the sum. `(SELECT count(*) FILTER (WHERE x > 2)) FROM t` has the same fault with ordinary columns,
@@ -37,6 +47,8 @@
 - In a correlated subquery of a query with `GROUP BY`, an expression over a column of the subquery's own is no longer taken for
   the same expression in the outer `GROUP BY`. This also holds for a table of the subquery that has the name of an outer one, for
   the parameter of a lambda, and for subqueries in subqueries ([#143](https://github.com/pintaildb/pintaildb/pull/143)).
+- BOOLEAN, TINYINT and UTINYINT columns are stored so that DuckDB 2.0 can read them, and the statistics of MAP and UNION columns
+  cover the whole table ([#156](https://github.com/pintaildb/pintaildb/pull/156)).
 
 ## 0.2.4
 
