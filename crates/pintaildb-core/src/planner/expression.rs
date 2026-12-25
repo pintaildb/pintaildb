@@ -356,7 +356,7 @@ pub(crate) fn is_consistent_within_query(
 /// - `date_trunc` to a second or less, as offsets are whole seconds
 /// - `date_diff` and `date_sub` in parts of elapsed time, which are taken between the instants, whichever comes first
 /// - `time_bucket` of a width without months or days, also between the instants
-/// - `era`, as no clock changed at the start of year 1
+/// - `era` and `isoyear`, as no clock went back over the start of year 1, nor over that of an ISO year in any zone
 pub(crate) fn icu_monotone(name: &str, children: &[BoundExpr], types: &[LogicalType]) -> bool {
     let zoned = types
         .iter()
@@ -375,9 +375,9 @@ pub(crate) fn icu_monotone(name: &str, children: &[BoundExpr], types: &[LogicalT
     use pintaildb_common::types::DatePart as P;
     let elapsed = |part| crate::function::icu::functions::is_elapsed(part);
     match name {
-        "year" | "decade" | "century" | "millennium" | "yearweek" | "isoyear" | "quarter" | "month" | "week"
-        | "weekofyear" | "day" | "dayofmonth" | "dayofyear" | "doy" | "hour" | "minute" | "second" | "millisecond"
-        | "microsecond" | "nanosecond" | "last_day" => false,
+        "year" | "decade" | "century" | "millennium" | "yearweek" | "quarter" | "month" | "week" | "weekofyear"
+        | "day" | "dayofmonth" | "dayofyear" | "doy" | "hour" | "minute" | "second" | "millisecond" | "microsecond"
+        | "nanosecond" | "last_day" => false,
         "date_trunc" | "datetrunc" => matches!(part(), Some(P::Second | P::Epoch | P::Milliseconds | P::Microseconds)),
         "date_diff" | "datediff" | "date_sub" | "datesub" => part().is_some_and(elapsed),
         "time_bucket" => {
