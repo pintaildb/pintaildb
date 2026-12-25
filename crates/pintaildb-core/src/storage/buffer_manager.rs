@@ -147,12 +147,17 @@ impl BufferManager {
     /// the checkpoint that freed it.
     pub fn write_block(&self, block_id: u64, data: &[u8]) -> Result<()> {
         self.blocks.write_block(block_id, data)?;
+        self.forget(block_id);
+        Ok(())
+    }
+
+    /// Drops block `block_id` from memory, if it is there.
+    pub fn forget(&self, block_id: u64) {
         let mut state = self.state.lock();
         if let Some(cached) = state.cached.remove(&block_id) {
             state.used -= cached.size;
             self.pool.release(cached.tag, cached.size);
         }
-        Ok(())
     }
 
     /// Forgets all blocks, after a checkpoint that changed what they hold.
