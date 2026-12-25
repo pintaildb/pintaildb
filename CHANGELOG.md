@@ -55,6 +55,12 @@
 
 ### Fixes
 
+- `doc['01']` on JSON reads the field `"01"` of an object. A text that reads as a number was always taken as a place in an array,
+  so `'01'` and `'1'` both gave element 1, and nothing for an object without a field of that place. In an array such a text still
+  is a place. A key from a column is a name too, not a path: `$.x` is the field of that name (PR_LINK).
+- `lower` gives one character for each: `lower('İ')` is `i`, not `i` and a combining dot, and `Σ` at the end of a word is `σ`, as in
+  DuckDB. If a UNIQUE index on `lower(...)` now has two equal texts, such as `İ` and `i`, writing to the file gives a
+  "Duplicate key" error until one of the rows or the index is dropped (PR_LINK).
 - A crash or power cut during a checkpoint could leave a database file that did not open, with "Corrupt database file", if the
   checkpoint before it, in the same session, had made the file smaller, for example after a large table was dropped. Such a
   file now opens with all that was committed, also one that version 0.2.1 or 0.2.2 left

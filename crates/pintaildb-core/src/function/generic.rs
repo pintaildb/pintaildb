@@ -1746,7 +1746,9 @@ fn upper(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 fn lower(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| Ok(Value::varchar(text_of(&row[0]).to_lowercase())))
+    // one character for each: `str::to_lowercase` gives two for 'İ', and another sigma at the end of a word
+    let lower = |text: &str| -> String { text.chars().filter_map(|c| c.to_lowercase().next()).collect() };
+    strict_rows(args, result, |row| Ok(Value::varchar(lower(&text_of(&row[0])))))
 }
 
 /// The bytes of a string, where `length` counts its characters.
