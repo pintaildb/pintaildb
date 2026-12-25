@@ -61,8 +61,8 @@
 - `lower` and `upper` give one character for each, as in DuckDB: `lower('İ')` is `i`, not `i` and a combining dot, `Σ` at the end
   of a word becomes `σ`, and `upper('ß')` is `ẞ`, not `SS`. `ILIKE` and `COLLATE NOCASE` follow the same letters, and with NOCASE
   so do GROUP BY, DISTINCT, joins and ORDER BY: `İ` equals `i`, and `ΑΣ` equals `ασ`. If a UNIQUE index on `lower(...)`
-  now has two equal texts, writing to the file gives a "Duplicate key" error until one of the rows or the index is dropped
-  ([#108](https://github.com/pintaildb/pintaildb/pull/108)).
+  or `upper(...)` now has two equal texts, writing to the file gives a "Duplicate key" error until one of the rows or the index
+  is dropped ([#108](https://github.com/pintaildb/pintaildb/pull/108)).
 - A crash or power cut during a checkpoint could leave a database file that did not open, with "Corrupt database file", if the
   checkpoint before it, in the same session, had made the file smaller, for example after a large table was dropped. Such a
   file now opens with all that was committed, also one that version 0.2.1 or 0.2.2 left
