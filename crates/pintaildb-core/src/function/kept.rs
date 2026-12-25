@@ -627,9 +627,15 @@ impl KeptQuantile {
                         lists.push(values);
                     }
                     let ranks = std::cell::RefCell::new(Ranks::new(lists, run));
-                    return Ok(Some(Some(
-                        quantile.double(count, |at| $number(ranks.borrow_mut().value(at))),
-                    )));
+                    let failed = std::cell::RefCell::new(None);
+                    let result = quantile.double(count, |at| match ranks.borrow_mut().value(at) {
+                        Ok(value) => $number(value),
+                        Err(error) => {
+                            *failed.borrow_mut() = Some(error);
+                            0.0
+                        }
+                    });
+                    return failed.into_inner().map_or(Ok(Some(Some(result))), Err);
                 }
                 let values = std::cell::RefCell::new($values);
                 quantile.double(count, |at| {
@@ -712,9 +718,11 @@ impl KeptQuantile {
                         let mut ranks = Ranks::new(lists, run);
                         let mut failed = None;
                         let result = quantile.value(count, ty, |at| {
-                            Value::new(self.arguments.ty.clone(), ranks.value(at).data()).unwrap_or_else(|error| {
+                            let of = &self.arguments.ty;
+                            let value = ranks.value(at).and_then(|value| Value::new(of.clone(), value.data()));
+                            value.unwrap_or_else(|error| {
                                 failed = Some(error);
-                                Value::null(self.arguments.ty.clone())
+                                Value::null(of.clone())
                             })
                         });
                         failed.map_or(result, Err)

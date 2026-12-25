@@ -5,13 +5,18 @@
 //! at a place is the same, as those that order as equal are the same ([`KeptNumber::EXACT`]).
 
 use super::kept::KeptNumber;
+use pintaildb_common::Result;
 
-/// Runs a task for each number below the first argument, on threads or one after another, and returns when all are done.
-pub(crate) type Run<'a> = &'a dyn Fn(usize, &(dyn Fn(usize) + Sync));
+/// A task, which gets its number.
+pub(crate) type Task<'a> = dyn Fn(usize) -> Result<()> + Sync + 'a;
+
+/// Runs a task for each number below the first argument, on threads or one after another, and returns when all are done
+/// or one failed.
+pub(crate) type Run<'a> = &'a dyn Fn(usize, &Task) -> Result<()>;
 
 /// [`Run`] on this thread.
-pub(crate) fn alone(parts: usize, task: &(dyn Fn(usize) + Sync)) {
-    (0..parts).for_each(task);
+pub(crate) fn alone(parts: usize, task: &Task) -> Result<()> {
+    (0..parts).try_for_each(task)
 }
 
 /// How many values the sample has.
@@ -57,19 +62,19 @@ impl<'a, T: KeptNumber + Send + Sync> Ranks<'a, T> {
     }
 
     /// The value at place `at` of all of them in order, which has to be one of their places.
-    pub(crate) fn value(&mut self, at: usize) -> T {
+    pub(crate) fn value(&mut self, at: usize) -> Result<T> {
         let mut margin = MARGIN;
         loop {
             if let Some(value) = self.around.as_mut().and_then(|around| around.value(at)) {
-                return value;
+                return Ok(value);
             }
-            self.around = Some(self.look_around(at, margin));
+            self.around = Some(self.look_around(at, margin)?);
             // (once it reaches both ends of the sample, all values are between)
             margin *= 4;
         }
     }
 
-    fn look_around(&mut self, at: usize, margin: usize) -> Around<T> {
+    fn look_around(&mut self, at: usize, margin: usize) -> Result<Around<T>> {
         if self.sample.is_empty() {
             self.sample = self.sample();
         }
@@ -81,8 +86,10 @@ impl<'a, T: KeptNumber + Send + Sync> Ranks<'a, T> {
         let found: Vec<parking_lot::Mutex<Option<Around<T>>>> =
             parts.iter().map(|_| parking_lot::Mutex::new(None)).collect();
         (self.run)(parts.len(), &|part| {
+            pintaildb_common::interrupt::check()?;
             *found[part].lock() = Some(Around::of(parts[part], low, high));
-        });
+            Ok(())
+        })?;
         let mut all = Around {
             low,
             high,
@@ -97,7 +104,7 @@ impl<'a, T: KeptNumber + Send + Sync> Ranks<'a, T> {
             all.highs += part.highs;
             all.between.extend_from_slice(&part.between);
         }
-        all
+        Ok(all)
     }
 
     /// Values from all over the lists, one from each of as many stretches of the same length, in order.
@@ -182,8 +189,11 @@ mod tests {
         let mut sorted = values.to_vec();
         sorted.sort_by(T::order);
         let lists: Vec<&[T]> = values.chunks(values.len().div_ceil(lists)).collect();
-        let threads = |parts: usize, task: &(dyn Fn(usize) + Sync)| {
-            std::thread::scope(|scope| (0..parts).for_each(|part| drop(scope.spawn(move || task(part)))));
+        let threads = |parts: usize, task: &Task| {
+            std::thread::scope(|scope| {
+                let started: Vec<_> = (0..parts).map(|part| scope.spawn(move || task(part))).collect();
+                started.into_iter().try_for_each(|thread| thread.join().unwrap())
+            })
         };
         let runs: [Run; 2] = [&alone, &threads];
         for run in runs {
@@ -204,7 +214,7 @@ mod tests {
                     bytes
                 };
                 assert_eq!(
-                    bytes(ranks.value(at)),
+                    bytes(ranks.value(at).unwrap()),
                     bytes(sorted[at]),
                     "place {at} of {}",
                     values.len()
