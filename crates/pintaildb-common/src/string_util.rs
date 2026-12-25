@@ -284,7 +284,9 @@ mod tests {
         assert_eq!(upper("abc Z1"), "ABC Z1");
         assert_eq!(upper("straße ŉ ﬁ ǆ ä ı ς"), "STRAẞE ŉ ﬁ Ǆ Ä I Σ");
         assert_eq!(upper("ᾀ ᾯ ᾳ ῃ ῳ ᾲ ΐ"), "ᾈ ᾯ ᾼ ῌ ῼ ᾲ ΐ");
-        for c in (1..=0x10ffff).filter_map(char::from_u32) {
+        // Miri would take hours for all of them
+        let step = if cfg!(miri) { 4099 } else { 1 };
+        for c in (1..=0x10ffff).step_by(step).filter_map(char::from_u32) {
             let text = c.to_string();
             assert_eq!(
                 (lower(&text).chars().count(), upper(&text).chars().count()),
