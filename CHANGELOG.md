@@ -72,7 +72,7 @@
 - **Naive Bayes in SQL:** `naive_bayes(label, [a, b])` learns to tell classes apart, one model for each group with `GROUP BY`.
   `naive_bayes_predict(model, [a, b])` gives the most likely class, and `naive_bayes_proba` the probability of each
 - **Logistic regression in SQL:** `logistic_regression(label, [a, b])` learns how likely a label is `TRUE`; `logistic_proba(model, [a, b])`
-  gives the probability and `logistic_predict` the answer. The rows can be more than fit in memory
+  gives the probability and `logistic_predict` the answer. The rows of a model can be more than fit in memory
 - **Clusters in SQL:** `kmeans([a, b], 3)` finds three groups of rows that are close to each other, and `kmeans_predict(model, [a, b])` gives
   the group of a row
 - **Decision trees and random forests in SQL:** `decision_tree(label, [a, b])` and `random_forest(label, [a, b])` learn to tell classes

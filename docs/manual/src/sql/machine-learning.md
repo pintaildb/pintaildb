@@ -187,6 +187,8 @@ accuracy|roc_auc
   is an error, as each row would need a fit of its own.
 - The penalty treats inputs by their size. Where the units differ, scale the inputs first ([Preparation](#preparation)).
 - The rows are read several times. Those that don't fit into half of `memory_limit` wait in the temporary directory, which takes longer.
+  The newest rows of each group stay in memory, up to 2048 of them or 1 MB for each thread. So thousands of groups can end with an
+  out-of-memory error: raise `memory_limit` or lower `threads` then, or fit fewer groups at a time.
 
 ## Trees and forests
 
@@ -302,7 +304,8 @@ segment|customers|spent|orders
 - With more than 32,768 rows, the first centers come from a sample of so many.
 - `kmeans` leaves out rows with a `NULL` in an input, and `kmeans_predict` gives `NULL` for them. NaN and infinity are errors in both.
   There can be 1000 inputs at most.
-- As a window function, `kmeans` works like `logistic_regression`: with `PARTITION BY`, but not with a frame that grows.
+- As a window function, `kmeans` works like `logistic_regression`: with `PARTITION BY`, but not with a frame that grows. What is said there
+  about rows that don't fit in memory, and about many groups, holds here too.
 
 ## Fewer inputs
 
