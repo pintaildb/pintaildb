@@ -10,6 +10,8 @@ mod client_credentials;
 mod dml_cte;
 pub(crate) mod explain;
 mod text_tree_renderer;
+#[cfg(test)]
+mod transaction_ahead_tests;
 mod triggers;
 
 mod export;
@@ -5195,6 +5197,17 @@ impl ClientContext {
                 {
                     self.end_transaction(transaction);
                     return Err(error);
+                }
+                // what is left of large inserts goes to blocks before the lock, and with nothing done if it can't
+                if !rollback {
+                    let written = pintaildb_core::execution::temporary::with_threads(self.thread_count(), || {
+                        let mut forks = transaction.forks.iter().filter(|(_, fork)| fork.dirty);
+                        forks.try_for_each(|(_, fork)| fork.write_rest_ahead())
+                    });
+                    if let Err(error) = written {
+                        self.end_transaction(transaction);
+                        return Err(pintaildb_core::catalog::failed_commit(error));
+                    }
                 }
                 let databases: Vec<_> = transaction.forks.iter().map(|(database, _)| database.clone()).collect();
                 let modified = transaction.modified.clone();

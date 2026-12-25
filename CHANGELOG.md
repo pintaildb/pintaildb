@@ -75,6 +75,11 @@
   ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
 - `PREPARE` of an `INSERT`, `UPDATE` or `DELETE` of a table of an attached database no longer fails with "schema does not exist"
   ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- Large inserts inside `BEGIN … COMMIT` go to the database file as they run, instead of staying in memory until the commit: 20
+  million rows take 63 MB at a `memory_limit` of 1 GB, where they took 2.6 GB. Tables with keys or indexes still need their
+  rows in memory, and so do `ALTER TABLE`, `MERGE`, and `UPDATE` or `DELETE` with `RETURNING` later in the same transaction.
+  Large inserts after an `ALTER TABLE` no longer stay in memory until the database is opened again
+  ([#117](https://github.com/pintaildb/pintaildb/pull/117)).
 - A transaction that adds rows to a large table no longer reads the whole table into memory when it commits: one row added to
   6 million takes 13 MB and 0.02 s, where it took 1.7 GB and 0.9 s. A large `INSERT` into a table that a transaction made
   keeps to `memory_limit` right after the commit, not only once the database is opened again
@@ -223,6 +228,9 @@
   ([#105](https://github.com/pintaildb/pintaildb/pull/105)).
 - Lists made from columns, as in `max([a, b])` or `len([a, b, c])`, are built much faster: queries that spend most of their time
   on it take about a fifth of the time or less. `array_value(a, b, c)` gains too ([#111](https://github.com/pintaildb/pintaildb/pull/111)).
+- `len` of an ARRAY takes its length from the type instead of reading the elements, and list functions such as `list_sum` and
+  `list_contains` read an ARRAY without copying it value by value: over arrays of ten numbers, `len` takes about 1/20 of the
+  time and the others 60% ([#116](https://github.com/pintaildb/pintaildb/pull/116)).
 
 ## 0.2.3
 
