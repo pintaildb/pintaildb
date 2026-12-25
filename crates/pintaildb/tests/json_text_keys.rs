@@ -1,4 +1,4 @@
-//! JSON subscripts by a text key, and `lower` character by character.
+//! JSON subscripts by a text key; `lower`, `upper`, ILIKE and NOCASE character by character.
 
 use pintaildb::{Connection, Database};
 
@@ -80,5 +80,73 @@ fn saved_json_subscripts() {
         run(&mut conn, "CHECKPOINT");
     }
     check(&mut Database::open(&path, false).unwrap().connect().unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn upper_ilike_and_nocase_follow_the_same_letters() {
+    let mut conn = connect();
+    for (expression, value) in [
+        ("upper('straße ŉ ﬁ ǆ')", "STRAẞE ŉ ﬁ Ǆ"),
+        ("chr(304) ILIKE 'i'", "true"),
+        ("'i' ILIKE chr(304)", "true"),
+        ("(chr(304) || 'x') ILIKE '_x'", "true"),
+        ("'ΑΣ' ILIKE 'ας'", "false"),
+        ("'ΑΣ' ILIKE 'ασ'", "true"),
+        ("'ΑΣ' NOT ILIKE 'ασ'", "false"),
+        ("'ΑΣ%' ILIKE 'ασ$%' ESCAPE '$'", "true"),
+        ("'ΑΣ%' NOT ILIKE 'ασ$%' ESCAPE '$'", "false"),
+        ("chr(304) = 'i' COLLATE NOCASE", "true"),
+        ("'ΑΣ' = 'ασ' COLLATE NOCASE", "true"),
+        ("'ΑΣ' = 'ας' COLLATE NOCASE", "false"),
+    ] {
+        assert_eq!(one(&mut conn, &format!("SELECT {expression}")), value, "{expression}");
+    }
+}
+
+/// Texts with NOCASE in a table: groups, DISTINCT, joins, order, keys, and filters that skip row groups.
+#[test]
+fn nocase_and_ilike_over_a_saved_table() {
+    let dir = std::env::temp_dir().join(format!("pintaildb-nocase-letters-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("letters.db");
+    {
+        let mut conn = Database::open(&path, false).unwrap().connect().unwrap();
+        run(&mut conn, "CREATE TABLE t(s VARCHAR COLLATE NOCASE)");
+        run(
+            &mut conn,
+            "INSERT INTO t VALUES (chr(304)), ('i'), ('I'), ('ΑΣ'), ('ασ'), ('j')",
+        );
+        run(&mut conn, "CREATE TABLE k(s VARCHAR COLLATE NOCASE PRIMARY KEY)");
+        run(&mut conn, "INSERT INTO k VALUES (chr(304)), ('ΑΣ')");
+        // sorted, so that each row group holds few first letters
+        run(
+            &mut conn,
+            "CREATE TABLE big AS SELECT s FROM (SELECT 'a' || lpad(i::VARCHAR, 6, '0') AS s FROM range(300000) r(i)
+             UNION ALL SELECT chr(304) || i FROM range(3) r(i) UNION ALL SELECT chr(8490) || i FROM range(4) r(i)
+             UNION ALL SELECT 'z' || lpad(i::VARCHAR, 6, '0') FROM range(300000) r(i)) ORDER BY s",
+        );
+        run(&mut conn, "CHECKPOINT");
+    }
+    let mut conn = Database::open(&path, false).unwrap().connect().unwrap();
+    for (sql, value) in [
+        (
+            "SELECT string_agg(n::VARCHAR, ' ' ORDER BY n) FROM (SELECT count(*) n FROM t GROUP BY s)",
+            "1 2 3",
+        ),
+        ("SELECT count(*) FROM (SELECT DISTINCT s FROM t)", "3"),
+        ("SELECT count(*) FROM t a JOIN t b ON a.s = b.s", "14"),
+        ("SELECT string_agg(lower(s), ' ' ORDER BY s) FROM t", "i i i j ασ ασ"),
+        ("SELECT count(*) FROM k WHERE s = 'i'", "1"),
+        ("SELECT count(*) FROM big WHERE s ILIKE 'i%'", "3"),
+        ("SELECT count(*) FROM big WHERE s ILIKE 'k%'", "4"),
+        ("SELECT count(*) FROM big WHERE lower(s) = 'i1'", "1"),
+    ] {
+        assert_eq!(one(&mut conn, sql), value, "{sql}");
+    }
+    // a key compares the texts as they are, without the collation, as in the C++ baseline
+    run(&mut conn, "INSERT INTO k VALUES ('i')");
+    assert_eq!(one(&mut conn, "SELECT count(*) FROM k WHERE s = 'i'"), "2");
+    drop(conn);
     std::fs::remove_dir_all(&dir).unwrap();
 }
