@@ -511,6 +511,25 @@ async fn a_dropped_file_is_kept_in_the_folder_and_read_by_its_name() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A refused file is read to its end: closing the connection while the browser still sends would reset it, and the
+/// browser would not get to see why the file is refused.
+#[tokio::test]
+async fn a_refused_file_gets_its_answer_however_large_it_is() {
+    let dir = temp_dir();
+    let address = start(&dir, Database::open_in_memory().unwrap()).await;
+    let body = vec![b'x'; 8 << 20];
+    for _ in 0..5 {
+        let (status, answer) = put_file(address, "notes.txt", &body).await;
+        assert_eq!(status, 400);
+        assert!(
+            answer["error"].as_str().is_some_and(|e| e.contains("files are taken")),
+            "{answer}"
+        );
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A saved notebook diffs well: format /2, each cell's source a list of its lines, keys in one order; the page still
 /// gets each source as one string, and a page of the version before (format /1) still saves.
 #[tokio::test]

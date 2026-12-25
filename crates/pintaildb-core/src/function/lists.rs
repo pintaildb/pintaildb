@@ -6,7 +6,7 @@
 
 use super::BuiltinFunctions;
 use super::aggregates::{StateList, value_key_buffer, value_keys};
-use super::binder::{bind_aggregate_function, expression_return_type};
+use super::binder::{as_bound_before, bind_aggregate_function, expression_return_type};
 use super::bit_functions::strict_rows;
 use super::combine_types::force_max_logical_type;
 use super::nested::{bound_function, row_wise};
@@ -648,7 +648,7 @@ impl ListAggregate {
         };
         let mut children = vec![BoundExpr::constant(Value::null(element))];
         children.extend(extras[1..].iter().map(|extra| BoundExpr::constant(extra.get_value(0))));
-        let bound = bind_aggregate_function(set, children, None, false)?;
+        let bound = as_bound_before(|| bind_aggregate_function(set, children, None, false))?;
         let collated = (matches!(set.name.as_str(), "min" | "max")
             && extras.len() == 1
             && declared.id() == LogicalTypeId::Varchar
@@ -702,6 +702,7 @@ impl ListAggregate {
             &bound.return_type,
             Some(input_type),
             result,
+            &super::ranks::alone,
         )
     }
 
@@ -1191,7 +1192,7 @@ mod tests {
             let element = row[0].logical_type().child_type().expect("a list").clone();
             let mut children: Vec<BoundExpr> = vec![BoundExpr::constant(Value::null(element.clone()))];
             children.extend(row[2..].iter().map(|extra| BoundExpr::constant(extra.clone())));
-            let bound = bind_aggregate_function(set, children, None, false)?;
+            let bound = as_bound_before(|| bind_aggregate_function(set, children, None, false))?;
             let values = items(&row[0]);
             // `BindMinMax`: a collated string compares by its collated key (`arg_min`/`arg_max`)
             if matches!(set.name.as_str(), "min" | "max")
@@ -1518,22 +1519,6 @@ mod tests {
             let mut differences = std::collections::BTreeMap::new();
             let lists = lists(&ty);
             for set in BuiltinFunctions::get().aggregate_sets() {
-                // (binding it for a type it does not take panics)
-                let summed = [LogicalTypeId::Integer, LogicalTypeId::BigInt, LogicalTypeId::Decimal];
-                if set.name == "sum_no_overflow" && !summed.contains(&ty.id()) {
-                    continue;
-                }
-                // the C++ baseline refuses these, for which the functions by value failed or gave a wrong number
-                let not_bits = [
-                    LogicalTypeId::Decimal,
-                    LogicalTypeId::Date,
-                    LogicalTypeId::Timestamp,
-                    LogicalTypeId::TimeTz,
-                    LogicalTypeId::Uuid,
-                ];
-                if matches!(set.name.as_str(), "bit_and" | "bit_or" | "bit_xor") && not_bits.contains(&ty.id()) {
-                    continue;
-                }
                 let half = || Value::double(0.5);
                 let extras = [
                     vec![],
