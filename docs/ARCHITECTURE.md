@@ -427,8 +427,11 @@ What spills:
 
 - **ORDER BY** (`external_sort`): rows past the limit are sorted into a run that goes to a file, of at least 16 vectors
   however little memory there is. The runs and what is left in memory are merged on the way out, the smallest key first
-  and of equal keys the one of the earlier run, so ties keep their order as in memory. More than 32 runs are merged into
-  fewer first. A Top-N keeps few rows and does not spill.
+  and of equal keys the one of the earlier run, so ties keep their order as in memory. Up to 128 runs are
+  merged at once, fewer with little memory or many threads. Once there are that many, a thread without room gives its
+  sorted rows to a run that all threads write together, about as long as the limit, so that few rows are written twice;
+  if there are still too many runs in the end, the shortest are merged into one first. A Top-N keeps few rows and does not
+  spill.
 - **GROUP BY** (`PhysicalAggregate`): once the groups in memory are at the limit, the rows of groups that are not
   there go to one of 64 files by the hash of their group. The groups in memory are output first, then each partition is
   aggregated on its own, and partitioned again with other bits of the hash if it is too large too, three levels deep.
