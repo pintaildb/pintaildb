@@ -5644,6 +5644,8 @@ enum PieceStates {
     /// those of the whole table, in the order of its ids, which its pieces share: the merge reads the piece's from
     /// there ([`PartData::ids`]), where a list per piece would copy each state once more on its way
     Table(Arc<StateList>),
+    /// in the order of the values of the piece, which waits for its partition ([`PartData::wait`])
+    Packed(PackedStates),
 }
 
 /// The states of a table per aggregate as its pieces take them: a list each, or the table's.
@@ -5784,8 +5786,50 @@ impl PartData {
             .map(|states| match states {
                 PieceStates::Own(list) => list,
                 PieceStates::Table(list) => list.select(&ids),
+                PieceStates::Packed(packed) => packed.range(0..packed.len()),
             })
             .collect()
+    }
+
+    /// Makes it as small as it gets without going to a file, to wait for the spilled rows of its partition: its states
+    /// packed where they fit, and not in the list of the table, which would keep those of its other pieces too; and no
+    /// hashes where its values are in chunks ([`Self::take_hashes`]). A group of a BIGINT key with a count and a sum
+    /// takes 16 bytes so, rather than 60. What it holds then, `unlisted` bytes a group for states that don't say.
+    fn wait(&mut self, unlisted: impl Fn(&[StateList]) -> usize) -> usize {
+        let groups = self.hashes.len();
+        let states = self.take_states();
+        let mut bytes = groups * unlisted(&states);
+        self.states = states
+            .into_iter()
+            .map(|states| match PackedStates::of(&states, 0..states.len()) {
+                Some(packed) => {
+                    bytes += packed.bytes();
+                    PieceStates::Packed(packed)
+                }
+                None => {
+                    bytes += states.listed_bytes().unwrap_or(0)
+                        + crate::function::aggregates::AggregateFunction::user_bytes(&states);
+                    PieceStates::Own(states)
+                }
+            })
+            .collect();
+        bytes += self.value_bytes();
+        if self.rows.is_none() {
+            self.hashes = Vec::new();
+        }
+        bytes + self.id_bytes()
+    }
+
+    /// The hashes of its groups, whose `values` it gave: made again if it waited without them.
+    fn take_hashes(&mut self, values: &[DataChunk]) -> Result<Vec<u64>> {
+        if !self.hashes.is_empty() {
+            return Ok(std::mem::take(&mut self.hashes));
+        }
+        let mut hashes = Vec::with_capacity(values.iter().map(DataChunk::len).sum());
+        for chunk in values {
+            hashes.extend(GroupTable::hash(chunk)?);
+        }
+        Ok(hashes)
     }
 
     /// Roughly what the values of its groups take, in chunks or in rows.
@@ -6829,7 +6873,8 @@ impl PhysicalAggregate {
             for mut piece in partition.pieces {
                 let values = piece.take_values()?;
                 let states = piece.take_states();
-                self.absorb_values(&mut state, &values, &piece.hashes, states, None)?;
+                let hashes = piece.take_hashes(&values)?;
+                self.absorb_values(&mut state, &values, &hashes, states, None)?;
             }
             // the pieces are gone, and the table that has their groups now counts instead, from which it grows
             if let Some(spill) = &self.spill {
@@ -7467,6 +7512,7 @@ impl PhysicalAggregate {
                                 to.states.push(PieceStates::Table(states.clone()));
                             }
                         }
+                        PieceStates::Packed(_) => unreachable!("pieces that wait for a file are not split"),
                     }
                 }
                 let mut first = 0;
@@ -9587,43 +9633,72 @@ impl PhysicalAggregate {
         mut locals: Vec<AggregateSinkState>,
     ) -> Result<Vec<DataChunk>> {
         let types = locals[0].group_values.types().to_vec();
-        // runs of a table read in order go into pieces like the groups of other tables
-        for local in &mut locals {
-            for run in std::mem::take(&mut local.runs) {
-                let (values, states) = run.into_lists();
-                let table = GroupTable::from_values(types.clone(), &values)?;
+        let files = spill.target.take()?;
+        debug_assert_eq!(merge_partitions(false) % AGGREGATE_PARTITIONS, 0);
+        debug_assert_eq!(merge_partitions(true) % AGGREGATE_PARTITIONS, 0);
+        // the spill partition of a piece's groups, by the same bits of their hashes
+        let waits = |merge_partition: usize| files[merge_partition % AGGREGATE_PARTITIONS].is_some();
+        let unlisted = |states: &[StateList]| self.unlisted_bytes_per_group(states);
+        // runs of a table read in order go into pieces like the groups of other tables: on threads, a run each, as
+        // they have nearly all the groups of a table that is in the order of its key. The pieces that wait are made
+        // small there, so that only the runs the threads are at take more than they did
+        let runs: Vec<(usize, usize, OrderedRun)> = locals
+            .iter_mut()
+            .enumerate()
+            .flat_map(|(index, local)| {
                 let partitions = match local.parts.is_empty() {
                     true => merge_partitions(false),
                     false => local.parts.len(),
                 };
-                let _ = self.partition_table(&table, states, &mut local.parts, partitions);
-            }
-        }
-        let files = spill.target.take()?;
-        debug_assert_eq!(merge_partitions(false) % AGGREGATE_PARTITIONS, 0);
-        debug_assert_eq!(merge_partitions(true) % AGGREGATE_PARTITIONS, 0);
+                std::mem::take(&mut local.runs)
+                    .into_iter()
+                    .map(move |run| (index, partitions, run))
+            })
+            .collect();
+        let of_runs = super::workers::each(
+            runs.into_iter()
+                .map(|(index, partitions, run)| {
+                    let types = &types;
+                    move || -> Result<_> {
+                        let (values, states) = run.into_lists();
+                        let table = GroupTable::from_values(types.clone(), &values)?;
+                        drop(values);
+                        let mut parts = Vec::new();
+                        self.partition_table(&table, states, &mut parts, partitions);
+                        let mut bytes = vec![0usize; AGGREGATE_PARTITIONS];
+                        for (merge_partition, pieces) in parts.iter_mut().enumerate().filter(|(p, _)| waits(*p)) {
+                            for piece in pieces {
+                                bytes[merge_partition % AGGREGATE_PARTITIONS] += piece.wait(unlisted);
+                            }
+                        }
+                        Ok((index, parts, bytes))
+                    }
+                })
+                .collect(),
+        )?;
         let mut pieces: Vec<Vec<PartData>> = (0..AGGREGATE_PARTITIONS).map(|_| Vec::new()).collect();
         let mut pieces_bytes = vec![0usize; AGGREGATE_PARTITIONS];
         for local in &mut locals {
-            for (merge_partition, parts) in local.parts.iter_mut().enumerate() {
-                // the spill partition of the piece's groups, by the same bits of their hashes
+            for (merge_partition, parts) in local.parts.iter_mut().enumerate().filter(|(p, _)| waits(*p)) {
                 let partition = merge_partition % AGGREGATE_PARTITIONS;
-                if files[partition].is_none() {
-                    continue;
-                }
                 for mut piece in std::mem::take(parts) {
-                    // with states of its own, not to keep those of the table's other pieces while it waits
-                    let states = piece.take_states();
-                    pieces_bytes[partition] += piece.value_bytes()
-                        + piece.id_bytes()
-                        + states.iter().filter_map(StateList::listed_bytes).sum::<usize>()
-                        + piece.hashes.len() * self.unlisted_bytes_per_group(&states)
-                        + states
-                            .iter()
-                            .map(crate::function::aggregates::AggregateFunction::user_bytes)
-                            .sum::<usize>();
-                    piece.states = states.into_iter().map(PieceStates::Own).collect();
+                    pieces_bytes[partition] += piece.wait(unlisted);
                     pieces[partition].push(piece);
+                }
+            }
+        }
+        for (index, parts, bytes) in of_runs {
+            for (total, bytes) in pieces_bytes.iter_mut().zip(bytes) {
+                *total += bytes;
+            }
+            let local = &mut locals[index].parts;
+            if local.is_empty() {
+                *local = (0..parts.len()).map(|_| Vec::new()).collect();
+            }
+            for (merge_partition, parts) in parts.into_iter().enumerate() {
+                match waits(merge_partition) {
+                    true => pieces[merge_partition % AGGREGATE_PARTITIONS].extend(parts),
+                    false => local[merge_partition].extend(parts),
                 }
             }
         }
@@ -9897,6 +9972,7 @@ impl PhysicalAggregate {
                 PieceStates::Table(states) => {
                     merged.absorb_selected_in_order(&states, &part.ids, &chunks, &targets, kind)?;
                 }
+                PieceStates::Packed(_) => unreachable!("pieces that wait for a file join its rows"),
             }
         }
         Ok(())
@@ -12605,6 +12681,68 @@ mod tests {
             assert_eq!(groups.len() as i64, GROUPS);
             assert_eq!(total as i64, rows + if spills { rows } else { few });
         }
+    }
+
+    /// A piece that waits for the spilled rows of its partition takes less than half of what it did, and gives the same
+    /// values, hashes and states after.
+    #[test]
+    fn waiting_pieces_are_small_and_whole() {
+        const GROUPS: usize = 100_000;
+        let sum = {
+            let argument = BoundExpr::new(BoundExprKind::Reference(1), LogicalType::BIGINT);
+            crate::function::BuiltinFunctions::get()
+                .aggregate("sum")
+                .and_then(|set| crate::function::binder::bind_aggregate_function(set, vec![argument], None, false).ok())
+                .expect("the aggregate binds")
+        };
+        let kind = sum.function.kind;
+        let types = vec![LogicalType::BIGINT, LogicalType::BIGINT];
+        let column = BoundExpr::new(BoundExprKind::Reference(0), LogicalType::BIGINT);
+        let output = vec![LogicalType::BIGINT, sum.return_type.clone()];
+        let scan = PhysicalDummyScan { types };
+        let aggregate = PhysicalAggregate::new(output, vec![column], vec![sum], &[], &[], vec![Box::new(scan)]);
+        let values: Vec<DataChunk> = (0..GROUPS)
+            .step_by(STANDARD_VECTOR_SIZE)
+            .map(|first| {
+                let count = STANDARD_VECTOR_SIZE.min(GROUPS - first);
+                let keys = Vector::from_fn::<i64>(LogicalType::BIGINT, count, |i| (first + i) as i64);
+                DataChunk::from_columns(vec![keys], count)
+            })
+            .collect();
+        let pieces = || {
+            let table = GroupTable::from_values(vec![LogicalType::BIGINT], &values).unwrap();
+            let mut states = state_list(&aggregate.aggregates[0]);
+            states.resize(GROUPS, kind);
+            let mut parts = Vec::new();
+            let bytes = aggregate.partition_table(&table, vec![states], &mut parts, merge_partitions(false));
+            (parts.into_iter().flatten().collect::<Vec<PartData>>(), bytes)
+        };
+        let (before, bytes) = pieces();
+        let (mut waiting, _) = pieces();
+        let small: usize = waiting.iter_mut().map(|piece| piece.wait(|_| 0)).sum();
+        assert!(small * 2 < bytes, "{small} bytes of {bytes}");
+        assert_eq!(before.len(), waiting.len());
+        let mut groups = 0;
+        for (mut before, mut after) in before.into_iter().zip(waiting) {
+            let values = after.take_values().unwrap();
+            let states = after.take_states();
+            assert_eq!(after.take_hashes(&values).unwrap(), before.hashes);
+            assert_eq!(format!("{states:?}"), format!("{:?}", before.take_states()));
+            let keys = |chunks: Vec<DataChunk>| -> Vec<Value> {
+                let of = |chunk: &DataChunk| {
+                    (0..chunk.len())
+                        .map(|row| chunk.column(0).get_value(row))
+                        .collect::<Vec<_>>()
+                };
+                chunks.iter().flat_map(of).collect()
+            };
+            groups += before.hashes.len();
+            assert_eq!(
+                format!("{:?}", keys(values)),
+                format!("{:?}", keys(before.take_values().unwrap()))
+            );
+        }
+        assert_eq!(groups, GROUPS);
     }
 
     /// Threads that sum DOUBLEs of many groups share tables where they get few rows for the states that each would have
