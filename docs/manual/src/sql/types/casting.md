@@ -331,6 +331,7 @@ Candidates:
     year(TIMESTAMP) -> BIGINT
     year(TIMESTAMP WITH TIME ZONE) -> BIGINT
     year(INTERVAL) -> BIGINT
+    year(TIMESTAMP_NS) -> BIGINT
         All match the given arguments equally well
 ```
 

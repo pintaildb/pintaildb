@@ -855,10 +855,15 @@ impl PhysicalTableScan {
         Ok(DataChunk::from_columns(columns, result.len()))
     }
 
-    /// The next rows of an index scan that have any left after the filter: those of one chunk.
-    fn next_index_chunk(&self, rows: &[usize], next: &mut usize) -> Result<Option<DataChunk>> {
-        let storage = self.table.rows()?;
-        let ids = self.table.row_ids(storage.len());
+    /// The next rows of an index scan that have any left after the filter: those of one chunk. Rows in a file are read
+    /// from there, and the others stay in it.
+    fn next_index_chunk(
+        &self,
+        rows: &[usize],
+        next: &mut usize,
+        ids: &RowIds,
+        cursor: &mut Option<FileScan>,
+    ) -> Result<Option<DataChunk>> {
         while *next < rows.len() {
             let index = rows[*next] / STANDARD_VECTOR_SIZE;
             let first_row = index * STANDARD_VECTOR_SIZE;
@@ -867,8 +872,15 @@ impl PhysicalTableScan {
                 selected.push((*row - first_row) as u32);
                 *next += 1;
             }
-            let chunk = storage.chunk(index);
-            let columns = self.scan_columns(chunk, &ids, first_row, None)?;
+            let storage;
+            let chunk = match cursor {
+                Some(scan) => Cow::Owned(scan.cursor.chunk(index)?),
+                None => {
+                    storage = self.table.rows()?;
+                    Cow::Borrowed(storage.chunk(index))
+                }
+            };
+            let columns = self.scan_columns(&chunk, ids, first_row, cursor.as_ref().map(|c| &c.columns[..]))?;
             let mut result = DataChunk::from_columns(columns, chunk.len());
             let count = selected.len();
             result.slice(&SelectionVector::from_vec(selected), count);
@@ -2160,7 +2172,9 @@ impl PhysicalOperator for PhysicalTableScan {
         } else {
             Vec::new()
         };
-        let cursor = source.clone().map(|source| {
+        // (a cursor only goes forward, and the rows of an index need not)
+        let forward = self.index_rows.as_ref().is_none_or(|rows| rows.is_sorted());
+        let cursor = source.clone().filter(|_| forward).map(|source| {
             let (read, types, columns) = self.file_columns_without(&fields);
             FileScan {
                 cursor: TableCursor::new(source, read, types, self.table.row_group_size()),
@@ -2255,7 +2269,7 @@ impl PhysicalOperator for PhysicalTableScan {
             top_n_group,
         } = state.downcast_mut().expect("table scan state");
         if let Some(rows) = &self.index_rows {
-            return self.next_index_chunk(rows, next_index_row);
+            return self.next_index_chunk(rows, next_index_row, ids, cursor);
         }
         if let Some((next_group, starts, pending)) = filtered {
             let source = source.as_deref().expect("a filtered scan reads a file");

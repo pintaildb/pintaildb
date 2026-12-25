@@ -2509,27 +2509,25 @@ impl<'a> Evaluation<'a> {
             Some(defaults) => defaults[position].clone(),
             None => Value::null(window.return_type.clone()),
         };
+        if forward == 0 {
+            return Ok(self.children[0][position].clone());
+        }
         if let Some(keys) = &self.arg_keys {
             let rows = self.frame_rows(frame, position, window.ignore_nulls)?;
             let own_key = (&keys[position], position);
             // the rows before this one, and if it isn't there, the place where it would go
             let own_row = rows.iter().filter(|r| (&keys[**r], **r) < own_key).count() as i128;
             let mut target = own_row + forward;
-            if frame.0 > position || position >= frame.1 {
-                if offset == 0 {
-                    return Ok(self.children[0][position].clone());
-                }
-                if lead == (offset > 0) {
-                    target -= 1;
-                }
+            // a row that is not among them comes just before that place, so going forward lands one row earlier
+            let has_value = (frame.0..frame.1).contains(&position)
+                && !(window.ignore_nulls && self.children[0][position].is_null());
+            if !has_value && forward > 0 {
+                target -= 1;
             }
             return Ok(usize::try_from(target)
                 .ok()
                 .and_then(|at| rows.get(at))
                 .map_or_else(default, |row| self.children[0][*row].clone()));
-        }
-        if forward == 0 {
-            return Ok(self.children[0][position].clone());
         }
         let usable = |p: usize| self.filtered_in[p] && !(window.ignore_nulls && self.children[0][p].is_null());
         let mut remaining = forward.unsigned_abs();

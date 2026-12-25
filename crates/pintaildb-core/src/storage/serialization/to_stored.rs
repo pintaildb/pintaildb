@@ -359,7 +359,7 @@ pub fn expression(stored: &Expr) -> Result<g::ParsedExpression> {
                 upper: boxed(upper)?,
             }),
         ),
-        ExprKind::Case { checks, else_expr } => (
+        ExprKind::Case { checks, else_expr, .. } => (
             class::CASE,
             ty::CASE_EXPR,
             K::CaseExpression(g::CaseExpression {

@@ -246,6 +246,7 @@ fn rule_label(rule: &str) -> Option<&'static str> {
         | "CollateExpression"
         | "AtTimeZoneExpression"
         | "PrefixExpression"
+        | "PrefixedCustomExpression"
         | "BaseExpression"
         | "SingleExpression" => Some("an expression"),
         "Type" => Some("a type"),
