@@ -155,7 +155,7 @@
   ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
 - Fields of a struct in GROUP BY can be selected: `SELECT m.a, sum(x) FROM t GROUP BY m` was an error, as were `m.b.c` with
   `GROUP BY m.b`, and `m.a` with `GROUP BY t.m.a`. In HAVING and QUALIFY, `m.a` is now a field of the column `m`, as in DuckDB,
-  also where the select list has an alias `m`.
+  also where the select list has an alias `m` ([#136](https://github.com/pintaildb/pintaildb/pull/136)).
 - A query in parentheses with its own WITH clause uses its own tables, not those of the same name outside it
   ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
 - `~` after another operator binds to the value that follows it: `5 + ~ 2 & 12` is `(5 + (~2)) & 12`. Saved views keep the
