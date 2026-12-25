@@ -30,11 +30,11 @@ fn connection(count: usize) -> Connection {
 
 const ORDERS: &[&str] = &["k", "k DESC NULLS LAST", "t", "t DESC, k", "d, t", "i DESC", "i"];
 
+/// (`first` and `last` are not here: they become `arg_min` and `arg_max` by the key, and threads may give any row of equal
+/// keys)
 const AGGREGATES: &[&str] = &[
     "list(i%)",
     "string_agg(i::VARCHAR, ','%)",
-    "first(i%)",
-    "last(t%)",
     "arg_max(i, d%)",
     "lttb(i::DOUBLE, d, 5%)",
     "sum(k%)",
@@ -44,7 +44,17 @@ const AGGREGATES: &[&str] = &[
     "list(i%) FILTER (i % 2 = 0)",
 ];
 
-/// The aggregates in `order`, and those over `t` in that order.
+/// Makes `sorted`, the rows of `t` in `order`, those of equal keys as they are there: a subquery would lose its ORDER BY
+/// under a GROUP BY.
+fn sort(c: &mut Connection, order: &str) {
+    c.query("SET threads = 1").unwrap();
+    c.query(&format!(
+        "CREATE OR REPLACE TABLE sorted AS SELECT * FROM t ORDER BY {order}, i"
+    ))
+    .unwrap();
+}
+
+/// The aggregates in `order`, and those over `sorted`.
 fn queries(order: &str, groups: &str) -> (String, String) {
     let of = |clause: &str| -> String {
         let aggregates: Vec<String> = AGGREGATES
@@ -60,10 +70,7 @@ fn queries(order: &str, groups: &str) -> (String, String) {
     };
     (
         format!("SELECT {groups}{comma}{} FROM t{by}", of(&format!(" ORDER BY {order}"))),
-        format!(
-            "SELECT {groups}{comma}{} FROM (SELECT * FROM t ORDER BY {order}, i){by}",
-            of("")
-        ),
+        format!("SELECT {groups}{comma}{} FROM sorted{by}", of("")),
     )
 }
 
@@ -71,6 +78,7 @@ fn queries(order: &str, groups: &str) -> (String, String) {
 fn threads_give_what_ordered_rows_do() {
     let mut c = connection(150_000);
     for order in ORDERS {
+        sort(&mut c, order);
         for groups in ["g", ""] {
             let (ordered, over_rows) = queries(order, groups);
             c.query("SET threads = 1").unwrap();
@@ -85,14 +93,16 @@ fn threads_give_what_ordered_rows_do() {
 #[test]
 fn groups_of_any_columns_keep_their_order() {
     let mut c = connection(60_000);
-    c.query("SET threads = 4").unwrap();
+    sort(&mut c, "k DESC");
     for groups in ["t", "t, g % 50", "i % 7", "k, i % 2 = 0", "d", "ROLLUP (i % 5, t)"] {
         let columns = groups.trim_start_matches("ROLLUP (").trim_end_matches(')');
         let query =
             |list: &str, from: &str| format!("SELECT {columns}, {list} FROM {from} GROUP BY {groups} ORDER BY ALL");
         let ordered = query("list(i ORDER BY k DESC), count(*)", "t");
-        let over_rows = query("list(i), count(*)", "(SELECT * FROM t ORDER BY k DESC, i)");
-        assert!(rows(&mut c, &ordered) == rows(&mut c, &over_rows), "{ordered}");
+        c.query("SET threads = 1").unwrap();
+        let expected = rows(&mut c, &query("list(i), count(*)", "sorted"));
+        c.query("SET threads = 4").unwrap();
+        assert!(rows(&mut c, &ordered) == expected, "{ordered}");
     }
 }
 
@@ -131,8 +141,7 @@ fn a_failing_aggregate_ends_the_query() {
     c.query("SET threads = 8").unwrap();
     let error = c
         .query("SELECT g, sum((9223372036854775807 - (i % 2))::HUGEINT * 9223372036854775807 * 2 ORDER BY k) FROM t GROUP BY g")
-        .err()
-        .expect("the sums are too large");
+        .expect_err("the sums are too large");
     assert!(
         error.to_string().contains("Overflow") || error.to_string().contains("overflow"),
         "{error}"
