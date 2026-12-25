@@ -176,6 +176,9 @@
   `approx_count_distinct` 0.07 s instead of 8. A `string_agg` state that `combine_aggr(s, n)` would repeat to more than 4 GB
   of text is an error
   ([#93](https://github.com/pintaildb/pintaildb/pull/93)).
+- Window functions whose rows went to disk read each large partition back with several threads: with 60 million rows in 50
+  partitions, a `memory_limit` of 1 GB and 16 threads, a query takes two thirds of the time
+  ([#99](https://github.com/pintaildb/pintaildb/pull/99)).
 
 ## 0.2.2
 

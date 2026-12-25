@@ -3,11 +3,12 @@
 //! are read back in the order they came in, whatever threads wrote them.
 
 use super::expression_executor::execute;
-use super::temporary::{PartitionedSpill, SpillFile, SpillReader, estimated_bytes};
+use super::temporary::{ChunkQueue, PartitionedSpill, SpillFile, estimated_bytes};
+use super::workers;
 use crate::planner::expression::BoundExpr;
 use pintaildb_common::hash::{hash_bytes, murmur64};
 use pintaildb_common::memory_tag::MemoryTag;
-use pintaildb_common::sort_key::{OrderModifiers, SortKeys, SortedRows};
+use pintaildb_common::sort_key::{OrderModifiers, PARALLEL_SORT_ROWS, SortKeys, SortedRows};
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::vector::{ChunkRows, DataChunk, Vector};
 use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
@@ -216,8 +217,8 @@ impl SpilledRows {
     }
 
     /// The rows as they are in the file, each with its place in the input in a last column.
-    pub fn into_placed(self) -> Result<SpillReader> {
-        self.file.into_reader()
+    pub fn into_placed(self) -> Result<ChunkQueue> {
+        self.file.into_queue()
     }
 
     /// The rows by other bits of the hash of their partition, in more files. If most of them stay together, they are
@@ -238,26 +239,39 @@ impl SpilledRows {
         Ok(parts)
     }
 
-    /// The rows, in the order of the input.
-    pub fn read(self) -> Result<Vec<DataChunk>> {
-        let mut reader = self.file.into_reader()?;
-        let mut chunks = Vec::new();
-        let (mut in_order, mut last) = (true, 0);
-        while let Some(mut chunk) = reader.next_chunk()? {
+    /// The rows, in the order of the input, read by up to `threads` threads.
+    pub fn read(self, threads: usize) -> Result<Vec<DataChunk>> {
+        let threads = if self.rows >= PARALLEL_SORT_ROWS { threads } else { 1 };
+        let queue = self.file.into_queue()?;
+        let mut read = workers::until(threads, |_| {
             pintaildb_common::interrupt::check()?;
-            chunk.flatten();
+            let mut chunk = queue.next_chunk()?;
+            if let Some((_, chunk)) = &mut chunk {
+                chunk.flatten();
+            }
+            Ok(chunk)
+        })?;
+        drop(queue);
+        read.sort_unstable_by_key(|&(index, _)| index);
+        let mut chunks: Vec<DataChunk> = read.into_iter().map(|(_, chunk)| chunk).collect();
+        let (mut in_order, mut last) = (true, 0);
+        for chunk in &chunks {
             for &place in &chunk.column(chunk.column_count() - 1).data::<u128>()[..chunk.len()] {
                 in_order &= last <= place;
                 last = place;
             }
-            chunks.push(chunk);
         }
-        drop(reader);
         if !in_order {
             let types = chunks[0].types().to_vec();
             let by_place = [(types.len() - 1, OrderModifiers::ASC_NULLS_LAST)];
-            let sorted = SortedRows::new(chunks, &types, &by_place, false)?;
-            chunks = sorted.gather(0..sorted.len());
+            let parallel = threads > 1;
+            let sort = || SortedRows::new(chunks, &types, &by_place, parallel);
+            let sorted = if parallel { workers::install(sort) } else { sort() }?;
+            let gathered = workers::parts(threads, sorted.len().div_ceil(WRITTEN_ROWS), |part| {
+                let start = part * WRITTEN_ROWS;
+                Ok(sorted.gather(start..sorted.len().min(start + WRITTEN_ROWS)))
+            })?;
+            chunks = gathered.into_iter().flatten().collect();
         }
         let without_place = |chunk: DataChunk| {
             let columns = chunk.columns();

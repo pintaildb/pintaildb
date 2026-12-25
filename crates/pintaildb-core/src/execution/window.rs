@@ -511,14 +511,14 @@ impl PhysicalWindow {
         let place = BoundExpr::new(BoundExprKind::Reference(width), LogicalType::UHUGEINT);
         order.push((place, OrderModifiers::ASC_NULLS_LAST));
         let sort = SortSpill::new(&types, order);
-        let reader = Mutex::new(file.into_placed()?);
+        let chunks = file.into_placed()?;
         // which thread takes which rows doesn't matter: their places tell them apart
         let threads = temporary::current().threads().max(1);
         workers::parts(threads, threads, |_| {
             let mut local = None;
             loop {
                 crate::execution::interrupt::check()?;
-                let Some(chunk) = reader.lock().next_chunk()? else {
+                let Some((_, chunk)) = chunks.next_chunk()? else {
                     break;
                 };
                 sort.sink(&mut local, 0, 0, &chunk)?;
@@ -526,7 +526,7 @@ impl PhysicalWindow {
             sort.end(local);
             Ok(())
         })?;
-        drop(reader);
+        drop(chunks);
         let rows = Arc::new(sort.finish()?);
         Ok(external::SortedScan::new(rows, windows, width))
     }
@@ -538,7 +538,7 @@ impl PhysicalWindow {
         let kept = file.bytes() + count * output_bytes(&self.windows);
         let memory = Buffered::new(MemoryTag::Window);
         memory.add(self.needed(&file));
-        let output = self.evaluate(Arc::new(file.read()?), count, threads)?;
+        let output = self.evaluate(Arc::new(file.read(threads)?), count, threads)?;
         memory.set(kept);
         Ok(Evaluated {
             output,

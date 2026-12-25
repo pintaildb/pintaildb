@@ -536,12 +536,17 @@ fn large_partitions_take_turns() {
     let mut other = spilling.connect();
     let window = "SELECT i, row_number() OVER (PARTITION BY i % 10 ORDER BY i DESC) AS r FROM range(3000000) t(i)";
     let sum = format!("SELECT count(*), sum(r * (i % 1000)), min(r), max(r) FROM ({window})");
+    // rows with equal keys, of which the first in the input comes first
+    let ties = sum.replace("ORDER BY i DESC", "ORDER BY i % 7");
+    assert!(ties != sum);
     let expected = rows(&mut connection, &sum);
+    let expected_ties = rows(&mut connection, &ties);
     // half of the limit has room for two or three of the ten, each with 300,000 rows
     connection.query("SET memory_limit = '100MB'").unwrap();
     for threads in [1, 8] {
         connection.query(&format!("SET threads = {threads}")).unwrap();
         assert_eq!(rows(&mut connection, &sum), expected, "{threads} threads");
+        assert_eq!(rows(&mut connection, &ties), expected_ties, "{threads} threads");
         let mut orders = Vec::new();
         for _ in 0..2 {
             let mut order = Vec::new();
