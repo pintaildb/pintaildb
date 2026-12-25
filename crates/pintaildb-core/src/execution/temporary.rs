@@ -1250,7 +1250,7 @@ struct QueueState {
 
 impl ChunkQueue {
     /// The next chunk, and how many were written before it. Threads wait for one another while its bytes are read, and
-    /// while there is no room for them.
+    /// while there is no room for them. After an error in reading them, no thread gets another chunk.
     pub fn next_chunk(&self) -> Result<Option<(usize, DataChunk)>> {
         /// Gives the room back, also after an error.
         struct Reading<'a>(&'a ChunkQueue, usize);
@@ -1268,7 +1268,8 @@ impl ChunkQueue {
             let length = match state.length {
                 Some(length) => length,
                 None => {
-                    let length = self.file.read_length(&mut state.reader)?;
+                    let length = self.file.read_length(&mut state.reader);
+                    let length = length.inspect_err(|_| state.index = self.chunks)?;
                     *state.length.insert(length)
                 }
             };
@@ -1277,7 +1278,9 @@ impl ChunkQueue {
             }
             self.read.wait(&mut state);
         };
-        let bytes = self.file.read_rest(&mut state.reader, length)?;
+        // the reader may stand inside a chunk after an error, where the next thread would take any bytes for a length
+        let bytes = self.file.read_rest(&mut state.reader, length);
+        let bytes = bytes.inspect_err(|_| state.index = self.chunks)?;
         let index = state.index;
         state.index += 1;
         state.length = None;
@@ -1879,6 +1882,42 @@ mod tests {
             drop(queue);
             drop(memory);
             assert!(!directory.exists());
+        }
+    }
+
+    #[test]
+    fn a_spill_file_cut_short_ends_its_queue_with_one_error() {
+        // inside the bytes of a chunk, and inside its length
+        for (name, past) in [("bytes", 12), ("length", 3)] {
+            let directory = std::env::temp_dir().join(format!("pintail_spill_cut_{name}_{}", std::process::id()));
+            let memory = QueryMemory::new(BufferPool::new(1 << 20), Some(directory), None);
+            let mut file = memory.spill_file(MemoryTag::Window).unwrap();
+            let mut cut = 0;
+            for i in 0..200 {
+                if i == 100 {
+                    cut = file.position() + past;
+                }
+                let mut chunk = DataChunk::new(&[LogicalType::INTEGER]);
+                chunk.append_row(&[Value::integer(i)]).unwrap();
+                file.write(&chunk).unwrap();
+            }
+            let queue = file.into_queue().unwrap();
+            let shorter = std::fs::OpenOptions::new().write(true).open(&queue.file.path).unwrap();
+            shorter.set_len(cut).unwrap();
+            let ends = super::super::workers::scoped(4, |_| {
+                let mut taken = 0;
+                loop {
+                    match queue.next_chunk() {
+                        Ok(Some(_)) => taken += 1,
+                        Ok(None) => return (taken, 0),
+                        Err(_) => return (taken, 1),
+                    }
+                }
+            });
+            assert_eq!(ends.iter().map(|end| end.0).sum::<usize>(), 100, "{name}");
+            assert_eq!(ends.iter().map(|end| end.1).sum::<usize>(), 1, "{name}");
+            assert_eq!(queue.state.lock().reading, 0);
+            assert!(queue.next_chunk().unwrap().is_none());
         }
     }
 
