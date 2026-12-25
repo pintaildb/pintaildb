@@ -16,7 +16,8 @@ use pintaildb_core::function::udf::{
 use crate::linear::each_value;
 use crate::moments::{Buffers, Column, add_to};
 use crate::rows::{
-    Lists, Taken, by_state, different_lengths, double, inputs_type, invalid, set_list, state_mut, working_memory,
+    Lists, Taken, by_state, different_lengths, double, inputs_type, invalid, set_list, state_mut, take_rows,
+    working_memory,
 };
 use crate::solve::solve;
 
@@ -88,6 +89,8 @@ struct LogisticRegression {
 struct LogisticState {
     /// the inputs, and the label as 0 or 1
     rows: KeptRows,
+    /// whether a fit took the rows
+    used: bool,
     alpha: Option<f64>,
 }
 
@@ -181,7 +184,11 @@ impl AggregateUdf for LogisticRegression {
         for (row, state) in states.iter_mut().enumerate() {
             let state = state_mut::<LogisticState>(state)?;
             let alpha = state.alpha.unwrap_or(ALPHA);
-            let Some(model) = fit(std::mem::take(&mut state.rows), alpha)? else {
+            let model = match take_rows(FIT, &mut state.rows, &mut state.used)? {
+                Some(rows) => fit(rows, alpha)?,
+                None => None,
+            };
+            let Some(model) = model else {
                 result.set_null(row, true);
                 continue;
             };
@@ -225,9 +232,6 @@ struct Input {
 
 /// The model with the least `sum(log loss) + alpha / 2 * sum(weights^2)`; `None` without rows of both labels.
 fn fit(rows: KeptRows, alpha: f64) -> Result<Option<LogisticModel>> {
-    if rows.rows() == 0 {
-        return Ok(None);
-    }
     let reader = rows.into_reader()?;
     let (count, label) = (reader.rows(), reader.columns() - 1);
     let Some((inputs, largest)) = measure(&reader)? else {

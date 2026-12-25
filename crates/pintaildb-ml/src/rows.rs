@@ -6,6 +6,7 @@ use pintaildb_common::memory_tag::MemoryTag;
 use pintaildb_common::types::{ListEntry, LogicalType};
 use pintaildb_common::vector::{UnifiedFormat, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
+use pintaildb_core::execution::kept_rows::KeptRows;
 use pintaildb_core::execution::temporary::{Held, current};
 use pintaildb_core::function::udf::UdfState;
 
@@ -45,6 +46,23 @@ pub fn working_memory(bytes: usize) -> Result<Held> {
     let mut held = current().held(MemoryTag::HashTable);
     held.set(bytes, || format!("could not allocate {bytes} bytes to fit a model"))?;
     Ok(held)
+}
+
+/// Takes the rows of a state for a fit, which uses them up; none if there are none. `used` is whether an earlier fit took
+/// some: a window whose frame grows from row to row finishes one state again and again, and would get models of the newest
+/// rows only.
+pub fn take_rows(function: &str, rows: &mut KeptRows, used: &mut bool) -> Result<Option<KeptRows>> {
+    if *used {
+        return Err(invalid(format!(
+            "{function}: a window whose frame grows from row to row would need a new fit for each row; leave out its ORDER BY, \
+             or use GROUP BY"
+        )));
+    }
+    if rows.rows() == 0 {
+        return Ok(None);
+    }
+    *used = true;
+    Ok(Some(std::mem::take(rows)))
 }
 
 /// Makes `values` the list of `row`, a row of `lists` not set before.

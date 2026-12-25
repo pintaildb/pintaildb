@@ -124,7 +124,8 @@ The model is a `STRUCT` with these fields, each a list with a place for every cl
 | `n` | how many rows the class has; a class with more of them is more likely before the inputs are seen |
 | `mean`, `var` | the mean and the variance of each input in the class |
 
-- Rows with a `NULL` in the label or in an input are left out. NaN and infinity are errors.
+- `naive_bayes` leaves out rows with a `NULL` in the label or in an input, and a prediction gives `NULL` where an input is `NULL`. NaN and
+  infinity are errors in both.
 - Labels of another type, such as `DOUBLE`, `DECIMAL`, `DATE` or a sum of whole numbers (`HUGEINT`), need a cast:
   `naive_bayes(label::BIGINT, x)`, or `label::VARCHAR`.
 - A model has 1000 classes at most.
@@ -180,7 +181,10 @@ accuracy|roc_auc
 
 - If a line separates the labels without an error and `alpha` is 0, no weights are the best: `converged` is `FALSE`. Give a penalty then.
 - The model is `NULL` where all labels are the same.
-- Rows with a `NULL` in the label or in an input are left out. NaN and infinity are errors. A model has 1000 inputs at most.
+- A fit leaves out rows with a `NULL` in the label or in an input, and a prediction gives `NULL` where an input is `NULL`. NaN and
+  infinity are errors in both. A model has 1000 inputs at most.
+- As a window function, `logistic_regression(...) OVER (PARTITION BY ...)` works. With an `ORDER BY` whose frame grows from row to row it
+  is an error, as each row would need a fit of its own.
 - The penalty treats inputs by their size. Where the units differ, scale the inputs first ([Preparation](#preparation)).
 - The rows are read several times. Those that don't fit into half of `memory_limit` wait in the temporary directory, which takes longer.
 
@@ -297,6 +301,7 @@ segment|customers|spent|orders
 - With more than 32,768 rows, the first centers come from a sample of so many.
 - `kmeans` leaves out rows with a `NULL` in an input, and `kmeans_predict` gives `NULL` for them. NaN and infinity are errors in both.
   There can be 1000 inputs at most.
+- As a window function, `kmeans` works like `logistic_regression`: with `PARTITION BY`, but not with a frame that grows.
 
 ## Fewer inputs
 
