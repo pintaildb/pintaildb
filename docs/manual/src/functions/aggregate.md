@@ -276,7 +276,17 @@ SELECT avg(minutes) FROM (VALUES (25), (40), (NULL), (31)) calls(minutes);
 ## bit_and
 
 ```text
-bit_and(arg ANY) → ANY
+bit_and(arg TINYINT) → TINYINT
+bit_and(arg SMALLINT) → SMALLINT
+bit_and(arg INTEGER) → INTEGER
+bit_and(arg BIGINT) → BIGINT
+bit_and(arg HUGEINT) → HUGEINT
+bit_and(arg UTINYINT) → UTINYINT
+bit_and(arg USMALLINT) → USMALLINT
+bit_and(arg UINTEGER) → UINTEGER
+bit_and(arg UBIGINT) → UBIGINT
+bit_and(arg UHUGEINT) → UHUGEINT
+bit_and(arg BIT) → BIT
 ```
 
 Combines all non-`NULL` values of `arg` with bitwise AND, so a bit is set in the result only when it is set in every value.
@@ -292,7 +302,17 @@ SELECT bit_and(flags) FROM (VALUES (7), (5), (13)) t(flags);
 ## bit_or
 
 ```text
-bit_or(arg ANY) → ANY
+bit_or(arg TINYINT) → TINYINT
+bit_or(arg SMALLINT) → SMALLINT
+bit_or(arg INTEGER) → INTEGER
+bit_or(arg BIGINT) → BIGINT
+bit_or(arg HUGEINT) → HUGEINT
+bit_or(arg UTINYINT) → UTINYINT
+bit_or(arg USMALLINT) → USMALLINT
+bit_or(arg UINTEGER) → UINTEGER
+bit_or(arg UBIGINT) → UBIGINT
+bit_or(arg UHUGEINT) → UHUGEINT
+bit_or(arg BIT) → BIT
 ```
 
 Combines all non-`NULL` values of `arg` with bitwise OR, so a bit is set in the result when it is set in any value.
@@ -308,7 +328,17 @@ SELECT bit_or(flags) FROM (VALUES (1), (4), (8)) t(flags);
 ## bit_xor
 
 ```text
-bit_xor(arg ANY) → ANY
+bit_xor(arg TINYINT) → TINYINT
+bit_xor(arg SMALLINT) → SMALLINT
+bit_xor(arg INTEGER) → INTEGER
+bit_xor(arg BIGINT) → BIGINT
+bit_xor(arg HUGEINT) → HUGEINT
+bit_xor(arg UTINYINT) → UTINYINT
+bit_xor(arg USMALLINT) → USMALLINT
+bit_xor(arg UINTEGER) → UINTEGER
+bit_xor(arg UBIGINT) → UBIGINT
+bit_xor(arg UHUGEINT) → UHUGEINT
+bit_xor(arg BIT) → BIT
 ```
 
 Combines all non-`NULL` values of `arg` with bitwise exclusive OR.

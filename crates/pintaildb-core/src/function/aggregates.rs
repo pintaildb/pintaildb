@@ -295,6 +295,24 @@ fn holistic_functions() -> Vec<AggregateFunctionSet> {
     let unary_double = |h| vec![(vec![d.clone()], d.clone(), kind(h))];
     let binary_double = |h| vec![(vec![d.clone(), d.clone()], d.clone(), kind(h))];
     let same = |h| vec![(vec![any()], any(), kind(h))];
+    // `BitAndFun::GetFunctions` and its kin: the integers (`LogicalType::Integral`) and BIT
+    let bits = |h| {
+        [
+            L::TINYINT,
+            L::SMALLINT,
+            L::INTEGER,
+            L::BIGINT,
+            L::HUGEINT,
+            L::UTINYINT,
+            L::USMALLINT,
+            L::UINTEGER,
+            L::UBIGINT,
+            L::UHUGEINT,
+            L::new(LogicalTypeId::Bit),
+        ]
+        .map(|ty| (vec![ty.clone()], ty, kind(h)))
+        .to_vec()
+    };
     let quantile = |h| vec![(vec![any()], any(), kind(h)), (vec![any(), any()], any(), kind(h))];
     let groups = vec![
         of(
@@ -306,9 +324,9 @@ fn holistic_functions() -> Vec<AggregateFunctionSet> {
         ),
         of(&["bool_and"], vec![(vec![b.clone()], b.clone(), kind(BoolAnd))]),
         of(&["bool_or"], vec![(vec![b.clone()], b.clone(), kind(BoolOr))]),
-        of(&["bit_and"], same(BitAnd)),
-        of(&["bit_or"], same(BitOr)),
-        of(&["bit_xor"], same(BitXor)),
+        of(&["bit_and"], bits(BitAnd)),
+        of(&["bit_or"], bits(BitOr)),
+        of(&["bit_xor"], bits(BitXor)),
         of(&["product"], unary_double(Product)),
         of(&["mode"], same(Mode)),
         of(&["median"], same(Median)),
@@ -4033,6 +4051,8 @@ pub fn combine_states(kind: AggregateKind, left: AggregateState, right: Aggregat
         (S::Value(None), other) | (other, S::Value(None)) => other,
         (S::Value(Some(a)), S::Value(Some(b))) => match kind {
             AggregateKind::Last => S::Value(Some(b)),
+            // any_value skips NULLs, which a state has only until there is another value
+            AggregateKind::AnyValue if a.is_null() => S::Value(Some(b)),
             AggregateKind::SumBignum => {
                 return Err(crate::unported("combining states of the sum of BIGNUMs"));
             }
@@ -4145,7 +4165,8 @@ pub fn resolve_state(ty: &LogicalType) -> Result<(Arc<AggregateFunction>, Logica
             None => BoundExpr::constant(Value::null(argument.clone())),
         })
         .collect();
-    let bound = super::binder::bind_aggregate_function(set, placeholders, None, false)?;
+    let bound =
+        super::binder::as_bound_before(|| super::binder::bind_aggregate_function(set, placeholders, None, false))?;
     let mut result = bound.return_type;
     // the state of a list is its result; with ORDER BY it is the list of its rows
     if bound.function.kind == AggregateKind::List {
@@ -4340,7 +4361,8 @@ fn finalize_sorted(value: &Value, ty: &LogicalType) -> Result<Value> {
             None => BoundExpr::constant(Value::null(argument.clone())),
         })
         .collect();
-    let bound = super::binder::bind_aggregate_function(set, placeholders, None, false)?;
+    let bound =
+        super::binder::as_bound_before(|| super::binder::bind_aggregate_function(set, placeholders, None, false))?;
     // an empty buffer (NULL) is the aggregate of no rows: count's is 0
     let empty = Vec::new();
     let items = match value.data() {
@@ -5744,7 +5766,41 @@ impl GroupedRows for [(usize, usize)] {
         <[(usize, usize)]>::len(self)
     }
     fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.iter().copied()
+        Pairs(self.iter())
+    }
+}
+
+/// The pairs of a slice. An iterator of its own, as [`Groups`] is: the compiler left the `next` of `copied()` a function that
+/// was called for every row, and a GROUP BY took 8% longer where that function lay across two cache lines.
+struct Pairs<'a>(std::slice::Iter<'a, (usize, usize)>);
+
+impl Iterator for Pairs<'_> {
+    type Item = (usize, usize);
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        let pair = self.0.next()?;
+        Some(*pair)
+    }
+}
+
+/// The rows from 0 on with the group of each.
+struct Groups<'a> {
+    row: usize,
+    groups: &'a [usize],
+}
+
+impl Iterator for Groups<'_> {
+    type Item = (usize, usize);
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.row >= self.groups.len() {
+            return None;
+        }
+        let pair = (self.row, self.groups[self.row]);
+        self.row += 1;
+        Some(pair)
     }
 }
 
@@ -5756,7 +5812,7 @@ impl GroupedRows for EachRow<'_> {
         self.0.len()
     }
     fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.0.iter().copied().enumerate()
+        Groups { row: 0, groups: self.0 }
     }
 }
 
@@ -6463,6 +6519,23 @@ impl AggregateFunction {
         self.kind == AggregateKind::Holistic(super::holistic::Holistic::ApproxTopK) && self.export.is_none()
     }
 
+    /// What the states in `states` of a user-defined aggregate took on the heap when they were last counted; 0 for those
+    /// of others.
+    pub fn user_bytes(states: &StateList) -> usize {
+        let StateList::States(states) = states else {
+            return 0;
+        };
+        // (the states of a list are all of one aggregate)
+        if !matches!(states.first(), Some(AggregateState::User(_))) {
+            return 0;
+        }
+        let bytes = states.iter().map(|state| match state {
+            AggregateState::User(Some(state)) => state.bytes(),
+            _ => 0,
+        });
+        bytes.sum()
+    }
+
     /// About what the values in `states` take.
     pub fn condensed_bytes(states: &StateList) -> usize {
         let StateList::States(states) = states else {
@@ -7109,6 +7182,28 @@ impl AggregateFunction {
             return Ok(());
         }
         self.update(input, count, rows, states.states_mut())
+    }
+
+    /// [`Self::update_list`], and by how many bytes the states grew that say what they take: those of a user-defined
+    /// aggregate ([`super::udf::AggregateUdf::state_bytes`]).
+    pub fn update_list_counted(
+        &self,
+        input: Option<&Vector>,
+        count: usize,
+        rows: &[(usize, usize)],
+        states: &mut StateList,
+    ) -> Result<isize> {
+        match &self.user {
+            Some(user) if self.kind == AggregateKind::User => {
+                user.update(self, input, count, rows, states.states_mut())
+            }
+            _ => self.update_list(input, count, rows, states).map(|()| 0),
+        }
+    }
+
+    /// Whether it is a user-defined aggregate that gives the same however its rows are split between threads.
+    pub fn is_order_independent_user(&self) -> bool {
+        self.user.as_ref().is_some_and(|user| user.0.order_independent())
     }
 
     /// [`Self::update_list`] of every row of a chunk in turn, `groups[row]` the group of each, where the list keeps
@@ -8046,7 +8141,7 @@ impl AggregateFunction {
         use AggregateKind::*;
         if self.kind == User && input.is_none() {
             let user = self.user.as_ref().expect("a user-defined aggregate has its callbacks");
-            return user.update(self, None, count, rows, states);
+            return user.update(self, None, count, rows, states).map(|_| ());
         }
         let Some(input) = input else {
             // count_star counts rows, whatever they hold: for few groups, counted apart and then added to the states
@@ -8078,7 +8173,7 @@ impl AggregateFunction {
         match self.kind {
             User => {
                 let user = self.user.as_ref().expect("a user-defined aggregate has its callbacks");
-                return user.update(self, Some(input), count, rows, states);
+                return user.update(self, Some(input), count, rows, states).map(|_| ());
             }
             Holistic(holistic) if is_deviation(holistic) && input.physical_type() == PhysicalType::Double => {
                 let u = input.to_unified(count);
@@ -8425,13 +8520,14 @@ impl AggregateFunction {
                 }
             }
             First | Last | AnyValue => {
-                for &(row, group) in rows {
+                for (at, &(row, group)) in rows.iter().enumerate() {
                     let AggregateState::Value(current) = &mut states[group] else {
                         unreachable!("a value state");
                     };
                     let take = match self.kind {
                         First => current.is_none(),
-                        Last => true,
+                        // of rows of a group that follow each other, such as all rows without GROUP BY, only the last
+                        Last => rows.get(at + 1).is_none_or(|&(_, next)| next != group),
                         // any_value skips NULLs
                         _ => current.as_ref().is_none_or(|value| value.is_null()),
                     };
