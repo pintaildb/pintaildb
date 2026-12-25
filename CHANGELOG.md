@@ -79,6 +79,13 @@
 
 ### Fixes
 
+- **Saving a view or macro with `UNION`, `EXCEPT` or `INTERSECT` could leave a database file that no longer opened,** in files of
+  the storage versions v1.0.0, v1.2.0 and v1.4.0, also in those made by DuckDB. Files damaged this way open again; the view or macro
+  is still listed, but its text is lost: create it again, or drop it. If DuckDB made the file, look for the text in a copy
+  before you write to the file: `strings COPY.db | grep "CREATE VIEW"`
+  ([#138](https://github.com/pintaildb/pintaildb/pull/138)).
+- `SHOW ALL TABLES` lists a view that can't be used, for example because its table was dropped, and no longer fails
+  ([#138](https://github.com/pintaildb/pintaildb/pull/138)).
 - Statements that name an attached database could read or change a table of the same name in another database, or a temporary
   one, since 0.1.0. With a temporary table `t`, `INSERT INTO second.t` and `DELETE FROM second.t` changed the temporary table,
   and views and subqueries beside a table of `second` read `second.t` instead of the `t` they name
