@@ -77,6 +77,35 @@ impl LayeredTable {
         &self.base
     }
 
+    /// Whether a group is as it is in the source, which has the same columns.
+    pub fn is_unchanged(&self, group: usize) -> bool {
+        self.alive_rows(group).is_none() && (0..self.columns.len()).all(|c| self.in_base(c, group) == Some(c))
+    }
+
+    /// The first `count` groups, of a source that `base` has these of.
+    pub fn with_first_groups(mut self, count: usize, base: Arc<dyn TableSource>) -> Self {
+        debug_assert_eq!(base.group_count(), count);
+        let rows = (0..count).map(|group| self.group_rows(group)).sum();
+        self.ids.truncate(rows);
+        self.ids = self.ids.with_stored_groups(base.row_ids().stored_groups().to_vec());
+        self.alive = Arc::new(self.alive[..count].to_vec());
+        for layer in &mut self.columns {
+            if let Layer::Memory { groups, .. } = layer {
+                *groups = Arc::new(groups[..count].to_vec());
+            }
+        }
+        self.base = base;
+        self
+    }
+
+    /// The same with the rows of the source at another place, in the same groups.
+    pub fn with_base(mut self, base: Arc<dyn TableSource>) -> Self {
+        debug_assert_eq!(self.base.group_count(), base.group_count());
+        self.ids = self.ids.with_stored_groups(base.row_ids().stored_groups().to_vec());
+        self.base = base;
+        self
+    }
+
     pub fn layers(&self) -> &[Layer] {
         &self.columns
     }

@@ -304,6 +304,10 @@ impl Binder<'_> {
         let mut binder = Binder::new(self.catalog);
         // the macros of the key are looked up along the connection's search path
         binder.session = self.session.clone();
+        // (in another database its own first, where they are found when it is read back)
+        if self.is_routed() {
+            binder.search_schema = Some(table.schema.clone());
+        }
         binder.aggregate_error = "aggregate functions are not allowed in index expressions";
         let table_index = binder.generate_table_index();
         if table.generated.is_empty() {

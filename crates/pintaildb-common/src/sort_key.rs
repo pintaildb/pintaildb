@@ -691,13 +691,31 @@ fn encode_double(x: f64) -> u64 {
 
 /// Builds one sort key per row from several ORDER BY columns (`CreateSortKeyHelpers::CreateSortKey`).
 pub fn create_sort_keys(columns: &[(&Vector, OrderModifiers)], count: usize) -> Result<Vec<Vec<u8>>> {
-    sort_keys_of(columns, count, false)
+    let prepared = key_columns(columns, count, false)?;
+    Ok((0..count)
+        .map(|r| {
+            let mut key = Vec::new();
+            for (column, flip) in &prepared {
+                column.encode(r, *flip, &mut key);
+            }
+            key
+        })
+        .collect())
 }
 
-/// The keys of the `create_sort_key` function, which encodes values as they are: an INTERVAL by
-/// its fields, not normalized.
-pub fn create_raw_sort_keys(columns: &[(&Vector, OrderModifiers)], count: usize) -> Result<Vec<Vec<u8>>> {
-    sort_keys_of(columns, count, true)
+/// `columns` as they are encoded, and whether each is in descending order.
+fn key_columns(
+    columns: &[(&Vector, OrderModifiers)],
+    count: usize,
+    raw_interval: bool,
+) -> Result<Vec<(KeyColumn, bool)>> {
+    columns
+        .iter()
+        .map(|(v, m)| {
+            let column = KeyColumn::new_with(v, count, *m, raw_interval)?;
+            Ok((column, m.order == OrderType::Descending))
+        })
+        .collect()
 }
 
 /// The keys of [`create_sort_keys`], one after another in one buffer rather than each in its own; `keys[row]` is a row's.
@@ -718,23 +736,31 @@ impl SortKeys {
 
     /// Adds the keys of the first `count` rows of `columns`.
     pub fn append(&mut self, columns: &[(&Vector, OrderModifiers)], count: usize) -> Result<()> {
-        let prepared = columns
-            .iter()
-            .map(|(v, m)| {
-                Ok((
-                    KeyColumn::new_with(v, count, *m, false)?,
-                    m.order == OrderType::Descending,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        self.append_columns(&key_columns(columns, count, false)?, count);
+        Ok(())
+    }
+
+    /// The keys of the `create_sort_key` function, which encodes values as they are: an INTERVAL by its fields, not
+    /// normalized.
+    pub fn raw(columns: &[(&Vector, OrderModifiers)], count: usize) -> Result<Self> {
+        let mut keys = Self::default();
+        keys.append_columns(&key_columns(columns, count, true)?, count);
+        Ok(keys)
+    }
+
+    /// The bytes of all keys, one after another, and where each ends.
+    pub fn into_parts(self) -> (Vec<u8>, Vec<usize>) {
+        (self.bytes, self.ends)
+    }
+
+    fn append_columns(&mut self, columns: &[(KeyColumn, bool)], count: usize) {
         self.ends.reserve(count);
         for row in 0..count {
-            for (column, flip) in &prepared {
+            for (column, flip) in columns {
                 column.encode(row, *flip, &mut self.bytes);
             }
             self.ends.push(self.bytes.len());
         }
-        Ok(())
     }
 
     /// The keys of `parts`, one part after another. In a rayon pool, its threads copy them.
@@ -816,27 +842,6 @@ impl std::ops::Index<usize> for SortKeys {
         let start = if row == 0 { 0 } else { self.ends[row - 1] };
         &self.bytes[start..self.ends[row]]
     }
-}
-
-fn sort_keys_of(columns: &[(&Vector, OrderModifiers)], count: usize, raw_interval: bool) -> Result<Vec<Vec<u8>>> {
-    let prepared = columns
-        .iter()
-        .map(|(v, m)| {
-            Ok((
-                KeyColumn::new_with(v, count, *m, raw_interval)?,
-                m.order == OrderType::Descending,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok((0..count)
-        .map(|r| {
-            let mut key = Vec::new();
-            for (column, flip) in &prepared {
-                column.encode(r, *flip, &mut key);
-            }
-            key
-        })
-        .collect())
 }
 
 /// The rows of `columns` whose key of [`create_sort_keys`] sorts before `bound`, each key written into the same

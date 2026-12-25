@@ -217,6 +217,7 @@ impl Binder<'_> {
                 Some(Expr::from(ExprKind::Case {
                     checks: vec![(any, Expr::constant(Literal::integer(1)))],
                     else_expr: Box::new(Expr::constant(Literal::null())),
+                    simple: Default::default(),
                 }))
             }
             // `struct.*` of a NULL-extended relation counts the struct
@@ -431,7 +432,7 @@ impl Binder<'_> {
         }
         // `TableFunctionBinder`: no columns, but the client's variables and settings
         let mut binder = Binder::with_options(self.catalog, self.options.clone());
-        binder.session = self.session.clone();
+        self.share_lookup(&mut binder);
         binder.macro_arguments = self.macro_arguments.clone();
         binder.parameters = self.parameters.clone();
         // `BindInEnclosingScope`: a name no lambda has may be a select list alias of an enclosing query
