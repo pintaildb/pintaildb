@@ -186,6 +186,9 @@
 - Aggregates with ORDER BY inside, such as `list(x ORDER BY y)` and `string_agg(name, ', ' ORDER BY id)`, are 4 to 10 times as
   fast with GROUP BY over many groups, and 3 times without GROUP BY
   ([#104](https://github.com/pintaildb/pintaildb/pull/104)).
+- A large ORDER BY, or a window function over many rows, that goes to disk with many threads writes fewer rows twice: with
+  60 million rows, a `memory_limit` of 1 GB and 16 threads it takes about a tenth less time and writes 30 % less
+  ([#105](https://github.com/pintaildb/pintaildb/pull/105)).
 
 ## 0.2.2
 
