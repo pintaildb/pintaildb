@@ -85,7 +85,7 @@ pub fn has_subquery(expr: &Expr) -> bool {
     found
 }
 
-fn has_window(expr: &Expr) -> bool {
+pub fn has_window(expr: &Expr) -> bool {
     let mut found = false;
     visit_expr_mut(&mut expr.clone(), &mut |e| {
         found |= matches!(e.kind, ExprKind::Window(_))

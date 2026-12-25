@@ -1147,7 +1147,7 @@ enum ColumnMode {
 }
 
 /// The grouping side of `BaseSelectBinder` and `BoundSelectNode`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct AggregateBindState {
     group_index: usize,
     aggregate_index: usize,

@@ -38,7 +38,7 @@ use pintaildb_common::value::Value;
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_parser::ast::UpdateStatement;
 use pintaildb_parser::ast::{
-    CreateTableInfo, CteMap, DeleteStatement, Expr, ExprKind, InsertStatement, InsertValues, Literal, LiteralKind,
+    CreateTableInfo, CteMap, DeleteStatement, Expr, ExprKind, InsertStatement, InsertValues, LiteralKind,
     OnCreateConflict as AstConflict, OrderByNode, QualifiedName, QueryNode, QueryNodeKind, RecursiveCteNode,
     ResultModifier, SelectNode, SelectStatement, SetOpType, SetOperationNode, TableRef, TableRefKind,
     sql_quoted_identifier, values_list,
@@ -82,27 +82,28 @@ struct SelectBindState {
 }
 
 /// `GroupBinder::ReplaceSelectRef`: a group naming a select list entry (by alias or position)
-/// takes that entry's expression, and the entry becomes a reference to the group.
+/// takes that entry's expression, and the entry becomes a reference to the group. Gives the earlier group that
+/// already took the same entry, if any.
 fn replace_select_ref(
     group: &mut Expr,
     group_index: usize,
     select_list: &mut [Expr],
     state: &SelectBindState,
     aggregates: &mut AggregateBindState,
-    used_select_entries: &mut Vec<usize>,
-) -> Result<()> {
+    used_select_entries: &mut Vec<(usize, usize)>,
+) -> Result<Option<usize>> {
     let select_index = match &group.kind {
         ExprKind::ColumnRef(names) if names.len() == 1 || (names.len() == 2 && names[0] == "alias") => {
             let name = names.last().expect("checked above");
             let Some((alias, index)) = state.alias_map.iter().find(|(a, _)| a.eq_ignore_ascii_case(name)) else {
-                return Ok(());
+                return Ok(None);
             };
             aggregates.group_alias_map.push((alias.clone(), group_index));
             *index
         }
         ExprKind::Constant(literal) if literal.kind == LiteralKind::Integer => {
             let Ok(position) = literal.text.replace('_', "").parse::<i64>() else {
-                return Ok(());
+                return Ok(None);
             };
             (position - 1) as usize
         }
@@ -112,12 +113,10 @@ fn replace_select_ref(
                 "Parameter not supported in GROUP BY clause",
             ));
         }
-        _ => return Ok(()),
+        _ => return Ok(None),
     };
-    if used_select_entries.contains(&select_index) {
-        // grouping on the same entry twice: the second group has no effect
-        *group = Expr::from(ExprKind::Constant(Literal::integer(42)));
-        return Ok(());
+    if let Some((_, earlier)) = used_select_entries.iter().find(|(entry, _)| *entry == select_index) {
+        return Ok(Some(*earlier));
     }
     if select_index >= select_list.len() {
         return Err(binder_error(format!(
@@ -125,15 +124,58 @@ fn replace_select_ref(
             select_list.len()
         )));
     }
-    // the entry becomes a reference to the group, named after its position
-    let position = select_index.to_string();
+    // the entry becomes a reference to the group, named after its position. It is found by its place in the select
+    // list, never by that name, which an alias or a column can have too
     *group = std::mem::replace(
         &mut select_list[select_index],
-        ExprKind::ColumnRef(vec![position.clone()]).into(),
+        ExprKind::ColumnRef(vec![select_index.to_string()]).into(),
     );
-    aggregates.group_alias_map.push((position, group_index));
-    used_select_entries.push(select_index);
-    Ok(())
+    used_select_entries.push((select_index, group_index));
+    Ok(None)
+}
+
+/// `GroupBinder::FindDuplicateGroup`: the last earlier group with the same expression as the group at `index`.
+fn find_duplicate_group(
+    aggregates: &AggregateBindState,
+    used_select_entries: &[(usize, usize)],
+    index: usize,
+    key: &Expr,
+) -> Option<usize> {
+    let (_, earlier) = aggregates.group_map.iter().rev().find(|(group, _)| group == key)?;
+    // two select list entries are two columns of the result, also when they have the same expression
+    let has_entry = |group: usize| used_select_entries.iter().any(|(_, g)| *g == group);
+    (!has_entry(index) || !has_entry(*earlier)).then_some(*earlier)
+}
+
+/// `GroupBinder::FoldDuplicateGroup`: what referred to the group at `index`, which goes, refers to `earlier`.
+fn fold_duplicate_group(
+    groups: &mut pintaildb_parser::ast::GroupByNode,
+    aggregates: &mut AggregateBindState,
+    used_select_entries: &mut [(usize, usize)],
+    index: usize,
+    earlier: usize,
+) {
+    groups.group_expressions.remove(index);
+    for set in &mut groups.grouping_sets {
+        *set = set
+            .iter()
+            .map(|&group| match group.cmp(&index) {
+                std::cmp::Ordering::Less => group,
+                std::cmp::Ordering::Equal => earlier,
+                std::cmp::Ordering::Greater => group - 1,
+            })
+            .collect();
+    }
+    for (_, group) in &mut aggregates.group_alias_map {
+        if *group == index {
+            *group = earlier;
+        }
+    }
+    for (_, group) in used_select_entries {
+        if *group == index {
+            *group = earlier;
+        }
+    }
 }
 
 /// `Binder::BuildUnionByNameInfo`: the names and types of the result, and for each child the
@@ -1614,11 +1656,13 @@ impl Binder<'_> {
             collated_groups: Vec::new(),
             grouping_set_count: node.groups.grouping_sets.len(),
         };
-        let mut group_expressions = node.groups.group_expressions.clone();
+        let mut group_node = node.groups.clone();
         let mut used_select_entries = Vec::new();
-        for (i, group) in group_expressions.iter_mut().enumerate() {
+        let mut i = 0;
+        while i < group_node.group_expressions.len() {
+            let group = &mut group_node.group_expressions[i];
             self.qualify_column_names(group);
-            replace_select_ref(
+            let earlier = replace_select_ref(
                 group,
                 i,
                 &mut select_list,
@@ -1626,8 +1670,20 @@ impl Binder<'_> {
                 &mut aggregates,
                 &mut used_select_entries,
             )?;
-            aggregates.group_map.push((without_aliases(group), i));
+            let key = without_aliases(group);
+            if let Some(earlier) = earlier.or_else(|| find_duplicate_group(&aggregates, &used_select_entries, i, &key))
+            {
+                // the same select list entry again (GROUP BY 1, k), or the same expression (GROUP BY 1, a % 2)
+                fold_duplicate_group(&mut group_node, &mut aggregates, &mut used_select_entries, i, earlier);
+                continue;
+            }
+            aggregates.group_map.push((key, i));
+            i += 1;
         }
+        let pintaildb_parser::ast::GroupByNode {
+            group_expressions,
+            grouping_sets,
+        } = group_node;
         // PrepareModifiers: ORDER BY and DISTINCT targets refer to select list entries,
         // appending the ones that are not there yet
         let mut prepared = Vec::new();
@@ -1742,7 +1798,10 @@ impl Binder<'_> {
                     .push((alias.clone(), state.original_expressions[*j].clone()));
             }
             self.later_select_aliases = Some((all_aliases.clone(), before));
-            let bound = self.bind_expression(expr);
+            let bound = match used_select_entries.iter().find(|(entry, _)| *entry == i) {
+                Some((_, group)) => Ok(self.bind_group(*group, expression_name(expr))),
+                None => self.bind_expression(expr),
+            };
             self.later_select_aliases = None;
             if bound.is_err() {
                 self.alias_fallback.clear();
@@ -1907,7 +1966,7 @@ impl Binder<'_> {
                 "at least one window function must appear in the SELECT column or QUALIFY clause",
             ));
         }
-        if has_groups || has_aggregates || having.is_some() {
+        if has_groups || has_aggregates || having.is_some() || grouping_sets.len() > 1 {
             plan = LogicalOperator::new(
                 LogicalOperatorKind::Aggregate {
                     group_index,
@@ -1915,7 +1974,7 @@ impl Binder<'_> {
                     groupings_index,
                     groups: aggregates.groups,
                     aggregates: aggregates.aggregates,
-                    grouping_sets: node.groups.grouping_sets.clone(),
+                    grouping_sets,
                     grouping_functions: aggregates.grouping_functions,
                     perfect_hash: None,
                     domain_cap: None,
@@ -1923,7 +1982,7 @@ impl Binder<'_> {
                 vec![plan],
             );
         } else if has_grouping_sets {
-            // edge case: `SELECT 1 FROM t GROUP BY ()` has one group, and nothing to compute
+            // a single empty grouping set without aggregates gives one row: `SELECT 1 FROM t GROUP BY ()`
             plan = LogicalOperator::new(
                 LogicalOperatorKind::DummyScan {
                     table_index: group_index,
