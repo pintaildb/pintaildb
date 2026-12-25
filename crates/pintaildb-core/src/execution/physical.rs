@@ -9844,27 +9844,29 @@ impl PhysicalAggregate {
         )?;
         let mut pieces: Vec<Vec<PartData>> = (0..AGGREGATE_PARTITIONS).map(|_| Vec::new()).collect();
         let mut pieces_bytes = vec![0usize; AGGREGATE_PARTITIONS];
-        for local in &mut locals {
-            for (merge_partition, parts) in local.parts.iter_mut().enumerate().filter(|(p, _)| waits(*p)) {
+        // each thread's pieces, then those of its runs: of rows with equal keys, `arg_min` and `arg_max` keep the first
+        let mut of_runs = of_runs.into_iter().peekable();
+        for (index, local) in locals.iter_mut().enumerate() {
+            let local = &mut local.parts;
+            for (merge_partition, parts) in local.iter_mut().enumerate().filter(|(p, _)| waits(*p)) {
                 let partition = merge_partition % AGGREGATE_PARTITIONS;
                 for mut piece in std::mem::take(parts) {
                     pieces_bytes[partition] += piece.wait(unlisted);
                     pieces[partition].push(piece);
                 }
             }
-        }
-        for (index, parts, bytes) in of_runs {
-            for (total, bytes) in pieces_bytes.iter_mut().zip(bytes) {
-                *total += bytes;
-            }
-            let local = &mut locals[index].parts;
-            if local.is_empty() {
-                *local = (0..parts.len()).map(|_| Vec::new()).collect();
-            }
-            for (merge_partition, parts) in parts.into_iter().enumerate() {
-                match waits(merge_partition) {
-                    true => pieces[merge_partition % AGGREGATE_PARTITIONS].extend(parts),
-                    false => local[merge_partition].extend(parts),
+            while let Some((_, parts, bytes)) = of_runs.next_if(|(of, ..)| *of == index) {
+                for (total, bytes) in pieces_bytes.iter_mut().zip(bytes) {
+                    *total += bytes;
+                }
+                if local.is_empty() {
+                    *local = (0..parts.len()).map(|_| Vec::new()).collect();
+                }
+                for (merge_partition, parts) in parts.into_iter().enumerate() {
+                    match waits(merge_partition) {
+                        true => pieces[merge_partition % AGGREGATE_PARTITIONS].extend(parts),
+                        false => local[merge_partition].extend(parts),
+                    }
                 }
             }
         }
