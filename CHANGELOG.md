@@ -80,7 +80,8 @@
 ### Fixes
 
 - A `MERGE` that deletes rows and updates others, of a table without keys, no longer loses the updates when the file is opened
-  again. In all versions so far a filter could also miss the updated rows, and every checkpoint after it failed.
+  again. In all versions so far a filter could also miss the updated rows, and every checkpoint after it failed
+  ([#163](https://github.com/pintaildb/pintaildb/pull/163)).
 - **Saving a view or macro with `UNION`, `EXCEPT` or `INTERSECT` could leave a database file that no longer opened,** in files of
   the storage versions v1.0.0, v1.2.0 and v1.4.0, also in those made by DuckDB. Files damaged this way open again; the view or macro
   is still listed, but its text is lost: create it again, or drop it. If DuckDB made the file, look for the text in a copy
