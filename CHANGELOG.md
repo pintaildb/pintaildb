@@ -20,6 +20,11 @@
 - **A database file with several schemas could fail to open again, in 0.2.3 and earlier,** with an error such as "Sequence with
   name s does not exist!", if a table uses a sequence, macro or type of another schema in a default, a check, a generated
   column or an index. The data is all there: this version opens such files, and you don't need to repair anything.
+- **Filters that use a function of a LIST or MAP column could miss rows, in 0.2.3 and earlier,** without an error, for example
+  `WHERE len(l) = 3`. It happens in tables of more than 122,880 rows if some rows have no list (NULL), and in Parquet files of any
+  size, also without such rows. `DELETE` and `UPDATE` with such a filter left rows out. A `DELETE` can simply be run again after
+  the update; check the rows that an `UPDATE` should have changed. Until you can update: write the filter as
+  `len(coalesce(l, NULL)) = 3`.
 - A statement whose names now mean two databases, where it wrote only one by mistake, can be an error: for example
   `SELECT nextval('s'), nextval('second.s')` with a sequence `s` in both, as one transaction can't write two databases.
 
@@ -55,6 +60,11 @@
   ([#112](https://github.com/pintaildb/pintaildb/pull/112)).
 - `SHOW ALL TABLES` no longer fails if a view can't be used, for example because its table was dropped
   ([#112](https://github.com/pintaildb/pintaildb/pull/112)).
+- Filters by a function of a LIST or MAP column with NULLs, such as `len(l) = 3` or `list_sum(l) > 0`, find all their rows. They
+  could find none, also in Parquet files without NULLs, and DELETE and UPDATE with such a filter left rows out
+  ([#127](https://github.com/pintaildb/pintaildb/pull/127)).
+- `list_contains` and other searches in filters on a list column of a Parquet file find their rows where the lists have many NULL
+  elements ([#127](https://github.com/pintaildb/pintaildb/pull/127)).
 
 ## 0.2.3
 

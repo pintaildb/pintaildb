@@ -7226,13 +7226,14 @@ fn group_zone_of(
     use parquet::basic::Type as Physical;
     let descriptor = metadata.file_metadata().schema_descr().column(leaf);
     let statistics = group.column(leaf).statistics()?;
-    let rows = group.num_rows() as u64;
+    // of a leaf in a list, its values rather than the rows: some NULLs in each list can be more than the rows
+    let values = group.column(leaf).num_values() as u64;
     let nulls = statistics.null_count_opt()?;
     let mut zone = crate::catalog::ColumnZone {
         has_null: nulls > 0,
         ..crate::catalog::ColumnZone::default()
     };
-    if nulls >= rows {
+    if nulls >= values {
         return Some(zone);
     }
     // INT96 bounds compare bytes
