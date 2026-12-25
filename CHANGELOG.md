@@ -181,7 +181,7 @@
   ([#99](https://github.com/pintaildb/pintaildb/pull/99)).
 - A large ORDER BY, or a window function over many rows, that goes to disk with many threads writes fewer rows twice: with
   60 million rows, a `memory_limit` of 1 GB and 16 threads it takes about a tenth less time and writes 30 % less
-  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+  ([#105](https://github.com/pintaildb/pintaildb/pull/105)).
 
 ## 0.2.2
 
