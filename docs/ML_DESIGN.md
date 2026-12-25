@@ -1,7 +1,8 @@
-# Machine learning in SQL: design draft
+# Machine learning in SQL: design
 
-Status, 2026-12-25: agreed. The steps of §8 are written, not merged. It covers the first set of functions: metrics, data preparation,
-and linear and ridge regression with prediction. §10 says what comes after.
+Status, 2026-12-25: agreed. Each step of §8 is a pull request of its own. This covers the first functions: metrics, data preparation, linear
+and ridge regression with prediction, naive Bayes, principal components, logistic
+regression, and k-means. §10 says what comes after.
 
 ## 1. Goal
 
@@ -131,7 +132,8 @@ breaking change for the changelog, and a test fails. A fraction that isn't betwe
 | `naive_bayes_proba(model, x)` | scalar | `MAP(label, DOUBLE)`: the probability of each class |
 
 This is Gaussian naive Bayes: in each class, each input is taken to follow a normal distribution of its own, independent of the
-others. The label is `VARCHAR`, `BIGINT` or `BOOLEAN`, an overload each; smaller integers and enums are cast. The model:
+others. The label is `VARCHAR`, `BIGINT` or `BOOLEAN`, an overload each; smaller integers and enums are cast, and the
+other types need a cast in the query. The model:
 
 ```sql
 STRUCT(classes T[], n BIGINT[], mean DOUBLE[][], var DOUBLE[][])
@@ -331,8 +333,8 @@ call, so the factors are cut into halves whose products are exact (Dekker): the 
 `update` gets a chunk and the group of each row. It checks the lengths, turns the lists into columns of a block, multiplies pairs
 of columns into a buffer, and calls `add_all`. With many small groups the runs are short, so there it adds a row at a time.
 
-A row costs about `p²/2` products, each added twice. **How fast that is has not been measured.** Step 2 of §8 measures it first,
-and compares keeping `e` with leaving it out.
+A row costs about `p²/2` products, each added twice. On x86_64 it takes 8 ns with 1
+input, 154 ns with 10 and 11.5 µs with 100. Leaving `e` out would make it about three times as fast (§9, 4).
 
 ### 4.5 Memory
 
@@ -422,8 +424,8 @@ A saved model is a plain STRUCT, so a file with models opens without the feature
 
 ## 7. Testing
 
-- **Right**: results for small data sets against values from scikit-learn, written into the tests; random data against a fit
-  with exact fractions.
+- **Right**: the certified results of the Longley data of NIST for regression, values from scikit-learn for the others, all written into
+  the tests, and small cases worked out by hand.
 - **Precision**: the table of §4.2 as a test, with the timestamp case below 1e-9.
 - **The same**: equal bits with 1, 2 and 8 threads, rows shuffled, and spilling forced; on x86_64 and ARM.
 - **Edges**: no rows, one row, fewer rows than inputs, constant and repeated columns, NULLs, NaN, lists of different lengths.

@@ -2489,7 +2489,7 @@ impl Binder<'_> {
         }
         let mut binder = Binder::new(self.catalog);
         binder.options = self.options.clone();
-        binder.session = self.session.clone();
+        self.share_lookup(&mut binder);
         binder.parameters = self.parameters.clone();
         binder.aggregate_error = "aggregate functions are not allowed in ORDER_BY";
         let table_index = binder.generate_table_index();

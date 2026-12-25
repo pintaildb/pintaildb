@@ -320,8 +320,12 @@ pub(crate) fn parse_utc_offset(buf: &[u8], pos: &mut usize, strict: bool) -> Opt
         cur += 1;
     }
     if cur + minlen > len || !at(cur).is_ascii_digit() {
+        // a trailing colon makes it no offset, and leaves the position where it was
+        if colons {
+            return None;
+        }
         *pos = cur;
-        return (!colons).then_some((hh, 0, 0));
+        return Some((hh, 0, 0));
     }
     let mut mm = i32::from(at(cur) - b'0');
     cur += 1;
@@ -338,7 +342,6 @@ pub(crate) fn parse_utc_offset(buf: &[u8], pos: &mut usize, strict: bool) -> Opt
     }
     cur += 1;
     if cur + minlen > len || !at(cur).is_ascii_digit() {
-        *pos = cur;
         return None;
     }
     let mut ss = i32::from(at(cur) - b'0');

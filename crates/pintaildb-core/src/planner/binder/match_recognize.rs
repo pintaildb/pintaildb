@@ -913,7 +913,7 @@ fn for_each_child(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
             f(lower);
             f(upper);
         }
-        ExprKind::Case { checks, else_expr } => {
+        ExprKind::Case { checks, else_expr, .. } => {
             for (when, then) in checks {
                 f(when);
                 f(then);

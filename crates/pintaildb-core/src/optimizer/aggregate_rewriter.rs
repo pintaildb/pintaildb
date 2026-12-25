@@ -542,7 +542,7 @@ pub(super) fn bind_scalar(name: &str, children: Vec<BoundExpr>) -> Option<BoundE
     bind_scalar_function(set, children, operator, &try_evaluate_scalar).ok()
 }
 
-pub(super) fn equals(a: &BoundExpr, b: &BoundExpr) -> bool {
+pub(crate) fn equals(a: &BoundExpr, b: &BoundExpr) -> bool {
     let unnamed = |expression: &BoundExpr| {
         let mut expression = expression.clone();
         expression.walk_mut(&mut |e| e.alias.clear());

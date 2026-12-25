@@ -126,6 +126,11 @@ fn the_model_is_that_of_scikit_learn() {
     near(&first[0], &COMPONENTS[..8]);
     near(&first[1], &RATIO[..2]);
     near(&first[2], &TRANSFORMED[..2]);
+    // how many may come from a table
+    for ty in ["TINYINT", "INTEGER", "BIGINT", "UINTEGER"] {
+        let sql = format!("SELECT m.components FROM (SELECT pca([a, b, c, e], k) AS m FROM d, (SELECT 2::{ty} AS k))");
+        assert_eq!(one(&mut con, &sql), first[0], "{ty}");
+    }
 }
 
 /// Along the components the rows vary as the model says, around 0, and each on its own.
@@ -188,6 +193,9 @@ fn nulls_constants_and_few_rows() {
     let sql = "SELECT pca_transform(m, NULL), pca_transform(m, [1, 2, NULL, 4]), \
                pca_transform(CASE WHEN m IS NULL THEN m END, [1, 2, 3, 4]) FROM models";
     assert_eq!(row(&mut con, sql), ["NULL"; 3]);
+    let sql = "SELECT list_bool_or(list_transform(list_concat(pca_transform(m, [1, 'nan'::DOUBLE, 3, 4]), \
+               pca_transform(m, ['inf'::DOUBLE, 2, 3, 4])), lambda v: isfinite(v))) FROM models";
+    assert_eq!(one(&mut con, sql), "false");
     // one row, or the same ones: no variance, and still two directions
     for from in ["range(1)", "range(9)"] {
         let sql = format!(
@@ -245,6 +253,10 @@ fn errors_say_what_is_wrong() {
         ),
         ("SELECT pca([a, b], 0) FROM d", "at least 1, got 0"),
         ("SELECT pca([a, b], 3) FROM d", "2 inputs have no 3 components"),
+        (
+            "SELECT pca([a, b], 5000000000) FROM d",
+            "2 inputs have no 5000000000 components",
+        ),
         (
             "SELECT pca([a, b], 1 + (n % 2)::INTEGER) FROM d",
             "the same for all rows",

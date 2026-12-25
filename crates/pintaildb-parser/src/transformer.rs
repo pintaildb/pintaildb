@@ -181,6 +181,7 @@ const CHAIN_RULES: &[&str] = &[
     "CollateExpression",
     "AtTimeZoneExpression",
     "PrefixExpression",
+    "PrefixedCustomExpression",
 ];
 
 /// `CountChainLinks`: the repetitions in a rule's sequence.
@@ -624,8 +625,13 @@ impl<'g> Transformer<'g> {
                 }
                 Ok(expr)
             }
-            "PrefixExpression" => {
-                let mut expr = self.expr(self.req(node, "BaseExpression")?)?;
+            "PrefixExpression" | "PrefixedCustomExpression" => {
+                let operand = if name == "PrefixExpression" {
+                    "BaseExpression"
+                } else {
+                    "CustomPrefixExpression"
+                };
+                let mut expr = self.expr(self.req(node, operand)?)?;
                 let prefixes: Vec<String> = self
                     .subs(node, "PrefixOperator")
                     .into_iter()
@@ -644,7 +650,7 @@ impl<'g> Transformer<'g> {
                 Ok(expr)
             }
             "CustomPrefixExpression" => {
-                let op = Self::text(self.req(node, "OperatorLiteral")?);
+                let op = Self::text(self.alt(self.req(node, "CustomPrefixOperator")?)?);
                 let expr = self.expr(self.req(node, "TildeExpression")?)?;
                 operator_function(&op, vec![expr])
             }
@@ -1048,8 +1054,13 @@ impl<'g> Transformer<'g> {
         match self.name(node) {
             "InExpressionList" => {
                 let mut children = self.exprs(node, "Expression")?;
+                // only `(SELECT ...)`: a predicate, as in `x IN (y IN (SELECT ...))`, is an element of the list
                 if children.len() == 1
-                    && let ExprKind::Subquery { .. } = &children[0].kind
+                    && let ExprKind::Subquery {
+                        subquery_type: SubqueryType::Scalar,
+                        child: None,
+                        ..
+                    } = &children[0].kind
                 {
                     let ExprKind::Subquery { subquery: s, .. } = children.pop().unwrap().kind else {
                         unreachable!()
@@ -1448,7 +1459,11 @@ impl<'g> Transformer<'g> {
             };
             checks.push((when, self.expr(self.req(when_then, "Expression")?)?));
         }
-        Ok(case(checks, self.opt_expr(node, "CaseElse")?))
+        let mut result = case(checks, self.opt_expr(node, "CaseElse")?);
+        if let ExprKind::Case { simple, .. } = &mut result.kind {
+            simple.0 = true;
+        }
+        Ok(result)
     }
 
     fn exclude_name(&self, node: &ParseNode) -> Result<QualifiedColumnName> {
@@ -2202,6 +2217,16 @@ impl<'g> Transformer<'g> {
     fn select_body(&mut self, node: &ParseNode, cte_map: CteMap) -> Result<SelectStatement> {
         let mut statement = self.set_op_chain(self.req(node, "SelectSetOpChain")?)?;
         if !cte_map.0.is_empty() {
+            if !statement.node.cte_map.0.is_empty() {
+                // a query in parentheses with a WITH clause of its own is a scope inside this one:
+                // SELECT * FROM (query)
+                let select = SelectNode {
+                    select_list: vec![Expr::star()],
+                    from_table: TableRefKind::Subquery(Box::new(statement)).into(),
+                    ..SelectNode::default()
+                };
+                statement = SelectStatement { node: select.into() };
+            }
             statement.node.cte_map = cte_map;
         }
         if let Some(modifiers) = self.sub(node, "ResultModifiers") {
@@ -3075,6 +3100,7 @@ fn case(checks: Vec<(Expr, Expr)>, else_expr: Option<Expr>) -> Expr {
     ExprKind::Case {
         checks,
         else_expr: Box::new(else_expr.unwrap_or_else(|| Expr::constant(Literal::null()))),
+        simple: Default::default(),
     }
     .into()
 }
@@ -3603,7 +3629,7 @@ pub fn visit_expr_mut(expr: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
             visit(lower);
             visit(upper);
         }
-        ExprKind::Case { checks, else_expr } => {
+        ExprKind::Case { checks, else_expr, .. } => {
             for (w, t) in checks {
                 visit(w);
                 visit(t);

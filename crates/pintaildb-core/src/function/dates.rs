@@ -3107,8 +3107,9 @@ pub fn date_functions() -> Vec<ScalarFunctionSet> {
             })
             .map(|input| (vec![input.clone()], ty.clone(), *callback))
             .collect();
+        // of its own, as a cast to TIMESTAMP rounds the last nanoseconds of a day into the next
+        overloads.push((vec![L::new(LogicalTypeId::TimestampNs)], ty.clone(), *callback));
         if time_parts.contains(name) {
-            overloads.push((vec![L::new(LogicalTypeId::TimestampNs)], ty.clone(), *callback));
             overloads.push((vec![L::new(LogicalTypeId::TimeNs)], ty.clone(), *callback));
         }
         // PG also defines timezone(INTERVAL, TIME_TZ) => TIME_TZ

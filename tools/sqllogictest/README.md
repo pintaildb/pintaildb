@@ -94,6 +94,11 @@ makes more files pass, regenerate the list with `--passing-out` (the command is 
 `known_passing.txt`). A file whose result depends on the speed of the network is left out of the list: name it in
 `NETWORK_DEPENDENT` in `src/report.rs`. It still runs and is counted.
 
+**Two listed files download from a public server** (`FILES` in `src/downloads.rs`), which can refuse requests for a
+while. If one of them runs out of time with `--isolate`, its error shows the last HTTP requests with their status and
+the wait the server asked for, and it is tried once more at the end of the run, after `--retry-pause` seconds (60 by
+default). The output says so: `RETRY <file>: timed out after 60s, tried again: passed`. No other file is tried again.
+
 **Some slow files are checked in a step of their own.** A run leaves out `.test_slow` files unless they are named or
 `--slow` is given. [`known_passing_slow.txt`](known_passing_slow.txt) lists those in which several connections work at
 once, also while a checkpoint runs or fails; CI and `tools/ci_local.sh` run them by name, and every one must pass. The
@@ -124,6 +129,7 @@ Every source and test file.
 | `src/compare.rs` | `convert_result`, `sort_values`, `hash_values`, `values_equal`: renders, sorts and hashes results before comparing them |
 | `src/diff.rs` | `DiffEngine`, `DiffOptions`: runs every statement on two engines (for example with the optimizer off) and records where results differ |
 | `src/report.rs` | `totals`, `status_markdown`, `passing_list`, `regressions`: the summary, the per-directory status table and the known-passing check |
+| `src/downloads.rs` | `is_tried_again`, `last_requests`: the files that download from a public server, and their HTTP requests in short |
 | `src/baseline_names.rs` | `translate_sql`, `translate_result`: renames function and product names in a test's SQL, expected errors and expected results to PintailDB's, as `names.tsv` lists them |
 | `src/reference_ffi.rs` | the C++ baseline's C API names the `reference` engine calls in `libduckdb-sys`, under the `pintaildb_*` names `engine.rs` uses |
 | `tests/mock_engine.rs` | drives the runner end to end with a scripted engine |

@@ -21,9 +21,9 @@ pub(crate) fn register(functions: &UserFunctions) -> Result<()> {
         Arc::new(R2),
     );
     functions.register_aggregate(user_aggregate_set("r2_score", vec![r2]))?;
-    // labels are often saved as 0 and 1
-    let roc_auc = [LogicalType::BOOLEAN, LogicalType::BIGINT].map(|label| {
-        let numbers = label == LogicalType::BIGINT;
+    // labels are often saved as 0 and 1: numbers of all types become DOUBLEs without a cast in the query, and none but 0 gets 0
+    let roc_auc = [LogicalType::BOOLEAN, LogicalType::DOUBLE].map(|label| {
+        let numbers = label == LogicalType::DOUBLE;
         user_aggregate_function(
             "roc_auc",
             vec![label, LogicalType::DOUBLE],
@@ -156,7 +156,7 @@ impl AggregateUdf for RocAuc {
             for taken in group {
                 let at = labels.sel.get(taken.row);
                 let label = if self.numbers {
-                    labels.data::<i64>()[at] != 0
+                    labels.data::<f64>()[at] != 0.0
                 } else {
                     labels.data::<bool>()[at]
                 };

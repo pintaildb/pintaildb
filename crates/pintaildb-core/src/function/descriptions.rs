@@ -7375,7 +7375,7 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         &[FunctionDescription {
             parameter_names: &["string"],
             parameter_types: &["ANY"],
-            description: "Returns `string` with every letter changed to its upper-case form. Some characters expand, e.g. `ß` becomes `SS`.",
+            description: "Returns `string` with every letter changed to its upper-case form. Each character gives one character, e.g. `ß` becomes `ẞ`.",
             examples: &["ucase('Grüße, world')"],
             categories: &["string"],
         }],
@@ -7458,7 +7458,7 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         &[FunctionDescription {
             parameter_names: &["string"],
             parameter_types: &["ANY"],
-            description: "Returns `string` with every letter changed to its upper-case form. Some characters expand, e.g. `ß` becomes `SS`.",
+            description: "Returns `string` with every letter changed to its upper-case form. Each character gives one character, e.g. `ß` becomes `ẞ`.",
             examples: &["upper('Grüße, world')"],
             categories: &["string"],
         }],
