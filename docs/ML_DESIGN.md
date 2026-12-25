@@ -153,6 +153,8 @@ STRUCT(classes T[], n BIGINT[], mean DOUBLE[][], var DOUBLE[][])
   would be infinite, for a value extremely far from a class, is the lowest DOUBLE.
 - **Rows** follow §3.1: a NULL in the label or in `x` leaves the row out of the fit, and `x` with a NULL gives NULL. NaN and infinity are
   errors, also when predicting, as a class has no way to say "not a number".
+- **Memory:** 96 bytes per input and class, for each group and each thread that sees it. A state grows when its group gets a new class, and
+  only rows of new groups can go to disk, so many groups need room for all their classes.
 - **1000 classes at most**, as more is almost always an ID given as the label by mistake.
 - Between classes that are equally likely, the first wins.
 
