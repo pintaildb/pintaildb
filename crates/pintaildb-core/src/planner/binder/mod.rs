@@ -51,6 +51,7 @@ mod pivot;
 pub use pivot::has_subquery;
 pub mod read_pintaildb;
 mod search_path;
+pub use search_path::ambiguous_reference;
 mod show;
 pub use show::{extension_suggestions, human_readable_bytes};
 mod star;
@@ -831,6 +832,8 @@ pub struct SessionValues {
     pub search_path: Vec<String>,
     /// the search path that was set, as (database, schema)
     pub search_databases: Vec<(String, String)>,
+    /// whether the statement is the body of a trigger, whose names are those of the trigger's database
+    pub trigger_body: bool,
     /// `CatalogSearchPath::GetSetPaths` as (catalog, schema), the catalog empty where it is not given
     pub search_entries: Vec<(String, String)>,
     /// `current_query()`

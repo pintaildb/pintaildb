@@ -19,6 +19,15 @@ pub(super) struct PathEntry<T> {
     pub other: Option<(Arc<Catalog>, String)>,
 }
 
+/// `Binder::BindSchemaOrCatalog`: `name` is a database and a schema of `database`, so `name.x` can mean either.
+pub fn ambiguous_reference(database: &str, name: &str) -> Error {
+    super::binder_error(format!(
+        "Ambiguous reference to catalog or schema \"{name}\" - use a fully qualified path like '{}.{}'",
+        pintaildb_parser::ast::sql_identifier(database),
+        pintaildb_parser::ast::sql_identifier(name),
+    ))
+}
+
 impl Binder<'_> {
     /// The name of the database this binder binds in, which its catalog does not know.
     pub(super) fn database(&self) -> Option<&str> {
@@ -39,6 +48,45 @@ impl Binder<'_> {
         binder.search_schema = self.search_schema.clone();
         binder.view_database = self.view_database.clone();
         binder.macro_database = self.macro_database.clone();
+    }
+
+    /// `Binder::BindSchemaOrCatalog`: the only part `name` is qualified by must not be both a database and a schema of
+    /// the database that is searched for it.
+    pub(super) fn check_ambiguous(&self, name: &QualifiedName) -> Result<()> {
+        let ([first], Some(session)) = (name.qualification.as_slice(), &self.session) else {
+            return Ok(());
+        };
+        if first.is_empty() || first.eq_ignore_ascii_case(DEFAULT_SCHEMA) || first.eq_ignore_ascii_case(TEMP_SCHEMA) {
+            return Ok(());
+        }
+        let is_own = |database: &str| self.database().is_some_and(|own| own.eq_ignore_ascii_case(database));
+        if !is_own(first) && (session.attached_catalog)(first).is_none() {
+            return Ok(());
+        }
+        let mut searched: Vec<&str> = Vec::new();
+        if self.search_schema.is_some() {
+            searched.extend(self.database());
+        } else {
+            let on_path = Self::session_path(session).into_iter();
+            searched.extend(
+                on_path
+                    .filter(|(_, schema)| schema.eq_ignore_ascii_case(first))
+                    .map(|(name, _)| name),
+            );
+            if searched.is_empty() {
+                searched.push(&session.default_database);
+            }
+        }
+        for database in searched {
+            let has_schema = match is_own(database) {
+                true => self.catalog.get_schema(first).is_some(),
+                false => (session.attached_catalog)(database).is_some_and(|other| other.get_schema(first).is_some()),
+            };
+            if has_schema {
+                return Err(ambiguous_reference(database, first));
+            }
+        }
+        Ok(())
     }
 
     /// The database that the body of the macro called `name` looks in last: the one the call names, unless it is the
@@ -99,6 +147,19 @@ impl Binder<'_> {
                 other: None,
             })
         };
+        // the body of a trigger does not take what the connection that fires it has for what is in its database (the C++
+        // baseline does, where a temporary table comes first)
+        if let Some(session) = self.session.as_ref().filter(|session| session.trigger_body)
+            && self.search_schema.is_none()
+            && let Some(database) = self.database()
+        {
+            let path = Self::session_path(session).into_iter();
+            let on_path = path.filter(|(on_path, _)| on_path.eq_ignore_ascii_case(database));
+            let mut schemas = on_path.map(|(_, schema)| schema).chain([DEFAULT_SCHEMA]);
+            if let Some(found) = schemas.find_map(own) {
+                return Some(found);
+            }
+        }
         if let Some(found) = own(TEMP_SCHEMA).or_else(|| own(self.search_schema.as_deref()?)) {
             return Some(found);
         }
@@ -157,7 +218,7 @@ impl Binder<'_> {
     /// `Catalog::GetCatalogEntries` of a name qualified by a schema: the database on the search path whose schema it
     /// is, or else the default one, with its catalog unless it is this binder's. `None` where the names are not the
     /// statement's own, or no database it can mean has the schema.
-    pub(super) fn database_of_schema(&self, schema: &str) -> Option<(Option<Arc<Catalog>>, String)> {
+    pub(super) fn database_of_schema(&self, schema: &str, is_database: bool) -> Option<(Option<Arc<Catalog>>, String)> {
         let session = self.session.as_ref().filter(|_| self.search_schema.is_none())?;
         let is_own = |database: &str| self.database().is_some_and(|own| own.eq_ignore_ascii_case(database));
         let catalog_of = |database: &str| match is_own(database) {
@@ -177,7 +238,8 @@ impl Binder<'_> {
             }
         }
         // a schema that only the database the statement was sent to has: that it is not there is the default one's error
-        let only_here = self.is_routed() && self.catalog.get_schema(schema).is_some();
+        // (unless the name is that of a database too, which it then means)
+        let only_here = !is_database && self.is_routed() && self.catalog.get_schema(schema).is_some();
         only_here
             .then(|| (session.attached_catalog)(default))
             .flatten()
@@ -187,7 +249,10 @@ impl Binder<'_> {
     /// The table or view `name` on the search path. That there is none is an error of the default database, which
     /// suggests a name of the others with their database.
     pub(super) fn table_on_path(&self, name: &str) -> Result<PathEntry<TableOrView>> {
+        let in_trigger = self.session.as_ref().is_some_and(|session| session.trigger_body);
         self.find_on_path(|schema| schema.get_entry(name))
+            // a trigger that is not temporary reads no temporary table
+            .filter(|found| !in_trigger || found.schema != TEMP_SCHEMA)
             .ok_or_else(|| self.missing_on_path(name))
     }
 
@@ -196,6 +261,7 @@ impl Binder<'_> {
         if name.qualification.is_empty() {
             return Ok(self.table_on_path(&name.name).map(|found| found.entry));
         }
+        self.check_ambiguous(name)?;
         if let Some((catalog, schema, _)) = self.other_database_of(name) {
             return Ok(catalog.get_entry(Some(&schema), None, &name.name));
         }

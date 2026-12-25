@@ -333,13 +333,15 @@ impl Binder<'_> {
         let attached = (session.attached_catalog)(first);
         if name.qualification.len() == 1 || attached.is_none() {
             let schema = crate::catalog::schema_key(&name.qualification);
-            match self.database_of_schema(&schema) {
+            match self.database_of_schema(&schema, attached.is_some()) {
                 Some((Some(catalog), database)) => return Some((catalog, schema, database)),
                 Some((None, _)) => return None,
                 None => {}
             }
         }
-        if name.qualification.len() == 1 && self.catalog.get_schema(first).is_some() {
+        // (a statement sent here from another database does not mean a schema of this one)
+        let own_schemas_first = self.search_schema.is_some() || !self.is_routed();
+        if own_schemas_first && name.qualification.len() == 1 && self.catalog.get_schema(first).is_some() {
             return None;
         }
         let catalog = attached?;
@@ -3225,6 +3227,9 @@ impl Binder<'_> {
                 // `Catalog::GetEntry` of another attached database: a statement that writes one database
                 // reads the others by their names
                 let is_target = std::mem::take(&mut self.binding_write_target);
+                if foreign.is_none() && !is_target {
+                    self.check_ambiguous(name)?;
+                }
                 let other = match &foreign {
                     Some(_) => None,
                     None if is_target => None,

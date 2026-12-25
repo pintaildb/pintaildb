@@ -420,6 +420,7 @@ impl Binder<'_> {
 
     /// The user type of a schema or database that `name` is qualified by.
     fn type_in_schema(&self, name: &ast::QualifiedName) -> Result<Option<LogicalType>> {
+        self.check_ambiguous(name)?;
         if let Some((catalog, schema, _)) = self.other_database_of(name) {
             return catalog.get_type(Some(&schema), None, &name.name);
         }
@@ -3438,19 +3439,8 @@ impl Binder<'_> {
                 .is_some_and(|version| version < pintaildb_common::serializer::StorageVersion::V2_0_0)
         };
         let session = self.session.as_ref();
-        // `BindSchemaOrCatalog`: a lone qualifier that names both a schema here and another database is ambiguous
         let own_database = self.database().map(str::to_string);
-        if let (Some(session), Some(database), [first]) = (session, &own_database, name.qualification.as_slice())
-            && self.catalog.get_schema(first).is_some()
-            && !first.eq_ignore_ascii_case(database)
-            && (session.attached_catalog)(first).is_some_and(|other| !std::ptr::eq(Arc::as_ptr(&other), self.catalog))
-        {
-            return Err(binder_error(format!(
-                "Ambiguous reference to catalog or schema \"{first}\" - use a fully qualified path like '{}.{}'",
-                pintaildb_parser::ast::sql_identifier(database),
-                pintaildb_parser::ast::sql_identifier(first),
-            )));
-        }
+        self.check_ambiguous(name)?;
         if let Some((catalog, schema, database)) = self.other_database_of(name) {
             let sequence = catalog.get_sequence(Some(&schema), None, &name.name)?;
             return Ok((sequence, Some(database), prior_to_v2(&catalog)));

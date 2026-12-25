@@ -2,7 +2,7 @@
 //! search path, which that database is not on unless it was put there. Views find the entries of their own database.
 //! The expected results are those of DuckDB 2.0.1.
 
-use pintaildb::{Connection, Database};
+use pintaildb::{Connection, DataChunk, Database, LogicalType};
 
 fn text(connection: &mut Connection, sql: &str) -> String {
     let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -450,4 +450,405 @@ fn stored_expressions_find_the_entries_of_their_own_database() {
     );
     text(&mut c, "USE second");
     check(&mut c, &[("FROM gen ORDER BY a", rows)]);
+}
+
+/// An appender names the table by its database, maybe without a schema, as those of the C API and Python do.
+#[test]
+fn appenders_do_not_write_to_temporary_tables() {
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    for sql in [
+        "ATTACH ':memory:' AS second",
+        "CREATE TABLE memory.main.t(i INT DEFAULT 1)",
+        "CREATE TABLE second.t(i INT DEFAULT 2)",
+        "CREATE SCHEMA second.s",
+        "CREATE TABLE second.s.t(i INT DEFAULT 3)",
+        "CREATE TEMP TABLE t(i INT, temporary INT)",
+    ] {
+        text(&mut c, sql);
+    }
+    let append = |c: &mut Connection, catalog: Option<&str>, schema: Option<&str>| {
+        let columns = c.table_columns(catalog, schema, "t").unwrap();
+        assert_eq!(columns, [("i".to_string(), LogicalType::INTEGER)]);
+        let default = c
+            .table_column_defaults(catalog, schema, "t")
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let mut chunk = DataChunk::new(&[LogicalType::INTEGER]);
+        chunk.column_mut(0).set_value(0, &default).unwrap();
+        chunk.set_len(1);
+        c.append_chunks(catalog, schema, "t", columns, vec![chunk]).unwrap();
+    };
+    append(&mut c, Some("second"), None);
+    append(&mut c, Some("second"), Some("s"));
+    append(&mut c, Some("memory"), None);
+    append(&mut c, None, Some("main"));
+    check(
+        &mut c,
+        &[
+            ("FROM second.main.t", "2"),
+            ("FROM second.s.t", "3"),
+            ("FROM memory.main.t", "1\n1"),
+            ("SELECT count(*) FROM temp.t", "0"),
+        ],
+    );
+}
+
+/// Both ways round: what a transaction changed in the default database, read beside the attached one, and in that one.
+#[test]
+fn transactions_see_their_own_entries() {
+    let mut c = connection();
+    text(&mut c, "CREATE TABLE m AS SELECT 'memory' AS x");
+    for sql in [
+        "BEGIN",
+        "INSERT INTO m VALUES ('uncommitted')",
+        "CREATE TABLE fresh AS SELECT 'fresh' AS x",
+        "CREATE VIEW fresh_view AS SELECT * FROM fresh",
+        "CREATE MACRO fresh_macro() AS 'macro'",
+        "CREATE TYPE fresh_type AS ENUM ('q')",
+        "CREATE TEMP TABLE fresh_temp AS SELECT 'temp' AS x",
+    ] {
+        text(&mut c, sql);
+    }
+    check(
+        &mut c,
+        &[
+            (
+                "SELECT x, i FROM m, second.anchor ORDER BY x",
+                "memory|1\nuncommitted|1",
+            ),
+            (
+                "SELECT x, i, fresh_macro(), 'q'::fresh_type FROM fresh, second.anchor",
+                "fresh|1|macro|q",
+            ),
+            ("SELECT x, i FROM fresh_view, second.anchor", "fresh|1"),
+            ("SELECT x, i FROM fresh_temp, second.anchor", "temp|1"),
+        ],
+    );
+    text(&mut c, "ROLLBACK");
+    check(&mut c, &[("SELECT x FROM m, second.anchor", "memory")]);
+    for sql in [
+        "BEGIN",
+        "INSERT INTO second.t VALUES (20)",
+        "CREATE TABLE second.fresh AS SELECT 'second' AS x",
+        "CREATE VIEW second.fresh_view AS SELECT * FROM second.fresh",
+        "CREATE TEMP TABLE fresh_temp AS SELECT 'temp' AS x",
+        "INSERT INTO second.fresh SELECT x FROM fresh_temp",
+        "INSERT INTO second.fresh SELECT x FROM m",
+    ] {
+        text(&mut c, sql);
+    }
+    check(
+        &mut c,
+        &[
+            ("SELECT x, i FROM m, second.t ORDER BY i", "memory|2\nmemory|20"),
+            ("SELECT x FROM second.fresh_view ORDER BY x", "memory\nsecond\ntemp"),
+        ],
+    );
+    text(&mut c, "USE second");
+    check(
+        &mut c,
+        &[("SELECT count(*), min(n.x) FROM fresh, memory.m n", "3|memory")],
+    );
+    text(&mut c, "USE memory");
+    text(&mut c, "ROLLBACK");
+    check(&mut c, &[("SELECT x, i FROM m, second.t", "memory|2")]);
+    fails(&mut c, &[("FROM second.fresh", "does not exist")]);
+}
+
+/// The table a statement writes, wherever it names others, beside a temporary table of the same name.
+#[test]
+fn the_target_of_a_statement_that_names_other_tables() {
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    for sql in [
+        "ATTACH ':memory:' AS second",
+        "CREATE TABLE second.a AS SELECT 5 AS i, 'a' AS x",
+        "CREATE TABLE second.t AS SELECT 1 AS i, 'second' AS x",
+        "CREATE TEMP TABLE t AS SELECT 7 AS i, 'temp' AS x",
+        "CREATE TEMP TABLE a AS SELECT 8 AS i, 'temp a' AS x",
+    ] {
+        text(&mut c, sql);
+    }
+    let file = std::env::temp_dir().join(format!("pintail_lookup_{}.csv", std::process::id()));
+    let export = format!("COPY second.a TO '{}'", file.display());
+    let import = format!("COPY second.t FROM '{}'", file.display());
+    for (sql, rows) in [
+        (
+            "WITH c AS (SELECT * FROM second.a) INSERT INTO second.t SELECT * FROM c",
+            "1|second\n5|a",
+        ),
+        (
+            "INSERT INTO second.t WITH c AS (SELECT * FROM second.a) SELECT i + 1, x FROM c",
+            "1|second\n5|a\n6|a",
+        ),
+        (
+            "WITH c AS (SELECT * FROM second.a) UPDATE second.t SET x = 'upd' WHERE i IN (SELECT i FROM c)",
+            "1|second\n5|upd\n6|a",
+        ),
+        (
+            "UPDATE second.t SET x = a.x FROM second.a WHERE t.i = a.i",
+            "1|second\n5|a\n6|a",
+        ),
+        (
+            "WITH c AS (SELECT * FROM second.a) DELETE FROM second.t WHERE i IN (SELECT i FROM c)",
+            "1|second\n6|a",
+        ),
+        ("DELETE FROM second.t USING second.a WHERE t.i = a.i + 1", "1|second"),
+        (
+            "WITH c AS (SELECT * FROM second.a) MERGE INTO second.t USING (SELECT * FROM c UNION ALL SELECT * FROM a) s \
+             ON t.i = s.i WHEN NOT MATCHED THEN INSERT VALUES (s.i, s.x)",
+            "1|second\n5|a\n8|temp a",
+        ),
+        (
+            "MERGE INTO second.t USING (SELECT * FROM second.a) s ON t.i = s.i WHEN MATCHED THEN DELETE",
+            "1|second\n8|temp a",
+        ),
+        (
+            "CREATE OR REPLACE TABLE second.t AS WITH c AS (SELECT * FROM second.a) SELECT * FROM c",
+            "5|a",
+        ),
+        (&export, "5|a"),
+        (&import, "5|a\n5|a"),
+    ] {
+        text(&mut c, sql);
+        assert_eq!(text(&mut c, "SELECT * FROM second.main.t ORDER BY i"), rows, "{sql}");
+        assert_eq!(text(&mut c, "FROM temp.t"), "7|temp", "{sql}");
+    }
+    let _ = std::fs::remove_file(&file);
+    text(&mut c, "CREATE TEMP VIEW v AS SELECT 'temp' AS x");
+    text(
+        &mut c,
+        "CREATE VIEW second.v AS WITH c AS (SELECT * FROM second.a) SELECT c.x FROM c",
+    );
+    // (a view keeps no name of a database, so that it reads the temporary table first, as in DuckDB)
+    check(&mut c, &[("FROM second.v", "temp a"), ("FROM v", "temp")]);
+    text(&mut c, "CREATE OR REPLACE VIEW second.v AS SELECT 'new' AS x");
+    check(&mut c, &[("FROM second.v", "new"), ("FROM v", "temp")]);
+    // the default database by its name
+    text(&mut c, "CREATE TABLE memory.t(i INT, x VARCHAR)");
+    text(&mut c, "INSERT INTO memory.t VALUES (1, 'named'), (2, 'named')");
+    text(&mut c, "UPDATE memory.t SET x = 'updated' WHERE i = 1");
+    text(&mut c, "DELETE FROM memory.t WHERE i = 2");
+    check(
+        &mut c,
+        &[("FROM memory.main.t", "1|updated"), ("FROM temp.t", "7|temp")],
+    );
+    text(&mut c, "DROP TABLE memory.t");
+    check(&mut c, &[("FROM t", "7|temp")]);
+}
+
+#[test]
+fn triggers_beside_temporary_tables() {
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    for sql in [
+        "ATTACH ':memory:' AS second",
+        "CREATE TABLE second.log(x VARCHAR)",
+        "CREATE TABLE second.t(i INT)",
+        "CREATE TEMP TABLE t(i INT)",
+        "CREATE TEMP TABLE log(x VARCHAR)",
+        "CREATE TRIGGER fires AFTER INSERT ON second.t FOR EACH STATEMENT INSERT INTO second.log VALUES ('fired')",
+        "INSERT INTO second.t VALUES (1)",
+        "INSERT INTO t VALUES (2)",
+    ] {
+        text(&mut c, sql);
+    }
+    check(
+        &mut c,
+        &[
+            ("FROM second.main.log", "fired"),
+            ("SELECT count(*) FROM temp.log", "0"),
+            ("FROM second.main.t", "1"),
+            ("FROM temp.t", "2"),
+        ],
+    );
+    text(&mut c, "DROP TRIGGER fires ON second.t");
+    text(&mut c, "INSERT INTO second.t VALUES (3)");
+    check(&mut c, &[("SELECT count(*) FROM second.main.log", "1")]);
+}
+
+/// The names in a trigger are those of its database, whichever way it is fired, also when the file is opened again. In
+/// DuckDB they are looked up from the connection that fires it, where a temporary table comes first.
+#[test]
+fn a_trigger_that_names_no_database_stays_in_its_own() {
+    let file = std::env::temp_dir().join(format!("pintail_trigger_{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let attach = format!("ATTACH '{}' AS second", file.display());
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    for sql in [
+        attach.as_str(),
+        "USE second",
+        "CREATE TABLE log(x VARCHAR)",
+        "CREATE TABLE src AS SELECT 'second' AS s",
+        "CREATE TABLE t(i INT)",
+        "CREATE TRIGGER fires AFTER INSERT ON t REFERENCING NEW TABLE AS added FOR EACH STATEMENT \
+         INSERT INTO log SELECT s || i FROM src, added",
+        "USE memory",
+        "DETACH second",
+    ] {
+        text(&mut c, sql);
+    }
+    drop(c);
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    text(&mut c, &attach);
+    text(&mut c, "INSERT INTO second.t VALUES (1)");
+    for sql in [
+        "CREATE TABLE log(x VARCHAR)",
+        "CREATE TABLE src AS SELECT 'memory' AS s",
+        "INSERT INTO second.t VALUES (2)",
+        "CREATE TEMP TABLE log(x VARCHAR)",
+        "CREATE TEMP TABLE src AS SELECT 'temp' AS s",
+        "CREATE TEMP TABLE added AS SELECT 0 AS i",
+        "INSERT INTO second.t VALUES (3)",
+        "USE second",
+        "INSERT INTO t VALUES (4)",
+        "CREATE TABLE u(i INT)",
+        "CREATE TRIGGER beside AFTER INSERT ON u FOR EACH STATEMENT INSERT INTO log SELECT s FROM src",
+        "INSERT INTO u VALUES (1)",
+        "USE memory",
+    ] {
+        text(&mut c, sql);
+    }
+    check(
+        &mut c,
+        &[
+            (
+                "FROM second.main.log ORDER BY x",
+                "second\nsecond1\nsecond2\nsecond3\nsecond4",
+            ),
+            ("SELECT count(*) FROM temp.log", "0"),
+            ("SELECT count(*) FROM memory.main.log", "0"),
+        ],
+    );
+    // one that is not temporary can't use a temporary table
+    text(&mut c, "CREATE TEMP TABLE only_temp(i INT)");
+    fails(
+        &mut c,
+        &[
+            (
+                "CREATE TRIGGER no AFTER INSERT ON second.t FOR EACH STATEMENT INSERT INTO only_temp VALUES (1)",
+                "only_temp",
+            ),
+            (
+                "CREATE TRIGGER no AFTER INSERT ON second.t FOR EACH STATEMENT INSERT INTO log SELECT i FROM only_temp",
+                "only_temp",
+            ),
+        ],
+    );
+    drop(c);
+    let _ = std::fs::remove_file(&file);
+}
+
+/// `s.t` where `s` is a database, and a schema of others.
+#[test]
+fn a_name_that_is_a_database_and_a_schema() {
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    for sql in [
+        "ATTACH ':memory:' AS one",
+        "ATTACH ':memory:' AS two",
+        "ATTACH ':memory:' AS s",
+        "CREATE SCHEMA one.s",
+        "CREATE SCHEMA two.s",
+        "CREATE TABLE one.s.t AS SELECT 'one.s' AS x",
+        "CREATE TABLE two.s.t AS SELECT 'two.s' AS x",
+        "CREATE TABLE s.main.t AS SELECT 's.main' AS x",
+        "CREATE TABLE one.anchor AS SELECT 1 AS i",
+        "CREATE TABLE two.anchor AS SELECT 2 AS i",
+        "CREATE MACRO one.s.f() AS 'one.s'",
+        "CREATE MACRO s.main.f() AS 's.main'",
+    ] {
+        text(&mut c, sql);
+    }
+    // the database that is searched has no such schema: it is the database
+    check(
+        &mut c,
+        &[
+            ("SELECT x FROM s.t", "s.main"),
+            ("SELECT x, i FROM s.t, one.anchor", "s.main|1"),
+            ("SELECT x, i FROM two.anchor, s.t", "s.main|2"),
+            ("SELECT s.f(), i FROM one.anchor", "s.main|1"),
+            ("SELECT x, i FROM two.s.t, one.anchor", "two.s|1"),
+        ],
+    );
+    let ambiguous = "Ambiguous reference to catalog or schema \"s\"";
+    for (setting, database) in [
+        ("USE one", "one"),
+        ("SET search_path = 'two,one'", "two"),
+        ("SET search_path = 'memory,one.s'", "one"),
+    ] {
+        text(&mut c, setting);
+        let expected = format!("{ambiguous} - use a fully qualified path like '{database}.s'");
+        for sql in [
+            "SELECT x FROM s.t",
+            "SELECT x, i FROM s.t, two.anchor",
+            "INSERT INTO s.t VALUES ('w')",
+            "UPDATE s.t SET x = 'w'",
+            "DELETE FROM s.t",
+            "ALTER TABLE s.t ADD COLUMN y INT",
+            "DROP TABLE s.t",
+            "CREATE TABLE s.n(i INT)",
+            "CREATE VIEW s.v AS SELECT 1 AS i",
+        ] {
+            fails(&mut c, &[(sql, &expected)]);
+        }
+    }
+    text(&mut c, "RESET search_path");
+    text(&mut c, "USE memory");
+    check(
+        &mut c,
+        &[(
+            "SELECT x FROM one.s.t UNION ALL SELECT x FROM two.s.t UNION ALL SELECT x FROM s.main.t ORDER BY x",
+            "one.s\ns.main\ntwo.s",
+        )],
+    );
+}
+
+/// A prepared statement looks its names up when it runs, as if it were written then.
+#[test]
+fn prepared_statements_look_names_up_when_they_run() {
+    let mut c = connection();
+    for sql in [
+        "CREATE OR REPLACE TABLE second.t AS SELECT 'second' AS x",
+        "CREATE TABLE t AS SELECT 'memory' AS x",
+        "PREPARE mixed AS SELECT x, abs(-1) FROM t, second.anchor",
+        "PREPARE plain AS SELECT x FROM t",
+        "PREPARE named AS SELECT x FROM second.t",
+        "PREPARE beside AS SELECT x FROM second.anchor, t WHERE i = ?",
+        "PREPARE writes AS INSERT INTO second.t VALUES (?)",
+        "PREPARE changes AS UPDATE second.t SET x = ? WHERE x = ?",
+        "PREPARE removes AS DELETE FROM second.t WHERE x = ?",
+    ] {
+        text(&mut c, sql);
+    }
+    let run = |c: &mut Connection, both: &str, plain: &str| {
+        let expected = [
+            ("EXECUTE mixed", both),
+            ("EXECUTE plain", plain),
+            ("EXECUTE named", "second"),
+            ("EXECUTE beside(1)", plain),
+        ];
+        check(c, &expected);
+    };
+    run(&mut c, "memory|1", "memory");
+    text(&mut c, "USE second");
+    run(&mut c, "second|second", "second");
+    text(&mut c, "USE memory");
+    run(&mut c, "memory|1", "memory");
+    text(&mut c, "SET search_path = 'second,memory'");
+    run(&mut c, "second|second", "second");
+    text(&mut c, "RESET search_path");
+    run(&mut c, "memory|1", "memory");
+    text(&mut c, "CREATE TEMP TABLE t AS SELECT 'temp' AS x");
+    run(&mut c, "temp|1", "temp");
+    text(&mut c, "EXECUTE writes('new')");
+    text(&mut c, "EXECUTE changes('newer', 'new')");
+    check(
+        &mut c,
+        &[
+            ("SELECT x FROM second.main.t ORDER BY x", "newer\nsecond"),
+            ("FROM temp.t", "temp"),
+        ],
+    );
+    text(&mut c, "EXECUTE removes('newer')");
+    text(&mut c, "DROP TABLE temp.t");
+    run(&mut c, "memory|1", "memory");
 }

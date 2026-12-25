@@ -41,6 +41,9 @@
   attached database that reads a table `t` without its database now reads that of the current database if there is one:
   create the macro again with `second.t`
   ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- `s.t` is an error where `s` is both an attached database and a schema of the current database, as in DuckDB; before, one of
+  them was read or changed without a word. Write `s.main.t` for the database, or `memory.s.t` for the schema
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
 
 ### New features
 
@@ -64,6 +67,11 @@
 - Statements that name an attached database could read or change a table of the same name in another database, or a temporary
   one, since 0.1.0. With a temporary table `t`, `INSERT INTO second.t` and `DELETE FROM second.t` changed the temporary table,
   and views and subqueries beside a table of `second` read `second.t` instead of the `t` they name
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- A trigger in an attached database wrote to a temporary table that has the name of the table it writes to, and an appender that
+  names a database but no schema did too. The tables a trigger names are now always those of its own database
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- `PREPARE` of an `INSERT`, `UPDATE` or `DELETE` of a table of an attached database no longer fails with "schema does not exist"
   ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
 - A crash or power cut during a checkpoint could leave a database file that did not open, with "Corrupt database file", if the
   checkpoint before it, in the same session, had made the file smaller, for example after a large table was dropped. Such a

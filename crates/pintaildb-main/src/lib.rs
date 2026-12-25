@@ -2677,6 +2677,8 @@ pub struct ClientContext {
     /// the default database of a statement running now that was routed to `db`: the names of other
     /// databases left in it are bound there by name, not routed again
     routed_from: Option<String>,
+    /// whether the statement that runs is the body of a trigger that is not temporary
+    in_trigger_body: bool,
     /// the database the statement being run writes, if it writes one that is not temporary
     statement_writes: Option<String>,
     /// the database the sequences of the statement being run write (`SessionValues::sequence_writes`)
@@ -3023,6 +3025,7 @@ impl ClientContext {
         let context = Self {
             home: db.clone(),
             routed_from: None,
+            in_trigger_body: false,
             statement_writes: None,
             sequence_writes: Arc::default(),
             db,
@@ -3708,6 +3711,7 @@ impl ClientContext {
                 })
             },
             search_path: self.search_path.iter().map(|entry| entry.schema.clone()).collect(),
+            trigger_body: self.in_trigger_body,
             search_databases: self
                 .search_path
                 .iter()
@@ -4007,6 +4011,31 @@ impl ClientContext {
         }
     }
 
+    /// The table `table` of the database named `catalog`, in the first schema of its search path that has it if there is
+    /// no `schema`. A temporary table is found only without the name of a database, as it is in none.
+    fn table_named(
+        &self,
+        catalog: Option<&str>,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Result<Arc<pintaildb_core::catalog::TableCatalogEntry>> {
+        let database = catalog.filter(|name| !name.is_empty());
+        let catalog = self.catalog_named(database)?;
+        let path = self.search_path_for(database.unwrap_or(&self.db.name));
+        if let (Some(_), None) = (database, schema.filter(|schema| !schema.is_empty())) {
+            let found = path
+                .schemas
+                .iter()
+                .find_map(|schema| catalog.get_table(Some(schema), table).ok());
+            if let Some(found) = found {
+                return Ok(found);
+            }
+            return catalog.get_table(Some(pintaildb_core::catalog::DEFAULT_SCHEMA), table);
+        }
+        let _search_path = pintaildb_core::catalog::SearchPathGuard::set(path);
+        catalog.get_table(schema, table)
+    }
+
     /// [`Self::table_columns`] of a table in the database named `catalog`.
     pub fn table_columns_in(
         &self,
@@ -4014,9 +4043,8 @@ impl ClientContext {
         schema: Option<&str>,
         table: &str,
     ) -> Result<Vec<(String, LogicalType)>> {
-        let catalog = self.catalog_named(catalog)?;
-        let _search_path = pintaildb_core::catalog::SearchPathGuard::set(self.search_path_for(&self.db.name.clone()));
-        let entry = catalog.get_table(schema, table).map_err(|_| {
+        self.catalog_named(catalog)?;
+        let entry = self.table_named(catalog, schema, table).map_err(|_| {
             Error::new(
                 ErrorKind::Catalog,
                 format!(
@@ -4041,9 +4069,8 @@ impl ClientContext {
         schema: Option<&str>,
         table: &str,
     ) -> Result<Option<TableDescription>> {
-        let catalog = self.catalog_named(catalog)?;
-        let _search_path = pintaildb_core::catalog::SearchPathGuard::set(self.search_path_for(&self.db.name.clone()));
-        let Ok(entry) = catalog.get_table(schema, table) else {
+        self.catalog_named(catalog)?;
+        let Ok(entry) = self.table_named(catalog, schema, table) else {
             return Ok(None);
         };
         let columns = entry
@@ -4074,9 +4101,7 @@ impl ClientContext {
         schema: Option<&str>,
         table: &str,
     ) -> Result<Vec<Option<Value>>> {
-        let catalog = self.catalog_named(catalog)?;
-        let _search_path = pintaildb_core::catalog::SearchPathGuard::set(self.search_path_for(&self.db.name.clone()));
-        let entry = catalog.get_table(schema, table)?;
+        let entry = self.table_named(catalog, schema, table)?;
         Ok(entry
             .columns
             .iter()
@@ -4901,6 +4926,16 @@ impl ClientContext {
             self.bind_dml_ctes(&ctes, &rest, parameters)?;
             return Ok((None, None));
         }
+        // in the database it runs in
+        if let Some((database, routed)) = self.route_to_database(statement)? {
+            let previous = std::mem::replace(&mut self.db, database);
+            let was_routed = self.routed_from.replace(previous.name.clone());
+            let result = self.bind_to_prepare(&routed, parameters);
+            self.routed_from = was_routed;
+            self.db = previous;
+            return result;
+        }
+        let _search_path = pintaildb_core::catalog::SearchPathGuard::set(self.search_path_for(&self.db.name.clone()));
         let catalog = self.catalog();
         let mut binder = Binder::with_options(&catalog, self.bind_options());
         binder.parameters = Some(parameters.clone());
@@ -6230,6 +6265,10 @@ impl ClientContext {
             }
             self.find_database(first)
         };
+        let is_schema = creates_schema || matches!(statement, Statement::Drop(info) if info.entry_type == "SCHEMA");
+        if !is_schema {
+            names.iter().try_for_each(|name| self.check_ambiguous(name))?;
+        }
         let named: Vec<Arc<DatabaseInstance>> = names.iter().filter_map(database_of).collect();
         let Some(first) = named.first().cloned() else {
             return Ok(None);
@@ -6245,6 +6284,53 @@ impl ClientContext {
         };
         self.name_target_by_schema(&mut routed, &database);
         Ok(Some((database, routed)))
+    }
+
+    /// `Binder::BindSchemaOrCatalog`: the only part `name` is qualified by must not be both a database and a schema of
+    /// the database that is searched for it.
+    fn check_ambiguous(&self, name: &QualifiedName) -> Result<()> {
+        use pintaildb_core::catalog::DEFAULT_SCHEMA;
+        let [first] = name.qualification.as_slice() else {
+            return Ok(());
+        };
+        if first.eq_ignore_ascii_case(DEFAULT_SCHEMA)
+            || first.eq_ignore_ascii_case(TEMP_SCHEMA)
+            || self.find_database(first).is_none()
+        {
+            return Ok(());
+        }
+        let on_path = self
+            .search_path
+            .iter()
+            .filter(|entry| entry.schema.eq_ignore_ascii_case(first));
+        let mut searched: Vec<&str> = on_path.map(|entry| entry.database.as_str()).collect();
+        if searched.is_empty() {
+            searched.push(&self.db.name);
+        }
+        for database in searched {
+            let has_schema =
+                |database: Arc<DatabaseInstance>| self.catalog_in_transaction(&database).get_schema(first).is_some();
+            if self.find_database(database).is_some_and(has_schema) {
+                return Err(pintaildb_core::planner::binder::ambiguous_reference(database, first));
+            }
+        }
+        Ok(())
+    }
+
+    /// The first schema of `database` on the search path that has an entry `name` of any kind.
+    fn schema_with_entry(&self, database: &Arc<DatabaseInstance>, name: &str) -> Option<String> {
+        let catalog = self.catalog_in_transaction(database);
+        let schemas = self.search_path_for(&database.name).schemas;
+        schemas.into_iter().find(|schema| {
+            catalog.get_schema(schema).is_some_and(|schema| {
+                schema.get_entry(name).is_some()
+                    || schema.get_sequence(name).is_some()
+                    || schema.get_type(name).is_some()
+                    || schema.get_index(name).is_some()
+                    || schema.get_macro(name, false).is_some()
+                    || schema.get_macro(name, true).is_some()
+            })
+        })
     }
 
     /// The entry that `statement` writes, creates or drops loses the name of `database`, where the statement runs from
@@ -6269,16 +6355,7 @@ impl ClientContext {
         if !(name.qualification.first()).is_some_and(|first| first.eq_ignore_ascii_case(&database.name)) {
             return;
         }
-        use pintaildb_core::catalog::SchemaCatalogEntry;
         use pintaildb_parser::ast::AlterKind;
-        let has_entry = |schema: &SchemaCatalogEntry, name: &str| {
-            schema.get_entry(name).is_some()
-                || schema.get_sequence(name).is_some()
-                || schema.get_type(name).is_some()
-                || schema.get_index(name).is_some()
-                || schema.get_macro(name, false).is_some()
-                || schema.get_macro(name, true).is_some()
-        };
         // the entry that is there already, to find the schema by; what is created goes to the default schema
         let existing = match statement {
             Statement::Create(info) => match &info.kind {
@@ -6301,11 +6378,7 @@ impl ClientContext {
         if qualification.is_empty()
             && let Some(existing) = existing
         {
-            let catalog = self.catalog_in_transaction(database);
-            let schemas = self.search_path_for(&database.name).schemas;
-            let schema = schemas
-                .into_iter()
-                .find(|schema| (catalog.get_schema(schema)).is_some_and(|schema| has_entry(&schema, &existing)));
+            let schema = self.schema_with_entry(database, &existing);
             qualification.push(schema.unwrap_or_else(|| pintaildb_core::catalog::DEFAULT_SCHEMA.to_string()));
         }
         let mut is_first = true;
