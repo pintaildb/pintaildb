@@ -177,7 +177,8 @@ fn many_quantiles_are_those_one_by_one() {
         let fractions: Vec<f64> = (0..count)
             .map(|i| f64::from(i * 37 % count) / f64::from(count - 1))
             .collect();
-        let down: Vec<f64> = fractions.iter().map(|f| -f).collect();
+        // (a zero on its own has no sign in SQL, and is of the ascending order)
+        let down: Vec<f64> = fractions.iter().map(|f| -f.max(0.001)).collect();
         for (name, sign) in [("d", 1), ("few", 1), ("up", 1), ("d", -1)] {
             let list = if sign == 1 { &fractions } else { &down };
             for form in ["quantile_cont", "quantile_disc"] {
