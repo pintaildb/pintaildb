@@ -99,6 +99,11 @@ impl Binder<'_> {
         self.user_functions()?.aggregate(name)
     }
 
+    /// The macro a crate registered as `name`, if any.
+    pub(super) fn registered_macro(&self, name: &str) -> Option<Arc<crate::catalog::MacroCatalogEntry>> {
+        self.user_functions()?.scalar_macro(name)
+    }
+
     /// The user-defined table function `name`, if the client registered one.
     pub(super) fn user_table(&self, name: &str) -> Option<Arc<TableUdfSet>> {
         self.user_functions()?.table(name)
