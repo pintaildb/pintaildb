@@ -2045,8 +2045,21 @@ impl Binder<'_> {
             }
             ExprKind::ColumnRef(names) if self.struct_field_start(names).is_some() => {
                 let start = self.struct_field_start(names).expect("checked by the guard");
-                let column = ast::Expr::from(ExprKind::ColumnRef(names[..start].to_vec()));
-                let mut bound = self.bind_expression(&column)?;
+                // `BaseSelectBinder::TryBindGroup` of each struct_extract, the outermost first: `m.b.c` is a field of
+                // the group `m.b`, or else of the group `m`
+                let group = (start..names.len()).rev().find_map(|end| {
+                    // (without its last fields a name can mean something else, see `qualify_column_names`)
+                    if end > start && self.struct_field_start(&names[..end]) != Some(start) {
+                        return None;
+                    }
+                    let mut column = Expr::column(names[..end].to_vec());
+                    self.qualify_column_names(&mut column);
+                    Some((self.try_bind_group(&column)?, end))
+                });
+                let (mut bound, start) = match group {
+                    Some(group) => group,
+                    None => (self.bind_expression(&Expr::column(names[..start].to_vec()))?, start),
+                };
                 for field in &names[start..] {
                     // `STRUCT_EXTRACT` of a MAP is `map_extract_value`
                     if bound.return_type.id() == LogicalTypeId::Map {

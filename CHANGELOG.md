@@ -223,6 +223,9 @@
   ([#152](https://github.com/pintaildb/pintaildb/pull/152)).
 - A remote file whose server keeps asking for fewer requests (HTTP 429 or 503) gives its error in half the time, and the error
   says how long the server asked to wait ([#149](https://github.com/pintaildb/pintaildb/pull/149)).
+- Fields of a struct in GROUP BY can be selected: `SELECT m.a, sum(x) FROM t GROUP BY m` was an error, as were `m.b.c` with
+  `GROUP BY m.b`, and `m.a` with `GROUP BY t.m.a`. In HAVING and QUALIFY, `m.a` is now a field of the column `m`, as in DuckDB,
+  also where the select list has an alias `m` ([#136](https://github.com/pintaildb/pintaildb/pull/136)).
 
 ### Performance
 
