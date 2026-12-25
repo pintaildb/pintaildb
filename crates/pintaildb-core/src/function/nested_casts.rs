@@ -611,7 +611,7 @@ mod tests {
                 let fields = fields.map(|(k, (_, field))| element(field, i + k)).collect();
                 Value::new(ty.clone(), ValueData::Struct(fields)).unwrap()
             }
-            L::Boolean => Value::boolean(i % 2 == 0),
+            L::Boolean => Value::boolean(i.is_multiple_of(2)),
             _ => cast_value(&Value::integer(i as i32 % 100), ty, CastMode::Strict).unwrap(),
         }
     }

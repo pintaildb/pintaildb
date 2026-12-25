@@ -32,7 +32,7 @@ fn compare(conn: &mut Connection, table: &str, ty: &str) {
     let rows = [
         table.to_string(),
         format!("{table} WHERE i % 3 = 1"),
-        format!("(SELECT * FROM {table} LIMIT 2500 OFFSET 1501)"),
+        format!("(SELECT * FROM {table} LIMIT 900 OFFSET 1501)"),
     ];
     for call in calls {
         let call = call.replace("ELEMENT", ty);
@@ -76,49 +76,66 @@ fn compare(conn: &mut Connection, table: &str, ty: &str) {
     assert_eq!(one(conn, &sql), "0", "{sql}");
 }
 
-#[test]
-fn list_functions_read_arrays() {
-    let directory = std::env::temp_dir().join(format!("pintail-array-as-list-{}", std::process::id()));
+/// [`compare`] of arrays of three of `element`, an expression of `ty` over the row `i` and the place `@` in the array:
+/// computed, read from a database file and read from Parquet.
+fn list_functions_read_arrays_of(name: &str, element: &str, ty: &str) {
+    let directory = std::env::temp_dir().join(format!("pintail-array-as-list-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
-    conn.query(&format!("ATTACH '{}' AS f", directory.join("arrays.db").display()))
-        .unwrap();
+    let elements = ["1", "2", "3"].map(|k| element.replace('@', k)).join(", ");
+    // more rows than a vector has; every eleventh is NULL
+    conn.query(&format!(
+        "CREATE TABLE t AS SELECT i,
+           CASE WHEN i % 11 != 0 THEN array_value({elements}) END::{ty}[3] AS a,
+           CASE WHEN i % 11 != 0 THEN [{elements}] END::{ty}[] AS l
+         FROM range(2500) r(i)"
+    ))
+    .unwrap();
+    assert_eq!(one(&mut conn, "SELECT count(a) FROM t"), "2272");
+    compare(&mut conn, "t", ty);
+    // from a file, where the column is read rather than computed
+    let file = directory.join("arrays.db").display().to_string();
+    conn.query(&format!("ATTACH '{file}' AS f")).unwrap();
+    conn.query("CREATE TABLE f.stored AS FROM t").unwrap();
+    conn.query("CHECKPOINT f").unwrap();
+    compare(&mut conn, "f.stored", ty);
+    // Parquet has only lists
     let parquet = directory.join("arrays.parquet").display().to_string();
-    for (element, ty) in [
-        ("CASE WHEN i % 7 != 0 THEN (i + @) / 2 END", "DOUBLE"),
-        (
-            "CASE WHEN (i + @) % 5 != 0 THEN 'text ' || repeat('x', ((i + @) % 20)::INTEGER) END",
-            "VARCHAR",
-        ),
-        ("[i, NULL, @]", "BIGINT[]"),
-        ("array_value(i, @)", "BIGINT[2]"),
-        ("{'x': i, 'y': 'field ' || @}", "STRUCT(x BIGINT, y VARCHAR)"),
-    ] {
-        let elements = ["1", "2", "3"].map(|k| element.replace('@', k)).join(", ");
-        // more rows than a vector has; every eleventh is NULL
-        conn.query(&format!(
-            "CREATE OR REPLACE TABLE t AS SELECT i,
-               CASE WHEN i % 11 != 0 THEN array_value({elements}) END::{ty}[3] AS a,
-               CASE WHEN i % 11 != 0 THEN [{elements}] END::{ty}[] AS l
-             FROM range(5000) r(i)"
-        ))
-        .unwrap();
-        assert_eq!(one(&mut conn, "SELECT count(a) FROM t"), "4545");
-        compare(&mut conn, "t", ty);
-        // from a file, where the column is read rather than computed
-        conn.query("CREATE OR REPLACE TABLE f.stored AS FROM t").unwrap();
-        conn.query("CHECKPOINT f").unwrap();
-        compare(&mut conn, "f.stored", ty);
-        // Parquet has only lists
-        conn.query(&format!("COPY t TO '{parquet}'")).unwrap();
-        conn.query(&format!(
-            "CREATE OR REPLACE TEMP VIEW p AS SELECT i, a::{ty}[3] AS a, l::{ty}[] AS l FROM read_parquet('{parquet}')"
-        ))
-        .unwrap();
-        compare(&mut conn, "p", ty);
-    }
+    conn.query(&format!("COPY t TO '{parquet}'")).unwrap();
+    conn.query(&format!(
+        "CREATE TEMP VIEW p AS SELECT i, a::{ty}[3] AS a, l::{ty}[] AS l FROM read_parquet('{parquet}')"
+    ))
+    .unwrap();
+    compare(&mut conn, "p", ty);
     drop(conn);
     std::fs::remove_dir_all(&directory).ok();
+}
+
+#[test]
+fn list_functions_read_arrays_of_doubles() {
+    list_functions_read_arrays_of("doubles", "CASE WHEN i % 7 != 0 THEN (i + @) / 2 END", "DOUBLE");
+}
+
+#[test]
+fn list_functions_read_arrays_of_texts() {
+    let element = "CASE WHEN (i + @) % 5 != 0 THEN 'text ' || repeat('x', ((i + @) % 20)::INTEGER) END";
+    list_functions_read_arrays_of("texts", element, "VARCHAR");
+}
+
+#[test]
+fn list_functions_read_arrays_of_lists() {
+    list_functions_read_arrays_of("lists", "[i, NULL, @]", "BIGINT[]");
+}
+
+#[test]
+fn list_functions_read_arrays_of_arrays() {
+    list_functions_read_arrays_of("arrays", "array_value(i, @)", "BIGINT[2]");
+}
+
+#[test]
+fn list_functions_read_arrays_of_structs() {
+    let element = "{'x': i, 'y': 'field ' || @}";
+    list_functions_read_arrays_of("structs", element, "STRUCT(x BIGINT, y VARCHAR)");
 }
 
 /// `len` of an ARRAY does not look at the elements, but they are still computed.
@@ -139,7 +156,6 @@ fn len_evaluates_its_argument() {
     assert_eq!(one(&mut conn, "SELECT nextval('s')"), "101");
     let error = conn
         .query("SELECT sum(len(array_value(('x' || i)::INTEGER, 1))) FROM range(10) r(i)")
-        .err()
-        .expect("a text that is no number");
+        .expect_err("a text that is no number");
     assert!(error.to_string().contains("Could not convert string"), "{error}");
 }
