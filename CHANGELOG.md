@@ -36,9 +36,10 @@
   then be wrong too
   ([#92](https://github.com/pintaildb/pintaildb/pull/92)).
 - A statement that names an attached database no longer finds that database's macros, tables, views, types and sequences without
-  its name, which gave wrong results: after `CREATE MACRO second.abs(a) AS 'second'`, `SELECT abs(-1), second.abs(-1)`
-  returned `second` twice. Views read in such a statement could read the tables of the wrong database. Write `second.name`,
-  or add the database to `search_path`, whose attached databases are now all searched
+  its name; after `CREATE MACRO second.abs(a) AS 'second'`, `SELECT abs(-1), second.abs(-1)` returned `second` twice. Write
+  `second.name`, or add the database to `search_path`, whose attached databases are now all searched. A table macro of an
+  attached database that reads a table `t` without its database now reads that of the current database if there is one:
+  create the macro again with `second.t`
   ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
 
 ### New features
@@ -60,8 +61,9 @@
 
 ### Fixes
 
-- `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `ALTER` and `DROP` of a table of an attached database, such as `second.t`, no longer
-  change the temporary table `t` instead when there is one, and `SELECT ... FROM second.t` no longer reads it
+- Statements that name an attached database could read or change a table of the same name in another database, or a temporary
+  one, since 0.1.0. With a temporary table `t`, `INSERT INTO second.t` and `DELETE FROM second.t` changed the temporary table,
+  and views and subqueries beside a table of `second` read `second.t` instead of the `t` they name
   ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
 - A crash or power cut during a checkpoint could leave a database file that did not open, with "Corrupt database file", if the
   checkpoint before it, in the same session, had made the file smaller, for example after a large table was dropped. Such a
