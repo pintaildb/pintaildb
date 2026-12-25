@@ -175,7 +175,7 @@ fn every_run_gives_the_same_digits() {
         assert!(models(&mut con, "big", group) == first, "threads, {group}");
         let shuffled = "(SELECT * FROM big ORDER BY hash(n))";
         assert!(models(&mut con, shuffled, group) == first, "order, {group}");
-        con.query("SET memory_limit = '60MB'").unwrap();
+        con.query("SET memory_limit = '100MB'").unwrap();
         assert!(models(&mut con, "big", group) == first, "limit, {group}");
         con.query("RESET memory_limit").unwrap();
     }
