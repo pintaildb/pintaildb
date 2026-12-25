@@ -771,6 +771,14 @@ fn has_side_effects(op: &LogicalOperator) -> bool {
     ) || op.children.iter().any(has_side_effects)
 }
 
+/// Whether `table` has a foreign key to itself. A row finds the rows that its own statement added in the chunks before
+/// its own, so which rows an INSERT takes depends on the size of its chunks, and threads put them into others.
+fn references_itself(table: &crate::catalog::TableCatalogEntry) -> bool {
+    use crate::catalog::TableConstraint;
+    let to_itself = |constraint: &TableConstraint| matches!(constraint, TableConstraint::ForeignKey(key) if key.referenced.is_none());
+    table.constraints.iter().any(to_itself)
+}
+
 /// The plans that `op` runs while its rows come, once for each round, for each row or value of its input, or when an
 /// expression first needs them: they are not among its children.
 fn plans_run_later(op: &LogicalOperator) -> Vec<&LogicalOperator> {
@@ -821,6 +829,16 @@ fn reads_table_later(op: &LogicalOperator, table: &crate::catalog::TableCatalogE
         || op.children.iter().any(|child| reads_table_later(child, table))
 }
 
+/// Whether `op` writes to a table or a file in any of its parts.
+fn writes(op: &LogicalOperator) -> bool {
+    has_side_effects(op) || writes_later(op)
+}
+
+/// [`writes`] of the plans that `op` and its children run later, which [`has_side_effects`] doesn't look at.
+fn writes_later(op: &LogicalOperator) -> bool {
+    plans_run_later(op).into_iter().any(writes) || op.children.iter().any(writes_later)
+}
+
 /// `ContainsRecursiveCTE` of `CreatePlan(LogicalMaterializedCTE &)`
 fn contains_recursive_cte(op: &LogicalOperator) -> bool {
     matches!(op.kind, LogicalOperatorKind::RecursiveCte { .. }) || op.children.iter().any(contains_recursive_cte)
@@ -853,8 +871,16 @@ struct Build {
     partitioned: bool,
     child_cardinality: u64,
     cte_fanout: Option<(bool, bool, u64)>,
-    /// of an INSERT, whether its query reads the table again while its rows come
+    insert: InsertInput,
+}
+
+/// What an INSERT has to know of its query.
+#[derive(Clone, Copy, Default)]
+struct InsertInput {
+    /// whether the query reads the table again while its rows come
     read_again: bool,
+    /// whether threads can sink the rows whatever they come from
+    on_threads: bool,
 }
 
 /// Plans `op` and, first, its children. This is the only frame on the stack for each level of the plan: what is done
@@ -876,7 +902,7 @@ pub(crate) fn create_physical(op: LogicalOperator) -> Box<dyn PhysicalOperator> 
                     partitioned,
                     child_cardinality,
                     cte_fanout,
-                    read_again,
+                    insert,
                 } = *build;
                 let mut children: Vec<_> = children.into_iter().map(create_physical).collect();
                 tell_columns_read(&kind, &mut children);
@@ -887,7 +913,7 @@ pub(crate) fn create_physical(op: LogicalOperator) -> Box<dyn PhysicalOperator> 
                     partitioned,
                     child_cardinality,
                     cte_fanout,
-                    read_again,
+                    insert,
                 );
             }
         }
@@ -942,9 +968,23 @@ fn prepare(mut op: LogicalOperator) -> Prepared {
         LogicalOperatorKind::Sample { .. } => op.children.first().map_or(0, base_cardinality),
         _ => 0,
     };
-    let read_again = match &op.kind {
-        LogicalOperatorKind::Insert { table, .. } => op.children.iter().any(|child| reads_table_later(child, table)),
-        _ => false,
+    let insert = match &op.kind {
+        LogicalOperatorKind::Insert {
+            table,
+            returning,
+            on_conflict,
+            ..
+        } => InsertInput {
+            read_again: op.children.iter().any(|child| reads_table_later(child, table)),
+            on_threads: !returning
+                && on_conflict.is_none()
+                && !references_itself(table)
+                && !op
+                    .children
+                    .iter()
+                    .any(|child| writes(child) || reads_table(child, table)),
+        },
+        _ => InsertInput::default(),
     };
     Prepared::Build(Box::new(Build {
         kind: op.kind,
@@ -953,7 +993,7 @@ fn prepare(mut op: LogicalOperator) -> Prepared {
         partitioned,
         child_cardinality,
         cte_fanout,
-        read_again,
+        insert,
     }))
 }
 
@@ -1044,7 +1084,7 @@ fn physical_of(
     partitioned: bool,
     child_cardinality: u64,
     cte_fanout: Option<(bool, bool, u64)>,
-    read_again: bool,
+    insert: InsertInput,
 ) -> Box<dyn PhysicalOperator> {
     match kind {
         LogicalOperatorKind::Get {
@@ -1582,9 +1622,11 @@ fn physical_of(
             let empty = || Mutex::new(ColumnDataCollection::new(table.types()));
             let (pending, output) = (empty(), empty());
             // an ON CONFLICT keeps them until the end in any case
-            let aside = (read_again && on_conflict.is_none()).then(|| special_joins::GatheredSide::new(table.types()));
+            let aside =
+                (insert.read_again && on_conflict.is_none()).then(|| special_joins::GatheredSide::new(table.types()));
             Box::new(PhysicalInsert {
                 types,
+                on_threads: insert.on_threads || physical::reads_file(children[0].as_ref()),
                 column_index_map,
                 children: std::mem::take(&mut children),
                 inserted: Mutex::new(0),
