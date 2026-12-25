@@ -787,15 +787,9 @@ impl Binder<'_> {
                 }
                 if let ExprKind::ColumnRef(names) = &e.kind {
                     // a USING column reads as ambiguous, and is still that scope's; so is a field of a column
-                    let has = |context: &super::BindContext| {
-                        context.struct_field_start(names).is_some()
-                            || context
-                                .bind_column_ref(names)
-                                .map_or_else(|error| error.message.starts_with("Ambiguous"), |_| true)
-                    };
-                    if has(&self.bind_context) {
+                    if self.bind_context.has_column(names) {
                         own = true;
-                    } else if self.outer_contexts.iter().any(has) {
+                    } else if self.outer_contexts.iter().any(|context| context.has_column(names)) {
                         outer = true;
                     }
                 }
@@ -893,8 +887,10 @@ impl Binder<'_> {
         std::mem::swap(&mut self.bind_context, &mut self.outer_contexts[at]);
         self.qualify_column_names(&mut key);
         std::mem::swap(&mut self.bind_context, &mut self.outer_contexts[at]);
-        // a column that is a group is read as any other column
-        if matches!(key.kind, ExprKind::ColumnRef(_)) {
+        // a column that is a group is read as any other column; a field of one is an expression
+        if let ExprKind::ColumnRef(names) = &key.kind
+            && self.outer_contexts[at].struct_field_start(names).is_none()
+        {
             return Ok(None);
         }
         let Some((_, name)) = self.outer_contexts[at].groups.iter().find(|(group, _)| *group == key) else {
@@ -2048,15 +2044,23 @@ impl Binder<'_> {
                 let start = self.struct_field_start(names).expect("checked by the guard");
                 // `BaseSelectBinder::TryBindGroup` of each struct_extract, the outermost first: `m.b.c` is a field of
                 // the group `m.b`, or else of the group `m`
-                let group = (start..names.len()).rev().find_map(|end| {
+                let mut group = None;
+                for end in (start..names.len()).rev() {
                     // (without its last fields a name can mean something else, see `qualify_column_names`)
                     if end > start && self.struct_field_start(&names[..end]) != Some(start) {
-                        return None;
+                        continue;
                     }
                     let mut column = Expr::column(names[..end].to_vec());
                     self.qualify_column_names(&mut column);
-                    Some((self.try_bind_group(&column)?, end))
-                });
+                    let bound = match self.try_bind_group(&column) {
+                        Some(bound) => Some(bound),
+                        None => self.try_bind_outer_group(&column)?,
+                    };
+                    if let Some(bound) = bound {
+                        group = Some((bound, end));
+                        break;
+                    }
+                }
                 let (mut bound, start) = match group {
                     Some(group) => group,
                     None => (self.bind_expression(&Expr::column(names[..start].to_vec()))?, start),
