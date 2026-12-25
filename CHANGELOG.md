@@ -261,6 +261,8 @@
 - `list_sum`, `list_max` and the other aggregates of lists, `list_contains` and `list_position` are much faster: over lists and
   arrays of ten numbers, queries that spend most of their time on them take about a tenth of the time on one thread, and
   less than a third on 8 ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
+- An element of a list or an array by its index, as in `a[3]` or `list_extract(l, -1)`, is read without reading the others
+  ([#125](https://github.com/pintaildb/pintaildb/pull/125)).
 
 ## 0.2.3
 
