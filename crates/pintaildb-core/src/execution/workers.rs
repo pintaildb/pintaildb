@@ -86,11 +86,13 @@ impl OwnThreads {
     }
 }
 
-/// Runs `work` apart from the shared threads if this is one of them (or of another subquery's), for as long as this
-/// thread holds a lock that they may wait for: on a thread started for it, which gives what it has for several threads to
-/// up to `threads` that are its own. This thread only waits, and takes no task meanwhile. The threads end with `work`.
+/// Runs `work` apart from the shared threads, while the calling thread holds a lock that they may wait for: on a thread
+/// started for it, which gives what it has for several threads to `threads` that are its own. The caller only waits, and
+/// takes no task meanwhile. That also holds for a caller that is none of the shared threads (a fragment's): they could all
+/// wait for the lock, and none would be left for the tasks of `work`. Only such a caller in a query of one thread runs
+/// `work` itself. The own threads are told to end when `work` is done.
 pub(crate) fn on_own_threads<T: Send>(threads: usize, work: impl FnOnce() -> T + Send) -> T {
-    if rayon::current_thread_index().is_none() {
+    if threads < 2 && rayon::current_thread_index().is_none() {
         return work();
     }
     let context = super::exchange::FragmentContext::capture();
@@ -355,6 +357,27 @@ mod tests {
             .expect("no task waits for itself");
     }
 
+    /// The other way round: a thread that is none of the shared ones computes, while they all wait for the result.
+    #[test]
+    fn what_all_shared_threads_wait_for_needs_none_of_them() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = Mutex::new(None);
+            let mut held = result.lock();
+            std::thread::scope(|scope| {
+                let asked = scope.spawn(|| scoped(4 * pool().current_num_threads(), |_| *result.lock()));
+                std::thread::sleep(Duration::from_millis(300));
+                *held = Some(on_own_threads(3, || scoped(6, |index| index).iter().sum::<usize>()));
+                drop(held);
+                assert!(asked.join().unwrap().iter().all(|sum| *sum == Some(15)));
+            });
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the shared threads aren't needed");
+    }
+
     /// One task needs no threads but the one that runs it, and a panic goes on to the caller.
     #[test]
     fn threads_of_its_own_start_when_there_are_several_tasks() {
@@ -369,8 +392,9 @@ mod tests {
             std::panic::catch_unwind(|| on_own_threads(2, || -> usize { panic!("in the subquery") })).is_err()
         });
         assert_eq!(caught, [true]);
-        // a thread that is none of the shared ones takes no tasks while it waits, and keeps to them
-        assert!(on_own_threads(2, || OwnThreads::here().is_none()));
+        // so does a thread that is none of the shared ones, unless its query has one thread
+        assert!(on_own_threads(2, || OwnThreads::here().is_some()));
+        assert!(on_own_threads(1, || OwnThreads::here().is_none()));
     }
 
     /// Many small rounds from several threads at once, some with tasks that give work themselves, with rayon's own work
