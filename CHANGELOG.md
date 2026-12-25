@@ -60,6 +60,8 @@
   with these names are still used first
 - **Naive Bayes in SQL:** `naive_bayes(label, [a, b])` learns to tell classes apart, one model for each group with `GROUP BY`.
   `naive_bayes_predict(model, [a, b])` gives the most likely class, and `naive_bayes_proba` the probability of each
+- **Principal components in SQL:** `pca([a, b, c], 2)` finds the two directions in which the rows vary most, and
+  `pca_transform(model, [a, b, c])` gives a row's place along them, to turn many inputs into a few
 - **Aggregates written in Rust** (`pintaildb::udf`) can run on all threads and count towards `memory_limit`: implement
   `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before.
 

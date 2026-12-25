@@ -13,6 +13,8 @@ The design, with the reasons for exact sums, is in [`docs/ML_DESIGN.md`](../../d
 | `src/lib.rs` | `register`: adds the functions to a database |
 | `src/linear.rs` | `linear_regression`, `ridge_regression` and `linear_predict` |
 | `src/bayes.rs` | `naive_bayes`, `naive_bayes_predict` and `naive_bayes_proba` |
+| `src/pca.rs` | `pca` and `pca_transform` |
+| `src/eigen.rs` | `eigen`: the eigenvalues and eigenvectors of a symmetric matrix |
 | `src/macros.rs` | The functions that are SQL macros: most metrics, `ml_split` and `one_hot` |
 | `src/metrics.rs` | `r2_score` and `roc_auc` |
 | `src/scaler.rs` | `fit_scaler` and `scale` |
@@ -22,4 +24,4 @@ The design, with the reasons for exact sums, is in [`docs/ML_DESIGN.md`](../../d
 | `src/wide.rs` | `Wide`: exact arithmetic on those sums, rounded once at the end |
 | `src/solve.rs` | `fit`: scales the matrix and solves it by its Cholesky factorization |
 
-The tests through SQL are in `linear_regression.rs`, `ml_metrics.rs` and `naive_bayes.rs` of `crates/pintaildb/tests`.
+The tests through SQL are in `linear_regression.rs`, `ml_metrics.rs`, `naive_bayes.rs` and `pca.rs` of `crates/pintaildb/tests`.
