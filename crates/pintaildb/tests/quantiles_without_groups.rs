@@ -60,12 +60,12 @@ fn quantiles_are_those_of_the_values_in_order() {
             let fractions = [0.0, 0.001, 0.5, 0.99, 1.0];
             let wanted: Vec<String> = fractions
                 .iter()
-                .map(|&f| format!("(SELECT v FROM o WHERE at = {})::VARCHAR", at(f)))
+                .map(|&f| format!("(SELECT v FROM o WHERE place = {})::VARCHAR", at(f)))
                 .collect();
             let expected = rows(
                 &mut c,
                 &format!(
-                    "WITH o AS MATERIALIZED (SELECT v, row_number() OVER () - 1 AS at FROM \
+                    "WITH o AS MATERIALIZED (SELECT v, row_number() OVER () - 1 AS place FROM \
                      (SELECT {name} AS v FROM t WHERE {name} IS NOT NULL ORDER BY v)) SELECT {}, count(*) FROM o",
                     wanted.join(", ")
                 ),
