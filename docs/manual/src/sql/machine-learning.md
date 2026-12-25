@@ -125,6 +125,8 @@ The model is a `STRUCT` with these fields, each a list with a place for every cl
 | `mean`, `var` | the mean and the variance of each input in the class |
 
 - Rows with a `NULL` in the label or in an input are left out. NaN and infinity are errors.
+- Labels of another type, such as `DOUBLE`, `DECIMAL`, `DATE` or a sum of whole numbers (`HUGEINT`), need a cast:
+  `naive_bayes(label::BIGINT, x)`, or `label::VARCHAR`.
 - A model has 1000 classes at most.
 - With very many groups in `GROUP BY`, the models being fitted have to fit into `memory_limit`; where they don't, the query ends with an
   out-of-memory error.

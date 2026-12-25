@@ -1,7 +1,7 @@
 # Machine learning in SQL: design
 
-Status, 2026-12-25: agreed. Each step of §8 is a pull request of its own. This covers the first set of functions: metrics, data preparation,
-and linear and ridge regression with prediction. §10 says what comes after.
+Status, 2026-12-25: agreed. Each step of §8 is a pull request of its own. This covers the first functions: metrics, data preparation, linear
+and ridge regression with prediction, and naive Bayes. §10 says what comes after.
 
 ## 1. Goal
 
@@ -132,7 +132,8 @@ breaking change for the changelog, and a test fails. A fraction that isn't betwe
 | `naive_bayes_proba(model, x)` | scalar | `MAP(label, DOUBLE)`: the probability of each class |
 
 This is Gaussian naive Bayes: in each class, each input is taken to follow a normal distribution of its own, independent of the
-others. The label is `VARCHAR`, `BIGINT` or `BOOLEAN`, an overload each; smaller integers and enums are cast. The model:
+others. The label is `VARCHAR`, `BIGINT` or `BOOLEAN`, an overload each; smaller integers and enums are cast, and the
+other types need a cast in the query. The model:
 
 ```sql
 STRUCT(classes T[], n BIGINT[], mean DOUBLE[][], var DOUBLE[][])
