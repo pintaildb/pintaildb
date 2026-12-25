@@ -313,6 +313,8 @@
   ([#130](https://github.com/pintaildb/pintaildb/pull/130)).
 - Database files with deleted rows open faster: finding the ids of the rows no longer takes a step for each row that is left
   ([#134](https://github.com/pintaildb/pintaildb/pull/134)).
+- Queries on columns of lists, structs and maps in a database file are faster, above all on several threads: only the rows
+  that are asked for are read, not a whole row group at once ([#144](https://github.com/pintaildb/pintaildb/pull/144)).
 
 ## 0.2.3
 
