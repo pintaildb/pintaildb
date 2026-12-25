@@ -79,6 +79,12 @@
 
 ### Fixes
 
+- **DuckDB could refuse, or read wrongly, some columns of files that PintailDB wrote,** since 0.1.0. DuckDB 2.0 stopped at BOOLEAN,
+  TINYINT and UTINYINT columns with "Corrupted RLE segment: array offset is misaligned", and a filter on the values of a MAP
+  column, such as `m['a'] = 5`, could leave out rows without an error. PintailDB itself reads these files correctly. New files are
+  right; a file written before stays as it is until its data is written again, with this version of PintailDB:
+  `ATTACH 'old.db' AS old (READ_ONLY); ATTACH 'new.db' AS new; COPY FROM DATABASE old TO new`. Comments on tables, columns and
+  views are not copied.
 - **Saving a view or macro with `UNION`, `EXCEPT` or `INTERSECT` could leave a database file that no longer opened,** in files of
   the storage versions v1.0.0, v1.2.0 and v1.4.0, also in those made by DuckDB. Files damaged this way open again; the view or macro
   is still listed, but its text is lost: create it again, or drop it. If DuckDB made the file, look for the text in a copy
