@@ -118,6 +118,19 @@ pub trait AggregateUdf: Send + Sync {
     fn combine(&self, sources: &mut [&mut UdfState], targets: &mut [&mut UdfState]) -> Result<()>;
     /// `finalize`: the result of `states[i]` into row `i` of `result`, a flat vector with room for every state.
     fn finalize(&self, states: &mut [&mut UdfState], result: &mut Vector) -> Result<()>;
+    /// Whether the result is the very same in whatever order the rows come and however they are split between states that
+    /// are then combined, in any order: then several threads take the rows, each into states of its own.
+    /// Nothing checks it: an aggregate that says so wrongly, such as one that adds up DOUBLEs, gives other results from one
+    /// run to the next. DISTINCT or ORDER BY in the call still takes the rows on one thread.
+    fn order_independent(&self) -> bool {
+        false
+    }
+    /// The bytes `state` takes on the heap, which count towards `memory_limit`. Asked after each chunk of rows for the
+    /// states that got some, and when two are combined, so it should not have to walk through the state. Window functions
+    /// don't count it.
+    fn state_bytes(&self, _state: &UdfState) -> usize {
+        0
+    }
 }
 
 /// [`AggregateFunction::user`]: the callbacks of a user-defined aggregate.
@@ -135,7 +148,20 @@ impl fmt::Debug for UserAggregate {
 #[derive(Clone)]
 pub struct UserAggregateState {
     function: UserAggregate,
-    state: Arc<Mutex<UdfState>>,
+    state: Arc<Mutex<CountedUdfState>>,
+}
+
+/// A state, and what it took when it was last counted ([`AggregateUdf::state_bytes`]).
+struct CountedUdfState {
+    state: UdfState,
+    bytes: usize,
+}
+
+impl UserAggregateState {
+    /// What the state took on the heap when it was last counted.
+    pub(crate) fn bytes(&self) -> usize {
+        self.state.lock().bytes
+    }
 }
 
 impl fmt::Debug for UserAggregateState {
@@ -148,7 +174,10 @@ impl UserAggregate {
     fn new_state(&self) -> Result<UserAggregateState> {
         Ok(UserAggregateState {
             function: self.clone(),
-            state: Arc::new(Mutex::new(self.0.new_state()?)),
+            state: Arc::new(Mutex::new(CountedUdfState {
+                state: self.0.new_state()?,
+                bytes: 0,
+            })),
         })
     }
 
@@ -164,7 +193,7 @@ impl UserAggregate {
 
     /// `CAPIAggregateUpdate`: the rows `rows` (row of `input`, group) into the states of their groups. The
     /// arguments of a function that takes several are the fields of a STRUCT `input`
-    /// ([`AggregateFunction::arguments`]).
+    /// ([`AggregateFunction::arguments`]). By how many bytes the states grew ([`AggregateUdf::state_bytes`]).
     pub(crate) fn update(
         &self,
         function: &AggregateFunction,
@@ -172,9 +201,9 @@ impl UserAggregate {
         count: usize,
         rows: &[(usize, usize)],
         states: &mut [AggregateState],
-    ) -> Result<()> {
+    ) -> Result<isize> {
         if rows.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let selected = rows.len();
         let columns = match input {
@@ -212,8 +241,15 @@ impl UserAggregate {
             .map(|&group| self.state_of(&mut states[group]))
             .collect::<Result<Vec<_>>>()?;
         let mut guards: Vec<_> = handles.iter().map(|h| h.state.lock()).collect();
-        let mut targets: Vec<&mut UdfState> = guards.iter_mut().map(|g| &mut **g).collect();
-        self.0.update(&chunk, &mut targets, &positions)
+        let mut targets: Vec<&mut UdfState> = guards.iter_mut().map(|g| &mut g.state).collect();
+        self.0.update(&chunk, &mut targets, &positions)?;
+        let mut grown = 0;
+        for counted in &mut guards {
+            let bytes = self.0.state_bytes(&counted.state);
+            grown += bytes as isize - counted.bytes as isize;
+            counted.bytes = bytes;
+        }
+        Ok(grown)
     }
 
     /// `CAPIAggregateFinalize`: the results of `states`, from row 0 of `result` on.
@@ -226,7 +262,7 @@ impl UserAggregate {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut guards: Vec<_> = handles.iter().map(|h| h.state.lock()).collect();
-        let mut targets: Vec<&mut UdfState> = guards.iter_mut().map(|g| &mut **g).collect();
+        let mut targets: Vec<&mut UdfState> = guards.iter_mut().map(|g| &mut g.state).collect();
         self.0.finalize(&mut targets, result)
     }
 
@@ -251,7 +287,9 @@ pub(crate) fn combine_user_states(left: AggregateState, right: AggregateState) -
                 target
                     .function
                     .0
-                    .combine(&mut [&mut *source_guard], &mut [&mut *target_guard])?;
+                    .combine(&mut [&mut source_guard.state], &mut [&mut target_guard.state])?;
+                target_guard.bytes = target.function.0.state_bytes(&target_guard.state);
+                source_guard.bytes = target.function.0.state_bytes(&source_guard.state);
             }
             Ok(AggregateState::User(Some(target)))
         }
