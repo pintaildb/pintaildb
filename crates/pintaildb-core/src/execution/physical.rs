@@ -5316,6 +5316,8 @@ struct AggregateSinkState {
     folding: FoldingRows,
     /// what of `bytes` is for states that keep a row per value ([`PhysicalAggregate::recount_condensed`])
     condensed: CondensedRows,
+    /// whether an aggregate is user-defined, whose states may say what they take: looked up once, not for each chunk
+    user_defined: bool,
     /// what a new state of the user-defined aggregates that say what theirs take was seen to take at most
     /// ([`PhysicalAggregate::rows_at_once`]); `None` before their first rows
     user_state_bytes: Option<usize>,
@@ -5559,6 +5561,7 @@ impl AggregateSinkState {
             ordered: aggregates.iter().map(|_| HeldRows { rows: None, grouped }).collect(),
             folding: FoldingRows::default(),
             condensed: CondensedRows::default(),
+            user_defined: aggregates.iter().any(|a| a.function.user.is_some()),
             user_state_bytes: None,
             bytes: 0,
             reserved: 0,
@@ -6280,7 +6283,7 @@ impl PhysicalAggregate {
     fn rows_at_once(&self, state: &AggregateSinkState) -> usize {
         const FIRST_ROWS: usize = 64;
         const BYTES_AT_ONCE: usize = 4 << 20;
-        if self.groups.is_empty() || state.full || self.aggregates.iter().all(|a| a.function.user.is_none()) {
+        if !state.user_defined || state.full || self.groups.is_empty() {
             return usize::MAX;
         }
         match state.user_state_bytes {
@@ -6407,7 +6410,7 @@ impl PhysicalAggregate {
         self.sink_into(&known, &inputs, states)?;
         let state = &mut states[0];
         // (those of a user-defined aggregate that says what they take)
-        let states_grew = state.bytes > before && self.aggregates.iter().any(|a| a.function.user.is_some());
+        let states_grew = state.user_defined && state.bytes > before;
         state.bytes += self.bytes_of(&inputs.1, known.len()) + self.folding_bytes(state, &inputs.1, known.len());
         if !state.full {
             self.charge_states(state, true)?;
@@ -10320,10 +10323,14 @@ impl PhysicalAggregate {
         let totals = crate::function::aggregates::GroupTotals::of(chunk);
         // what the states grew by that say what they take: those of all grouping sets are counted with the first
         let mut grown = 0;
-        let groups_before: usize = states
-            .iter()
-            .map(|state| state.states.first().map_or(0, StateList::len))
-            .sum();
+        let user_defined = states.first().is_some_and(|state| state.user_defined);
+        let groups_of = |states: &[AggregateSinkState]| -> usize {
+            states
+                .iter()
+                .map(|state| state.states.first().map_or(0, StateList::len))
+                .sum()
+        };
+        let groups_before = if user_defined { groups_of(states) } else { 0 };
         for (set, state) in self.grouping_sets.iter().zip(states.iter_mut()) {
             if totals.is_none() && self.sink_entries(set, vectors, inputs, chunk.len(), state)? {
                 continue;
@@ -10468,11 +10475,8 @@ impl PhysicalAggregate {
                 )?;
             }
         }
-        if self.aggregates.iter().any(|a| a.function.user.is_some()) {
-            let groups: usize = states
-                .iter()
-                .map(|state| state.states.first().map_or(0, StateList::len))
-                .sum();
+        if user_defined {
+            let groups = groups_of(states);
             let state = &mut states[0];
             state.bytes = state.bytes.saturating_add_signed(grown);
             // from the first rows, and later ones many of which are the first of their group: with few, what they add to
