@@ -8,7 +8,13 @@ use std::fmt::Write as _;
 const FILES: &[&str] = &[
     "test/sql/attach/remote_file_concurrently.test",
     "test/sql/copy/csv/unquoted_escape/human_eval.test",
+    READS_THE_LOG,
+    "test/sql/storage/compression/bitpacking/bitpacking_size_calculation.test",
+    "test/sql/storage/external_file_cache/internal_issue_10700.test",
 ];
+
+/// The one of [`FILES`] that looks at the engine's own log of HTTP requests: it is left as the file sets it.
+const READS_THE_LOG: &str = "test/sql/logging/http_request_log_redaction.test";
 
 /// How the message of a file that was killed at the time limit starts.
 pub const TIMED_OUT: &str = "timed out after";
@@ -22,6 +28,11 @@ const SHOWN: usize = 10;
 
 pub fn is_download(file: &str) -> bool {
     FILES.contains(&file)
+}
+
+/// Whether the requests of `file` are printed with [`LOG_REQUESTS`].
+pub fn prints_requests(file: &str) -> bool {
+    is_download(file) && file != READS_THE_LOG
 }
 
 /// Whether the outcome of `file` may be the server's fault, so that it is tried again.
@@ -121,6 +132,7 @@ mod tests {
         assert!(is_tried_again(FILES[0], &timed_out));
         assert!(!is_tried_again(FILES[0], "worker crashed (signal: 6)"));
         assert!(!is_tried_again("test/sql/attach/attach.test", &timed_out));
+        assert!(is_tried_again(READS_THE_LOG, &timed_out) && !prints_requests(READS_THE_LOG));
     }
 
     #[test]

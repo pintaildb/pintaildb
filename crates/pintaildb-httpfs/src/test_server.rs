@@ -96,6 +96,8 @@ pub struct Behaviour {
     pub most_lists_in_flight: AtomicUsize,
     /// HEAD is answered with 405
     pub refuse_head: AtomicBool,
+    /// how HEADs are answered in place of what they ask for: the status, more headers, and how many of them
+    pub refuse_heads: Mutex<Option<(&'static str, &'static str, usize)>>,
     /// a GET with a range gets the whole file, as 200
     pub ignore_ranges: AtomicBool,
     /// a GET with a range gets a 206 with the first half of what it asked for, with no ETag and its conditions
@@ -862,6 +864,13 @@ impl TestServer {
             b.throttled.fetch_add(1, Ordering::SeqCst);
             let retry_after = format!("Retry-After: {retry_after}\r\n");
             return Self::s3_error("503 Slow Down", "SlowDown", &retry_after, "");
+        }
+        if head
+            && let Some((status, headers, left)) = &mut *b.refuse_heads.lock().unwrap()
+            && *left > 0
+        {
+            *left -= 1;
+            return format!("HTTP/1.1 {status}\r\n{headers}Content-Length: 0\r\n\r\n").into_bytes();
         }
         if head && b.refuse_head.load(Ordering::SeqCst) {
             return status_only("405 Method Not Allowed");

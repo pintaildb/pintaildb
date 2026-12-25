@@ -5208,8 +5208,8 @@ impl SetOperationNode {
             "setop_type",
             &Enum::<enums::set_operation_type::Names>::new(self.setop_type),
         );
-        s.write_property_with_default(201, "left", &self.left);
-        s.write_property_with_default(202, "right", &self.right);
+        s.write_property_with_default(201, "left", &self.serialize_child_node(s, 0));
+        s.write_property_with_default(202, "right", &self.serialize_child_node(s, 1));
         s.write_optional_property(203, "setop_all", self.setop_all.as_ref());
         if s.should_serialize(StorageVersion::V1_5_0) {
             s.write_property_with_default(204, "children", &self.children);

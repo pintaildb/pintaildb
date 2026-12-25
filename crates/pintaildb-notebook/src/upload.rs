@@ -8,9 +8,15 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// The largest file taken: 4 GiB.
 pub const MAX_BYTES: u64 = 4 << 30;
+
+/// How much of a refused file is still read, so that the browser gets the answer: 256 MiB.
+pub const MAX_DROPPED: u64 = 256 << 20;
+/// How long that may take.
+pub const DROP_TIME: Duration = Duration::from_secs(10);
 
 /// The kinds of file a cell reads by name.
 pub const EXTENSIONS: &[&str] = &["csv", "tsv", "parquet", "json", "jsonl", "ndjson"];
