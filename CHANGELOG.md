@@ -55,6 +55,13 @@
 
 ### Fixes
 
+- **Saving a view or macro with `UNION`, `EXCEPT` or `INTERSECT` could leave a database file that no longer opened,** in files of
+  the storage versions v1.0.0, v1.2.0 and v1.4.0, also in those made by DuckDB. Files damaged this way open again; the view or macro
+  is still listed, but its text is lost: create it again, or drop it. If DuckDB made the file, look for the text in a copy
+  before you write to the file: `strings COPY.db | grep "CREATE VIEW"`
+  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+- `SHOW ALL TABLES` lists a view that can't be used, for example because its table was dropped, and no longer fails
+  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
 - A transaction that adds rows to a large table no longer reads the whole table into memory when it commits: one row added to
   6 million takes 13 MB and 0.02 s, where it took 1.7 GB and 0.9 s. A large `INSERT` into a table that a transaction made
   keeps to `memory_limit` right after the commit, not only once the database is opened again
