@@ -182,7 +182,8 @@ One number holds nearly all of what the three sensors say.
 
 - An input in small units has large numbers and dominates the others. Where the units differ, scale the inputs first:
   `pca(scale(scaler, x), k)`, with `scaler` from `fit_scaler` ([Preparation](#preparation)).
-- Rows with a `NULL` in an input are left out. NaN and infinity are errors. There can be 1000 inputs at most.
+- `pca` leaves out rows with a `NULL` in an input, and NaN and infinity are errors. `pca_transform` gives `NULL` for a `NULL`, and numbers that
+  aren't finite for NaN and infinity. There can be 1000 inputs at most.
 
 ## Metrics
 
