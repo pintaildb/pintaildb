@@ -35,6 +35,17 @@
   an aggregate of something other than the text it orders by, still combine with new ones without an error, and the result can
   then be wrong too
   ([#92](https://github.com/pintaildb/pintaildb/pull/92)).
+- A statement that names an attached database no longer finds that database's macros, tables, views, types and sequences without
+  its name; after `CREATE MACRO second.abs(a) AS 'second'`, `SELECT abs(-1), second.abs(-1)` returned `second` twice. Write
+  `second.name`, or add the database to `search_path`, whose attached databases are now all searched. A table macro of an
+  attached database that reads a table `t` without its database now reads that of the current database if there is one:
+  create the macro again with `second.t`
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- `s.t` is an error where `s` is both a database and a schema of the database it is looked up in, as in DuckDB. That can be the
+  open file itself: with `shop.db` open, `shop.t` is an error if it has a schema `shop`. Write `shop.shop.t` for the schema's
+  table or `shop.main.t` for the other. Views, macros, triggers, defaults and generated columns that are saved go on meaning
+  the schema
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
 
 ### New features
 
@@ -55,6 +66,15 @@
 
 ### Fixes
 
+- Statements that name an attached database could read or change a table of the same name in another database, or a temporary
+  one, since 0.1.0. With a temporary table `t`, `INSERT INTO second.t` and `DELETE FROM second.t` changed the temporary table,
+  and views and subqueries beside a table of `second` read `second.t` instead of the `t` they name
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- A trigger in an attached database wrote to a temporary table that has the name of the table it writes to, and an appender that
+  names a database but no schema did too. The tables a trigger names are now always those of its own database
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- `PREPARE` of an `INSERT`, `UPDATE` or `DELETE` of a table of an attached database no longer fails with "schema does not exist"
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
 - Large inserts inside `BEGIN … COMMIT` go to the database file as they run, instead of staying in memory until the commit: 20
   million rows take 63 MB at a `memory_limit` of 1 GB, where they took 2.6 GB. Tables with keys or indexes still need their
   rows in memory, and so do `ALTER TABLE`, `MERGE`, and `UPDATE` or `DELETE` with `RETURNING` later in the same transaction.

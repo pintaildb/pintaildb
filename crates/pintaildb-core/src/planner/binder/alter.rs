@@ -222,8 +222,8 @@ impl Binder<'_> {
             }
             Err(error) => return Err(error),
         };
-        // the names of a table of a nested schema are looked up in that schema
-        if schema.path.len() > 1 && self.search_schema.is_none() {
+        // the names of a table of a nested schema, or of another database, are looked up in that schema
+        if (schema.path.len() > 1 || self.is_routed()) && self.search_schema.is_none() {
             self.search_schema = Some(schema.ident());
         }
         let Some(entry) = schema.get_entry(&info.name.name) else {
@@ -379,7 +379,7 @@ impl Binder<'_> {
     pub(super) fn bind_default(&self, default: &Expr, ty: &LogicalType) -> Result<BoundExpr> {
         let mut binder = Binder::with_options(self.catalog, self.options.clone());
         binder.aggregate_error = "DEFAULT value cannot contain aggregates!";
-        binder.search_schema = self.search_schema.clone();
+        self.share_lookup(&mut binder);
         checked_cast(binder.bind_expression(default)?, ty)
     }
 
@@ -432,6 +432,8 @@ impl Binder<'_> {
             return Err(binder_error(error));
         }
         let mut binder = Binder::with_options(self.catalog, self.options.clone());
+        // (the expression runs once, and is not the table's: its names are the statement's)
+        binder.session = self.session.clone();
         binder.aggregate_error = "aggregate functions are not allowed in alter statement";
         let table_index = binder.generate_table_index();
         binder.bind_context.add_binding(Binding {
