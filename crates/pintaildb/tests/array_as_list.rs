@@ -1,0 +1,145 @@
+//! ARRAY values where a LIST is expected: `len` and the list functions give what they give for the same LIST.
+
+use pintaildb::{Connection, Database};
+
+fn one(conn: &mut Connection, sql: &str) -> String {
+    let result = conn.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    result.try_value(0, 0).unwrap().try_to_string().unwrap()
+}
+
+/// Compares, over `table` with an ARRAY `a` of `ty` and the same values as a LIST `l`, what is done with both.
+fn compare(conn: &mut Connection, table: &str, ty: &str) {
+    let calls = [
+        "len(@)",
+        "length(@)",
+        "array_length(@)",
+        "@::ELEMENT[]",
+        "list_reverse(@)",
+        "list_sort(@)",
+        "list_aggregate(@, 'count')",
+        "list_aggregate(@, 'max')",
+        "len(list_distinct(@))",
+        "list_contains(@, @[2])",
+        "list_concat(@, @)",
+        "list_transform(@, lambda x: x IS NULL)",
+        "@[2:3]",
+        "hash(@::ELEMENT[])",
+        // casts that change the elements too
+        "@::VARCHAR[]",
+        "TRY_CAST(@::VARCHAR[] AS INTEGER[])",
+    ];
+    // all rows, those a filter leaves, and a part of them that starts within a vector
+    let rows = [
+        table.to_string(),
+        format!("{table} WHERE i % 3 = 1"),
+        format!("(SELECT * FROM {table} LIMIT 2500 OFFSET 1501)"),
+    ];
+    for call in calls {
+        let call = call.replace("ELEMENT", ty);
+        let (array, list) = (call.replace('@', "a"), call.replace('@', "l"));
+        for rows in &rows {
+            let sql = format!(
+                "SELECT count(*) FROM (SELECT {array} AS x, {list} AS y FROM {rows}) WHERE x IS DISTINCT FROM y"
+            );
+            assert_eq!(one(conn, &sql), "0", "{sql}");
+        }
+    }
+    // NULL rows leave no elements behind
+    for what in [
+        "count(DISTINCT @::ELEMENT[]) FROM ROWS",
+        "max(@::ELEMENT[]) FROM ROWS",
+        "(count(*), bit_xor(hash(i)), bit_xor(hash(e))) FROM (SELECT i, unnest(@::ELEMENT[]) AS e FROM ROWS)",
+    ] {
+        for rows in &rows {
+            let sql = |column| {
+                let sql = what.replace('@', column).replace("ELEMENT", ty).replace("ROWS", rows);
+                format!("SELECT {sql}")
+            };
+            assert_eq!(one(conn, &sql("a")), one(conn, &sql("l")), "{}", sql("a"));
+        }
+    }
+    // a join on the values, where NULLs meet nothing, or each other
+    for condition in ["x.@ = y.l", "x.@ IS NOT DISTINCT FROM y.l"] {
+        let sql = |column: &str| {
+            let on = condition.replace('@', column).replace("x.a", &format!("x.a::{ty}[]"));
+            format!(
+                "SELECT (count(*), sum(x.i), sum(y.i)) FROM {table} x JOIN {table} y ON x.i < 200 AND y.i < 200 AND {on}"
+            )
+        };
+        assert_eq!(one(conn, &sql("a")), one(conn, &sql("l")), "{}", sql("a"));
+    }
+    // rows of a join, whose arrays are read through a selection
+    let sql = format!(
+        "SELECT count(*) FROM {table} t JOIN range(0, 15000, 3) r(j) ON t.i = r.j // 6
+         WHERE a::{ty}[] IS DISTINCT FROM l OR len(a) IS DISTINCT FROM len(l)"
+    );
+    assert_eq!(one(conn, &sql), "0", "{sql}");
+}
+
+#[test]
+fn list_functions_read_arrays() {
+    let directory = std::env::temp_dir().join(format!("pintail-array-as-list-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    conn.query(&format!("ATTACH '{}' AS f", directory.join("arrays.db").display()))
+        .unwrap();
+    let parquet = directory.join("arrays.parquet").display().to_string();
+    for (element, ty) in [
+        ("CASE WHEN i % 7 != 0 THEN (i + @) / 2 END", "DOUBLE"),
+        (
+            "CASE WHEN (i + @) % 5 != 0 THEN 'text ' || repeat('x', ((i + @) % 20)::INTEGER) END",
+            "VARCHAR",
+        ),
+        ("[i, NULL, @]", "BIGINT[]"),
+        ("array_value(i, @)", "BIGINT[2]"),
+        ("{'x': i, 'y': 'field ' || @}", "STRUCT(x BIGINT, y VARCHAR)"),
+    ] {
+        let elements = ["1", "2", "3"].map(|k| element.replace('@', k)).join(", ");
+        // more rows than a vector has; every eleventh is NULL
+        conn.query(&format!(
+            "CREATE OR REPLACE TABLE t AS SELECT i,
+               CASE WHEN i % 11 != 0 THEN array_value({elements}) END::{ty}[3] AS a,
+               CASE WHEN i % 11 != 0 THEN [{elements}] END::{ty}[] AS l
+             FROM range(5000) r(i)"
+        ))
+        .unwrap();
+        assert_eq!(one(&mut conn, "SELECT count(a) FROM t"), "4545");
+        compare(&mut conn, "t", ty);
+        // from a file, where the column is read rather than computed
+        conn.query("CREATE OR REPLACE TABLE f.stored AS FROM t").unwrap();
+        conn.query("CHECKPOINT f").unwrap();
+        compare(&mut conn, "f.stored", ty);
+        // Parquet has only lists
+        conn.query(&format!("COPY t TO '{parquet}'")).unwrap();
+        conn.query(&format!(
+            "CREATE OR REPLACE TEMP VIEW p AS SELECT i, a::{ty}[3] AS a, l::{ty}[] AS l FROM read_parquet('{parquet}')"
+        ))
+        .unwrap();
+        compare(&mut conn, "p", ty);
+    }
+    drop(conn);
+    std::fs::remove_dir_all(&directory).ok();
+}
+
+/// `len` of an ARRAY does not look at the elements, but they are still computed.
+#[test]
+fn len_evaluates_its_argument() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    assert_eq!(one(&mut conn, "SELECT len(array_value(1, NULL, 3))"), "3");
+    assert_eq!(one(&mut conn, "SELECT len(NULL::INTEGER[3]) IS NULL"), "true");
+    assert_eq!(one(&mut conn, "SELECT typeof(len(array_value(1, 2)))"), "BIGINT");
+    conn.query("CREATE SEQUENCE s").unwrap();
+    assert_eq!(
+        one(
+            &mut conn,
+            "SELECT sum(len(array_value(nextval('s'), i))) FROM range(100) r(i)"
+        ),
+        "200"
+    );
+    assert_eq!(one(&mut conn, "SELECT nextval('s')"), "101");
+    let error = conn
+        .query("SELECT sum(len(array_value(('x' || i)::INTEGER, 1))) FROM range(10) r(i)")
+        .err()
+        .expect("a text that is no number");
+    assert!(error.to_string().contains("Could not convert string"), "{error}");
+}
