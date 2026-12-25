@@ -6,6 +6,8 @@
 //!
 //! For several places, one pass does that around all of them at once ([`Ranks::look_for`]).
 
+use std::cmp::Reverse;
+
 use super::kept::KeptNumber;
 use pintaildb_common::Result;
 
@@ -73,6 +75,18 @@ impl<'a, T: KeptNumber + Send + Sync> Ranks<'a, T> {
     /// Looks for the values at `places`, which are in order and each there once, together: [`Self::value`] knows them
     /// then, but for some that the sample was too far off for, which it looks for itself.
     pub(crate) fn look_for(&mut self, places: &[usize]) -> Result<()> {
+        // one list in order needs no search, and one that is not shows it soon
+        if let [list] = self.lists[..] {
+            let (up, down) = (
+                list.is_sorted_by_key(|v| v.key()),
+                list.is_sorted_by_key(|v| Reverse(v.key())),
+            );
+            if up || down {
+                let value = |at: usize| list[if up { at } else { list.len() - 1 - at }];
+                self.found = places.iter().map(|&at| (at, value(at))).collect();
+                return Ok(());
+            }
+        }
         if self.sample.is_empty() {
             self.sample = self.sample();
         }
@@ -451,6 +465,10 @@ mod tests {
         check(&(0..N).map(mixed).collect::<Vec<_>>(), 5);
         check(&(0..N).collect::<Vec<_>>(), 1);
         check(&(0..N).rev().collect::<Vec<_>>(), 8);
+        check(&(0..N).rev().collect::<Vec<_>>(), 1);
+        check(&(0..N).map(|i| -i / 1000).collect::<Vec<_>>(), 1);
+        // in order but for the last one
+        check(&(0..N).chain([5]).collect::<Vec<_>>(), 1);
         check(&(0..N).map(|i| i % 3).collect::<Vec<_>>(), 3);
         check(&[7_i64; 200_000], 2);
         // the sample sees none of the two values at the ends
