@@ -4030,6 +4030,11 @@ impl std::fmt::Debug for WrittenGroup {
 }
 
 impl WrittenGroup {
+    /// The types of its columns.
+    pub fn types(&self) -> &[LogicalType] {
+        &self.types
+    }
+
     /// The `DistinctStatistics` of its columns, if they were counted as its rows were appended.
     pub fn distinct(&self) -> Option<Vec<Option<DistinctState>>> {
         (self.distinct.len() == self.types.len()).then(|| self.distinct.clone())

@@ -52,10 +52,12 @@ fn texts(connection: &mut ClientContext, sql: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+const TABLES: &str = "SELECT schema_name || '.' || table_name FROM pintaildb_tables() ORDER BY 1";
+
 /// The rows of every table, in their order.
 fn contents(connection: &mut ClientContext) -> Result<Vec<String>> {
     let mut found = Vec::new();
-    for table in texts(connection, "SELECT table_name FROM pintaildb_tables() ORDER BY 1")? {
+    for table in texts(connection, TABLES)? {
         let rows = texts(
             connection,
             &format!(
@@ -67,12 +69,13 @@ fn contents(connection: &mut ClientContext) -> Result<Vec<String>> {
     Ok(found)
 }
 
+/// Of the tables that the cases write to, as far as they are there.
 fn row_ids(connection: &mut ClientContext) -> Vec<String> {
-    texts(
-        connection,
-        "SELECT count(*), min(rowid), max(rowid), sum(hash(rowid, i)) FROM t",
-    )
-    .unwrap_or_default()
+    let of = |table| format!("SELECT count(*), min(rowid), max(rowid), sum(hash(rowid, i)) FROM {table}");
+    ["t", "n"]
+        .iter()
+        .flat_map(|table| texts(connection, &of(table)).unwrap_or_default())
+        .collect()
 }
 
 fn blocks(db: &DatabaseInstance) -> &SingleFileBlockManager {
@@ -86,8 +89,11 @@ fn taken(db: &DatabaseInstance) -> usize {
 
 const ROWS: &str = "CASE WHEN i % 1000 = 0 THEN repeat(md5(i::VARCHAR), 200) ELSE md5(i::VARCHAR) END";
 
-/// `add(a,b)` in a statement is an INSERT of the numbers from a up to b.
+/// `add(a,b)` in a statement is an INSERT of the numbers from a up to b, and `make(a,b)` a new table `n` of them.
 fn sql(statement: &str) -> String {
+    if let Some(range) = statement.strip_prefix("make(").and_then(|rest| rest.strip_suffix(')')) {
+        return format!("CREATE TABLE n AS SELECT i, {ROWS} AS s FROM range({range}) r(i)");
+    }
     match statement.strip_prefix("add(").and_then(|rest| rest.strip_suffix(')')) {
         Some(range) => format!("INSERT INTO t SELECT i, {ROWS} FROM range({range}) r(i)"),
         None => statement.to_string(),
@@ -127,7 +133,9 @@ const START: [&str; 5] = [
 const SUM: &str = "SELECT count(*), sum(i), min(rowid), max(rowid), sum(hash(i, s)) FROM t";
 
 /// What a transaction does, and whether row groups of it are in blocks when it commits.
-const CASES: [(&str, bool, &[&str]); 29] = [
+type Case = (&'static str, bool, &'static [&'static str]);
+
+const CASES: [Case; 29] = [
     ("one", true, &["add(10000, 35000)"]),
     ("whole row groups", true, &["add(10000, 20240)", "add(30000, 40240)"]),
     (
@@ -321,6 +329,239 @@ const CASES: [(&str, bool, &[&str]); 29] = [
     ("small", false, &["add(10000, 12000)", "DELETE FROM t WHERE i = 3", SUM]),
 ];
 
+const NEW_SUM: &str = "SELECT count(*), sum(i), min(rowid), max(rowid), sum(hash(i, s)) FROM n";
+const MORE: &str = "INSERT INTO n SELECT i, md5(i::VARCHAR) FROM range(100000, 125000) r(i)";
+
+/// The same of tables that the transaction makes.
+const NEW_TABLES: [Case; 33] = [
+    ("made", true, &["make(0, 25000)", NEW_SUM]),
+    ("made of whole row groups", true, &["make(0, 20480)"]),
+    (
+        "made small",
+        false,
+        &["make(0, 1000)", "INSERT INTO n VALUES (7, 'x')", NEW_SUM],
+    ),
+    ("made of nothing", false, &["make(0, 0)", NEW_SUM]),
+    ("made and more", true, &["make(0, 25000)", MORE, NEW_SUM, MORE]),
+    ("made small and more", true, &["make(0, 1000)", MORE, NEW_SUM]),
+    (
+        "made empty",
+        true,
+        &[
+            "CREATE TABLE n(i BIGINT, s VARCHAR)",
+            MORE,
+            NEW_SUM,
+            "INSERT INTO n VALUES (7, 'x')",
+        ],
+    ),
+    (
+        "made of others",
+        true,
+        &[
+            "add(10000, 35000)",
+            "CREATE TABLE n AS SELECT * FROM t",
+            "INSERT INTO t SELECT * FROM n",
+            NEW_SUM,
+            SUM,
+        ],
+    ),
+    (
+        "made, some deleted",
+        true,
+        &[
+            "make(0, 25000)",
+            "DELETE FROM n WHERE i % 5000 < 700",
+            NEW_SUM,
+            MORE,
+            NEW_SUM,
+        ],
+    ),
+    ("made, all deleted", true, &["make(0, 25000)", "DELETE FROM n", NEW_SUM]),
+    (
+        "made, emptied and more",
+        true,
+        &["make(0, 25000)", "TRUNCATE n", MORE, NEW_SUM],
+    ),
+    (
+        "made, some updated",
+        true,
+        &[
+            "make(0, 25000)",
+            "UPDATE n SET s = 'new' WHERE i % 5000 = 7",
+            NEW_SUM,
+            MORE,
+        ],
+    ),
+    (
+        "made, all updated",
+        true,
+        &["make(0, 25000)", "UPDATE n SET i = i + 1", NEW_SUM],
+    ),
+    (
+        "made with a struct, updated",
+        true,
+        &[
+            "CREATE TABLE n AS SELECT i, {'a': i, 'b': md5(i::VARCHAR)} AS s FROM range(25000) r(i)",
+            "UPDATE n SET s = {'a': 1, 'b': 'x'} WHERE i = 12345",
+            NEW_SUM,
+        ],
+    ),
+    (
+        "made, returned by a delete",
+        false,
+        &[
+            "make(0, 25000)",
+            "DELETE FROM n WHERE i IN (5, 20000) RETURNING i, rowid",
+            NEW_SUM,
+        ],
+    ),
+    (
+        "made, a new column",
+        true,
+        &[
+            "make(0, 25000)",
+            "ALTER TABLE n ADD COLUMN x INTEGER DEFAULT 3",
+            "INSERT INTO n SELECT i, md5(i::VARCHAR), i FROM range(25000) r(i)",
+            "UPDATE n SET x = 4 WHERE i = 3",
+            NEW_SUM,
+        ],
+    ),
+    (
+        "made, a column less",
+        true,
+        &[
+            "make(0, 25000)",
+            "ALTER TABLE n DROP COLUMN s",
+            "INSERT INTO n SELECT i FROM range(25000) r(i)",
+        ],
+    ),
+    (
+        "made, another type",
+        true,
+        &["make(0, 25000)", "ALTER TABLE n ALTER i TYPE VARCHAR", MORE],
+    ),
+    (
+        "made, another type after a delete",
+        true,
+        &[
+            "make(0, 25000)",
+            "DELETE FROM n WHERE i % 7 = 0",
+            "ALTER TABLE n ALTER i TYPE HUGEINT",
+            MORE,
+            NEW_SUM,
+        ],
+    ),
+    (
+        "made, another name",
+        true,
+        &[
+            "make(0, 25000)",
+            "ALTER TABLE n RENAME TO v",
+            "INSERT INTO v SELECT * FROM v",
+        ],
+    ),
+    (
+        "made, a comment",
+        true,
+        &["make(0, 25000)", "COMMENT ON TABLE n IS 'more'", MORE, NEW_SUM],
+    ),
+    (
+        // (whose rows it needs in memory)
+        "made, an index",
+        false,
+        &[
+            "make(0, 25000)",
+            "CREATE UNIQUE INDEX x ON n(i)",
+            "SELECT s FROM n WHERE i = 12345",
+            MORE,
+            "DELETE FROM n WHERE i = 12345",
+        ],
+    ),
+    (
+        // (whose rows it needs in memory)
+        "made, a key",
+        false,
+        &[
+            "make(0, 25000)",
+            "ALTER TABLE n ADD PRIMARY KEY (i)",
+            MORE,
+            "SELECT s FROM n WHERE i = 12345",
+        ],
+    ),
+    (
+        "made with a key",
+        false,
+        &["CREATE TABLE n(i BIGINT PRIMARY KEY, s VARCHAR)", MORE, NEW_SUM, MORE],
+    ),
+    (
+        "instead of the table",
+        true,
+        &[
+            "CREATE OR REPLACE TABLE t AS SELECT i + 1 AS i, s FROM t, range(5)",
+            SUM,
+            "add(10000, 35000)",
+        ],
+    ),
+    (
+        "made twice",
+        true,
+        &[
+            "make(0, 25000)",
+            "CREATE OR REPLACE TABLE n AS SELECT i + 1 AS i, s FROM n",
+            NEW_SUM,
+        ],
+    ),
+    ("made and dropped", false, &["make(0, 25000)", "DROP TABLE n", NEW_SUM]),
+    (
+        "in a new schema",
+        true,
+        &[
+            "CREATE SCHEMA a",
+            "CREATE TABLE a.n AS SELECT i, md5(i::VARCHAR) AS s FROM range(25000) r(i)",
+            "INSERT INTO a.n SELECT * FROM a.n",
+        ],
+    ),
+    (
+        "two made",
+        true,
+        &[
+            "make(0, 25000)",
+            "CREATE TABLE v AS SELECT i, i * 2 AS j FROM n",
+            "DELETE FROM t",
+        ],
+    ),
+    (
+        "made beside others",
+        true,
+        &[
+            "make(0, 25000)",
+            "other: add(30000, 45000)",
+            MORE,
+            "other: DELETE FROM t WHERE i % 3 = 0",
+            "other: CREATE TABLE v AS SELECT * FROM t",
+            NEW_SUM,
+        ],
+    ),
+    (
+        "made by others too",
+        true,
+        &["make(0, 25000)", "other: make(0, 30000)", MORE],
+    ),
+    (
+        "refused while it is made",
+        false,
+        &["CREATE TABLE n AS SELECT i, CASE WHEN i = 18000 THEN error('no') ELSE 'x' END AS s FROM range(20000) r(i)"],
+    ),
+    (
+        "made, then refused",
+        true,
+        &[
+            "make(0, 25000)",
+            "INSERT INTO n SELECT i, CASE WHEN i = 18000 THEN error('no') ELSE 'x' END FROM range(20000) r(i)",
+        ],
+    ),
+];
+
 /// What a case gives in `db`: each statement's result, then the row ids and the rows, as both connections see them.
 fn play(db: &Arc<DatabaseInstance>, statements: &[&str], end: &str, before_end: &mut dyn FnMut()) -> Vec<Vec<String>> {
     let mut pair = Pair::of(db);
@@ -338,8 +579,8 @@ fn play(db: &Arc<DatabaseInstance>, statements: &[&str], end: &str, before_end: 
     results
 }
 
-fn check(threads: usize) {
-    let folder = Folder::new(&format!("cases-{threads}"));
+fn check(threads: usize, which: &str, cases: &[Case]) {
+    let folder = Folder::new(&format!("{which}-{threads}"));
     let start = folder.0.join("start.db");
     let prepare = |db: &Arc<DatabaseInstance>| {
         for statement in START {
@@ -351,7 +592,7 @@ fn check(threads: usize) {
     prepare(&db);
     drop(db);
     let mut wrong = Vec::new();
-    for (name, writes, statements) in CASES {
+    for &(name, writes, statements) in cases {
         for end in ["COMMIT", "ROLLBACK"] {
             let what = format!("{name}, {end}, {threads} threads");
             let in_memory = DatabaseInstance::new();
@@ -412,7 +653,7 @@ fn check(threads: usize) {
             }
             let db = open(&path).unwrap();
             let mut connection = ClientContext::new(db.clone());
-            for table in texts(&mut connection, "SELECT table_name FROM pintaildb_tables()").unwrap() {
+            for table in texts(&mut connection, TABLES).unwrap() {
                 connection.query(&format!("DROP TABLE {table}")).unwrap();
             }
             connection
@@ -429,12 +670,22 @@ fn check(threads: usize) {
 
 #[test]
 fn what_a_transaction_does_with_rows_it_wrote_ahead() {
-    check(1);
+    check(1, "cases", &CASES);
+}
+
+#[test]
+fn what_a_transaction_does_with_tables_it_made() {
+    check(1, "new", &NEW_TABLES);
+}
+
+#[test]
+fn what_a_transaction_of_threads_does_with_tables_it_made() {
+    check(4, "new", &NEW_TABLES);
 }
 
 #[test]
 fn what_a_transaction_of_threads_does_with_rows_it_wrote_ahead() {
-    check(4);
+    check(4, "cases", &CASES);
 }
 
 /// Files whose rows threads read, which save them side by side.
@@ -479,9 +730,8 @@ fn apply(change: &FileChange, file: &mut Vec<u8>) {
 
 /// A crash after every change to the file, of the inserts, the commit and a checkpoint beside them: only what the log
 /// has is there after it.
-#[test]
-fn a_crash_during_or_after_the_inserts_loses_nothing() {
-    let folder = Folder::new("crash");
+fn crash(name: &str, steps: &[&str]) {
+    let folder = Folder::new(name);
     let path = folder.0.join("crash.db");
     let db = open(&path).unwrap();
     START.iter().for_each(|statement| drop(Pair::of(&db).run(statement)));
@@ -506,18 +756,7 @@ fn a_crash_during_or_after_the_inserts_loses_nothing() {
         }
         opened += 1;
     };
-    let steps = [
-        "BEGIN",
-        "add(10000, 24500)",
-        "other: DELETE FROM t WHERE i % 3 = 0",
-        "other: CHECKPOINT",
-        "add(24500, 39000)",
-        "other: INSERT INTO u SELECT i FROM range(5000) r(i)",
-        "COMMIT",
-        "add(40000, 44000)",
-        "CHECKPOINT",
-    ];
-    for step in steps {
+    for &step in steps {
         let (before, log_before) = (contents(&mut ClientContext::new(db.clone())).unwrap(), log());
         blocks(&db).record_changes();
         let result = pair.run(step);
@@ -554,6 +793,38 @@ fn a_crash_during_or_after_the_inserts_loses_nothing() {
     assert!(opened > 60, "{opened} states");
 }
 
+#[test]
+fn a_crash_during_or_after_the_inserts_loses_nothing() {
+    let steps = [
+        "BEGIN",
+        "add(10000, 24500)",
+        "other: DELETE FROM t WHERE i % 3 = 0",
+        "other: CHECKPOINT",
+        "add(24500, 39000)",
+        "other: INSERT INTO u SELECT i FROM range(5000) r(i)",
+        "COMMIT",
+        "add(40000, 44000)",
+        "CHECKPOINT",
+    ];
+    crash("crash", &steps);
+}
+
+#[test]
+fn a_crash_while_or_after_a_table_is_made_loses_nothing() {
+    let steps = [
+        "BEGIN",
+        "make(0, 14500)",
+        "other: DELETE FROM t WHERE i % 3 = 0",
+        "DELETE FROM n WHERE i < 100",
+        "INSERT INTO n SELECT i, md5(i::VARCHAR) FROM range(100000, 114500) r(i)",
+        "other: INSERT INTO u SELECT i FROM range(5000) r(i)",
+        "COMMIT",
+        "add(40000, 44000)",
+        "CHECKPOINT",
+    ];
+    crash("crash-made", &steps);
+}
+
 /// Two transactions that insert at once, each beside the other's blocks and the checkpoints of a third connection.
 #[test]
 fn transactions_that_insert_at_once() {
@@ -575,6 +846,9 @@ fn transactions_that_insert_at_once() {
                         let result = pair.run(&format!("add({from}, {})", from + 12000));
                         assert_eq!(result, ["12000"], "thread {thread} round {round}");
                     }
+                    let made =
+                        format!("CREATE TABLE made_{thread}_{round} AS SELECT i, {ROWS} AS s FROM range(12000) r(i)");
+                    assert_eq!(pair.run(&made), ["12000"], "thread {thread} round {round}");
                     let end = if round % 3 == 2 { "ROLLBACK" } else { "COMMIT" };
                     let result = pair.run(end);
                     assert!(
@@ -598,6 +872,19 @@ fn transactions_that_insert_at_once() {
         "SELECT count(*), count(DISTINCT i), count(DISTINCT rowid), bool_and(s = {ROWS}),
          (SELECT count(*) FROM (SELECT i // 100000 FROM t GROUP BY 1 HAVING count(*) = 36000)) FROM t"
     );
+    // 6 of each connection's 8 transactions commit
+    let every: Vec<String> = (0..3)
+        .flat_map(|thread| [0, 1, 3, 4, 6, 7].map(|round| format!("FROM made_{thread}_{round}")))
+        .collect();
+    let made = format!(
+        "SELECT count(*), sum(i), bool_and(s = {ROWS}) FROM ({})",
+        every.join(" UNION ALL ")
+    );
+    let expected_made = ["216000", "1295892000", "true"];
+    assert_eq!(
+        texts(&mut ClientContext::new(db.clone()), &made).unwrap(),
+        expected_made
+    );
     let rows = (transactions * 36000).to_string();
     let expected = [
         rows.clone(),
@@ -612,6 +899,7 @@ fn transactions_that_insert_at_once() {
         let db = open(&path).unwrap();
         let mut connection = ClientContext::new(db.clone());
         assert_eq!(texts(&mut connection, &check).unwrap(), expected, "opened {round}");
+        assert_eq!(texts(&mut connection, &made).unwrap(), expected_made, "opened {round}");
         connection.query("CHECKPOINT").unwrap();
     }
 }
@@ -628,6 +916,8 @@ fn a_transaction_that_ends_without_its_rows_gives_back_its_blocks() {
         "add(10000, 24500)",
         "add(24500, 39000)",
         "DELETE FROM t WHERE i = 12000",
+        "make(0, 14500)",
+        "ALTER TABLE n ADD COLUMN x INTEGER",
     ];
     let refused = |result: Vec<String>, how: &str| {
         assert!(
@@ -649,7 +939,7 @@ fn a_transaction_that_ends_without_its_rows_gives_back_its_blocks() {
         pair.run("BEGIN");
         for insert in inserts {
             let result = pair.run(insert);
-            assert!(!result[0].starts_with("error"), "{end}: {result:?}");
+            assert!(!result.concat().starts_with("error"), "{end}: {result:?}");
             assert!(
                 taken(&db) > before,
                 "{end}: {} after {insert}, {before} before",
@@ -700,9 +990,8 @@ fn a_transaction_that_ends_without_its_rows_gives_back_its_blocks() {
 
 /// The disk is full at each block that the inserts and the commit write: what fails is refused as a whole, and the
 /// database goes on once there is room.
-#[test]
-fn a_full_disk_refuses_the_transaction() {
-    let folder = Folder::new("full");
+fn full_disk(name: &str, steps: &[&str]) {
+    let folder = Folder::new(name);
     let start = folder.0.join("start.db");
     drop(
         START
@@ -722,12 +1011,6 @@ fn a_full_disk_refuses_the_transaction() {
         let mut pair = Pair::of(&db);
         pair.run("BEGIN");
         blocks(&db).leave_room(room);
-        let steps = [
-            "add(10000, 24500)",
-            "DELETE FROM t WHERE i = 12000",
-            "add(24500, 27000)",
-            "COMMIT",
-        ];
         let failed = steps
             .iter()
             .position(|step| pair.run(step).first().is_some_and(|v| v.starts_with("error")));
@@ -756,11 +1039,32 @@ fn a_full_disk_refuses_the_transaction() {
     }
 }
 
+#[test]
+fn a_full_disk_refuses_the_transaction() {
+    let steps = [
+        "add(10000, 24500)",
+        "DELETE FROM t WHERE i = 12000",
+        "add(24500, 27000)",
+        "COMMIT",
+    ];
+    full_disk("full", &steps);
+}
+
+#[test]
+fn a_full_disk_refuses_the_transaction_that_makes_a_table() {
+    let steps = [
+        "make(0, 14500)",
+        "DELETE FROM n WHERE i = 12000",
+        "INSERT INTO n SELECT i, md5(i::VARCHAR) FROM range(2500) r(i)",
+        "COMMIT",
+    ];
+    full_disk("full-made", &steps);
+}
+
 /// The disk is full at each block of a commit that writes the rest of two tables: those that the first got are free
 /// again too.
-#[test]
-fn a_full_disk_at_the_commit_of_two_tables() {
-    let folder = Folder::new("two");
+fn full_disk_at_the_commit(name: &str, rows: &dyn Fn(&str) -> String) {
+    let folder = Folder::new(name);
     let start = folder.0.join("start.db");
     drop(
         [
@@ -773,7 +1077,6 @@ fn a_full_disk_at_the_commit_of_two_tables() {
         .map(|statement| Pair::of(&open(&start).unwrap()).run(statement))
         .collect::<Vec<_>>(),
     );
-    let rows = |table: &str| format!("INSERT INTO {table} SELECT i, {ROWS} FROM range(10000, 24500) r(i)");
     let mut refused = 0;
     for room in 0.. {
         let path = folder.0.join("full.db");
@@ -811,6 +1114,20 @@ fn a_full_disk_at_the_commit_of_two_tables() {
     assert!(refused > 2, "{refused} commits refused");
 }
 
+#[test]
+fn a_full_disk_at_the_commit_of_two_tables() {
+    full_disk_at_the_commit("two", &|table| {
+        format!("INSERT INTO {table} SELECT i, {ROWS} FROM range(10000, 24500) r(i)")
+    });
+}
+
+#[test]
+fn a_full_disk_at_the_commit_of_two_tables_it_made() {
+    full_disk_at_the_commit("two-made", &|table| {
+        format!("CREATE TABLE {table}2 AS SELECT i, {ROWS} AS s FROM range(14500) r(i)")
+    });
+}
+
 /// A log that can't be written takes the database down, as after any commit; what was confirmed is there after it.
 #[test]
 fn a_commit_that_the_log_has_no_room_for() {
@@ -821,7 +1138,7 @@ fn a_commit_that_the_log_has_no_room_for() {
         START.iter().for_each(|statement| drop(Pair::of(&db).run(statement)));
         let expected = contents(&mut ClientContext::new(db.clone())).unwrap();
         let mut pair = Pair::of(&db);
-        ["BEGIN", "add(10000, 19000)"]
+        ["BEGIN", "add(10000, 19000)", "make(0, 9000)"]
             .iter()
             .for_each(|statement| drop(pair.run(statement)));
         db.leave_room_in_log(room, true);
@@ -878,6 +1195,8 @@ fn attached_databases() {
                 );
                 connection.query(&insert).unwrap();
             }
+            let made = format!("CREATE TABLE {name}.made{round} AS SELECT i, {ROWS} AS s FROM range(20000) r(i)");
+            connection.query(&made).unwrap();
             if round < 2 {
                 assert!(size(name) > before + 300_000 || round == 1, "{name}: written ahead");
             }
@@ -889,6 +1208,11 @@ fn attached_databases() {
             let sum = format!("SELECT count(*), count(DISTINCT i), min(i), bool_and(s = {ROWS}) FROM {name}.t");
             let expected = ["80000", "80000", "40000", "true"];
             assert_eq!(texts(&mut connection, &sum).unwrap(), expected, "{name}, round {round}");
+            for made in 1..3 {
+                let sum = format!("SELECT count(*), sum(i), bool_and(s = {ROWS}) FROM {name}.made{made}");
+                let expected = ["20000", "199990000", "true"];
+                assert_eq!(texts(&mut connection, &sum).unwrap(), expected, "{name}, round {round}");
+            }
             connection.query(&format!("CHECKPOINT {name}; DETACH {name}")).unwrap();
         }
         attach(&mut connection);
@@ -897,21 +1221,18 @@ fn attached_databases() {
 
 /// What is known of the rows after the commit is what is known of them after the same inserts without a transaction, and
 /// so is where they are, also once a checkpoint wrote the file.
-#[test]
-fn statistics_and_row_groups_are_those_of_inserts_without_a_transaction() {
-    let folder = Folder::new("statistics");
+fn statistics(name: &str, steps: &[&str]) {
+    let folder = Folder::new(name);
     let mut found = Vec::new();
     for transaction in [false, true] {
         let path = folder.0.join(format!("{transaction}.db"));
         let db = open(&path).unwrap();
         let mut pair = Pair::of(&db);
         let mut results = Vec::new();
-        pair.run("CREATE TABLE t(i BIGINT, s VARCHAR)");
         if transaction {
             pair.run("BEGIN");
         }
-        pair.run("add(0, 20480)");
-        pair.run("add(20480, 30720)");
+        steps.iter().for_each(|step| drop(pair.run(step)));
         if transaction {
             pair.run("COMMIT");
         }
@@ -945,6 +1266,14 @@ fn statistics_and_row_groups_are_those_of_inserts_without_a_transaction() {
         with.1,
         without.1
     );
+}
+
+#[test]
+fn statistics_and_row_groups_are_those_of_inserts_without_a_transaction() {
+    let made = "CREATE TABLE t(i BIGINT, s VARCHAR)";
+    statistics("statistics", &[made, "add(0, 20480)", "add(20480, 30720)"]);
+    let made = format!("CREATE TABLE t AS SELECT i, {ROWS} AS s FROM range(30720) r(i)");
+    statistics("statistics-made", &[&made]);
 }
 
 /// A table that an ALTER made anew has its large inserts written ahead as before, in a transaction and without one.
@@ -1021,6 +1350,13 @@ fn a_failed_insert_that_the_transaction_survives() {
         assert!(failed[0].starts_with("error: Parser Error"), "{failed:?}");
         assert_eq!(contents(&mut pair.0).unwrap(), expected, "up to {last}");
     }
+    let failed = pair.run(
+        "CREATE TABLE n AS SELECT i, coalesce(json_deserialize_sql(CASE WHEN i = 20000 THEN 'no' || i END), 'x') AS s
+         FROM range(20001) r(i)",
+    );
+    assert!(failed[0].starts_with("error: Parser Error"), "{failed:?}");
+    assert_eq!(contents(&mut pair.0).unwrap(), expected);
+    assert_eq!(pair.run("make(0, 14500)"), ["14500"]);
     assert_eq!(pair.run("add(24500, 27000)"), ["2500"]);
     let expected = contents(&mut pair.0).unwrap();
     let committed = pair.run("COMMIT");
@@ -1034,5 +1370,123 @@ fn a_failed_insert_that_the_transaction_survives() {
         let mut connection = ClientContext::new(db.clone());
         assert_eq!(contents(&mut connection).unwrap(), expected, "opened {round}");
         connection.query("CHECKPOINT").unwrap();
+    }
+}
+
+/// Keys and indexes of tables made in one transaction, one of which references the other, find their rows by the ids
+/// that these have after the commit, as does a view.
+#[test]
+fn keys_between_tables_that_a_transaction_made() {
+    let folder = Folder::new("keys");
+    let path = folder.0.join("keys.db");
+    let db = open(&path).unwrap();
+    let mut pair = Pair::of(&db);
+    for statement in [
+        "BEGIN",
+        "CREATE TABLE n(i BIGINT PRIMARY KEY, s VARCHAR)",
+        "INSERT INTO n SELECT i, md5(i::VARCHAR) FROM range(25000) r(i)",
+        "DELETE FROM n WHERE i % 5000 < 700",
+        "UPDATE n SET s = 'new' WHERE i % 5000 = 1000",
+        "CREATE TABLE c(i BIGINT REFERENCES n(i), k BIGINT)",
+        "INSERT INTO c SELECT i, i * 2 FROM n WHERE i % 2 = 0",
+        "CREATE TABLE plain AS SELECT * FROM n",
+        "DELETE FROM plain WHERE i = 701",
+        "CREATE INDEX plain_i ON plain(i)",
+        "CREATE VIEW seen AS SELECT i, s FROM plain",
+        "ALTER TABLE plain ADD COLUMN x INTEGER",
+        "COMMIT",
+    ] {
+        let result = pair.run(statement).concat();
+        assert!(!result.starts_with("error"), "{statement}: {result}");
+    }
+    let check = |pair: &mut Pair, when: &str| {
+        for (sql, expected) in [
+            ("SELECT count(*), count(DISTINCT i) FROM n", "21500 21500"),
+            ("SELECT s FROM n WHERE i = 6000", "new"),
+            ("SELECT s = md5('24999') FROM n WHERE i = 24999", "true"),
+            ("SELECT count(*) FROM n WHERE i = 5000", "0"),
+            (
+                "SELECT count(*), bool_and(s IS NOT NULL) FROM c JOIN n USING (i)",
+                "10750 true",
+            ),
+            ("SELECT s = md5('702') FROM plain WHERE i = 702", "true"),
+            ("SELECT count(*), max(i) FROM seen", "21499 24999"),
+        ] {
+            assert_eq!(pair.run(sql).join(" "), expected, "{when}: {sql}");
+        }
+        for refused in [
+            "INSERT INTO n VALUES (24999, 'x')",
+            "INSERT INTO c VALUES (5000, 1)",
+            "DELETE FROM n WHERE i = 24998",
+        ] {
+            assert!(
+                pair.run(refused).concat().starts_with("error: Constraint"),
+                "{when}: {refused}"
+            );
+        }
+        for goes in ["INSERT INTO n VALUES (5000, 'x')", "DELETE FROM n WHERE i = 5000"] {
+            assert_eq!(pair.run(goes), ["1"], "{when}: {goes}");
+        }
+    };
+    check(&mut pair, "after the commit");
+    drop((pair, db));
+    for round in 0..3 {
+        let db = open(&path).unwrap();
+        let mut pair = Pair::of(&db);
+        check(&mut pair, &format!("opened {round}"));
+        pair.run("CHECKPOINT");
+        check(&mut pair, &format!("checkpoint {round}"));
+    }
+}
+
+/// A commit that is refused for what others did meanwhile: the blocks of the tables it made are free, and the next
+/// checkpoint makes the file as small as before.
+#[test]
+fn a_refused_commit_leaves_the_file_as_small_as_before() {
+    let folder = Folder::new("refused");
+    let path = folder.0.join("rows.db");
+    let db = open(&path).unwrap();
+    START.iter().for_each(|statement| drop(Pair::of(&db).run(statement)));
+    let size = || std::fs::metadata(&path).unwrap().len();
+    // others make a table or a view of the name while the rows are read, and drop the one the transaction added to
+    for (others, before, undo) in [
+        ("other: CREATE TABLE n(i BIGINT)", true, "DROP TABLE n"),
+        ("other: CREATE VIEW n AS SELECT 1 AS i", true, "DROP VIEW n"),
+        ("other: DROP TABLE u", false, "CREATE TABLE u(i BIGINT)"),
+    ] {
+        let mut pair = Pair::of(&db);
+        pair.run("CHECKPOINT");
+        pair.run("CHECKPOINT");
+        let (blocks_before, size_before) = (taken(&db), size());
+        let expected = contents(&mut pair.1).unwrap();
+        let steps = if before {
+            ["BEGIN", "INSERT INTO u VALUES (-1)", others, "make(0, 60000)"]
+        } else {
+            ["BEGIN", "INSERT INTO u VALUES (-1)", "make(0, 60000)", others]
+        };
+        for (step, statement) in steps.iter().enumerate() {
+            let result = pair.run(statement).concat();
+            assert_eq!(
+                result.starts_with("error"),
+                before && step == 3,
+                "{statement}: {result}"
+            );
+        }
+        if before {
+            pair.run("ROLLBACK");
+        } else {
+            assert!(taken(&db) > blocks_before + 50, "{others}: {} blocks", taken(&db));
+            assert!(pair.run("COMMIT").concat().starts_with("error"), "{others}");
+        }
+        assert_eq!(taken(&db), blocks_before, "{others}");
+        pair.run(undo);
+        assert_eq!(contents(&mut pair.0).unwrap(), expected, "{others}");
+        pair.run("CHECKPOINT");
+        pair.run("CHECKPOINT");
+        assert!(
+            size() <= size_before + 4 * BLOCK_SIZE as u64,
+            "{others}: {} bytes, {size_before} before",
+            size()
+        );
     }
 }
