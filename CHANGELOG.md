@@ -183,6 +183,9 @@
 - Window functions whose rows went to disk read each large partition back with several threads: with 60 million rows in 50
   partitions, a `memory_limit` of 1 GB and 16 threads, a query takes two thirds of the time
   ([#99](https://github.com/pintaildb/pintaildb/pull/99)).
+- Aggregates with ORDER BY inside, such as `list(x ORDER BY y)` and `string_agg(name, ', ' ORDER BY id)`, are 4 to 10 times as
+  fast with GROUP BY over many groups, and 3 times without GROUP BY
+  ([#104](https://github.com/pintaildb/pintaildb/pull/104)).
 
 ## 0.2.2
 
