@@ -771,6 +771,56 @@ fn has_side_effects(op: &LogicalOperator) -> bool {
     ) || op.children.iter().any(has_side_effects)
 }
 
+/// The plans that `op` runs while its rows come, once for each round, for each row or value of its input, or when an
+/// expression first needs them: they are not among its children.
+fn plans_run_later(op: &LogicalOperator) -> Vec<&LogicalOperator> {
+    let mut plans = Vec::new();
+    match &op.kind {
+        LogicalOperatorKind::RecursiveCte { recursive, .. } => plans.push(&**recursive),
+        LogicalOperatorKind::LateralJoin { right, .. } => plans.push(&**right),
+        _ => {}
+    }
+    // `expressions` leaves out those of joins
+    let conditions = match &op.kind {
+        LogicalOperatorKind::Join { conditions, .. }
+        | LogicalOperatorKind::DelimJoin { conditions, .. }
+        | LogicalOperatorKind::MarkJoin { conditions, .. }
+        | LogicalOperatorKind::AsOfJoin { conditions, .. } => conditions.as_slice(),
+        _ => &[],
+    };
+    let sides = conditions
+        .iter()
+        .flat_map(|condition| [&condition.left, &condition.right]);
+    for expr in op.expressions().into_iter().chain(sides) {
+        subquery_plans(expr, &mut plans);
+    }
+    plans
+}
+
+/// The plans of the subqueries in `expr`, added to `plans`.
+fn subquery_plans<'a>(expr: &'a BoundExpr, plans: &mut Vec<&'a LogicalOperator>) {
+    if let BoundExprKind::Subquery { subquery, .. } = &expr.kind {
+        plans.push(&subquery.plan);
+    }
+    for child in expr.children() {
+        subquery_plans(child, plans);
+    }
+}
+
+/// Whether `op` reads `table`, or a transaction's copy of it, in any of its parts.
+fn reads_table(op: &LogicalOperator, table: &crate::catalog::TableCatalogEntry) -> bool {
+    matches!(&op.kind, LogicalOperatorKind::Get { table: read, .. } if read.lineage == table.lineage)
+        || op.children.iter().any(|child| reads_table(child, table))
+        || plans_run_later(op).into_iter().any(|plan| reads_table(plan, table))
+}
+
+/// Whether `op` reads `table` in a part that can run after its first rows came ([`plans_run_later`]). Its other scans
+/// read the rows there were when they started.
+fn reads_table_later(op: &LogicalOperator, table: &crate::catalog::TableCatalogEntry) -> bool {
+    plans_run_later(op).into_iter().any(|plan| reads_table(plan, table))
+        || op.children.iter().any(|child| reads_table_later(child, table))
+}
+
 /// `ContainsRecursiveCTE` of `CreatePlan(LogicalMaterializedCTE &)`
 fn contains_recursive_cte(op: &LogicalOperator) -> bool {
     matches!(op.kind, LogicalOperatorKind::RecursiveCte { .. }) || op.children.iter().any(contains_recursive_cte)
@@ -803,6 +853,8 @@ struct Build {
     partitioned: bool,
     child_cardinality: u64,
     cte_fanout: Option<(bool, bool, u64)>,
+    /// of an INSERT, whether its query reads the table again while its rows come
+    read_again: bool,
 }
 
 /// Plans `op` and, first, its children. This is the only frame on the stack for each level of the plan: what is done
@@ -824,10 +876,19 @@ pub(crate) fn create_physical(op: LogicalOperator) -> Box<dyn PhysicalOperator> 
                     partitioned,
                     child_cardinality,
                     cte_fanout,
+                    read_again,
                 } = *build;
                 let mut children: Vec<_> = children.into_iter().map(create_physical).collect();
                 tell_columns_read(&kind, &mut children);
-                break physical_of(kind, types, children, partitioned, child_cardinality, cte_fanout);
+                break physical_of(
+                    kind,
+                    types,
+                    children,
+                    partitioned,
+                    child_cardinality,
+                    cte_fanout,
+                    read_again,
+                );
             }
         }
     };
@@ -881,6 +942,10 @@ fn prepare(mut op: LogicalOperator) -> Prepared {
         LogicalOperatorKind::Sample { .. } => op.children.first().map_or(0, base_cardinality),
         _ => 0,
     };
+    let read_again = match &op.kind {
+        LogicalOperatorKind::Insert { table, .. } => op.children.iter().any(|child| reads_table_later(child, table)),
+        _ => false,
+    };
     Prepared::Build(Box::new(Build {
         kind: op.kind,
         types,
@@ -888,6 +953,7 @@ fn prepare(mut op: LogicalOperator) -> Prepared {
         partitioned,
         child_cardinality,
         cte_fanout,
+        read_again,
     }))
 }
 
@@ -978,6 +1044,7 @@ fn physical_of(
     partitioned: bool,
     child_cardinality: u64,
     cte_fanout: Option<(bool, bool, u64)>,
+    read_again: bool,
 ) -> Box<dyn PhysicalOperator> {
     match kind {
         LogicalOperatorKind::Get {
@@ -1514,6 +1581,8 @@ fn physical_of(
         } => {
             let empty = || Mutex::new(ColumnDataCollection::new(table.types()));
             let (pending, output) = (empty(), empty());
+            // an ON CONFLICT keeps them until the end in any case
+            let aside = (read_again && on_conflict.is_none()).then(|| special_joins::GatheredSide::new(table.types()));
             Box::new(PhysicalInsert {
                 types,
                 column_index_map,
@@ -1522,6 +1591,7 @@ fn physical_of(
                 first_new_row: Mutex::new(None),
                 returning,
                 on_conflict: on_conflict.map(|action| *action),
+                aside,
                 pending,
                 output,
                 table,
