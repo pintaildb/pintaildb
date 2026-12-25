@@ -954,6 +954,8 @@ pub struct IndexCatalogEntry {
     /// `ART::storage_version` of an index a file had: `Some(None)` where the file says none
     /// (`StorageVersion::INVALID`, of before v1.5.0). `None` for a new index, which has the version of its file.
     pub storage_version: Option<Option<u64>>,
+    /// Why its key can't be evaluated: what it names was not found as the file was opened. Its database can only be read.
+    pub unresolved: Option<String>,
 }
 
 /// The tree of a key, for scans.

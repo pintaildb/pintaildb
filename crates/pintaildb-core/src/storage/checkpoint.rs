@@ -126,8 +126,7 @@ pub struct StoredSequence {
     pub cycle: bool,
 }
 
-/// An entry of the catalog of a file. The file has them in an order in which each comes after what
-/// it depends on, so they are kept in it.
+/// An entry of the catalog of a file.
 #[derive(Debug, Clone)]
 pub enum StoredEntry {
     /// the schemas from the outermost down to it
@@ -167,6 +166,21 @@ pub enum StoredEntry {
         schema: String,
         trigger: Box<crate::catalog::TriggerCatalogEntry>,
     },
+}
+
+impl StoredEntry {
+    /// Where it goes when a file is loaded, entries of the same place in the order of the file. The defaults, checks,
+    /// generated columns and index keys of a table are bound then, and can use the types, sequences and macros of any
+    /// schema, which themselves are only read.
+    pub fn load_order(&self) -> u8 {
+        match self {
+            Self::Schema(_) => 0,
+            Self::Type { .. } => 1,
+            Self::Sequence { .. } => 2,
+            Self::Macro { .. } => 3,
+            Self::Table(_) | Self::View { .. } | Self::Index(..) | Self::Trigger { .. } => 4,
+        }
+    }
 }
 
 /// The catalog of a file.

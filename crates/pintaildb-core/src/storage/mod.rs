@@ -100,6 +100,8 @@ pub fn load_database(
         *skipped = damaged::skip_damaged_rows(&buffer, &mut stored.entries)?;
     }
     let mut replay = wal::Replay::new(buffer.clone(), catalog);
+    // up to 0.2.3 a file has its schemas one after the other, so that a table can come before what it is made of
+    stored.entries.sort_by_key(checkpoint::StoredEntry::load_order);
     for entry in stored.entries {
         replay.add_entry(entry)?;
     }

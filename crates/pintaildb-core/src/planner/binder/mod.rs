@@ -1243,6 +1243,8 @@ pub struct Binder<'a> {
     /// The schema unqualified tables are looked up in before the default one: the schema of the
     /// view being bound (`GetSearchPath`).
     search_schema: Option<String>,
+    /// Binding an entry of a file that is being opened ([`Self::or_unresolved`]).
+    loading: bool,
     /// The database `catalog` is, where that is not the one the statement runs in: that of a view being bound.
     view_database: Option<String>,
     /// The attached database of the macro whose body is being bound, which names that nothing else has are looked up
@@ -1400,6 +1402,7 @@ impl<'a> Binder<'a> {
             subquery_group_expressions: false,
             bound_views: Vec::new(),
             search_schema: None,
+            loading: false,
             view_database: None,
             macro_database: None,
             in_definition: false,
