@@ -287,6 +287,8 @@ states against `memory_limit` belongs in the first version.
 Logistic regression reads its rows again for each step. Its state keeps the rows (`KeptRows` in
 `pintaildb-core/src/execution/kept_rows.rs`):
 
+- **A fit uses its rows up.** A window whose frame grows from row to row finishes the same state after each row, so there it is an error
+  (`take_rows`). Models from sums (§4.1) work there.
 - **Blocks** of up to 2048 rows, column by column, 1 MB at most. A block stays in memory while less than half of `memory_limit` is in use, and
   goes to a temporary file otherwise. So a fit works on more rows than there is room for, but each step then reads the file.
 - **Threads:** when all rows are in, the query's threads take the blocks one after another. This is within one group; groups are fitted one

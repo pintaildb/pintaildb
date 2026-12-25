@@ -181,7 +181,10 @@ accuracy|roc_auc
 
 - If a line separates the labels without an error and `alpha` is 0, no weights are the best: `converged` is `FALSE`. Give a penalty then.
 - The model is `NULL` where all labels are the same.
-- Rows with a `NULL` in the label or in an input are left out. NaN and infinity are errors. A model has 1000 inputs at most.
+- A fit leaves out rows with a `NULL` in the label or in an input, and a prediction gives `NULL` where an input is `NULL`. NaN and
+  infinity are errors in both. A model has 1000 inputs at most.
+- As a window function, `logistic_regression(...) OVER (PARTITION BY ...)` works. With an `ORDER BY` whose frame grows from row to row it
+  is an error, as each row would need a fit of its own.
 - The penalty treats inputs by their size. Where the units differ, scale the inputs first ([Preparation](#preparation)).
 - The rows are read several times. Those that don't fit into half of `memory_limit` wait in the temporary directory, which takes longer.
 
