@@ -419,8 +419,12 @@ Built in phase 406, in a simpler form than a "sink blocked, reschedule later" re
 parallel worker to stop at the end of its morsel (`pause_local`); the worker's local state is kept, and the
 workers resume once `wait_resume` says the exchange has room. No pool thread waits. Serial sinks block their
 own driver thread, which is safe because fragments run on threads of their own (`run_fragments`), never on the
-worker pool. Exchange sources wait for frames the same way. Still planned: true rescheduling, so that a
-fragment waiting for input holds no thread, which many fragments per node will need, and pausing within a
+worker pool. Exchange sources wait for frames on that thread too, and the pool's threads share the frames
+(`execution/arrivals.rs`): the fragment's thread gives a frame that no pool thread took to one more of them, up to the
+query's threads. That one goes on with the frames that are there, and is free again once there are none. The number of
+a frame is its batch, so sinks that keep the order of a scan keep that of an exchange. Before, the fragment's thread
+did all the work behind an exchange alone. Still planned: true rescheduling, so that a
+fragment waiting for input holds no thread at all, which many fragments per node will need, and pausing within a
 morsel, since a buffer can overshoot its cap by up to one morsel per thread today.
 
 ### 5.3 Transport

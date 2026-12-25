@@ -1,6 +1,6 @@
 use super::*;
 use crate::execution::execute_plan_with;
-use crate::execution::physical::{PhysicalChunkScan, PhysicalOperator, SharedSourceState, SourceState};
+use crate::execution::physical::{LocalSinkState, PhysicalChunkScan, PhysicalOperator, SharedSourceState, SourceState};
 use parking_lot::Mutex;
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, SortKeys};
 use pintaildb_common::types::LogicalType;
@@ -832,4 +832,297 @@ fn a_stream_compresses_only_when_the_link_is_the_limit() {
     assert_eq!(compressed(8_000.0, true).0, 0);
     // data that hardly compresses doesn't pay even over a slow link
     assert_eq!(compressed(slow, false).0, 0);
+}
+
+/// What a test has a sink do.
+type Happens = fn() -> Result<()>;
+
+/// A sink that threads share, which keeps the values of each batch.
+#[derive(Debug)]
+struct CollectBatches {
+    types: Vec<LogicalType>,
+    children: Vec<Box<dyn PhysicalOperator>>,
+    batches: Mutex<BTreeMap<usize, Vec<i64>>>,
+    /// how many threads gave their rows
+    threads: AtomicUsize,
+    /// what happens at this value
+    at: Option<(i64, Happens)>,
+}
+
+impl CollectBatches {
+    fn of_partition(transport: &Arc<dyn ExchangeTransport>, id: ExchangeId, partition: usize) -> Self {
+        let types = vec![LogicalType::BIGINT];
+        Self {
+            types: types.clone(),
+            children: vec![Box::new(PhysicalExchangeSource {
+                types,
+                transport: Arc::clone(transport),
+                id,
+                partition,
+            })],
+            batches: Mutex::default(),
+            threads: AtomicUsize::new(0),
+            at: None,
+        }
+    }
+
+    /// The values in the order of their batches.
+    fn values(&self) -> Vec<i64> {
+        self.batches.lock().values().flatten().copied().collect()
+    }
+}
+
+impl PhysicalOperator for CollectBatches {
+    fn name(&self) -> &'static str {
+        "COLLECT_BATCHES"
+    }
+    fn types(&self) -> &[LogicalType] {
+        &self.types
+    }
+    fn children(&self) -> &[Box<dyn PhysicalOperator>] {
+        &self.children
+    }
+    fn is_sink(&self) -> bool {
+        true
+    }
+    fn sink(&self, chunk: &DataChunk) -> Result<()> {
+        self.batches.lock().entry(0).or_default().extend(values(chunk));
+        Ok(())
+    }
+    fn parallel_sink(&self) -> bool {
+        true
+    }
+    fn local_sink_state(&self) -> LocalSinkState {
+        Box::new(BTreeMap::<usize, Vec<i64>>::new())
+    }
+    fn sink_local(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
+        let local = local.downcast_mut::<BTreeMap<usize, Vec<i64>>>().unwrap();
+        let values = values(chunk);
+        if let Some((at, happens)) = self.at
+            && values.contains(&at)
+        {
+            happens()?;
+        }
+        assert!(
+            local.last_key_value().is_none_or(|(last, _)| *last <= batch),
+            "a thread's batches only grow"
+        );
+        local.entry(batch).or_default().extend(values);
+        Ok(())
+    }
+    fn combine_local(&self, local: LocalSinkState) -> Result<()> {
+        let local = *local.downcast::<BTreeMap<usize, Vec<i64>>>().unwrap();
+        if !local.is_empty() {
+            self.threads.fetch_add(1, Ordering::Relaxed);
+        }
+        for (batch, values) in local {
+            let before = self.batches.lock().insert(batch, values);
+            assert!(before.is_none(), "one thread reads a frame");
+        }
+        Ok(())
+    }
+}
+
+fn pool_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get())
+}
+
+#[test]
+fn threads_that_share_a_partition_keep_its_order() {
+    for encoded in [false, true] {
+        for threads in [1, 2, 4] {
+            let transport: Arc<dyn ExchangeTransport> = Arc::new(if encoded {
+                InMemoryTransport::encoded(FrameEncoding {
+                    target_bytes: 4 << 10,
+                    compression: StreamCompression::None,
+                })
+            } else {
+                InMemoryTransport::new()
+            });
+            // all is there before it is read, so that every thread finds some
+            transport.open(ID, spec(1, 1, usize::MAX)).unwrap();
+            let source = PhysicalChunkScan {
+                types: vec![LogicalType::BIGINT],
+                chunks: Arc::new(input(300_000, 500)),
+            };
+            let sink = PhysicalExchangeSink::new(Box::new(source), Arc::clone(&transport), ID, Partitioning::Gather, 1);
+            execute_plan_with(&sink, 1).unwrap();
+            let consumer = CollectBatches::of_partition(&transport, ID, 0);
+            run_fragments(
+                transport.as_ref(),
+                &[ID],
+                vec![Box::new(|| execute_plan_with(&consumer, threads))],
+            )
+            .unwrap();
+            assert_eq!(consumer.values(), (0..300_000).collect::<Vec<_>>(), "{threads} threads");
+            assert!(consumer.threads.load(Ordering::Relaxed) <= threads);
+        }
+    }
+}
+
+/// Two exchanges one after the other, both with little room, whose readers may each use more threads than there are.
+#[test]
+fn more_readers_than_threads_leave_some_to_the_writers() {
+    const SECOND: ExchangeId = ExchangeId { query: 1, exchange: 1 };
+    const PARTITIONS: usize = 3;
+    let threads = pool_threads() + 3;
+    let transport: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::new());
+    transport.open(ID, spec(PARTITIONS, 1, 4_000)).unwrap();
+    transport.open(SECOND, spec(PARTITIONS, PARTITIONS, 4_000)).unwrap();
+    let source = Morsels {
+        types: vec![LogicalType::BIGINT],
+        chunks: Arc::new(input(200_000, 250)),
+    };
+    let hash = || Partitioning::Hash(vec![0]);
+    let first = PhysicalExchangeSink::new(Box::new(source), Arc::clone(&transport), ID, hash(), PARTITIONS);
+    let between: Vec<PhysicalExchangeSink> = (0..PARTITIONS)
+        .map(|partition| {
+            let source = PhysicalExchangeSource {
+                types: vec![LogicalType::BIGINT],
+                transport: Arc::clone(&transport),
+                id: ID,
+                partition,
+            };
+            PhysicalExchangeSink::new(
+                Box::new(source),
+                Arc::clone(&transport),
+                SECOND,
+                Partitioning::RoundRobin,
+                PARTITIONS,
+            )
+        })
+        .collect();
+    let last: Vec<CollectBatches> = (0..PARTITIONS)
+        .map(|partition| CollectBatches::of_partition(&transport, SECOND, partition))
+        .collect();
+    let mut fragments: Vec<Fragment<'_>> = vec![Box::new(|| execute_plan_with(&first, threads))];
+    for sink in &between {
+        fragments.push(Box::new(move || execute_plan_with(sink, threads)));
+    }
+    for sink in &last {
+        fragments.push(Box::new(move || execute_plan_with(sink, threads)));
+    }
+    run_fragments(transport.as_ref(), &[ID, SECOND], fragments).unwrap();
+    let all = last.iter().flat_map(CollectBatches::values).collect();
+    assert_eq!(sorted(all), (0..200_000).collect::<Vec<_>>());
+}
+
+#[test]
+fn readers_hold_no_thread_while_they_wait() {
+    let threads = pool_threads();
+    let transport: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::new());
+    transport.open(ID, spec(1, 1, DEFAULT_BYTE_CAP)).unwrap();
+    let consumer = CollectBatches::of_partition(&transport, ID, 0);
+    let producer = || {
+        // the readers have had frames, and wait for more
+        for value in 0..64 {
+            transport.push(ID, 0, chunk([value]).into())?;
+        }
+        while !matches!(transport.fetch(ID, 0, 64), Ok(Fetch::NotReady)) || consumer_behind(&transport) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let free = all_workers_free(threads, Duration::from_secs(20));
+        transport.push(ID, 0, chunk([64]).into())?;
+        transport.producer_done(ID)?;
+        assert!(free, "a reader without rows held a thread");
+        Ok(())
+    };
+    run_fragments(
+        transport.as_ref(),
+        &[ID],
+        vec![Box::new(|| execute_plan_with(&consumer, threads)), Box::new(producer)],
+    )
+    .unwrap();
+    assert_eq!(consumer.values(), (0..65).collect::<Vec<_>>());
+}
+
+/// Whether the reader of partition 0 has not taken the first 64 frames yet: those it took can't be fetched again.
+fn consumer_behind(transport: &Arc<dyn ExchangeTransport>) -> bool {
+    transport.fetch(ID, 0, 63).is_ok()
+}
+
+/// The result of a query whose producer goes on for ever and whose readers do `at` at value 1000.
+fn endless(at: Happens) -> Result<()> {
+    let transport: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::new());
+    transport.open(ID, spec(1, 1, 800)).unwrap();
+    let mut consumer = CollectBatches::of_partition(&transport, ID, 0);
+    consumer.at = Some((1000, at));
+    let producer = || {
+        for value in 0.. {
+            if !transport.push(ID, 0, chunk([value]).into())? {
+                wait_writable(transport.as_ref(), ID)?;
+            }
+        }
+        Ok(())
+    };
+    run_fragments(
+        transport.as_ref(),
+        &[ID],
+        vec![Box::new(|| execute_plan_with(&consumer, 4)), Box::new(producer)],
+    )
+}
+
+#[test]
+fn a_reader_that_fails_or_panics_ends_the_query() {
+    let error = endless(|| Err(Error::new(ErrorKind::Executor, "the reader broke"))).unwrap_err();
+    assert_eq!(error.message, "the reader broke");
+    let panic = std::panic::catch_unwind(|| endless(|| panic!("the reader panicked")));
+    assert!(panic.is_err(), "the panic goes on");
+}
+
+/// A reader that has all it needs ends the one that waits for more at once, and the producer needs no room any longer.
+#[test]
+fn a_partition_that_was_left_is_not_waited_for() {
+    let transport = InMemoryTransport::new();
+    transport.open(ID, spec(2, 1, 8)).unwrap();
+    std::thread::scope(|scope| {
+        let waits = scope.spawn(|| transport.wait_readable(ID, 0, 0, Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(20));
+        transport.leave(ID, 0);
+        assert!(waits.join().unwrap());
+    });
+    assert!(
+        transport.wait_readable(ID, 0, 0, Duration::from_secs(60)),
+        "also after it"
+    );
+    assert!(
+        transport.push(ID, 0, chunk([1, 2, 3]).into()).unwrap(),
+        "nothing is held"
+    );
+    assert!(
+        !transport.wait_readable(ID, 1, 0, Duration::ZERO),
+        "the other is read still"
+    );
+}
+
+/// Two producers: the frames of each arrive in its order, and every thread's batches only grow, which the sink checks.
+#[test]
+fn the_frames_of_each_producer_stay_in_order() {
+    let transport: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::new());
+    transport.open(ID, spec(1, 2, 2_000)).unwrap();
+    let consumer = CollectBatches::of_partition(&transport, ID, 0);
+    let transport = &transport;
+    let producer = |first: i64| {
+        move || {
+            for value in (first..20_000).step_by(2) {
+                if !transport.push(ID, 0, chunk([value]).into())? {
+                    wait_writable(transport.as_ref(), ID)?;
+                }
+            }
+            transport.producer_done(ID)
+        }
+    };
+    run_fragments(
+        transport.as_ref(),
+        &[ID],
+        vec![
+            Box::new(|| execute_plan_with(&consumer, 4)),
+            Box::new(producer(0)),
+            Box::new(producer(1)),
+        ],
+    )
+    .unwrap();
+    let (even, odd): (Vec<i64>, Vec<i64>) = consumer.values().into_iter().partition(|value| value % 2 == 0);
+    assert_eq!(even, (0..20_000).step_by(2).collect::<Vec<_>>());
+    assert_eq!(odd, (1..20_000).step_by(2).collect::<Vec<_>>());
 }

@@ -219,6 +219,28 @@ pub(crate) fn install<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     pool().install(carried(work))
 }
 
+/// Whether the calling thread is one of the threads.
+pub(crate) fn is_worker() -> bool {
+    pool().current_thread_index().is_some()
+}
+
+/// Where [`scope`] gives the threads tasks.
+pub(crate) struct Scope<'a, 'scope>(&'a rayon::Scope<'scope>);
+
+impl<'scope> Scope<'_, 'scope> {
+    /// Runs `task` on one of the threads as soon as one is free.
+    pub(crate) fn spawn(&self, task: impl FnOnce() + Send + 'scope) {
+        let task = carried(task);
+        self.0.spawn(move |_| task());
+        wake(1);
+    }
+}
+
+/// Runs `work` on the calling thread, which gives the threads tasks as it finds them, and returns once all are done.
+pub(crate) fn scope<'scope, T>(work: impl FnOnce(&Scope<'_, 'scope>) -> T) -> T {
+    pool().in_place_scope(|scope| work(&Scope(scope)))
+}
+
 /// Runs each of `tasks` on a thread at once, and gives what they returned, in their order, once all are done.
 pub(crate) fn run_all<T: Send, F: FnOnce() -> T + Send>(tasks: Vec<F>) -> Vec<T> {
     let own = OwnThreads::here();
