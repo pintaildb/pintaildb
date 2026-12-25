@@ -214,6 +214,8 @@
 
 ### Performance
 
+- GROUP BY with very many groups no longer looks many of them up twice when they take between a quarter and half of
+  `memory_limit` ([#157](https://github.com/pintaildb/pintaildb/pull/157)).
 - `first`, `last`, `any_value`, `arg_min` and `arg_max` without GROUP BY use all threads, and so do sums and other aggregates in
   the same SELECT. The result stays that of one thread
   ([#131](https://github.com/pintaildb/pintaildb/pull/131)).
