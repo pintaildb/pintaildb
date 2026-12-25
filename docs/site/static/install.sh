@@ -7,7 +7,7 @@
 # It goes to ~/.local/bin, or to /usr/local/bin when run as root. Running it again updates it. Settings:
 #
 #   PINTAILDB_INSTALL_DIR   the directory to install to
-#   PINTAILDB_VERSION       the release to install, such as 0.2.4 (the latest by default)
+#   PINTAILDB_VERSION       the release to install, such as 0.2.5 (the latest by default)
 #   PINTAILDB_X86_64_V3     0 installs the plain x86-64 build on Linux even where the processor runs the faster v3 one
 set -eu
 

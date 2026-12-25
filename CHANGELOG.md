@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 0.2.5
+
+### Changes that may need attention
+
+- **Reports with `GROUP BY` and a subquery could show wrong numbers, in all versions up to 0.2.4,** without an error, if three
+  things come together: the query groups by an expression such as `month(o.d)`, not by a plain column; a subquery in it uses the
+  same expression over a column of its own that has the same name; and that column is written without its table. In
+  `SELECT month(o.d), (SELECT count(*) FROM refunds WHERE month(d) = month(o.d)) FROM orders o GROUP BY month(o.d)`, every month
+  counted all refunds. Views and macros with such a query give the right results after the update; you don't need to create them
+  again. Check tables that such a query filled with `INSERT` or `CREATE TABLE AS`, or whose rows it changed or removed with
+  `UPDATE` or `DELETE`. Until you can update: write the column with its table, here `month(refunds.d)`.
+
+### Fixes
+
+- In a correlated subquery of a query with `GROUP BY`, an expression over a column of the subquery's own is no longer taken for
+  the same expression in the outer `GROUP BY`. This also holds for a table of the subquery that has the name of an outer one, for
+  the parameter of a lambda, and for subqueries in subqueries ([#143](https://github.com/pintaildb/pintaildb/pull/143)).
+
 ## 0.2.4
 
 ### Changes that may need attention
