@@ -26,6 +26,7 @@ pub mod gpu_aggregate;
 pub mod gpu_scan;
 pub mod group_table;
 pub mod gzip_writer;
+mod held_rows;
 pub mod in_list;
 pub mod interrupt;
 pub mod join;

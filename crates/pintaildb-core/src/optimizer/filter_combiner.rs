@@ -216,6 +216,10 @@ impl FilterCombiner {
 
     /// `AddFilter(Expression &)`.
     fn add_filter(&mut self, expr: &BoundExpr) -> FilterResult {
+        // each volatile expression is an evaluation of its own, so none can share a set with an equal one
+        if expr.is_volatile() {
+            return FilterResult::Unsupported;
+        }
         if expr.is_foldable() {
             let as_boolean = expr.clone().cast_to(&LogicalType::BOOLEAN, false);
             let Some(value) = try_evaluate_scalar(&as_boolean) else {

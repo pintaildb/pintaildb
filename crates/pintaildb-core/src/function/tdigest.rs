@@ -170,10 +170,7 @@ pub struct TDigest {
     compression: f64,
     /// Initialized to `std::numeric_limits<double>::max()`.
     min: f64,
-    /// Initialized to `std::numeric_limits<double>::min()`, i.e. the smallest *positive* normal
-    /// double (`f64::MIN_POSITIVE`), not `-f64::MAX`. Kept for fidelity: `max` is only ever
-    /// raised by `std::max`, so a digest of only negative values reports `max() ==
-    /// f64::MIN_POSITIVE` unless overridden by `set_min_max`.
+    /// Initialized to `std::numeric_limits<double>::lowest()`, so that negative values raise it too.
     max: f64,
     max_processed: usize,
     max_unprocessed: usize,
@@ -207,7 +204,7 @@ impl TDigest {
         TDigest {
             compression,
             min: f64::MAX,
-            max: f64::MIN_POSITIVE,
+            max: f64::MIN,
             max_processed: Self::processed_size(merged_size, compression),
             max_unprocessed: Self::unprocessed_size(unmerged_size, compression),
             processed_weight: 0.0,
@@ -801,7 +798,7 @@ mod tests {
         assert!(!td.add(f64::NAN, 1.0));
         td.compress();
         assert!(td.quantile(0.5).is_nan());
-        assert_eq!(td.max(), f64::MIN_POSITIVE);
+        assert_eq!(td.max(), f64::MIN);
     }
 
     #[test]

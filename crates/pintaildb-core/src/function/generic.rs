@@ -295,6 +295,19 @@ fn value_length(args: &DataChunk, result: &mut Vector) -> Result<()> {
         }
         return Ok(());
     }
+    if let [arrays] = args.columns()
+        && let Some(size) = arrays.logical_type().array_size()
+        && result.physical_type() == PhysicalType::Int64
+    {
+        // the length is the type's, for each row that is not NULL
+        result.prepare_flat(count.max(1));
+        result.data_mut::<i64>()[..count].fill(size.into());
+        let arrays = arrays.to_unified(count);
+        if !arrays.validity.all_valid() {
+            result.validity_mut().set_range(0, count, |row| arrays.is_valid(row));
+        }
+        return Ok(());
+    }
     strict_rows(args, result, |row| {
         Ok(Value::bigint(match row[0].data() {
             ValueData::List(items) => items.len() as i64,
@@ -1332,14 +1345,15 @@ pub fn bind_generic_function(name: &str, children: Vec<BoundExpr>) -> Result<Bou
             ))
         }
         "len" | "array_length" | "length" | "char_length" | "character_length" => {
-            let child = as_list(single(&children)?);
+            // an ARRAY is not read as a LIST: its length is in its type
+            let child = single(&children)?;
             let id = child.return_type.id();
             if id == LogicalTypeId::Bit && lower == "length" {
                 return Ok(bound_function(&lower, vec![child], LogicalType::BIGINT, bit_length));
             }
             if !matches!(
                 id,
-                LogicalTypeId::List | LogicalTypeId::Varchar | LogicalTypeId::SqlNull
+                LogicalTypeId::List | LogicalTypeId::Array | LogicalTypeId::Varchar | LogicalTypeId::SqlNull
             ) {
                 return Err(no_match(&lower, &children));
             }
