@@ -2096,6 +2096,19 @@ impl Binder<'_> {
             {
                 return;
             }
+            // `ColumnQualifier::CreateStructExtract`: of the field of a struct, the column is qualified
+            if let ExprKind::ColumnRef(names) = &mut e.kind
+                && let Some(start) = self.bind_context.struct_field_start(names)
+            {
+                let mut column = Expr::column(names[..start].to_vec());
+                self.qualify_column_names(&mut column);
+                // (a USING column of a FULL join is an expression, which has no name to put before the field's)
+                if let ExprKind::ColumnRef(mut qualified) = column.kind {
+                    qualified.extend(names.drain(start..));
+                    *names = qualified;
+                }
+                return;
+            }
             let using = match &e.kind {
                 ExprKind::ColumnRef(names) => match names.as_slice() {
                     [name] if !aliases.iter().any(|a| a.eq_ignore_ascii_case(name)) => {
