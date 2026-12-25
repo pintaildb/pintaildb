@@ -148,6 +148,9 @@
 
 ### Performance
 
+- `first`, `last` and `any_value` with ORDER BY several columns are about 3 to 4 times as fast, and so are `arg_min` and
+  `arg_max` of DOUBLE, FLOAT, BOOLEAN and INTERVAL values
+  ([#118](https://github.com/pintaildb/pintaildb/pull/118)).
 - Saving tables is faster: `CREATE TABLE AS` and `COPY FROM` of a wide table with numbers, dates and texts take about half the
   time with one thread and about 0.6 of it with eight, and columns of DOUBLEs are saved 4 to 13 times as fast. The files stay
   the same ([#46](https://github.com/pintaildb/pintaildb/pull/46)).
