@@ -55,6 +55,10 @@
 
 ### Fixes
 
+- A crash or power cut during a checkpoint could leave a database file that did not open, with "Corrupt database file", if the
+  checkpoint before it, in the same session, had made the file smaller, for example after a large table was dropped. Such a
+  file now opens with all that was committed, also one that version 0.2.1 or 0.2.2 left
+  ([#101](https://github.com/pintaildb/pintaildb/pull/101)).
 - A transaction that adds rows to a large table no longer reads the whole table into memory when it commits: one row added to
   6 million takes 13 MB and 0.02 s, where it took 1.7 GB and 0.9 s. A large `INSERT` into a table that a transaction made
   keeps to `memory_limit` right after the commit, not only once the database is opened again
