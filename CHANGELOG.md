@@ -183,6 +183,7 @@
 - Window functions whose rows went to disk read each large partition back with several threads: with 60 million rows in 50
   partitions, a `memory_limit` of 1 GB and 16 threads, a query takes two thirds of the time
   ([#99](https://github.com/pintaildb/pintaildb/pull/99)).
+- Lists and arrays made from columns, as `[a, b, c]` or `array_value(a, b, c)`, are built much faster.
 
 ## 0.2.2
 

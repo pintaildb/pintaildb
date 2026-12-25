@@ -4,14 +4,14 @@
 //
 //! The functions that build nested values and take them apart. Their types depend on their
 //! arguments, so the binder hands them to [`bind_nested_function`] instead of resolving an
-//! overload. They run row by row over [`Value`]s.
+//! overload. Most run row by row over [`Value`]s.
 
 use super::ScalarFunction;
 use super::binder::expression_return_type;
 use super::combine_types::{normalize_type, try_max_logical_type};
 use crate::planner::expression::{BoundExpr, BoundExprKind};
 use pintaildb_common::string_util::{candidates_message, similarity_rating, top_n_strings};
-use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
+use pintaildb_common::types::{ListEntry, LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result};
@@ -67,7 +67,36 @@ pub(super) fn row_wise(args: &DataChunk, result: &mut Vector, f: impl Fn(&[Value
     Ok(())
 }
 
+/// `ListValueFunction`, for `array_value` too: the arguments, whose rows woven into one another are the elements.
 fn list_value(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    let count = args.len();
+    let size = args.column_count();
+    let ty = result.logical_type();
+    let is_array = ty.physical_type() == PhysicalType::Array;
+    let element = ty.child_type().expect("a LIST or ARRAY has an element type");
+    if !args.columns().iter().all(|arg| arg.logical_type() == element) {
+        return list_value_by_row(args, result);
+    }
+    let elements = (count > 0 && size > 0).then(|| Vector::interleaved(args.columns(), count));
+    result.prepare_flat(count.max(1));
+    if is_array {
+        if let Some(elements) = elements {
+            *result.array_child_mut() = elements;
+        }
+        return Ok(());
+    }
+    if let Some(elements) = elements {
+        *result.list_child_mut() = elements;
+        result.set_list_size(count * size);
+    }
+    for (row, entry) in result.data_mut::<ListEntry>()[..count].iter_mut().enumerate() {
+        *entry = ListEntry::new((row * size) as u64, size as u64);
+    }
+    Ok(())
+}
+
+/// [`list_value`] of arguments that are not of the element type, which is the error of [`Value::new`].
+fn list_value_by_row(args: &DataChunk, result: &mut Vector) -> Result<()> {
     let ty = result.logical_type().clone();
     row_wise(args, result, |row| {
         Value::new(ty.clone(), ValueData::List(row.to_vec()))
@@ -815,6 +844,133 @@ pub fn bind_nested_function(name: &str, names: Vec<String>, children: Vec<BoundE
                 "struct_extract" | "union_extract" => bind_struct_extract(child, key),
                 _ => bind_extract(&lower, child, key),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pintaildb_common::vector::SelectionVector;
+
+    const ROWS: usize = 90;
+
+    /// Row `i` of a column of `ty`: every sixth is NULL.
+    fn value(ty: &LogicalType, i: usize) -> Value {
+        if i % 6 == 4 {
+            return Value::null(ty.clone());
+        }
+        let nested = |ty: &LogicalType, count: usize| (0..count).map(|k| value(ty, i + k)).collect();
+        let data = match ty.physical_type() {
+            PhysicalType::Bool => ValueData::Bool(i.is_multiple_of(2)),
+            PhysicalType::Int32 => ValueData::Int32(i as i32),
+            PhysicalType::Int64 => ValueData::Int64(-(i as i64)),
+            PhysicalType::Int128 => ValueData::Int128(i as i128),
+            PhysicalType::Double => ValueData::Double(i as f64 / 4.0),
+            PhysicalType::UInt8 => ValueData::UInt8((i % 3) as u8),
+            PhysicalType::Varchar if i.is_multiple_of(2) => ValueData::Bytes(format!("{i}").into_bytes()),
+            PhysicalType::Varchar => ValueData::Bytes(format!("a string not inlined, {i}").into_bytes()),
+            PhysicalType::List => ValueData::List(nested(ty.child_type().unwrap(), i % 4)),
+            PhysicalType::Array => ValueData::List(nested(ty.child_type().unwrap(), ty.array_size().unwrap() as usize)),
+            PhysicalType::Struct => ValueData::Struct(
+                ty.struct_children()
+                    .iter()
+                    .map(|(_, field)| value(field, i + 1))
+                    .collect(),
+            ),
+            other => unreachable!("{other}"),
+        };
+        Value::new(ty.clone(), data).unwrap()
+    }
+
+    /// A flat, a constant, a constant NULL and a dictionary column.
+    fn columns(ty: &LogicalType) -> [Vector; 4] {
+        let mut flat = Vector::new(ty.clone(), ROWS);
+        for row in 0..ROWS {
+            flat.set_value(row, &value(ty, row)).unwrap();
+        }
+        let mut dictionary = flat.clone();
+        dictionary.slice(
+            &SelectionVector::from_vec((0..ROWS as u32).map(|i| i * 7 % ROWS as u32).collect()),
+            ROWS,
+        );
+        [
+            flat,
+            Vector::constant(&value(ty, 3)),
+            Vector::constant_null(ty.clone()),
+            dictionary,
+        ]
+    }
+
+    fn assert_as_by_row(args: Vec<Vector>, count: usize, ty: LogicalType) {
+        let args = DataChunk::from_columns(args, count);
+        let mut typed = Vector::new(ty.clone(), count.max(1));
+        list_value(&args, &mut typed).unwrap();
+        let mut by_row = Vector::new(ty.clone(), count.max(1));
+        list_value_by_row(&args, &mut by_row).unwrap();
+        for row in 0..count {
+            assert_eq!(typed.get_value(row), by_row.get_value(row), "{ty} row {row} of {count}");
+        }
+    }
+
+    #[test]
+    fn lists_of_typed_vectors_are_those_of_values() {
+        let pair = LogicalType::struct_type(vec![
+            ("a".to_string(), LogicalType::INTEGER),
+            ("b".to_string(), LogicalType::list(LogicalType::VARCHAR)),
+        ]);
+        for element in [
+            LogicalType::BOOLEAN,
+            LogicalType::INTEGER,
+            LogicalType::BIGINT,
+            LogicalType::HUGEINT,
+            LogicalType::DOUBLE,
+            LogicalType::DATE,
+            LogicalType::TIMESTAMP,
+            LogicalType::VARCHAR,
+            LogicalType::BLOB,
+            LogicalType::list(LogicalType::INTEGER),
+            LogicalType::array(LogicalType::VARCHAR, 2),
+            LogicalType::list(pair.clone()),
+            LogicalType::map(LogicalType::INTEGER, LogicalType::VARCHAR),
+            pair,
+        ] {
+            let kinds = columns(&element);
+            for size in 1..=5 {
+                for first in 0..kinds.len() {
+                    let args: Vec<Vector> = (0..size).map(|at| kinds[(first + at) % 4].clone()).collect();
+                    for count in [0, 1, ROWS] {
+                        assert_as_by_row(args.clone(), count, LogicalType::list(element.clone()));
+                        assert_as_by_row(args.clone(), count, LogicalType::array(element.clone(), size as u32));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lists_without_elements_are_empty() {
+        let ty = LogicalType::list(LogicalType::INTEGER);
+        let mut result = Vector::new(ty.clone(), 3);
+        list_value(&DataChunk::from_columns(Vec::new(), 3), &mut result).unwrap();
+        for row in 0..3 {
+            assert_eq!(
+                result.get_value(row),
+                Value::new(ty.clone(), ValueData::List(Vec::new())).unwrap()
+            );
+        }
+    }
+
+    /// The binder casts the arguments to the element type; others are an error, NULLs too, as [`Value::new`] has it.
+    #[test]
+    fn arguments_of_another_type_are_an_error() {
+        let ty = LogicalType::list(LogicalType::BIGINT);
+        for argument in [Value::null(LogicalType::INTEGER), Value::integer(1)] {
+            let args = DataChunk::from_columns(vec![Vector::constant(&argument)], 2);
+            let mut typed = Vector::new(ty.clone(), 2);
+            let mut by_row = Vector::new(ty.clone(), 2);
+            let error = list_value(&args, &mut typed).unwrap_err().to_string();
+            assert_eq!(error, list_value_by_row(&args, &mut by_row).unwrap_err().to_string());
         }
     }
 }
