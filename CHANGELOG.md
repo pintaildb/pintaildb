@@ -213,8 +213,9 @@
 - `len` of an ARRAY takes its length from the type instead of reading the elements, and list functions such as `list_sum` and
   `list_contains` read an ARRAY without copying it value by value: over arrays of ten numbers, `len` takes about 1/20 of the
   time and the others 60% ([#116](https://github.com/pintaildb/pintaildb/pull/116)).
-- `list_sum`, `list_max` and the other aggregates of lists, `list_contains` and `list_position` are faster, also over an ARRAY
-  ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
+- `list_sum`, `list_max` and the other aggregates of lists, `list_contains` and `list_position` are much faster: over lists and
+  arrays of ten numbers, queries that spend most of their time on them take about a tenth of the time on one thread, and
+  less than a third on 8 ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
 
 ## 0.2.3
 
