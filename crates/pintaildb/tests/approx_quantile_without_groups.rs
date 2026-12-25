@@ -45,7 +45,7 @@ fn table(connection: &mut Connection) {
 fn threads_give_what_one_gives() {
     let mut c = Database::open_in_memory().unwrap().connect().unwrap();
     table(&mut c);
-    c.query("CREATE TABLE some AS SELECT i FROM t WHERE i % 7 < 3").unwrap();
+    c.query("CREATE TABLE few AS SELECT i FROM t WHERE i % 7 < 3").unwrap();
     let sources = [
         "FROM t",
         "FROM t WHERE i < 0",
@@ -54,9 +54,9 @@ fn threads_give_what_one_gives() {
         "FROM t WHERE i > 390000",
         "FROM t WHERE d > 9",
         "FROM (SELECT * FROM t WHERE i > 200000 UNION ALL SELECT * FROM t WHERE i < 200000)",
-        "FROM t JOIN some USING (i)",
+        "FROM t JOIN few USING (i)",
         // the rows without a match come in a pipeline of their own
-        "FROM some RIGHT JOIN t USING (i)",
+        "FROM few RIGHT JOIN t USING (i)",
         "FROM (SELECT * FROM t LIMIT 300000)",
     ];
     let all = AGGREGATES.join(", ");
