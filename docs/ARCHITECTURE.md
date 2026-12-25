@@ -280,7 +280,8 @@ while binding, so the binder optimizes those itself. `PRAGMA disable_optimizer` 
   at the width they are stored in, `lttb` its points likewise (`function/lttb.rs`), `string_agg` the text joined so far, and those whose result is
   that of C++'s fixed-size state (`corr`, `kurtosis`) fold their rows into it, every 256 rows or, with many groups, each. The
   others keep a `Value` a row, and are counted as such. Rows held back by ORDER BY stay in vectors
-  with their sort keys. A GROUP BY with one of these, out of memory, writes all its states to 64
+  with their sort keys (`execution/held_rows.rs`), as they came, and go into the states at the end: placed by group, each
+  group is then sorted by itself, many groups at once on the query's threads. A GROUP BY with one of these, out of memory, writes all its states to 64
   partitions by group and starts anew (`PhysicalAggregate::spill_states`); a partition combines the
   states of a group in the order they were written. DISTINCT beside them spills only the rows of new
   groups, and one group larger than the limit is an out-of-memory error (newer C++ also
@@ -427,8 +428,11 @@ What spills:
 
 - **ORDER BY** (`external_sort`): rows past the limit are sorted into a run that goes to a file, of at least 16 vectors
   however little memory there is. The runs and what is left in memory are merged on the way out, the smallest key first
-  and of equal keys the one of the earlier run, so ties keep their order as in memory. More than 32 runs are merged into
-  fewer first. A Top-N keeps few rows and does not spill.
+  and of equal keys the one of the earlier run, so ties keep their order as in memory. Up to 128 runs are
+  merged at once, fewer with little memory or many threads. Once there are that many, a thread without room gives its
+  sorted rows to a run that all threads write together, about as long as the limit, so that few rows are written twice;
+  if there are still too many runs in the end, the shortest are merged into one first. A Top-N keeps few rows and does not
+  spill.
 - **GROUP BY** (`PhysicalAggregate`): once the groups in memory are at the limit, the rows of groups that are not
   there go to one of 64 files by the hash of their group. The groups in memory are output first, then each partition is
   aggregated on its own, and partitioned again with other bits of the hash if it is too large too, three levels deep.

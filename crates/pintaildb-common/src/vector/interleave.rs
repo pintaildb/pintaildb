@@ -90,6 +90,7 @@ impl Vector {
                 PhysicalType::Float => write!(f32),
                 PhysicalType::Double => write!(f64),
                 PhysicalType::Interval => write!(Interval),
+                // (stacked and read across, as the nested types above, would need no `unsafe`, but takes half as long again)
                 PhysicalType::Varchar => {
                     result.keep_strings_alive(column);
                     // SAFETY: the strings written are inlined or point into the string buffer of `column`, which

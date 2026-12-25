@@ -183,7 +183,14 @@
 - Window functions whose rows went to disk read each large partition back with several threads: with 60 million rows in 50
   partitions, a `memory_limit` of 1 GB and 16 threads, a query takes two thirds of the time
   ([#99](https://github.com/pintaildb/pintaildb/pull/99)).
-- Lists and arrays made from columns, as `[a, b, c]` or `array_value(a, b, c)`, are built much faster.
+- Aggregates with ORDER BY inside, such as `list(x ORDER BY y)` and `string_agg(name, ', ' ORDER BY id)`, are 4 to 10 times as
+  fast with GROUP BY over many groups, and 3 times without GROUP BY
+  ([#104](https://github.com/pintaildb/pintaildb/pull/104)).
+- A large ORDER BY, or a window function over many rows, that goes to disk with many threads writes fewer rows twice: with
+  60 million rows, a `memory_limit` of 1 GB and 16 threads it takes about a tenth less time and writes 30 % less
+  ([#105](https://github.com/pintaildb/pintaildb/pull/105)).
+- Lists made from columns, as in `max([a, b])` or `len([a, b, c])`, are built much faster: queries that spend most of their time
+  on it take a fifth of the time or less. `array_value(a, b, c)` gains too ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
 
 ## 0.2.2
 
