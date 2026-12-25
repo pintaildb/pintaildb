@@ -4,6 +4,8 @@
 //! Databases and client contexts (the C++ baseline's `src/main`): running SQL text statement by statement through the
 //! parser, binder, planner and executor.
 
+#[cfg(test)]
+mod ahead_tests;
 mod client_credentials;
 mod dml_cte;
 pub(crate) mod explain;

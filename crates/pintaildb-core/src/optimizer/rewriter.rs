@@ -919,12 +919,15 @@ fn cast_and_fold(expr: BoundExpr, ty: &LogicalType) -> BoundExpr {
     expr
 }
 
+/// [`cast_and_fold`], or none where the constant can't be computed, such as a bound past the last timestamp.
+fn folded_bound(expr: BoundExpr, ty: &LogicalType) -> Option<BoundExpr> {
+    let folded = cast_and_fold(expr, ty);
+    matches!(folded.kind, BoundExprKind::Constant(_)).then_some(folded)
+}
+
 /// `DateTruncSimplificationRule::CreateTrunc`.
 fn create_trunc(part: &BoundExpr, constant: &BoundExpr, ty: &LogicalType) -> Option<BoundExpr> {
-    Some(cast_and_fold(
-        bind_call("date_trunc", vec![part.clone(), constant.clone()])?,
-        ty,
-    ))
+    folded_bound(bind_call("date_trunc", vec![part.clone(), constant.clone()])?, ty)
 }
 
 /// `DateTruncSimplificationRule::CreateTruncAdd`: `date_trunc(part, constant + INTERVAL 1 part)`.
@@ -950,7 +953,7 @@ fn create_trunc_add(part: &BoundExpr, constant: &BoundExpr, ty: &LogicalType) ->
     };
     let interval = bind_call(interval, vec![BoundExpr::constant(Value::integer(1))])?;
     let add = bind_call("+", vec![constant.clone(), interval])?;
-    Some(cast_and_fold(bind_call("date_trunc", vec![part.clone(), add])?, ty))
+    folded_bound(bind_call("date_trunc", vec![part.clone(), add])?, ty)
 }
 
 /// `DateTruncSimplificationRule`: a comparison of `date_trunc(part, column)` with a constant as
@@ -1055,7 +1058,25 @@ fn date_trunc_simplification(expr: &mut BoundExpr) -> bool {
     let part_name = try_evaluate_scalar(&part)
         .and_then(|v| v.try_to_string().ok())
         .unwrap_or_default();
-    let towards_zero = !matches!(P::parse(&part_name), Some(p) if !matches!(p, P::Decade | P::Century | P::Millennium));
+    let Some(part_kind) = P::parse(&part_name) else {
+        return false;
+    };
+    let finer_than_days = matches!(
+        part_kind,
+        P::Hour | P::Minute | P::Second | P::Epoch | P::Milliseconds | P::Microseconds
+    );
+    match column.return_type.id() {
+        // a bound finer than a day would lose its time when cast to DATE
+        LogicalTypeId::Date if finer_than_days => return false,
+        // local time repeats when the clocks go back, so truncating to a minute or longer does not keep the order
+        LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs
+            if !matches!(part_kind, P::Second | P::Epoch | P::Milliseconds | P::Microseconds) =>
+        {
+            return false;
+        }
+        _ => {}
+    }
+    let towards_zero = matches!(part_kind, P::Decade | P::Century | P::Millennium);
     if towards_zero {
         let after_first_year = value.is_null()
             || try_evaluate_scalar(&constant.clone().cast_to(&LogicalType::DATE, true))

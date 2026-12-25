@@ -254,12 +254,14 @@ fn like_pushdown(expr: &BoundExpr) -> Option<TablePushdown> {
 }
 
 /// `GetTemporalCastMargin`: how far, in the units of the column's type, a cast of `source` to `target` can move a
-/// value away from the order of the column: 2h of DST ambiguity, a day of time of day, a second of rounding.
+/// value away from the order of the column: 48h where the cast reads the time zone (clocks go back by hours, and a zone can
+/// skip a day), a day of time of day, a second of rounding.
 fn temporal_cast_margin(source: &LogicalType, target: &LogicalType) -> Option<i64> {
     use pintaildb_common::types::LogicalTypeId::*;
     const MICROS_PER_SEC: i64 = 1_000_000;
     const MICROS_PER_HOUR: i64 = 3_600 * MICROS_PER_SEC;
     const MICROS_PER_DAY: i64 = 24 * MICROS_PER_HOUR;
+    const TIME_ZONE_MARGIN: i64 = 2 * MICROS_PER_DAY;
     if source.id() == target.id() {
         return matches!(
             source.id(),
@@ -268,11 +270,13 @@ fn temporal_cast_margin(source: &LogicalType, target: &LogicalType) -> Option<i6
         .then_some(0);
     }
     Some(match (source.id(), target.id()) {
-        (Timestamp | TimestampTz, Timestamp | TimestampTz) => 2 * MICROS_PER_HOUR,
-        (Timestamp | TimestampTz, Date) => MICROS_PER_DAY,
-        (Timestamp | TimestampTz, TimestampMs | TimestampSec) => MICROS_PER_SEC,
-        (TimestampNs | TimestampTzNs, Timestamp | TimestampMs | TimestampSec) => MICROS_PER_SEC * 1000,
-        (TimestampNs | TimestampTzNs, Date) => MICROS_PER_DAY * 1000,
+        (Timestamp, TimestampTz) => TIME_ZONE_MARGIN,
+        (Timestamp, Date) => MICROS_PER_DAY,
+        (Timestamp, TimestampMs | TimestampSec) => MICROS_PER_SEC,
+        (TimestampTz, Timestamp | Date | TimestampMs | TimestampSec) => TIME_ZONE_MARGIN,
+        (TimestampNs, Timestamp | TimestampMs | TimestampSec) => MICROS_PER_SEC * 1000,
+        (TimestampNs, Date) => MICROS_PER_DAY * 1000,
+        (TimestampTzNs, Timestamp | Date | TimestampMs | TimestampSec) => TIME_ZONE_MARGIN * 1000,
         (TimestampMs, Date) => MICROS_PER_DAY / 1000,
         (TimestampMs, TimestampSec) => 1000,
         (TimestampSec, Date) => MICROS_PER_DAY / MICROS_PER_SEC,
