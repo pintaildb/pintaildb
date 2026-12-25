@@ -333,7 +333,7 @@ const NEW_SUM: &str = "SELECT count(*), sum(i), min(rowid), max(rowid), sum(hash
 const MORE: &str = "INSERT INTO n SELECT i, md5(i::VARCHAR) FROM range(100000, 125000) r(i)";
 
 /// The same of tables that the transaction makes.
-const NEW_TABLES: [Case; 33] = [
+const NEW_TABLES: [Case; 37] = [
     ("made", true, &["make(0, 25000)", NEW_SUM]),
     ("made of whole row groups", true, &["make(0, 20480)"]),
     (
@@ -449,6 +449,48 @@ const NEW_TABLES: [Case; 33] = [
             "ALTER TABLE n ALTER i TYPE HUGEINT",
             MORE,
             NEW_SUM,
+        ],
+    ),
+    (
+        "made, the last column for one of the same type",
+        true,
+        &[
+            "CREATE TABLE n AS SELECT i, i + 1 AS a, i + 2 AS b FROM range(25000) r(i)",
+            "ALTER TABLE n DROP COLUMN b",
+            "ALTER TABLE n ADD COLUMN b BIGINT DEFAULT 5",
+            "SELECT count(*), sum(i), sum(a), sum(b), min(b), max(b) FROM n",
+        ],
+    ),
+    (
+        "made, a column in the middle for one of the same type",
+        true,
+        &[
+            "CREATE TABLE n AS SELECT i, i + 1 AS a, i + 2 AS b FROM range(25000) r(i)",
+            "ALTER TABLE n DROP COLUMN a",
+            "ALTER TABLE n ADD COLUMN a BIGINT DEFAULT 5",
+            "SELECT count(*), sum(i), sum(a), sum(b), min(b), max(b) FROM n",
+        ],
+    ),
+    (
+        // (a new type reads all rows into memory)
+        "made, another type and back",
+        false,
+        &[
+            "CREATE TABLE n AS SELECT i, i + 1 AS a, i + 2 AS b FROM range(25000) r(i)",
+            "ALTER TABLE n ALTER b TYPE VARCHAR",
+            "ALTER TABLE n ALTER b TYPE BIGINT",
+            "SELECT count(*), sum(i), sum(a), sum(b), min(b), max(b) FROM n",
+        ],
+    ),
+    (
+        // (a new type reads all rows into memory)
+        "made, another type and back with other values",
+        false,
+        &[
+            "CREATE TABLE n AS SELECT i, i + 1 AS a, i + 2 AS b FROM range(25000) r(i)",
+            "ALTER TABLE n ALTER b TYPE INTEGER USING b % 7",
+            "ALTER TABLE n ALTER b TYPE BIGINT",
+            "SELECT count(*), sum(i), sum(a), sum(b), min(b), max(b) FROM n",
         ],
     ),
     (
