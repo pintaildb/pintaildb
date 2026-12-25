@@ -274,6 +274,8 @@
   ([#125](https://github.com/pintaildb/pintaildb/pull/125)).
 - `GROUP BY` with many groups is faster on one thread: `sum`, `avg` and `count` over 20 million rows in 2 million groups take 0.8 of the
   time ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
+- Queries on columns of lists, structs and maps in a database file are faster, above all on several threads: only the rows
+  that are asked for are read, not a whole row group at once ([#144](https://github.com/pintaildb/pintaildb/pull/144)).
 
 ## 0.2.3
 
