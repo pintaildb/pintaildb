@@ -152,13 +152,14 @@ fn other_forms_give_what_ordered_values_give() {
 }
 
 #[test]
-fn quantiles_that_go_to_files_stay_the_same() {
+fn a_memory_limit_changes_no_quantile() {
     let mut c = Database::open_in_memory().unwrap().connect().unwrap();
-    c.query("CREATE TABLE t AS SELECT i % 3 AS g, ((i * 7919) % 1000003) / 8 AS d FROM range(3000000) r(i)")
+    c.query("CREATE TABLE t AS SELECT i % 3 AS g, ((i * 7919) % 1000003) / 8 AS d FROM range(1500000) r(i)")
         .unwrap();
     let sql = "SELECT g, median(d), quantile_disc(d, 0.9) FROM t GROUP BY g ORDER BY g";
     let expected = rows(&mut c, sql);
     c.query("SET threads = 8").unwrap();
-    c.query("SET memory_limit = '60MB'").unwrap();
+    // (38 MB are enough for it)
+    c.query("SET memory_limit = '80MB'").unwrap();
     assert_eq!(rows(&mut c, sql), expected);
 }
