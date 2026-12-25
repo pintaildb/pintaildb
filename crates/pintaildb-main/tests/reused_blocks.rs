@@ -547,3 +547,87 @@ fn a_table_made_in_a_transaction_is_in_no_free_block() {
         assert_eq!(look(&mut again, "t"), all_from(0));
     }
 }
+
+/// Statements of others that are refused or fail put the rows back as they were: a transaction that is open finds its
+/// rows by their ids, and after its commit the table is in no block that a checkpoint freed.
+#[test]
+fn a_transaction_commits_after_statements_that_were_undone() {
+    let changes = [
+        "DELETE FROM t WHERE i = 5; INSERT INTO t VALUES (-1, 'new')",
+        "UPDATE t SET s = 'mine' WHERE i = 5; INSERT INTO t VALUES (-1, 'new'); DELETE FROM t WHERE i = 299999",
+        "",
+    ];
+    let mut found = Vec::new();
+    for in_file in [true, false] {
+        for change in changes {
+            for alter in ["", "ALTER TABLE t ADD COLUMN c INTEGER DEFAULT 3"] {
+                if change.is_empty() && alter.is_empty() {
+                    continue;
+                }
+                let what = format!("{change} | {alter} | in file {in_file}");
+                let folder = Folder::new("reused-undone");
+                let db = if in_file {
+                    with_table(&folder)
+                } else {
+                    let mut connection = ClientContext::new(folder.open());
+                    run(&mut connection, "PRAGMA disable_checkpoint_on_shutdown");
+                    run(&mut connection, "SET wal_autocheckpoint = '1TB'");
+                    run(&mut connection, "CREATE TABLE t (i BIGINT, s VARCHAR)");
+                    run(&mut connection, &format!("INSERT INTO t {}", rows(0)));
+                    drop(connection);
+                    folder.open()
+                };
+                let [mut one, mut two, mut three] = [(); 3].map(|()| ClientContext::new(db.clone()));
+                run(&mut two, "SET wal_autocheckpoint = '1TB'");
+                run(&mut two, "CREATE TABLE u (i BIGINT)");
+                run(&mut two, "UPDATE t SET s = s || '' WHERE i < 200000");
+                run(&mut one, "BEGIN");
+                run(&mut one, "SELECT 1");
+                for statement in change.split("; ").filter(|sql| !sql.is_empty()) {
+                    run(&mut one, statement);
+                }
+                run(&mut three, "BEGIN");
+                run(&mut three, "ALTER TABLE u ADD COLUMN c INTEGER");
+                for refused in [
+                    "ALTER TABLE u ADD COLUMN d INTEGER",
+                    "CREATE INDEX k ON u (i)",
+                    "INSERT INTO t SELECT i, (CASE WHEN i = 9000 THEN error('no') ELSE 'x' END) FROM range(10000) r(i)",
+                ] {
+                    assert!(two.query(refused).is_err(), "{what}: {refused}");
+                }
+                run(&mut three, "ROLLBACK");
+                // with an UPDATE that isn't committed there is none
+                let checkpoint = two.query("CHECKPOINT").is_ok();
+                assert_eq!(checkpoint, !change.contains("UPDATE"), "{what}");
+                if !alter.is_empty() {
+                    run(&mut one, alter);
+                }
+                let all = "SELECT count(*) || ' rows, ' || sum(hash(t)::HUGEINT) FROM t";
+                let expected = value(&mut one, all);
+                if let Err(error) = one.query("COMMIT") {
+                    found.push(format!("{what}: {error}"));
+                    continue;
+                }
+                drop((one, three));
+                let ids = value(&mut two, "SELECT count(*) - count(DISTINCT rowid) FROM t");
+                run(&mut two, "CREATE TABLE n (i BIGINT, s VARCHAR)");
+                run(
+                    &mut two,
+                    "INSERT INTO n SELECT i, md5(i::VARCHAR) FROM range(1000000, 1700000) r(i)",
+                );
+                let free = value(&mut two, "SELECT free_blocks FROM pragma_database_size()");
+                let shared = !blocks_of(&mut two, "t").is_disjoint(&blocks_of(&mut two, "n"));
+                if ids != "0" || free != "0" || shared {
+                    found.push(format!("{what}: {ids} ids twice, {free} free, blocks shared {shared}"));
+                }
+                let now = value(&mut two, all);
+                drop((two, db));
+                let again = value(&mut ClientContext::new(folder.open()), all);
+                if now != expected || again != expected {
+                    found.push(format!("{what}: {now}, opened again {again}, not {expected}"));
+                }
+            }
+        }
+    }
+    assert!(found.is_empty(), "{} are wrong:\n{}", found.len(), found.join("\n"));
+}

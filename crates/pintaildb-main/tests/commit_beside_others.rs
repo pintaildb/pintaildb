@@ -306,3 +306,71 @@ fn two_transactions() {
     }
     assert!(found.is_empty(), "{} differ:\n{}", found.len(), found.join("\n"));
 }
+
+/// A statement whose commit a DEFERRED key refuses takes back what it did, and nothing that another connection
+/// committed while it waited for it.
+#[test]
+fn a_refused_statement_takes_back_nothing_of_others() {
+    for table in ["d", "t"] {
+        let db = DatabaseInstance::new();
+        let mut one = ClientContext::new(db.clone());
+        run(
+            &mut one,
+            "CREATE TABLE d (i BIGINT PRIMARY KEY DEFERRED); INSERT INTO d VALUES (-1)",
+        );
+        run(&mut one, "CREATE TABLE t (i BIGINT)");
+        let mut two = ClientContext::new(db.clone());
+        let waiting = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            two.query("INSERT INTO d VALUES (-1)")
+                .map(drop)
+                .map_err(|error| error.to_string())
+        });
+        run(
+            &mut one,
+            &format!("INSERT INTO {table} SELECT i FROM range(600000) r(i) ORDER BY hash(i)"),
+        );
+        assert!(waiting.join().unwrap().is_err());
+        let rows = one
+            .query(&format!("SELECT count(*) FROM {table} WHERE i >= 0"))
+            .unwrap();
+        assert_eq!(rows.value(0, 0).try_to_string().unwrap(), "600000", "{table}");
+    }
+}
+
+/// A DEFERRED key that another connection made while a statement waited is checked like any other.
+#[test]
+fn a_deferred_key_made_meanwhile_is_checked() {
+    // on a busy machine the INSERT can come before the CREATE TABLE, which says nothing
+    let mut checked = 0;
+    for _ in 0..50 {
+        if checked == 3 {
+            break;
+        }
+        let db = DatabaseInstance::new();
+        let mut one = ClientContext::new(db.clone());
+        let after = |millis: u64, sql: &'static str| {
+            let mut connection = ClientContext::new(db.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(millis));
+                connection.query(sql).map(drop).map_err(|error| error.to_string())
+            })
+        };
+        let made = after(50, "CREATE TABLE d (i BIGINT PRIMARY KEY DEFERRED)");
+        let added = after(100, "INSERT INTO d VALUES (1), (1)");
+        run(
+            &mut one,
+            "CREATE TABLE t AS SELECT i FROM range(3000000) r(i) ORDER BY hash(i)",
+        );
+        made.join().unwrap().unwrap();
+        let error = added.join().unwrap().expect_err("a duplicate went in");
+        if error.contains("does not exist") {
+            continue;
+        }
+        checked += 1;
+        assert!(error.contains("duplicate key"), "{error}");
+        let rows = one.query("SELECT count(*) FROM d").unwrap();
+        assert_eq!(rows.value(0, 0).try_to_string().unwrap(), "0");
+    }
+    assert_eq!(checked, 3, "the INSERT never came after the CREATE TABLE");
+}

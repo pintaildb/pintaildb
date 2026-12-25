@@ -5446,6 +5446,15 @@ impl ClientContext {
         None
     }
 
+    /// What the commit of a statement outside of a transaction may have to go back to, and whether that is for a table
+    /// with a DEFERRED key, which the commit checks. Otherwise only a commit that is made to fail needs it. With the
+    /// lock to write of the database.
+    fn undo_for_commit(&self) -> (bool, Option<pintaildb_core::catalog::CatalogSnapshot>) {
+        let deferred = !self.catalog().deferred_tables().is_empty();
+        let undo = (deferred || self.commit_may_fail()).then(|| self.catalog().snapshot());
+        (deferred, undo)
+    }
+
     fn commit_may_fail(&self) -> bool {
         self.db.log_sync_failed.load(AtomicOrdering::SeqCst)
             || self
@@ -6051,11 +6060,12 @@ impl ClientContext {
                 appending = Some(table);
             }
         }
-        // outside of a transaction only a commit that is made to fail needs one of these
-        // as does one that writes to a table with a DEFERRED key, which its commit checks
-        let deferred = write && self.transaction.is_none() && !self.catalog().deferred_tables().is_empty();
-        let undo = (write && self.transaction.is_none() && (deferred || self.commit_may_fail()))
-            .then(|| self.catalog().snapshot());
+        // a statement that another one runs has its lock already; the others take theirs below
+        let (mut deferred, mut undo) = if write && self.transaction.is_none() && self.nested {
+            self.undo_for_commit()
+        } else {
+            (false, None)
+        };
         // what isn't a change to rows can conflict with what transactions did to the catalog
         let changes_entries = write
             && !matches!(
@@ -6101,6 +6111,12 @@ impl ClientContext {
         } else {
             // UPDATE and DELETE rewrite tables, which would pull the rows from under a scan
             writing = Some(db.statements.write());
+            // From here until its changes are in the log or undone, nobody else writes: what a snapshot goes back to is
+            // what was there before this statement, without anything that others committed. That goes for `undo` too,
+            // which has to know of what others committed while this waited.
+            if write {
+                (deferred, undo) = self.undo_for_commit();
+            }
             let before = (changes_entries && db.catalog.has_forks()).then(|| db.catalog.snapshot());
             // what others added stays: this is only known for sure while nobody else can write
             let rows = appending.as_ref().map(|table| (table.row_count(), table.row_changes()));
