@@ -756,6 +756,61 @@ fn a_full_disk_refuses_the_transaction() {
     }
 }
 
+/// The disk is full at each block of a commit that writes the rest of two tables: those that the first got are free
+/// again too.
+#[test]
+fn a_full_disk_at_the_commit_of_two_tables() {
+    let folder = Folder::new("two");
+    let start = folder.0.join("start.db");
+    drop(
+        [
+            "CREATE TABLE t(i BIGINT, s VARCHAR)",
+            "CREATE TABLE w(i BIGINT, s VARCHAR)",
+            "add(0, 100)",
+            "CHECKPOINT",
+        ]
+        .iter()
+        .map(|statement| Pair::of(&open(&start).unwrap()).run(statement))
+        .collect::<Vec<_>>(),
+    );
+    let rows = |table: &str| format!("INSERT INTO {table} SELECT i, {ROWS} FROM range(10000, 24500) r(i)");
+    let mut refused = 0;
+    for room in 0.. {
+        let path = folder.0.join("full.db");
+        std::fs::copy(&start, &path).unwrap();
+        let _ = std::fs::remove_file(with_log(&path));
+        if with_log(&start).exists() {
+            std::fs::copy(with_log(&start), with_log(&path)).unwrap();
+        }
+        let db = open(&path).unwrap();
+        let mut pair = Pair::of(&db);
+        let expected = contents(&mut pair.1).unwrap();
+        let before = taken(&db);
+        for statement in ["BEGIN", &rows("t"), &rows("w")] {
+            assert!(!pair.run(statement).concat().starts_with("error"), "{statement}");
+        }
+        blocks(&db).leave_room(room);
+        let failed = pair.run("COMMIT").concat().starts_with("error");
+        blocks(&db).leave_room(usize::MAX);
+        if !failed {
+            break;
+        }
+        refused += 1;
+        assert_eq!(taken(&db), before, "room for {room}");
+        assert_eq!(contents(&mut pair.1).unwrap(), expected, "room for {room}");
+        drop((pair, db));
+        let db = open(&path).unwrap();
+        assert_eq!(taken(&db), before, "room for {room}, opened again");
+        assert_eq!(
+            contents(&mut ClientContext::new(db)).unwrap(),
+            expected,
+            "room for {room}"
+        );
+    }
+    // more than the blocks of one table's rest
+    assert!(refused > 2, "{refused} commits refused");
+}
+
 /// A log that can't be written takes the database down, as after any commit; what was confirmed is there after it.
 #[test]
 fn a_commit_that_the_log_has_no_room_for() {
