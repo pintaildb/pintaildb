@@ -172,6 +172,11 @@
 - `lead` and `lag` with ORDER BY and IGNORE NULLS inside the function give the right row, and a window with
   `RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING` ordered by its own PARTITION BY column no longer ends in an error
   ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
+- `list_bit_and`, `list_bit_or` and `list_bit_xor` over DECIMAL no longer give a wrong number: `list_bit_and([6.0])` was 60.0
+  ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
+- An `INSERT` could store wrong values, or never end, when its query read the table it writes to in the right side of a
+  `LATERAL` or in the recursive part of a `WITH RECURSIVE`: those parts also found the rows the statement had added so
+  far. They now see the table as it was before the statement ([#124](https://github.com/pintaildb/pintaildb/pull/124)).
 - A database file opens again when a table uses a sequence, macro or type of a schema that comes later in the file, in a
   default, a check, a generated column or an index. Files that earlier versions wrote and could not open any more open too,
   with all their data ([#115](https://github.com/pintaildb/pintaildb/pull/115)).
@@ -258,6 +263,11 @@
 - ARRAY columns of numbers are read faster from a database file, above all when a filter keeps few rows: with 1 in 1000 rows of
   arrays of ten numbers, a query takes 0.2 to 0.3 of the time. Threads now share the work on a large row group, and less memory is
   needed ([#119](https://github.com/pintaildb/pintaildb/pull/119)).
+- `list_sum`, `list_max` and the other aggregates of lists, `list_contains` and `list_position` are much faster: over lists and
+  arrays of ten numbers, queries that spend most of their time on them take about a tenth of the time on one thread, and
+  less than a third on 8 ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
+- An element of a list or an array by its index, as in `a[3]` or `list_extract(l, -1)`, is read without reading the others
+  ([#125](https://github.com/pintaildb/pintaildb/pull/125)).
 
 ## 0.2.3
 

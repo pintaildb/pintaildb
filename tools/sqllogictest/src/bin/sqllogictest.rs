@@ -1,5 +1,6 @@
 use clap::{Parser, ValueEnum};
 use sqllogictest::diff::{DiffEngine, DiffOptions};
+use sqllogictest::downloads;
 use sqllogictest::engine::{Engine, PintailEngine};
 use sqllogictest::report;
 use sqllogictest::runner::{self, FileReport, Outcome, RunConfig};
@@ -123,6 +124,11 @@ struct Args {
     /// Per-file time limit in seconds when isolating.
     #[arg(long, default_value_t = 300)]
     timeout: u64,
+
+    /// Seconds to wait before a file that downloads (`src/downloads.rs`) and ran out of time is tried once more, at the
+    /// end of the run.
+    #[arg(long, default_value_t = 60)]
+    retry_pause: u64,
 
     /// Also run every statement on this engine and report where the results differ.
     #[arg(long, value_enum)]
@@ -278,6 +284,7 @@ fn main() -> ExitCode {
             continue_on_failure: args.continue_on_failure,
             vector_size: 2048,
             any_order: args.forced(),
+            print_requests: true,
         };
         let index = worker[0].parse().unwrap_or(0);
         let engine = match with_diff(&args, engine, diff_out, &worker[1]) {
@@ -314,6 +321,7 @@ fn main() -> ExitCode {
         continue_on_failure: args.continue_on_failure,
         vector_size: 2048,
         any_order: args.forced(),
+        print_requests: false,
     };
     if args.forced() && !args.isolate {
         // the engine reads the setting once per process, from its environment
@@ -359,11 +367,8 @@ fn main() -> ExitCode {
                         Outcome::Fail { location, message } if args.verbose => {
                             println!("FAIL  {location}\n{}\n", indent(message));
                         }
-                        Outcome::Error(message) if args.verbose => {
-                            println!("ERROR {}\n{}\n", r.path, indent(message))
-                        }
                         Outcome::Fail { .. } => println!("FAIL  {}", r.path),
-                        Outcome::Error(_) => println!("ERROR {}", r.path),
+                        Outcome::Error(message) => println!("ERROR {}\n{}\n", r.path, indent(message)),
                         _ => {}
                     }
                     reports.lock().unwrap().push(r);
@@ -371,10 +376,11 @@ fn main() -> ExitCode {
             });
         }
     });
+    let mut reports = reports.into_inner().unwrap();
+    try_downloads_again(&args, &root, &files, &mut reports);
     let _ = std::fs::remove_dir_all(&config.scratch);
     // Workers killed for running too long, and runs killed before, leave theirs.
     sweep_scratch();
-    let mut reports = reports.into_inner().unwrap();
     reports.sort_by(|a, b| a.path.cmp(&b.path));
 
     let totals = report::totals(&reports);
@@ -639,7 +645,11 @@ fn run_isolated(args: &Args, root: &std::path::Path, file: &str, index: usize) -
     let out = out_reader.join().unwrap_or_default();
     let err = err_reader.join().unwrap_or_default();
     let Some(status) = status else {
-        return error(format!("timed out after {}s", args.timeout));
+        let mut message = format!("{} {}s", downloads::TIMED_OUT, args.timeout);
+        if downloads::is_download(file) {
+            message = format!("{message}; {}", downloads::last_requests(&out));
+        }
+        return error(message);
     };
     match out.lines().find_map(|l| l.strip_prefix(RESULT_MARKER)) {
         Some(line) => decode_report(file, line, start.elapsed())
@@ -649,6 +659,43 @@ fn run_isolated(args: &Args, root: &std::path::Path, file: &str, index: usize) -
             let tail: Vec<&str> = tail.into_iter().rev().collect();
             error(format!("worker crashed ({status})\n{}", tail.join("\n")))
         }
+    }
+}
+
+/// Runs the files that download and ran out of time once more, after a pause, and says how that went.
+fn try_downloads_again(args: &Args, root: &std::path::Path, files: &[String], reports: &mut [FileReport]) {
+    let mut paused = false;
+    for report in reports {
+        let Outcome::Error(first) = &report.outcome else {
+            continue;
+        };
+        if !downloads::is_tried_again(&report.path, first) {
+            continue;
+        }
+        if !paused {
+            println!("\nA download ran out of time: trying again in {}s", args.retry_pause);
+            std::thread::sleep(Duration::from_secs(args.retry_pause));
+            paused = true;
+        }
+        let index = files
+            .iter()
+            .position(|file| *file == report.path)
+            .unwrap_or(files.len());
+        let mut second = run_isolated(args, root, &report.path, index);
+        let (label, detail) = match &second.outcome {
+            Outcome::Pass => ("passed", String::new()),
+            Outcome::Fail { message, .. } => ("failed", format!("\n{}", indent(message))),
+            Outcome::Skip(message) => ("skipped", format!("\n{}", indent(message))),
+            Outcome::Error(message) => ("error", format!("\n{}", indent(message))),
+        };
+        println!(
+            "RETRY {}: {} {}s, tried again: {label}{detail}",
+            report.path,
+            downloads::TIMED_OUT,
+            args.timeout
+        );
+        second.duration += report.duration;
+        *report = second;
     }
 }
 
