@@ -140,8 +140,9 @@
 - `random() < 0.5 AND random() < 0.5` evaluates both sides; one of them was left out as a repetition
   ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
 - `quantile_disc(x, 0.25 ORDER BY y DESC)` no longer turns the fraction around for an order by something other than `x`, and
-  `approx_quantile` of only negative values no longer gives values near 0. States of it saved by earlier versions keep that
-  value ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
+  `approx_quantile` of only negative values no longer gives values near 0 ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
+  Its states of such values that earlier versions or DuckDB saved are corrected when they are read; with many values, the
+  largest can come out a little too low (PR_LINK).
 - `lead` and `lag` with ORDER BY and IGNORE NULLS inside the function give the right row, and a window with
   `RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING` ordered by its own PARTITION BY column no longer ends in an error
   ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
