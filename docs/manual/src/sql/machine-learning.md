@@ -182,6 +182,49 @@ accuracy|roc_auc
 - The penalty treats inputs by their size. Where the units differ, scale the inputs first ([Preparation](#preparation)).
 - The rows are read several times. Those that don't fit into half of `memory_limit` wait in the temporary directory, which takes longer.
 
+## Groups of rows
+
+`kmeans(x, k)` finds `k` groups of rows that are close to each other (clusters), without a label. `kmeans_predict` gives the group of a
+row, the place of its center in the model:
+
+```sql
+CREATE TABLE customers AS
+SELECT i AS id, [20, 200, 90][1 + i % 3] + i * 37 % 17 AS spent, [2, 4, 30][1 + i % 3] + i * 53 % 5 AS orders
+FROM range(3000) t(i);
+
+CREATE TABLE segments AS SELECT kmeans([spent, orders], 3) AS model FROM customers;
+
+SELECT kmeans_predict(model, [spent, orders]) AS segment, count(*) AS customers, round(avg(spent)) AS spent,
+       round(avg(orders)) AS orders
+FROM customers, segments GROUP BY segment ORDER BY segment;
+```
+
+```text
+segment|customers|spent|orders
+1|1000|28.0|4.0
+2|1000|98.0|32.0
+3|1000|208.0|6.0
+```
+
+| Function | What it gives |
+|---|---|
+| `kmeans(x, k)`, `kmeans(x, k, seed)` | a model with `k` centers; another `seed` starts from other rows |
+| `kmeans_predict(model, x)` | which center is nearest, from 1 on: `model.centers[...]` is that center |
+
+| Field | Meaning |
+|---|---|
+| `centers` | the middle of each group, sorted |
+| `n` | how many rows each group has |
+| `inertia` | the sum of the squared distances of the rows to their centers |
+| `iterations`, `converged` | how many times the rows were read, and whether the centers settled |
+
+- The result depends on the rows it starts from. For the best of several, fit with different seeds and keep the model with the smallest
+  `inertia`.
+- Inputs with large numbers dominate the others. Where the units differ, scale them first ([Preparation](#preparation)).
+- There are fewer centers where there are fewer different rows than `k`, which is 10,000 at most.
+- With more than 32,768 rows, the first centers come from a sample of so many.
+- Rows with a `NULL` in an input are left out. NaN and infinity are errors. There can be 1000 inputs at most.
+
 ## Fewer inputs
 
 `pca(x, k)` finds the `k` directions in which the rows vary most (principal components), and `pca_transform` gives the place of a row
