@@ -269,6 +269,9 @@ Each is a pull request that is useful alone.
    for each split of the rows, and is worse for nearly dependent inputs. FMA through a copy of the loops for x86-64-v3 made
    whole queries only 2 to 5% faster.
 
+5. **Names of the metrics and of the preparation functions.** Short ones, as in scikit-learn, without a prefix (decided on 2026-12-25). A
+   user's own macros, tables and columns with these names keep working.
+
 ## 10. After this
 
 1. **From the same sums:** naive Bayes, PCA, linear discriminant analysis. Small additions to `moments.rs`.
