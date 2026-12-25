@@ -41,11 +41,11 @@ pub fn fit(moments: &Moments, alpha: f64) -> Result<Option<LinearModel>> {
         |i: usize, j: usize| -> Result<f64> { Ok(moments.centred(&sums, i, j)?.0.times_power(powers[i] + powers[j])) };
     // the lower half, by row
     let mut matrix = Vec::with_capacity(inputs * (inputs + 1) / 2);
-    for j in 0..inputs {
+    for (j, &power) in powers.iter().enumerate().take(inputs) {
         for i in 0..j {
             matrix.push(scaled(i, j)?);
         }
-        matrix.push(penalized(j).times_power(2 * powers[j]));
+        matrix.push(penalized(j).times_power(2 * power));
     }
     let target = (0..inputs).map(|i| scaled(i, inputs)).collect::<Result<Vec<f64>>>()?;
     let (solution, rank) = solve(&matrix, &target);
