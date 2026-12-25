@@ -46,6 +46,15 @@
   table or `shop.main.t` for the other. Views, macros, triggers, defaults and generated columns that are saved go on meaning
   the schema
   ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- A subquery that aggregates only fields of the outer query's columns makes the outer query an aggregate query, as in DuckDB, so some
+  queries that ran before are errors now: with another column beside it that is not in `GROUP BY`, as in
+  `SELECT x, (SELECT sum(m.a)) FROM t`, and in `WHERE`, `JOIN ON`, `GROUP BY`, `UPDATE SET`, another aggregate, or a `LATERAL` join
+  over its left side alone. The same holds if only the `FILTER` or `ORDER BY` of the aggregate names a column of the outer query. For
+  the values from before, use the field without the aggregate: `SELECT x, m.a FROM t`.
+  A database file with such a view, macro or trigger opens, but using it is an error, and `IMPORT DATABASE` and `COPY FROM DATABASE`
+  stop at such a view or macro: change it first, or in the `schema.sql` of the export. After the update,
+  `SELECT view_name FROM pintaildb_views() WHERE NOT internal AND column_count IS NULL` lists the views that no longer work
+  ([#151](https://github.com/pintaildb/pintaildb/pull/151)).
 
 ### New features
 
@@ -156,11 +165,7 @@
 - An aggregate over a field of a STRUCT, UNION or MAP column of the outer query gave wrong results in a subquery: `SELECT (SELECT
   sum(m.a)) FROM t` gave one row for each row of `t`, not the sum, and an error with GROUP BY. The same happened when only its
   FILTER or ORDER BY names a column of the outer query, as in `(SELECT count(*) FILTER (WHERE x > 2))`. `sum(x) FILTER (WHERE q > 1)`
-  with `x` of the outer query and `q` of the subquery was an error.
-  Such a query is an aggregate query now, so some that ran before are errors, as in DuckDB: with another column beside it that is not
-  in GROUP BY, as in `SELECT x, (SELECT sum(m.a)) FROM t`, and in WHERE, JOIN ON, GROUP BY, UPDATE SET, another aggregate, or a
-  LATERAL join over its left side alone. `SELECT x, m.a FROM t` gives the rows from before. A database file with such a view, macro
-  or trigger opens, but using it is an error, and `IMPORT DATABASE` and `COPY FROM DATABASE` stop at such a view or macro
+  with `x` of the outer query and `q` of the subquery was an error
   ([#151](https://github.com/pintaildb/pintaildb/pull/151)).
 - A query in parentheses with its own WITH clause uses its own tables, not those of the same name outside it
   ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
