@@ -160,6 +160,7 @@ impl Then {
             node: ExprKind::Case {
                 checks: self.checks.into_iter().map(|(c, v)| (c.node, v.node)).collect(),
                 else_expr: Box::new(else_expr),
+                simple: Default::default(),
             }
             .into(),
             name,
@@ -593,7 +594,7 @@ pub(super) fn for_each_child_mut(node: &mut ast::Expr, f: &mut dyn FnMut(&mut as
             f(lower);
             f(upper);
         }
-        ExprKind::Case { checks, else_expr } => {
+        ExprKind::Case { checks, else_expr, .. } => {
             for (check, value) in checks {
                 f(check);
                 f(value);
