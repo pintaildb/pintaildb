@@ -68,9 +68,7 @@ impl Columns {
 
     /// The variance of input `i`, of the rows as they are.
     pub fn variance(&self, i: usize) -> Result<f64> {
-        let rows = self.rows as f64;
-        let variance = self.variance_by_rows(i)?;
-        Ok(Scaled::new(variance.mantissa.max(0.0) / rows / rows, variance.exponent).value())
+        self.inputs[i].variance(self.rows)
     }
 
     /// The bytes the sums take on the heap.

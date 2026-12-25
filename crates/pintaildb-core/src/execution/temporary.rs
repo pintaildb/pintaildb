@@ -569,6 +569,18 @@ impl Held {
         taken
     }
 
+    /// `bytes` more, if what is in use then stays below half of the limit once cached blocks are evicted: for what can go to
+    /// a file as well, so that the rest is left for what can't.
+    pub fn try_grow_to_half(&mut self, bytes: usize) -> bool {
+        let limit = self.memory.limit() / 2;
+        let taken = self.memory.pool.try_reserve_within(self.tag, bytes, limit);
+        if taken {
+            self.memory.held[self.tag.index()].fetch_add(bytes, Ordering::Relaxed);
+            self.bytes += bytes;
+        }
+        taken
+    }
+
     /// `bytes` more for `operator`, which has no other way than to hold them, or the out-of-memory error
     /// ([`QueryMemory::reserve_beside`] what the operator holds already).
     pub fn grow(&mut self, bytes: usize, operator: &OperatorMemory) -> Result<()> {

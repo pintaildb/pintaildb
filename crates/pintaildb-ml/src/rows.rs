@@ -2,9 +2,11 @@
 
 use std::ops::Range;
 
+use pintaildb_common::memory_tag::MemoryTag;
 use pintaildb_common::types::{ListEntry, LogicalType};
 use pintaildb_common::vector::{UnifiedFormat, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
+use pintaildb_core::execution::temporary::{Held, current};
 use pintaildb_core::function::udf::UdfState;
 
 use crate::moments::MAX_INPUTS;
@@ -36,6 +38,15 @@ pub fn state_mut<T: 'static>(state: &mut UdfState) -> Result<&mut T> {
     state
         .downcast_mut()
         .ok_or_else(|| Error::new(ErrorKind::Internal, "a state of another aggregate"))
+}
+
+/// Counts `bytes` towards `memory_limit` until what it gives is dropped: for what a fit needs beside its states.
+pub fn working_memory(bytes: usize) -> Result<Held> {
+    let mut held = current().held(MemoryTag::HashTable);
+    held.set(bytes, || {
+        format!("could not allocate {bytes} bytes for the sums of a model")
+    })?;
+    Ok(held)
 }
 
 /// Makes `values` the list of `row`, a row of `lists` not set before.
