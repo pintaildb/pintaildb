@@ -213,6 +213,9 @@
   ([#115](https://github.com/pintaildb/pintaildb/pull/115)).
 - Notebook: when a file dropped on the page is refused, for example for its name, the page shows the reason. With a large file it
   could show a lost connection instead ([#139](https://github.com/pintaildb/pintaildb/pull/139)).
+- A query with a subquery such as `x <> ANY (SELECT …)` or `x > ALL (SELECT …)` that is large enough to run on several threads no
+  longer hangs without end. All earlier versions since at least 0.1.4 are affected
+  ([#152](https://github.com/pintaildb/pintaildb/pull/152)).
 
 ### Performance
 
