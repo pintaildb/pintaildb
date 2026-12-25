@@ -11020,7 +11020,7 @@ impl PhysicalOperator for PhysicalUpdate {
             return Ok(());
         }
         if !moves_rows && self.update_in_file(&updates)? {
-            self.table.rows_updated_in_place(updates.keys().copied());
+            self.table.rows_updated_in_place(updates.keys().copied(), &self.columns);
             self.table.rows_updated(updates.keys().copied(), &self.columns, count);
             let changed = ColumnDataCollection::new(self.table.types());
             *self.output.lock() = changed_rows_output(&self.types, changed, updates.len() as u64, false);
@@ -11116,7 +11116,7 @@ impl PhysicalOperator for PhysicalUpdate {
             removed.sort_unstable();
             self.table.rows_moved(&removed, count);
         } else {
-            self.table.rows_updated_in_place(updates.keys().copied());
+            self.table.rows_updated_in_place(updates.keys().copied(), &self.columns);
             drop(storage);
             self.table.rows_updated(updates.keys().copied(), &self.columns, count);
         }

@@ -210,3 +210,96 @@ fn queries_at_once_get_the_same() {
     drop(connection);
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+/// A MERGE without keys changes lists where they are, and one with keys, an UPDATE and an ON CONFLICT move the rows: in
+/// each case a filter finds the new value, whether or not somebody had asked about the column before.
+#[test]
+fn values_that_a_merge_or_a_conflict_changes_are_known() {
+    let directory = directory("nested_statistics_merge");
+    // type, value by row, new value, a filter that only finds that, one that finds row 11
+    let columns = [
+        ("BIGINT[]", "[i, i + 1]", "[99999, 100000]", "c[1] = 99999", "c[1] = 11"),
+        ("INTEGER[2]", "[i, -i]", "[99999, 1]", "c[1] = 99999", "c[1] = 11"),
+        (
+            "MAP(VARCHAR, INTEGER)",
+            "MAP {'k': i}",
+            "MAP {'k': 99999}",
+            "c['k'] = 99999",
+            "c['k'] = 11",
+        ),
+        (
+            "STRUCT(a BIGINT, l BIGINT[])",
+            "{'a': i, 'l': [i]}",
+            "{'a': 99999, 'l': [99999]}",
+            "c.a = 99999 AND c.l[1] = 99999",
+            "c.a = 11",
+        ),
+        (
+            "STRUCT(a BIGINT)",
+            "{'a': i}",
+            "{'a': 99999}",
+            "c.a = 99999",
+            "c.a = 11",
+        ),
+        ("BIGINT[]", "[i]", "NULL", "c IS NULL", "c[1] = 11"),
+    ];
+    let matched = "MERGE INTO t USING (VALUES (7), (8), (4800)) u(k) ON t.n = u.k";
+    let changes = |new: &str| {
+        [
+            format!("{matched} WHEN MATCHED THEN UPDATE SET c = {new}"),
+            format!("{matched} WHEN MATCHED AND n = 7 THEN DELETE WHEN MATCHED THEN UPDATE SET c = {new}"),
+            format!("{matched} WHEN MATCHED AND n = 4800 THEN UPDATE SET c = {new}, v = 'w' WHEN MATCHED THEN DELETE"),
+            format!("UPDATE t SET c = {new} WHERE n IN (7, 8, 4800)"),
+            format!(
+                "INSERT INTO t VALUES (7, 'w', {new}), (6000, 'w', {new}) ON CONFLICT DO UPDATE SET c = excluded.c"
+            ),
+        ]
+    };
+    let count = [3, 2, 1, 3, 2];
+    let path = directory.join("t.db").display().to_string();
+    for (ty, value, new, finds_new, finds_old) in columns {
+        for (at, change) in changes(new).iter().enumerate() {
+            for setup in 0..12 {
+                let (file, key, asked) = (setup & 1 != 0, setup & 2 != 0, setup / 4);
+                if change.contains("ON CONFLICT") && !key {
+                    continue;
+                }
+                let what = format!("{ty}: {change}: file {file}, key {key}, asked {asked}");
+                let _ = std::fs::remove_file(&path);
+                let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+                let place = if file { path.as_str() } else { ":memory:" };
+                rows(&mut connection, &format!("ATTACH '{place}' AS f; USE f"));
+                let key = if key { "PRIMARY KEY" } else { "" };
+                rows(
+                    &mut connection,
+                    &format!("CREATE TABLE t(n BIGINT {key}, v VARCHAR, c {ty})"),
+                );
+                let insert = format!("INSERT INTO t SELECT i, 'v' || i, {value} FROM range(5000) r(i)");
+                rows(&mut connection, &insert);
+                let of = |connection: &mut Connection, filter: &str| {
+                    let found = rows(connection, &format!("SELECT count(*) FROM t WHERE {filter}"));
+                    found[0][0].parse::<i32>().unwrap()
+                };
+                match asked {
+                    0 => {}
+                    1 => assert_eq!(of(&mut connection, "n = 11"), 1, "{what}"),
+                    _ => assert_eq!(of(&mut connection, finds_new), 0, "{what}"),
+                }
+                // what a transaction changes is back as it was once it is rolled back
+                rows(&mut connection, "BEGIN");
+                rows(&mut connection, change);
+                assert_eq!(of(&mut connection, finds_new), count[at], "{what}, inside");
+                rows(&mut connection, "ROLLBACK");
+                if asked != 1 {
+                    assert_eq!(of(&mut connection, finds_new), 0, "{what}, rolled back");
+                }
+                rows(&mut connection, change);
+                assert_eq!(of(&mut connection, finds_new), count[at], "{what}");
+                assert_eq!(of(&mut connection, finds_old), 1, "{what}");
+                rows(&mut connection, "CHECKPOINT");
+                assert_eq!(of(&mut connection, finds_new), count[at], "{what}, checkpoint");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+}

@@ -17,7 +17,7 @@ use super::conjunction_of;
 use super::filter_pushdown::empty_result;
 use super::nested_statistics::column_stats;
 use super::rewriter::{fold_boolean, rewrite_expression, split_conjuncts};
-use crate::catalog::{ColumnStatistics, TableCatalogEntry, TableDistinctCounts, updated_in_place};
+use crate::catalog::{ColumnStatistics, TableCatalogEntry, TableDistinctCounts};
 use crate::execution::{run_plan, run_plan_on_threads, workers};
 use crate::function::binder::bind_aggregate_function;
 use crate::function::{BuiltinFunctions, constant_or_null};
@@ -92,6 +92,8 @@ struct NewRows {
     positions: Vec<usize>,
     /// Those that are at the end of the table; the others changed where they are.
     appended: Vec<usize>,
+    /// The columns whose values changed in those others.
+    changed: std::collections::BTreeSet<usize>,
 }
 
 /// The statistics of the columns of `table`, of all its rows or of `new` ones, but for the nested columns that are left
@@ -115,12 +117,11 @@ fn compute_statistics(
     let mut statistics = compute_ordered_statistics(table, positions.clone())?;
     add_geometry_statistics(table, positions, &mut statistics)?;
     if let Some(new) = new {
-        // the values of a type that isn't updated where it is are still what they were in the rows that changed
-        let (in_place, moved): (Vec<usize>, Vec<usize>) = known
-            .into_iter()
-            .partition(|&column| updated_in_place(&table.columns[column].ty));
-        add_nested_statistics(table, new.positions, in_place, &mut statistics)?;
-        add_nested_statistics(table, new.appended, moved, &mut statistics)?;
+        // in the rows that changed, the values of the other columns are what they were
+        let (changed, same): (Vec<usize>, Vec<usize>) =
+            known.into_iter().partition(|column| new.changed.contains(column));
+        add_nested_statistics(table, new.positions, changed, &mut statistics)?;
+        add_nested_statistics(table, new.appended, same, &mut statistics)?;
     }
     mark_variants(table, &mut statistics);
     Some((statistics, left))
@@ -655,8 +656,8 @@ struct Known {
     columns: Arc<Vec<Stats>>,
     /// `TableStatistics::nested_left` of them
     nested_left: Vec<usize>,
-    /// that of the rows they are of
-    version: u64,
+    /// `TableStatistics::state` when the rows were what they are of
+    state: (u64, u64),
 }
 
 /// What is known of `column` of `table`. A LIST, ARRAY, MAP or STRUCT column is read for it if nobody asked before.
@@ -671,7 +672,7 @@ pub(super) fn column_statistics(table: &Arc<TableCatalogEntry>, column: usize) -
     let _reading = work.lock();
     {
         let cached = table.statistics.lock();
-        if cached.version == known.version
+        if cached.state() == known.state
             && !cached.nested_left.contains(&column)
             && let Some(columns) = &cached.columns
         {
@@ -680,17 +681,23 @@ pub(super) fn column_statistics(table: &Arc<TableCatalogEntry>, column: usize) -
     }
     let threads = crate::execution::temporary::current().threads();
     let read = workers::on_own_threads(threads, || nested_column_stats(table, column));
-    let Some(stats) = read.ok()? else {
+    let stats = read.ok()?;
+    // (before the lock, which who writes takes while it has the rows)
+    let empty = table.row_count() == 0;
+    let mut cached = table.statistics.lock();
+    if cached.state() != known.state {
+        // somebody wrote meanwhile, and it isn't known what this saw of it
+        return None;
+    }
+    let Some(stats) = stats else {
         // no rows: what would be in them is not known, and rows to come are read when somebody asks again
-        return Some(Stats {
+        return empty.then(|| Stats {
             can_be_null: false,
             can_be_valid: false,
             ..unknown()
         });
     };
-    let mut cached = table.statistics.lock();
-    if cached.version == known.version
-        && cached.nested_left.contains(&column)
+    if cached.nested_left.contains(&column)
         && let Some(columns) = &mut cached.columns
     {
         Arc::make_mut(columns)[column] = stats.clone();
@@ -704,8 +711,9 @@ pub(super) fn column_statistics(table: &Arc<TableCatalogEntry>, column: usize) -
 fn nested_column_stats(table: &TableCatalogEntry, column: usize) -> pintaildb_common::Result<Option<Stats>> {
     use super::nested_statistics::{column_stats, vector_stats};
     let ty = &table.columns[column].ty;
-    let Some(source) = table.source() else {
-        return Ok(column_stats(&table.rows_in_memory_from().0, column, ty));
+    let source = match table.source_or_rows() {
+        Ok(source) => source,
+        Err(rows) => return Ok(column_stats(&rows, column, ty)),
     };
     let of_chunk = |chunk: &pintaildb_common::vector::DataChunk| {
         let rows: Vec<u32> = (0..chunk.len() as u32).collect();
@@ -734,7 +742,7 @@ fn nested_column_stats(table: &TableCatalogEntry, column: usize) -> pintaildb_co
 /// it, and rows that went don't take anything away, as in C++.
 fn known_statistics(table: &Arc<TableCatalogEntry>) -> Option<Known> {
     let rows = table.row_count();
-    let (version, known, left, new, updated) = {
+    let (state, known, left, new, updated) = {
         let mut cached = table.statistics.lock();
         if cached.unreported {
             cached.forget();
@@ -744,7 +752,7 @@ fn known_statistics(table: &Arc<TableCatalogEntry>) -> Option<Known> {
                 return Some(Known {
                     columns,
                     nested_left: cached.nested_left.clone(),
-                    version: cached.version,
+                    state: cached.state(),
                 });
             }
             Some(columns) => {
@@ -759,16 +767,17 @@ fn known_statistics(table: &Arc<TableCatalogEntry>) -> Option<Known> {
                 let new = NewRows {
                     positions,
                     appended: (cached.covered..rows).collect(),
+                    changed: cached.updated_columns.clone(),
                 };
                 (
-                    cached.version,
+                    cached.state(),
                     Some(columns),
                     cached.nested_left.clone(),
                     Some(new),
                     updated,
                 )
             }
-            None => (cached.version, None, Vec::new(), None, false),
+            None => (cached.state(), None, Vec::new(), None, false),
         }
     };
     let (merged, left) = match known {
@@ -809,10 +818,11 @@ fn known_statistics(table: &Arc<TableCatalogEntry>) -> Option<Known> {
     };
     let columns = Arc::new(merged);
     let mut cached = table.statistics.lock();
-    if cached.version == version {
+    if cached.state() == state {
         cached.columns = Some(columns.clone());
         cached.covered = rows;
         cached.updated.clear();
+        cached.updated_columns.clear();
         cached.nested_left.clone_from(&left);
     } else {
         // it isn't known what these saw of what came since
@@ -821,7 +831,7 @@ fn known_statistics(table: &Arc<TableCatalogEntry>) -> Option<Known> {
     Some(Known {
         columns,
         nested_left: left,
-        version,
+        state,
     })
 }
 
