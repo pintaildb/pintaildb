@@ -444,6 +444,7 @@ pub fn expression(stored: g::ParsedExpression) -> Result<Expr> {
                 })
                 .collect::<Result<_>>()?,
             else_expr: boxed_expr(e.else_expr, "an ELSE")?,
+            simple: Default::default(),
         }
         .into(),
         K::CastExpression(e) => cast(e)?,

@@ -6,8 +6,9 @@
 //! groups, and the table's are theirs in turn. What is in blocks is read from them when a scan needs it, so that an
 //! append of more rows than fit in memory goes through.
 
+use super::layered::LayeredTable;
 use super::writer::WrittenGroup;
-use crate::catalog::{ColumnStatistics, ColumnZone, RowIds, SegmentInfo, TableSource};
+use crate::catalog::{ColumnStatistics, ColumnZone, MAX_ROW_ID, RowIds, SegmentInfo, TableSource};
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
@@ -78,7 +79,104 @@ pub fn collection_between(rows: &ColumnDataCollection, start: usize, end: usize)
     result
 }
 
+/// Whether `source` has row groups in blocks with rows that only a transaction has ([`MAX_ROW_ID`]).
+pub fn has_uncommitted_groups(source: &Arc<dyn TableSource>) -> bool {
+    if let Some(appended) = source.as_any().downcast_ref::<AppendedTable>() {
+        return appended.parts.iter().any(|part| match part {
+            AppendedPart::Source(source) => has_uncommitted_groups(source),
+            AppendedPart::Written(group) => group.row_start >= MAX_ROW_ID,
+            AppendedPart::Memory(_) => false,
+        });
+    }
+    (source.as_any().downcast_ref::<LayeredTable>()).is_some_and(|layered| has_uncommitted_groups(layered.base()))
+}
+
+/// `source` with the rows of those row groups in memory, where a commit gives rows their ids one by one: under a layer,
+/// some of them may be gone.
+pub fn uncommitted_in_memory(source: &Arc<dyn TableSource>) -> Result<Arc<dyn TableSource>> {
+    if !has_uncommitted_groups(source) {
+        return Ok(source.clone());
+    }
+    if let Some(layered) = source.as_any().downcast_ref::<LayeredTable>() {
+        let base = uncommitted_in_memory(layered.base())?;
+        return Ok(Arc::new(layered.clone().with_base(base)));
+    }
+    let appended = source
+        .as_any()
+        .downcast_ref::<AppendedTable>()
+        .expect("it has such groups");
+    appended.with_parts(|part| match part {
+        AppendedPart::Written(group) if group.row_start >= MAX_ROW_ID => {
+            Ok(AppendedPart::Memory(Arc::new(appended.rows_of(group)?)))
+        }
+        AppendedPart::Source(source) => Ok(AppendedPart::Source(uncommitted_in_memory(source)?)),
+        part => Ok(part.clone()),
+    })
+}
+
+/// `source` for a commit to give its rows their ids ([`with_committed_ids`]): of the row groups in blocks that only the
+/// transaction has, those that are parts of the table itself stay there.
+pub fn ready_to_commit(source: &Arc<dyn TableSource>) -> Result<Arc<dyn TableSource>> {
+    match source.as_any().downcast_ref::<AppendedTable>() {
+        Some(appended) => appended.with_parts(|part| match part {
+            AppendedPart::Source(source) => Ok(AppendedPart::Source(uncommitted_in_memory(source)?)),
+            part => Ok(part.clone()),
+        }),
+        None => uncommitted_in_memory(source),
+    }
+}
+
+/// `source`, which is [`ready_to_commit`], with ids `ids` for its rows, that those of the transaction have from now on.
+pub fn with_committed_ids(source: &Arc<dyn TableSource>, ids: RowIds) -> Arc<dyn TableSource> {
+    let Some(appended) = source.as_any().downcast_ref::<AppendedTable>() else {
+        return source.clone();
+    };
+    let mut position = 0;
+    let mut parts = Vec::with_capacity(appended.parts.len());
+    for part in &appended.parts {
+        parts.push(match part {
+            AppendedPart::Written(group) if group.row_start >= MAX_ROW_ID => {
+                AppendedPart::Written(Arc::new(group.numbered_from(ids.id(position))))
+            }
+            part => part.clone(),
+        });
+        position += part.rows();
+    }
+    Arc::new(AppendedTable::new(
+        parts,
+        ids,
+        appended.types.clone(),
+        appended.group_rows,
+    ))
+}
+
+impl AppendedPart {
+    pub fn rows(&self) -> usize {
+        match self {
+            Self::Source(source) => source.row_count(),
+            Self::Written(group) => group.rows,
+            Self::Memory(rows) => rows.len(),
+        }
+    }
+}
+
 impl AppendedTable {
+    /// The same rows, each part being what `change` makes of it.
+    fn with_parts(&self, change: impl Fn(&AppendedPart) -> Result<AppendedPart>) -> Result<Arc<dyn TableSource>> {
+        let parts = self.parts.iter().map(change).collect::<Result<Vec<_>>>()?;
+        Ok(Arc::new(Self::new(
+            parts,
+            self.ids.clone(),
+            self.types.clone(),
+            self.group_rows,
+        )))
+    }
+
+    /// The rows of a row group in blocks.
+    fn rows_of(&self, group: &Arc<WrittenGroup>) -> Result<ColumnDataCollection> {
+        read_written(group, &self.types, self.group_rows)
+    }
+
     /// Of `parts`, none of which is an `AppendedTable` itself, of a table with rows `ids` and groups of `group_rows`.
     pub fn new(parts: Vec<AppendedPart>, ids: RowIds, types: Vec<LogicalType>, group_rows: usize) -> Self {
         let mut groups = Vec::new();
@@ -161,6 +259,230 @@ impl AppendedTable {
             _ => None,
         }
     }
+}
+
+/// Rows `from..to` of a row group, after those of `rows`.
+fn append_group(rows: &mut ColumnDataCollection, group: &DataChunk, from: usize, to: usize) {
+    let mut at = from;
+    while at < to {
+        let next = (at + STANDARD_VECTOR_SIZE).min(to);
+        let mut part = group.clone();
+        part.slice(
+            &SelectionVector::from_vec((at as u32..next as u32).collect()),
+            next - at,
+        );
+        rows.append(&part);
+        at = next;
+    }
+}
+
+/// What a transaction has of a table, for its commit ([`rewrite_changed_groups`]).
+struct Rewriting<'a> {
+    /// the first row that only the transaction has
+    first_local: usize,
+    group_rows: usize,
+    types: &'a [LogicalType],
+    write: &'a mut dyn FnMut(&ColumnDataCollection) -> Result<Vec<WrittenGroup>>,
+    parts: Vec<AppendedPart>,
+    /// how many rows `parts` and `pending` have
+    rows: usize,
+    /// rows of the transaction to write
+    pending: ColumnDataCollection,
+}
+
+impl Rewriting<'_> {
+    /// The first `count` rows of `pending` go to blocks, or stay in memory where nothing is written ahead.
+    fn flush(&mut self, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let rows = collection_between(&self.pending, 0, count);
+        self.pending = collection_between(&self.pending, count, self.pending.len());
+        let groups = (self.write)(&rows)?;
+        if groups.is_empty() {
+            self.parts.push(AppendedPart::Memory(Arc::new(rows)));
+        }
+        let groups = groups.into_iter().map(|group| AppendedPart::Written(Arc::new(group)));
+        self.parts.extend(groups);
+        Ok(())
+    }
+
+    /// Full row groups, once there are as many as an insert writes together.
+    fn flush_full(&mut self) -> Result<()> {
+        let together = super::writer::WRITE_BUFFER_ROW_GROUP_COUNT * self.group_rows;
+        while self.pending.len() >= together {
+            self.flush(together)?;
+        }
+        Ok(())
+    }
+
+    fn keep(&mut self, part: AppendedPart) -> Result<()> {
+        self.flush(self.pending.len())?;
+        self.rows += part.rows();
+        self.parts.push(part);
+        Ok(())
+    }
+
+    /// Rows in memory: those of the table stay there.
+    fn add_rows(&mut self, rows: &Arc<ColumnDataCollection>) -> Result<()> {
+        let of_table = self.first_local.saturating_sub(self.rows).min(rows.len());
+        if of_table == rows.len() {
+            return self.keep(AppendedPart::Memory(rows.clone()));
+        }
+        if of_table > 0 {
+            self.keep(AppendedPart::Memory(Arc::new(collection_between(rows, 0, of_table))))?;
+        }
+        let mut from = of_table;
+        while from < rows.len() {
+            let to = (from + self.group_rows).min(rows.len());
+            self.pending.append_collection(&collection_between(rows, from, to));
+            self.rows += to - from;
+            from = to;
+            self.flush_full()?;
+        }
+        Ok(())
+    }
+
+    fn add_layered(&mut self, layered: &LayeredTable) -> Result<()> {
+        let mut front = 0;
+        let mut rows = self.rows;
+        while front < layered.group_count() && rows + layered.group_rows(front) <= self.first_local {
+            rows += layered.group_rows(front);
+            front += 1;
+        }
+        if front > 0 {
+            let base = first_groups(layered.base(), front);
+            let layered = layered.clone().with_first_groups(front, base);
+            self.keep(AppendedPart::Source(Arc::new(layered)))?;
+        }
+        let columns: Vec<usize> = (0..self.types.len()).collect();
+        for group in front..layered.group_count() {
+            let count = layered.group_rows(group);
+            if layered.is_unchanged(group)
+                && let Some(written) = written_group(layered.base(), group)
+            {
+                self.keep(AppendedPart::Written(written))?;
+                continue;
+            }
+            let chunk = layered.read_group(group, &columns)?;
+            let of_table = self.first_local.saturating_sub(self.rows).min(count);
+            if of_table > 0 {
+                let mut kept = ColumnDataCollection::new(self.types.to_vec());
+                append_group(&mut kept, &chunk, 0, of_table);
+                self.keep(AppendedPart::Memory(Arc::new(kept)))?;
+            }
+            append_group(&mut self.pending, &chunk, of_table, count);
+            self.rows += count - of_table;
+            self.flush_full()?;
+        }
+        Ok(())
+    }
+}
+
+/// Group `group` of `source`, if it is a row group in blocks that only a transaction has.
+fn written_group(source: &Arc<dyn TableSource>, group: usize) -> Option<Arc<WrittenGroup>> {
+    let appended = source.as_any().downcast_ref::<AppendedTable>()?;
+    match &appended.parts[appended.groups[group].0] {
+        AppendedPart::Written(written) if written.row_start >= MAX_ROW_ID => Some(written.clone()),
+        _ => None,
+    }
+}
+
+/// The first `count` groups of `source`, which is none with layers.
+fn first_groups(source: &Arc<dyn TableSource>, count: usize) -> Arc<dyn TableSource> {
+    let Some(appended) = source.as_any().downcast_ref::<AppendedTable>() else {
+        return source.clone();
+    };
+    let mut parts = Vec::new();
+    for &(part, inner, rows) in &appended.groups[..count] {
+        if inner == 0 {
+            parts.push((part, 0));
+        }
+        parts.last_mut().expect("a part starts with its first group").1 += rows;
+    }
+    let mut kept = Vec::with_capacity(parts.len());
+    let mut total = 0;
+    for (part, rows) in parts {
+        total += rows;
+        kept.push(match &appended.parts[part] {
+            AppendedPart::Memory(memory) if rows < memory.len() => {
+                AppendedPart::Memory(Arc::new(collection_between(memory, 0, rows)))
+            }
+            part => part.clone(),
+        });
+    }
+    if let [AppendedPart::Source(source)] = kept.as_slice() {
+        return source.clone();
+    }
+    let mut ids = appended.ids.clone();
+    ids.truncate(total);
+    Arc::new(AppendedTable::new(
+        kept,
+        ids,
+        appended.types.clone(),
+        appended.group_rows,
+    ))
+}
+
+/// The rows of a table as a commit takes them, whose rows from `first_local` on only its transaction has: `source` and
+/// then `storage`, with ids `ids`. Row groups that the transaction wrote to blocks stay as they are, those it changed
+/// since are written again (`write`), and so are its rows in memory.
+pub fn rewrite_changed_groups(
+    source: Option<&Arc<dyn TableSource>>,
+    storage: &ColumnDataCollection,
+    ids: &RowIds,
+    first_local: usize,
+    group_rows: usize,
+    write: &mut dyn FnMut(&ColumnDataCollection) -> Result<Vec<WrittenGroup>>,
+) -> Result<AppendedTable> {
+    let types = storage.types().to_vec();
+    let mut rewriting = Rewriting {
+        first_local,
+        group_rows,
+        types: &types,
+        write,
+        parts: Vec::new(),
+        rows: 0,
+        pending: ColumnDataCollection::new(types.clone()),
+    };
+    for part in source.iter().flat_map(|source| AppendedTable::parts_of(source)) {
+        match &part {
+            AppendedPart::Memory(rows) => rewriting.add_rows(rows)?,
+            AppendedPart::Source(source) if rewriting.rows + source.row_count() > first_local => {
+                match source.as_any().downcast_ref::<LayeredTable>() {
+                    Some(layered) => rewriting.add_layered(layered)?,
+                    None => rewriting.keep(part)?,
+                }
+            }
+            _ => rewriting.keep(part)?,
+        }
+    }
+    if !storage.is_empty() {
+        rewriting.add_rows(&Arc::new(storage.clone()))?;
+    }
+    rewriting.flush(rewriting.pending.len())?;
+    Ok(AppendedTable::new(
+        rewriting.parts,
+        ids.clone(),
+        types.clone(),
+        group_rows,
+    ))
+}
+
+/// The rows of a row group in blocks, of a table with columns of `types`.
+pub fn read_written(
+    group: &Arc<WrittenGroup>,
+    types: &[LogicalType],
+    group_rows: usize,
+) -> Result<ColumnDataCollection> {
+    let ids = RowIds::of_ranges([(group.row_start, group.rows)], group.row_start + group.rows as u64);
+    AppendedTable::new(
+        vec![AppendedPart::Written(group.clone())],
+        ids,
+        types.to_vec(),
+        group_rows,
+    )
+    .read_all()
 }
 
 impl TableSource for AppendedTable {
@@ -259,18 +581,12 @@ impl TableSource for AppendedTable {
         let columns: Vec<usize> = (0..self.types.len()).collect();
         let mut result = ColumnDataCollection::new(self.types.clone());
         for group in 0..self.groups.len() {
-            let chunk = self.read_group(group, &columns)?;
-            let mut at = 0;
-            while at < chunk.len() {
-                let next = (at + STANDARD_VECTOR_SIZE).min(chunk.len());
-                let mut part = chunk.clone();
-                part.slice(
-                    &SelectionVector::from_vec((at as u32..next as u32).collect()),
-                    next - at,
-                );
-                result.append(&part);
-                at = next;
-            }
+            append_group(
+                &mut result,
+                &self.read_group(group, &columns)?,
+                0,
+                self.group_rows(group),
+            );
         }
         Ok(result)
     }

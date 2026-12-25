@@ -361,10 +361,9 @@ fn names_of_the_user() {
     assert_eq!(row(&mut con, "SELECT accuracy(1, 2), mse(1, 2)"), ["second", "1.0"]);
 }
 
-/// A plain name must not find the macro of an attached database that the same statement names. It does, as it does for the
-/// functions of the system, such as `abs`: the lookup of all macros has to be fixed for that.
+/// A plain name must not find the macro of an attached database that the same statement names, nor may one of the system,
+/// such as `abs`.
 #[test]
-#[ignore = "a plain name finds macros of an attached database that the statement names"]
 fn a_plain_name_beside_one_of_an_attached_database() {
     let mut con = connect();
     con.query("ATTACH ':memory:' AS second").unwrap();
