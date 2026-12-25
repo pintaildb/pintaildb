@@ -41,6 +41,7 @@ mod pca;
 mod rows;
 mod sample;
 mod scaler;
+mod shards;
 mod solve;
 mod tree;
 mod wide;

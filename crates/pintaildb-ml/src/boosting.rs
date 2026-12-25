@@ -1,7 +1,7 @@
 //! Gradient boosting: trees grown one after another, each on what those before leave to explain.
 //!
-//! The rows are kept as the trees read them, each with what is left of it, and are written again after each round. So they can
-//! be in files, and each row's numbers come from its own values and the trees alone: the model is the same whatever the order
+//! If the rows fit, they are in memory while the trees grow ([`crate::shards`]). Otherwise they are kept as the trees read them,
+//! each with what is left of it, and are written again after each round, so that they can be in files. Either way each row's numbers come from its own values and the trees alone: the model is the same whatever the order
 //! of the rows and the number of threads.
 
 use pintaildb_common::Result;
@@ -12,6 +12,7 @@ use pintaildb_core::function::ExactSum;
 use crate::bins::Bins;
 use crate::logistic::exp_of_negative;
 use crate::rows::working_memory;
+use crate::shards::{self, Shards};
 use crate::tree::{self, Binned, Growing, Target, Tree, find, finished, grow_trees, shares, together};
 
 /// How a model is fitted.
@@ -73,6 +74,12 @@ fn rest(scores: &[f64], class: usize, likely: &mut [f64], rest: &mut [f64]) {
     }
 }
 
+/// The rows of a fit, each with what is left of it.
+enum Rows {
+    Memory(Shards),
+    Kept(Binned),
+}
+
 /// Fits a model to rows whose first columns are the inputs; the last is the number to predict, or what `class` turns into the
 /// number of one of `classes` classes, of which each has a row.
 pub fn boost(
@@ -80,6 +87,17 @@ pub fn boost(
     classes: Option<usize>,
     class: impl Fn(f64) -> usize + Sync,
     settings: Settings,
+) -> Result<Boosted> {
+    fit(rows, classes, class, settings, true)
+}
+
+/// [`boost`], and whether the rows may be brought to memory if they fit there.
+fn fit(
+    rows: KeptRowsReader,
+    classes: Option<usize>,
+    class: impl Fn(f64) -> usize + Sync,
+    settings: Settings,
+    memory: bool,
 ) -> Result<Boosted> {
     let inputs = rows.columns() - 1;
     let count = rows.rows();
@@ -95,49 +113,26 @@ pub fn boost(
     let bins = Bins::choose(&rows, inputs)?;
     // the lowest and highest number that is left of a row, for a model of a number
     let mut ends = (0.0, 0.0);
-    let mut binned = match classes {
+    match classes {
         None => {
             let (mean, low, high) = mean_and_ends(&rows)?;
             model.start[0] = mean;
             ends = (low - mean, high - mean);
-            let write = |values: &[f64], to: &mut [f64]| {
-                for (to, value) in to.iter_mut().zip(values) {
-                    *to = value - mean;
-                }
-            };
-            Binned::with(rows, &bins, 1, 1, write, false)?
         }
-        Some(classes) => {
-            start_of_classes(&rows, classes, &class, &mut model.start)?;
-            let start = &model.start;
-            // what is left for each score, the scores, and the class
-            let write = |values: &[f64], to: &mut [f64]| {
-                let (mut likely, mut left) = (vec![0.0; classes], vec![0.0; outputs]);
-                for (row, value) in values.iter().enumerate() {
-                    let class = class(*value);
-                    rest(start, class, &mut likely, &mut left);
-                    for (at, (left, start)) in left.iter().zip(start).enumerate() {
-                        to[at * values.len() + row] = *left;
-                        to[(outputs + at) * values.len() + row] = *start;
-                    }
-                    to[2 * outputs * values.len() + row] = class as f64;
-                }
-            };
-            Binned::with(rows, &bins, outputs, 2 * outputs + 1, write, false)?
+        Some(classes) => start_of_classes(&rows, classes, &class, &mut model.start)?,
+    }
+    let shards = match memory {
+        true => Shards::new(&rows, &bins, settings.max_depth, &model.start, classes.map(|_| &class))?,
+        false => None,
+    };
+    let mut rows = match shards {
+        Some(shards) => {
+            drop(rows);
+            Rows::Memory(shards)
         }
+        None => Rows::Kept(binned(rows, &bins, classes, class, &model.start)?),
     };
 
-    let growing = tree::Settings {
-        trees: outputs,
-        max_depth: settings.max_depth,
-        min_rows: settings.min_rows,
-        seed: 0,
-        draw: false,
-        tried: inputs,
-    };
-    let (threads, limit) = (current().threads().max(4) as u64, current().limit());
-    // most trees are small, and passes over all rows are the fastest way to grow them
-    let few = (count.saturating_mul(outputs as u64) / (4 * threads)).max(1 << 14);
     let mut held = working_memory(0)?;
     let mut bytes = 0;
     for round in 0..settings.rounds {
@@ -147,18 +142,30 @@ pub fn boost(
             Some(2) => Target::rest(1.0, count),
             Some(classes) => Target::rest((classes - 1) as f64 / classes as f64, count),
         };
-        let mut grown = grow_trees(&binned, &bins, target, growing, few, limit)?;
+        let last = round + 1 == settings.rounds;
+        let grown;
+        (rows, grown, ends) = match rows {
+            Rows::Memory(shards) => {
+                let settings = shards::Settings {
+                    learning_rate: settings.learning_rate,
+                    max_depth: settings.max_depth,
+                    min_rows: settings.min_rows,
+                };
+                let (grown, ends) = shards.round(&bins, target, settings)?;
+                (Rows::Memory(shards), grown, ends)
+            }
+            Rows::Kept(binned) => {
+                let grown = grow_kept(&binned, &bins, target, outputs, settings)?;
+                let (binned, ends) = match last {
+                    true => (binned, ends),
+                    false => after(binned, &grown, classes)?,
+                };
+                (Rows::Kept(binned), grown, ends)
+            }
+        };
         if !grown.iter().any(Growing::has_split) {
             // nor would there be a split in any round after this
             break;
-        }
-        for tree in &mut grown {
-            tree.values
-                .iter_mut()
-                .for_each(|value| *value *= settings.learning_rate);
-        }
-        if round + 1 < settings.rounds {
-            (binned, ends) = after(binned, &grown, classes)?;
         }
         for tree in &grown {
             let (tree, gains) = finished(tree, 1, inputs);
@@ -174,6 +181,61 @@ pub fn boost(
     }
     shares(&mut model.importance);
     Ok(model)
+}
+
+/// The rows as passes read them.
+fn binned(
+    rows: KeptRowsReader,
+    bins: &[Bins],
+    classes: Option<usize>,
+    class: impl Fn(f64) -> usize + Sync,
+    start: &[f64],
+) -> Result<Binned> {
+    let outputs = start.len();
+    let Some(classes) = classes else {
+        let write = |values: &[f64], to: &mut [f64]| {
+            for (to, value) in to.iter_mut().zip(values) {
+                *to = value - start[0];
+            }
+        };
+        return Binned::with(rows, bins, 1, 1, write, false);
+    };
+    // what is left for each score, the scores, and the class
+    let write = |values: &[f64], to: &mut [f64]| {
+        let (mut likely, mut left) = (vec![0.0; classes], vec![0.0; outputs]);
+        for (row, value) in values.iter().enumerate() {
+            let class = class(*value);
+            rest(start, class, &mut likely, &mut left);
+            for (at, (left, start)) in left.iter().zip(start).enumerate() {
+                to[at * values.len() + row] = *left;
+                to[(outputs + at) * values.len() + row] = *start;
+            }
+            to[2 * outputs * values.len() + row] = class as f64;
+        }
+    };
+    Binned::with(rows, bins, outputs, 2 * outputs + 1, write, false)
+}
+
+/// The trees of a round by passes over the rows, with the learning rate in their values.
+fn grow_kept(rows: &Binned, bins: &[Bins], target: Target, outputs: usize, settings: Settings) -> Result<Vec<Growing>> {
+    let growing = tree::Settings {
+        trees: outputs,
+        max_depth: settings.max_depth,
+        min_rows: settings.min_rows,
+        seed: 0,
+        draw: false,
+        tried: bins.len(),
+    };
+    let (threads, limit) = (current().threads().max(4) as u64, current().limit());
+    // most trees are small, and passes over all rows are the fastest way to grow them
+    let few = (rows.reader.rows().saturating_mul(outputs as u64) / (4 * threads)).max(1 << 14);
+    let mut grown = grow_trees(rows, bins, target, growing, few, limit)?;
+    for tree in &mut grown {
+        tree.values
+            .iter_mut()
+            .for_each(|value| *value *= settings.learning_rate);
+    }
+    Ok(grown)
 }
 
 /// The mean of the last column, and its lowest and highest value.
@@ -297,6 +359,55 @@ mod tests {
         let one = two;
         probabilities(&[0.0, 1.5], &mut two);
         assert!((one[1] - two[1]).abs() < 1e-15);
+    }
+
+    /// Rows in memory and passes over kept rows give the same model, to the last bit.
+    #[test]
+    fn both_ways_give_the_same() {
+        // more rows than a shard has, an input that is always the same, and one with more values than bins
+        let count = 20_000;
+        let input =
+            |i: i32, input: i32| f64::from(i * [37, 101, 7, 1][input as usize] % [997, 13, 4001, 1][input as usize]);
+        let score = |i: i32| input(i, 0) / 100.0 + input(i, 1) + f64::from(i % 11);
+        let rows = |y: &dyn Fn(i32) -> f64| {
+            let mut values: Vec<f64> = (0..4).flat_map(|at| (0..count).map(move |i| input(i, at))).collect();
+            values.extend((0..count).map(y));
+            let mut kept = KeptRows::default();
+            kept.add(5, &values).unwrap();
+            kept.into_reader().unwrap()
+        };
+        for classes in [None, Some(2), Some(3)] {
+            for (rounds, learning_rate, max_depth, min_rows) in
+                [(8, 0.3, 3, 1), (3, 1.0, 7, 40), (2, 0.5, 1, 9_000), (2, 0.1, 2, 10_001)]
+            {
+                let settings = Settings {
+                    rounds,
+                    learning_rate,
+                    max_depth,
+                    min_rows,
+                };
+                let y = |i: i32| match classes {
+                    None => score(i),
+                    Some(classes) => f64::from((score(i) / 11.0) as u32).min(classes as f64 - 1.0),
+                };
+                let fit = |memory| fit(rows(&y), classes, |class| class as usize, settings, memory).unwrap();
+                // (these rows do fit in memory, or this would compare one way with itself)
+                let kept = rows(&y);
+                let bins = Bins::choose(&kept, 4).unwrap();
+                let start = vec![0.0; outputs(classes)];
+                let class = classes.map(|_| &|class: f64| class as usize);
+                assert!(Shards::new(&kept, &bins, max_depth, &start, class).unwrap().is_some());
+                let (a, b) = (fit(true), fit(false));
+                assert_eq!(a.start, b.start);
+                assert_eq!(a.importance, b.importance);
+                assert_eq!(a.trees.len(), b.trees.len());
+                assert_eq!(a.trees.is_empty(), min_rows > 10_000);
+                for (a, b) in a.trees.iter().zip(&b.trees) {
+                    assert_eq!((&a.input, &a.above), (&b.input, &b.above));
+                    assert_eq!((&a.threshold, &a.value), (&b.threshold, &b.value));
+                }
+            }
+        }
     }
 
     #[test]

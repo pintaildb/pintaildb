@@ -87,11 +87,12 @@ impl Target {
         }
     }
 
-    fn whole(self, value: f64) -> i64 {
+    #[inline(always)]
+    pub fn whole(self, value: f64) -> i64 {
         match self {
             Self::Classes(_) => value as i64,
-            Self::Number { middle, scale } => ((value - middle) * scale).round() as i64,
-            Self::Rest { scale, .. } => (value * scale).round() as i64,
+            Self::Number { middle, scale } => rounded((value - middle) * scale),
+            Self::Rest { scale, .. } => rounded(value * scale),
         }
     }
 
@@ -104,6 +105,19 @@ impl Target {
                 cell[0] += times;
                 cell[1] += times * whole;
             }
+        }
+    }
+
+    /// What a node predicts that has so many rows, by the sum of what is to be predicted, and for [`Self::Rest`] by how much
+    /// the probabilities change with the score.
+    pub fn value(self, rows: u64, sum: &ExactSum, slope: &ExactSum) -> f64 {
+        match self {
+            Self::Rest { factor, .. } => match slope.value() {
+                slope if slope > 1e-150 => factor * sum.value() / slope,
+                // all rows are sure already
+                _ => 0.0,
+            },
+            _ => sum.value() / rows.max(1) as f64,
         }
     }
 
@@ -134,6 +148,14 @@ impl Target {
             }
         }
     }
+}
+
+/// `value.round() as i64` for values below 2^53, without the call that `round` is on x86-64.
+#[inline(always)]
+fn rounded(value: f64) -> i64 {
+    let whole = value as i64;
+    let left = value - whole as f64;
+    whole + i64::from(left >= 0.5) - i64::from(left <= -0.5)
 }
 
 /// The rows as the trees read them: the bins of the inputs, six in a DOUBLE, then what to predict and, for drawing rows, a hash.
@@ -265,35 +287,48 @@ fn draws(random: u64) -> u8 {
 
 const MOST_DRAWS: u8 = 15;
 
-struct Split {
-    input: u32,
+pub struct Split {
+    pub input: u32,
     /// the last bin that goes to the left, and the next one that a row of the node is in
-    last: u8,
+    pub last: u8,
     next: u8,
     gain: f64,
 }
 
 #[derive(Clone, Copy)]
-struct Branch {
+pub struct Branch {
     input: u32,
     last: u8,
     threshold: f64,
     gain: f64,
     /// the node of the rows up to the threshold; that of the others is the next one
-    children: usize,
+    pub children: usize,
+}
+
+impl Branch {
+    /// The branch of a split by `input`, which has these bins.
+    pub fn new(split: &Split, input: u32, bins: &Bins, children: usize) -> Self {
+        Self {
+            input,
+            last: split.last,
+            threshold: bins.threshold(split.last.into(), split.next.into()),
+            gain: split.gain,
+            children,
+        }
+    }
 }
 
 /// A tree while it grows. The first node is the root.
 #[derive(Default)]
 pub struct Growing {
     /// `None` for a leaf, or a node not looked at yet
-    nodes: Vec<Option<Branch>>,
+    pub nodes: Vec<Option<Branch>>,
     /// what each node predicts
     pub values: Vec<f64>,
 }
 
 impl Growing {
-    fn add_node(&mut self, values: usize) -> usize {
+    pub fn add_node(&mut self, values: usize) -> usize {
         self.nodes.push(None);
         self.values.resize(self.nodes.len() * values, 0.0);
         self.nodes.len() - 1
@@ -388,22 +423,14 @@ impl Whole {
     }
 
     fn write(&self, target: Target, values: &mut [f64]) {
-        let rows = target.rows(&self.cell).max(1) as f64;
+        let rows = target.rows(&self.cell).max(0) as u64;
         match target {
             Target::Classes(_) => {
                 for (value, count) in values.iter_mut().zip(&self.cell) {
-                    *value = *count as f64 / rows;
+                    *value = *count as f64 / rows.max(1) as f64;
                 }
             }
-            Target::Number { .. } => values[0] = self.sum.value() / rows,
-            Target::Rest { factor, .. } => {
-                let slope = self.slope.value();
-                values[0] = match slope > 1e-150 {
-                    true => factor * self.sum.value() / slope,
-                    // all rows are sure already
-                    false => 0.0,
-                };
-            }
+            _ => values[0] = target.value(rows, &self.sum, &self.slope),
         }
     }
 }
@@ -587,6 +614,54 @@ struct Looked {
 
 const NONE: u32 = u32::MAX;
 
+/// Looks for a better split of a node than `best` between the bins of an input that have rows, which `present` gives in order.
+/// `cells` has the numbers of each bin, `all` those of the node.
+#[expect(clippy::too_many_arguments)]
+pub fn best_split(
+    target: Target,
+    min_rows: u64,
+    input: u32,
+    cells: &[i64],
+    present: impl Iterator<Item = usize>,
+    all: &[i64],
+    left: &mut Vec<i64>,
+    best: &mut Option<Split>,
+) {
+    let width = target.width();
+    let least = min_rows.max(1) as i64;
+    let rows = target.rows(all);
+    left.clear();
+    left.resize(width, 0);
+    let mut rows_left = 0;
+    let mut last = None;
+    for bin in present {
+        let cell = &cells[bin * width..][..width];
+        let rows_here = target.rows(cell);
+        if rows_here == 0 {
+            continue;
+        }
+        if let Some(last) = last
+            && rows_left >= least
+            && rows - rows_left >= least
+        {
+            let gain = target.gain(left, all, rows_left, rows);
+            if best.as_ref().is_none_or(|best| gain > best.gain) {
+                *best = Some(Split {
+                    input,
+                    last,
+                    next: bin as u8,
+                    gain,
+                });
+            }
+        }
+        for (sum, value) in left.iter_mut().zip(cell) {
+            *sum += value;
+        }
+        rows_left += rows_here;
+        last = Some(bin as u8);
+    }
+}
+
 impl Grower<'_> {
     /// The inputs to try next for a node, in order.
     fn inputs_of(&self, open: &Open) -> Vec<u32> {
@@ -618,62 +693,6 @@ impl Grower<'_> {
         whole.low >= whole.high
             || depth >= self.settings.max_depth
             || (self.target.rows(&whole.cell) as u64) < 2 * self.settings.min_rows.max(1)
-    }
-
-    /// Looks for a better split than `best` between the bins of an input that have rows, which `present` gives in order.
-    fn look(
-        &self,
-        input: u32,
-        cells: &[i64],
-        present: impl Iterator<Item = usize>,
-        whole: &Whole,
-        left: &mut Vec<i64>,
-        best: &mut Option<Split>,
-    ) {
-        let width = self.target.width();
-        let least = self.settings.min_rows.max(1) as i64;
-        let rows = self.target.rows(&whole.cell);
-        left.clear();
-        left.resize(width, 0);
-        let mut rows_left = 0;
-        let mut last = None;
-        for bin in present {
-            let cell = &cells[bin * width..][..width];
-            let rows_here = self.target.rows(cell);
-            if rows_here == 0 {
-                continue;
-            }
-            if let Some(last) = last
-                && rows_left >= least
-                && rows - rows_left >= least
-            {
-                let gain = self.target.gain(left, &whole.cell, rows_left, rows);
-                if best.as_ref().is_none_or(|best| gain > best.gain) {
-                    *best = Some(Split {
-                        input,
-                        last,
-                        next: bin as u8,
-                        gain,
-                    });
-                }
-            }
-            for (sum, value) in left.iter_mut().zip(cell) {
-                *sum += value;
-            }
-            rows_left += rows_here;
-            last = Some(bin as u8);
-        }
-    }
-
-    fn branch(&self, split: &Split, children: usize) -> Branch {
-        let bins = &self.bins[split.input as usize];
-        Branch {
-            input: split.input,
-            last: split.last,
-            threshold: bins.threshold(split.last.into(), split.next.into()),
-            gain: split.gain,
-            children,
-        }
     }
 
     /// Reads all rows once to split some of the nodes `open`, as many as have room in `room` bytes. Gives those that are left,
@@ -773,7 +792,16 @@ impl Grower<'_> {
             for &input in &looked.inputs {
                 let bins = self.bins[input as usize].count();
                 let cells = &all.cells[from..][..bins * width];
-                self.look(input, cells, 0..bins, whole, &mut left, &mut best);
+                best_split(
+                    self.target,
+                    self.settings.min_rows,
+                    input,
+                    cells,
+                    0..bins,
+                    &whole.cell,
+                    &mut left,
+                    &mut best,
+                );
                 from += bins * width;
             }
             let Some(split) = best else {
@@ -785,7 +813,12 @@ impl Grower<'_> {
             };
             let children = tree.add_node(values);
             tree.add_node(values);
-            tree.nodes[open.node] = Some(self.branch(&split, children));
+            tree.nodes[open.node] = Some(Branch::new(
+                &split,
+                split.input,
+                &self.bins[split.input as usize],
+                children,
+            ));
             let rows = self.target.rows(&whole.cell) as u64;
             let rows_left = self.rows_left(&all.cells, looked, &split);
             for (side, rows) in [(0, rows_left), (1, rows - rows_left)] {
@@ -989,7 +1022,12 @@ impl Grower<'_> {
         }
         let children = tree.add_node(values);
         tree.add_node(values);
-        tree.nodes[open.node] = Some(self.branch(&split, children));
+        tree.nodes[open.node] = Some(Branch::new(
+            &split,
+            split.input,
+            &self.bins[split.input as usize],
+            children,
+        ));
         let (left, right) = rows.split_at_mut(middle);
         for (side, rows) in [left, right].into_iter().enumerate() {
             let child = Open {
@@ -1027,7 +1065,16 @@ impl Grower<'_> {
             let cell = &mut cells[bin * width..][..width];
             self.target.add(cell, wholes[row], i64::from(times));
         }
-        self.look(input, cells, ones(present), whole, left, best);
+        best_split(
+            self.target,
+            self.settings.min_rows,
+            input,
+            cells,
+            ones(present),
+            &whole.cell,
+            left,
+            best,
+        );
         for bin in ones(present) {
             cells[bin * width..][..width].fill(0);
         }
@@ -1194,6 +1241,19 @@ mod tests {
         let drawn: u32 = counts.iter().zip(0..).map(|(count, times)| count * times).sum();
         assert!((99_000..101_000).contains(&drawn), "{drawn}");
         assert!((36_300..37_300).contains(&counts[0]), "{}", counts[0]);
+    }
+
+    #[test]
+    fn rounding() {
+        let near = [0.0, 0.5, 1.0, 1.5, 2.5, 1e9 + 0.5, 2f64.powi(51) + 0.5, 2f64.powi(52)];
+        for value in near
+            .into_iter()
+            .flat_map(|value| [value.next_down(), value, value.next_up()])
+        {
+            for value in [value, -value] {
+                assert_eq!(rounded(value), value.round() as i64, "{value}");
+            }
+        }
     }
 
     #[test]

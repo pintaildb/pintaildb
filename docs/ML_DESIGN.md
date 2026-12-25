@@ -297,8 +297,12 @@ If not given, `rounds` is 100, `learning_rate` 0.1, `max_depth` 3 and `min_rows`
   when no tree of a round has a split, as no later one would.
 - **The same model on every run:** the splits use whole numbers as in §3.8, the leaves come from an `ExactSum`, and what is left of a row
   depends only on the row and the trees. `exp` is computed by the crate itself, so it is the same on every CPU.
-- **Memory:** the rows are written again after each round with what is left of them, into kept rows (§4.6), which can be in files. For a
-  moment there are two copies.
+- **Rows in memory:** if the rows and the counts of their bins take no more than a quarter of `memory_limit`, and trees are at most 10 deep,
+  the rows are in memory while the trees grow, sorted by node. A node then reads only its own rows, and of the two sides of a split only the
+  smaller one is counted: the other is the node less that, which is exact, as these are whole numbers. This memory counts against
+  `memory_limit`.
+- **Rows in files:** otherwise the rows are kept rows (§4.6), which each level of a tree reads all of, and which are written again after each
+  round with what is left of them. For a moment there are two copies. Both ways give the same model to the last bit, which a test compares.
 - **Left out:** growing each tree on a part of the rows or the inputs, and stopping when rows held back get no better. More rounds or a
   smaller `learning_rate` can be compared with `ml_split` and a metric.
 

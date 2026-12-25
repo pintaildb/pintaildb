@@ -16,6 +16,7 @@ The design, with the reasons for exact sums, is in [`docs/ML_DESIGN.md`](../../d
 | `src/logistic.rs` | `logistic_regression`, `logistic_predict` and `logistic_proba` |
 | `src/forest.rs` | `decision_tree`, `random_forest`, `gradient_boosting`, their forms for numbers, and the functions that use their models |
 | `src/boosting.rs` | `boost`: grows trees that each correct those before |
+| `src/shards.rs` | `Shards`: the trees of boosting on rows that are all in memory |
 | `src/tree.rs` | `grow`: grows one tree or many from rows in memory or in files |
 | `src/bins.rs` | `Bins`: the values of an input put into 256 bins at most |
 | `src/label.rs` | `Label`: a class, which is a text, a whole number or a BOOLEAN |
