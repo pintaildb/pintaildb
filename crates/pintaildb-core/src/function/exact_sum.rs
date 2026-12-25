@@ -358,6 +358,14 @@ impl ExactSum {
         (steps, self.top | if self.special == 0 { 0 } else { NOT_FINITE })
     }
 
+    /// The whole sum, not rounded: the sum of `totals[i] * 2^(exponent + 32 * i)`, each total below 2^78 in size. `None`
+    /// if some values weren't finite.
+    pub fn to_parts(self) -> Option<([i128; STEPS], i32)> {
+        let (totals, top) = self.to_steps();
+        let exponent = (i32::from(top) - 2) * STEP as i32 + UNIT;
+        (self.special == 0).then_some((totals, exponent))
+    }
+
     /// The sum of this [`Self::value`] and [`Self::to_steps`]; `None` if no sum has them.
     pub fn from_steps(value: f64, steps: [i128; STEPS], top: u8) -> Option<Self> {
         let special = match value {
