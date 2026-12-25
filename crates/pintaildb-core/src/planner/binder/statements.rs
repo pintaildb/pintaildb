@@ -321,6 +321,16 @@ impl Binder<'_> {
     ) -> Option<(Arc<crate::catalog::Catalog>, String, String)> {
         let first = name.qualification.first()?;
         let session = self.session.as_ref()?;
+        if let Some(database) = self.definition_database_of(name) {
+            if self.database().is_some_and(|own| own.eq_ignore_ascii_case(database)) {
+                return None;
+            }
+            return Some((
+                (session.attached_catalog)(database)?,
+                first.clone(),
+                database.to_string(),
+            ));
+        }
         if self
             .database()
             .is_some_and(|database| first.eq_ignore_ascii_case(database))
@@ -3227,7 +3237,7 @@ impl Binder<'_> {
                 // `Catalog::GetEntry` of another attached database: a statement that writes one database
                 // reads the others by their names
                 let is_target = std::mem::take(&mut self.binding_write_target);
-                if foreign.is_none() && !is_target {
+                if !std::mem::take(&mut self.binding_checked_name) && foreign.is_none() && !is_target {
                     self.check_ambiguous(name)?;
                 }
                 let other = match &foreign {
@@ -3792,6 +3802,7 @@ impl Binder<'_> {
             None => self.child_binder(),
         };
         binder.macro_database = None;
+        binder.in_definition = true;
         binder.ctes.clear();
         binder.outer_contexts.clear();
         binder.bound_views.push(view.clone());
@@ -4228,8 +4239,10 @@ impl Binder<'_> {
             return Err(binder_error(error));
         }
         self.binding_write_target = self.is_routed();
+        self.binding_checked_name = true;
         let plan = self.bind_table_ref(table_ref);
         self.binding_write_target = false;
+        self.binding_checked_name = false;
         let plan = plan?;
         let LogicalOperatorKind::Get { table, table_index, .. } = &plan.kind else {
             return Err(binder_error(error));

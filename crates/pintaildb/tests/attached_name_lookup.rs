@@ -738,6 +738,202 @@ fn a_trigger_that_names_no_database_stays_in_its_own() {
     let _ = std::fs::remove_file(&file);
 }
 
+/// `shop.t` in what a file has saved means the schema `shop` of that file, also where a database has that name: the file
+/// itself, once it is called `shop.db`, or another one.
+#[test]
+fn saved_definitions_mean_the_schema_of_their_database() {
+    let folder = std::env::temp_dir().join(format!("pintail_saved_{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = |name: &str| folder.join(name).to_str().unwrap().to_string();
+    let database = Database::open(path("written.db"), false).unwrap();
+    let mut c = database.connect().unwrap();
+    for sql in [
+        "CREATE SCHEMA shop",
+        "CREATE TABLE shop.t AS SELECT 'schema' AS x",
+        "CREATE TABLE main.t AS SELECT 'main' AS x",
+        "CREATE MACRO shop.f(a) AS a * 2",
+        "CREATE MACRO main.f(a) AS a * 100",
+        "CREATE TYPE shop.mood AS ENUM ('s')",
+        "CREATE SEQUENCE shop.s START 50",
+        "CREATE TABLE shop.log(x VARCHAR)",
+        "CREATE TABLE main.log(x VARCHAR)",
+        "CREATE TABLE base(i INT)",
+        "CREATE VIEW v AS SELECT x, shop.f(3) AS f, 's'::shop.mood AS m FROM shop.t",
+        "CREATE VIEW numbers AS SELECT nextval('shop.s') AS n",
+        "CREATE MACRO m() AS (SELECT x || shop.f(1) FROM shop.t)",
+        "CREATE MACRO tm() AS TABLE SELECT x, 's'::shop.mood AS m, shop.f(2) AS f FROM shop.t",
+        "CREATE TRIGGER tr AFTER INSERT ON base FOR EACH STATEMENT \
+         INSERT INTO shop.log SELECT x || shop.f(2) FROM shop.t",
+        "CREATE TABLE shop.d(a INT, n BIGINT DEFAULT nextval('shop.s'), e INT DEFAULT shop.f(7), \
+         CHECK (shop.f(a) < 100))",
+        "CREATE TABLE shop.g(a INT, b INT GENERATED ALWAYS AS (shop.f(a)))",
+        "INSERT INTO shop.g VALUES (1)",
+        "CHECKPOINT",
+    ] {
+        text(&mut c, sql);
+    }
+    drop((c, database));
+    let attach = |name: &str, alias: &str| format!("ATTACH '{}' AS {alias}", path(name));
+    let ways: [(&str, Vec<String>); 4] = [
+        ("shop", vec![]),
+        ("shop", vec![attach("shop.db", "shop")]),
+        (
+            "shop",
+            vec![
+                attach("shop.db", "shop"),
+                "CREATE SCHEMA memory.shop".into(),
+                "CREATE TABLE memory.shop.t AS SELECT 'memory' AS x".into(),
+                "CREATE MACRO memory.shop.f(a) AS -1".into(),
+                "CREATE TABLE memory.shop.log(x VARCHAR)".into(),
+            ],
+        ),
+        (
+            "other",
+            vec![
+                attach("shop.db", "other"),
+                "ATTACH ':memory:' AS shop".into(),
+                "CREATE TABLE shop.t AS SELECT 'database' AS x".into(),
+                "CREATE MACRO shop.main.f(a) AS -5".into(),
+                "CREATE TABLE shop.log(x VARCHAR)".into(),
+                "CREATE SEQUENCE shop.s START 900".into(),
+            ],
+        ),
+    ];
+    for (name, setup) in ways {
+        std::fs::copy(path("written.db"), path("shop.db")).unwrap();
+        let database = match setup.is_empty() {
+            true => Database::open(path("shop.db"), false).unwrap(),
+            false => Database::open_in_memory().unwrap(),
+        };
+        let mut c = database.connect().unwrap();
+        for sql in &setup {
+            text(&mut c, sql);
+        }
+        for (sql, expected) in [
+            ("FROM DB.main.v", "schema|6|s"),
+            ("SELECT DB.main.m()", "schema2"),
+            ("FROM DB.main.tm()", "schema|s|4"),
+            ("INSERT INTO DB.main.base VALUES (1)", "1"),
+            ("FROM DB.shop.log", "schema4"),
+            ("FROM DB.main.log", ""),
+            ("INSERT INTO DB.shop.d(a) VALUES (1)", "1"),
+            ("FROM DB.shop.d", "1|50|14"),
+            ("FROM DB.main.numbers", "51"),
+            ("INSERT INTO DB.shop.g VALUES (2)", "1"),
+            ("SELECT a FROM DB.shop.g WHERE b = 4", "2"),
+            ("FROM DB.shop.g", "1|2\n2|4"),
+        ] {
+            let sql = sql.replace("DB", name);
+            assert_eq!(text(&mut c, &sql), expected, "{sql} after {setup:?}");
+        }
+        fails(
+            &mut c,
+            &[(
+                &format!("INSERT INTO {name}.shop.d(a) VALUES (60)"),
+                "CHECK constraint failed",
+            )],
+        );
+        drop((c, database));
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The open file is a database too: what is typed must say which of the two it means.
+#[test]
+fn a_schema_with_the_name_of_the_open_file() {
+    let folder = std::env::temp_dir().join(format!("pintail_open_{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let database = Database::open(folder.join("shop.db").to_str().unwrap(), false).unwrap();
+    let mut c = database.connect().unwrap();
+    for sql in [
+        "CREATE SCHEMA shop",
+        "CREATE TABLE shop.shop.t AS SELECT 'schema' AS x",
+        "CREATE TABLE shop.main.t AS SELECT 'main' AS x",
+        "CREATE TABLE base(i INT)",
+    ] {
+        text(&mut c, sql);
+    }
+    check(
+        &mut c,
+        &[
+            ("FROM t", "main"),
+            ("FROM shop.main.t", "main"),
+            ("FROM shop.shop.t", "schema"),
+        ],
+    );
+    for sql in [
+        "INSERT INTO shop.shop.t VALUES ('a'), ('b')",
+        "UPDATE shop.shop.t SET x = 'c' WHERE x = 'a'",
+        "DELETE FROM shop.shop.t WHERE x = 'b'",
+        "MERGE INTO shop.shop.t USING (SELECT 'c' AS x) n ON t.x = n.x WHEN MATCHED THEN UPDATE SET x = 'd'",
+        "PREPARE p AS UPDATE shop.shop.t SET x = $1 WHERE x = 'd'",
+        "EXECUTE p('e')",
+        "ALTER TABLE shop.shop.t ADD COLUMN y INT DEFAULT 1",
+        "CREATE INDEX ix ON shop.shop.t(x)",
+        "CREATE TABLE shop.shop.u AS FROM shop.shop.t",
+        "TRUNCATE shop.shop.u",
+        "DROP TABLE shop.shop.u",
+    ] {
+        text(&mut c, sql);
+    }
+    check(
+        &mut c,
+        &[("FROM shop.shop.t ORDER BY x", "e|1\nschema|1"), ("FROM t", "main")],
+    );
+    for sql in [
+        "FROM shop.t",
+        "INSERT INTO shop.t VALUES ('x')",
+        "UPDATE shop.t SET x = 'x'",
+        "DELETE FROM shop.t",
+        "TRUNCATE shop.t",
+        "CREATE VIEW v AS FROM shop.t",
+        "CREATE MACRO m() AS TABLE FROM shop.t",
+        "CREATE TRIGGER tr AFTER INSERT ON base FOR EACH STATEMENT INSERT INTO shop.t VALUES ('x')",
+    ] {
+        fails(&mut c, &[(sql, "use a fully qualified path like 'shop.shop'")]);
+    }
+    drop((c, database));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// What a trigger finds is the same with and without temporary entries of the same names.
+#[test]
+fn a_trigger_reads_past_temporary_entries() {
+    for with_temporary in [false, true] {
+        let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+        for sql in [
+            "ATTACH ':memory:' AS second",
+            "CREATE TABLE only_memory AS SELECT 'memory' AS x",
+            "CREATE MACRO second.m() AS 'macro'",
+            "CREATE VIEW second.w AS SELECT 'view' AS x",
+            "CREATE TABLE second.base AS SELECT 'base' AS x",
+            "CREATE VIEW second.reads_base AS SELECT x FROM base",
+            "CREATE TABLE second.log(x VARCHAR)",
+            "CREATE TABLE second.t(i INT)",
+            "CREATE TRIGGER tr AFTER INSERT ON second.t FOR EACH STATEMENT INSERT INTO log \
+             SELECT x || ' ' || m() FROM (FROM w UNION ALL FROM reads_base)",
+        ] {
+            text(&mut c, sql);
+        }
+        if with_temporary {
+            for sql in [
+                "CREATE TEMP TABLE only_memory AS SELECT 'temp' AS x",
+                "CREATE TEMP TABLE w AS SELECT 'temp' AS x",
+                "CREATE TEMP TABLE base AS SELECT 'temp' AS x",
+                "CREATE TEMP TABLE log(x VARCHAR)",
+                "CREATE TEMP MACRO m() AS 'temp macro'",
+            ] {
+                text(&mut c, sql);
+            }
+        }
+        text(&mut c, "INSERT INTO second.t VALUES (1)");
+        check(&mut c, &[("FROM second.main.log ORDER BY x", "base macro\nview macro")]);
+        // a table of the default database is none of the trigger's
+        let sql = "CREATE TRIGGER no AFTER INSERT ON second.t FOR EACH STATEMENT INSERT INTO log FROM only_memory";
+        fails(&mut c, &[(sql, "Table with name only_memory does not exist")]);
+    }
+}
+
 /// `s.t` where `s` is a database, and a schema of others.
 #[test]
 fn a_name_that_is_a_database_and_a_schema() {

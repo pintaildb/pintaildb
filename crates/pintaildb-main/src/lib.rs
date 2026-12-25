@@ -6266,7 +6266,8 @@ impl ClientContext {
             self.find_database(first)
         };
         let is_schema = creates_schema || matches!(statement, Statement::Drop(info) if info.entry_type == "SCHEMA");
-        if !is_schema {
+        // (the body of a trigger that is there already means the schema)
+        if !is_schema && !self.in_trigger_body {
             names.iter().try_for_each(|name| self.check_ambiguous(name))?;
         }
         let named: Vec<Arc<DatabaseInstance>> = names.iter().filter_map(database_of).collect();

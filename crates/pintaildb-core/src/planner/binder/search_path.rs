@@ -35,6 +35,11 @@ impl Binder<'_> {
         Some(self.view_database.as_deref().unwrap_or(&session.database))
     }
 
+    /// Whether this is the body of a trigger that is not temporary, or what that reads.
+    fn in_trigger(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| session.trigger_body)
+    }
+
     /// Whether the statement came here from another database, because it names this one.
     pub(super) fn is_routed(&self) -> bool {
         self.session
@@ -48,11 +53,15 @@ impl Binder<'_> {
         binder.search_schema = self.search_schema.clone();
         binder.view_database = self.view_database.clone();
         binder.macro_database = self.macro_database.clone();
+        binder.in_definition = self.in_definition;
     }
 
     /// `Binder::BindSchemaOrCatalog`: the only part `name` is qualified by must not be both a database and a schema of
-    /// the database that is searched for it.
+    /// the database that is searched for it. In what is defined already it means the schema.
     pub(super) fn check_ambiguous(&self, name: &QualifiedName) -> Result<()> {
+        if self.in_definition || self.in_trigger() {
+            return Ok(());
+        }
         let ([first], Some(session)) = (name.qualification.as_slice(), &self.session) else {
             return Ok(());
         };
@@ -96,9 +105,40 @@ impl Binder<'_> {
             return self.macro_database.clone();
         };
         let session = self.session.as_ref()?;
-        let names_database = self.database().is_some_and(|own| own.eq_ignore_ascii_case(first))
-            || self.other_database_of(name).is_some();
-        (names_database && !first.eq_ignore_ascii_case(&session.default_database)).then(|| first.clone())
+        let own = self.database().filter(|own| own.eq_ignore_ascii_case(first));
+        let database = match self.definition_database_of(name) {
+            Some(database) => database.to_string(),
+            None => match self.other_database_of(name) {
+                Some((_, _, database)) => database,
+                None => own?.to_string(),
+            },
+        };
+        (!database.eq_ignore_ascii_case(&session.default_database)).then_some(database)
+    }
+
+    /// The database of the definition that is bound, if it has a schema that is all `name` is qualified by: that comes
+    /// before a database of the same name.
+    pub(super) fn definition_database_of(&self, name: &QualifiedName) -> Option<&str> {
+        let ([first], Some(session)) = (name.qualification.as_slice(), &self.session) else {
+            return None;
+        };
+        if first.is_empty() || first.eq_ignore_ascii_case(TEMP_SCHEMA) || first.eq_ignore_ascii_case("system") {
+            return None;
+        }
+        let own = self.database()?;
+        let is_own = |database: &str| own.eq_ignore_ascii_case(database);
+        let database = match self.macro_database.as_deref().filter(|_| self.in_definition) {
+            // (a schema that shares its name with no database is looked up along the path)
+            Some(database) if is_own(first) || (session.attached_catalog)(first).is_some() => database,
+            Some(_) => return None,
+            None if self.in_trigger() || (self.in_definition && self.search_schema.is_some()) => own,
+            None => return None,
+        };
+        let has_schema = match is_own(database) {
+            true => self.catalog.get_schema(first).is_some(),
+            false => (session.attached_catalog)(database)?.get_schema(first).is_some(),
+        };
+        has_schema.then_some(database)
     }
 
     /// The schemas of the connection's search path after the temporary one, as (database, schema).
@@ -160,7 +200,13 @@ impl Binder<'_> {
                 return Some(found);
             }
         }
-        if let Some(found) = own(TEMP_SCHEMA).or_else(|| own(self.search_schema.as_deref()?)) {
+        // nor do temporary entries come first there: what the body finds must not depend on them
+        let in_trigger = self.in_trigger();
+        let temporary = || own(TEMP_SCHEMA);
+        if !in_trigger && let Some(found) = temporary() {
+            return Some(found);
+        }
+        if let Some(found) = self.search_schema.as_deref().and_then(own) {
             return Some(found);
         }
         let (Some(session), Some(own_database)) = (&self.session, self.database()) else {
@@ -179,18 +225,20 @@ impl Binder<'_> {
                 return Some(found);
             }
         }
-        path.into_iter().find_map(|(database, schema)| {
-            if database.eq_ignore_ascii_case(own_database) {
-                return own(schema);
-            }
-            let catalog = (session.attached_catalog)(database)?;
-            let schema = catalog.get_schema(schema)?;
-            Some(PathEntry {
-                entry: find(&schema)?,
-                schema: schema.ident(),
-                other: Some((catalog.clone(), database.to_string())),
+        path.into_iter()
+            .find_map(|(database, schema)| {
+                if database.eq_ignore_ascii_case(own_database) {
+                    return own(schema);
+                }
+                let catalog = (session.attached_catalog)(database)?;
+                let schema = catalog.get_schema(schema)?;
+                Some(PathEntry {
+                    entry: find(&schema)?,
+                    schema: schema.ident(),
+                    other: Some((catalog.clone(), database.to_string())),
+                })
             })
-        })
+            .or_else(|| in_trigger.then(temporary).flatten())
     }
 
     /// An entry qualified by this binder's database alone: in the first of its schemas on the search path that has it.
@@ -249,10 +297,9 @@ impl Binder<'_> {
     /// The table or view `name` on the search path. That there is none is an error of the default database, which
     /// suggests a name of the others with their database.
     pub(super) fn table_on_path(&self, name: &str) -> Result<PathEntry<TableOrView>> {
-        let in_trigger = self.session.as_ref().is_some_and(|session| session.trigger_body);
         self.find_on_path(|schema| schema.get_entry(name))
             // a trigger that is not temporary reads no temporary table
-            .filter(|found| !in_trigger || found.schema != TEMP_SCHEMA)
+            .filter(|found| !self.in_trigger() || found.schema != TEMP_SCHEMA)
             .ok_or_else(|| self.missing_on_path(name))
     }
 

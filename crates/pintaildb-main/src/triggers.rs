@@ -647,7 +647,14 @@ impl ClientContext {
         run: impl FnOnce(&mut Self, &Statement) -> Result<T>,
     ) -> Result<T> {
         let database = self.db.clone();
-        if self.routed_from.is_some() {
+        let mut target = None;
+        for_each_table_name(statement, &mut |name| {
+            target.get_or_insert_with(|| name.clone());
+        });
+        let names_schema = target.is_some_and(
+            |target| matches!(target.qualification.as_slice(), [one] if self.catalog().get_schema(one).is_some()),
+        );
+        if self.routed_from.is_some() && !names_schema {
             // it runs here without being sent here, as the statement that fires it was
             self.name_target_by_schema(statement, &database);
         }
@@ -917,6 +924,10 @@ impl ClientContext {
             });
         }
         let mut statement = body_statement(action)?;
+        // (a trigger that is there already means the schema)
+        for name in referenced_names(&mut statement) {
+            self.check_ambiguous(&name)?;
+        }
         let scope = Arc::new(scope);
         self.in_body(&mut statement.clone(), temporary, |this, body| {
             trigger_scope::with_scope(Some(scope.clone()), || this.bind_body(body))

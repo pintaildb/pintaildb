@@ -585,7 +585,10 @@ impl Binder<'_> {
         self.system_macro_depth += usize::from(entry.internal);
         let macro_database = self.macro_database_of(&call.name);
         let outer_database = std::mem::replace(&mut self.macro_database, macro_database);
+        let outer_definition = self.in_definition;
+        self.in_definition |= !entry.internal;
         let bound = self.bind_expression(&body);
+        self.in_definition = outer_definition;
         self.macro_database = outer_database;
         self.system_macro_depth -= usize::from(entry.internal);
         self.macro_depth -= 1;
@@ -626,6 +629,7 @@ impl Binder<'_> {
         let mut binder = self.child_binder();
         binder.left_of_join = std::mem::take(&mut self.left_of_join);
         binder.macro_database = self.macro_database_of(&call.name);
+        binder.in_definition |= !entry.internal;
         binder.bound_macros.push(entry.clone());
         binder.system_macro_depth += usize::from(entry.internal);
         let bound = binder.bind_select_statement(&SelectStatement { node: body });

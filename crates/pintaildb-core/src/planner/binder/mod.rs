@@ -1250,8 +1250,13 @@ pub struct Binder<'a> {
     /// The attached database of the macro whose body is being bound, which names that nothing else has are looked up
     /// in last.
     macro_database: Option<String>,
+    /// Whether what is bound was defined before, as a view or the body of a macro: a name in it that a database attached
+    /// since makes ambiguous goes on meaning what it did.
+    in_definition: bool,
     /// The next table to be bound is the one the statement writes, which is in this database.
     binding_write_target: bool,
+    /// The next table to be bound is one the statement writes, whose name was checked as it was written.
+    binding_checked_name: bool,
     /// the database files `read_pintaildb` opened, by the names its query gives them
     foreign_databases: Vec<read_pintaildb::ForeignDatabase>,
     /// the tables and views (schema and name) that what is bound reads, for the dependencies of a view
@@ -1401,7 +1406,9 @@ impl<'a> Binder<'a> {
             search_schema: None,
             view_database: None,
             macro_database: None,
+            in_definition: false,
             binding_write_target: false,
+            binding_checked_name: false,
             foreign_databases: Vec::new(),
             read_entries: Arc::default(),
             used_types: Arc::default(),
@@ -1523,6 +1530,7 @@ impl<'a> Binder<'a> {
         let mut binder = Binder::with_options(catalog, self.options.clone());
         binder.view_database = self.view_database.clone();
         binder.macro_database = self.macro_database.clone();
+        binder.in_definition = self.in_definition;
         binder.next_table_index = self.next_table_index;
         binder.query_depth = self.query_depth;
         binder.levels = self.levels;

@@ -41,8 +41,10 @@
   attached database that reads a table `t` without its database now reads that of the current database if there is one:
   create the macro again with `second.t`
   ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
-- `s.t` is an error where `s` is both an attached database and a schema of the current database, as in DuckDB; before, one of
-  them was read or changed without a word. Write `s.main.t` for the database, or `memory.s.t` for the schema
+- `s.t` is an error where `s` is both a database and a schema of the database it is looked up in, as in DuckDB. That can be the
+  open file itself: with `shop.db` open, `shop.t` is an error if it has a schema `shop`. Write `shop.shop.t` for the schema's
+  table or `shop.main.t` for the other. Views, macros, triggers, defaults and generated columns that are saved go on meaning
+  the schema
   ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
 
 ### New features

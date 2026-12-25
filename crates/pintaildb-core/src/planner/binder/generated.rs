@@ -119,9 +119,15 @@ impl Binder<'_> {
             .session
             .as_ref()
             .is_none_or(|session| session.default_database.eq_ignore_ascii_case(database));
-        if is_default || table.schema == TEMP_SCHEMA {
+        if table.schema == TEMP_SCHEMA {
             return;
         }
+        // a schema of its database, also where a database has the same name
+        let is_database = |name: &str| {
+            let session = self.session.as_ref();
+            name.eq_ignore_ascii_case(database) || session.is_some_and(|s| (s.attached_catalog)(name).is_some())
+        };
+        let is_schema = |qualification: &[String]| matches!(qualification, [first] if !first.is_empty() && catalog.get_schema(first).is_some() && is_database(first));
         let schema_with = |has: &dyn Fn(&SchemaCatalogEntry) -> bool| {
             [table.schema.as_str(), DEFAULT_SCHEMA]
                 .into_iter()
@@ -129,6 +135,12 @@ impl Binder<'_> {
         };
         let name_type = |e: &mut Expr| {
             if let ExprKind::Type(ty) = &mut e.kind
+                && is_schema(&ty.name.qualification)
+            {
+                ty.name.qualification.insert(0, database.to_string());
+            }
+            if let ExprKind::Type(ty) = &mut e.kind
+                && !is_default
                 && ty.name.qualification.is_empty()
                 && let Some(schema) = schema_with(&|schema| schema.get_type(&ty.name.name).is_some())
             {
@@ -137,7 +149,10 @@ impl Binder<'_> {
         };
         for expr in binding.generated.iter_mut().flatten() {
             visit_expr_mut(expr, &mut |e| match &mut e.kind {
-                ExprKind::Function(call) if call.name.qualification.is_empty() => {
+                ExprKind::Function(call) if is_schema(&call.name.qualification) => {
+                    call.name.qualification.insert(0, database.to_string());
+                }
+                ExprKind::Function(call) if !is_default && call.name.qualification.is_empty() => {
                     let is_own = |schema: &SchemaCatalogEntry| {
                         (schema.get_macro(&call.name.name, false)).is_some_and(|entry| !entry.internal)
                     };
