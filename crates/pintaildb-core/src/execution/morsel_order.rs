@@ -73,6 +73,73 @@ impl<T> MorselOrder<T> {
     }
 }
 
+/// What threads make of the morsels of a pipeline where what was made of two that follow each other can be combined into
+/// one, such as the states of an aggregate that goes by the order of its rows. What is made of a morsel is combined with
+/// what is there of its neighbours at once, so that no more wait than there are morsels still being worked on, and one:
+/// about as many as threads, however many morsels there are and however long one of them takes.
+#[derive(Debug)]
+pub(crate) struct MorselRuns<T> {
+    /// by the first morsel of each run of morsels that are done, the last one and what was made of the run
+    runs: BTreeMap<usize, (usize, T)>,
+    /// the threads at work on a pipeline
+    threads: usize,
+}
+
+impl<T> Default for MorselRuns<T> {
+    fn default() -> Self {
+        Self {
+            runs: BTreeMap::new(),
+            threads: 0,
+        }
+    }
+}
+
+impl<T> MorselRuns<T> {
+    /// A thread starts on a pipeline (`local_sink_state`).
+    pub fn start_thread(&mut self) {
+        self.threads += 1;
+    }
+
+    /// Takes what was made of the morsel `batch`, all of it. `combine` puts what was made of later rows, its second
+    /// argument, behind that of the rows just before them.
+    pub fn done<E>(
+        &mut self,
+        batch: usize,
+        mut made: T,
+        mut combine: impl FnMut(&mut T, T) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (mut first, mut last) = (batch, batch);
+        if let Some((_, after)) = self.runs.remove_entry(&(batch + 1)) {
+            combine(&mut made, after.1)?;
+            last = after.0;
+        }
+        let before = self.runs.range(..batch).next_back().map(|(&first, run)| (first, run.0));
+        if let Some((start, end)) = before
+            && end + 1 == batch
+            && let Some((_, mut run)) = self.runs.remove(&start)
+        {
+            combine(&mut run, made)?;
+            (first, made) = (start, run);
+        }
+        self.runs.insert(first, (last, made));
+        Ok(())
+    }
+
+    /// A thread is done with a pipeline (`combine_local`). The last one gets what was made of it, in order: a pipeline
+    /// that comes after counts its morsels from the start again, as that of the rows a join found no match for does.
+    /// (A thread leaves only once there are no more morsels, so one that comes after the others left gets none.)
+    pub fn end_thread(&mut self) -> Vec<T> {
+        self.threads = self.threads.saturating_sub(1);
+        if self.threads > 0 {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.runs)
+            .into_values()
+            .map(|(_, made)| made)
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,5 +166,47 @@ mod tests {
         assert_eq!(order.done(start, "g"), ["g", "h"]);
         assert!(order.done(start + 3, "i").is_empty());
         assert_eq!(order.rest(), ["i"]);
+    }
+
+    #[test]
+    fn neighbours_are_combined() {
+        fn append(text: &mut String, more: String) -> Result<(), ()> {
+            text.push_str(&more);
+            Ok(())
+        }
+        let mut runs = MorselRuns::default();
+        for _ in 0..2 {
+            // the second time as another pipeline, from 0 again
+            runs.start_thread();
+            runs.start_thread();
+            for (batch, made) in [(1, "b"), (3, "d"), (2, "c"), (6, "g"), (5, "f"), (0, "a")] {
+                runs.done(batch, made.to_string(), append).unwrap();
+            }
+            assert_eq!(runs.runs.len(), 2);
+            assert!(runs.end_thread().is_empty());
+            assert_eq!(runs.end_thread(), ["abcd", "fg"]);
+        }
+        // of any order in which up to 4 morsels are worked on at once, few wait
+        runs.start_thread();
+        let mut working: Vec<usize> = (0..4).collect();
+        let (mut next, mut pick) = (4, 7_usize);
+        while !working.is_empty() {
+            pick = pick.wrapping_mul(31).wrapping_add(11);
+            // the first one takes longest
+            let at = if working.len() > 1 {
+                1 + pick % (working.len() - 1)
+            } else {
+                0
+            };
+            let batch = working.remove(at);
+            runs.done(batch, format!("{batch},"), append).unwrap();
+            assert!(runs.runs.len() <= working.len() + 1);
+            if next < 1000 {
+                working.push(next);
+                next += 1;
+            }
+        }
+        let all: String = (0..1000).map(|batch| format!("{batch},")).collect();
+        assert_eq!(runs.end_thread(), [all]);
     }
 }

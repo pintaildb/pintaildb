@@ -26,6 +26,7 @@ pintaildb-main = { path = "../pintaildb-main", version = "=0.2.1", default-featu
     "avro",
     "iceberg",
     "fts",
+    "ml",
 ] }
 arrow.workspace = true
 regex.workspace = true

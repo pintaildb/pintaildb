@@ -126,8 +126,7 @@ pub struct StoredSequence {
     pub cycle: bool,
 }
 
-/// An entry of the catalog of a file. The file has them in an order in which each comes after what
-/// it depends on, so they are kept in it.
+/// An entry of the catalog of a file.
 #[derive(Debug, Clone)]
 pub enum StoredEntry {
     /// the schemas from the outermost down to it
@@ -167,6 +166,21 @@ pub enum StoredEntry {
         schema: String,
         trigger: Box<crate::catalog::TriggerCatalogEntry>,
     },
+}
+
+impl StoredEntry {
+    /// Where it goes when a file is loaded, entries of the same place in the order of the file. The defaults, checks,
+    /// generated columns and index keys of a table are bound then, and can use the types, sequences and macros of any
+    /// schema, which themselves are only read.
+    pub fn load_order(&self) -> u8 {
+        match self {
+            Self::Schema(_) => 0,
+            Self::Type { .. } => 1,
+            Self::Sequence { .. } => 2,
+            Self::Macro { .. } => 3,
+            Self::Table(_) | Self::View { .. } | Self::Index(..) | Self::Trigger { .. } => 4,
+        }
+    }
 }
 
 /// The catalog of a file.
@@ -272,13 +286,8 @@ pub fn read_catalog(buffer: &BufferManager) -> Result<StoredCatalog> {
     let mut chains = MetadataChains::default();
     // the tables need `chains` for more of the file, so the entries are taken first
     let root_bytes = chains.at(buffer, root)?.to_vec();
-    let mut d = catalog_deserializer(&root_bytes, is_before_v2(&buffer.block_manager().header()));
-    let mut pending = Vec::new();
-    d.read_object_value(|d| {
-        d.read_list(100, "catalog_entries", |d| d.read_object_value(read_entry))
-            .map(|entries| pending = entries)
-    })?;
-    for entry in pending {
+    let before_v2 = is_before_v2(&buffer.block_manager().header());
+    for entry in read_entries(&root_bytes, before_v2)? {
         catalog.entries.push(match entry {
             Pending::Done(entry) => entry,
             Pending::Table(mut table, pointer) => {
@@ -298,8 +307,27 @@ enum Pending {
     Table(Box<StoredTable>, MetaBlockPointer),
 }
 
+/// The entries of the root.
+fn read_entries(root: &[u8], before_v2: bool) -> Result<Vec<Pending>> {
+    let mut d = catalog_deserializer(root, before_v2);
+    d.read_object_value(|d| d.read_list(100, "catalog_entries", |d| d.read_object_value(|d| read_entry(d, true))))
+}
+
+/// Fails where the catalog that a checkpoint is about to write could not be read again. The header still names the last
+/// one then, which the file goes on having.
+pub(super) fn check_catalog(root: &[u8], before_v2: bool) -> Result<()> {
+    let mut d = catalog_deserializer(root, before_v2);
+    // each entry goes as soon as it was read: together they take many times the bytes of the catalog
+    d.read_object_value(|d| {
+        d.read_list(100, "catalog_entries", |d| {
+            d.read_object_value(|d| read_entry(d, false).map(drop))
+        })
+    })
+    .map(|_: Vec<()>| ())
+}
+
 /// `CheckpointReader::ReadEntry`.
-fn read_entry(d: &mut BinaryDeserializer<'_>) -> Result<Pending> {
+fn read_entry(d: &mut BinaryDeserializer<'_>, stand_ins: bool) -> Result<Pending> {
     let entry_type: u64 = d.read_property(99, "type")?;
     if ![
         catalog_type::SCHEMA_ENTRY,
@@ -332,7 +360,7 @@ fn read_entry(d: &mut BinaryDeserializer<'_>) -> Result<Pending> {
         return Err(corrupt("catalog entry type mismatch"));
     }
     let is_index = matches!(info.kind, g::CreateInfoKind::CreateIndexInfo(_));
-    let converted = convert_entry(info)?;
+    let converted = convert_entry(info, stand_ins)?;
     if is_index {
         // where the ART is in files from before there were `index_storage_infos`
         d.read_optional_property::<g::BlockPointer>(101, "root_block_pointer")?;
@@ -360,8 +388,17 @@ pub(super) enum Converted {
     Table(Box<StoredTable>),
 }
 
-/// What a `CreateInfo` says, in the terms of the engine.
-pub(super) fn convert_entry(info: g::CreateInfo) -> Result<Converted> {
+/// What says that `entry` lost its set operation, and what to do about it.
+fn lost_sides(kind: &str, name: &str) -> String {
+    format!(
+        "The text of {kind} \"{name}\" is lost: PintailDB 0.2.3 or earlier saved it without the queries of its UNION, \
+         INTERSECT or EXCEPT. Create it again with CREATE OR REPLACE, or drop it."
+    )
+}
+
+/// What a `CreateInfo` says, in the terms of the engine. With `stand_ins`, a view or macro whose set operation lost its
+/// sides ([`convert::has_no_sides`]) is one that says so when it is used, so that the rest of the file can be read.
+pub(super) fn convert_entry(info: g::CreateInfo, stand_ins: bool) -> Result<Converted> {
     let entry_type = info.type_;
     let comment = info.comment.clone();
     // `CreateInfo::comment`, a VARCHAR or NULL
@@ -437,21 +474,29 @@ pub(super) fn convert_entry(info: g::CreateInfo) -> Result<Converted> {
                     column_comments.push((name.clone(), comment));
                 }
             }
+            let (query, aliases) = match convert::select_statement(stored.query) {
+                Err(error) if stand_ins && convert::has_no_sides(&error) => {
+                    let message = lost_sides("view", &stored.view_name);
+                    (convert::error_query(&message)?, Vec::new())
+                }
+                query => (query?, stored.aliases),
+            };
             StoredEntry::View {
                 schema,
                 name: stored.view_name,
-                query: Box::new(convert::select_statement(stored.query)?),
-                aliases: stored.aliases,
+                query: Box::new(query),
+                aliases,
                 comment: entry_comment,
                 column_comments,
                 secure: stored.security_type == Some(g::enums::view_security_type::SECURE_VIEW),
             }
         }
         g::CreateInfoKind::CreateMacroInfo(stored) => {
+            let stand_in = stand_ins.then(|| lost_sides("macro", &stored.name));
             let mut macros = Vec::with_capacity(1 + stored.extra_functions.len());
             for function in std::iter::once(stored.function).chain(stored.extra_functions) {
                 let function = function.ok_or_else(|| corrupt("a macro has no function"))?;
-                macros.push(convert::macro_function(*function)?);
+                macros.push(convert::macro_function(*function, stand_in.as_deref())?);
             }
             StoredEntry::Macro {
                 schema,
