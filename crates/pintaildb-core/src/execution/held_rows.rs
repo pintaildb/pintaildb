@@ -46,14 +46,19 @@ struct KeyShape {
 }
 
 impl KeyShape {
-    fn of<'a>(mut keys: impl Iterator<Item = &'a [u8]>) -> Self {
-        let first = keys.next().unwrap_or_default();
+    /// Of the keys in the first column of `rows`.
+    fn of(rows: &ChunkRows) -> Self {
+        let first = rows.chunks().iter().find(|chunk| !chunk.is_empty());
+        let first = first.and_then(|chunk| chunk.column(0).str_at(0)).unwrap_or_default();
         let (mut shared, mut same_length) = (first.len(), true);
-        for key in keys {
-            same_length &= key.len() == first.len();
-            if !key.starts_with(&first[..shared]) {
-                shared = first.iter().zip(key).take_while(|(a, b)| a == b).count();
-            }
+        for chunk in rows.chunks() {
+            chunk.column(0).each_str(chunk.len(), |_, key| {
+                let key = key.unwrap_or_default();
+                same_length &= key.len() == first.len();
+                if !key.starts_with(&first[..shared]) {
+                    shared = first.iter().zip(key).take_while(|(a, b)| a == b).count();
+                }
+            });
         }
         Self {
             shared,
@@ -91,8 +96,11 @@ impl HeldRows {
         let mut columns = vec![keys];
         if let Some(input) = input {
             let mut input = input.clone();
-            let taken = rows.iter().map(|&(row, _)| row as u32).collect();
-            input.slice(&SelectionVector::from_vec(taken), rows.len());
+            // all rows of the chunk, or its first: as they are, which need not be copied
+            if rows.iter().enumerate().any(|(at, &(row, _))| at != row) {
+                let taken = rows.iter().map(|&(row, _)| row as u32).collect();
+                input.slice(&SelectionVector::from_vec(taken), rows.len());
+            }
             columns.push(input);
         }
         if self.grouped {
@@ -141,14 +149,14 @@ impl HeldRows {
         let Some(rows) = self.into_rows() else {
             return Ok(());
         };
-        let (mut order, ends) = place(&rows, grouped, groups)?;
+        let shape = KeyShape::of(&rows);
+        let (mut order, ends) = place(&rows, &shape, grouped, groups)?;
         let threads = if function.user.is_some() { 1 } else { threads };
         {
-            let shape = KeyShape::of(rows.chunks().iter().flat_map(keys_of));
-            let (rows, ends) = (&rows, &ends);
+            let (rows, shape, ends) = (&rows, &shape, &ends);
             let tasks = pieces(&mut order, ends)
                 .into_iter()
-                .map(|piece| || sort_piece(rows, &shape, ends, piece))
+                .map(|piece| || sort_piece(rows, shape, ends, piece))
                 .collect();
             run(tasks, threads)?;
         }
@@ -228,44 +236,41 @@ fn run<T: Send, F: FnOnce() -> Result<T> + Send>(tasks: Vec<F>, threads: usize) 
     workers::each(tasks)
 }
 
-fn keys_of(chunk: &DataChunk) -> impl Iterator<Item = &[u8]> {
-    (0..chunk.len()).map(|row| chunk.column(0).str_at(row).unwrap_or_default())
-}
-
-/// The numbers of `rows` by group, those of a group as they came, and where the rows of each of the `groups` groups end.
-fn place(rows: &ChunkRows, grouped: bool, groups: usize) -> Result<(Vec<PlacedRow>, Vec<usize>)> {
-    let row = |id| PlacedRow { start: 0, id };
-    if !grouped {
-        let order: Vec<PlacedRow> = HeldRows::ids(rows).map(row).collect();
-        let ends = vec![order.len()];
-        return Ok((order, ends));
-    }
-    let groups_of = |chunk: &DataChunk| -> Vec<i64> {
-        let groups = chunk.columns().last().expect("the groups");
-        groups.data::<i64>()[..chunk.len()].to_vec()
-    };
+/// The rows of `rows` by group, those of a group as they came, and where the rows of each of the `groups` groups end.
+fn place(rows: &ChunkRows, shape: &KeyShape, grouped: bool, groups: usize) -> Result<(Vec<PlacedRow>, Vec<usize>)> {
     // where the next row of each group goes: at first, where its first does
     let mut next = vec![0usize; groups + 1];
     for chunk in rows.chunks() {
-        for group in groups_of(chunk) {
-            next[group as usize + 1] += 1;
+        match groups_of(chunk).filter(|_| grouped) {
+            Some(groups) => groups.iter().for_each(|&group| next[group as usize + 1] += 1),
+            None => next[1] += chunk.len(),
         }
     }
     for group in 0..groups {
         next[group + 1] += next[group];
     }
     let mut order = vec![PlacedRow::default(); next[groups]];
-    for (chunk, values) in rows.chunks().iter().enumerate() {
+    for (number, chunk) in rows.chunks().iter().enumerate() {
         super::interrupt::check()?;
-        for (at, group) in groups_of(values).into_iter().enumerate() {
-            let to = &mut next[group as usize];
-            order[*to] = row(ChunkRows::id(chunk, at));
+        let groups = groups_of(chunk).filter(|_| grouped);
+        chunk.column(0).each_str(chunk.len(), |row, key| {
+            let to = &mut next[groups.map_or(0, |groups| groups[row] as usize)];
+            order[*to] = PlacedRow {
+                start: shape.start(key.unwrap_or_default()),
+                id: ChunkRows::id(number, row),
+            };
             *to += 1;
-        }
+        });
     }
     // each is now where its rows end
     next.truncate(groups);
     Ok((order, next))
+}
+
+/// The groups of the rows of `chunk`, its last column, if it has them.
+fn groups_of(chunk: &DataChunk) -> Option<&[i64]> {
+    let groups = chunk.columns().last()?;
+    (groups.logical_type() == &LogicalType::BIGINT).then(|| &groups.data::<i64>()[..chunk.len()])
 }
 
 /// `order` in parts of whole groups, of about [`PIECE_ROWS`] rows each: together they have all groups.
@@ -293,9 +298,6 @@ fn sort_piece(rows: &ChunkRows, shape: &KeyShape, ends: &[usize], piece: Piece) 
         let (chunk, row) = ChunkRows::position(id);
         rows.chunks()[chunk].column(0).str_at(row).unwrap_or_default()
     };
-    for row in piece.rows.iter_mut() {
-        row.start = shape.start(key(row.id));
-    }
     let compare = |a: &PlacedRow, b: &PlacedRow| {
         let longer = || {
             if shape.short {
@@ -335,8 +337,8 @@ mod tests {
     fn orders(held: HeldRows, groups: usize) -> Vec<Vec<u32>> {
         let grouped = held.is_grouped();
         let rows = held.into_rows().unwrap();
-        let shape = KeyShape::of(rows.chunks().iter().flat_map(keys_of));
-        let (mut order, ends) = place(&rows, grouped, groups).unwrap();
+        let shape = KeyShape::of(&rows);
+        let (mut order, ends) = place(&rows, &shape, grouped, groups).unwrap();
         for piece in pieces(&mut order, &ends) {
             sort_piece(&rows, &shape, &ends, piece).unwrap();
         }
@@ -397,10 +399,14 @@ mod tests {
 
     #[test]
     fn keys_start_after_what_they_share() {
-        let shape = KeyShape::of([b"\x01abcde".as_slice(), b"\x01abxyz", b"\x01abc"].into_iter());
+        let shape_of = |keys: &[&[u8]]| {
+            let keys: Vec<(&[u8], usize)> = keys.iter().map(|&key| (key, 0)).collect();
+            KeyShape::of(&held(&keys, false).into_rows().unwrap())
+        };
+        let shape = shape_of(&[b"\x01abcde", b"\x01abxyz", b"\x01abc"]);
         assert_eq!((shape.shared, shape.short), (3, false));
         assert_eq!(shape.start(b"\x01abcde"), u64::from_be_bytes(*b"cde\0\0\0\0\0"));
-        let shape = KeyShape::of([[1u8, 0, 0, 0, 0, 0, 0, 0, 7].as_slice(), &[1, 9, 0, 0, 0, 0, 0, 0, 1]].into_iter());
+        let shape = shape_of(&[&[1, 0, 0, 0, 0, 0, 0, 0, 7], &[1, 9, 0, 0, 0, 0, 0, 0, 1]]);
         assert_eq!((shape.shared, shape.short), (1, true));
     }
 }

@@ -83,17 +83,44 @@ fn threads_give_what_ordered_rows_do() {
 }
 
 #[test]
+fn groups_of_any_columns_keep_their_order() {
+    let mut c = connection(60_000);
+    c.query("SET threads = 4").unwrap();
+    for groups in ["t", "t, g % 50", "i % 7", "k, i % 2 = 0", "d", "ROLLUP (i % 5, t)"] {
+        let columns = groups.trim_start_matches("ROLLUP (").trim_end_matches(')');
+        let query =
+            |list: &str, from: &str| format!("SELECT {columns}, {list} FROM {from} GROUP BY {groups} ORDER BY ALL");
+        let ordered = query("list(i ORDER BY k DESC), count(*)", "t");
+        let over_rows = query("list(i), count(*)", "(SELECT * FROM t ORDER BY k DESC, i)");
+        assert!(rows(&mut c, &ordered) == rows(&mut c, &over_rows), "{ordered}");
+    }
+}
+
+#[test]
 fn groups_on_disk_keep_their_order() {
     let mut c = connection(400_000);
     let directory = std::env::temp_dir().join(format!("pintail-ordered-aggregates-{}", std::process::id()));
     c.query(&format!("SET temp_directory = '{}'", directory.display()))
         .unwrap();
     c.query("SET threads = 4").unwrap();
-    let query = "SELECT count(*), sum(hash(g, l, s)) FROM (SELECT g, list(i ORDER BY k) AS l, \
-                 string_agg(t, ',' ORDER BY d, k) AS s FROM t WHERE g > 0 GROUP BY g)";
-    let expected = rows(&mut c, query);
+    // groups of numbers, of texts, of both; and beside DISTINCT, where the rows of new groups go to disk
+    let queries = [
+        ("g", ""),
+        ("t", ""),
+        ("t, g % 50", ""),
+        ("g", ", count(DISTINCT k) AS n"),
+    ]
+    .map(|(groups, more)| {
+        format!(
+            "SELECT count(*), sum(hash(x)) FROM (SELECT {groups}, list(i ORDER BY k) AS l, \
+             string_agg(t, ',' ORDER BY d, k) AS s{more} FROM t WHERE g > 0 GROUP BY {groups}) x"
+        )
+    });
+    let expected = queries.each_ref().map(|query| rows(&mut c, query));
     c.query("SET memory_limit = '30MB'").unwrap();
-    assert_eq!(rows(&mut c, query), expected);
+    for (query, expected) in queries.iter().zip(expected) {
+        assert_eq!(rows(&mut c, query), expected, "{query}");
+    }
     drop(c);
     let _ = std::fs::remove_dir_all(&directory);
 }

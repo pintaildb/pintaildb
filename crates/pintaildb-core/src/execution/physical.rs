@@ -7491,9 +7491,13 @@ impl PhysicalAggregate {
     }
 
     /// Whether the groups of a state can be found in a [`GroupTable`] while rows come in: one grouping set, and
-    /// aggregates that keep nothing by key apart (DISTINCT, ORDER BY).
+    /// aggregates that keep nothing by key apart (DISTINCT). The rows ORDER BY holds back have the number of their group,
+    /// which goes to files with them when they are states ([`Self::spill_states`]), not where rows of new groups do.
     fn groups_in_table(&self) -> bool {
-        self.partitioned_merge()
+        self.grouping_sets.len() == 1
+            && !self.grouping_sets[0].groups.is_empty()
+            && self.aggregates.iter().all(|a| !a.distinct)
+            && (self.partitioned_merge() || self.spill.is_none() || self.spills_states())
     }
 
     /// The values of the groups that rows `new_rows` of `vectors` made, and room for their states.
