@@ -141,7 +141,14 @@ fn ordered_groups_past_the_memory_limit_are_those_without_one() {
             run(&mut c, "RESET memory_limit");
             let expected = one(&mut c, &query);
             assert_eq!(expected[0], groups.to_string(), "{key}");
-            for (threads, limit) in [(1, "40MB"), (1, "20MB"), (16, "2GB"), (16, "40MB"), (16, "20MB")] {
+            for (threads, limit) in [
+                (1, "40MB"),
+                (1, "20MB"),
+                (16, "2GB"),
+                (16, "80MB"),
+                (16, "40MB"),
+                (16, "20MB"),
+            ] {
                 run(&mut c, &format!("SET threads = {threads}"));
                 run(&mut c, &format!("SET memory_limit = '{limit}'"));
                 let what = format!("{key}, {states}: {threads} threads, {limit}");
@@ -150,9 +157,12 @@ fn ordered_groups_past_the_memory_limit_are_those_without_one() {
                         let found = [0, 1].map(|column| result.value(column, 0).try_to_string().unwrap());
                         assert_eq!(found[..], expected[..], "{what}");
                     }
-                    // little more than a megabyte a thread may be too little for the query
+                    // the threads need 3 to 4 MB each for what they read and their first groups: less may be too
+                    // little where 16 run at once, but gives no other error and no wrong groups
                     Err(error) => assert!(
-                        (threads, limit) == (16, "20MB") && error.to_string().contains("Out of Memory"),
+                        threads == 16
+                            && ["40MB", "20MB"].contains(&limit)
+                            && error.to_string().contains("Out of Memory"),
                         "{what}: {error}"
                     ),
                 }
