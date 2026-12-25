@@ -260,7 +260,7 @@ mod tests {
     #[test]
     #[ignore]
     fn time_by_size() {
-        for n in [100, 300, 1000] {
+        for n in [100usize, 300, 1000] {
             let matrix = (0..n * n)
                 .map(|at| {
                     let (i, j) = (at / n, at % n);

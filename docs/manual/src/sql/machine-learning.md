@@ -154,7 +154,12 @@ FROM sensors, directions WHERE i IN (0, 80, 240) ORDER BY i;
 ```
 
 ```text
-SENSORS
+ratio|first
+[0.998, 0.001]|[-0.32, -0.57, 0.76]
+i|place
+0|[0.4, -1.1]
+80|[-14.5, 0.1]
+240|[16.5, 0.1]
 ```
 
 One number holds nearly all of what the three sensors say.
