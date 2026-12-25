@@ -135,7 +135,7 @@ fn every_run_gives_the_same_digits() {
     con.query("SET memory_limit = '40MB'").unwrap();
     assert!(one(&mut con, wide) == first, "limit");
     con.query("RESET memory_limit").unwrap();
-    // and so for groups: a few with many rows each, and many with few
+    // and so for groups with many rows each. Of many with few, the newest rows stay in memory: too many of them are an error
     con.query("SET threads = 2").unwrap();
     for groups in [5, 2003] {
         let sql = format!(
@@ -144,7 +144,14 @@ fn every_run_gives_the_same_digits() {
         );
         let first = one(&mut con, &sql);
         con.query("SET memory_limit = '40MB'").unwrap();
-        assert!(one(&mut con, &sql) == first, "limit, {groups} groups");
+        if groups == 5 {
+            assert!(one(&mut con, &sql) == first, "limit, {groups} groups");
+        } else {
+            let full = error(&mut con, &sql);
+            assert!(full.contains("Out of Memory"), "{full}");
+            let left = std::fs::read_dir(&directory).map_or(0, |files| files.count());
+            assert_eq!(left, 0, "files after an error");
+        }
         con.query("RESET memory_limit").unwrap();
     }
     con.query("RESET threads").unwrap();

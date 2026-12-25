@@ -187,6 +187,8 @@ accuracy|roc_auc
   is an error, as each row would need a fit of its own.
 - The penalty treats inputs by their size. Where the units differ, scale the inputs first ([Preparation](#preparation)).
 - The rows are read several times. Those that don't fit into half of `memory_limit` wait in the temporary directory, which takes longer.
+  The newest rows of each group stay in memory, up to 2048 of them or 1 MB for each thread. So thousands of groups can end with an
+  out-of-memory error: raise `memory_limit` or lower `threads` then, or fit fewer groups at a time.
 
 ## Fewer inputs
 
