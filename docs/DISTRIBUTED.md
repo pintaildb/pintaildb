@@ -277,7 +277,8 @@ table or sort a node holds. What of that is beyond the node's memory limit is wr
 its time; a node with nowhere to spill to cannot run such a plan. The limits are those that are set: the session's
 `memory_limit` for one node, and for more the least that a worker reported when it registered. A query stays single when
 one node meets the latency target; otherwise it takes the fewest nodes that meet it, or, when none does, adds nodes from
-the fewest that can run it, one or several at once, while they still speed it up by `alpha` each. Joins run broadcast under the 100 MB cap. `PINTAILDB_COST_MODEL=nodes=8,target_ms=1000,...`
+the fewest that can run it, one or several at once, while they still speed it up by `alpha` each. Joins run
+broadcast under the 100 MB cap, or under the least memory limit of the workers where that is lower. `PINTAILDB_COST_MODEL=nodes=8,target_ms=1000,...`
 turns it on (the "nodes" are copies of each fragment in one process until phase 4), and `EXPLAIN` shows a `Cost
 Model` node with the choice, the memory limits, and each N's time, memory, bytes spilled and bytes sent above the plan. It found that the
 pass did not split an aggregate with a `sum` of integers that statistics had made a `sum_no_overflow`, so such a query

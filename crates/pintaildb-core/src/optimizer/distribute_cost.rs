@@ -257,7 +257,9 @@ pub fn plan_nodes(
     profile: &ClusterProfile,
     takes: impl FnOnce(&LogicalOperator) -> bool,
 ) -> (LogicalOperator, Choice) {
-    let strategy = JoinStrategy::Cap(BROADCAST_CAP_BYTES);
+    // every node holds all of a broadcast build side, which more nodes don't make smaller: one that a node can't hold is
+    // partitioned
+    let strategy = JoinStrategy::Cap(BROADCAST_CAP_BYTES.min(profile.memory_bytes as u64));
     let one = estimate(&plan, 1, profile);
     let mut estimates = vec![one];
     let meets = |e: &Estimate| e.seconds <= profile.target_seconds;
