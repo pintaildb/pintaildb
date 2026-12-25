@@ -134,6 +134,21 @@ fn every_run_gives_the_same_digits() {
     let first = one(&mut con, wide);
     con.query("SET memory_limit = '40MB'").unwrap();
     assert!(one(&mut con, wide) == first, "limit");
+    con.query("RESET memory_limit").unwrap();
+    // and so for groups: a few with many rows each, and many with few
+    con.query("SET threads = 2").unwrap();
+    for groups in [5, 2003] {
+        let sql = format!(
+            "SELECT string_agg(m::VARCHAR, ' ' ORDER BY k) FROM (SELECT n % {groups} AS k, \
+             logistic_regression(spam, list_resize([a, b, a * b], 40, 1)) AS m FROM big GROUP BY k)"
+        );
+        let first = one(&mut con, &sql);
+        con.query("SET memory_limit = '40MB'").unwrap();
+        assert!(one(&mut con, &sql) == first, "limit, {groups} groups");
+        con.query("RESET memory_limit").unwrap();
+    }
+    con.query("RESET threads").unwrap();
+    con.query("SET memory_limit = '40MB'").unwrap();
     con.query("SET max_temp_directory_size = '5MB'").unwrap();
     let full = error(&mut con, wide);
     assert!(full.contains("max_temp_directory_size"), "{full}");
@@ -165,6 +180,10 @@ fn inputs_that_say_nothing() {
     let sql = "SELECT m.weights[2], m.weights[4], m.converged, abs(m.weights[1] - 0.8940861195874394) < 1e-8 \
                FROM (SELECT logistic_regression(spam, [a, 5, b, 2 * a + 1], 0) AS m FROM mails)";
     assert_eq!(row(&mut con, sql), ["0.0", "0.0", "true", "true"]);
+    // one so small that the penalty leaves nothing of its weight, though it varies
+    let sql = "SELECT m.weights[2], m.converged, abs(m.weights[1] / alone.weights[1] - 1) < 1e-12 \
+               FROM (SELECT logistic_regression(spam, [a, b * 1e-157]) AS m, logistic_regression(spam, [a]) AS alone FROM mails)";
+    assert_eq!(row(&mut con, sql), ["0.0", "true", "true"]);
     // no input that varies: how often the label is TRUE
     let sql = "SELECT abs(logistic_proba(logistic_regression(spam, [1]), [1]) - avg(spam::INTEGER)) < 1e-12 FROM mails";
     assert_eq!(one(&mut con, sql), "true");
@@ -255,7 +274,19 @@ fn errors_say_what_is_wrong() {
         ),
         (
             "SELECT logistic_proba(m, [1, 'nan'::DOUBLE]) FROM models",
-            "NaN or infinite",
+            "logistic_proba: input 2 is NaN",
+        ),
+        (
+            "SELECT logistic_predict(m, ['-inf'::DOUBLE, 1]) FROM models",
+            "logistic_predict: input 1 is -inf",
+        ),
+        (
+            "SELECT logistic_proba(logistic_regression(spam, [5]), ['inf'::DOUBLE]) FROM mails",
+            "input 1 is inf",
+        ),
+        (
+            "SELECT logistic_proba(struct_update(m, weights := [9, -9]::DOUBLE[]), [1e308, 1e308]) FROM models",
+            "too large for the model",
         ),
     ] {
         let error = error(&mut con, sql);

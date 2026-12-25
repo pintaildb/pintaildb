@@ -234,9 +234,11 @@ struct Input {
 fn fit(rows: KeptRows, alpha: f64) -> Result<Option<LogisticModel>> {
     let reader = rows.into_reader()?;
     let (count, label) = (reader.rows(), reader.columns() - 1);
-    let Some((inputs, largest)) = measure(&reader)? else {
+    let Some((mut inputs, largest)) = measure(&reader)? else {
         return Ok(None);
     };
+    // (an input of numbers so small that its penalty is too large for a DOUBLE gets the weight 0, which its own rounds to)
+    inputs.retain(|input| (alpha / input.std / input.std).is_finite());
     // Newton's method: each step goes to where the parabola that touches the sum at the weights is lowest
     let mut weights = vec![0.0; inputs.len() + 1];
     let mut before: Option<(Vec<f64>, Sums, Vec<f64>)> = None;
@@ -557,11 +559,14 @@ impl ScalarUdf for Predict {
 impl ScalarUdfExecutor for Predict {
     fn execute(&self, arguments: &DataChunk, result: &mut Vector) -> Result<()> {
         result.prepare_flat(arguments.len().max(1));
-        each_value(self.name, arguments, |row, value| {
+        each_value(self.name, arguments, true, |row, value| {
             match value {
                 None => result.set_null(row, true),
                 Some(value) if value.is_nan() => {
-                    return Err(invalid(format!("{}: an input is NaN or infinite", self.name)));
+                    return Err(invalid(format!(
+                        "{}: the inputs are too large for the model",
+                        self.name
+                    )));
                 }
                 Some(value) if self.probability => {
                     let odds = exp_of_negative(-value.abs());
