@@ -1757,15 +1757,13 @@ fn cardinality(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 fn upper(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        Ok(Value::varchar(string_util::upper(&text_of(&row[0]))))
-    })
+    executor::unary_str_to_str(args.column(0), result, args.len(), string_util::append_upper);
+    Ok(())
 }
 
 fn lower(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        Ok(Value::varchar(string_util::lower(&text_of(&row[0]))))
-    })
+    executor::unary_str_to_str(args.column(0), result, args.len(), string_util::append_lower);
+    Ok(())
 }
 
 /// The bytes of a string, where `length` counts its characters.
