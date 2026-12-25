@@ -1866,7 +1866,7 @@
       "name": "string"
      }
     ],
-    "description": "Returns `string` with every letter changed to its upper-case form. Some characters expand, e.g. `ß` becomes `SS`.",
+    "description": "Returns `string` with every letter changed to its upper-case form. Each character gives one character, e.g. `ß` becomes `ẞ`.",
     "examples": [
      "upper('Grüße, world')"
     ],

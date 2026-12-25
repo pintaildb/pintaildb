@@ -63,6 +63,9 @@
 - **`lttb(x, y, n)`** reduces a series of points to at most `n` that keep the shape of its line, for charts of many rows:
   `SELECT unnest(lttb(ts, price, 500 ORDER BY ts)) FROM trades`. `x` is a number or a timestamp, `y` a number
   ([#96](https://github.com/pintaildb/pintaildb/pull/96)).
+- **Aggregates written in Rust** (`pintaildb::udf`) can run on all threads and count towards `memory_limit`: implement
+  `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before
+  ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
 
 ### Fixes
 
@@ -167,8 +170,9 @@
 - `random() < 0.5 AND random() < 0.5` evaluates both sides; one of them was left out as a repetition
   ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
 - `quantile_disc(x, 0.25 ORDER BY y DESC)` no longer turns the fraction around for an order by something other than `x`, and
-  `approx_quantile` of only negative values no longer gives values near 0. States of it saved by earlier versions keep that
-  value ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
+  `approx_quantile` of only negative values no longer gives values near 0 ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
+  Its states of such values that earlier versions or DuckDB saved are repaired when they are read. The largest value
+  is then an estimate, a little too low in states of many values ([#123](https://github.com/pintaildb/pintaildb/pull/123)).
 - `lead` and `lag` with ORDER BY and IGNORE NULLS inside the function give the right row, and a window with
   `RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING` ordered by its own PARTITION BY column no longer ends in an error
   ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
@@ -177,6 +181,19 @@
 - An `INSERT` could store wrong values, or never end, when its query read the table it writes to in the right side of a
   `LATERAL` or in the recursive part of a `WITH RECURSIVE`: those parts also found the rows the statement had added so
   far. They now see the table as it was before the statement ([#124](https://github.com/pintaildb/pintaildb/pull/124)).
+- `doc['01']` on JSON reads the field `"01"` of an object. A text that reads as a number was always taken as a place in an array,
+  so `'01'` and `'1'` both gave element 1, and nothing for an object without a field of that place. In an array such a text still
+  is a place. A key from a column is a name too, not a path: `$.x` is the field of that name ([#108](https://github.com/pintaildb/pintaildb/pull/108)).
+- `lower` and `upper` give one character for each, as in DuckDB: `lower('İ')` is `i`, not `i` and a combining dot, `Σ` at the end
+  of a word becomes `σ`, and `upper('ß')` is `ẞ`, not `SS`. `ILIKE` and `COLLATE NOCASE` follow the same letters, and with NOCASE
+  so do GROUP BY, DISTINCT, joins and ORDER BY: `İ` equals `i`, and `ΑΣ` equals `ασ`. If a UNIQUE index on `lower(...)`
+  or `upper(...)` now has two equal texts, writing to the file gives a "Duplicate key" error until one of the rows or the index
+  is dropped ([#108](https://github.com/pintaildb/pintaildb/pull/108)).
+- Filters by a function of a LIST or MAP column with NULLs, such as `len(l) = 3` or `list_sum(l) > 0`, find all their rows. They
+  could find none, also in Parquet files without NULLs, and DELETE and UPDATE with such a filter left rows out
+  ([#127](https://github.com/pintaildb/pintaildb/pull/127)).
+- `list_contains` and other searches in filters on a list column of a Parquet file find their rows where the lists have many NULL
+  elements ([#127](https://github.com/pintaildb/pintaildb/pull/127)).
 - A database file opens again when a table uses a sequence, macro or type of a schema that comes later in the file, in a
   default, a check, a generated column or an index. Files that earlier versions wrote and could not open any more open too,
   with all their data ([#115](https://github.com/pintaildb/pintaildb/pull/115)).
@@ -268,6 +285,8 @@
   less than a third on 8 ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
 - An element of a list or an array by its index, as in `a[3]` or `list_extract(l, -1)`, is read without reading the others
   ([#125](https://github.com/pintaildb/pintaildb/pull/125)).
+- `GROUP BY` with many groups is faster on one thread: `sum`, `avg` and `count` over 20 million rows in 2 million groups take 0.8 of the
+  time ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
 
 ## 0.2.3
 
