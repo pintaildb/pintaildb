@@ -1,8 +1,8 @@
 # Machine learning in SQL: design
 
 Status, 2026-12-25: agreed. Each step of §8 is a pull request of its own. This covers the first functions: metrics, data preparation, linear
-and ridge regression with prediction, naive Bayes, principal components, and logistic
-regression. §10 says what comes after.
+and ridge regression with prediction, naive Bayes, principal components, logistic
+regression, and k-means. §10 says what comes after.
 
 ## 1. Goal
 

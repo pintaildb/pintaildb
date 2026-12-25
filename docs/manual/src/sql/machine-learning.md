@@ -225,7 +225,8 @@ segment|customers|spent|orders
 - Inputs with large numbers dominate the others. Where the units differ, scale them first ([Preparation](#preparation)).
 - There are fewer centers where there are fewer different rows than `k`, which is 10,000 at most.
 - With more than 32,768 rows, the first centers come from a sample of so many.
-- Rows with a `NULL` in an input are left out. NaN and infinity are errors. There can be 1000 inputs at most.
+- `kmeans` leaves out rows with a `NULL` in an input, and `kmeans_predict` gives `NULL` for them. NaN and infinity are errors in both.
+  There can be 1000 inputs at most.
 
 ## Fewer inputs
 
