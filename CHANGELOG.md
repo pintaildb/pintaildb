@@ -64,6 +64,9 @@
   gives the probability and `logistic_predict` the answer. The rows can be more than fit in memory
 - **Clusters in SQL:** `kmeans([a, b], 3)` finds three groups of rows that are close to each other, and `kmeans_predict(model, [a, b])` gives
   the group of a row
+- **Decision trees and random forests in SQL:** `decision_tree(label, [a, b])` and `random_forest(label, [a, b])` learn to tell classes
+  apart, and with `_regression` in the name to predict a number. `random_forest_predict(model, [a, b])` gives the answer, and
+  `random_forest_proba` the probability of each class
 - **Principal components in SQL:** `pca([a, b, c], 2)` finds the two directions in which the rows vary most, and
   `pca_transform(model, [a, b, c])` gives a row's place along them, to turn many inputs into a few
 - **Aggregates written in Rust** (`pintaildb::udf`) can run on all threads and count towards `memory_limit`: implement

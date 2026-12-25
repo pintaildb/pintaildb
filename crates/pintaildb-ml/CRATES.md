@@ -1,6 +1,6 @@
 # pintaildb-ml
 
-Fits models in SQL: linear and logistic regression, naive Bayes and k-means as aggregates, and predictions from the models they give. It is part of
+Fits models in SQL: linear and logistic regression, naive Bayes, decision trees, random forests and k-means as aggregates, and predictions from the models they give. It is part of
 [PintailDB](https://crates.io/crates/pintaildb), an analytical SQL database that runs inside your program. PintailDB
 is a Rust port of [DuckDB](https://duckdb.org).
 
@@ -19,6 +19,8 @@ cargo add pintaildb
 - `linear_predict(model, x)`, the value a model gives
 - `naive_bayes(label, x)`, a model that tells classes apart, with `naive_bayes_predict` and `naive_bayes_proba` to use it
 - `logistic_regression(label, x)`, how likely a label is `TRUE`, with `logistic_predict` and `logistic_proba` to use it
+- `decision_tree(label, x)` and `random_forest(label, x)`, one tree or many of them, for classes; with `_regression` for numbers, and with
+  `_predict` and `_proba` to use them
 - `kmeans(x, k)`, groups of rows that are close to each other, and `kmeans_predict(model, x)`, the group of a row
 - `pca(x, k)`, the directions in which the rows vary most, and `pca_transform(model, x)`, the place of a row along them
 - metrics: `mse`, `rmse`, `mae`, `r2_score`, `accuracy`, `precision_score`, `recall_score`, `f1_score`, `log_loss`, `roc_auc`
