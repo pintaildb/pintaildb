@@ -235,8 +235,8 @@ A saved model is a plain STRUCT, so a file with models opens without the feature
 
 ## 7. Testing
 
-- **Right**: results for small data sets against values from scikit-learn, written into the tests; random data against a fit
-  with exact fractions.
+- **Right**: the certified results of the Longley data of NIST for regression, values from scikit-learn for the others, all written into
+  the tests, and small cases worked out by hand.
 - **Precision**: the table of §4.2 as a test, with the timestamp case below 1e-9.
 - **The same**: equal bits with 1, 2 and 8 threads, rows shuffled, and spilling forced; on x86_64 and ARM.
 - **Edges**: no rows, one row, fewer rows than inputs, constant and repeated columns, NULLs, NaN, lists of different lengths.
