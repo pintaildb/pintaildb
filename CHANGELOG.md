@@ -6,13 +6,22 @@
 
 ### Changes that may need attention
 
-- **Reports with `GROUP BY` and a subquery could show wrong numbers, in all versions up to 0.2.4,** without an error, if three
-  things come together: the query groups by an expression such as `month(o.d)`, not by a plain column; a subquery in it uses the
-  same expression over a column of its own that has the same name; and that column is written without its table. In
-  `SELECT month(o.d), (SELECT count(*) FROM refunds WHERE month(d) = month(o.d)) FROM orders o GROUP BY month(o.d)`, every month
-  counted all refunds. Views and macros with such a query give the right results after the update; you don't need to create them
-  again. Check tables that such a query filled with `INSERT` or `CREATE TABLE AS`, or whose rows it changed or removed with
-  `UPDATE` or `DELETE`. Until you can update: write the column with its table, here `month(refunds.d)`.
+- **Reports with `GROUP BY` and a subquery could show wrong numbers or wrong groups, in all versions up to 0.2.4,** without an
+  error, if three things come together:
+  - the query groups by an expression such as `month(o.d)`, also as `GROUP BY 1` or by its alias, and not by a plain column;
+  - a subquery in it, in the select list, `HAVING` or elsewhere, uses the same expression over a column of its own that has the
+    same name;
+  - that column is written without its table.
+
+  In `SELECT month(o.d), (SELECT count(*) FROM refunds WHERE month(d) = month(o.d)) FROM orders o GROUP BY month(o.d)`, every
+  month counted all refunds.
+
+  **What to check:** tables that such a query filled with `INSERT` or `CREATE TABLE AS`, or whose rows it changed or removed with
+  `UPDATE`, `DELETE` or `MERGE`, and files written from one with `COPY`. Views and macros give the right results after the
+  update; you don't need to create them again.
+
+  **Until you can update:** write the column with its table, here `month(refunds.d)`. A lambda parameter with the name of the
+  column has the same fault; give it another name.
 
 ### Fixes
 
