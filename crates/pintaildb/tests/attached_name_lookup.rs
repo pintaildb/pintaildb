@@ -1133,3 +1133,29 @@ fn built_in_views_and_types_by_the_name_of_a_database() {
     text(&mut c, "CREATE TABLE second.pg_tables AS SELECT 7 AS i");
     check(&mut c, &[("FROM second.pg_tables", "7")]);
 }
+
+/// `CASE x WHEN ...` of a volatile `x` is bound as a call of `list_transform`, which nobody wrote: it works in a saved
+/// view and macro of another database too.
+#[test]
+fn a_simple_case_of_a_volatile_operand_in_a_view_of_an_attached_database() {
+    let mut c = connection();
+    let case = "CASE (random() * 2)::INTEGER % 2 WHEN 0 THEN 'known' WHEN 1 THEN 'known' ELSE 'other' END";
+    for sql in [
+        &format!("CREATE VIEW second.sides AS SELECT {case} AS side FROM range(500)"),
+        &format!("CREATE MACRO second.side() AS {case}"),
+        "CREATE TABLE list_transform AS SELECT 1 AS i",
+    ] {
+        text(&mut c, sql);
+    }
+    check(
+        &mut c,
+        &[
+            ("SELECT DISTINCT side FROM second.sides", "known"),
+            ("SELECT DISTINCT second.side() FROM second.anchor, range(500)", "known"),
+            (
+                &format!("SELECT DISTINCT {case} FROM second.anchor, range(500)"),
+                "known",
+            ),
+        ],
+    );
+}
