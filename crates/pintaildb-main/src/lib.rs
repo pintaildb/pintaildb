@@ -745,6 +745,8 @@ fn new_user_functions() -> (
     pintaildb_iceberg::register(&functions).expect("a new database has no iceberg_scan yet");
     #[cfg(feature = "fts")]
     pintaildb_fts::register(&functions).expect("a new database has no stem yet");
+    #[cfg(feature = "ml")]
+    pintaildb_ml::register(&functions).expect("a new database has no linear_regression yet");
     let scans = std::mem::take(&mut *scans.lock());
     (functions, scans)
 }

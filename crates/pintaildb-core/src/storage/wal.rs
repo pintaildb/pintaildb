@@ -1128,7 +1128,7 @@ impl<'a> Replay<'a> {
         schema.attach_type_dependencies(&entry, &type_dependencies);
         entry.set_source(disk.clone());
         // the deleted rows of the file are known only by scanning it
-        let ids = crate::catalog::TableSource::row_ids(&*disk);
+        let ids = entry.row_ids(0);
         let stored: usize = ids.stored_groups().iter().map(|&(_, rows)| rows).sum();
         entry
             .unloaded_deletes
@@ -1184,6 +1184,10 @@ impl<'a> Replay<'a> {
 
     /// Puts an entry in the catalog.
     pub(super) fn add_entry(&mut self, entry: StoredEntry) -> Result<()> {
+        crate::function::binder::as_bound_before(|| self.add_stored_entry(entry))
+    }
+
+    fn add_stored_entry(&mut self, entry: StoredEntry) -> Result<()> {
         match entry {
             // `CheckpointReader::ReadSchema` ignores a conflict: older files hold the internal schemas of the system
             // catalog too, which exist already
@@ -1506,7 +1510,7 @@ impl<'a> Replay<'a> {
         // the database is this one, whatever it was called
         let mut info = info.clone();
         info.name.qualification = vec![schema.clone()];
-        let bound = Binder::new(self.catalog).bind_alter(&info)?;
+        let bound = crate::function::binder::as_bound_before(|| Binder::new(self.catalog).bind_alter(&info))?;
         crate::execution::alter::execute_alter(bound)?;
         // the rows keep the ids the log has them under, which C++ doesn't change (`RowGroup::AlterType`)
         if !self.tables.contains_key(&table_key) {
