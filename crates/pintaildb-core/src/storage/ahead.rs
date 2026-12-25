@@ -29,14 +29,17 @@ pub struct TakenAhead {
 #[derive(Debug)]
 pub struct AheadBlock {
     buffer: Arc<BufferManager>,
+    /// the id that segments in it have, if it was open: until the block has a place, its bytes are in memory by this id
+    provisional: Option<u64>,
     taken: OnceLock<TakenAhead>,
 }
 
 impl AheadBlock {
-    /// Of a block that is still open, and has no place in the file yet.
-    pub fn open(buffer: &Arc<BufferManager>) -> Arc<Self> {
+    /// Of a block that has no place in the file yet: `provisional` if it stays open, to take more segments.
+    pub fn open(buffer: &Arc<BufferManager>, provisional: Option<u64>) -> Arc<Self> {
         Arc::new(Self {
             buffer: buffer.clone(),
+            provisional,
             taken: OnceLock::new(),
         })
     }
@@ -65,6 +68,9 @@ impl AheadBlock {
 
 impl Drop for AheadBlock {
     fn drop(&mut self) {
+        if let Some(id) = self.provisional {
+            self.buffer.drop_provisional(id);
+        }
         if let Some(taken) = self.taken.get()
             && self.blocks().is_ahead(*taken)
         {

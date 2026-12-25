@@ -120,10 +120,8 @@ pub struct AppendBlocks {
 }
 
 impl AppendBlocks {
-    /// `Rollback`: the blocks still open go; nothing was written of them.
-    pub fn clear(&mut self, buffer: &BufferManager) {
-        let ids: Vec<u64> = self.partial.values().map(|(id, _, _)| *id).collect();
-        buffer.drop_provisional(&ids);
+    /// `Rollback`: the blocks still open go, for row groups that are gone; nothing was written of them.
+    pub fn clear(&mut self) {
         self.partial.clear();
         self.held.clear();
     }
@@ -1971,7 +1969,7 @@ impl<'a> Writer<'a> {
             return 0;
         }
         if let Some(buffer) = &self.append {
-            let held = AheadBlock::open(buffer);
+            let held = AheadBlock::open(buffer, None);
             let block = held.place();
             self.ahead.insert(block, held);
             return block;
@@ -1991,8 +1989,11 @@ impl<'a> Writer<'a> {
 
     /// `FlushPartialBlocks`.
     fn flush_open_block(&mut self) -> Result<()> {
-        for (_, (block, data, _)) in std::mem::take(&mut self.partial) {
-            self.flush_partial(block, &data)?;
+        while let Some((key, partial)) = self.partial.pop_first() {
+            if let Err(error) = self.flush_partial(partial.0, &partial.1) {
+                self.partial.insert(key, partial);
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -2035,7 +2036,7 @@ impl<'a> Writer<'a> {
                 let buffer = Arc::new(parking_lot::Mutex::new(vec![0; self.block_size]));
                 // what is in it is read from memory until it is written
                 self.buffer.open_provisional(id, buffer.clone());
-                let held = AheadBlock::open(self.append.as_ref().expect("just looked"));
+                let held = AheadBlock::open(self.append.as_ref().expect("just looked"), Some(id));
                 self.ahead.insert(id, held);
                 (id, buffer, 0)
             }
@@ -2051,14 +2052,17 @@ impl<'a> Writer<'a> {
         *self.segments_in_block.entry(block).or_default() += 1;
         // `RetainOrFlush`
         let available = self.block_size - used;
-        if available < min_reusable_space {
-            self.flush_partial(block, &buffer)?;
-        } else {
+        let flushed = match available < min_reusable_space {
+            true => self.flush_partial(block, &buffer),
+            false => Ok(()),
+        };
+        // one that couldn't be written stays open: row groups of the statements before this one can be in it
+        if available >= min_reusable_space || flushed.is_err() {
             self.partial_count += 1;
             self.partial
                 .insert((available, self.partial_count), (block, buffer, used));
         }
-        Ok((block as i64, at as u32))
+        flushed.map(|()| (block as i64, at as u32))
     }
 
     /// `MetadataManager::AllocateHandle`: the lowest free sub-block of the first metadata block that has one,
@@ -4007,7 +4011,7 @@ pub struct WrittenGroup {
     pub rows: usize,
     columns: Vec<ColumnOut>,
     /// the columns as a reader of the file sees them, to read them back from their blocks
-    persistent: Vec<super::table_data::PersistentColumn>,
+    persistent: std::sync::Arc<Vec<super::table_data::PersistentColumn>>,
     types: Vec<LogicalType>,
     buffer: std::sync::Arc<BufferManager>,
     /// the `DistinctStatistics` of each column, if it was counted as its rows were appended; empty if not
@@ -4051,12 +4055,26 @@ impl WrittenGroup {
             row_start,
             rows,
             columns,
-            persistent,
+            persistent: std::sync::Arc::new(persistent),
             types,
             buffer,
             distinct: Vec::new(),
             held: Vec::new(),
         })
+    }
+
+    /// The same row group with ids from `row_start` on, which its rows get at the commit.
+    pub fn numbered_from(&self, row_start: u64) -> Self {
+        Self {
+            row_start,
+            rows: self.rows,
+            columns: self.columns.clone(),
+            persistent: self.persistent.clone(),
+            types: self.types.clone(),
+            buffer: self.buffer.clone(),
+            distinct: self.distinct.clone(),
+            held: self.held.clone(),
+        }
     }
 
     /// Before a log names its blocks: from now on only a checkpoint can free them.
@@ -4172,7 +4190,7 @@ impl WrittenGroup {
     }
 
     /// Whether all its blocks have a place in the file, which those an append left open get at its commit.
-    fn is_in_file(&self) -> bool {
+    pub fn is_in_file(&self) -> bool {
         fn placed(column: &ColumnOut, buffer: &BufferManager) -> bool {
             column
                 .segments
@@ -4565,13 +4583,49 @@ pub fn place_ahead(
     writer.ahead = std::mem::take(&mut blocks.held);
     writer.partial_count = blocks.count;
     let types = table.types();
+    let placed = place_batches(&mut writer, table, encoded, first_id, final_flush);
+    // also after an error: row groups of earlier statements of a transaction can be in the blocks that are open
+    blocks.partial = std::mem::take(&mut writer.partial);
+    blocks.count = writer.partial_count;
+    let version = writer.version;
+    let ahead = std::mem::take(&mut writer.ahead);
+    for (block, _, _) in blocks.partial.values() {
+        let held = ahead.get(block).expect("held since it was opened");
+        blocks.held.insert(*block, held.clone());
+    }
+    placed?
+        .into_iter()
+        .map(|(row_start, rows, columns, distinct)| {
+            let mut group = WrittenGroup::new(row_start, rows, columns, types.clone(), version, buffer.clone())?;
+            group.distinct = distinct;
+            group.held = (group.block_ids().iter())
+                .map(|block| ahead.get(block).cloned())
+                .collect::<Option<_>>()
+                .ok_or_else(|| internal("a row group written ahead of a commit is in a block of nobody"))?;
+            Ok(group)
+        })
+        .collect()
+}
+
+/// A row group as [`place_batches`] placed it: the id of its first row, its rows, its columns and what was counted of
+/// their distinct values.
+type PlacedGroup = (u64, usize, Vec<ColumnOut>, Vec<Option<DistinctState>>);
+
+fn place_batches(
+    writer: &mut Writer,
+    table: &TableCatalogEntry,
+    encoded: EncodedAhead,
+    first_id: u64,
+    final_flush: bool,
+) -> Result<Vec<PlacedGroup>> {
+    let columns_of_table = table.columns.len();
     let first = encoded.first;
     let mut groups = Vec::new();
     for batch in encoded.batches {
         let count = batch.bounds.len();
-        let mut columns: Vec<Vec<ColumnOut>> = (0..count).map(|_| Vec::with_capacity(types.len())).collect();
+        let mut columns: Vec<Vec<ColumnOut>> = (0..count).map(|_| Vec::with_capacity(columns_of_table)).collect();
         let mut distinct: Vec<Vec<Option<DistinctState>>> =
-            (0..count).map(|_| Vec::with_capacity(types.len())).collect();
+            (0..count).map(|_| Vec::with_capacity(columns_of_table)).collect();
         for (index, encoded) in batch.columns.into_iter().enumerate() {
             let (column, group) = (index / count, index % count);
             let out = match encoded.encoded {
@@ -4589,26 +4643,7 @@ pub fn place_ahead(
     if final_flush {
         writer.flush_open_block()?;
     }
-    blocks.partial = std::mem::take(&mut writer.partial);
-    blocks.count = writer.partial_count;
-    let version = writer.version;
-    let ahead = std::mem::take(&mut writer.ahead);
-    for (block, _, _) in blocks.partial.values() {
-        let held = ahead.get(block).expect("held since it was opened");
-        blocks.held.insert(*block, held.clone());
-    }
-    groups
-        .into_iter()
-        .map(|(row_start, rows, columns, distinct)| {
-            let mut group = WrittenGroup::new(row_start, rows, columns, types.clone(), version, buffer.clone())?;
-            group.distinct = distinct;
-            group.held = (group.block_ids().iter())
-                .map(|block| ahead.get(block).cloned())
-                .collect::<Option<_>>()
-                .ok_or_else(|| internal("a row group written ahead of a commit is in a block of nobody"))?;
-            Ok(group)
-        })
-        .collect()
+    Ok(groups)
 }
 
 /// `TableStatistics` of row groups written ahead of a checkpoint: the statistics of their columns merged, as a
