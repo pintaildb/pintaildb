@@ -41,7 +41,7 @@
   `bool_and(x)` and `bool_or(x)`. Tables in existing database files work as before, with their CHECKs, defaults, indexes and
   generated columns. Views and macros that use such a type have to be created again with the cast, and exported databases with
   such definitions need it in their `schema.sql` before they are imported
-  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+  ([#126](https://github.com/pintaildb/pintaildb/pull/126)).
 
 ### New features
 
@@ -154,7 +154,7 @@
   ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
 - `sum_no_overflow` over UBIGINT, HUGEINT and UHUGEINT gives the sum instead of ending with a panic, and `bit_and`, `bit_or` and
   `bit_xor` over VARIANT work on its numbers instead of giving NULL
-  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+  ([#126](https://github.com/pintaildb/pintaildb/pull/126)).
 
 ### Performance
 
