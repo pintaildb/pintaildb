@@ -148,7 +148,7 @@ fn entry_name(schema: String, name: String, path: Option<QualifiedName>) -> Resu
 
 fn create(info: Option<Box<g::CreateInfo>>) -> Result<Record> {
     let info = *info.ok_or_else(|| corrupt("a log entry has no create info"))?;
-    Ok(Record::Create(Box::new(match checkpoint::convert_entry(info)? {
+    Ok(Record::Create(Box::new(match checkpoint::convert_entry(info, true)? {
         Converted::Entry(entry) => entry,
         Converted::Table(table) => StoredEntry::Table(table),
     })))

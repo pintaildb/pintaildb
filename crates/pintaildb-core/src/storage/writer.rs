@@ -4693,6 +4693,12 @@ pub fn has_repaired_statistics(catalog: &Catalog) -> bool {
     })
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    /// For tests: checkpoints of this thread write a catalog that can't be read again.
+    pub static CUT_CATALOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn write_checkpoint(
     path: &Path,
     buffer: &Arc<BufferManager>,
@@ -4722,7 +4728,13 @@ pub fn write_checkpoint(
     s.write_object_value(|s| {
         s.write_list(100, "catalog_entries", entries.len(), |s, i| s.write_raw(&entries[i]));
     });
-    writer.write_metadata(&mut root, &s.into_bytes());
+    let mut catalog_bytes = s.into_bytes();
+    #[cfg(debug_assertions)]
+    if CUT_CATALOG.get() {
+        catalog_bytes.truncate(catalog_bytes.len() / 2);
+    }
+    checkpoint::check_catalog(&catalog_bytes, writer.version < StorageVersion::V2_0_0)?;
+    writer.write_metadata(&mut root, &catalog_bytes);
     let loaded = std::mem::take(&mut writer.loaded);
     let memory_statistics = std::mem::take(&mut writer.memory_statistics);
     writer.finish(pointer)?;

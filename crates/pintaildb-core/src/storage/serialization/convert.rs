@@ -6,9 +6,9 @@ use super::custom::{CastExpression, FunctionExpression, QualifiedName, WindowExp
 use super::generated::{self as g, enums};
 use super::not_ported;
 use crate::storage::block_manager::corrupt;
-use pintaildb_common::Result;
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::Value;
+use pintaildb_common::{Error, Result};
 use pintaildb_parser::ast::{self, CastType, ComparisonOp, Expr, ExprKind, Literal, LiteralKind, OperatorType};
 
 type Child = Option<Box<g::ParsedExpression>>;
@@ -593,6 +593,28 @@ fn select_node(stored: g::SelectNode) -> Result<ast::SelectNode> {
     })
 }
 
+const NO_SIDES: &str = "a set operation has no sides";
+
+/// Whether `error` is of a set operation without its sides, which is how versions up to 0.2.3 wrote one to files in a
+/// storage version before v1.5.0.
+pub fn has_no_sides(error: &Error) -> bool {
+    error.message.ends_with(NO_SIDES)
+}
+
+/// `error(message)`, which stands in for what can't be read.
+fn error_call(message: &str) -> Result<Expr> {
+    crate::storage::writer::parse_expression(&format!("error('{}')", message.replace('\'', "''")))
+}
+
+/// `SELECT error(message)`
+pub fn error_query(message: &str) -> Result<ast::SelectStatement> {
+    let sql = format!("SELECT {}", error_call(message)?);
+    match pintaildb_parser::parse_ast(&sql)?.pop() {
+        Some(ast::Statement::Select(select)) => Ok(select),
+        _ => Err(corrupt("a SELECT is not one")),
+    }
+}
+
 fn set_operation(stored: g::SetOperationNode) -> Result<ast::SetOperationNode> {
     use enums::set_operation_type::*;
     let setop_type = match stored.setop_type {
@@ -604,6 +626,9 @@ fn set_operation(stored: g::SetOperationNode) -> Result<ast::SetOperationNode> {
     };
     // before v1.5.0 there are just two sides
     let children = if stored.children.is_empty() {
+        if stored.left.is_none() && stored.right.is_none() {
+            return Err(corrupt(NO_SIDES));
+        }
         vec![stored.left, stored.right]
     } else {
         stored.children
@@ -844,7 +869,8 @@ pub fn table_ref(stored: g::TableRef) -> Result<ast::TableRef> {
 }
 
 /// `MacroFunction::Deserialize` and `FinalizeDeserialization`.
-pub fn macro_function(stored: g::MacroFunction) -> Result<ast::MacroFunction> {
+/// A macro. With `stand_in`, a body that [`has_no_sides`] becomes an error with that message.
+pub fn macro_function(stored: g::MacroFunction, stand_in: Option<&str>) -> Result<ast::MacroFunction> {
     let mut names = Vec::with_capacity(stored.parameters.len());
     for parameter in expressions(stored.parameters)? {
         let ExprKind::ColumnRef(mut parts) = parameter.kind else {
@@ -875,10 +901,18 @@ pub fn macro_function(stored: g::MacroFunction) -> Result<ast::MacroFunction> {
         .collect();
     let body = match stored.kind {
         g::MacroFunctionKind::ScalarMacroFunction(m) => {
-            ast::MacroBody::Scalar(boxed_expr(m.expression, "the body of a macro")?)
+            let body = match (boxed_expr(m.expression, "the body of a macro"), stand_in) {
+                (Err(error), Some(message)) if has_no_sides(&error) => Box::new(error_call(message)?),
+                (body, _) => body?,
+            };
+            ast::MacroBody::Scalar(body)
         }
         g::MacroFunctionKind::TableMacroFunction(m) => {
-            ast::MacroBody::Table(Box::new(query_node(required(m.query_node, "the body of a macro")?)?))
+            let body = match (query_node(required(m.query_node, "the body of a macro")?), stand_in) {
+                (Err(error), Some(message)) if has_no_sides(&error) => error_query(message)?.node,
+                (body, _) => body?,
+            };
+            ast::MacroBody::Table(Box::new(body))
         }
     };
     Ok(ast::MacroFunction {
