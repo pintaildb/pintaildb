@@ -81,7 +81,7 @@
 
 - `trim`, `ltrim` and `rtrim` without a second argument take only spaces off, as in DuckDB, and leave tabs and line breaks;
   for those write `trim(s, chr(9) || chr(10) || chr(13) || ' ')`. `reverse` of an ASCII text also swaps a carriage return
-  and the line feed after it.
+  and the line feed after it ([#154](https://github.com/pintaildb/pintaildb/pull/154)).
 - **Saving a view or macro with `UNION`, `EXCEPT` or `INTERSECT` could leave a database file that no longer opened,** in files of
   the storage versions v1.0.0, v1.2.0 and v1.4.0, also in those made by DuckDB. Files damaged this way open again; the view or macro
   is still listed, but its text is lost: create it again, or drop it. If DuckDB made the file, look for the text in a copy
