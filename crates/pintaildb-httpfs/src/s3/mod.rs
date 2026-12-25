@@ -129,7 +129,7 @@ fn status_error(params: &AuthParams, response: &Response, operation: Operation, 
     if response.status == 401 || response.status == 403 {
         extra += &params.auth_error();
     }
-    extra += retry::throttled_hint(response);
+    extra += &retry::throttled_hint(response);
     if !params.url_parameters && !params.compatibility_mode && display_url.contains('?') {
         extra += auth::legacy_url_hint();
     }
@@ -512,7 +512,8 @@ impl Requester {
         if head.status == 404 && missing_is_none {
             return Ok(None);
         }
-        if head.status == 404 || head.status == 301 {
+        // one that asks for fewer requests was asked often enough by now, and a GET would be as many again
+        if head.status == 404 || head.status == 301 || retry::is_throttled(&head) {
             return Err(status_error(&self.params(), &head, Operation::Head, url));
         }
         let range = [("Range".to_string(), "bytes=0-1".to_string())];
@@ -1324,6 +1325,47 @@ mod tests {
             .map(|(_, value)| value.as_str())
             .collect();
         assert_eq!(ranges, ["bytes=100-9999", "bytes=1100-9999"].repeat(2));
+    }
+
+    #[test]
+    fn a_throttled_head_is_the_answer() {
+        use std::sync::atomic::Ordering;
+        struct Settings(u16);
+        impl FileOpener for Settings {
+            fn setting(&self, name: &str) -> Option<Value> {
+                Some(Value::varchar(match name {
+                    "s3_endpoint" => format!("127.0.0.1:{}", self.0),
+                    "s3_url_style" => "path".into(),
+                    "s3_use_ssl" => "false".into(),
+                    "http_retry_wait_ms" | "http_retry_backoff" | "http_retries" => "1".into(),
+                    _ => return None,
+                }))
+            }
+        }
+        let server = TestServer::start();
+        server.put("bucket/f.csv", b"i\n1\n".to_vec());
+        let b = &server.behaviour;
+        let fs = S3FileSystem {
+            alias_prefixes: Default::default(),
+        };
+        let open = |status: &'static str, left: usize| {
+            *b.refuse_heads.lock().unwrap() = Some((status, "Retry-After: 0\r\n", left));
+            b.heads.store(0, Ordering::SeqCst);
+            b.gets.store(0, Ordering::SeqCst);
+            let opened = fs.open("s3://bucket/f.csv", OpenFlags::READ, &Settings(server.port));
+            let opened = opened.map(|file| file.size().unwrap()).map_err(|e| e.to_string());
+            (opened, b.heads.load(Ordering::SeqCst), b.gets.load(Ordering::SeqCst))
+        };
+        // the first try, one retry and five more
+        let (opened, heads, gets) = open("503 Slow Down", usize::MAX);
+        let error = opened.unwrap_err();
+        assert!(
+            error.contains("(HTTP 503 ") && error.contains("asked for fewer requests: "),
+            "{error}"
+        );
+        assert_eq!((heads, gets), (7, 0));
+        assert_eq!(open("503 Slow Down", 3), (Ok(4), 4, 0));
+        assert_eq!(open("405 Method Not Allowed", usize::MAX), (Ok(4), 1, 1));
     }
 
     #[test]

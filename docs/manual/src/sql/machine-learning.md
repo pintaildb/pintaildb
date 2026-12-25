@@ -1,0 +1,170 @@
+# Machine learning
+
+<!-- doccheck: sql .mode list -->
+<!-- doccheck: sql .headers on -->
+
+PintailDB fits linear models, predicts with them and judges the predictions, all in SQL. The examples use a table of houses whose
+price follows from their area, rooms and city, with some noise:
+
+```sql
+CREATE TABLE houses AS
+SELECT i AS id, 50 + i * 37 % 100 AS area, 1 + i % 5 AS rooms, ['Bern', 'Lyon', 'Oslo'][1 + i % 3] AS city,
+       3000.0 * (50 + i * 37 % 100) + 10000 * (1 + i % 5) + 20000 * (i % 3) + (i * 7919 % 2001 - 1000) AS price
+FROM range(10000) t(i);
+```
+
+## Fit, predict and judge
+
+`linear_regression(y, x)` is an aggregate: it takes the value to predict and a list of inputs, and gives a model. A model is an
+ordinary value that a table can keep. `ml_split` holds back some rows, to judge the model on rows it has not seen.
+
+```sql
+CREATE TABLE models AS
+SELECT 'price' AS name, linear_regression(price, [area, rooms]) AS model
+FROM houses WHERE ml_split(id, 0.8);
+
+SELECT round(rmse(price, p)) AS rmse, round(r2_score(price, p), 3) AS r2
+FROM (SELECT price, linear_predict(model, [area, rooms]) AS p
+      FROM houses, models WHERE name = 'price' AND NOT ml_split(id, 0.8));
+```
+
+```text
+rmse|r2
+16416.0|0.967
+```
+
+The model does not know the city yet. `one_hot` turns a category into a list with a 1 in its place, which joins the other inputs with
+`||`:
+
+```sql
+CREATE TABLE better AS
+SELECT linear_regression(price, [area, rooms] || one_hot(city, ['Bern', 'Lyon', 'Oslo'])) AS model
+FROM houses WHERE ml_split(id, 0.8);
+
+SELECT round(rmse(price, p)) AS rmse, round(r2_score(price, p), 3) AS r2
+FROM (SELECT price, linear_predict(model, [area, rooms] || one_hot(city, ['Bern', 'Lyon', 'Oslo'])) AS p
+      FROM houses, better WHERE NOT ml_split(id, 0.8));
+```
+
+```text
+rmse|r2
+575.0|1.0
+```
+
+With `GROUP BY` there is a model for each group:
+
+```sql
+SELECT city, round(m.weights[1]) AS per_area, round(m.r2, 3) AS r2
+FROM (SELECT city, linear_regression(price, [area, rooms]) AS m FROM houses GROUP BY city)
+ORDER BY city;
+```
+
+```text
+city|per_area|r2
+Bern|3000.0|1.0
+Lyon|3000.0|1.0
+Oslo|3000.0|1.0
+```
+
+## Models
+
+| Function | What it gives |
+|---|---|
+| `linear_regression(y, x)` | the model that fits best by least squares |
+| `ridge_regression(y, x, alpha)` | the same with `alpha` times the sum of the squared weights as a penalty, for inputs that say nearly the same |
+| `linear_predict(model, x)` | `intercept + weights · x` |
+
+A model is a `STRUCT` with these fields:
+
+| Field | Meaning |
+|---|---|
+| `intercept`, `weights` | the prediction for inputs of 0, and what one more of each input adds to it |
+| `n` | how many rows it was fitted on |
+| `rank` | how many inputs say something of their own; one that follows from those before it gets the weight 0 |
+| `r2` | how much of the variation of `y` it explains on those rows: 1 is all; `NULL` if `y` doesn't vary |
+
+- Rows with a `NULL` in `y` or in an input are left out. NaN and infinity are errors.
+- A model has 1000 inputs at most.
+- With one input, `regr_slope`, `regr_intercept` and `regr_r2` are much faster.
+- A fit gives the same digits on every run, with any number of threads and in any order of the rows.
+
+## Metrics
+
+The true value comes first and the prediction second. Rows with a `NULL` in either are left out, and a metric that would divide by
+zero is `NULL`.
+
+| Function | What it gives |
+|---|---|
+| `mse(y, p)`, `rmse(y, p)` | the average squared error, and its square root |
+| `mae(y, p)` | the average error without its sign |
+| `r2_score(y, p)` | the share of the variation of `y` that the prediction explains |
+| `accuracy(label, p)` | the share of the rows predicted right |
+| `precision_score(label, p)` | of the rows predicted `TRUE`, the share that is |
+| `recall_score(label, p)` | of the rows that are `TRUE`, the share predicted so |
+| `f1_score(label, p)` | the harmonic mean of these two |
+| `log_loss(label, probability)` | the average of `-ln` of the probability given to what is true, which is kept 1e-15 away from 0 and 1 |
+| `roc_auc(label, score)` | how likely a `TRUE` row has a higher score than a `FALSE` one |
+
+Labels are `BOOLEAN`, or numbers of any type where 0 is `FALSE`.
+
+```sql
+CREATE TABLE answers(spam BOOLEAN, score DOUBLE);
+INSERT INTO answers VALUES (true, 0.9), (true, 0.6), (true, 0.3), (false, 0.4), (false, 0.2), (false, 0.1);
+
+SELECT round(accuracy(spam, score > 0.5), 3) AS accuracy, precision_score(spam, score > 0.5) AS precision,
+       round(recall_score(spam, score > 0.5), 3) AS recall, round(roc_auc(spam, score), 3) AS roc_auc
+FROM answers;
+```
+
+```text
+accuracy|precision|recall|roc_auc
+0.833|1.0|0.667|0.889
+```
+
+A confusion matrix is a count of each pair:
+
+```sql
+SELECT spam, score > 0.5 AS predicted, count(*) AS rows FROM answers GROUP BY ALL ORDER BY ALL;
+```
+
+```text
+spam|predicted|rows
+false|false|3
+true|false|1
+true|true|2
+```
+
+- Of these functions only `r2_score` and `roc_auc` take `FILTER`. For the others, give `CASE WHEN condition THEN y END` as the first
+  argument.
+- All but `f1_score` work with `OVER`.
+- `roc_auc` keeps all scores in memory.
+
+## Preparation
+
+| Function | What it gives |
+|---|---|
+| `ml_split(key, fraction, seed := 0)` | `TRUE` for about `fraction` (0 to 1) of the keys |
+| `one_hot(value, categories)` | a list of 0 and 1 with a place for each category; all 0 for a value that isn't one, `NULL` for `NULL` |
+| `fit_scaler(x)` | an aggregate: a `STRUCT` with the `mean` and the `std` (standard deviation) of each input |
+| `scale(scaler, x)` | `(x - mean) / std` of each input, and 0 where `std` is 0 |
+
+`ml_split` goes by the key, so a row stays on its side when the query runs again or the table grows. To keep all rows of a customer
+together, give the customer as the key. Another `seed` gives another split.
+
+Whole numbers from 0 up are on the same side whatever integer type they have. A negative one can change sides with its type, and so can a
+number kept as `DOUBLE` or text. Where a key may have another type, as in an export of the table, give it the same one in both places:
+`ml_split(id::BIGINT, 0.8)`.
+
+Linear regression doesn't need scaled inputs. For ridge regression, scaling makes the penalty the same for all of them:
+
+```sql
+CREATE TABLE scalers AS SELECT fit_scaler([area, rooms]) AS scaler FROM houses;
+
+SELECT list_transform(ridge_regression(price, scale(scaler, [area, rooms]), 1.0).weights, lambda w: round(w)) AS weights
+FROM houses, scalers;
+```
+
+```text
+weights
+[86592.0, 14140.0]
+```

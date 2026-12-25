@@ -153,8 +153,19 @@ fn replace(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 fn reverse(args: &DataChunk, result: &mut Vector) -> Result<()> {
     strict_rows(args, result, |row| {
-        Ok(Value::varchar(text(&row[0]).graphemes(true).rev().collect::<String>()))
+        let input = text(&row[0]);
+        // ASCII goes character by character: a carriage return and line feed would be one grapheme cluster.
+        Ok(Value::varchar(if input.is_ascii() {
+            input.chars().rev().collect::<String>()
+        } else {
+            input.graphemes(true).rev().collect::<String>()
+        }))
     })
+}
+
+/// Whether `c` is a space (Unicode's category Zs), which tabs and line breaks are not.
+fn is_space(c: char) -> bool {
+    c.is_whitespace() && !matches!(c, '\t'..='\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
 fn trim_with(row: &[Value], left: bool, right: bool) -> Value {
@@ -162,7 +173,7 @@ fn trim_with(row: &[Value], left: bool, right: bool) -> Value {
     let characters: Option<Vec<char>> = row.get(1).map(|v| text(v).chars().collect());
     let in_set = |c: char| match &characters {
         Some(set) => set.contains(&c),
-        None => c.is_whitespace(),
+        None => is_space(c),
     };
     let mut out = input.as_str();
     if left {

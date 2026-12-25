@@ -12,6 +12,7 @@
 
 pub use super::aggregates::{AggregateFunction, AggregateFunctionSet};
 use super::aggregates::{AggregateKind, AggregateState};
+use crate::catalog::MacroCatalogEntry;
 use crate::planner::expression::BoundExpr;
 use parking_lot::{Mutex, RwLock};
 use pintaildb_common::types::LogicalType;
@@ -662,6 +663,7 @@ pub struct UserFunctions {
     casts: RwLock<Vec<UserCast>>,
     copy: RwLock<HashMap<String, Arc<UserCopyFunction>>>,
     pragma: RwLock<HashMap<String, Arc<UserPragma>>>,
+    macros: RwLock<HashMap<String, Arc<MacroCatalogEntry>>>,
     /// by lower-case name: the name as registered, and the type (with that name as its alias)
     types: RwLock<HashMap<String, (String, LogicalType)>>,
 }
@@ -675,6 +677,7 @@ impl fmt::Debug for UserFunctions {
             .field("casts", &*self.casts.read())
             .field("copy", &self.copy.read().keys().collect::<Vec<_>>())
             .field("pragma", &self.pragma.read().keys().collect::<Vec<_>>())
+            .field("macros", &self.macros.read().keys().collect::<Vec<_>>())
             .field("types", &self.types.read().keys().collect::<Vec<_>>())
             .finish()
     }
@@ -783,6 +786,28 @@ impl UserFunctions {
         };
         table.insert(key, Arc::new(merged));
         Ok(())
+    }
+
+    /// Adds the scalar macro `name`, for functions that SQL can say: `definition` is what follows the name in `CREATE
+    /// MACRO`, such as `(a, b := 1) AS a + b`. Its body calls the functions of the system, whatever macros a user has of
+    /// their names. A macro or function of the user's that has the name `name` itself is found before it.
+    pub fn register_macro(&self, name: &str, definition: &str) -> Result<()> {
+        let key = name.to_ascii_lowercase();
+        let entry = crate::catalog::defaults::parse_macro(&key, &format!("CREATE MACRO \"{key}\"{definition}"))
+            .filter(|entry| !entry.table_macro)
+            .ok_or_else(|| Error::new(ErrorKind::Internal, format!("not a scalar macro: {name}{definition}")))?;
+        let mut macros = self.macros.write();
+        if macros.contains_key(&key) {
+            return Err(exists("Macro Function", name));
+        }
+        macros.insert(key, entry);
+        Ok(())
+    }
+
+    /// The macro `name` of [`Self::register_macro`], unless a function was registered with that name.
+    pub fn scalar_macro(&self, name: &str) -> Option<Arc<MacroCatalogEntry>> {
+        let entry = self.macros.read().get(&name.to_ascii_lowercase()).cloned()?;
+        (self.scalar(name).is_none() && self.aggregate(name).is_none()).then_some(entry)
     }
 
     pub fn scalar(&self, name: &str) -> Option<Arc<ScalarUdfSet>> {
