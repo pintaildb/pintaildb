@@ -123,13 +123,15 @@
 - `year`, `month`, `day` and the other date parts of a TIMESTAMP_NS in the last nanoseconds of a day gave those of the next
   day, and a text whose time zone offset ends in a colon was read as a timestamp ([#103](https://github.com/pintaildb/pintaildb/pull/103)).
 - `GROUP BY 1, x`, where `x` is the alias of the first column, gave wrong groups or an error, as did an alias that is a number
-  such as `"0"`. `GROUP BY GROUPING SETS ((), ())` without aggregates gives one row for each set (PR_LINK).
-- A query in parentheses with its own WITH clause uses its own tables, not those of the same name outside it (PR_LINK).
+  such as `"0"`. `GROUP BY GROUPING SETS ((), ())` without aggregates gives one row for each set
+  ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
+- A query in parentheses with its own WITH clause uses its own tables, not those of the same name outside it
+  ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
 - `~` after another operator binds to the value that follows it: `5 + ~ 2 & 12` is `(5 + (~2)) & 12`. Saved views keep the
-  meaning they were created with (PR_LINK).
+  meaning they were created with ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
 - `false IN (1 IN (SELECT 2))` compares with the inner result. `CASE nextval('s') WHEN 1 THEN ... WHEN 2 THEN ...` evaluates its
   operand once per row, not once per WHEN; with a subquery or a window function inside the CASE, and in a view after the
-  database is opened again, still once per WHEN (PR_LINK).
+  database is opened again, still once per WHEN ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
 
 ### Performance
 
