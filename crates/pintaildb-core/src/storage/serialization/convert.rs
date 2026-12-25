@@ -606,9 +606,11 @@ fn error_call(message: &str) -> Result<Expr> {
     crate::storage::writer::parse_expression(&format!("error('{}')", message.replace('\'', "''")))
 }
 
-/// `SELECT error(message)`
+/// `SELECT error(message) WHERE error(message) IS NULL`: the filter fails also where the column isn't read, as in
+/// `SELECT count(*)`, which would count one row.
 pub fn error_query(message: &str) -> Result<ast::SelectStatement> {
-    let sql = format!("SELECT {}", error_call(message)?);
+    let error = error_call(message)?;
+    let sql = format!("SELECT {error} WHERE {error} IS NULL");
     match pintaildb_parser::parse_ast(&sql)?.pop() {
         Some(ast::Statement::Select(select)) => Ok(select),
         _ => Err(corrupt("a SELECT is not one")),

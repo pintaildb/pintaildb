@@ -385,6 +385,61 @@ fn a_view_without_the_sides_of_its_set_operation_does_not_close_the_file() {
     }
 }
 
+/// A query that reads no column of such a view gives the error too, not an answer as if the view had one row.
+#[test]
+fn a_view_that_lost_its_set_operation_fails_whatever_is_read_of_it() {
+    let queries = [
+        "SELECT count(*) FROM #",
+        "SELECT 1 FROM #",
+        "SELECT 1 FROM # LIMIT 1",
+        "FROM # LIMIT 1",
+        "SELECT 1 FROM # LIMIT 1 OFFSET 1",
+        "SELECT exists(FROM #)",
+        "SELECT NOT exists(FROM #)",
+        "SELECT count(*) FROM t, #",
+        "SELECT count(*) FROM t LEFT JOIN # ON true",
+        "SELECT count(*) FROM # LEFT JOIN t ON true",
+        "SELECT count(*) FROM t FULL JOIN # ON true",
+        "SELECT t.a FROM t LEFT JOIN # ON true",
+        "SELECT a FROM t SEMI JOIN # ON true",
+        "SELECT a FROM t ANTI JOIN # ON true",
+        "SELECT a FROM t WHERE exists(FROM #)",
+        "SELECT a, (SELECT count(*) FROM #) FROM t",
+        "SELECT 1 FROM # UNION ALL SELECT 2",
+        "SELECT count(*) FROM (SELECT DISTINCT 1 FROM #)",
+        "SELECT row_number() OVER () FROM #",
+        "WITH q AS MATERIALIZED (FROM #) SELECT count(*) FROM q",
+        "CREATE TEMP TABLE made AS SELECT 1 AS i FROM #",
+    ];
+    for name in LOST {
+        let file = lost_sides(name, &format!("reads_{name}"));
+        // as the file is read, then as its log and the checkpoint at the end have it
+        for time in 0..3 {
+            let mut c = open(&file);
+            if time == 0 {
+                ask(&mut c, "CREATE VIEW ones AS SELECT 1 AS one FROM lost");
+            }
+            for optimizer in ["PRAGMA enable_optimizer", "PRAGMA disable_optimizer"] {
+                ask(&mut c, optimizer);
+                for (read, lost) in [
+                    ("lost", "view \"lost\""),
+                    ("lost_names", "view \"lost_names\""),
+                    ("reader", "view \"lost\""),
+                    ("ones", "view \"lost\""),
+                    ("lost_table_macro(1)", "macro \"lost_table_macro\""),
+                ] {
+                    for query in queries {
+                        says_it_is_lost(&mut c, &query.replace('#', read), lost);
+                    }
+                }
+                assert_eq!(ask(&mut c, "FROM lost LIMIT 0"), "");
+                ask(&mut c, "DESCRIBE lost");
+            }
+            ask(&mut c, "INSERT INTO t VALUES (3); CHECKPOINT");
+        }
+    }
+}
+
 /// One such view doesn't keep the others out of a list, nor the database from being copied.
 #[test]
 fn lists_have_the_views_that_lost_their_set_operation() {
