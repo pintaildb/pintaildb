@@ -23,6 +23,15 @@
   **Until you can update:** write the column with its table, here `month(refunds.d)`. A lambda parameter with the name of the
   column has the same fault; give it another name.
 
+- **Known fault: a subquery that aggregates a field of the outer query can give wrong numbers, in all versions up to this one,**
+  without an error. `SELECT (SELECT sum(m.a)) FROM t`, where `m` is a STRUCT, UNION or MAP column of `t`, gives one row for each row
+  of `t` instead of one row with the sum. `(SELECT count(*) FILTER (WHERE x > 2)) FROM t` has the same fault with ordinary columns,
+  if only the FILTER or ORDER BY of the aggregate names a column of the outer query.
+
+  Write the field as `m['a']`, and the condition as `count(CASE WHEN x > 2 THEN 1 END)`; both give the right result. A field in
+  such a condition needs the brackets too. The fix comes with 0.3.0, as it makes queries errors that run today, among them `SELECT
+  x, (SELECT sum(m.a)) FROM t`: with the aggregate in the outer query, `x` has to be in `GROUP BY`. DuckDB gives the same errors.
+
 ### Fixes
 
 - In a correlated subquery of a query with `GROUP BY`, an expression over a column of the subquery's own is no longer taken for
