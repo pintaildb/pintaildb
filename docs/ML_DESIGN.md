@@ -1,6 +1,6 @@
 # Machine learning in SQL: design draft
 
-Status, 2026-12-25: agreed. Steps 1 and 2 of §8 are written, not merged; the rest is not built. It covers the first set of functions: metrics, data preparation,
+Status, 2026-12-25: agreed. The steps of §8 are written, not merged. It covers the first set of functions: metrics, data preparation,
 and linear and ridge regression with prediction. §10 says what comes after.
 
 ## 1. Goal
@@ -90,23 +90,23 @@ The label or true value comes first, the prediction second. Rows with a NULL in 
 | Function | As a macro over |
 |---|---|
 | `mse`, `rmse`, `mae` | `avg` |
-| `r2_score` | `avg`, `var_pop` |
 | `accuracy` | `avg` |
-| `precision_score`, `recall_score`, `f1_score` | `count(*) FILTER`; labels are BOOLEAN |
+| `precision_score`, `recall_score` | `avg` of the rows predicted TRUE, and of those that are; labels are BOOLEAN, or numbers with 0 as FALSE |
+| `f1_score` | `count_if` |
 | `log_loss` | `avg` of logarithms, probabilities kept within 1e-15 of 0 and 1 |
-| `roc_auc` | an aggregate of its own |
+| `r2_score`, `roc_auc` | aggregates of their own |
 
 As macros they get what the built-in aggregates have (threads, spilling, exact sums) for no new kernels. They work with
 `GROUP BY`. A metric that divides by zero gives NULL. The limits of macros (§2) remain:
 
 - Instead of `rmse(y, p) FILTER (c)`, write `rmse(CASE WHEN c THEN y END, p)`, as rows with a NULL are left out.
-- `OVER` works for those with one aggregate (`mse`, `rmse`, `mae`, `accuracy`, `log_loss`), not for the others.
+- `OVER` works for those with one aggregate, which are all but `f1_score`.
 
 If users miss these, a metric can become a real aggregate later under the same name.
 
-`roc_auc(label, score)` has to sort all scores. Its state keeps a score and a label per row, and the result is counted in
-integers with ties as half, so the order of the rows doesn't matter. The manual also gives the form with `rank()`, which
-spills to disk, for data that doesn't fit.
+`r2_score` takes the exact sums of the fit (§4), so it does not depend on the order of the rows. `roc_auc(label, score)` has to
+sort all scores. Its state keeps those of each label, and the result is counted in whole numbers with ties as half, so the order
+of the rows doesn't matter there either.
 
 A confusion matrix is `SELECT label, prediction, count(*) ... GROUP BY ALL`, so it gets a line in the manual, not a function.
 
@@ -114,14 +114,14 @@ A confusion matrix is `SELECT label, prediction, count(*) ... GROUP BY ALL`, so 
 
 | Function | Kind | What it does |
 |---|---|---|
-| `ml_split(key, fraction, seed := 0)` | macro | TRUE for about `fraction` of the keys, always the same ones: `hash(key, seed) / 2^64 < fraction` |
+| `ml_split(key, fraction, seed := 0)` | macro | TRUE for about `fraction` of the keys, always the same ones: `hash(hash(key, seed)) / 2^64 < fraction` |
 | `one_hot(value, categories)` | macro | a list of 0 and 1, a place per category; all 0 for others, NULL for NULL |
 | `fit_scaler(x)` | aggregate | `STRUCT(mean DOUBLE[], std DOUBLE[])` |
 | `scale(scaler, x)` | scalar | `(x - mean) / std` for each element; 0 where `std` is 0 |
 
 The split goes by a key, not by `random()`, so that a row stays on its side when the query runs again or the table grows, and
 all rows of one customer can stay together. It lasts as long as `hash` gives the same values; if `hash` ever changes, that is a
-breaking change for the changelog. Binning exists already (`equi_width_bins`).
+breaking change for the changelog, and a test fails. A fraction that isn't between 0 and 1 is an error. Binning exists already (`equi_width_bins`).
 
 ## 4. How the fit works
 
@@ -211,20 +211,23 @@ fn state_bytes(&self, state: &UdfState) -> usize { 0 }
 
 Step 1 showed that this is enough for many groups with large states: writing the states themselves to disk is not needed.
 
-`UserFunctions` gets `register_macro`, so that the macros live in the crate and are absent when the feature is off.
+`UserFunctions` gets `register_macro`, so that the macros live in the crate and are absent when the feature is off. A macro or
+function of the user's with the same name is found first.
 
 ## 6. The crate
 
 `crates/pintaildb-ml`, built like `pintaildb-fts`: `register(&UserFunctions)`, called by `pintaildb-main` behind the feature `ml`.
 
 ```
-src/lib.rs         registration and macros
+src/lib.rs         registration
+src/macros.rs      the functions that are macros
+src/rows.rs        reading lists of inputs
 src/moments.rs     the sums of products
 src/wide.rs        exact arithmetic on the sums
 src/solve.rs       centring, scaling, Cholesky
 src/linear.rs      linear_regression, ridge_regression, linear_predict
 src/scaler.rs      fit_scaler, scale
-src/roc_auc.rs
+src/metrics.rs     r2_score, roc_auc
 ```
 
 It depends on `pintaildb-common` and `pintaildb-core`; `ExactSum` has to be public from the core. `moments.rs` is also what naive
@@ -261,8 +264,10 @@ Each is a pull request that is useful alone.
    format, and gives a model per group. `CREATE MODEL` can come later on top, when models are too large for a STRUCT.
 2. **Is `ml` on by default?** Proposed: yes, as `fts` is, since it adds little code and no dependency.
 3. **A new crate on crates.io, `pintaildb-ml`.** It has to be published before `pintaildb-main`, and needs a yes before the release.
-4. **Two sums for each product.** Proposed: yes, for the timestamp case, unless step 2 shows that it costs too much. The other choice is
-   one sum and an error for such columns.
+4. **Two sums for each product.** Yes, for the timestamp case. They make adding a row about three times as slow (154 ns against 48
+   for 10 inputs, x86_64). Two ways around it did not pay off. One sum after taking away each state's first row gives other digits
+   for each split of the rows, and is worse for nearly dependent inputs. FMA through a copy of the loops for x86-64-v3 made
+   whole queries only 2 to 5% faster.
 
 ## 10. After this
 

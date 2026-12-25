@@ -324,7 +324,16 @@ impl Binder<'_> {
     /// The user's macro this name refers to, of the kind wanted if there are both. Macros come
     /// before the built-in functions on the search path, and a qualification that does not name
     /// a schema of theirs means a built-in.
+    /// After those of the catalogs comes one that a crate registered, which has no schema.
     pub(super) fn find_macro(&self, name: &QualifiedName, table_macro: bool) -> Result<Option<Arc<MacroCatalogEntry>>> {
+        let found = self.find_catalog_macro(name, table_macro)?;
+        if found.is_none() && !table_macro && name.qualification.iter().all(String::is_empty) {
+            return Ok(self.registered_macro(&name.name));
+        }
+        Ok(found)
+    }
+
+    fn find_catalog_macro(&self, name: &QualifiedName, table_macro: bool) -> Result<Option<Arc<MacroCatalogEntry>>> {
         // `db.schema.f`: a macro of another attached database
         if let Some((catalog, schema)) = self.other_database_of(name) {
             let found = match catalog.get_macro_in(schema.as_deref(), None, &name.name, table_macro)? {

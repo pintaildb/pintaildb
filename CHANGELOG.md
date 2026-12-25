@@ -55,6 +55,9 @@
 - **Linear models in SQL:** `linear_regression(y, [a, b])` and `ridge_regression(y, [a, b], alpha)` fit a model, one for each group
   with `GROUP BY`, and `linear_predict(model, [a, b])` uses it. A model is a value that a table can keep, and is the same on every
   run
+- **Metrics and data preparation in SQL:** `mse`, `rmse`, `mae`, `r2_score`, `accuracy`, `precision_score`, `recall_score`, `f1_score`,
+  `log_loss` and `roc_auc` judge predictions; `ml_split`, `one_hot`, `fit_scaler` and `scale` prepare the inputs. Macros of your own
+  with these names are still used first
 - **Aggregates written in Rust** (`pintaildb::udf`) can run on all threads and count towards `memory_limit`: implement
   `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before.
 
