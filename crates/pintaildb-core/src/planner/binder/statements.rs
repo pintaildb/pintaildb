@@ -2104,8 +2104,13 @@ impl Binder<'_> {
                 self.qualify_column_names(&mut column);
                 // (a USING column of a FULL join is an expression, which has no name to put before the field's)
                 if let ExprKind::ColumnRef(mut qualified) = column.kind {
-                    qualified.extend(names.drain(start..));
-                    *names = qualified;
+                    let fields = qualified.len();
+                    qualified.extend_from_slice(&names[start..]);
+                    // with a schema, table, column and field of one name, `t.t.t.t` would become `t.t.t`, the column:
+                    // a name that would mean something else stays as it is written
+                    if self.bind_context.struct_field_start(&qualified) == Some(fields) {
+                        *names = qualified;
+                    }
                 }
                 return;
             }

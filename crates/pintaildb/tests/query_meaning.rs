@@ -475,6 +475,44 @@ fn fields_of_grouped_values_of_other_kinds() {
 }
 
 #[test]
+fn a_schema_table_column_and_fields_of_one_name() {
+    each_way(|conn| {
+        run(conn, "CREATE SCHEMA t");
+        run(conn, "CREATE TABLE t.t(t STRUCT(t STRUCT(t INTEGER)), x INTEGER)");
+        run(
+            conn,
+            "INSERT INTO t.t VALUES ({'t': {'t': 42}}, 1), ({'t': {'t': 42}}, 2)",
+        );
+        // a name is read with as many of its parts as schema and table as there can be
+        let column = "[{'r': {'t': {'t': 42}}}]";
+        let field = "[{'r': {'t': 42}}]";
+        let nested = "[{'r': 42}]";
+        for (name, expected) in [
+            ("t", column),
+            ("t.t", column),
+            ("t.t.t", column),
+            ("t.t.t.t", field),
+            ("t.t.t.t.t", nested),
+        ] {
+            for sql in [
+                format!("SELECT {name} AS r FROM t.t LIMIT 1"),
+                format!("SELECT DISTINCT {name} AS r FROM t.t ORDER BY {name}"),
+                format!("SELECT {name} AS r FROM t.t GROUP BY {name}"),
+                format!("SELECT {name} AS r FROM t.t GROUP BY t"),
+                format!("SELECT {name} AS r FROM t.t GROUP BY t.t.t"),
+            ] {
+                assert_eq!(rows(conn, &sql), expected, "{sql}");
+            }
+        }
+        let sql = "SELECT t.t.t.t.t AS r FROM t.t GROUP BY t.t.t.t";
+        assert_eq!(rows(conn, sql), nested);
+        let sql = "SELECT sum(x) AS r FROM t.t GROUP BY t HAVING t.t.t.t.t = 42";
+        assert_eq!(rows(conn, sql), "[{'r': 3}]");
+        assert!(conn.query("SELECT t.t.t FROM t.t GROUP BY t.t.t.t").is_err());
+    });
+}
+
+#[test]
 fn fields_of_a_struct_that_is_no_group() {
     each_way(|conn| {
         table_with_struct(conn);

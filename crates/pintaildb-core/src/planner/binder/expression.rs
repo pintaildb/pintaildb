@@ -1974,9 +1974,15 @@ impl Binder<'_> {
                 let start = self.struct_field_start(names).expect("checked by the guard");
                 // `BaseSelectBinder::TryBindGroup` of each struct_extract, the outermost first: `m.b.c` is a field of
                 // the group `m.b`, or else of the group `m`
-                let group = (start..names.len())
-                    .rev()
-                    .find_map(|end| Some((self.try_bind_group(&Expr::column(names[..end].to_vec()))?, end)));
+                let group = (start..names.len()).rev().find_map(|end| {
+                    // (without its last fields a name can mean something else, see `qualify_column_names`)
+                    if end > start && self.struct_field_start(&names[..end]) != Some(start) {
+                        return None;
+                    }
+                    let mut column = Expr::column(names[..end].to_vec());
+                    self.qualify_column_names(&mut column);
+                    Some((self.try_bind_group(&column)?, end))
+                });
                 let (mut bound, start) = match group {
                     Some(group) => group,
                     None => (self.bind_expression(&Expr::column(names[..start].to_vec()))?, start),
