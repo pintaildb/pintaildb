@@ -106,7 +106,8 @@ FROM fruit_model;
 ```
 
 ```text
-FRUIT
+kind|lemon
+lemon|0.768
 ```
 
 | Function | What it gives |
