@@ -697,17 +697,20 @@ impl ColumnReader {
                 }
                 vector
             }
-            Data::Array { .. } => {
-                let kept = keep.map_or(count, <[u32]>::len);
-                let mut vector = Vector::new(self.ty.clone(), kept.max(1));
+            Data::Array { size, .. } => {
+                // `ArrayColumnData::Select`: the runs of rows beside each other are read one by one, and the elements
+                // between them skipped, if they are few for the size of the arrays; else all rows are read
+                let few = (*size / 2).max(1) * count.div_ceil(STANDARD_VECTOR_SIZE);
+                let runs = |keep: &[u32]| keep.chunk_by(|row, next| row + 1 == *next).take(few + 1).count();
+                let by_runs = keep.filter(|keep| runs(keep) <= few);
+                let filled = by_runs.map_or(count, <[u32]>::len);
+                let mut vector = Vector::new(self.ty.clone(), filled.max(1));
                 let (column, validity) = (&self.column, self.validity.as_deref());
                 let mut fill = |rows: Range<usize>, at: usize| {
                     self.data
                         .fill(&self.buffer, column, validity, rows.start, rows.len(), &mut vector, at)
                 };
-                match keep {
-                    // `ArrayColumnData::Select`: each run of rows beside each other at once, and the elements between
-                    // them skipped
+                match by_runs {
                     Some(keep) => {
                         let mut at = 0;
                         for run in keep.chunk_by(|row, next| row + 1 == *next) {
@@ -716,7 +719,17 @@ impl ColumnReader {
                             at += run.len();
                         }
                     }
-                    None => fill(first..first + count, 0)?,
+                    None => {
+                        fill(first..first + count, 0)?;
+                        if let Some(keep) = kept_rows {
+                            let kept = keep.len();
+                            vector.slice(&SelectionVector::from_vec(keep), kept);
+                            // of few rows kept a vector of their own, as of numbers below
+                            if kept * 2 < count {
+                                vector.flatten(kept);
+                            }
+                        }
+                    }
                 }
                 self.next += count;
                 return Ok(vector);

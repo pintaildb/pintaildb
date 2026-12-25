@@ -13,9 +13,10 @@ fn one(connection: &mut Connection, sql: &str) -> String {
 }
 
 /// Which rows are read: few, runs that cross vectors and the row group, most, all and none.
-const FILTERS: [&str; 10] = [
+const FILTERS: [&str; 11] = [
     "true",
     "i % 1000 = 0",
+    "i % 10 = 0",
     "i % 2 = 0",
     "i % 100 < 97",
     "i % 2048 IN (0, 1, 2046, 2047)",
