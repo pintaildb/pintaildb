@@ -267,8 +267,8 @@ fn labels_and_small_trees() {
     assert_eq!(one(&mut con, sql), "0.1");
     // -0.0 is 0.0, and the ends of what a DOUBLE holds
     let sql = "SELECT decision_tree_predict(m, [-1.7e308]), decision_tree_predict(m, [1.7e308]) FROM (SELECT \
-               decision_tree_regression(v / 2, [v]) AS m FROM (VALUES (-1.7e308), (1.7e308), (0.0), (-0.0)) t(v))";
-    assert_eq!(row(&mut con, sql), ["-8.5e+307", "8.5e+307"]);
+               decision_tree_regression(sign(v), [v]) AS m FROM (VALUES (-1.7e308), (1.7e308), (0.0), (-0.0)) t(v))";
+    assert_eq!(row(&mut con, sql), ["-1.0", "1.0"]);
 }
 
 /// Whole numbers of up to 64 bits are labels as they are; other numbers need a cast, but not as the number to predict.
@@ -412,6 +412,10 @@ fn errors_say_what_is_wrong() {
             "input 2 is inf",
         ),
         ("SELECT decision_tree_regression('nan'::DOUBLE, [a]) FROM points", "NaN"),
+        (
+            "SELECT random_forest_regression(-1e300, [a]) FROM points",
+            "the numbers to predict are too large",
+        ),
         ("SELECT decision_tree(n, [a]) FROM points", "1000 classes at most"),
         (
             "SELECT decision_tree_predict(m, [a]) FROM points, models",

@@ -24,6 +24,8 @@ use crate::tree::{Settings, Target, Tree, grow};
 
 /// The most classes of a model: more is most likely an id given as the label.
 const MAX_CLASSES: usize = 1000;
+/// The largest number to predict, for sums of any number of rows and trees to be DOUBLEs too.
+const LARGEST: f64 = 1e280;
 
 /// The value of a setting.
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
@@ -391,6 +393,12 @@ impl AggregateUdf for Fit {
                     let y = double(&targets, row).unwrap_or_default();
                     if !y.is_finite() {
                         return Err(not_finite(self.name, None, y));
+                    }
+                    if y.abs() > LARGEST {
+                        return Err(invalid(format!(
+                            "{}: the numbers to predict are too large: divide them by a constant first",
+                            self.name
+                        )));
                     }
                     y + 0.0
                 }
