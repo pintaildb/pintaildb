@@ -9,7 +9,8 @@
 //! codec, and it changes nothing about the format. Segments of a size that fits share blocks, or
 //! small tables would take a block per column.
 
-use super::block_manager::{DEFAULT_BLOCK_ALLOC_SIZE, DatabaseHeader, INVALID_BLOCK};
+use super::ahead::AheadBlock;
+use super::block_manager::{CheckpointBlocks, DEFAULT_BLOCK_ALLOC_SIZE, DatabaseHeader, INVALID_BLOCK};
 use super::buffer_manager::BufferManager;
 use super::checkpoint::{self, StoredEntry};
 use super::compression::{
@@ -114,6 +115,8 @@ type PartialBlock = (u64, Arc<parking_lot::Mutex<Vec<u8>>>, usize);
 pub struct AppendBlocks {
     partial: std::collections::BTreeMap<(usize, u64), PartialBlock>,
     count: u64,
+    /// what holds the blocks that are still open, by their provisional ids
+    held: HashMap<u64, Arc<AheadBlock>>,
 }
 
 impl AppendBlocks {
@@ -122,6 +125,7 @@ impl AppendBlocks {
         let ids: Vec<u64> = self.partial.values().map(|(id, _, _)| *id).collect();
         buffer.drop_provisional(&ids);
         self.partial.clear();
+        self.held.clear();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1413,8 +1417,8 @@ struct Writer<'a> {
     catalog: &'a Catalog,
     name: String,
     block_size: usize,
-    free: BTreeSet<u64>,
-    next_block: u64,
+    /// of a checkpoint, which blocks it takes; without it, a writer of rows ahead of a commit
+    blocks: Option<CheckpointBlocks<'a>>,
     used: BTreeSet<u64>,
     /// `MetadataManager::blocks`: the metadata blocks, of the file and new ones
     meta: std::collections::BTreeMap<u64, MetaBlock>,
@@ -1446,8 +1450,10 @@ struct Writer<'a> {
     partial_count: u64,
     /// `PartialBlockType::APPEND_TO_TABLE`: rows written ahead of a commit, whose blocks get their ids as they are
     /// flushed (`PartialBlock::Flush`); until then a partial block has an id of its own, which this maps.
-    append: bool,
+    append: Option<std::sync::Arc<BufferManager>>,
     provisional: HashMap<u64, u64>,
+    /// What holds the blocks written ahead, by the ids that the segments in them have, until the row groups do.
+    ahead: HashMap<u64, Arc<AheadBlock>>,
     /// Of the table being written, the row groups an append wrote to blocks (`OptimisticDataWriter`).
     written: Vec<std::sync::Arc<WrittenGroup>>,
     /// Sub-blocks that were put aside for the free list (`GetFreeListBlocks`).
@@ -1902,12 +1908,7 @@ impl<'a> Writer<'a> {
             catalog,
             name,
             block_size: blocks.block_size(),
-            free: if options.keep_free_blocks {
-                BTreeSet::new()
-            } else {
-                blocks.free_list().into_iter().collect()
-            },
-            next_block: blocks.header().block_count,
+            blocks: None,
             used: BTreeSet::new(),
             meta: blocks
                 .metadata_blocks()
@@ -1937,8 +1938,9 @@ impl<'a> Writer<'a> {
             segments_in_block: HashMap::new(),
             partial: std::collections::BTreeMap::new(),
             partial_count: 0,
-            append: false,
+            append: None,
             provisional: HashMap::new(),
+            ahead: HashMap::new(),
             written: Vec::new(),
             reserved: VecDeque::new(),
             tables: MetaStream::default(),
@@ -1968,13 +1970,13 @@ impl<'a> Writer<'a> {
             deferred.failed = true;
             return 0;
         }
-        if self.append {
-            return self.buffer.block_manager().allocate_free_block();
+        if let Some(buffer) = &self.append {
+            let held = AheadBlock::open(buffer);
+            let block = held.place();
+            self.ahead.insert(block, held);
+            return block;
         }
-        let block = self.free.pop_first().unwrap_or_else(|| {
-            self.next_block += 1;
-            self.next_block - 1
-        });
+        let block = self.blocks.as_mut().expect("a checkpoint has begun").allocate();
         self.used.insert(block);
         block
     }
@@ -1997,15 +1999,15 @@ impl<'a> Writer<'a> {
 
     /// `PartialBlock::Flush`: ahead of a commit, this is when the block gets its id.
     fn flush_partial(&mut self, block: u64, data: &parking_lot::Mutex<Vec<u8>>) -> Result<()> {
-        let id = if self.append {
-            let id = self.allocate_block();
+        let id = if self.append.is_some() {
+            let id = self.ahead.get(&block).expect("held since it was opened").place();
             self.provisional.insert(block, id);
             id
         } else {
             block
         };
         self.buffer.write_block(id, &data.lock())?;
-        if self.append {
+        if self.append.is_some() {
             self.buffer.flushed_provisional(block, id);
         }
         Ok(())
@@ -2028,11 +2030,13 @@ impl<'a> Writer<'a> {
         };
         let (block, buffer, used) = match taken {
             Some(partial) => partial,
-            None if self.append => {
+            None if self.append.is_some() => {
                 let id = PROVISIONAL_BLOCK + NEXT_PROVISIONAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let buffer = Arc::new(parking_lot::Mutex::new(vec![0; self.block_size]));
                 // what is in it is read from memory until it is written
                 self.buffer.open_provisional(id, buffer.clone());
+                let held = AheadBlock::open(self.append.as_ref().expect("just looked"));
+                self.ahead.insert(id, held);
                 (id, buffer, 0)
             }
             None => (
@@ -2068,7 +2072,7 @@ impl<'a> Writer<'a> {
             .iter()
             .find(|(_, block)| block.available && block.free != 0)
             .map(|(id, _)| *id);
-        let peek = self.free.first().copied().unwrap_or(self.next_block);
+        let peek = self.blocks.as_ref().expect("a checkpoint has begun").peek();
         let block = match candidate {
             Some(block) if block <= peek => block,
             _ => {
@@ -3847,21 +3851,24 @@ impl<'a> Writer<'a> {
         // `GetFreeListBlocks`: the room for the free list is taken before it is known, as sub-blocks taken then
         // are no longer free, until what it would take is less
         let payload = metadata_block_size(self.block_size) - SUB_BLOCK_HEADER_SIZE;
-        let free_count = |writer: &Self| {
-            (0..writer.next_block)
+        let free_count = |writer: &Self, end: u64| {
+            (0..end)
                 .filter(|block| !writer.used.contains(block) && !writer.meta.contains_key(block))
                 .count()
         };
         let mut sub_blocks = Vec::new();
         let mut allocated = 0;
-        loop {
-            let total = 8 + 8 * free_count(&self) + 8 + 12 * multi_use.len() + 8 + 16 * self.meta.len();
+        // the header counts the blocks there are once there is room: those that others take from then on, ahead of a
+        // commit, come after them, as those of an append after a checkpoint do
+        let end = loop {
+            let end = self.blocks.as_ref().expect("a checkpoint has begun").count();
+            let total = 8 + 8 * free_count(&self, end) + 8 + 12 * multi_use.len() + 8 + 16 * self.meta.len();
             if total < allocated {
-                break;
+                break end;
             }
             sub_blocks.push(self.next_sub_block());
             allocated += payload;
-        }
+        };
         // `MarkBlocksAsModified`: what the last checkpoint took and this one doesn't keep is free; a metadata block
         // all free is a free block
         for (block, taken) in std::mem::take(&mut self.modified) {
@@ -3874,12 +3881,22 @@ impl<'a> Writer<'a> {
                 }
             }
         }
-        let free: Vec<u64> = (0..self.next_block)
+        // also those that others took ahead of a commit: nobody has them after a crash, unless a log names them
+        let free: Vec<u64> = (0..end)
             .filter(|block| !self.used.contains(block) && !self.meta.contains_key(block))
             .collect();
+        // `truncate` cuts those at the end off once the header is written, so the header doesn't count them: the copies of
+        // the next checkpoint go after what it counts (`write_over`). Until then the last header may need them
+        let mut counted = end;
+        let mut in_list = free.as_slice();
+        while let [before @ .., last] = in_list
+            && *last + 1 == counted
+        {
+            (counted, in_list) = (*last, before);
+        }
         let mut list = Vec::new();
-        list.extend_from_slice(&(free.len() as u64).to_le_bytes());
-        for block in &free {
+        list.extend_from_slice(&(in_list.len() as u64).to_le_bytes());
+        for block in in_list {
             list.extend_from_slice(&block.to_le_bytes());
         }
         list.extend_from_slice(&(multi_use.len() as u64).to_le_bytes());
@@ -3899,12 +3916,12 @@ impl<'a> Writer<'a> {
         // `MetadataManager::Flush`: the blocks written to, past their sub-blocks zeros. Those the file had already, with
         // sub-blocks that the last header needs until the next one is written, are written over (`write_over`)
         let blocks = self.buffer.block_manager();
-        let end = metadata_block_size(self.block_size) * METADATA_BLOCK_COUNT;
+        let data_end = metadata_block_size(self.block_size) * METADATA_BLOCK_COUNT;
         let in_file = blocks.metadata_blocks();
         let mut written_over: Vec<(u64, &[u8])> = Vec::new();
         for (block, state) in self.meta.iter_mut().filter(|(_, state)| state.dirty) {
             let data = state.data.as_mut().expect("written");
-            data[end..].fill(0);
+            data[data_end..].fill(0);
             if in_file.contains_key(block) {
                 written_over.push((*block, data));
             } else {
@@ -3912,7 +3929,7 @@ impl<'a> Writer<'a> {
             }
         }
         // past every block that this checkpoint, the last one or the log has
-        blocks.write_over(&written_over, self.next_block)?;
+        blocks.write_over(&written_over)?;
         const FLAG: &str = "because of PRAGMA checkpoint_abort flag";
         check_abort(
             &self.abort,
@@ -3929,14 +3946,17 @@ impl<'a> Writer<'a> {
             "before_header_non_fatal",
             &format!("Checkpoint aborted before header write (non-fatal) {FLAG}"),
         )?;
-        blocks.write_header(DatabaseHeader {
+        blocks.sync()?;
+        self.blocks.as_mut().expect("a checkpoint has begun").writes_header();
+        blocks.write_synced_header(DatabaseHeader {
             meta_block: root.block_pointer,
             free_list,
-            block_count: self.next_block,
+            block_count: counted,
             storage_compatibility: self.version.database_header_number(),
             ..blocks.header()
         })?;
         blocks.checkpointed(
+            end,
             free.into_iter().collect(),
             multi_use.into_iter().collect(),
             self.catalog.block_readers(),
@@ -3992,6 +4012,8 @@ pub struct WrittenGroup {
     buffer: std::sync::Arc<BufferManager>,
     /// the `DistinctStatistics` of each column, if it was counted as its rows were appended; empty if not
     distinct: Vec<Option<DistinctState>>,
+    /// its blocks, if they were written ahead of a commit: without a log that names them, they are free once it is gone
+    held: Vec<Arc<AheadBlock>>,
 }
 
 impl std::fmt::Debug for WrittenGroup {
@@ -4033,7 +4055,34 @@ impl WrittenGroup {
             types,
             buffer,
             distinct: Vec::new(),
+            held: Vec::new(),
         })
+    }
+
+    /// Before a log names its blocks: from now on only a checkpoint can free them.
+    pub fn logged(&self) {
+        self.held.iter().for_each(|held| held.logged());
+    }
+
+    /// For tests: the blocks of the file that it holds.
+    #[doc(hidden)]
+    pub fn blocks_ahead(&self) -> Vec<u64> {
+        self.held.iter().filter_map(|held| held.block()).collect()
+    }
+
+    /// The blocks its columns are in, by the ids that the segments have.
+    fn block_ids(&self) -> BTreeSet<u64> {
+        fn add(column: &ColumnOut, ids: &mut BTreeSet<u64>) {
+            for segment in &column.segments {
+                let blocks = std::iter::once(&segment.block_id).chain(&segment.overflow_blocks);
+                ids.extend(blocks.filter(|block| **block >= 0).map(|block| *block as u64));
+            }
+            let children = column.validity.as_deref().into_iter().chain(&column.children);
+            children.for_each(|child| add(child, ids));
+        }
+        let mut ids = BTreeSet::new();
+        self.columns.iter().for_each(|column| add(column, &mut ids));
+        ids
     }
 
     /// A row group a log of C++ says is in blocks (`ROW_GROUP_DATA`); `None` where its columns are of a kind the
@@ -4346,7 +4395,6 @@ impl EncodingJob {
             }
         }
         let mut writer = Writer::new(buffer, catalog, String::new(), options);
-        writer.append = true;
         while let Some(&index) = self.order.get(self.next.fetch_add(1, Ordering::Relaxed)) {
             let _finished = Finished(&self.finished);
             let task = self.tasks[index];
@@ -4512,8 +4560,9 @@ pub fn place_ahead(
     final_flush: bool,
 ) -> Result<Vec<WrittenGroup>> {
     let mut writer = Writer::new(buffer, catalog, String::new(), options);
-    writer.append = true;
+    writer.append = Some(buffer.clone());
     writer.partial = std::mem::take(&mut blocks.partial);
+    writer.ahead = std::mem::take(&mut blocks.held);
     writer.partial_count = blocks.count;
     let types = table.types();
     let first = encoded.first;
@@ -4543,11 +4592,20 @@ pub fn place_ahead(
     blocks.partial = std::mem::take(&mut writer.partial);
     blocks.count = writer.partial_count;
     let version = writer.version;
+    let ahead = std::mem::take(&mut writer.ahead);
+    for (block, _, _) in blocks.partial.values() {
+        let held = ahead.get(block).expect("held since it was opened");
+        blocks.held.insert(*block, held.clone());
+    }
     groups
         .into_iter()
         .map(|(row_start, rows, columns, distinct)| {
             let mut group = WrittenGroup::new(row_start, rows, columns, types.clone(), version, buffer.clone())?;
             group.distinct = distinct;
+            group.held = (group.block_ids().iter())
+                .map(|block| ahead.get(block).cloned())
+                .collect::<Option<_>>()
+                .ok_or_else(|| internal("a row group written ahead of a commit is in a block of nobody"))?;
             Ok(group)
         })
         .collect()
@@ -4599,6 +4657,7 @@ pub fn write_row_group_data(s: &mut BinarySerializer, types: &[LogicalType], gro
     s.write_object(101, "row_group_data", |s| {
         s.write_list(100, "row_groups", groups.len(), |s, at| {
             let group = &groups[at];
+            group.logged();
             s.write_object_value(|s| {
                 s.write_property(100, "types", &types.to_vec());
                 s.write_list(101, "columns", group.columns.len(), |s, column| {
@@ -4636,6 +4695,7 @@ pub fn write_checkpoint(
     mark: &mut dyn FnMut(MetaBlockPointer) -> Result<()>,
 ) -> Result<()> {
     let mut writer = Writer::new(buffer, catalog, name.to_string(), options);
+    writer.blocks = Some(buffer.block_manager().begin_checkpoint(!options.keep_free_blocks));
     writer.load_metadata_blocks()?;
     // `RewriteMainHeader`: a file of v0.10.2 that goes to v1.2.0 or newer says so in its main header
     if writer.version >= StorageVersion::V1_2_0 && buffer.block_manager().main_header().version_number == 64 {
