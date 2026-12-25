@@ -245,8 +245,10 @@ ones can be left out.
 - A single tree with a large `max_depth` learns its rows by heart. Judge it on rows it has not seen, as above.
 - An input with more than 256 different values is put into 256 ranges, and a tree only asks for the ends of these.
 - A forest is large: 100 trees on many rows can take many megabytes. Fewer trees or a smaller `max_depth` make it smaller and faster.
-- Rows with a `NULL` in the label or in an input are left out. NaN and infinity are errors. A model has 1000 inputs and 1000 classes at
-  most.
+- Labels of another type, such as `DOUBLE`, `DECIMAL`, `DATE` or a sum of whole numbers (`HUGEINT`), need a cast:
+  `decision_tree(label::BIGINT, x)`, or `label::VARCHAR`. The number of a `_regression` can be of any numeric type.
+- A fit leaves out rows with a `NULL` in the label or in an input, and a prediction gives `NULL` where an input is `NULL`. NaN and
+  infinity are errors in both. A model has 1000 inputs and 1000 classes at most.
 - The rows are read several times. Those that don't fit into half of `memory_limit` wait in the temporary directory, which takes longer.
   Choosing the ranges takes up to 25 MB, or up to 100 MB with 1000 inputs. This counts towards `memory_limit`, and without room for it the
   query ends with an out-of-memory error.

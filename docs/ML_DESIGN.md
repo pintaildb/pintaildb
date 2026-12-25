@@ -2,7 +2,7 @@
 
 Status, 2026-12-25: agreed. Each step of §8 is a pull request of its own. This covers the first functions: metrics, data preparation, linear
 and ridge regression with prediction, naive Bayes, principal components, logistic
-regression, and k-means. §10 says what comes after.
+regression, k-means, decision trees, and random forests. §10 says what comes after.
 
 ## 1. Goal
 

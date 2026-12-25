@@ -271,6 +271,34 @@ fn labels_and_small_trees() {
     assert_eq!(row(&mut con, sql), ["-8.5e+307", "8.5e+307"]);
 }
 
+/// Whole numbers of up to 64 bits are labels as they are; other numbers need a cast, but not as the number to predict.
+#[test]
+fn labels_that_need_a_cast() {
+    let mut con = connect();
+    let expected = one(&mut con, "SELECT decision_tree(n % 3, [a, b], 3)::VARCHAR FROM points");
+    for ty in ["TINYINT", "SMALLINT", "INTEGER", "UTINYINT", "USMALLINT", "UINTEGER"] {
+        let sql = format!("SELECT decision_tree((n % 3)::{ty}, [a, b], 3)::VARCHAR FROM points");
+        assert_eq!(one(&mut con, &sql), expected, "{ty}");
+    }
+    let number = one(
+        &mut con,
+        "SELECT decision_tree_regression(n % 3, [a, b], 3)::VARCHAR FROM points",
+    );
+    for ty in ["HUGEINT", "UBIGINT", "FLOAT", "DOUBLE", "DECIMAL(4, 1)"] {
+        for name in ["decision_tree", "random_forest"] {
+            let error = error(
+                &mut con,
+                &format!("SELECT {name}((n % 3)::{ty}, [a, b], 3) FROM points"),
+            );
+            assert!(error.contains("explicit type casts"), "{name}, {ty}: {error}");
+        }
+        let sql = format!("SELECT decision_tree((n % 3)::{ty}::BIGINT, [a, b], 3)::VARCHAR FROM points");
+        assert_eq!(one(&mut con, &sql), expected, "{ty}");
+        let sql = format!("SELECT decision_tree_regression((n % 3)::{ty}, [a, b], 3)::VARCHAR FROM points");
+        assert_eq!(one(&mut con, &sql), number, "{ty}");
+    }
+}
+
 /// Of splits that are equally good, the first input and the lowest threshold win.
 #[test]
 fn ties() {
