@@ -216,6 +216,9 @@
 
 ### Performance
 
+- `median`, `quantile_cont` and `quantile_disc` of many numbers, dates and times find their values on all threads, and no
+  longer copy them all into one list first
+  ([#148](https://github.com/pintaildb/pintaildb/pull/148)).
 - `first`, `last`, `any_value`, `arg_min` and `arg_max` without GROUP BY use all threads, and so do sums and other aggregates in
   the same SELECT. The result stays that of one thread
   ([#131](https://github.com/pintaildb/pintaildb/pull/131)).
