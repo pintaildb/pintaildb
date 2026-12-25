@@ -730,7 +730,9 @@ impl TDigest {
         self.processed_weight += self.unprocessed_weight;
         self.unprocessed_weight = 0.0;
         let mut unprocessed = std::mem::take(&mut self.unprocessed);
-        if unprocessed.iter().all(|c| c.weight == 1.0) {
+        if unprocessed.is_sorted_by(|a, b| a.mean <= b.mean) {
+            self.compress_with(&unprocessed);
+        } else if unprocessed.iter().all(|c| c.weight == 1.0) {
             let mut values: Vec<f64> = unprocessed.iter().map(|c| c.mean).collect();
             sort_block(&mut values);
             self.compress_with(&values);
