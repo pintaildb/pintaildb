@@ -13,7 +13,7 @@ use crate::planner::expression::{BoundExpr, BoundExprKind};
 use pintaildb_common::string_util::{candidates_message, similarity_rating, top_n_strings};
 use pintaildb_common::types::{ListEntry, LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{DataChunk, Vector, VectorType};
+use pintaildb_common::vector::{DataChunk, SelectionVector, UnifiedFormat, Vector, VectorType, max_index};
 use pintaildb_common::{Error, ErrorKind, Result};
 use std::sync::Arc;
 
@@ -221,23 +221,115 @@ fn union_extract(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
-/// `list_extract`: 1-based, negative from the end, NULL out of range.
+/// `ExecuteListExtract`, for a LIST or an ARRAY: 1-based, negative from the end, NULL out of range. Finds where the
+/// element of each row is among the elements of all lists, and takes those.
 fn list_extract(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    let ty = result.logical_type().clone();
-    row_wise(args, result, |row| {
-        let (ValueData::List(items), Some(index)) = (row[0].data(), row[1].as_i128()) else {
-            return Ok(Value::null(ty.clone()));
-        };
-        let position = match index {
-            0 => None,
-            i if i > 0 => Some(i - 1),
-            i => Some(i + items.len() as i128),
-        };
-        let item = position
-            .and_then(|p| usize::try_from(p).ok())
-            .and_then(|p| items.get(p));
-        Ok(item.cloned().unwrap_or_else(|| Value::null(ty.clone())))
-    })
+    let count = args.len();
+    let [lists, indexes] = args.columns() else {
+        unreachable!("bound with a list and an index")
+    };
+    let rows = lists.to_unified(count);
+    let mut stored = lists;
+    while let Some((_, inner)) = stored.dictionary() {
+        stored = inner;
+    }
+    let (elements, found) = match lists.logical_type().array_size() {
+        Some(size) => {
+            let size = u64::from(size);
+            let entry = |at: usize| ListEntry::new(at as u64 * size, size);
+            (stored.array_child(), find_elements(&rows, entry, indexes, count))
+        }
+        None => {
+            let entries = rows.data::<ListEntry>();
+            (
+                stored.list_child(),
+                find_elements(&rows, |at| entries[at], indexes, count),
+            )
+        }
+    };
+    let Some((positions, missing)) = found else {
+        *result = Vector::constant_null(result.logical_type().clone());
+        return Ok(());
+    };
+    // copying a STRUCT or an ARRAY copies all it holds, of which the query may read one part (`a[1][2]`): such rows stay
+    // where they are, unless they would keep many more elements in memory
+    let nested = matches!(elements.physical_type(), PhysicalType::Struct | PhysicalType::Array);
+    let in_place = nested && missing.is_empty() && max_index(&positions) as usize / 16 < count;
+    let mut taken = elements.clone();
+    taken.slice(&SelectionVector::from_vec(positions), count);
+    if !in_place {
+        taken.flatten(count);
+    }
+    if nested {
+        missing.iter().for_each(|&row| taken.set_null(row, true));
+    } else if !missing.is_empty() {
+        let validity = taken.validity_mut();
+        missing.iter().for_each(|&row| validity.set_invalid(row));
+    }
+    *result = taken;
+    Ok(())
+}
+
+/// Where the element that `indexes` asks for is, for each row of lists whose entries `entry` gives, and the rows
+/// without one, which have the place of another row's. `None` if no row has one.
+fn find_elements(
+    lists: &UnifiedFormat,
+    entry: impl Fn(usize) -> ListEntry,
+    indexes: &Vector,
+    count: usize,
+) -> Option<(Vec<u32>, Vec<usize>)> {
+    let indexes = indexes.to_unified(count);
+    let values = indexes.data::<i64>();
+    let index_of = |row: usize| indexes.is_valid(row).then(|| values[indexes.sel.get(row)]);
+    if count > 0 && matches!(indexes.sel, SelectionVector::Zero) {
+        let index = index_of(0)?;
+        return find_elements_at(lists, entry, |_| Some(index), count);
+    }
+    find_elements_at(lists, entry, index_of, count)
+}
+
+/// [`find_elements`] by the index of each row, `None` for NULL.
+fn find_elements_at(
+    lists: &UnifiedFormat,
+    entry: impl Fn(usize) -> ListEntry,
+    index_of: impl Fn(usize) -> Option<i64>,
+    count: usize,
+) -> Option<(Vec<u32>, Vec<usize>)> {
+    let all_valid = lists.validity.all_valid();
+    let mut missing = Vec::new();
+    let mut first = None;
+    let mut positions: Vec<u32> = (0..count)
+        .map(|row| {
+            let at = lists.sel.get(row);
+            let position = index_of(row)
+                .filter(|_| all_valid || lists.validity.is_valid(at))
+                .and_then(|index| element_position(entry(at), index));
+            match position {
+                Some(position) => {
+                    first.get_or_insert(position as u32);
+                    position as u32
+                }
+                None => {
+                    missing.push(row);
+                    0
+                }
+            }
+        })
+        .collect();
+    let first = first?;
+    missing.iter().for_each(|&row| positions[row] = first);
+    Some((positions, missing))
+}
+
+/// `TryGetChildOffset`: where element `index` of a list is.
+#[inline]
+fn element_position(list: ListEntry, index: i64) -> Option<u64> {
+    let within = match index {
+        0 => return None,
+        1.. => Some(index as u64 - 1).filter(|&within| within < list.length),
+        _ => list.length.checked_sub(index.unsigned_abs()),
+    };
+    within.map(|within| list.offset + within)
 }
 
 /// `array_extract` on a VARCHAR: the character at a position.
@@ -851,7 +943,6 @@ pub fn bind_nested_function(name: &str, names: Vec<String>, children: Vec<BoundE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pintaildb_common::vector::SelectionVector;
 
     const ROWS: usize = 90;
 
@@ -972,5 +1063,170 @@ mod tests {
             let error = list_value(&args, &mut typed).unwrap_err().to_string();
             assert_eq!(error, list_value_by_row(&args, &mut by_row).unwrap_err().to_string());
         }
+    }
+
+    /// [`list_extract`] by the values of each row.
+    fn list_extract_by_row(args: &DataChunk, result: &mut Vector) -> Result<()> {
+        let ty = result.logical_type().clone();
+        row_wise(args, result, |row| {
+            let (ValueData::List(items), Some(index)) = (row[0].data(), row[1].as_i128()) else {
+                return Ok(Value::null(ty.clone()));
+            };
+            let position = match index {
+                0 => None,
+                i if i > 0 => Some(i - 1),
+                i => Some(i + items.len() as i128),
+            };
+            let item = position
+                .and_then(|p| usize::try_from(p).ok())
+                .and_then(|p| items.get(p));
+            Ok(item.cloned().unwrap_or_else(|| Value::null(ty.clone())))
+        })
+    }
+
+    fn assert_extracts_as_by_row(lists: &Vector, indexes: &Vector, count: usize, what: &str) {
+        let element = lists.logical_type().child_type().unwrap().clone();
+        let args = DataChunk::from_columns(vec![lists.clone(), indexes.clone()], count);
+        let mut typed = Vector::new(element.clone(), count.max(1));
+        list_extract(&args, &mut typed).unwrap();
+        let mut by_row = Vector::new(element.clone(), count.max(1));
+        list_extract_by_row(&args, &mut by_row).unwrap();
+        assert_eq!(typed.logical_type(), &element);
+        for flat in [false, true] {
+            if flat {
+                typed.flatten(count);
+            }
+            for row in 0..count {
+                let context = || format!("{what}, row {row} of {count}, flat: {flat}");
+                assert_eq!(typed.get_value(row), by_row.get_value(row), "{}", context());
+                assert_eq!(typed.is_valid(row), by_row.is_valid(row), "{}", context());
+            }
+        }
+    }
+
+    fn bigints(values: impl Iterator<Item = Option<i64>>) -> Vector {
+        let values: Vec<_> = values.collect();
+        let mut vector = Vector::new(LogicalType::BIGINT, values.len());
+        for (row, value) in values.iter().enumerate() {
+            let value = value.map_or(Value::null(LogicalType::BIGINT), Value::bigint);
+            vector.set_value(row, &value).unwrap();
+        }
+        vector
+    }
+
+    /// Elements of all kinds, from lists and arrays with NULL rows, NULL elements and empty lists, by indexes in range
+    /// and out of it, NULL, 0 and the ends of BIGINT; each argument flat, constant and a dictionary.
+    #[test]
+    fn extracted_elements_are_those_of_values() {
+        let pair = LogicalType::struct_type(vec![
+            ("a".to_string(), LogicalType::INTEGER),
+            ("b".to_string(), LogicalType::list(LogicalType::VARCHAR)),
+        ]);
+        let some = [
+            Some(1),
+            Some(-1),
+            Some(2),
+            None,
+            Some(-3),
+            Some(0),
+            Some(3),
+            Some(4),
+            Some(-4),
+        ];
+        let mut indexes: Vec<Vector> = [1, 2, 3, 4, -1, -3, -4, 0, i64::MAX, i64::MIN]
+            .iter()
+            .map(|&index| Vector::constant(&Value::bigint(index)))
+            .collect();
+        indexes.push(Vector::constant_null(LogicalType::BIGINT));
+        indexes.push(bigints((0..ROWS).map(|row| some[row % some.len()])));
+        // in range of every list that is not empty
+        indexes.push(bigints((0..ROWS).map(|row| Some(if row % 2 == 0 { 1 } else { -1 }))));
+        indexes.push(bigints((0..ROWS).map(|_| None)));
+        indexes.push(Vector::sequence(LogicalType::BIGINT, -4, 1).unwrap());
+        let mut dictionary = bigints(some.into_iter());
+        dictionary.slice(
+            &SelectionVector::from_vec((0..ROWS as u32).map(|row| row * 5 % some.len() as u32).collect()),
+            ROWS,
+        );
+        indexes.push(dictionary);
+        for element in [
+            LogicalType::BOOLEAN,
+            LogicalType::UTINYINT,
+            LogicalType::INTEGER,
+            LogicalType::BIGINT,
+            LogicalType::HUGEINT,
+            LogicalType::DOUBLE,
+            LogicalType::DATE,
+            LogicalType::VARCHAR,
+            LogicalType::BLOB,
+            LogicalType::list(LogicalType::VARCHAR),
+            LogicalType::array(LogicalType::VARCHAR, 2),
+            LogicalType::list(pair.clone()),
+            LogicalType::array(pair.clone(), 2),
+            LogicalType::map(LogicalType::INTEGER, LogicalType::VARCHAR),
+            pair,
+        ] {
+            for ty in [
+                LogicalType::list(element.clone()),
+                LogicalType::array(element.clone(), 3),
+                LogicalType::array(element.clone(), 1),
+            ] {
+                for (kind, lists) in columns(&ty).iter().enumerate() {
+                    for (at, index) in indexes.iter().enumerate() {
+                        for count in [0, 1, ROWS] {
+                            assert_extracts_as_by_row(lists, index, count, &format!("{ty} {kind}, index {at}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Without NULLs, and with elements that are themselves a dictionary or a constant; a few rows of many.
+    #[test]
+    fn elements_extracted_from_shared_vectors() {
+        let pair = LogicalType::struct_type(vec![("a".to_string(), LogicalType::VARCHAR)]);
+        for element in [LogicalType::INTEGER, LogicalType::VARCHAR, pair] {
+            let elements = columns(&element);
+            for (kind, elements) in elements.into_iter().enumerate() {
+                let rows = ROWS / 3;
+                let mut lists = Vector::new(LogicalType::list(element.clone()), rows);
+                *lists.list_child_mut() = elements.clone();
+                for (row, entry) in lists.data_mut::<ListEntry>().iter_mut().enumerate() {
+                    // out of order, and some overlap
+                    *entry = ListEntry::new((rows - 1 - row) as u64 * 2, 3);
+                }
+                let mut arrays = Vector::new(LogicalType::array(element.clone(), 3), rows);
+                *arrays.array_child_mut() = elements;
+                for lists in [lists, arrays] {
+                    let mut last = lists.clone();
+                    last.slice(&SelectionVector::from_vec(vec![rows as u32 - 1]), 1);
+                    for index in [1, 3, -2] {
+                        let index = Vector::constant(&Value::bigint(index));
+                        let what = format!("{} {kind}", lists.logical_type());
+                        assert_extracts_as_by_row(&lists, &index, rows, &what);
+                        assert_extracts_as_by_row(&last, &index, 1, &what);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A STRUCT stays in the vector of the elements, but not for a few rows of many; numbers are always taken out.
+    #[test]
+    fn few_rows_do_not_keep_many_elements() {
+        let pair = LogicalType::struct_type(vec![("a".to_string(), LogicalType::INTEGER)]);
+        let kind_of = |element: &LogicalType, rows: Vec<u32>| {
+            let mut arrays = Vector::new(LogicalType::array(element.clone(), 3), 1000);
+            let count = rows.len();
+            arrays.slice(&SelectionVector::from_vec(rows), count);
+            let args = DataChunk::from_columns(vec![arrays, Vector::constant(&Value::bigint(1))], count);
+            let mut result = Vector::new(element.clone(), count);
+            list_extract(&args, &mut result).unwrap();
+            result.vector_type()
+        };
+        assert_eq!(kind_of(&pair, (0..1000).collect()), VectorType::Dictionary);
+        assert_eq!(kind_of(&pair, vec![998, 999]), VectorType::Flat);
+        assert_eq!(kind_of(&LogicalType::INTEGER, (0..1000).collect()), VectorType::Flat);
     }
 }
