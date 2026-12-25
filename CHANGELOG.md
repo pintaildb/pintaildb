@@ -211,11 +211,16 @@
 - A database file also opens when a macro or type that a table uses is gone, for example a temporary one: only statements that
   need it fail, and say what is missing. With an index over such a macro the file can only be read
   ([#115](https://github.com/pintaildb/pintaildb/pull/115)).
+- Notebook: when a file dropped on the page is refused, for example for its name, the page shows the reason. With a large file it
+  could show a lost connection instead ([#139](https://github.com/pintaildb/pintaildb/pull/139)).
 
 ### Performance
 
 - `approx_quantile` without GROUP BY uses all threads, and so do sums and other aggregates in the same SELECT. The result stays
   that of one thread ([#155](https://github.com/pintaildb/pintaildb/pull/155)).
+- `median`, `quantile_cont` and `quantile_disc` of many numbers, dates and times find their values on all threads, and no
+  longer copy them all into one list first
+  ([#148](https://github.com/pintaildb/pintaildb/pull/148)).
 - `first`, `last`, `any_value`, `arg_min` and `arg_max` without GROUP BY use all threads, and so do sums and other aggregates in
   the same SELECT. The result stays that of one thread
   ([#131](https://github.com/pintaildb/pintaildb/pull/131)).
@@ -313,6 +318,8 @@
   ([#130](https://github.com/pintaildb/pintaildb/pull/130)).
 - Database files with deleted rows open faster: finding the ids of the rows no longer takes a step for each row that is left
   ([#134](https://github.com/pintaildb/pintaildb/pull/134)).
+- Queries on columns of lists, structs and maps in a database file are faster, above all on several threads: only the rows
+  that are asked for are read, not a whole row group at once ([#144](https://github.com/pintaildb/pintaildb/pull/144)).
 
 ## 0.2.3
 

@@ -7974,6 +7974,10 @@ impl PhysicalAggregate {
                         &aggregate.return_type,
                         input,
                         &mut column,
+                        &|parts, task| {
+                            let threads = super::temporary::current().threads();
+                            super::workers::parts(threads, parts, task).map(|_| ())
+                        },
                     )?;
                     Ok(column)
                 })

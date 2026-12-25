@@ -94,10 +94,12 @@ makes more files pass, regenerate the list with `--passing-out` (the command is 
 `known_passing.txt`). A file whose result depends on the speed of the network is left out of the list: name it in
 `NETWORK_DEPENDENT` in `src/report.rs`. It still runs and is counted.
 
-**Two listed files download from a public server** (`FILES` in `src/downloads.rs`), which can refuse requests for a
-while. If one of them runs out of time with `--isolate`, its error shows the last HTTP requests with their status and
-the wait the server asked for, and it is tried once more at the end of the run, after `--retry-pause` seconds (60 by
-default). The output says so: `RETRY <file>: timed out after 60s, tried again: passed`. No other file is tried again.
+**Five listed files download from a public server** (`FILES` in `src/downloads.rs`), which can refuse requests for a
+while. If one of them runs out of time with `--isolate`, it is tried once more at the end of the run, after
+`--retry-pause` seconds (60 by default), and the output says so: `RETRY <file>: timed out after 60s, tried again:
+passed`. No other file is tried again: the list is only for files that need a public server. The error of such a file
+shows its last HTTP requests with their status and the wait the server asked for, but for
+`http_request_log_redaction.test`, which reads the log of requests itself.
 
 **Some slow files are checked in a step of their own.** A run leaves out `.test_slow` files unless they are named or
 `--slow` is given. [`known_passing_slow.txt`](known_passing_slow.txt) lists those in which several connections work at
