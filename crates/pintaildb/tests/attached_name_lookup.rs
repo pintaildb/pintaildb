@@ -1009,3 +1009,88 @@ fn prepared_statements_look_names_up_when_they_run() {
     text(&mut c, "DROP TABLE temp.t");
     run(&mut c, "memory|1", "memory");
 }
+
+/// Only in 0.2.x: what is built in is found by the name of any database, as in earlier versions. DuckDB 2.0.1 refuses these.
+#[test]
+fn built_in_views_and_types_by_the_name_of_a_database() {
+    let mut c = connection();
+    for (first, database) in [
+        ("USE memory", "second"),
+        ("USE memory", "memory"),
+        ("USE second", "second"),
+    ] {
+        text(&mut c, first);
+        for view in [
+            "sqlite_master",
+            "main.sqlite_master",
+            "pg_tables",
+            "pintaildb_types",
+            "pintaildb_functions",
+            "main.pintaildb_tables",
+            "information_schema.tables",
+            "pg_catalog.pg_class",
+        ] {
+            let sql = format!("SELECT count(*) > 0 FROM {database}.{view}");
+            assert_eq!(text(&mut c, &sql), "true", "{first}; {sql}");
+        }
+        text(&mut c, &format!("SELECT count(*) FROM {database}.pintaildb_logs"));
+        let sql = format!("SELECT '1'::{database}.INTEGER + 1, '[1]'::{database}.JSON");
+        assert_eq!(text(&mut c, &sql), "2|[1]");
+        fails(
+            &mut c,
+            &[
+                (&format!("FROM {database}.not_there"), "not_there does not exist"),
+                (
+                    &format!("FROM {database}.information_schema.not_there"),
+                    "does not exist",
+                ),
+                (&format!("SELECT 1::{database}.not_there"), "not_there does not exist"),
+            ],
+        );
+    }
+    text(&mut c, "USE memory");
+    check(
+        &mut c,
+        &[
+            (
+                "SELECT tables.table_name FROM second.information_schema.tables WHERE table_name = 'anchor'",
+                "anchor",
+            ),
+            (
+                "WITH q AS (FROM second.sqlite_master) SELECT count(*) > 0 FROM q",
+                "true",
+            ),
+            ("SELECT count(*) > 0 FROM second.anchor, second.sqlite_master", "true"),
+        ],
+    );
+    text(
+        &mut c,
+        "CREATE TABLE second.listed AS SELECT name FROM second.sqlite_master",
+    );
+    // but not by those of the temporary and the system database, whose schemas have to be named
+    fails(
+        &mut c,
+        &[
+            ("FROM temp.sqlite_master", "sqlite_master does not exist"),
+            ("FROM temp.information_schema.tables", "tables does not exist"),
+            ("SELECT 1::temp.INTEGER", "INTEGER does not exist"),
+            ("FROM system.sqlite_master", "does not exist"),
+        ],
+    );
+    check(
+        &mut c,
+        &[("SELECT count(*) > 0 FROM system.main.sqlite_master", "true")],
+    );
+    // a temporary table is not one of `second`
+    text(&mut c, "CREATE TEMP TABLE pg_views AS SELECT 7 AS i");
+    check(
+        &mut c,
+        &[
+            ("SELECT count(*) > 1 FROM second.pg_views", "true"),
+            ("FROM pg_views", "7"),
+        ],
+    );
+    // an entry of the database itself comes first
+    text(&mut c, "CREATE TABLE second.pg_tables AS SELECT 7 AS i");
+    check(&mut c, &[("FROM second.pg_tables", "7")]);
+}

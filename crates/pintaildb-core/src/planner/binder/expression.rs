@@ -493,7 +493,10 @@ impl Binder<'_> {
                             .rev()
                             .find(|q| !q.is_empty())
                             .is_some_and(|q| q.eq_ignore_ascii_case("main"));
-                        if !in_main || builtin_type(&name.name.to_lowercase()).is_none() {
+                        let built_in = |name: &str| builtin_type(name).is_some() || name == "json";
+                        // (named by a database alone: only in 0.2.x, as in earlier versions)
+                        let in_system = in_main || self.system_qualification(name).is_empty();
+                        if !in_system || !built_in(&name.name.to_lowercase()) {
                             return Err(Error::new(
                                 ErrorKind::Catalog,
                                 format!("Type with name {} does not exist!", name.name),

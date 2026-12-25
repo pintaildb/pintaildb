@@ -3373,9 +3373,9 @@ impl Binder<'_> {
                 // a bare name of a system table function binds the function, unless a view of the system
                 // catalog has that name (`pintaildb_databases` hides the internal databases)
                 if entry.is_err()
-                    && name.qualification.is_empty()
                     && Self::is_system_table(&name.name)
                     && crate::catalog::defaults::default_view(None, &name.name).is_none()
+                    && self.system_qualification(name).is_empty()
                 {
                     return self
                         .bind_system_table(table_ref, &name.name)
@@ -3406,18 +3406,20 @@ impl Binder<'_> {
                     )));
                 }
                 // the `pintaildb_logs` view of `default_views.cpp`
-                if entry.is_err() && name.qualification.is_empty() && name.name.eq_ignore_ascii_case("pintaildb_logs") {
+                if entry.is_err()
+                    && name.name.eq_ignore_ascii_case("pintaildb_logs")
+                    && self.system_qualification(name).is_empty()
+                {
                     return self
                         .bind_log_table("pintaildb_logs", true, table_ref)
                         .map(|op| table_function_rows(op, "pintaildb_logs"));
                 }
                 // the other views of the system catalog (`DefaultViewGenerator`), by their query
                 if entry.is_err() {
-                    let parts: Vec<&String> = name.qualification.iter().filter(|q| !q.is_empty()).collect();
-                    let schema = match parts.as_slice() {
+                    let schema = match self.system_qualification(name).as_slice() {
                         [] => Some(None),
-                        [schema] => Some(Some(schema.as_str())),
-                        [catalog, schema] if catalog.eq_ignore_ascii_case("system") => Some(Some(schema.as_str())),
+                        [schema] => Some(Some(*schema)),
+                        [catalog, schema] if catalog.eq_ignore_ascii_case("system") => Some(Some(*schema)),
                         _ => None,
                     };
                     if let Some(schema) = schema
