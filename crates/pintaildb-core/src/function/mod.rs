@@ -37,6 +37,7 @@ mod nested_text;
 pub(crate) use nested_casts::field_mapping as struct_field_mapping;
 pub(crate) mod operators;
 mod printf;
+pub(crate) mod ranks;
 pub(crate) mod regexp;
 mod remap_struct;
 pub(crate) mod run_states;
