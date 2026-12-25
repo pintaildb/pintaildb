@@ -78,3 +78,92 @@ fn constants_nulls_and_collations() {
         );
     }
 }
+
+/// Types that say more than their id: enums, named types, JSON, structs of them, and texts with a collation; from a
+/// table, and from views, whose functions are bound again once the file is opened again.
+#[test]
+fn named_types_and_views() {
+    let folder = std::env::temp_dir().join(format!("pintaildb-list-aggregates-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("lists.db");
+    let path = path.to_str().unwrap();
+    let columns = ["e", "x", "j", "m", "s", "c", "v"];
+    let aggregates = ["min", "max", "first", "last", "any_value", "mode", "count"];
+    let wrong = |conn: &mut Connection, column: &str, aggregate: &str| {
+        let expected =
+            format!("(SELECT i, {aggregate}(x) AS b FROM (SELECT i, unnest({column}) AS x FROM t) GROUP BY i)");
+        for lists in [
+            format!("(SELECT i, list_{aggregate}({column}) AS a FROM t)"),
+            format!("(SELECT i, a FROM {aggregate}_{column})"),
+        ] {
+            let sql = format!(
+                "SELECT count(*) || ' ' || count(*) FILTER (WHERE a::VARCHAR IS DISTINCT FROM b::VARCHAR)
+                 FROM {lists} JOIN {expected} USING (i)"
+            );
+            assert_eq!(one(conn, &sql), "3000 0", "{aggregate} of {column} from {lists}");
+        }
+    };
+    {
+        let mut conn = Database::open(path).unwrap().connect().unwrap();
+        for sql in [
+            "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+            "CREATE TYPE number AS INTEGER",
+            "CREATE TABLE t AS SELECT i,
+                 [NULL, ['ok', 'sad', 'happy'][1 + i % 3], ['ok', 'sad', 'happy'][1 + i % 2]]::mood[] AS e,
+                 [i % 10, NULL, 5, i % 10]::number[] AS x,
+                 ['{\"a\": ' || i || '}', '[1]', '[1]']::JSON[] AS j,
+                 [i / 100, 7.25, 7.25]::DECIMAL(7, 2)[] AS m,
+                 [{'k': 'ok'::mood, 'n': (i % 4)::number}, {'k': 'sad'::mood, 'n': 2::number}] AS s,
+                 ['b', 'C' || i % 3, 'a', 'a'] AS c,
+                 ['b' COLLATE NOCASE, 'C' || i % 3, 'a', 'a'] AS v
+             FROM range(3000) r(i)",
+            "CREATE VIEW sums AS SELECT i, list_sum(m) AS a, list_avg(m) AS b, list_sum(x) AS c FROM t",
+        ] {
+            conn.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        for column in columns {
+            for aggregate in aggregates {
+                let view =
+                    format!("CREATE VIEW {aggregate}_{column} AS SELECT i, list_{aggregate}({column}) AS a FROM t");
+                conn.query(&view).unwrap_or_else(|e| panic!("{view}: {e}"));
+                wrong(&mut conn, column, aggregate);
+            }
+        }
+        // the collation of the texts that say none
+        conn.query("SET default_collation = 'nocase'").unwrap();
+        for aggregate in ["min", "max", "first", "mode"] {
+            wrong(&mut conn, "c", aggregate);
+        }
+        assert_eq!(one(&mut conn, "SELECT max(list_max(c)) FROM t"), "C2");
+    }
+    let mut conn = Database::open(path).unwrap().connect().unwrap();
+    for column in columns {
+        for aggregate in aggregates {
+            wrong(&mut conn, column, aggregate);
+        }
+    }
+    let sums = "SELECT count(*) FROM sums JOIN (SELECT i, sum(y) AS d, avg(y) AS e, sum(z) AS f
+                    FROM (SELECT i, unnest(m) AS y, unnest(x) AS z FROM t) GROUP BY i) USING (i)
+                WHERE a IS DISTINCT FROM d OR b IS DISTINCT FROM e OR c IS DISTINCT FROM f";
+    assert_eq!(one(&mut conn, sums), "0");
+    drop(conn);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Rows that all have one long list, with a constant and with a needle each.
+#[test]
+fn rows_that_share_a_long_list() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    conn.query("CREATE TABLE long AS SELECT range(50000) AS l").unwrap();
+    for (sql, expected) in [
+        ("SELECT sum(list_sum(l)) FROM long, range(300)", "374992500000"),
+        ("SELECT sum(list_position(l, i)) FROM long, range(300) r(i)", "45150"),
+        (
+            "SELECT count(*) FILTER (WHERE list_contains(l, i)) FROM long, range(49900, 50100) r(i)",
+            "100",
+        ),
+    ] {
+        assert_eq!(one(&mut conn, sql), expected, "{sql}");
+    }
+}

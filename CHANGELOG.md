@@ -137,6 +137,8 @@
 - `false IN (1 IN (SELECT 2))` compares with the inner result. `CASE nextval('s') WHEN 1 THEN ... WHEN 2 THEN ...` evaluates its
   operand once per row, not once per WHEN; with a subquery or a window function inside the CASE, and in a view after the
   database is opened again, still once per WHEN ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
+- `list_bit_and`, `list_bit_or` and `list_bit_xor` over DECIMAL no longer give a wrong number: `list_bit_and([6.0])` was 60.0
+  ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
 
 ### Performance
 
