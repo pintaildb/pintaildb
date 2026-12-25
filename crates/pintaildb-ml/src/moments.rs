@@ -204,6 +204,11 @@ impl Moments {
             .collect()
     }
 
+    /// The average of column `i`, of which there must be rows.
+    pub fn mean(&self, i: usize) -> f64 {
+        self.sums[i].value() / self.rows as f64
+    }
+
     /// Of columns `i <= j`, `rows * sum(zi * zj) - sum(zi) * sum(zj)`, rounded once: their covariance times `rows^2`. And
     /// `rows * sum(zi * zj)`.
     pub fn centred(&self, sums: &[Parts], i: usize, j: usize) -> Result<(Scaled, Scaled)> {
