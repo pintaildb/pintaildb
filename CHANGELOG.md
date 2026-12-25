@@ -153,6 +153,10 @@
 - `GROUP BY 1, x`, where `x` is the alias of the first column, gave wrong groups or an error, as did an alias that is a number
   such as `"0"`. `GROUP BY GROUPING SETS ((), ())` without aggregates gives one row for each set
   ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
+- A correlated subquery gave wrong results when the query around it groups by an expression and the subquery has the same
+  expression over a column of its own, written without its table: in `SELECT month(o.d), (SELECT count(*) FROM refunds WHERE
+  month(d) = month(o.d)) FROM orders o GROUP BY month(o.d)`, every month counted all refunds. Views and macros with such a query
+  give the right rows without creating them again; tables filled, updated or deleted from by one need a check.
 - A query in parentheses with its own WITH clause uses its own tables, not those of the same name outside it
   ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
 - `~` after another operator binds to the value that follows it: `5 + ~ 2 & 12` is `(5 + (~2)) & 12`. Saved views keep the
