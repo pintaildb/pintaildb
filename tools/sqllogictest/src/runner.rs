@@ -744,7 +744,7 @@ impl<'a> FileRunner<'a> {
         for extension in &self.extensions {
             con.load_extension(extension);
         }
-        if self.config.print_requests && crate::downloads::is_download(&self.shared.file_name) {
+        if self.config.print_requests && crate::downloads::prints_requests(&self.shared.file_name) {
             // (without it the test runs all the same)
             let _ = con.query(crate::downloads::LOG_REQUESTS);
         }
