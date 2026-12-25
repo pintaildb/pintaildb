@@ -163,3 +163,38 @@ fn a_memory_limit_changes_no_quantile() {
     c.query("SET memory_limit = '80MB'").unwrap();
     assert_eq!(rows(&mut c, sql), expected);
 }
+
+/// Many quantiles at once, more than one pass looks for, in a list and from the greatest value on.
+#[test]
+fn many_quantiles_are_those_one_by_one() {
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    c.query(
+        "CREATE TABLE t AS SELECT i, ((i * 7919) % 1000003) / 8 AS d, i % 3 AS few, i AS up, i % 2 AS g \
+         FROM range(600000) r(i)",
+    )
+    .unwrap();
+    for count in [2, 3, 10, 101] {
+        let fractions: Vec<f64> = (0..count)
+            .map(|i| f64::from(i * 37 % count) / f64::from(count - 1))
+            .collect();
+        let down: Vec<f64> = fractions.iter().map(|f| -f).collect();
+        for (name, sign) in [("d", 1), ("few", 1), ("up", 1), ("d", -1)] {
+            let list = if sign == 1 { &fractions } else { &down };
+            for form in ["quantile_cont", "quantile_disc"] {
+                c.query("SET threads = 8").unwrap();
+                let single: Vec<String> = list.iter().map(|f| format!("{form}({name}, {f:?})")).collect();
+                let single = format!("SELECT [{}]::VARCHAR FROM t", single.join(", "));
+                let single = rows(&mut c, &single);
+                let all = format!("SELECT {form}({name}, {list:?})::VARCHAR FROM t");
+                assert_eq!(rows(&mut c, &all), single, "{all}");
+                c.query("SET threads = 1").unwrap();
+                assert_eq!(rows(&mut c, &all), single, "{all}, one thread");
+                // of groups of 300,000 values each
+                let grouped = format!("SELECT {form}({name}, {list:?})::VARCHAR FROM t GROUP BY g ORDER BY g");
+                let one = rows(&mut c, &grouped);
+                c.query("SET threads = 8").unwrap();
+                assert_eq!(rows(&mut c, &grouped), one, "{grouped}");
+            }
+        }
+    }
+}

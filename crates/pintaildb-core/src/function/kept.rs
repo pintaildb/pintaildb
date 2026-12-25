@@ -10,7 +10,8 @@ use pintaildb_common::{Error, ErrorKind, Result};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-/// A quantile of more fractions than this puts its values in order once, rather than looking for each place.
+/// A quantile of more fractions than this puts its values in order once, rather than looking for each place, unless they
+/// are so many that threads look for all places at once ([`Ranks::look_for`]).
 const SELECTED_FRACTIONS: usize = 2;
 
 /// A type of fixed width whose values are kept as they are.
@@ -677,15 +678,14 @@ impl KeptQuantile {
         let Some(quantile) = Quantile::new(kind, self.arguments.row.clone(), ty)? else {
             return Err(failure());
         };
-        let sorted = quantile.fraction_count() > SELECTED_FRACTIONS;
-        if sorted {
-            self.join()?;
-            self.data.sort();
-        }
-        if !sorted && count >= RANKED_VALUES && self.data.exact_numbers() {
+        if count >= RANKED_VALUES && self.data.exact_numbers() {
             return self.ranked(&quantile, count, ty, run);
         }
         self.join()?;
+        let sorted = quantile.fraction_count() > SELECTED_FRACTIONS;
+        if sorted {
+            self.data.sort();
+        }
         let mut failed = None;
         let (data, of) = (&mut self.data, &self.arguments.ty);
         let result = quantile.value(count, ty, |at| {
@@ -716,6 +716,9 @@ impl KeptQuantile {
                             lists.push(values);
                         }
                         let mut ranks = Ranks::new(lists, run);
+                        if quantile.fraction_count() > 1 {
+                            ranks.look_for(&quantile.places(count))?;
+                        }
                         let mut failed = None;
                         let result = quantile.value(count, ty, |at| {
                             let of = &self.arguments.ty;

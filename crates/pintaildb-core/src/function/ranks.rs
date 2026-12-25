@@ -3,6 +3,8 @@
 //! says between which two values the wanted one is, and one pass that only reads counts the values below those two and
 //! copies the few between them; threads each take a part of it. C++ selects in one list (`QuantileOperation`); the
 //! value at a place is the same, as those that order as equal are the same ([`KeptNumber::EXACT`]).
+//!
+//! For several places, one pass does that around all of them at once ([`Ranks::look_for`]).
 
 use super::kept::KeptNumber;
 use pintaildb_common::Result;
@@ -28,6 +30,10 @@ const MARGIN: usize = 192;
 const PART: usize = 1 << 17;
 /// How many values are compared at a time.
 const BLOCK: usize = 1024;
+/// A pass for several places copies about this part of the values at most; more places take more passes.
+const COPIED: usize = 4;
+/// Of how many places from one stretch of values on it is sorted, rather than each of them looked for.
+const SORTED_PLACES: usize = 4;
 
 /// The values of some lists, all of them around the places asked for last.
 pub(crate) struct Ranks<'a, T> {
@@ -37,6 +43,8 @@ pub(crate) struct Ranks<'a, T> {
     /// some of the values, in order
     sample: Vec<T>,
     around: Option<Around<T>>,
+    /// the values [`Self::look_for`] found, by their places
+    found: Vec<(usize, T)>,
 }
 
 /// How the values lie around two of them. One that is missing is no bound.
@@ -58,11 +66,119 @@ impl<'a, T: KeptNumber + Send + Sync> Ranks<'a, T> {
             run,
             sample: Vec::new(),
             around: None,
+            found: Vec::new(),
         }
+    }
+
+    /// Looks for the values at `places`, which are in order and each there once, together: [`Self::value`] knows them
+    /// then, but for some that the sample was too far off for, which it looks for itself.
+    pub(crate) fn look_for(&mut self, places: &[usize]) -> Result<()> {
+        if self.sample.is_empty() {
+            self.sample = self.sample();
+        }
+        let sampled = self.sample.len();
+        let most = (sampled / COPIED).max(2 * MARGIN);
+        // the stretches of the sample the places are in, those of a pass at a time
+        let (mut stretches, mut first): (Vec<(usize, usize)>, usize) = (Vec::new(), 0);
+        for (i, &at) in places.iter().enumerate() {
+            let near = (at as u128 * sampled as u128 / self.count.max(1) as u128) as usize;
+            // (past the end of the sample there is no bound)
+            let (low, high) = (near.saturating_sub(MARGIN), (near + MARGIN).min(sampled));
+            let copied: usize = stretches.iter().map(|(low, high)| high - low).sum();
+            let more = high - stretches.last().map_or(low, |&(_, end)| low.max(end).min(high));
+            if copied + more > most && !stretches.is_empty() {
+                self.look_in(&stretches, &places[first..i])?;
+                stretches.clear();
+                first = i;
+            }
+            match stretches.last_mut() {
+                Some((_, end)) if low <= *end => *end = high,
+                _ => stretches.push((low, high)),
+            }
+        }
+        if !stretches.is_empty() {
+            self.look_in(&stretches, &places[first..])?;
+        }
+        Ok(())
+    }
+
+    /// One pass of [`Self::look_for`], for places in these stretches of the sample.
+    fn look_in(&mut self, stretches: &[(usize, usize)], places: &[usize]) -> Result<()> {
+        // the ends of the stretches, and cuts in long ones
+        let is_bound = |&at: &usize| at > 0 && at < self.sample.len();
+        let mut bounds: Vec<T> = Vec::new();
+        for &(low, high) in stretches {
+            let cuts = (low..high).step_by(2 * MARGIN).chain([high]);
+            bounds.extend(cuts.filter(is_bound).map(|at| self.sample[at]));
+        }
+        bounds.dedup_by_key(|bound| bound.key());
+        let cuts = Cuts {
+            keys: bounds.iter().map(|bound| bound.key()).collect(),
+        };
+        let mut copied = vec![false; 2 * bounds.len() + 1];
+        for &(low, high) in stretches {
+            let from = if is_bound(&low) {
+                cuts.gap(self.sample[low].key())
+            } else {
+                0
+            };
+            let to = if is_bound(&high) {
+                cuts.gap(self.sample[high].key())
+            } else {
+                2 * bounds.len()
+            };
+            (from..=to)
+                .filter(|gap| gap % 2 == 0)
+                .for_each(|gap| copied[gap] = true);
+        }
+        let parts: Vec<&[T]> = self.lists.iter().flat_map(|list| list.chunks(PART)).collect();
+        let found: Vec<parking_lot::Mutex<Option<Gaps<T>>>> =
+            parts.iter().map(|_| parking_lot::Mutex::new(None)).collect();
+        (self.run)(parts.len(), &|part| {
+            pintaildb_common::interrupt::check()?;
+            *found[part].lock() = Some(Gaps::of(parts[part], &cuts, &copied));
+            Ok(())
+        })?;
+        let mut found: Vec<Gaps<T>> = found.into_iter().filter_map(parking_lot::Mutex::into_inner).collect();
+        // each place is in the gap up to whose end there are more values than it
+        let mut wanted: Vec<Wanted<T>> = Vec::new();
+        let (mut before, mut next) = (0, 0);
+        for gap in 0..copied.len() {
+            let start = before;
+            before += found.iter().map(|part| part.counts[gap]).sum::<usize>();
+            let from = next;
+            next += places[from..].partition_point(|&at| at < before);
+            if next == from {
+                continue;
+            }
+            let inside = &places[from..next];
+            if gap % 2 == 1 {
+                self.found.extend(inside.iter().map(|&at| (at, bounds[gap / 2])));
+            } else if copied[gap] {
+                let pieces = found.iter_mut().map(|part| std::mem::take(&mut part.values[gap / 2]));
+                wanted.push(Wanted {
+                    start,
+                    places: inside,
+                    pieces: parking_lot::Mutex::new(pieces.collect()),
+                });
+            }
+        }
+        let values = parking_lot::Mutex::new(Vec::with_capacity(places.len()));
+        (self.run)(wanted.len(), &|at| {
+            let found = wanted[at].find();
+            values.lock().extend(found);
+            Ok(())
+        })?;
+        self.found.append(&mut values.into_inner());
+        self.found.sort_unstable_by_key(|&(at, _)| at);
+        Ok(())
     }
 
     /// The value at place `at` of all of them in order, which has to be one of their places.
     pub(crate) fn value(&mut self, at: usize) -> Result<T> {
+        if let Ok(found) = self.found.binary_search_by_key(&at, |&(at, _)| at) {
+            return Ok(self.found[found].1);
+        }
         let mut margin = MARGIN;
         loop {
             if let Some(value) = self.around.as_mut().and_then(|around| around.value(at)) {
@@ -128,6 +244,87 @@ impl<'a, T: KeptNumber + Send + Sync> Ranks<'a, T> {
         }
         sample.sort_unstable_by_key(|value| value.key());
         sample
+    }
+}
+
+/// Values that cut all others into gaps, in order: those below the first, those that are the same as it, those between it
+/// and the second, and so on. So a gap of an odd number is of one value.
+struct Cuts<K> {
+    keys: Vec<K>,
+}
+
+impl<K: Copy + Ord> Cuts<K> {
+    /// The gap a value of this key is in, found without a branch, as no one can tell which it is.
+    #[inline]
+    fn gap(&self, key: K) -> usize {
+        let mut below = 0;
+        let mut left = self.keys.len();
+        while left > 1 {
+            let half = left / 2;
+            below += usize::from(self.keys[below + half - 1] < key) * half;
+            left -= half;
+        }
+        let Some(&cut) = self.keys.get(below) else {
+            return 0;
+        };
+        2 * below + usize::from(cut < key) + usize::from(cut <= key)
+    }
+}
+
+/// How many of some values are in each gap, and those of the gaps wanted, by half the number of the gap.
+struct Gaps<T> {
+    counts: Vec<usize>,
+    values: Vec<Vec<T>>,
+}
+
+impl<T: KeptNumber> Gaps<T> {
+    fn of(values: &[T], cuts: &Cuts<T::Key>, copied: &[bool]) -> Self {
+        // (in turns, as a count that goes up by one again and again waits for itself)
+        let mut counts = vec![[0_usize; 4]; copied.len()];
+        let mut kept = vec![Vec::new(); copied.len().div_ceil(2)];
+        let mut places = [(0_u16, 0_u16); BLOCK];
+        for block in values.chunks(BLOCK) {
+            let mut len = 0;
+            for (row, value) in block.iter().enumerate() {
+                let gap = cuts.gap(value.key());
+                counts[gap][row % 4] += 1;
+                places[len] = (row as u16, gap as u16);
+                len += usize::from(copied[gap]);
+            }
+            for &(row, gap) in &places[..len] {
+                kept[usize::from(gap) / 2].push(block[usize::from(row)]);
+            }
+        }
+        Self {
+            counts: counts.iter().map(|counts| counts.iter().sum()).collect(),
+            values: kept,
+        }
+    }
+}
+
+/// Places in a gap, and the values there.
+struct Wanted<'a, T> {
+    /// how many values are below the gap
+    start: usize,
+    places: &'a [usize],
+    pieces: parking_lot::Mutex<Vec<Vec<T>>>,
+}
+
+impl<T: KeptNumber> Wanted<'_, T> {
+    fn find(&self) -> Vec<(usize, T)> {
+        let mut values = std::mem::take(&mut *self.pieces.lock()).concat();
+        let sorted = self.places.len() >= SORTED_PLACES;
+        if sorted {
+            values.sort_unstable_by_key(|value| value.key());
+        }
+        let mut value = |at: usize| {
+            if sorted {
+                values[at]
+            } else {
+                *values.select_nth_unstable_by_key(at, |value| value.key()).1
+            }
+        };
+        self.places.iter().map(|&at| (at, value(at - self.start))).collect()
     }
 }
 
@@ -219,6 +416,30 @@ mod tests {
                     "place {at} of {}",
                     values.len()
                 );
+            }
+            // together: few, next to each other, and so many that they take several passes
+            for (from, step) in [
+                (last / 4, last / 4 + 1),
+                (last / 2, 1),
+                (0, last / 100 + 1),
+                (0, last / 3000 + 1),
+            ] {
+                let places: Vec<usize> = (from..=last).step_by(step).take(3000).collect();
+                let mut ranks = Ranks::new(lists.clone(), run);
+                ranks.look_for(&places).unwrap();
+                assert!(
+                    ranks.found.len() * 10 >= places.len() * 9,
+                    "{} of {}",
+                    ranks.found.len(),
+                    places.len()
+                );
+                for &at in &places {
+                    assert!(
+                        ranks.value(at).unwrap().key() == sorted[at].key(),
+                        "place {at} of {}",
+                        values.len()
+                    );
+                }
             }
         }
     }
