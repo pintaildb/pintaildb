@@ -321,6 +321,8 @@ impl UsingColumnSet {
 pub struct BindContext {
     pub bindings: Vec<Binding>,
     pub using_columns: Vec<UsingColumnSet>,
+    /// For a subquery: the groups of this query, each with the name of the column that stands for it there.
+    groups: Arc<[(ast::Expr, String)]>,
 }
 
 fn binder_error(message: impl Into<String>) -> Error {
@@ -591,6 +593,14 @@ impl BindContext {
                 .iter()
                 .zip(&given)
                 .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+
+    /// Whether `names` is a column of this scope, a field of one, or a name that several of its tables have.
+    fn has_column(&self, names: &[String]) -> bool {
+        self.struct_field_start(names).is_some()
+            || self
+                .bind_column_ref(names)
+                .map_or_else(|error| error.message.starts_with("Ambiguous"), |_| true)
     }
 
     /// `Binder::QualifyColumnName`: where the struct fields of a dotted name start, if it has
