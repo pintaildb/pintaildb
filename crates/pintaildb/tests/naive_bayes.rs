@@ -139,6 +139,23 @@ fn labels_of_other_types() {
     assert_eq!(one(&mut con, sql), "a label that is rather long: spam");
 }
 
+/// The others have no implicit cast to these, and the query says how to read them.
+#[test]
+fn labels_that_need_a_cast() {
+    let mut con = connect();
+    let expected = one(&mut con, "SELECT naive_bayes(c, [a, b])::VARCHAR FROM mails");
+    for ty in ["TINYINT", "SMALLINT", "INTEGER", "UTINYINT", "USMALLINT", "UINTEGER"] {
+        let sql = format!("SELECT naive_bayes(c::{ty}, [a, b])::VARCHAR FROM mails");
+        assert_eq!(one(&mut con, &sql), expected, "{ty}");
+    }
+    for ty in ["HUGEINT", "UBIGINT", "FLOAT", "DOUBLE", "DECIMAL(4, 1)"] {
+        let error = error(&mut con, &format!("SELECT naive_bayes(c::{ty}, [a, b]) FROM mails"));
+        assert!(error.contains("explicit type casts"), "{ty}: {error}");
+        let sql = format!("SELECT naive_bayes(c::{ty}::BIGINT, [a, b])::VARCHAR FROM mails");
+        assert_eq!(one(&mut con, &sql), expected, "{ty}");
+    }
+}
+
 /// The unit of an input does not matter, not even beside one in much larger units.
 #[test]
 fn units_do_not_matter() {

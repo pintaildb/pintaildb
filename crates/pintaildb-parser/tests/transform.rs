@@ -439,8 +439,8 @@ fn renders_alter_comment_and_describe_like_pintaildb() {
         ),
         (
             "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT now()",
-            "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT NULL;;UPDATE t SET ts = now();\
-             ALTER TABLE t ALTER COLUMN ts SET DEFAULT now();;",
+            "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT NULL;;ALTER TABLE t ALTER COLUMN ts SET DEFAULT now();;\
+             UPDATE t SET ts = DEFAULT;",
         ),
         (
             "ALTER TABLE t ADD COLUMN s.f VARCHAR",

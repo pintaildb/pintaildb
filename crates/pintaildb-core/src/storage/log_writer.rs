@@ -573,12 +573,7 @@ fn log_new_rows(
     let mut pending = ColumnDataCollection::new(types.clone());
     let mut position = 0;
     for part in AppendedTable::parts_of(source) {
-        let rows = match &part {
-            AppendedPart::Source(source) => source.row_count(),
-            AppendedPart::Written(group) => group.rows,
-            AppendedPart::Memory(memory) => memory.len(),
-        };
-        let end = position + rows;
+        let end = position + part.rows();
         if end <= first {
             kept.push(part);
         } else {
@@ -596,13 +591,7 @@ fn log_new_rows(
                     let rows = match &part {
                         AppendedPart::Source(source) => source.read_all()?,
                         AppendedPart::Written(group) => {
-                            let one = AppendedTable::new(
-                                vec![AppendedPart::Written(group.clone())],
-                                RowIds::of_ranges([(group.row_start, group.rows)], group.row_start + group.rows as u64),
-                                types.clone(),
-                                table.row_group_size(),
-                            );
-                            crate::catalog::TableSource::read_all(&one)?
+                            super::appended::read_written(group, &types, table.row_group_size())?
                         }
                         AppendedPart::Memory(_) => unreachable!("handled above"),
                     };

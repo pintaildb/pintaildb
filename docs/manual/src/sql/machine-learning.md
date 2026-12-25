@@ -125,6 +125,8 @@ The model is a `STRUCT` with these fields, each a list with a place for every cl
 | `mean`, `var` | the mean and the variance of each input in the class |
 
 - Rows with a `NULL` in the label or in an input are left out. NaN and infinity are errors.
+- Labels of another type, such as `DOUBLE`, `DECIMAL`, `DATE` or a sum of whole numbers (`HUGEINT`), need a cast:
+  `naive_bayes(label::BIGINT, x)`, or `label::VARCHAR`.
 - A model has 1000 classes at most.
 - With very many groups in `GROUP BY`, the models being fitted have to fit into `memory_limit`; where they don't, the query ends with an
   out-of-memory error.
@@ -228,7 +230,8 @@ One number holds nearly all of what the three sensors say.
 
 - An input in small units has large numbers and dominates the others. Where the units differ, scale the inputs first:
   `pca(scale(scaler, x), k)`, with `scaler` from `fit_scaler` ([Preparation](#preparation)).
-- Rows with a `NULL` in an input are left out. NaN and infinity are errors. There can be 1000 inputs at most.
+- `pca` leaves out rows with a `NULL` in an input, and NaN and infinity are errors. `pca_transform` gives `NULL` for a `NULL`, and numbers that
+  aren't finite for NaN and infinity. There can be 1000 inputs at most.
 
 ## Metrics
 
@@ -247,7 +250,7 @@ zero is `NULL`.
 | `log_loss(label, probability)` | the average of `-ln` of the probability given to what is true, which is kept 1e-15 away from 0 and 1 |
 | `roc_auc(label, score)` | how likely a `TRUE` row has a higher score than a `FALSE` one |
 
-Labels are `BOOLEAN`, or numbers where 0 is `FALSE`.
+Labels are `BOOLEAN`, or numbers of any type where 0 is `FALSE`.
 
 ```sql
 CREATE TABLE answers(spam BOOLEAN, score DOUBLE);
@@ -292,6 +295,10 @@ true|true|2
 
 `ml_split` goes by the key, so a row stays on its side when the query runs again or the table grows. To keep all rows of a customer
 together, give the customer as the key. Another `seed` gives another split.
+
+Whole numbers from 0 up are on the same side whatever integer type they have. A negative one can change sides with its type, and so can a
+number kept as `DOUBLE` or text. Where a key may have another type, as in an export of the table, give it the same one in both places:
+`ml_split(id::BIGINT, 0.8)`.
 
 Linear regression doesn't need scaled inputs. For ridge regression, scaling makes the penalty the same for all of them:
 

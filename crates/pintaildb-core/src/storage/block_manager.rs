@@ -5,6 +5,7 @@
 //! the one with the higher iteration is the current one) followed by blocks. Each header and block
 //! starts with the checksum of the rest of it. Nothing here interprets what is in a block.
 
+use super::ahead::TakenAhead;
 use super::checksum::checksum;
 use super::encryption::{Cipher, ENCRYPTED_BLOCK_HEADER_SIZE, EncryptionRequest, FileEncryption, Version};
 use super::unverified::{MANUAL_PAGE, OPTION, UnverifiedBlock};
@@ -16,7 +17,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Weak;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub const FILE_HEADER_SIZE: usize = 4096;
 /// `sizeof(idx_t)`: the checksum in front of a block.
@@ -372,8 +373,12 @@ pub struct SingleFileBlockManager {
     unverified: std::sync::OnceLock<Mutex<BTreeMap<u64, UnverifiedBlock>>>,
     /// see [`Self::record_changes`]
     recorded: Mutex<Option<Vec<FileChange>>>,
+    /// for tests: what [`Self::at_each_step`] was given
+    steps: Steps,
     /// see [`Self::fail_next_sync`]
     failing: AtomicBool,
+    /// see [`Self::leave_room`]
+    room: AtomicUsize,
 }
 
 thread_local! {
@@ -386,6 +391,69 @@ impl Drop for SingleFileBlockManager {
         if self.log_close && self.file.is_some() {
             self.log("CLOSE", None);
         }
+    }
+}
+
+/// The blocks that a checkpoint writes to (`GetFreeBlockIdForCheckpoint`), from the same free list as all others. If it
+/// fails before its header is written, they are free again; after that nobody can tell which header the file has.
+#[derive(Debug)]
+pub(super) struct CheckpointBlocks<'a> {
+    blocks: &'a SingleFileBlockManager,
+    /// whether it may take free blocks, or only new ones
+    reuse: bool,
+    taken: Vec<u64>,
+    writes_header: bool,
+}
+
+impl CheckpointBlocks<'_> {
+    pub fn allocate(&mut self) -> u64 {
+        let mut state = self.blocks.state.lock();
+        let block = if self.reuse { state.take() } else { state.take_at_end() };
+        debug_assert!(!state.ahead.contains_key(&block));
+        drop(state);
+        self.taken.push(block);
+        block
+    }
+
+    /// `PeekFreeBlockId`: what [`Self::allocate`] would give now.
+    pub fn peek(&self) -> u64 {
+        let state = self.blocks.state.lock();
+        let free = state.free_list.first().filter(|_| self.reuse);
+        free.copied().unwrap_or(state.header.block_count)
+    }
+
+    /// How many blocks there are now.
+    pub fn count(&self) -> u64 {
+        self.blocks.state.lock().header.block_count
+    }
+
+    /// The header is about to be written.
+    pub fn writes_header(&mut self) {
+        self.writes_header = true;
+    }
+}
+
+impl Drop for CheckpointBlocks<'_> {
+    fn drop(&mut self) {
+        if !self.writes_header {
+            let mut state = self.blocks.state.lock();
+            state.free_list.extend(self.taken.drain(..));
+        }
+    }
+}
+
+/// What a test does between the steps of a checkpoint.
+type Step = Box<dyn FnMut() + Send>;
+
+#[derive(Default)]
+struct Steps {
+    set: AtomicBool,
+    step: Mutex<Option<Step>>,
+}
+
+impl std::fmt::Debug for Steps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Steps")
     }
 }
 
@@ -402,6 +470,16 @@ struct HeldBlocks {
 }
 
 impl State {
+    /// The lowest free block, or one past the others.
+    fn take(&mut self) -> u64 {
+        self.free_list.pop_first().unwrap_or_else(|| self.take_at_end())
+    }
+
+    fn take_at_end(&mut self) -> u64 {
+        self.header.block_count += 1;
+        self.header.block_count - 1
+    }
+
     /// Blocks that nobody reads any more can be written to.
     fn release(&mut self) {
         let free_list = &mut self.free_list;
@@ -431,6 +509,21 @@ struct State {
     /// Of blocks that a checkpoint may have stopped in the middle of writing over: where in the file, past its other
     /// blocks, there are copies of them ([`SingleFileBlockManager::write_over`]).
     copies: BTreeMap<u64, Vec<u64>>,
+    /// The blocks that this checkpoint took for copies, which are free once its header is written.
+    taken_for_copies: Vec<u64>,
+    /// `newly_used_blocks`: blocks taken ahead of a commit since a checkpoint began, by id; see [`super::ahead`].
+    ahead: BTreeMap<u64, Ahead>,
+    /// The serial of the next block taken ahead.
+    next_serial: u64,
+    /// How many blocks the header in the file counts. `header` counts those that came since too, so never fewer.
+    blocks_in_header: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Ahead {
+    serial: u64,
+    /// whether a log names it, or is about to
+    logged: bool,
 }
 
 impl SingleFileBlockManager {
@@ -504,6 +597,7 @@ impl SingleFileBlockManager {
         )?;
         let h2 = DatabaseHeader::read(&buffer[header_size..])?;
         let (active_header, header) = if h1.iteration > h2.iteration { (0, h1) } else { (1, h2) };
+        let blocks_in_header = header.block_count;
         verify_block_alloc_size(header.block_alloc_size)?;
         let logger = crate::logging::current_file_logger();
         if log_open && file.is_some() {
@@ -523,6 +617,10 @@ impl SingleFileBlockManager {
                 multi_use_blocks: HashMap::new(),
                 metadata_blocks: BTreeMap::new(),
                 copies: BTreeMap::new(),
+                taken_for_copies: Vec::new(),
+                ahead: BTreeMap::new(),
+                next_serial: 0,
+                blocks_in_header,
             }),
             encryption,
             _lock: lock,
@@ -533,7 +631,9 @@ impl SingleFileBlockManager {
             syncing: Mutex::new(()),
             unverified: std::sync::OnceLock::new(),
             recorded: Mutex::new(None),
+            steps: Steps::default(),
             failing: AtomicBool::new(false),
+            room: AtomicUsize::new(usize::MAX),
         };
         blocks.find_copies(size);
         if !read_only {
@@ -677,14 +777,20 @@ impl SingleFileBlockManager {
     /// The free list that a checkpoint wrote. The blocks among them that weren't free before may be read by `readers`,
     /// as those that an earlier checkpoint freed may be by others: they stay as they are until the last of these is gone
     /// (`free_blocks_in_use`, `ReleaseFreeBlockInUse`). In the file they are free, as nobody reads them after a crash.
+    ///
+    /// The checkpoint knows of the blocks before `end`. Of these, the ones in `free` that were taken ahead of a commit
+    /// stay taken, whether it is still to come or came since the checkpoint began; the others that were are in the file.
     pub(super) fn checkpointed(
         &self,
+        end: u64,
         mut free: BTreeSet<u64>,
         multi_use_blocks: HashMap<u64, u32>,
         readers: Vec<Weak<BlockReader>>,
     ) {
         let mut state = self.state.lock();
         state.release();
+        state.ahead.retain(|block, _| *block >= end || free.contains(block));
+        free.retain(|block| !state.ahead.contains_key(block));
         for held in &mut state.held {
             held.blocks.retain(|block| free.remove(block));
         }
@@ -693,13 +799,19 @@ impl SingleFileBlockManager {
             free.retain(|block| !blocks.contains(block));
             state.held.push(HeldBlocks { blocks, readers });
         }
+        // what others took and gave back since it counted the blocks
+        free.extend(state.free_list.range(end..));
         state.free_list = free;
         state.multi_use_blocks = multi_use_blocks;
+        drop(state);
+        self.step();
     }
 
     /// `SingleFileBlockManager::Truncate`, after a checkpoint: the free blocks at the end of the file leave the free
     /// list and the file, which is cut to the blocks before them (or to them, where it is longer).
     pub fn truncate(&self) -> Result<()> {
+        // nobody writes a block between the count and the cut, so that a block taken since then isn't cut off
+        let file = self.writer()?;
         let new_size = {
             let mut state = self.state.lock();
             state.release();
@@ -710,12 +822,13 @@ impl SingleFileBlockManager {
             }
             BLOCK_START + state.header.block_count * state.header.block_alloc_size
         };
-        let file = self.writer()?;
         let size = file.metadata().map_err(|error| io_error(&self.path, error))?.len();
         if size > new_size {
             file.set_len(new_size).map_err(|error| io_error(&self.path, error))?;
             self.record(|| FileChange::SetLength(new_size));
         }
+        drop(file);
+        self.step();
         Ok(())
     }
 
@@ -734,16 +847,55 @@ impl SingleFileBlockManager {
         state.free_list.remove(&block);
     }
 
-    /// `GetFreeBlockId`: the lowest free block, or one past the others, which is used from now on.
-    pub fn allocate_free_block(&self) -> u64 {
+    /// `GetFreeBlockId`: the lowest free block, or one past the others, taken ahead of a commit.
+    pub(super) fn allocate_ahead(&self) -> TakenAhead {
         let mut state = self.state.lock();
         state.release();
-        match state.free_list.pop_first() {
-            Some(block) => block,
-            None => {
-                state.header.block_count += 1;
-                state.header.block_count - 1
-            }
+        let block = state.take();
+        let serial = state.next_serial;
+        state.next_serial += 1;
+        let ahead = state.ahead.insert(block, Ahead { serial, logged: false });
+        debug_assert!(ahead.is_none(), "block {block} was taken already");
+        debug_assert!(!state.held.iter().any(|held| held.blocks.contains(&block)));
+        TakenAhead { block, serial }
+    }
+
+    /// Whether it is taken ahead of a commit whose log is still to come.
+    pub(super) fn is_ahead(&self, taken: TakenAhead) -> bool {
+        let ahead = self.state.lock().ahead.get(&taken.block).copied();
+        ahead.is_some_and(|ahead| ahead.serial == taken.serial && !ahead.logged)
+    }
+
+    /// A log is about to name the block.
+    pub(super) fn logged(&self, taken: TakenAhead) {
+        if let Some(ahead) = self.state.lock().ahead.get_mut(&taken.block)
+            && ahead.serial == taken.serial
+        {
+            ahead.logged = true;
+        }
+    }
+
+    /// `MarkBlockAsModified` of a newly used block: nobody has it any more, and no log names it.
+    pub(super) fn give_back_ahead(&self, taken: TakenAhead) {
+        let mut state = self.state.lock();
+        if (state.ahead.get(&taken.block)).is_some_and(|ahead| ahead.serial == taken.serial && !ahead.logged) {
+            state.ahead.remove(&taken.block);
+            state.free_list.insert(taken.block);
+        }
+    }
+
+    /// Blocks for a checkpoint that begins, before it looks at the tables: of those that a log names already, it finds
+    /// the ones that are still needed there, while one that a log names from now on stays taken past the checkpoint.
+    /// Without `reuse` it takes none that are free now.
+    pub(super) fn begin_checkpoint(&self, reuse: bool) -> CheckpointBlocks<'_> {
+        let mut state = self.state.lock();
+        state.release();
+        state.ahead.retain(|_, ahead| !ahead.logged);
+        CheckpointBlocks {
+            blocks: self,
+            reuse,
+            taken: Vec::new(),
+            writes_header: false,
         }
     }
 
@@ -1012,6 +1164,7 @@ impl SingleFileBlockManager {
         let mut buffer = vec![0; alloc_size];
         buffer[header_size..].copy_from_slice(data);
         let location = BLOCK_START + block_id * alloc_size as u64;
+        self.take_room()?;
         write_checked(
             &mut *self.writer()?,
             &self.path,
@@ -1025,23 +1178,40 @@ impl SingleFileBlockManager {
             location,
             bytes: buffer.clone(),
         });
-        let mut state = self.state.lock();
-        state.header.block_count = state.header.block_count.max(block_id + 1);
+        {
+            let mut state = self.state.lock();
+            state.header.block_count = state.header.block_count.max(block_id + 1);
+        }
+        self.step();
         Ok(())
     }
 
     /// Writes over metadata blocks that the last header needs, each as (its id, what it holds now): that has all of what
     /// the last header needs of the block, and more. A crash in the middle of that would leave a block that is neither,
-    /// so first a copy of each goes to the end of the file, from block `end` on, which no header and no log knows of, and
-    /// to the disk. The next open puts right what the crash left from it ([`Self::finish_writing_over`]). After the
+    /// so first a copy of each goes to the end of the file, to blocks that no header and no log knows of, and to the
+    /// disk. The next open puts right what the crash left from it ([`Self::finish_writing_over`]). After the
     /// checkpoint the copies are past the blocks its header counts, so that [`Self::truncate`] takes them off the file.
-    pub fn write_over(&self, blocks: &[(u64, &[u8])], end: u64) -> Result<()> {
+    pub fn write_over(&self, blocks: &[(u64, &[u8])]) -> Result<()> {
         if blocks.is_empty() {
             return Ok(());
         }
-        let iteration = self.header().iteration;
+        // of a checkpoint that failed: once the disk has what it wrote over, its copies are of no use
+        let failed = !self.state.lock().taken_for_copies.is_empty();
+        if failed {
+            self.sync()?;
+        }
+        let (iteration, places) = {
+            let mut state = self.state.lock();
+            // past the blocks of the last header, where copies are looked for, whatever others write beside them
+            debug_assert!(state.header.block_count >= state.blocks_in_header);
+            while state.taken_for_copies.len() < blocks.len() {
+                let block = state.take_at_end();
+                state.taken_for_copies.push(block);
+            }
+            (state.header.iteration, state.taken_for_copies.clone())
+        };
         let mut copies = BTreeMap::new();
-        for (at, (block, data)) in (end..).zip(blocks) {
+        for (at, (block, data)) in places.into_iter().zip(blocks) {
             let mut copy = data.to_vec();
             let trailer_at = copy.len() - COPY_TRAILER_SIZE;
             copy[trailer_at..].copy_from_slice(&self.copy_trailer(*block, iteration));
@@ -1067,19 +1237,31 @@ impl SingleFileBlockManager {
     }
 
     /// The copies a checkpoint that stopped left in a file of `size` bytes: past the blocks that the header counts, where
-    /// a file that was closed has nothing. Only those made under this header count, as others can lack what it needs.
+    /// a file that was closed has nothing, or at the end of a file that has fewer, as versions up to 0.2.2 cut it after a
+    /// header that counted what was cut off. Only those made under this header count, as others can lack what it needs.
     /// Just their ends are read here, and nothing of a remote file.
     fn find_copies(&self, size: u64) {
         if self.is_remote() {
             return;
         }
         let header = self.header();
-        let mut copies: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-        for at in header.block_count..size.saturating_sub(BLOCK_START) / header.block_alloc_size {
+        // which block the one at `at` is a copy of
+        let copied = |at: u64| {
             // one that can't be read is none
-            let Ok(trailer) = self.read_trailer(at) else { continue };
+            let trailer = self.read_trailer(at).ok()?;
             let block = u64_at(&trailer, 16);
-            if block < header.block_count && trailer == self.copy_trailer(block, header.iteration) {
+            (block < header.block_count && trailer == self.copy_trailer(block, header.iteration)).then_some(block)
+        };
+        let blocks = size.saturating_sub(BLOCK_START) / header.block_alloc_size;
+        let counted = header.block_count.min(blocks);
+        // those versions wrote nothing after them until the next header, so they are the last ones
+        let mut start = counted;
+        while start > 0 && copied(start - 1).is_some() {
+            start -= 1;
+        }
+        let mut copies: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for at in start..blocks {
+            if let Some(block) = copied(at) {
                 copies.entry(block).or_default().push(at);
             }
         }
@@ -1141,8 +1323,10 @@ impl SingleFileBlockManager {
 
     /// `FileSync`, during which others can go on writing blocks. After one that failed, the blocks may never get to the
     /// disk, even if the next one succeeds.
-    fn sync(&self) -> Result<()> {
-        self.sync_held(&self.syncing.lock())
+    pub(super) fn sync(&self) -> Result<()> {
+        self.sync_held(&self.syncing.lock())?;
+        self.step();
+        Ok(())
     }
 
     fn sync_held(&self, _syncing: &parking_lot::MutexGuard<'_, ()>) -> Result<()> {
@@ -1179,10 +1363,42 @@ impl SingleFileBlockManager {
         self.failing.store(true, Ordering::SeqCst);
     }
 
+    /// For tests: the disk takes `blocks` more blocks, and then it is full, until it has room again.
+    #[doc(hidden)]
+    pub fn leave_room(&self, blocks: usize) {
+        self.room.store(blocks, Ordering::SeqCst);
+    }
+
+    fn take_room(&self) -> Result<()> {
+        if self.room.load(Ordering::Relaxed) == usize::MAX {
+            return Ok(());
+        }
+        let left = (self.room).fetch_update(Ordering::SeqCst, Ordering::SeqCst, |room| room.checked_sub(1));
+        (left.map(|_| ())).map_err(|_| io_error(&self.path, std::io::ErrorKind::StorageFull.into()))
+    }
+
     /// For tests: records what is done to the file from now on, and gives what was since the last call.
     #[doc(hidden)]
     pub fn record_changes(&self) -> Vec<FileChange> {
         self.recorded.lock().replace(Vec::new()).unwrap_or_default()
+    }
+
+    /// For tests: `step` runs after each change to the file and to what is free, with no lock held, until another is set.
+    #[doc(hidden)]
+    pub fn at_each_step(&self, step: Option<Step>) {
+        self.steps.set.store(step.is_some(), Ordering::SeqCst);
+        *self.steps.step.lock() = step;
+    }
+
+    fn step(&self) {
+        if self.steps.set.load(Ordering::Relaxed) {
+            // what it does itself is no step
+            let step = self.steps.step.lock().take();
+            if let Some(mut step) = step {
+                step();
+                *self.steps.step.lock() = Some(step);
+            }
+        }
     }
 
     fn record(&self, change: impl FnOnce() -> FileChange) {
@@ -1235,12 +1451,20 @@ impl SingleFileBlockManager {
         Ok(())
     }
 
-    pub fn write_header(&self, mut header: DatabaseHeader) -> Result<()> {
+    pub fn write_header(&self, header: DatabaseHeader) -> Result<()> {
         self.sync()?;
+        self.write_synced_header(header)
+    }
+
+    /// [`Self::write_header`] once the disk has all blocks. The blocks after those it counts stay as they are.
+    pub(super) fn write_synced_header(&self, mut header: DatabaseHeader) -> Result<()> {
         let mut file = self.writer()?;
-        let mut state = self.state.lock();
-        header.iteration = state.header.iteration + 1;
-        let slot = 1 - state.active_header;
+        // only a checkpoint changes these
+        let slot = {
+            let state = self.state.lock();
+            header.iteration = state.header.iteration + 1;
+            1 - state.active_header
+        };
         let mut buffer = vec![0; FILE_HEADER_SIZE];
         header.write(&mut buffer[self.header_size()..]);
         let location = FILE_HEADER_SIZE as u64 * (slot as u64 + 1);
@@ -1252,10 +1476,17 @@ impl SingleFileBlockManager {
         });
         file.sync_all().map_err(|e| io_error(&self.path, e))?;
         self.record(|| FileChange::Sync);
+        let mut state = self.state.lock();
         state.active_header = slot;
+        state.blocks_in_header = header.block_count;
+        header.block_count = header.block_count.max(state.header.block_count);
         state.header = header;
         // they were of the last header's blocks
         state.copies.clear();
+        let copies = std::mem::take(&mut state.taken_for_copies);
+        state.free_list.extend(copies);
+        drop((state, file));
+        self.step();
         Ok(())
     }
 }
@@ -1395,25 +1626,25 @@ mod tests {
         }
         let free = |ids: &[u64]| -> BTreeSet<u64> { ids.iter().copied().collect() };
         let (first, second) = (Arc::new(BlockReader), Arc::new(BlockReader));
-        blocks.checkpointed(free(&[1]), HashMap::new(), Vec::new());
+        blocks.checkpointed(8, free(&[1]), HashMap::new(), Vec::new());
         assert_eq!(blocks.free_list(), [1]);
         // 1 was free before, and nobody reads it
-        blocks.checkpointed(free(&[1, 2, 7]), HashMap::new(), vec![Arc::downgrade(&first)]);
+        blocks.checkpointed(8, free(&[1, 2, 7]), HashMap::new(), vec![Arc::downgrade(&first)]);
         assert_eq!(blocks.free_list(), [1]);
         let readers = vec![Arc::downgrade(&first), Arc::downgrade(&second)];
-        blocks.checkpointed(free(&[1, 2, 3, 7]), HashMap::new(), readers);
+        blocks.checkpointed(8, free(&[1, 2, 3, 7]), HashMap::new(), readers);
         assert_eq!(blocks.free_list(), [1]);
         blocks.truncate().unwrap();
         assert_eq!(blocks.header().block_count, 8);
-        assert_eq!((blocks.allocate_free_block(), blocks.allocate_free_block()), (1, 8));
+        assert_eq!((blocks.allocate_ahead().block, blocks.allocate_ahead().block), (1, 8));
         // those of the first checkpoint, which the second reader came after
         drop(first);
         assert_eq!(blocks.free_list(), [2, 7]);
-        assert_eq!(blocks.allocate_free_block(), 2);
+        assert_eq!(blocks.allocate_ahead().block, 2);
         drop(second);
         assert_eq!(blocks.free_list(), [3, 7]);
         // a checkpoint that takes a block makes it nobody's
-        blocks.checkpointed(free(&[7]), HashMap::new(), Vec::new());
+        blocks.checkpointed(9, free(&[7]), HashMap::new(), Vec::new());
         assert_eq!(blocks.free_list(), [7]);
         std::fs::remove_dir_all(&directory).unwrap();
     }
@@ -1451,6 +1682,45 @@ mod tests {
             SingleFileBlockManager::open(&path, true, None).is_err(),
             "C++ gives up here too"
         );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// Versions up to 0.2.2 cut a file after a header that counts what was cut off, and the copies of the next
+    /// checkpoint are then before that count.
+    #[test]
+    fn copies_at_the_end_of_a_file_that_was_cut_are_found() {
+        let directory = directory("cut");
+        let path = directory.join("cut.db");
+        let blocks = SingleFileBlockManager::create(&path, 16384, StorageVersion::DEFAULT, None).unwrap();
+        let mut data = vec![7; blocks.block_size()];
+        let trailer_at = data.len() - COPY_TRAILER_SIZE;
+        data[trailer_at..].fill(0);
+        for block in 0..3 {
+            blocks.write_block(block, &data).unwrap();
+        }
+        let header = DatabaseHeader {
+            block_count: 9,
+            ..blocks.header()
+        };
+        blocks.write_header(header).unwrap();
+        for (at, block) in [(3, 1), (4, 2)] {
+            let mut copy = data.clone();
+            copy[trailer_at..].copy_from_slice(&blocks.copy_trailer(block, 1));
+            blocks.write_block(at, &copy).unwrap();
+        }
+        drop(blocks);
+        let mut bytes = std::fs::read(&path).unwrap();
+        for block in [1, 2] {
+            bytes[BLOCK_START as usize + block * 16384 + 5000] ^= 1;
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        for read_only in [true, false, true] {
+            let blocks = SingleFileBlockManager::open(&path, read_only, None).unwrap();
+            assert_eq!(blocks.header().block_count, 9);
+            for block in 0..3 {
+                assert_eq!(blocks.read_block(block).unwrap(), data, "block {block}");
+            }
+        }
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
