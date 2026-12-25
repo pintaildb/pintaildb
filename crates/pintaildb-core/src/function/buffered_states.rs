@@ -1,5 +1,5 @@
 //! `combine_aggr` of the exported states that buffer what their rows gave, which combine by putting one after the
-//! other: the lists of `list`, of the quantiles and of aggregates with ORDER BY, and the text of `string_agg`. Each
+//! other: the lists of `list`, `lttb`, of the quantiles and of aggregates with ORDER BY, and the text of `string_agg`. Each
 //! state goes behind those its group has, so that the time is that of the values in them, not of all combined so far.
 
 use super::aggregates::{AggregateKind, AggregateState, MAX_REPEATED_ROWS, state_failure, state_function};
@@ -76,7 +76,7 @@ impl BufferedStates {
             }
         } else {
             match state_function(ty)?.kind {
-                AggregateKind::List => Self::Lists {
+                AggregateKind::List | AggregateKind::Holistic(Lttb) => Self::Lists {
                     nulls: true,
                     empty: false,
                 },

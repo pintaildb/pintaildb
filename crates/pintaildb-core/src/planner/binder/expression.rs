@@ -4196,14 +4196,20 @@ impl Binder<'_> {
                         | crate::function::holistic::Holistic::QuantileCont
                         | crate::function::holistic::Holistic::QuantileDisc
                         | crate::function::holistic::Holistic::ApproxQuantile
+                        | crate::function::holistic::Holistic::Lttb
                 )
             );
+            // (of the points of an lttb, a constant coordinate is in each)
+            let first_constant = match aggregate.function.kind {
+                crate::function::aggregates::AggregateKind::Holistic(crate::function::holistic::Holistic::Lttb) => 2,
+                _ => 1,
+            };
             let constants: Vec<Option<Value>> = if takes_constants && arguments.len() > 1 {
                 arguments
                     .iter()
                     .enumerate()
                     .map(|(at, argument)| {
-                        (at > 0 && argument.is_foldable())
+                        (at >= first_constant && argument.is_foldable())
                             .then(|| crate::execution::expression_executor::evaluate_scalar(argument))
                             .transpose()
                     })

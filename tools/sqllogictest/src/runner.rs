@@ -1092,6 +1092,8 @@ impl<'a> FileRunner<'a> {
             | "no_vector_verification"
             | "noforcestorage"
             | "no_force_storage" => true,
+            // always part of the engine
+            "core_functions" => true,
             "mingw" => false,
             "notwindows" => !cfg!(windows),
             "windows" => cfg!(windows),

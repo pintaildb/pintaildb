@@ -36,6 +36,8 @@ const AGGREGATES: &[&str] = &[
     "approx_top_k(CASE WHEN i % 3 = 0 THEN t ELSE 'often' END, 1)",
     "approx_top_k(DATE '2020-01-01' + (i % 2)::INTEGER, 1)",
     "approx_top_k([i % 3], 2)",
+    "lttb(i::DOUBLE, d, 5)",
+    "lttb(d, CASE WHEN i % 7 > 0 THEN i END::FLOAT, 6 ORDER BY i DESC)",
     "list(i)",
     "list(t)",
     "list([i, NULL])",

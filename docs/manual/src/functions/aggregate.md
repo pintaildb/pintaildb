@@ -43,6 +43,7 @@ Aggregate functions: they combine the values of many rows into one, with GROUP B
 | [`kurtosis_pop`](#kurtosis_pop) | The population excess kurtosis of `x` (Fisher's definition, normal distribution = 0), with no sample-size correction. |
 | [`last`](#last) | Returns `arg` from the last row of the group, `NULL` included. |
 | [`list`](#list) | Gathers every value of `arg`, `NULL`s included, into a `LIST`. |
+| [`lttb`](#lttb) | Reduces a series of (`x`, `y`) points to at most `n` points that keep its visual shape, using the Largest-Triangle-Three-Buckets method. |
 | [`mad`](#mad) | The median absolute deviation of `x`: the median of each value's distance from the median. |
 | [`max`](#max) | The largest value of `arg` in the group, ignoring `NULL`s. |
 | [`median`](#median) | The middle value of `x`, ignoring `NULL`s. |
@@ -678,6 +679,38 @@ FROM (VALUES ('plum'), ('fig'), ('pear')) t(fruit);
 
 ```text
 [fig, pear, plum]
+```
+
+## lttb
+
+```text
+lttb(x FLOAT, y FLOAT, n BIGINT) → STRUCT(x FLOAT, y FLOAT)[]
+lttb(x FLOAT, y DOUBLE, n BIGINT) → STRUCT(x FLOAT, y DOUBLE)[]
+lttb(x DOUBLE, y FLOAT, n BIGINT) → STRUCT(x DOUBLE, y FLOAT)[]
+lttb(x DOUBLE, y DOUBLE, n BIGINT) → STRUCT(x DOUBLE, y DOUBLE)[]
+lttb(x TIMESTAMP, y FLOAT, n BIGINT) → STRUCT(x TIMESTAMP, y FLOAT)[]
+lttb(x TIMESTAMP, y DOUBLE, n BIGINT) → STRUCT(x TIMESTAMP, y DOUBLE)[]
+lttb(x TIMESTAMP_S, y FLOAT, n BIGINT) → STRUCT(x TIMESTAMP_S, y FLOAT)[]
+lttb(x TIMESTAMP_S, y DOUBLE, n BIGINT) → STRUCT(x TIMESTAMP_S, y DOUBLE)[]
+lttb(x TIMESTAMP_MS, y FLOAT, n BIGINT) → STRUCT(x TIMESTAMP_MS, y FLOAT)[]
+lttb(x TIMESTAMP_MS, y DOUBLE, n BIGINT) → STRUCT(x TIMESTAMP_MS, y DOUBLE)[]
+lttb(x TIMESTAMP_NS, y FLOAT, n BIGINT) → STRUCT(x TIMESTAMP_NS, y FLOAT)[]
+lttb(x TIMESTAMP_NS, y DOUBLE, n BIGINT) → STRUCT(x TIMESTAMP_NS, y DOUBLE)[]
+lttb(x TIMESTAMP WITH TIME ZONE, y FLOAT, n BIGINT) → STRUCT(x TIMESTAMP WITH TIME ZONE, y FLOAT)[]
+lttb(x TIMESTAMP WITH TIME ZONE, y DOUBLE, n BIGINT) → STRUCT(x TIMESTAMP WITH TIME ZONE, y DOUBLE)[]
+lttb(x TIMESTAMPTZ_NS, y FLOAT, n BIGINT) → STRUCT(x TIMESTAMPTZ_NS, y FLOAT)[]
+lttb(x TIMESTAMPTZ_NS, y DOUBLE, n BIGINT) → STRUCT(x TIMESTAMPTZ_NS, y DOUBLE)[]
+```
+
+Reduces a series of (`x`, `y`) points to at most `n` points that keep its visual shape, using the Largest-Triangle-Three-Buckets method. The input must be sorted by `x` (`ORDER BY x` inside the call); the result is a `LIST` of `STRUCT(x, y)`.
+
+```sql
+SELECT lttb(t, v, 3 ORDER BY t)
+FROM (VALUES (1, 2.0), (2, 6.0), (3, 1.0), (4, 9.0), (5, 4.0)) s(t, v);
+```
+
+```text
+[{'x': 1.0, 'y': 2.0}, {'x': 4.0, 'y': 9.0}, {'x': 5.0, 'y': 4.0}]
 ```
 
 ## mad

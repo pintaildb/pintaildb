@@ -19,7 +19,7 @@ Every built-in function, by kind. The examples on these pages are run on every c
 | [Bit string](bit.md) | 5 |
 | [Enum](enum.md) | 5 |
 | [Geometry](geometry.md) | 9 |
-| [Aggregate](aggregate.md) | 65 |
+| [Aggregate](aggregate.md) | 66 |
 | [Window](window.md) | 13 |
 | [PostgreSQL compatibility](postgres.md) | 47 |
 | [Utility](utility.md) | 49 |
@@ -409,6 +409,7 @@ Every built-in function, by kind. The examples on these pages are run on every c
 - [`lower`](text.md#lower)
 - [`lpad`](text.md#lpad)
 - [`ltrim`](text.md#ltrim)
+- [`lttb`](aggregate.md#lttb)
 - [`mad`](aggregate.md#mad)
 - [`make_date`](date.md#make_date)
 - [`make_time`](date.md#make_time)

@@ -386,6 +386,26 @@ fn holistic_functions() -> Vec<AggregateFunctionSet> {
             &["approx_top_k"],
             vec![(vec![any(), L::BIGINT], any(), kind(ApproxTopK))],
         ),
+        of(&["lttb"], {
+            // `LttbFun::GetFunctions`: x is a number or a timestamp, y a number; the result lists the points
+            let mut overloads = Vec::new();
+            for x in [
+                L::FLOAT,
+                d.clone(),
+                L::TIMESTAMP,
+                L::new(LogicalTypeId::TimestampSec),
+                L::new(LogicalTypeId::TimestampMs),
+                L::new(LogicalTypeId::TimestampNs),
+                L::new(LogicalTypeId::TimestampTz),
+                L::new(LogicalTypeId::TimestampTzNs),
+            ] {
+                for y in [L::FLOAT, d.clone()] {
+                    let point = L::struct_type(vec![("x".into(), x.clone()), ("y".into(), y.clone())]);
+                    overloads.push((vec![x.clone(), y, L::BIGINT], L::list(point), kind(Lttb)));
+                }
+            }
+            overloads
+        }),
         of(
             &["bitstring_agg"],
             vec![
@@ -473,6 +493,8 @@ pub enum AggregateState {
     /// of a `combine_aggr`: the values of nested types that the states of its rows list, from the first on
     /// ([`Self::Rows`] until then)
     Nested(Box<super::buffered_states::NestedValues>),
+    /// the points of an `lttb`, from its first one on ([`Self::Rows`] until then)
+    Points(Box<super::lttb::Points>),
     /// the texts of a `string_agg`, from its first text on ([`Self::Rows`] until then)
     Joined(Joined),
     /// the values of an `approx_top_k`, from its first value on ([`Self::Rows`] until then)
@@ -489,7 +511,7 @@ pub enum AggregateState {
 impl AggregateState {
     /// Whether it keeps the values of a list, to be written as they are.
     fn is_listed(&self) -> bool {
-        matches!(self, Self::Listed(_) | Self::Nested(_))
+        matches!(self, Self::Listed(_) | Self::Nested(_) | Self::Points(_))
     }
 
     /// How many values its result is worked out from, each time it is asked for: of a state that keeps its values, all
@@ -500,6 +522,7 @@ impl AggregateState {
             Self::Quantile(kept) => Some(kept.len()),
             Self::Listed(column) => Some(column.len()),
             Self::Nested(values) => Some(values.len()),
+            Self::Points(points) => Some(points.len()),
             Self::Joined(joined) => Some(joined.len() / 16 + 1),
             Self::Counted(counted) => Some(counted.len()),
             Self::Folding(_) => Some(256),
@@ -3127,7 +3150,7 @@ fn state_to_value_of(
         },
         S::Exported(value) => Value::clone(value),
         // (states to export keep their rows)
-        S::Quantile(_) | S::Listed(_) | S::Nested(_) | S::Joined(_) | S::Counted(_) | S::User(_) => {
+        S::Quantile(_) | S::Listed(_) | S::Nested(_) | S::Points(_) | S::Joined(_) | S::Counted(_) | S::User(_) => {
             return Err(state_failure());
         }
     };
@@ -3830,6 +3853,7 @@ fn encode_state(state: &AggregateState) -> Result<Vec<u8>> {
         | AggregateState::Quantile(_)
         | AggregateState::Listed(_)
         | AggregateState::Nested(_)
+        | AggregateState::Points(_)
         | AggregateState::Joined(_)
         | AggregateState::Counted(_)
         | AggregateState::Folding(_)
@@ -3989,6 +4013,10 @@ pub fn combine_states(kind: AggregateKind, left: AggregateState, right: Aggregat
             a.append(&b);
             S::Nested(a)
         }
+        (S::Points(mut a), S::Points(b)) => {
+            a.append(*b)?;
+            S::Points(a)
+        }
         (S::Joined(mut a), S::Joined(b)) => {
             a.append(&b);
             S::Joined(a)
@@ -4147,6 +4175,23 @@ impl<'a> StateFinalizer<'a> {
         if function.user.is_some() || function.export.is_some() || result.logical_type() != result_type {
             return Ok(false);
         }
+        if function.kind == AggregateKind::Holistic(Holistic::Lttb) {
+            let n = ty.aggregate_state_constants().get(2).cloned().flatten();
+            let target = super::lttb::target_of(&n.ok_or_else(state_failure)?)?;
+            let points = super::lttb::read_states(states, count, target)?;
+            let mut points: Vec<AggregateState> = points
+                .into_iter()
+                .map(|points| {
+                    points.map_or(AggregateState::List(None), |points| {
+                        AggregateState::Points(Box::new(points))
+                    })
+                })
+                .collect();
+            let mut column = Vector::new(result_type.clone(), count.max(1));
+            write_lists(&mut points, &mut column)?;
+            *result = column;
+            return Ok(true);
+        }
         if let Some(column) = finalize_numbers(function.kind, states, count, result_type)? {
             *result = column;
             return Ok(true);
@@ -4176,6 +4221,12 @@ impl<'a> StateFinalizer<'a> {
         let (function, result, layout) = self.resolved()?;
         if value.is_null() {
             return Ok(Value::null(result.clone()));
+        }
+        if function.kind == AggregateKind::Holistic(Holistic::Lttb) {
+            let mut column = Vector::new(result.clone(), 1);
+            if self.finalize_vector(&Vector::constant(value), 1, &mut column)? {
+                return Ok(column.get_value(0));
+            }
         }
         // a state of C++'s layout of an aggregate pintail computes from its rows, with what its arguments were bound to
         if let AggregateKind::Holistic(holistic) = function.kind
@@ -6114,6 +6165,8 @@ enum KeptForm {
     Listed,
     /// [`AggregateState::Joined`]
     Joined,
+    /// [`AggregateState::Points`]
+    Points,
     /// not at all, or no more than [`super::holistic_states::fold_rows`] of them
     Folded,
     /// a [`Value`] each
@@ -6257,6 +6310,7 @@ impl AggregateFunction {
             H::StringAgg if is_text(input) || (arguments.len() == 2 && arguments.iter().all(|(_, ty)| is_text(ty))) => {
                 KeptForm::Joined
             }
+            H::Lttb => KeptForm::Points,
             kind if super::holistic_states::folds(kind) => KeptForm::Folded,
             kind if reduces(kind) && *input == kind.return_type(&LogicalType::BOOLEAN, std::slice::from_ref(input)) => {
                 KeptForm::Folded
@@ -6264,7 +6318,7 @@ impl AggregateFunction {
             _ => KeptForm::Values,
         };
         // (the other exported states are made from the rows)
-        let made_from_rows = self.export.is_some() && form != KeptForm::Folded;
+        let made_from_rows = self.export.is_some() && !matches!(form, KeptForm::Folded | KeptForm::Points);
         Some(if made_from_rows { KeptForm::Values } else { form })
     }
 
@@ -6389,6 +6443,15 @@ impl AggregateFunction {
                 let values = &arguments(input)[0];
                 taken * kept_width(values.logical_type()) + text_bytes(values, rows, count) * 3 / 2
             }
+            Some(KeptForm::Points) => {
+                let axes = arguments(input);
+                taken
+                    * axes
+                        .iter()
+                        .take(2)
+                        .map(|axis| kept_width(axis.logical_type()))
+                        .sum::<usize>()
+            }
             Some(KeptForm::Joined) => {
                 let texts: usize = arguments(input)
                     .iter()
@@ -6421,7 +6484,10 @@ impl AggregateFunction {
         if ty.id() == LogicalTypeId::Struct
             && input.vector_type() != VectorType::Flat
             && rows.len() < count
-            && matches!(self.kept_form(ty), Some(KeptForm::Quantile | KeptForm::Joined))
+            && matches!(
+                self.kept_form(ty),
+                Some(KeptForm::Quantile | KeptForm::Joined | KeptForm::Points)
+            )
         {
             let mut taken = input.clone();
             let of = rows.iter().map(|&(row, _)| row as u32).collect();
@@ -6468,6 +6534,36 @@ impl AggregateFunction {
                         _ => Err(state_failure()),
                     }
                 })?;
+            }
+            Some(KeptForm::Points) => {
+                let arguments = packed(input);
+                let [xs, ys, n] = arguments.as_slice() else {
+                    return Err(state_failure());
+                };
+                let (x, y) = (xs.to_unified(count), ys.to_unified(count));
+                let all_valid = x.validity.all_valid() && y.validity.all_valid();
+                // (the number of points is bound to a constant)
+                let mut target = None;
+                for &(row, group) in rows {
+                    if !(all_valid || x.is_valid(row) && y.is_valid(row)) {
+                        continue;
+                    }
+                    let state = &mut states[group];
+                    if let AggregateState::Rows(_) = state {
+                        let target = match target {
+                            Some(target) => target,
+                            None if self.export.is_some() => usize::MAX,
+                            None => super::lttb::target_of(&n.get_value(row))?,
+                        };
+                        let points = super::lttb::Points::new(xs.physical_type(), ys.physical_type(), target)?;
+                        *state = AggregateState::Points(Box::new(points));
+                    }
+                    let AggregateState::Points(points) = state else {
+                        return Err(state_failure());
+                    };
+                    target.get_or_insert(points.target());
+                    points.push(&x, &y, row);
+                }
             }
             Some(KeptForm::Joined) => {
                 let arguments = packed(input);
@@ -6573,6 +6669,7 @@ fn reserve_lists(states: &[AggregateState], column: &mut Vector) -> usize {
     let total = states.iter().map(|state| match state {
         AggregateState::Listed(kept) => kept.len(),
         AggregateState::Nested(values) => values.len(),
+        AggregateState::Points(points) => points.picked(),
         _ => 0,
     });
     let at = column.list_size();
@@ -6590,6 +6687,10 @@ fn write_list(state: &AggregateState, column: &mut Vector, row: usize, at: usize
         AggregateState::Nested(values) => {
             values.write(column.list_child_mut(), at);
             values.len()
+        }
+        AggregateState::Points(points) => {
+            points.write(column.list_child_mut(), at);
+            points.picked()
         }
         _ => {
             column.set_null(row, true);
@@ -6652,6 +6753,10 @@ impl SpilledStates {
             S::Listed(column) => {
                 out.push(3);
                 (column.put(&mut out, from), column.len())
+            }
+            S::Points(points) => {
+                out.push(14);
+                (points.put(&mut out, from), points.len())
             }
             S::Deviation(dev) => {
                 out.push(4);
@@ -6763,6 +6868,7 @@ impl SpilledStates {
                 let physical = input.ok_or_else(state_failure)?.physical_type();
                 S::Listed(Box::new(KeptColumn::take(physical, &mut bytes)?))
             }
+            14 => S::Points(Box::new(super::lttb::Points::take(bytes)?)),
             4 => S::Deviation(Dev::from_bytes(bytes)?),
             5 | 11 => {
                 let AggregateKind::Holistic(kind) = kind else {

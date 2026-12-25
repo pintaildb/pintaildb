@@ -409,6 +409,18 @@ fn check_constant_parameters(name: &str, children: &mut [BoundExpr]) -> Result<(
             }
             Ok(())
         }
+        // `LTTBBind`
+        ("lttb", [_, _, n]) => {
+            if n.return_type.id() == LogicalTypeId::Unknown {
+                return Ok(());
+            }
+            if !n.is_foldable() {
+                return Err(binder_error(
+                    "lttb: the number of points (third argument) must be a constant".to_string(),
+                ));
+            }
+            super::lttb::target_of(&evaluate_scalar(n)?).map(|_| ())
+        }
         ("bitstring_agg", [_, min, max]) => {
             constant_parameter(name, min, 1, true)?;
             constant_parameter(name, max, 2, true)?;

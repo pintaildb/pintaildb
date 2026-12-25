@@ -893,8 +893,8 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] ordered aggregate states (`list(x ORDER BY y) EXPORT_STATE`): the rows buffered with their keys, the ORDER
     BY in the state type and its `order_bys` in files, sorted and aggregated when finalized, buffers appended by
     COMBINE; `to_aggregate_state` with an ORDER BY spec and its checks
-  - [ ] the sketches of approx_count_distinct, approx_quantile and approx_top_k, `lttb`, the states of files before
-    v1.5 (`LEGACY_AGGREGATE_STATE`)
+  - [x] the sketches of approx_count_distinct, approx_quantile and approx_top_k, and `lttb` (`function/lttb.rs`)
+  - [ ] the states of files before v1.5 (`LEGACY_AGGREGATE_STATE`)
 - [ ] 32. Window functions (`sql/window`: 7 failing, 92.4%; target ≥ 85%)
   - [x] `fill` as `WindowFillExecutor`: only finite values count and the search stops at an order value that
     does not, interpolated integers clamped to their endpoints, values a type cannot hold (past a DECIMAL's
