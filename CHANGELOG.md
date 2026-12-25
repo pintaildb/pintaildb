@@ -46,6 +46,13 @@
   table or `shop.main.t` for the other. Views, macros, triggers, defaults and generated columns that are saved go on meaning
   the schema
   ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- `bit_and`, `bit_or`, `bit_xor` and `list_bit_and`, `list_bit_or`, `list_bit_xor` take only integers and BIT, as in DuckDB. Over
+  whole numbers in a DECIMAL they worked and are an error now: cast them, as in `bit_and(x::BIGINT)` or
+  `list_bit_and(xs::BIGINT[])`. Over most other types they gave NULL, a wrong number or a cast error; for BOOLEAN there are
+  `bool_and(x)` and `bool_or(x)`. Tables in existing database files work as before, with their CHECKs, defaults, indexes and
+  generated columns. Views and macros that use such a type have to be created again with the cast, and exported databases with
+  such definitions need it in their `schema.sql` before they are imported
+  ([#126](https://github.com/pintaildb/pintaildb/pull/126)).
 
 ### New features
 
@@ -172,8 +179,9 @@
 - `lead` and `lag` with ORDER BY and IGNORE NULLS inside the function give the right row, and a window with
   `RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING` ordered by its own PARTITION BY column no longer ends in an error
   ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
-- `list_bit_and`, `list_bit_or` and `list_bit_xor` over DECIMAL no longer give a wrong number: `list_bit_and([6.0])` was 60.0
-  ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
+- `sum_no_overflow` over UBIGINT, HUGEINT and UHUGEINT gives the sum instead of ending with a panic, and `bit_and`, `bit_or` and
+  `bit_xor` over VARIANT work on its numbers instead of giving NULL
+  ([#126](https://github.com/pintaildb/pintaildb/pull/126)).
 - An `INSERT` could store wrong values, or never end, when its query read the table it writes to in the right side of a
   `LATERAL` or in the recursive part of a `WITH RECURSIVE`: those parts also found the rows the statement had added so
   far. They now see the table as it was before the statement ([#124](https://github.com/pintaildb/pintaildb/pull/124)).
