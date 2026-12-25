@@ -173,6 +173,14 @@
 - An `INSERT` could store wrong values, or never end, when its query read the table it writes to in the right side of a
   `LATERAL` or in the recursive part of a `WITH RECURSIVE`: those parts also found the rows the statement had added so
   far. They now see the table as it was before the statement ([#124](https://github.com/pintaildb/pintaildb/pull/124)).
+- `doc['01']` on JSON reads the field `"01"` of an object. A text that reads as a number was always taken as a place in an array,
+  so `'01'` and `'1'` both gave element 1, and nothing for an object without a field of that place. In an array such a text still
+  is a place. A key from a column is a name too, not a path: `$.x` is the field of that name ([#108](https://github.com/pintaildb/pintaildb/pull/108)).
+- `lower` and `upper` give one character for each, as in DuckDB: `lower('İ')` is `i`, not `i` and a combining dot, `Σ` at the end
+  of a word becomes `σ`, and `upper('ß')` is `ẞ`, not `SS`. `ILIKE` and `COLLATE NOCASE` follow the same letters, and with NOCASE
+  so do GROUP BY, DISTINCT, joins and ORDER BY: `İ` equals `i`, and `ΑΣ` equals `ασ`. If a UNIQUE index on `lower(...)`
+  or `upper(...)` now has two equal texts, writing to the file gives a "Duplicate key" error until one of the rows or the index
+  is dropped ([#108](https://github.com/pintaildb/pintaildb/pull/108)).
 
 ### Performance
 

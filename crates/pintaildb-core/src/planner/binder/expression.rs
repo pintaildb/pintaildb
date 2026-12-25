@@ -2267,25 +2267,33 @@ impl Binder<'_> {
                     && crate::function::json::is_json_type(&bound[0].return_type)
                 {
                     let mut bound = bound;
+                    let is_text = |ty: &LogicalType| {
+                        ty.id() == LogicalTypeId::Varchar && !crate::function::json::is_json_type(ty)
+                    };
+                    let mut name = "json_extract";
                     if let BoundExprKind::Constant(value) = &bound[1].kind
                         && !value.is_null()
                     {
-                        let path = match crate::function::cast::cast_value(value, &LogicalType::UINTEGER) {
-                            Ok(index) => Some(format!("$[{}]", index.as_i128().unwrap_or(0))),
-                            Err(_) if value.logical_type().id() == LogicalTypeId::Varchar => {
-                                Some(format!("$.\"{}\"", value.try_to_string()?))
+                        let index = crate::function::cast::cast_value(value, &LogicalType::UINTEGER);
+                        let path = match index {
+                            _ if value.logical_type().id() == LogicalTypeId::Varchar => {
+                                let key = value.try_to_string()?;
+                                // a text that reads as a number is a field of an object and an element of an array
+                                let plain = index.is_err() && !key.is_empty() && !key.contains(['"', '\\']);
+                                plain.then(|| format!("$.\"{key}\""))
                             }
+                            Ok(index) => Some(format!("$[{}]", index.as_i128().unwrap_or(0))),
                             Err(_) => None,
                         };
-                        if let Some(path) = path {
-                            bound[1] = BoundExpr::constant(Value::varchar(path));
+                        match path {
+                            Some(path) => bound[1] = BoundExpr::constant(Value::varchar(path)),
+                            None if is_text(&bound[1].return_type) => name = "__json_subscript",
+                            None => {}
                         }
+                    } else if is_text(&bound[1].return_type) {
+                        name = "__json_subscript";
                     }
-                    let key = bound.pop().expect("two children");
-                    let child = bound.pop().expect("two children");
-                    return crate::function::json::bind_function("json_extract", vec![child, key], &|_| {
-                        Ok(LogicalType::VARCHAR)
-                    });
+                    return crate::function::json::bind_function(name, bound, &|_| Ok(LogicalType::VARCHAR));
                 }
                 let name = if *op == OperatorType::StructExtract && !variant {
                     "struct_extract"
