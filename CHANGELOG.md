@@ -211,6 +211,8 @@
 - `len` of an ARRAY takes its length from the type instead of reading the elements, and list functions such as `list_sum` and
   `list_contains` read an ARRAY without copying it value by value: over arrays of ten numbers, `len` takes about 1/20 of the
   time and the others 60% ([#116](https://github.com/pintaildb/pintaildb/pull/116)).
+- A filter that keeps few rows of a table in a database file reads only their arrays from an ARRAY column of numbers, not all of
+  them ([#119](https://github.com/pintaildb/pintaildb/pull/119)).
 
 ## 0.2.3
 
