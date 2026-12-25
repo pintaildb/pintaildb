@@ -871,8 +871,7 @@ pub fn table_ref(stored: g::TableRef) -> Result<ast::TableRef> {
     })
 }
 
-/// `MacroFunction::Deserialize` and `FinalizeDeserialization`.
-/// A macro. With `stand_in`, a body that [`has_no_sides`] becomes an error with that message.
+/// `MacroFunction::Deserialize` and `FinalizeDeserialization`. With `stand_in`, a body that [`has_no_sides`] becomes an error with that message.
 pub fn macro_function(stored: g::MacroFunction, stand_in: Option<&str>) -> Result<ast::MacroFunction> {
     let mut names = Vec::with_capacity(stored.parameters.len());
     for parameter in expressions(stored.parameters)? {
