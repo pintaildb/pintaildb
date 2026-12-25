@@ -289,7 +289,8 @@ Logistic regression reads its rows again for each step. Its state keeps the rows
   goes to a temporary file otherwise. So a fit works on more rows than there is room for, but each step then reads the file.
 - **Threads:** when all rows are in, the query's threads take the blocks one after another. This is within one group; groups are fitted one
   after another on each thread that finishes some.
-- **What stays in memory** is the newest block of each group and thread, up to 1 MB, and the sums of a step.
+- **What stays in memory** is the newest block of each group and thread, up to 1 MB, and the sums of a step. Each thread also has a buffer of
+  about 1 MB for reading blocks from files, which `memory_limit` does not count.
 - **The files** are those of every operator (`SpillFile`): in `temp_directory`, within `max_temp_directory_size`, encrypted where the others
   are, and gone after an error, an interrupt or the end of the fit. Each step checks for an interrupt at every block.
 - **Why not the rows of the sort or the window functions:** those are made to be read once, or in order, and hold columns of any type. Here

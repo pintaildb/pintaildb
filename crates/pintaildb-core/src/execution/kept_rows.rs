@@ -384,4 +384,36 @@ mod tests {
             ErrorKind::OutOfMemory
         );
     }
+
+    #[test]
+    fn encrypted_files_hold_no_values() {
+        let value = 1_234.567_891_f64;
+        for encrypted in [false, true] {
+            let folder = std::env::temp_dir().join(format!("pintail-kept-rows-{encrypted}-{}", std::process::id()));
+            let memory = QueryMemory::new(BufferPool::new(1 << 20), Some(folder.clone()), None);
+            memory.set_encrypt_files(encrypted);
+            with_memory(memory, || {
+                let mut kept = KeptRows::default();
+                let values: Vec<f64> = (0..200_000).map(|i| value + f64::from(i % 3)).collect();
+                kept.add(1, &values).unwrap();
+                let reader = kept.into_reader().unwrap();
+                let mut plain = false;
+                for file in std::fs::read_dir(&folder).unwrap() {
+                    let bytes = std::fs::read(file.unwrap().path()).unwrap();
+                    assert!(bytes.len() > 100_000);
+                    plain |= bytes.windows(8).any(|part| part == value.to_le_bytes());
+                }
+                assert_eq!(plain, !encrypted);
+                let sums = reader.read(
+                    || 0,
+                    |found, block| {
+                        *found += block.column(0).iter().filter(|got| **got == value).count();
+                        Ok(())
+                    },
+                );
+                assert_eq!(sums.unwrap().iter().sum::<usize>(), 66_667);
+            });
+            let _ = std::fs::remove_dir_all(folder);
+        }
+    }
 }
