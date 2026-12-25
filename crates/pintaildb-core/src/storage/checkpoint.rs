@@ -287,7 +287,7 @@ pub fn read_catalog(buffer: &BufferManager) -> Result<StoredCatalog> {
     // the tables need `chains` for more of the file, so the entries are taken first
     let root_bytes = chains.at(buffer, root)?.to_vec();
     let before_v2 = is_before_v2(&buffer.block_manager().header());
-    for entry in read_entries(&root_bytes, before_v2, true)? {
+    for entry in read_entries(&root_bytes, before_v2)? {
         catalog.entries.push(match entry {
             Pending::Done(entry) => entry,
             Pending::Table(mut table, pointer) => {
@@ -307,20 +307,23 @@ enum Pending {
     Table(Box<StoredTable>, MetaBlockPointer),
 }
 
-/// The entries of the root; `stand_ins` as [`convert_entry`] has it.
-fn read_entries(root: &[u8], before_v2: bool, stand_ins: bool) -> Result<Vec<Pending>> {
+/// The entries of the root.
+fn read_entries(root: &[u8], before_v2: bool) -> Result<Vec<Pending>> {
     let mut d = catalog_deserializer(root, before_v2);
-    d.read_object_value(|d| {
-        d.read_list(100, "catalog_entries", |d| {
-            d.read_object_value(|d| read_entry(d, stand_ins))
-        })
-    })
+    d.read_object_value(|d| d.read_list(100, "catalog_entries", |d| d.read_object_value(|d| read_entry(d, true))))
 }
 
 /// Fails where the catalog that a checkpoint is about to write could not be read again. The header still names the last
 /// one then, which the file goes on having.
 pub(super) fn check_catalog(root: &[u8], before_v2: bool) -> Result<()> {
-    read_entries(root, before_v2, false).map(|_| ())
+    let mut d = catalog_deserializer(root, before_v2);
+    // each entry goes as soon as it was read: together they take many times the bytes of the catalog
+    d.read_object_value(|d| {
+        d.read_list(100, "catalog_entries", |d| {
+            d.read_object_value(|d| read_entry(d, false).map(drop))
+        })
+    })
+    .map(|_: Vec<()>| ())
 }
 
 /// `CheckpointReader::ReadEntry`.
