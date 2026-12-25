@@ -221,6 +221,8 @@
 - A query with a subquery such as `x <> ANY (SELECT …)` or `x > ALL (SELECT …)` that is large enough to run on several threads no
   longer hangs without end. All earlier versions since at least 0.1.4 are affected
   ([#152](https://github.com/pintaildb/pintaildb/pull/152)).
+- A remote file whose server keeps asking for fewer requests (HTTP 429 or 503) gives its error in half the time, and the error
+  says how long the server asked to wait ([#149](https://github.com/pintaildb/pintaildb/pull/149)).
 
 ### Performance
 
