@@ -1230,6 +1230,8 @@ pub struct Binder<'a> {
     pub(super) null_extended: std::collections::HashSet<usize>,
     /// binding the argument of a TRY or HAS_ERROR, where aggregates and windows are refused
     pub(super) inside_try: bool,
+    /// Binding an entry of a file that is being opened ([`Self::or_unresolved`]).
+    loading: bool,
     /// binding the correlated columns of a subquery (`depth > 0` in C++'s binders)
     pub(super) binding_correlated: bool,
     /// rebinding a subquery whose expressions of this query's groups stand for the groups
@@ -1382,6 +1384,7 @@ impl<'a> Binder<'a> {
             left_of_join: Vec::new(),
             null_extended: std::collections::HashSet::new(),
             inside_try: false,
+            loading: false,
             binding_correlated: false,
             subquery_group_expressions: false,
             bound_views: Vec::new(),

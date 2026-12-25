@@ -4774,7 +4774,31 @@ impl Binder<'_> {
     /// are looked up, as C++ binds them in the schema of the table.
     pub fn bind_stored_table(&mut self, info: &CreateTableInfo, search_schema: &str) -> Result<LogicalOperator> {
         self.search_schema = Some(search_schema.to_string());
+        self.loading = true;
         self.bind_create_table(info).map(|bound| bound.plan)
+    }
+
+    /// What a table of a file being opened says as `expression`, which was bound to `bound`. Where that failed, as what
+    /// it names is gone or was only found along the search path of who made the table, the C++ baseline opens the file
+    /// all the same, as it binds the expression only when a statement needs it. So this is an expression that fails when
+    /// it is evaluated; a checkpoint writes what was parsed.
+    pub(super) fn or_unresolved(
+        &self,
+        bound: Result<BoundExpr>,
+        expression: &Expr,
+        ty: &LogicalType,
+    ) -> Result<BoundExpr> {
+        let error = match bound {
+            Err(error) if self.loading => error,
+            bound => return bound,
+        };
+        let functions = crate::function::BuiltinFunctions::get();
+        let set = functions.scalar("error").expect("a function of its own");
+        let message = format!("Cannot evaluate \"{expression}\", which the table has: {error}");
+        let message = vec![BoundExpr::constant(Value::varchar(message))];
+        let mut unresolved = crate::function::binder::bind_scalar_function(set, message, false, &|_| None)?;
+        unresolved.return_type = ty.clone();
+        Ok(unresolved)
     }
 
     pub(super) fn bind_create_table(&mut self, info: &CreateTableInfo) -> Result<BoundStatement> {
@@ -4869,7 +4893,8 @@ impl Binder<'_> {
                 binder.search_schema = self.search_schema.clone();
                 // the sequences of `nextval` are those of the statement's databases
                 binder.session = self.session.clone();
-                definition.default_value = Some(checked_cast(binder.bind_expression(default)?, &definition.ty)?);
+                let bound = (binder.bind_expression(default)).and_then(|bound| checked_cast(bound, &definition.ty));
+                definition.default_value = Some(self.or_unresolved(bound, default, &definition.ty)?);
                 definition.default_text = Some(default.to_string());
             }
             columns.push(definition);

@@ -1256,7 +1256,7 @@ impl<'a> Replay<'a> {
                     _ => unreachable!("an index has the info of an index"),
                 };
                 // the file has these rows under the index already, so they aren't checked again
-                if let Some((table, mut index)) = Binder::new(self.catalog).bind_create_index(&info)? {
+                if let Some((table, mut index)) = Binder::new(self.catalog).bind_stored_index(&info)? {
                     let name = key(&(table.schema.clone(), index.name.clone()));
                     index.storage_version = self.index_versions.get(&name).copied();
                     index.index_type = index_type;

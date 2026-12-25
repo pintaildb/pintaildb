@@ -416,6 +416,8 @@ enum FileAccess {
     WritesNotPorted,
     /// What its log has could not be written to it as it was opened, with why.
     NotWritten(String),
+    /// The key of an index can't be evaluated, so neither its table nor a checkpoint can be written: this is why.
+    UnresolvedIndex(String),
 }
 
 /// Which connections have a transaction open.
@@ -1341,7 +1343,7 @@ impl DatabaseInstance {
         } else if !storage::takes_checkpoints(&buffer) || db.has_foreign_indexes() {
             Some(FileAccess::WritesNotPorted)
         } else {
-            None
+            db.unresolved_index().map(FileAccess::UnresolvedIndex)
         };
         // `ROW_GROUP_SIZE`: the row groups the tables get from now on; those in the file keep the size they have
         let group_rows = options
@@ -1620,6 +1622,26 @@ impl DatabaseInstance {
             listing.cached_blocks = Some(file.buffer.eviction_queue());
         }
         listing
+    }
+
+    /// Why the key of an index of the file that was opened can't be evaluated, if there is one.
+    fn unresolved_index(&self) -> Option<String> {
+        let schemas = self.catalog.schemas();
+        let mut entries = schemas.iter().flat_map(|schema| schema.tables_and_views());
+        entries.find_map(|entry| match entry {
+            TableOrView::Table(table) => {
+                let indexes = table.indexes.read();
+                let mut unresolved = indexes.iter().filter_map(|index| {
+                    let reason = index.unresolved.as_ref()?;
+                    Some(format!(
+                        "Index \"{}\" of table \"{}\": {reason}",
+                        index.name, table.name
+                    ))
+                });
+                unresolved.next()
+            }
+            TableOrView::View(_) => None,
+        })
     }
 
     /// Whether an index came with an extension, as only that can build it again.
@@ -1953,6 +1975,10 @@ impl DatabaseInstance {
                      write-ahead log stay there. If the disk is full, make room, then open it again.\nOriginal error: \
                      \"{reason}\""
                 ),
+            )),
+            Some(FileAccess::UnresolvedIndex(reason)) => Err(Error::new(
+                ErrorKind::Catalog,
+                format!("This database can only be read, as the key of an index can't be evaluated.\n{reason}"),
             )),
             Some(FileAccess::WritesNotPorted) => Err(Error::not_implemented(
                 "writing to this database file is not yet ported to pintaildb: it is from a version before \

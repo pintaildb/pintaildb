@@ -122,6 +122,12 @@
   ([#103](https://github.com/pintaildb/pintaildb/pull/103)).
 - `year`, `month`, `day` and the other date parts of a TIMESTAMP_NS in the last nanoseconds of a day gave those of the next
   day, and a text whose time zone offset ends in a colon was read as a timestamp ([#103](https://github.com/pintaildb/pintaildb/pull/103)).
+- A database file opens again when a table uses a sequence, macro or type of a schema that comes later in the file, in a
+  default, a check, a generated column or an index. Files that earlier versions wrote and could not open any more open too,
+  with all their data ([#NN](https://github.com/pintaildb/pintaildb/pull/NN)).
+- A database file also opens when a macro or type that a table uses is gone, for example a temporary one: only statements that
+  need it fail, and say what is missing. With an index over such a macro the file can only be read
+  ([#NN](https://github.com/pintaildb/pintaildb/pull/NN)).
 
 ### Performance
 
