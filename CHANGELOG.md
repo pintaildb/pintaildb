@@ -22,7 +22,8 @@
   file from then on. Comments and triggers are not copied.
 
   **What to check otherwise:** tables that such a `MERGE` changed, and what was inserted into them after it. Lost changes are
-  not in the file; run the `MERGE` and the inserts again, or go back to a backup. If the file doesn't open, copy both files,
+  not in the file. After the update, run the `MERGE` again if its source is still the same, compare the rows inserted later with
+  where they came from, and add the missing ones; or go back to a backup. If the file doesn't open, copy both files,
   then move the log, `a.db.wal`, away: the database opens as it was at its last checkpoint, without everything that came
   after it.
 
@@ -74,6 +75,11 @@
   Write the field as `m['a']`, and the condition as `count(CASE WHEN x > 2 THEN 1 END)`; both give the right result. A field in
   such a condition needs the brackets too. The fix comes with 0.3.0, as it makes queries errors that run today, among them `SELECT
   x, (SELECT sum(m.a)) FROM t`: with the aggregate in the outer query, `x` has to be in `GROUP BY`. DuckDB gives the same errors.
+
+- **Known fault: an aggregate in a subquery can be taken for one of the outer query that is written the same way, in all versions
+  up to this one.** It needs a subquery in a subquery: in `SELECT (SELECT sum(x) + (SELECT sum(x) FROM u)) FROM t`, the second
+  `sum(x)` became that of `t`, which gives a wrong number or an error. Write the column of the inner aggregate with its table,
+  here `sum(u.x)`; that gives the right result. The fix comes with 0.3.0.
 
 ### Fixes
 
