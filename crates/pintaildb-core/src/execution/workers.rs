@@ -8,6 +8,9 @@
 //! once every task is done. A thread that waits for tasks of its own runs other tasks meanwhile, so a task may itself
 //! give the threads work.
 //!
+//! What it runs meanwhile may be any task of any query. So it must not hold a lock then that a task asks for: the task
+//! would wait for its own thread. What runs under such a lock runs on threads of its own instead ([`on_own_threads`]).
+//!
 //! The threads take tasks in a loop of their own ([`take_tasks`]), and one without a task sleeps until there is one, as
 //! C++'s threads wait on a semaphore. rayon's loop has it call `sched_yield` some 30 times first: on a machine with
 //! other work to do, macOS then lets it wait behind that work, and it came to the next pipeline when most of that was
@@ -15,8 +18,9 @@
 
 use parking_lot::Mutex;
 use pintaildb_common::Result;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, MutexGuard, OnceLock};
+use std::sync::{Arc, Barrier, MutexGuard, OnceLock, Weak};
 use std::thread::Thread;
 use std::time::Duration;
 
@@ -48,6 +52,64 @@ fn pool() -> &'static rayon::ThreadPool {
         });
         started.wait();
         pool
+    })
+}
+
+/// The threads of what runs apart from the shared ones ([`on_own_threads`]), started when it first has several tasks.
+struct OwnThreads {
+    count: usize,
+    pool: OnceLock<rayon::ThreadPool>,
+}
+
+thread_local! {
+    /// the threads that what runs on this thread uses in place of the shared ones
+    static OWN: RefCell<Weak<OwnThreads>> = const { RefCell::new(Weak::new()) };
+}
+
+impl OwnThreads {
+    /// Those of the calling thread, if it has some.
+    fn here() -> Option<Arc<Self>> {
+        OWN.with_borrow(Weak::upgrade)
+    }
+
+    fn pool(self: &Arc<Self>) -> &rayon::ThreadPool {
+        self.pool.get_or_init(|| {
+            let own = Arc::downgrade(self);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(self.count)
+                .thread_name(|index| format!("pintail-subquery-{index}"))
+                .stack_size(WORKER_STACK_SIZE)
+                .start_handler(move |_| OWN.set(own.clone()))
+                .build()
+                .expect("the threads of a subquery start")
+        })
+    }
+}
+
+/// Runs `work` apart from the shared threads if this is one of them (or of another subquery's), for as long as this
+/// thread holds a lock that they may wait for: on a thread started for it, which gives what it has for several threads to
+/// up to `threads` that are its own. This thread only waits, and takes no task meanwhile. The threads end with `work`.
+pub(crate) fn on_own_threads<T: Send>(threads: usize, work: impl FnOnce() -> T + Send) -> T {
+    if rayon::current_thread_index().is_none() {
+        return work();
+    }
+    let context = super::exchange::FragmentContext::capture();
+    let own = Arc::new(OwnThreads {
+        count: threads.max(1),
+        pool: OnceLock::new(),
+    });
+    std::thread::scope(|scope| {
+        let run = || {
+            OWN.set(Arc::downgrade(&own));
+            context.enter(work)
+        };
+        std::thread::Builder::new()
+            .name("pintail-subquery".into())
+            .stack_size(WORKER_STACK_SIZE)
+            .spawn_scoped(scope, run)
+            .expect("the thread of a subquery starts")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
 }
 
@@ -137,6 +199,9 @@ pub(crate) fn install<T: Send>(work: impl FnOnce() -> T + Send) -> T {
             sleeping().installed -= 1;
         }
     }
+    if let Some(own) = OwnThreads::here() {
+        return own.pool().install(carried(work));
+    }
     sleeping().installed += 1;
     let _installed = Installed;
     wake(usize::MAX);
@@ -145,13 +210,20 @@ pub(crate) fn install<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 
 /// Runs each of `tasks` on a thread at once, and gives what they returned, in their order, once all are done.
 pub(crate) fn run_all<T: Send, F: FnOnce() -> T + Send>(tasks: Vec<F>) -> Vec<T> {
+    let own = OwnThreads::here();
+    if own.is_some() && tasks.len() < 2 {
+        return tasks.into_iter().map(|task| task()).collect();
+    }
     let results: Vec<Mutex<Option<T>>> = tasks.iter().map(|_| Mutex::new(None)).collect();
-    pool().in_place_scope(|scope| {
+    let threads = own.as_ref().map_or_else(|| pool(), |own| own.pool());
+    threads.in_place_scope(|scope| {
         for (task, slot) in tasks.into_iter().zip(&results) {
             let task = carried(task);
             scope.spawn(move |_| *slot.lock() = Some(task()));
         }
-        wake(results.len());
+        if own.is_none() {
+            wake(results.len());
+        }
     });
     results
         .into_iter()
@@ -249,6 +321,56 @@ mod tests {
         );
         assert_eq!(doubled, vec![0, 1, 2, 3]);
         assert_eq!(targets, vec![0, 2, 4, 6]);
+    }
+
+    /// Every task asks for what one of them computes under a lock, on several threads that start more tasks: with the
+    /// shared threads, the one that computes would get such a task while it waits, and wait for itself.
+    #[test]
+    fn what_tasks_wait_for_runs_on_threads_of_its_own() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let shared = pool().current_num_threads();
+            for _ in 0..50 {
+                let result = Mutex::new(None);
+                let compute = || {
+                    assert!(OwnThreads::here().is_some());
+                    let sums = scoped(3, |outer| {
+                        std::thread::sleep(Duration::from_micros(200));
+                        // one of the three threads, which also gives work to the others
+                        assert!(rayon::current_num_threads() == 3 && OwnThreads::here().is_some());
+                        scoped(4, |inner| outer * inner).iter().sum::<usize>()
+                    });
+                    sums.iter().sum::<usize>()
+                };
+                let asked = scoped(4 * shared, |_| {
+                    assert!(OwnThreads::here().is_none());
+                    *result.lock().get_or_insert_with(|| on_own_threads(3, compute))
+                });
+                assert_eq!(asked, vec![18; 4 * shared]);
+            }
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(60))
+            .expect("no task waits for itself");
+    }
+
+    /// One task needs no threads but the one that runs it, and a panic goes on to the caller.
+    #[test]
+    fn threads_of_its_own_start_when_there_are_several_tasks() {
+        let started = scoped(1, |_| {
+            on_own_threads(8, || {
+                assert_eq!(run_all(vec![|| 5]), [5]);
+                OwnThreads::here().expect("those of this thread").pool.get().is_some()
+            })
+        });
+        assert_eq!(started, [false]);
+        let caught = scoped(1, |_| {
+            std::panic::catch_unwind(|| on_own_threads(2, || -> usize { panic!("in the subquery") })).is_err()
+        });
+        assert_eq!(caught, [true]);
+        // a thread that is none of the shared ones takes no tasks while it waits, and keeps to them
+        assert!(on_own_threads(2, || OwnThreads::here().is_none()));
     }
 
     /// Many small rounds from several threads at once, some with tasks that give work themselves, with rayon's own work
