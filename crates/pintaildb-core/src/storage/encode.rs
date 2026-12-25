@@ -34,10 +34,12 @@ pub fn fill_nulls(data: &mut [u8], width: usize, valid: &[bool]) {
     }
 }
 
-/// `RLECompressState`: values, then how often each repeats.
+/// `RLECompressState`: values, then from the next multiple of 8 bytes on how often each repeats. (Up to 0.2.4 without the
+/// gap, which newer versions of C++ don't read where it leaves the run lengths at an odd offset.)
 pub fn encode_rle(data: &[u8], width: usize, block_size: usize) -> Vec<Encoded> {
     const MAX_RUN: usize = u16::MAX as usize;
-    let max_entries = (block_size - HEADER_SIZE) / (width + 2);
+    // `MaxRLECount`: a multiple of 8, so that a full segment has no gap
+    let max_entries = (block_size - HEADER_SIZE) / (width + 2) / 8 * 8;
     let mut segments = Vec::new();
     let mut values: Vec<u8> = Vec::new();
     let mut counts: Vec<u8> = Vec::new();
@@ -46,6 +48,7 @@ pub fn encode_rle(data: &[u8], width: usize, block_size: usize) -> Vec<Encoded> 
         if *rows == 0 {
             return;
         }
+        values.resize(values.len().next_multiple_of(8), 0);
         let mut segment = Vec::with_capacity(HEADER_SIZE + values.len() + counts.len());
         segment.extend_from_slice(&((HEADER_SIZE + values.len()) as u64).to_le_bytes());
         segment.extend_from_slice(values);
@@ -692,6 +695,53 @@ pub fn is_signed(physical: PhysicalType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::compression::scan_rle;
+
+    /// C++ reads the run lengths of a segment only from a multiple of 2 bytes, and writes them from one of 8: also behind
+    /// an odd number of values of one byte, and in segments that are full.
+    #[test]
+    fn rle_run_lengths_are_aligned() {
+        const BLOCK: usize = 16384 - 8;
+        for width in [1usize, 2, 4, 8, 16] {
+            let most = (BLOCK - HEADER_SIZE) / (width + 2) / 8 * 8;
+            for runs in (1..=17).chain([most - 1, most, most + 1, 2 * most, 2 * most + 3]) {
+                let mut data = Vec::new();
+                for run in 0..runs {
+                    // two after one another differ, also in one byte
+                    let value: Vec<u8> = (0..width).map(|byte| (run >> (8 * (byte % 8))) as u8).collect();
+                    (0..1 + run % 3).for_each(|_| data.extend_from_slice(&value));
+                }
+                let what = format!("{runs} runs of {width} bytes");
+                let segments = encode_rle(&data, width, BLOCK);
+                assert_eq!(segments.len(), runs.div_ceil(most), "{what}");
+                let mut read = Vec::new();
+                for (at, (segment, rows)) in segments.iter().enumerate() {
+                    let here = most.min(runs - at * most);
+                    let counts_at = u64::from_le_bytes(segment[..8].try_into().unwrap()) as usize;
+                    assert_eq!(counts_at, HEADER_SIZE + (here * width).next_multiple_of(8), "{what}");
+                    assert_eq!(segment.len(), counts_at + here * 2, "{what}");
+                    assert!(segment.len() <= BLOCK, "{what}: {} bytes", segment.len());
+                    assert!(
+                        segment[HEADER_SIZE + here * width..counts_at]
+                            .iter()
+                            .all(|byte| *byte == 0)
+                    );
+                    scan_rle(segment, *rows, width, &mut read).unwrap();
+                }
+                assert!(read == data, "{what}");
+            }
+        }
+    }
+
+    /// What versions up to 0.2.4 wrote: three runs of one byte, with their lengths right behind them.
+    #[test]
+    fn rle_run_lengths_at_an_odd_offset_are_read() {
+        let mut segment = 11u64.to_le_bytes().to_vec();
+        segment.extend_from_slice(&[7, 8, 9, 2, 0, 1, 0, 3, 0]);
+        let mut read = Vec::new();
+        scan_rle(&segment, 6, 1, &mut read).unwrap();
+        assert_eq!(read, [7, 7, 8, 9, 9, 9]);
+    }
 
     /// The size that decides whether a vector is packed at all is the size it has when packed, also at the edges: 0 and
     /// 64 bits, exceptions only, and one value.

@@ -341,11 +341,12 @@ impl Stats {
     }
 }
 
-/// The types of the children of `ty` that statistics have: a LIST's or ARRAY's element, a STRUCT's fields.
+/// The types of the children of `ty` that statistics have: the element of a LIST, an ARRAY or a MAP, the fields of a
+/// STRUCT, the tag and the members of a UNION.
 fn child_types(ty: &LogicalType) -> Vec<LogicalType> {
-    match ty.id() {
-        LogicalTypeId::List | LogicalTypeId::Array => ty.child_type().cloned().into_iter().collect(),
-        LogicalTypeId::Struct => ty.struct_children().iter().map(|(_, ty)| ty.clone()).collect(),
+    match ty.physical_type() {
+        PhysicalType::List | PhysicalType::Array => ty.child_type().cloned().into_iter().collect(),
+        PhysicalType::Struct => ty.struct_children().iter().map(|(_, ty)| ty.clone()).collect(),
         _ => Vec::new(),
     }
 }
