@@ -145,6 +145,11 @@
 - `lead` and `lag` with ORDER BY and IGNORE NULLS inside the function give the right row, and a window with
   `RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING` ordered by its own PARTITION BY column no longer ends in an error
   ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
+- Filters by a function of a LIST or MAP column with NULLs, such as `len(l) = 3` or `list_sum(l) > 0`, find all their rows. They
+  could find none, also in Parquet files without NULLs, and DELETE and UPDATE with such a filter left rows out
+  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+- `list_contains` and other searches in filters on a list column of a Parquet file find their rows where the lists have many NULL
+  elements ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
 
 ### Performance
 
