@@ -319,10 +319,15 @@ thread_local! {
 /// a database file, and the aggregate of a list as it runs. `bit_and` and its kin then take every type, as they did up to 0.2.x, so that a
 /// file that uses them over another type still opens and its tables can still be written.
 pub fn as_bound_before<T>(f: impl FnOnce() -> T) -> T {
-    let before = BOUND_BEFORE.with(|bound| bound.replace(true));
-    let result = f();
-    BOUND_BEFORE.with(|bound| bound.set(before));
-    result
+    /// Sets the flag back, also when `f` panics: the thread may go on to bind other statements.
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BOUND_BEFORE.with(|bound| bound.set(self.0));
+        }
+    }
+    let _reset = Reset(BOUND_BEFORE.with(|bound| bound.replace(true)));
+    f()
 }
 
 /// The `bit_and`, `bit_or` or `bit_xor` of any type, for what was bound before ([`as_bound_before`]).
@@ -839,6 +844,21 @@ mod tests {
                 assert_eq!(bound(name, ty), Err(no_match(name, ty)));
             }
         }
+    }
+
+    #[test]
+    fn a_panic_ends_what_was_bound_before() {
+        let date = LogicalType::DATE;
+        let any = Ok(("bit_or".to_string(), date.clone(), date.clone()));
+        assert_eq!(as_bound_before(|| bound("bit_or", &date)), any);
+        assert_eq!(bound("bit_or", &date), Err(no_match("bit_or", &date)));
+        // one inside of another leaves the outer one on
+        as_bound_before(|| {
+            as_bound_before(|| ());
+            assert_eq!(bound("bit_or", &date), any);
+        });
+        std::panic::catch_unwind(|| as_bound_before(|| panic!("while binding"))).unwrap_err();
+        assert_eq!(bound("bit_or", &date), Err(no_match("bit_or", &date)));
     }
 
     #[test]
