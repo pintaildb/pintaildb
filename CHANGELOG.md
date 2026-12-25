@@ -190,7 +190,7 @@
   60 million rows, a `memory_limit` of 1 GB and 16 threads it takes about a tenth less time and writes 30 % less
   ([#105](https://github.com/pintaildb/pintaildb/pull/105)).
 - Lists made from columns, as in `max([a, b])` or `len([a, b, c])`, are built much faster: queries that spend most of their time
-  on it take a fifth of the time or less. `array_value(a, b, c)` gains too ([#111](https://github.com/pintaildb/pintaildb/pull/111)).
+  on it take about a fifth of the time or less. `array_value(a, b, c)` gains too ([#111](https://github.com/pintaildb/pintaildb/pull/111)).
 
 ## 0.2.2
 
