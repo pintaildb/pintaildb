@@ -187,6 +187,9 @@
   ([#127](https://github.com/pintaildb/pintaildb/pull/127)).
 - `list_contains` and other searches in filters on a list column of a Parquet file find their rows where the lists have many NULL
   elements ([#127](https://github.com/pintaildb/pintaildb/pull/127)).
+- A query with a subquery such as `x <> ANY (SELECT …)` or `x > ALL (SELECT …)` that is large enough to run on several threads no
+  longer hangs without end. All earlier versions since at least 0.1.4 are affected
+  ([#152](https://github.com/pintaildb/pintaildb/pull/152)).
 
 ### Performance
 
