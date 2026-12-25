@@ -60,6 +60,8 @@
   the parameter of a lambda, and for subqueries in subqueries ([#143](https://github.com/pintaildb/pintaildb/pull/143)).
 - BOOLEAN, TINYINT and UTINYINT columns are stored so that DuckDB 2.0 can read them, and the statistics of MAP and UNION columns
   cover the whole table ([#156](https://github.com/pintaildb/pintaildb/pull/156)).
+- A database on a web server, S3 or Azure is no longer opened without its log when the server refuses that log or doesn't answer,
+  and the log of an address with parameters is found ([#158](https://github.com/pintaildb/pintaildb/pull/158)).
 
 ## 0.2.4
 
