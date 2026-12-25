@@ -143,11 +143,15 @@ fn named_types_and_views() {
             wrong(&mut conn, column, aggregate);
         }
     }
-    // (`avg` of a DECIMAL can differ from `list_avg` in the last digit)
-    let sums = "SELECT count(*) FROM sums JOIN (SELECT i, sum(y) AS d, avg(y) AS e, sum(z) AS f
-                    FROM (SELECT i, unnest(m) AS y, unnest(x) AS z FROM t) GROUP BY i) USING (i)
-                WHERE a IS DISTINCT FROM d OR abs(b - e) > 1e-9 OR c IS DISTINCT FROM f";
-    assert_eq!(one(&mut conn, sums), "0");
+    // (each on its own: next to a `sum`, an `avg` is made from that sum, which can change its last digit)
+    for (result, aggregate, column) in [("a", "sum", "m"), ("b", "avg", "m"), ("c", "sum", "x")] {
+        let sql = format!(
+            "SELECT count(*) || ' ' || count(*) FILTER (WHERE {result} IS DISTINCT FROM expected)
+             FROM sums JOIN (SELECT i, {aggregate}(y) AS expected FROM (SELECT i, unnest({column}) AS y FROM t)
+                             GROUP BY i) USING (i)"
+        );
+        assert_eq!(one(&mut conn, &sql), "3000 0", "{aggregate} of {column}");
+    }
     drop(conn);
     std::fs::remove_dir_all(&folder).unwrap();
 }
