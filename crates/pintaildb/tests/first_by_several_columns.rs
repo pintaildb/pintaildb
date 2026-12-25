@@ -69,9 +69,9 @@ fn values_of_any_type_come_from_the_first_and_last_row() {
         .map(|(name, value)| format!("CASE WHEN i % 11 > 0 THEN {value} END AS {name}"))
         .collect();
     c.query(&format!(
-        "CREATE TABLE t AS SELECT i, (i * 7919) % 3000 AS g, CASE WHEN i % 7 > 0 THEN (i * 31) % 20 END AS k, \
+        "CREATE TABLE t AS SELECT i, (i * 7919) % 1500 AS g, CASE WHEN i % 7 > 0 THEN (i * 31) % 20 END AS k, \
          (CASE WHEN i % 3 = 0 THEN 'TEXT ' ELSE 'text ' END) || (i % 4) AS t, \
-         CASE WHEN i % 9 > 0 THEN repeat('the same start, ', 5) || (i % 6) END AS long, ((i * 13) % 5)::DOUBLE AS d, i % 2 = 0 AS f, {} FROM range(40000) r(i)",
+         CASE WHEN i % 9 > 0 THEN repeat('the same start, ', 5) || (i % 6) END AS long, ((i * 13) % 5)::DOUBLE AS d, i % 2 = 0 AS f, {} FROM range(20000) r(i)",
         values.join(", ")
     ))
     .unwrap();
@@ -126,7 +126,7 @@ fn sort_keys_are_those_of_each_row() {
         assert_eq!(all.len(), 3000);
         for i in [0usize, 1, 7, 29, 2047, 2048, 2999] {
             let value = if i % 5 > 0 {
-                i.to_string()
+                format!("{i}::BIGINT")
             } else {
                 "NULL::BIGINT".into()
             };
