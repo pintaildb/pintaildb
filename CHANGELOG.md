@@ -55,6 +55,9 @@
 
 ### Fixes
 
+- An `INSERT` could store wrong values, or never end, when its query read the table it writes to in the right side of a
+  `LATERAL` or in the recursive part of a `WITH RECURSIVE`: those parts also found the rows the statement had added so
+  far. They now see the table as it was before the statement ([#N](https://github.com/pintaildb/pintaildb/pull/N)).
 - Large inserts inside `BEGIN … COMMIT` go to the database file as they run, instead of staying in memory until the commit: 20
   million rows take 63 MB at a `memory_limit` of 1 GB, where they took 2.6 GB. Tables with keys or indexes still need their
   rows in memory, and so do `ALTER TABLE`, `MERGE`, and `UPDATE` or `DELETE` with `RETURNING` later in the same transaction.
