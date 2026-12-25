@@ -46,6 +46,13 @@
   table or `shop.main.t` for the other. Views, macros, triggers, defaults and generated columns that are saved go on meaning
   the schema
   ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- `bit_and`, `bit_or`, `bit_xor` and `list_bit_and`, `list_bit_or`, `list_bit_xor` take only integers and BIT, as in DuckDB. Over
+  whole numbers in a DECIMAL they worked and are an error now: cast them, as in `bit_and(x::BIGINT)` or
+  `list_bit_and(xs::BIGINT[])`. Over most other types they gave NULL, a wrong number or a cast error; for BOOLEAN there are
+  `bool_and(x)` and `bool_or(x)`. Tables in existing database files work as before, with their CHECKs, defaults, indexes and
+  generated columns. Views and macros that use such a type have to be created again with the cast, and exported databases with
+  such definitions need it in their `schema.sql` before they are imported
+  ([#126](https://github.com/pintaildb/pintaildb/pull/126)).
 
 ### New features
 
@@ -63,6 +70,9 @@
 - **`lttb(x, y, n)`** reduces a series of points to at most `n` that keep the shape of its line, for charts of many rows:
   `SELECT unnest(lttb(ts, price, 500 ORDER BY ts)) FROM trades`. `x` is a number or a timestamp, `y` a number
   ([#96](https://github.com/pintaildb/pintaildb/pull/96)).
+- **Linear models in SQL:** `linear_regression(y, [a, b])` and `ridge_regression(y, [a, b], alpha)` fit a model, one for each group
+  with `GROUP BY`, and `linear_predict(model, [a, b])` uses it. A model is a value that a table can keep, and is the same on every
+  run ([#133](https://github.com/pintaildb/pintaildb/pull/133)).
 - **Aggregates written in Rust** (`pintaildb::udf`) can run on all threads and count towards `memory_limit`: implement
   `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before
   ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
@@ -169,8 +179,9 @@
 - `lead` and `lag` with ORDER BY and IGNORE NULLS inside the function give the right row, and a window with
   `RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING` ordered by its own PARTITION BY column no longer ends in an error
   ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
-- `list_bit_and`, `list_bit_or` and `list_bit_xor` over DECIMAL no longer give a wrong number: `list_bit_and([6.0])` was 60.0
-  ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
+- `sum_no_overflow` over UBIGINT, HUGEINT and UHUGEINT gives the sum instead of ending with a panic, and `bit_and`, `bit_or` and
+  `bit_xor` over VARIANT work on its numbers instead of giving NULL
+  ([#126](https://github.com/pintaildb/pintaildb/pull/126)).
 - An `INSERT` could store wrong values, or never end, when its query read the table it writes to in the right side of a
   `LATERAL` or in the recursive part of a `WITH RECURSIVE`: those parts also found the rows the statement had added so
   far. They now see the table as it was before the statement ([#124](https://github.com/pintaildb/pintaildb/pull/124)).
@@ -187,12 +198,26 @@
   ([#127](https://github.com/pintaildb/pintaildb/pull/127)).
 - `list_contains` and other searches in filters on a list column of a Parquet file find their rows where the lists have many NULL
   elements ([#127](https://github.com/pintaildb/pintaildb/pull/127)).
+- A database file opens again when a table uses a sequence, macro or type of a schema that comes later in the file, in a
+  default, a check, a generated column or an index. Files that earlier versions wrote and could not open any more open too,
+  with all their data ([#115](https://github.com/pintaildb/pintaildb/pull/115)).
+- A database file also opens when a macro or type that a table uses is gone, for example a temporary one: only statements that
+  need it fail, and say what is missing. With an index over such a macro the file can only be read
+  ([#115](https://github.com/pintaildb/pintaildb/pull/115)).
 
 ### Performance
 
+- `first`, `last`, `any_value`, `arg_min` and `arg_max` without GROUP BY use all threads, and so do sums and other aggregates in
+  the same SELECT. The result stays that of one thread
+  ([#131](https://github.com/pintaildb/pintaildb/pull/131)).
 - `first`, `last` and `any_value` with ORDER BY several columns are about 3 to 4 times as fast, and so are `arg_min` and
   `arg_max` of DOUBLE, FLOAT, BOOLEAN and INTERVAL values
   ([#118](https://github.com/pintaildb/pintaildb/pull/118)).
+- `INSERT … SELECT` of many rows writes them on all threads, as `CREATE TABLE AS` does, in the order in which the query gives
+  them (without an `ORDER BY`, that can change from run to run for some joins and groups, as before). It stays on one thread
+  where the query reads the table it inserts into, for a table with a foreign key to itself, and with `RETURNING` or
+  `ON CONFLICT`
+  ([#121](https://github.com/pintaildb/pintaildb/pull/121)).
 - Saving tables is faster: `CREATE TABLE AS` and `COPY FROM` of a wide table with numbers, dates and texts take about half the
   time with one thread and about 0.6 of it with eight, and columns of DOUBLEs are saved 4 to 13 times as fast. The files stay
   the same ([#46](https://github.com/pintaildb/pintaildb/pull/46)).
@@ -267,6 +292,9 @@
 - ARRAY columns of numbers are read faster from a database file, above all when a filter keeps few rows: with 1 in 1000 rows of
   arrays of ten numbers, a query takes 0.2 to 0.3 of the time. Threads now share the work on a large row group, and less memory is
   needed ([#119](https://github.com/pintaildb/pintaildb/pull/119)).
+- `md5`, `md5_number`, `sha1`, `sha256` and `hex` of a text are 4 to 7 times faster over short texts: `max(md5(s))` over 5 million
+  rows takes 1.3 instead of 8.6 s on one thread. `to_base64` takes about 0.6 of the time
+  ([#137](https://github.com/pintaildb/pintaildb/pull/137)).
 - `list_sum`, `list_max` and the other aggregates of lists, `list_contains` and `list_position` are much faster: over lists and
   arrays of ten numbers, queries that spend most of their time on them take about a tenth of the time on one thread, and
   less than a third on 8 ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
@@ -274,9 +302,11 @@
   ([#125](https://github.com/pintaildb/pintaildb/pull/125)).
 - `GROUP BY` with many groups is faster on one thread: `sum`, `avg` and `count` over 20 million rows in 2 million groups take 0.8 of the
   time ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
-- `md5`, `md5_number`, `sha1`, `sha256` and `hex` of a text are 4 to 7 times faster over short texts: `max(md5(s))` over 5 million
-  rows takes 1.3 instead of 8.6 s on one thread. `to_base64` takes about 0.6 of the time
-  ([#137](https://github.com/pintaildb/pintaildb/pull/137)).
+- `count(*)` with a filter no longer reads the LIST, ARRAY and MAP columns of a table that it doesn't use. In a
+  database file of 5 million rows, a list column beside the filtered one made such a query take about 660 ms instead of 14
+  ([#130](https://github.com/pintaildb/pintaildb/pull/130)).
+- Database files with deleted rows open faster: finding the ids of the rows no longer takes a step for each row that is left
+  ([#134](https://github.com/pintaildb/pintaildb/pull/134)).
 
 ## 0.2.3
 

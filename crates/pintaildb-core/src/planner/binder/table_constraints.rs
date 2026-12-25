@@ -303,7 +303,11 @@ impl Binder<'_> {
             match constraint {
                 Constraint::Check(check) => {
                     slots[slot] = Some(TableConstraint::Check {
-                        expression: self.bind_check(table, columns, check)?,
+                        expression: self.or_unresolved(
+                            self.bind_check(table, columns, check),
+                            check,
+                            &LogicalType::INTEGER,
+                        )?,
                         parsed: check.clone(),
                         text: constraint.to_string(),
                     });
