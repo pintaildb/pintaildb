@@ -6002,9 +6002,11 @@ impl PhysicalAggregate {
     }
 
     fn with_digests(mut self) -> Self {
+        // (values wait within one limit for all of them)
+        let waiting = Arc::default();
         let digest = |a| {
             self.makes_digest(a)
-                .then(super::ordered_digests::OrderedDigest::default)
+                .then(|| super::ordered_digests::OrderedDigest::new(Arc::clone(&waiting)))
         };
         self.digests = self.aggregates.iter().map(digest).collect();
         self

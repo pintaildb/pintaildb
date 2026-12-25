@@ -119,11 +119,19 @@ pub(super) struct OrderedDigest {
     /// taken before `work`, never while `work` is locked
     order: Mutex<Order>,
     work: Mutex<Work>,
-    /// what the values that wait take
+    /// what the values that wait take, also those of the other digests of the query's SELECT
     waiting: Arc<AtomicUsize>,
 }
 
 impl OrderedDigest {
+    /// `waiting` is that of all digests made together.
+    pub fn new(waiting: Arc<AtomicUsize>) -> Self {
+        Self {
+            waiting,
+            ..Self::default()
+        }
+    }
+
     /// A thread starts on a pipeline. `state` gives the digest of the rows before the pipeline, if there were any.
     pub fn start_thread(&self, state: impl FnOnce() -> Option<Folding>) {
         let mut order = self.order.lock();
@@ -394,6 +402,32 @@ mod tests {
             assert!(pieces[..whole].iter().all(|piece| piece.len() == DigestInput::PIECE));
             assert_eq!(pieces.concat(), values);
         }
+    }
+
+    /// What waits for one digest pauses the threads of all that are made together, until it is folded.
+    #[test]
+    fn digests_wait_within_one_limit() {
+        let waiting = Arc::default();
+        let [one, other] = [0; 2].map(|_| OrderedDigest::new(Arc::clone(&waiting)));
+        let limit = PAUSE_BYTES.min(temporary::current().limit() / PAUSE_SHARE);
+        let collect = |count: usize| {
+            let mut input = DigestInput::default();
+            input.extend_from_slice(&vec![1.5; count]);
+            input.fractions = Some(Value::float(0.5));
+            let mut collected = one.collect();
+            collected.count(&mut input).unwrap();
+            (input, collected)
+        };
+        one.start_thread(|| None);
+        // the second morsel waits for the first
+        let (input, collected) = collect(limit / size_of::<f64>() + DigestInput::PIECE);
+        one.done(1, input, collected).unwrap();
+        assert!(one.is_behind() && other.is_behind());
+        let (input, collected) = collect(10);
+        one.done(0, input, collected).unwrap();
+        assert!(!one.is_behind() && !other.is_behind());
+        assert!(one.end_thread().unwrap().is_some());
+        assert_eq!(waiting.load(Ordering::Relaxed), 0);
     }
 
     #[test]
