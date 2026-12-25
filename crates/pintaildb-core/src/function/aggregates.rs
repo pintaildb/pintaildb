@@ -4033,6 +4033,8 @@ pub fn combine_states(kind: AggregateKind, left: AggregateState, right: Aggregat
         (S::Value(None), other) | (other, S::Value(None)) => other,
         (S::Value(Some(a)), S::Value(Some(b))) => match kind {
             AggregateKind::Last => S::Value(Some(b)),
+            // any_value skips NULLs, which a state has only until there is another value
+            AggregateKind::AnyValue if a.is_null() => S::Value(Some(b)),
             AggregateKind::SumBignum => {
                 return Err(crate::unported("combining states of the sum of BIGNUMs"));
             }
@@ -8499,13 +8501,14 @@ impl AggregateFunction {
                 }
             }
             First | Last | AnyValue => {
-                for &(row, group) in rows {
+                for (at, &(row, group)) in rows.iter().enumerate() {
                     let AggregateState::Value(current) = &mut states[group] else {
                         unreachable!("a value state");
                     };
                     let take = match self.kind {
                         First => current.is_none(),
-                        Last => true,
+                        // of rows of a group that follow each other, such as all rows without GROUP BY, only the last
+                        Last => rows.get(at + 1).is_none_or(|&(_, next)| next != group),
                         // any_value skips NULLs
                         _ => current.as_ref().is_none_or(|value| value.is_null()),
                     };
