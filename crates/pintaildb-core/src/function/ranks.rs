@@ -14,9 +14,28 @@ use pintaildb_common::Result;
 /// A task, which gets its number.
 pub(crate) type Task<'a> = dyn Fn(usize) -> Result<()> + Sync + 'a;
 
-/// Runs a task for each number below the first argument, on threads or one after another, and returns when all are done
-/// or one failed.
-pub(crate) type Run<'a> = &'a dyn Fn(usize, &Task) -> Result<()>;
+/// What a search gets from the operator it is for.
+pub(crate) trait Help {
+    /// Runs a task for each number below `parts`, on threads or one after another, and returns when all are done or one
+    /// failed.
+    fn run(&self, parts: usize, task: &Task) -> Result<()>;
+
+    /// Room for so many bytes within the memory limit, given back when it is dropped; `None` if there is none.
+    fn room(&self, bytes: usize) -> Option<Box<dyn std::any::Any>>;
+}
+
+/// A function that runs the tasks, where nobody counts the memory.
+impl<F: Fn(usize, &Task) -> Result<()>> Help for F {
+    fn run(&self, parts: usize, task: &Task) -> Result<()> {
+        self(parts, task)
+    }
+
+    fn room(&self, _bytes: usize) -> Option<Box<dyn std::any::Any>> {
+        Some(Box::new(()))
+    }
+}
+
+pub(crate) type Run<'a> = &'a dyn Help;
 
 /// [`Run`] on this thread.
 pub(crate) fn alone(parts: usize, task: &Task) -> Result<()> {
@@ -34,6 +53,9 @@ const PART: usize = 1 << 17;
 const BLOCK: usize = 1024;
 /// A pass for several places copies about this part of the values at most; more places take more passes.
 const COPIED: usize = 4;
+/// What a pass holds for each value it copies: twice its size while the lists of the copies grow, then once more where
+/// those of the threads come together.
+const HELD: usize = 3;
 /// Of how many places from one stretch of values on it is sorted, rather than each of them looked for.
 const SORTED_PLACES: usize = 4;
 
@@ -91,7 +113,17 @@ impl<'a, T: KeptNumber + Send + Sync> Ranks<'a, T> {
             self.sample = self.sample();
         }
         let sampled = self.sample.len();
-        let most = (sampled / COPIED).max(2 * MARGIN);
+        let least = 2 * MARGIN;
+        let mut most = (sampled / COPIED).max(least).min(places.len().saturating_mul(least));
+        // smaller passes where the memory limit leaves no room for that, down to one that is around a single place
+        let _room = loop {
+            let copied = most as u128 * self.count as u128 / sampled.max(1) as u128;
+            let room = self.run.room(copied as usize * HELD * size_of::<T>());
+            if room.is_some() || most <= least {
+                break room;
+            }
+            most = (most / 2).max(least);
+        };
         // the stretches of the sample the places are in, those of a pass at a time
         let (mut stretches, mut first): (Vec<(usize, usize)>, usize) = (Vec::new(), 0);
         for (i, &at) in places.iter().enumerate() {
@@ -148,7 +180,7 @@ impl<'a, T: KeptNumber + Send + Sync> Ranks<'a, T> {
         let parts: Vec<&[T]> = self.lists.iter().flat_map(|list| list.chunks(PART)).collect();
         let found: Vec<parking_lot::Mutex<Option<Gaps<T>>>> =
             parts.iter().map(|_| parking_lot::Mutex::new(None)).collect();
-        (self.run)(parts.len(), &|part| {
+        self.run.run(parts.len(), &|part| {
             pintaildb_common::interrupt::check()?;
             *found[part].lock() = Some(Gaps::of(parts[part], &cuts, &copied));
             Ok(())
@@ -178,7 +210,7 @@ impl<'a, T: KeptNumber + Send + Sync> Ranks<'a, T> {
             }
         }
         let values = parking_lot::Mutex::new(Vec::with_capacity(places.len()));
-        (self.run)(wanted.len(), &|at| {
+        self.run.run(wanted.len(), &|at| {
             let found = wanted[at].find();
             values.lock().extend(found);
             Ok(())
@@ -215,7 +247,7 @@ impl<'a, T: KeptNumber + Send + Sync> Ranks<'a, T> {
         let parts: Vec<&[T]> = self.lists.iter().flat_map(|list| list.chunks(PART)).collect();
         let found: Vec<parking_lot::Mutex<Option<Around<T>>>> =
             parts.iter().map(|_| parking_lot::Mutex::new(None)).collect();
-        (self.run)(parts.len(), &|part| {
+        self.run.run(parts.len(), &|part| {
             pintaildb_common::interrupt::check()?;
             *found[part].lock() = Some(Around::of(parts[part], low, high));
             Ok(())
@@ -456,6 +488,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Little room makes for more passes, and changes no value.
+    #[test]
+    fn passes_fit_the_room_there_is() {
+        struct Tight {
+            limit: usize,
+            given: std::cell::Cell<usize>,
+            passes: std::cell::Cell<usize>,
+        }
+        impl Help for Tight {
+            fn run(&self, parts: usize, task: &Task) -> Result<()> {
+                self.passes.set(self.passes.get() + 1);
+                alone(parts, task)
+            }
+            fn room(&self, bytes: usize) -> Option<Box<dyn std::any::Any>> {
+                (bytes <= self.limit).then(|| {
+                    self.given.set(bytes);
+                    Box::new(()) as Box<dyn std::any::Any>
+                })
+            }
+        }
+        const N: usize = 400_000;
+        let values: Vec<i64> = (0..N as i64).map(|i| i * 7919 % N as i64).collect();
+        let places: Vec<usize> = (0..N).step_by(N / 101).collect();
+        let mut passes = Vec::new();
+        for limit in [usize::MAX, N * 2, 0] {
+            let help = Tight {
+                limit,
+                given: std::cell::Cell::default(),
+                passes: std::cell::Cell::default(),
+            };
+            let mut ranks = Ranks::new(vec![&values], &help);
+            ranks.look_for(&places).unwrap();
+            assert!(help.given.get() <= limit && (limit == 0 || help.given.get() > 0));
+            passes.push(help.passes.get());
+            for &at in &places {
+                assert_eq!(ranks.value(at).unwrap(), at as i64);
+            }
+        }
+        assert!(
+            passes.is_sorted() && passes[0] < passes[1] && passes[1] < passes[2],
+            "{passes:?}"
+        );
     }
 
     #[test]

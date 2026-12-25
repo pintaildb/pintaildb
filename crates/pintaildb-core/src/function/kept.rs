@@ -596,7 +596,7 @@ impl KeptQuantile {
     }
 
     /// The result where it is a DOUBLE of numbers, without a [`Value`] in between: `Some(None)` is NULL.
-    pub fn double(&mut self, kind: Holistic, ty: &LogicalType, run: Run) -> Result<Option<Option<f64>>> {
+    pub(crate) fn double(&mut self, kind: Holistic, ty: &LogicalType, run: Run) -> Result<Option<Option<f64>>> {
         if *ty != LogicalType::DOUBLE {
             return Ok(None);
         }
@@ -667,7 +667,7 @@ impl KeptQuantile {
     }
 
     /// The result, of type `ty`. The values change places.
-    pub fn finish(&mut self, kind: Holistic, ty: &LogicalType, run: Run) -> Result<Value> {
+    pub(crate) fn finish(&mut self, kind: Holistic, ty: &LogicalType, run: Run) -> Result<Value> {
         if let Some(result) = self.double(kind, ty, run)? {
             return Ok(result.map_or_else(|| Value::null(ty.clone()), Value::double));
         }

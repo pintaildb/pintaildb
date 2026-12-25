@@ -6728,7 +6728,7 @@ impl AggregateFunction {
 
     /// [`Self::finalize_list_into`] of states that are not needed afterwards: the values they keep change places, and
     /// texts and values go into the column without a copy of all of them.
-    pub fn finish_list_into(
+    pub(crate) fn finish_list_into(
         &self,
         states: &mut StateList,
         range: std::ops::Range<usize>,
