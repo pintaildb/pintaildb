@@ -189,7 +189,7 @@ impl ScalarUdf for Predict {
 impl ScalarUdfExecutor for Predict {
     fn execute(&self, arguments: &DataChunk, result: &mut Vector) -> Result<()> {
         result.prepare_flat(arguments.len().max(1));
-        each_value("linear_predict", arguments, |row, value| {
+        each_value("linear_predict", arguments, false, |row, value| {
             match value {
                 Some(value) => result.data_mut::<f64>()[row] = value,
                 None => result.set_null(row, true),
@@ -200,10 +200,11 @@ impl ScalarUdfExecutor for Predict {
 }
 
 /// `intercept + weights · x` for each row of `(model, x)`, `None` where any of these is NULL. The first two fields of the model
-/// are its intercept and weights; `function` is for errors.
+/// are its intercept and weights; `function` is for errors. An input that is NaN or infinite gives a value that is.
 pub fn each_value(
     function: &str,
     arguments: &DataChunk,
+    inputs_have_to_be_finite: bool,
     mut give: impl FnMut(usize, Option<f64>) -> Result<()>,
 ) -> Result<()> {
     let count = arguments.len();
@@ -230,9 +231,16 @@ pub fn each_value(
             )));
         }
         let products = weights_at
-            .zip(inputs_at)
+            .zip(inputs_at.clone())
             .map(|(w, x)| weights.value(w) * inputs.value(x));
-        give(row, Some(intercept + products.sum::<f64>()))?;
+        let value = intercept + products.sum::<f64>();
+        if !value.is_finite() && inputs_have_to_be_finite {
+            let mut inputs = inputs_at.map(|at| inputs.value(at)).enumerate();
+            if let Some((at, input)) = inputs.find(|(_, input)| !input.is_finite()) {
+                return Err(invalid(format!("{function}: input {} is {input}", at + 1)));
+            }
+        }
+        give(row, Some(value))?;
     }
     Ok(())
 }
