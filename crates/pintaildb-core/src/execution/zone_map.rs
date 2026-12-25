@@ -2823,7 +2823,7 @@ mod tests {
     fn nulls_without_bounds_are_not_only_nulls() {
         let list = LogicalType::list(LogicalType::BIGINT);
         let column = BoundExpr::new(BoundExprKind::Reference(0), list);
-        let function = crate::function::lists::bind_list_function("list_reverse", vec![column]).unwrap();
+        let function = crate::function::generic::bind_generic_function("list_reverse", vec![column]).unwrap();
         let filter = BoundExpr::new(
             BoundExprKind::Operator {
                 op: BoundOperator::IsNotNull,
