@@ -944,9 +944,9 @@ mod tests {
         DataChunk::from_columns(vec![key, place], STANDARD_VECTOR_SIZE)
     }
 
-    /// Gives a sort the morsels from `threads` threads, each to whoever is free. The last thread takes one only, so
-    /// that the others don't wait for it.
-    fn rows_on_threads(threads: usize) -> (SortRows, Result<Vec<()>>) {
+    /// Gives a sort the morsels from `threads` threads, each to whoever is free, and calls `each` before each. The last
+    /// thread takes one only, so that the others don't wait for it.
+    fn rows_on_threads(threads: usize, each: impl Fn(&SortRows) + Sync) -> (SortRows, Result<Vec<()>>) {
         let types = vec![LogicalType::BIGINT, LogicalType::BIGINT];
         let rows = SortRows::new(types, vec![(0, OrderModifiers::ASC_NULLS_LAST)]);
         let next = AtomicUsize::new(0);
@@ -957,6 +957,7 @@ mod tests {
                 if morsel >= MORSELS {
                     break;
                 }
+                each(&rows);
                 for number in 0..MORSEL_CHUNKS {
                     rows.sink_on_thread(&mut local, morsel, &chunk_of(morsel, number))?;
                 }
@@ -970,6 +971,37 @@ mod tests {
         (rows, result)
     }
 
+    /// Whether the rows of [`rows_on_threads`] come out complete and in order.
+    fn is_sorted_input(rows: &SortRows) -> bool {
+        rows.finish().unwrap();
+        let mut found = Vec::new();
+        while let Some(chunk) = rows.next_merged().unwrap() {
+            let (keys, places) = (chunk.column(0).data::<i64>(), chunk.column(1).data::<i64>());
+            found.extend((0..chunk.len()).map(|row| (keys[row], places[row])));
+        }
+        let mut expected: Vec<(i64, i64)> = (0..MORSELS * MORSEL_CHUNKS * STANDARD_VECTOR_SIZE)
+            .map(|place| ((place * 7919 % 5) as i64, place as i64))
+            .collect();
+        expected.sort_unstable();
+        found == expected
+    }
+
+    /// A run is complete only when all threads have handed over what they wrote, however late they do.
+    #[test]
+    fn a_shared_run_has_the_parts_of_slow_threads() {
+        for threads in [2, 16] {
+            let directory = std::env::temp_dir().join(format!("pintail-sort-slow-{threads}-{}", std::process::id()));
+            let memory = QueryMemory::new(BufferPool::new(1000), Some(directory), None);
+            memory.set_threads(threads);
+            with_memory(memory, || {
+                let (rows, result) = rows_on_threads(threads, |rows| rows.shared.hand_over_late());
+                result.unwrap();
+                assert!(rows.shared.runs() > 0, "{threads} threads");
+                assert!(is_sorted_input(&rows), "{threads} threads");
+            });
+        }
+    }
+
     /// Rows with equal keys keep their place in runs that threads write together, too.
     #[test]
     fn threads_write_runs_together_once_there_are_many() {
@@ -979,20 +1011,10 @@ mod tests {
             let memory = QueryMemory::new(BufferPool::new(limit), Some(directory), None);
             memory.set_threads(threads);
             with_memory(memory, || {
-                let (rows, result) = rows_on_threads(threads);
+                let (rows, result) = rows_on_threads(threads, |_| ());
                 result.unwrap();
                 assert!(rows.shared.runs() > 0, "{threads} threads, limit {limit}");
-                rows.finish().unwrap();
-                let mut found = Vec::new();
-                while let Some(chunk) = rows.next_merged().unwrap() {
-                    let (keys, places) = (chunk.column(0).data::<i64>(), chunk.column(1).data::<i64>());
-                    found.extend((0..chunk.len()).map(|row| (keys[row], places[row])));
-                }
-                let mut expected: Vec<(i64, i64)> = (0..MORSELS * MORSEL_CHUNKS * STANDARD_VECTOR_SIZE)
-                    .map(|place| ((place * 7919 % 5) as i64, place as i64))
-                    .collect();
-                expected.sort_unstable();
-                assert!(found == expected, "{threads} threads, limit {limit}");
+                assert!(is_sorted_input(&rows), "{threads} threads, limit {limit}");
             });
         }
     }
@@ -1024,6 +1046,39 @@ mod tests {
         }
     }
 
+    /// A query that is cancelled, or past its time, writes no run to its end, and no thread waits on.
+    #[test]
+    fn a_stopped_query_writes_no_more_shared_runs() {
+        use crate::execution::interrupt::{InterruptHandle, InterruptState, with_state};
+        for (threads, late) in [(1, false), (2, false), (16, false), (1, true), (16, true)] {
+            let directory =
+                std::env::temp_dir().join(format!("pintail-sort-stop-{threads}-{late}-{}", std::process::id()));
+            let memory = QueryMemory::new(BufferPool::new(1000), Some(directory.clone()), None);
+            memory.set_threads(threads);
+            let handle = InterruptHandle::new();
+            let state = InterruptState {
+                deadline: late.then(std::time::Instant::now),
+                handle: Some(handle.clone()),
+            };
+            with_memory(memory, || {
+                let (rows, result) = with_state(state, || {
+                    rows_on_threads(threads, |rows| {
+                        if rows.shared.runs() > 0 {
+                            handle.interrupt();
+                        }
+                    })
+                });
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, pintaildb_common::ErrorKind::Interrupt, "{error}");
+                assert!(rows.shared.failed(), "{threads} threads");
+                assert_eq!(rows.shared.runs() == 0, late, "{threads} threads");
+                drop(rows);
+            });
+            let left = std::fs::read_dir(&directory).map_or(0, |files| files.count());
+            assert_eq!(left, 0, "{threads} threads");
+        }
+    }
+
     /// When a run that threads write together cannot be written to its end, all of them stop with that error, and the
     /// files are gone.
     #[test]
@@ -1034,7 +1089,7 @@ mod tests {
             let memory = QueryMemory::new(BufferPool::new(1000), Some(directory.clone()), Some(room));
             memory.set_threads(threads);
             with_memory(memory, || {
-                let (rows, result) = rows_on_threads(threads);
+                let (rows, result) = rows_on_threads(threads, |_| ());
                 let error = result.unwrap_err().to_string();
                 assert!(error.contains("max_temp_directory_size"), "{error}");
                 assert!(rows.shared.failed(), "{threads} threads: {error}");

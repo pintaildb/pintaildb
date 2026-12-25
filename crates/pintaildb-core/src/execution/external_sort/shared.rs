@@ -6,6 +6,7 @@
 //! run, about as long as the whole limit: the threads merge it and write it in parts, each part on one thread, and go on
 //! with their input when it is done and its rows are gone from memory.
 
+use super::super::interrupt;
 use super::super::temporary::{OperatorMemory, SpillFile, current};
 use super::{ChunkPlace, SortedRun, StoredRun, key_of};
 use parking_lot::{Condvar, Mutex};
@@ -83,6 +84,7 @@ struct State {
     next: usize,
     busy: usize,
     written: Vec<Vec<Written>>,
+    written_rows: usize,
     /// the runs that are complete
     done: usize,
     /// why a thread could not write its part: all others end with it too
@@ -104,22 +106,32 @@ pub(super) struct SharedRuns {
     state: Mutex<State>,
     /// there are more pieces, there is a run to write, or it is done
     changed: Condvar,
+    /// see [`Self::hand_over_late`]
+    #[cfg(test)]
+    late: std::sync::atomic::AtomicBool,
 }
 
-/// A thread that writes a part. Should it panic, the others do not wait for it.
+/// A thread that writes a part. Dropped before [`Self::end`], as when it panics, it ends the others, too, rather than
+/// have them wait for it.
 struct Part<'a>(&'a SharedRuns);
+
+impl Part<'_> {
+    /// The thread is no longer busy with the part. It stores what it wrote before it lets go of `state`.
+    fn end(self, state: &mut State) {
+        state.busy -= 1;
+        std::mem::forget(self);
+    }
+}
 
 impl Drop for Part<'_> {
     fn drop(&mut self) {
         let mut state = self.0.state.lock();
         state.busy -= 1;
-        if std::thread::panicking() {
-            state.fail(Error::new(
-                ErrorKind::Internal,
-                "a thread ended while it wrote a sorted run",
-            ));
-            self.0.changed.notify_all();
-        }
+        state.fail(Error::new(
+            ErrorKind::Internal,
+            "a thread ended while it wrote a sorted run",
+        ));
+        self.0.changed.notify_all();
     }
 }
 
@@ -146,11 +158,17 @@ impl SharedRuns {
             if let Some(error) = &state.error {
                 return Err(error.clone());
             }
+            // the others end, too, and nobody writes the run to its end
+            if let Err(error) = interrupt::check() {
+                state.fail(error);
+                self.changed.notify_all();
+                continue;
+            }
             if let Some(writing) = state.writing.clone() {
                 if state.next > writing.cuts.len() {
                     // others are at the last parts
                     drop(writing);
-                    self.changed.wait(&mut state);
+                    self.changed.wait_for(&mut state, WAIT);
                     continue;
                 }
                 let index = state.next;
@@ -160,15 +178,21 @@ impl SharedRuns {
                 let part = Part(self);
                 let written = writing.write(index, types, orders);
                 drop(writing);
-                drop(part);
+                #[cfg(test)]
+                self.wait_if_late();
+                // what it wrote is stored under the same lock: once no thread is busy, the run is complete
                 state = self.state.lock();
+                part.end(&mut state);
+                let failed = state.error.is_some();
                 match written {
-                    Ok(written) if state.error.is_none() => state.written[index] = written,
-                    Ok(_) => continue,
+                    Ok((written, rows)) if !failed => {
+                        state.written[index] = written;
+                        state.written_rows += rows;
+                    }
+                    Ok(_) => {}
                     Err(error) => {
                         state.fail(error);
                         self.changed.notify_all();
-                        continue;
                     }
                 }
                 let parts = state.writing.as_ref().map(|writing| writing.cuts.len() + 1);
@@ -203,6 +227,19 @@ impl SharedRuns {
         pieces.into_iter().map(|piece| piece.rows).collect()
     }
 
+    /// Has threads wait a little between writing a part and handing it over.
+    #[cfg(test)]
+    pub(super) fn hand_over_late(&self) {
+        self.late.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn wait_if_late(&self) {
+        if self.late.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     /// How many runs are complete.
     #[cfg(test)]
     pub(super) fn runs(&self) -> usize {
@@ -224,6 +261,7 @@ impl SharedRuns {
             .map(|_| current().spill_file(MemoryTag::OrderBy).map(Mutex::new))
             .collect::<Result<_>>()?;
         state.written = vec![Vec::new(); cuts.len() + 1];
+        state.written_rows = 0;
         state.next = 0;
         state.writing_bytes = std::mem::take(&mut state.bytes);
         let pieces = std::mem::take(&mut state.pieces);
@@ -235,6 +273,11 @@ impl SharedRuns {
     fn complete(state: &mut State, orders: &[(usize, OrderModifiers)]) -> Result<StoredRun> {
         let writing = state.writing.take().expect("a run is being written");
         let writing = Arc::into_inner(writing).expect("threads give it back before they are done with their part");
+        let rows: usize = writing.pieces.iter().map(|piece| piece.rows.rows.len()).sum();
+        if state.written_rows != rows {
+            let message = format!("a sorted run has {} rows of {rows}", state.written_rows);
+            return Err(Error::new(ErrorKind::Internal, message));
+        }
         let (keys, places) = std::mem::take(&mut state.written).into_iter().flatten().unzip();
         state.done += 1;
         let mut run = StoredRun {
@@ -249,8 +292,13 @@ impl SharedRuns {
 }
 
 impl Writing {
-    /// Merges the rows of part `index` and writes them.
-    fn write(&self, index: usize, types: &[LogicalType], orders: &[(usize, OrderModifiers)]) -> Result<Vec<Written>> {
+    /// Merges the rows of part `index` and writes them. Gives how many there are, too.
+    fn write(
+        &self,
+        index: usize,
+        types: &[LogicalType],
+        orders: &[(usize, OrderModifiers)],
+    ) -> Result<(Vec<Written>, usize)> {
         let mut chunks = Vec::new();
         for piece in &self.pieces {
             let from = match index.checked_sub(1) {
@@ -266,7 +314,7 @@ impl Writing {
             }
         }
         if chunks.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let sorted = SortedRows::new(chunks, types, orders, false)?;
         let chunks = sorted.gather(0..sorted.len());
@@ -276,21 +324,20 @@ impl Writing {
             .collect::<Result<Vec<_>>>()?;
         let number = index % self.files.len();
         let mut file = self.files[number].lock();
-        keys.into_iter()
-            .zip(&chunks)
-            .map(|(key, chunk)| {
-                let start = file.position();
-                file.write(chunk)?;
-                let end = file.position();
-                Ok((
-                    key,
-                    ChunkPlace {
-                        file: number,
-                        start,
-                        end,
-                    },
-                ))
-            })
-            .collect()
+        let mut written = Vec::with_capacity(chunks.len());
+        let mut rows = 0;
+        for (key, chunk) in keys.into_iter().zip(&chunks) {
+            let start = file.position();
+            file.write(chunk)?;
+            let end = file.position();
+            rows += chunk.len();
+            let place = ChunkPlace {
+                file: number,
+                start,
+                end,
+            };
+            written.push((key, place));
+        }
+        Ok((written, rows))
     }
 }
