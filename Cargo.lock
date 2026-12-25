@@ -2393,6 +2393,7 @@ dependencies = [
  "libc",
  "libm",
  "lz4_flex",
+ "md-5",
  "memchr",
  "miniz_oxide",
  "parking_lot 0.13.0",
