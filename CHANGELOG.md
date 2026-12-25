@@ -23,6 +23,17 @@
   **Until you can update:** write the column with its table, here `month(refunds.d)`. A lambda parameter with the name of the
   column has the same fault; give it another name.
 
+- **A database opened from a web server, S3 or Azure could be missing its newest rows, in all versions up to 0.2.4,** without an
+  error. The newest changes of a database are in a log beside it, `a.db.wal`, until a checkpoint. If the server refused that log,
+  for example because it was overloaded, the database was opened without it. For addresses with parameters, such as
+  `https://host/a.db?token=x`, the log was looked for at a wrong address and never found. Local files are not affected, and the
+  files on the server were never changed.
+
+  **Such a database now stops with an error, also when the server answers 403 (forbidden) for the log,** as in DuckDB. S3
+  answers 403 for a log that doesn't exist if the key may not list the bucket, and for every signed link, so some databases
+  that opened before no longer do. Give the key the right to list the bucket (`s3:ListBucket`). Instead of a signed link, use an
+  `s3://` address with a secret, or download the file.
+
 - **DuckDB could refuse, or read wrongly, some columns of files that PintailDB wrote, in all versions up to 0.2.4.** DuckDB 2.0
   stopped at BOOLEAN, TINYINT and UTINYINT columns with "Corrupted RLE segment: array offset is misaligned", and a filter on the
   values of a MAP column, such as `m['a'] = 5`, could leave out rows without an error. PintailDB itself reads these files
