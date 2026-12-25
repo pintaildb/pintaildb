@@ -86,20 +86,29 @@ impl OwnThreads {
     }
 }
 
-/// Runs `work` apart from the shared threads, while the calling thread holds a lock that they may wait for: on a thread
-/// started for it, which gives what it has for several threads to `threads` that are its own. The caller only waits, and
-/// takes no task meanwhile. That also holds for a caller that is none of the shared threads (a fragment's): they could all
-/// wait for the lock, and none would be left for the tasks of `work`. Only such a caller in a query of one thread runs
-/// `work` itself. The own threads are told to end when `work` is done.
+/// Runs `work` apart from the shared threads, while the calling thread holds a lock that they may wait for: what it has
+/// for several threads goes to `threads` that are its own, started then. They are told to end when `work` is done.
+///
+/// If the caller is one of the shared threads (or of another subquery's), it only waits, as it would take other tasks
+/// while it waits for its own: `work` runs on a thread started for it, with what the caller has of the query's. Any other
+/// thread (the connection's, a fragment's) takes no tasks, and runs `work` itself. It may not give its tasks to the shared
+/// threads either, as they could all wait for the lock.
 pub(crate) fn on_own_threads<T: Send>(threads: usize, work: impl FnOnce() -> T + Send) -> T {
-    if threads < 2 && rayon::current_thread_index().is_none() {
-        return work();
+    struct Restore(Weak<OwnThreads>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OWN.set(std::mem::take(&mut self.0));
+        }
     }
-    let context = super::exchange::FragmentContext::capture();
     let own = Arc::new(OwnThreads {
         count: threads.max(1),
         pool: OnceLock::new(),
     });
+    if rayon::current_thread_index().is_none() {
+        let _restore = Restore(OWN.replace(Arc::downgrade(&own)));
+        return work();
+    }
+    let context = super::exchange::FragmentContext::capture();
     std::thread::scope(|scope| {
         let run = || {
             OWN.set(Arc::downgrade(&own));
@@ -392,9 +401,11 @@ mod tests {
             std::panic::catch_unwind(|| on_own_threads(2, || -> usize { panic!("in the subquery") })).is_err()
         });
         assert_eq!(caught, [true]);
-        // so does a thread that is none of the shared ones, unless its query has one thread
-        assert!(on_own_threads(2, || OwnThreads::here().is_some()));
-        assert!(on_own_threads(1, || OwnThreads::here().is_none()));
+        // a thread that is none of the shared ones stays, and has its own threads until it is done
+        let here = std::thread::current().id();
+        assert!(on_own_threads(2, || OwnThreads::here().is_some()
+            && std::thread::current().id() == here));
+        assert!(OwnThreads::here().is_none());
     }
 
     /// Many small rounds from several threads at once, some with tasks that give work themselves, with rayon's own work
