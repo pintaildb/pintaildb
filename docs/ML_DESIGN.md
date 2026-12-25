@@ -147,7 +147,10 @@ STRUCT(classes T[], n BIGINT[], mean DOUBLE[][], var DOUBLE[][])
   billionth of a variance over all classes is added. scikit-learn takes that of the input that varies most, so one input in large
   units (a timestamp) blurs those in small ones. Here each input gets its own, so its unit does not matter. Where the inputs have
   similar sizes, the two agree to about 9 digits.
-- **An input that is constant in all rows** has the variance 0 in the model and says nothing about the class.
+- **An input that is constant in all rows** has the variance 0 in the model, as there is nothing to take a billionth of. It is left out of
+  the score of every class, also for a new row with another value: the rows fitted say nothing about that. The same holds for a
+  variance too small for its inverse to be a DOUBLE. So nothing is divided by 0, and a score is always a finite number: one that
+  would be infinite, for a value extremely far from a class, is the lowest DOUBLE.
 - **Rows** follow §3.1: a NULL in the label or in `x` leaves the row out of the fit, and `x` with a NULL gives NULL. NaN and infinity are
   errors, also when predicting, as a class has no way to say "not a number".
 - **1000 classes at most**, as more is almost always an ID given as the label by mistake.
