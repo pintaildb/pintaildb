@@ -178,8 +178,8 @@ call, so the factors are cut into halves whose products are exact (Dekker): the 
 `update` gets a chunk and the group of each row. It checks the lengths, turns the lists into columns of a block, multiplies pairs
 of columns into a buffer, and calls `add_all`. With many small groups the runs are short, so there it adds a row at a time.
 
-A row costs about `p²/2` products, each added twice. **How fast that is has not been measured.** Step 2 of §8 measures it first,
-and compares keeping `e` with leaving it out.
+A row costs about `p²/2` products, each added twice. On x86_64 it takes 8 ns with 1
+input, 154 ns with 10 and 11.5 µs with 100. Leaving `e` out would make it about three times as fast (§9, 4).
 
 ### 4.5 Memory
 
