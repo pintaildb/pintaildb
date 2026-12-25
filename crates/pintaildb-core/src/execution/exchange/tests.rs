@@ -1,4 +1,5 @@
 use super::*;
+use crate::execution::arrivals::{Arrival, ArrivingSource};
 use crate::execution::execute_plan_with;
 use crate::execution::physical::{LocalSinkState, PhysicalChunkScan, PhysicalOperator, SharedSourceState, SourceState};
 use parking_lot::Mutex;
@@ -1125,4 +1126,97 @@ fn the_frames_of_each_producer_stay_in_order() {
     let (even, odd): (Vec<i64>, Vec<i64>) = consumer.values().into_iter().partition(|value| value % 2 == 0);
     assert_eq!(even, (0..20_000).step_by(2).collect::<Vec<_>>());
     assert_eq!(odd, (1..20_000).step_by(2).collect::<Vec<_>>());
+}
+
+/// A source that always has another frame.
+#[derive(Debug)]
+struct Endless(Vec<LogicalType>);
+
+impl PhysicalOperator for Endless {
+    fn name(&self) -> &'static str {
+        "ENDLESS"
+    }
+    fn types(&self) -> &[LogicalType] {
+        &self.0
+    }
+    fn is_source(&self) -> bool {
+        true
+    }
+    fn arriving_source(&self) -> Option<&dyn ArrivingSource> {
+        Some(self)
+    }
+}
+
+impl ArrivingSource for Endless {
+    fn take(&self, number: usize) -> Result<Arrival> {
+        Ok(Arrival::Frame(chunk([number as i64]).into()))
+    }
+    fn wait(&self, _number: usize, _timeout: Duration) {}
+    fn leave(&self) {}
+    fn chunks(&self, frame: Frame) -> Result<Vec<DataChunk>> {
+        Ok(vec![frame_chunk(frame)])
+    }
+}
+
+/// A sink that pauses the thread of batch 100, and then does `resume` on the pipeline's own thread.
+#[derive(Debug)]
+struct PausesOnce {
+    children: Vec<Box<dyn PhysicalOperator>>,
+    resume: Happens,
+}
+
+impl PhysicalOperator for PausesOnce {
+    fn name(&self) -> &'static str {
+        "PAUSES_ONCE"
+    }
+    fn types(&self) -> &[LogicalType] {
+        self.children[0].types()
+    }
+    fn children(&self) -> &[Box<dyn PhysicalOperator>] {
+        &self.children
+    }
+    fn is_sink(&self) -> bool {
+        true
+    }
+    fn parallel_sink(&self) -> bool {
+        true
+    }
+    fn local_sink_state(&self) -> LocalSinkState {
+        Box::new(false)
+    }
+    fn sink_local(&self, local: &mut LocalSinkState, batch: usize, _chunk: &DataChunk) -> Result<()> {
+        *local.downcast_mut::<bool>().unwrap() = batch == 100;
+        Ok(())
+    }
+    fn combine_local(&self, _local: LocalSinkState) -> Result<()> {
+        Ok(())
+    }
+    fn pause_local(&self, local: &mut LocalSinkState) -> bool {
+        std::mem::take(local.downcast_mut::<bool>().unwrap())
+    }
+    fn wait_resume(&self) -> Result<()> {
+        (self.resume)()
+    }
+}
+
+/// What only the pipeline's own thread sees stops the readers, which would never run out of frames.
+#[test]
+fn an_error_of_the_thread_that_waits_stops_the_readers() {
+    let run = |resume: Happens| {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let sink = PausesOnce {
+                children: vec![Box::new(Endless(vec![LogicalType::BIGINT]))],
+                resume,
+            };
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute_plan_with(&sink, 4)));
+            done.send(ran.map_err(|_| "panicked")).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the readers stop")
+    };
+    let failed = run(|| Err(Error::new(ErrorKind::Executor, "only here"))).unwrap();
+    assert_eq!(failed.unwrap_err().message, "only here");
+    assert_eq!(run(|| panic!("only here")).unwrap_err(), "panicked");
 }

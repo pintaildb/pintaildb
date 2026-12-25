@@ -83,10 +83,11 @@ impl Shared<'_> {
     }
 }
 
-/// A thread at work, until it is dropped, also by a panic: the pipeline's thread must not wait for it any longer.
-struct Working<'a>(&'a Shared<'a>);
+/// A thread at work, or the pipeline's own, until it is dropped, also by a panic: the others must not go on or wait for
+/// it then.
+struct Running<'a>(&'a Shared<'a>);
 
-impl Drop for Working<'_> {
+impl Drop for Running<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
             self.0.stop();
@@ -131,11 +132,14 @@ impl Pipeline<'_> {
             }
         };
         let (state, within) = (&shared, &within);
-        let gave_out = workers::scope(|scope| {
-            self.give_out(threads, state, |held, number, frame| {
+        workers::scope(|scope| {
+            // the threads go on for as long as there are frames, and the scope waits for them: what ends this one early
+            // has to stop them first
+            let _running = Running(state);
+            let gave_out = self.give_out(threads, state, |held, number, frame| {
                 let mut task = Some((held, number, frame));
                 scope.spawn(move || {
-                    let _working = Working(state);
+                    let _running = Running(state);
                     within(&mut || {
                         let (mut held, number, frame) = task.take().expect("a task runs once");
                         let sink_full = self.work_on(state, &mut held, number, frame)?;
@@ -145,12 +149,12 @@ impl Pipeline<'_> {
                         Ok(())
                     });
                 });
-            })
+            });
+            if let Err(error) = gave_out {
+                state.fail(error);
+            }
         });
         // the scope ends once every thread did, so what they had is all back
-        if let Err(error) = gave_out {
-            shared.fail(error);
-        }
         if !shared.failed.load(Ordering::Relaxed) {
             let held = std::mem::take(&mut shared.returned.lock().idle);
             workers::run_all(
