@@ -188,7 +188,7 @@
 - `list_contains` and other searches in filters on a list column of a Parquet file find their rows where the lists have many NULL
   elements ([#127](https://github.com/pintaildb/pintaildb/pull/127)).
 - Notebook: when a file dropped on the page is refused, for example for its name, the page shows the reason. With a large file it
-  could show a lost connection instead ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+  could show a lost connection instead ([#139](https://github.com/pintaildb/pintaildb/pull/139)).
 
 ### Performance
 
