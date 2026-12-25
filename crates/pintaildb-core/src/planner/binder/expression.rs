@@ -16,7 +16,7 @@ use crate::function::math::bind_decimal_round;
 use crate::function::nested::{bind_nested_function, is_nested_function};
 use crate::function::variant::{bind_variant_function, is_variant_function};
 use crate::function::{BuiltinFunctions, typeof_constant};
-use crate::optimizer::optimize;
+use crate::optimizer::{equals, optimize};
 use crate::planner::column_binding_resolver::resolve_column_bindings;
 use crate::planner::expression::{
     BoundExpr, BoundExprKind, BoundOperator, BoundSubquery, ColumnBinding, SequenceOp, SubqueryKind,
@@ -4035,19 +4035,6 @@ impl Binder<'_> {
             (1, "quantile_cont" | "quantile_disc") => 2,
             _ => 0,
         };
-        if ordered_set == 2
-            && let Some(parameter) = children.last_mut()
-            && parameter.is_foldable()
-        {
-            let value = evaluate_scalar(parameter)?;
-            if matches!(value.data(), ValueData::List(items) if items.is_empty()) {
-                return Err(binder_error("Empty list in percentile not allowed"));
-            }
-            let node = &function.order_by[0];
-            let order = self.options.resolve_order(node.order, node.nulls).order;
-            let descending = order == pintaildb_common::sort_key::OrderType::Descending;
-            *parameter = BoundExpr::constant(negate_fractions(&value, descending)?);
-        }
         let mut order_by = Vec::with_capacity(function.order_by.len());
         for node in &function.order_by {
             if !self.options.order_by_non_integer_literal
@@ -4061,6 +4048,30 @@ impl Binder<'_> {
             }
             let expr = self.bind_expression(&node.expr)?;
             order_by.push((expr, self.options.resolve_order(node.order, node.nulls)));
+        }
+        if ordered_set == 2 {
+            // a descending order turns the fraction around, but only the order of the values themselves: another one
+            // has no effect. Bound subqueries are never equal, so equal expressions as written count too.
+            fn uncast(expr: &BoundExpr) -> &BoundExpr {
+                match &expr.kind {
+                    BoundExprKind::Cast { child, .. } if child.return_type == expr.return_type => uncast(child),
+                    _ => expr,
+                }
+            }
+            let order_as_written = &function.order_by[0].expr;
+            let orders_input = children.len() < ordered_set
+                || function.args[0].expr == *order_as_written
+                || equals(uncast(&children[0]), uncast(&order_by[0].0));
+            let descending = orders_input && order_by[0].1.order == pintaildb_common::sort_key::OrderType::Descending;
+            if let Some(parameter) = children.last_mut()
+                && parameter.is_foldable()
+            {
+                let value = evaluate_scalar(parameter)?;
+                if matches!(value.data(), ValueData::List(items) if items.is_empty()) {
+                    return Err(binder_error("Empty list in percentile not allowed"));
+                }
+                *parameter = BoundExpr::constant(negate_fractions(&value, descending)?);
+            }
         }
         if ordered_set > 0 {
             if children.len() < ordered_set {
