@@ -17,8 +17,8 @@ use super::conjunction_of;
 use super::filter_pushdown::empty_result;
 use super::nested_statistics::column_stats;
 use super::rewriter::{fold_boolean, rewrite_expression, split_conjuncts};
-use crate::catalog::{ColumnStatistics, TableCatalogEntry, TableDistinctCounts};
-use crate::execution::{run_plan, run_plan_on_threads};
+use crate::catalog::{ColumnStatistics, TableCatalogEntry, TableDistinctCounts, updated_in_place};
+use crate::execution::{run_plan, run_plan_on_threads, workers};
 use crate::function::binder::bind_aggregate_function;
 use crate::function::{BuiltinFunctions, constant_or_null};
 use crate::planner::column_binding_resolver::resolve_column_bindings;
@@ -86,20 +86,52 @@ fn scan_filters_mut(op: &mut LogicalOperator) -> Option<(&mut Vec<BoundExpr>, &m
     }
 }
 
-fn compute_statistics(table: &Arc<TableCatalogEntry>, positions: Option<Vec<usize>>) -> Option<Vec<Stats>> {
+/// The rows that what is known of a table lacks.
+struct NewRows {
+    /// All of them.
+    positions: Vec<usize>,
+    /// Those that are at the end of the table; the others changed where they are.
+    appended: Vec<usize>,
+}
+
+/// The statistics of the columns of `table`, of all its rows or of `new` ones, but for the nested columns that are left
+/// for [`column_statistics`] to read: of all rows each of them, and these too, otherwise those of `left`.
+fn compute_statistics(
+    table: &Arc<TableCatalogEntry>,
+    new: Option<NewRows>,
+    left: &[usize],
+) -> Option<(Vec<Stats>, Vec<usize>)> {
     // a file knows these already, and reading its rows for them would read the whole table
-    if positions.is_none()
+    if new.is_none()
         && let Some(mut statistics) = table.source().and_then(|source| source.column_statistics())
     {
         add_geometry_statistics(table, None, &mut statistics)?;
         mark_variants(table, &mut statistics);
-        return Some(statistics);
+        return Some((statistics, Vec::new()));
     }
+    let nested = (0..table.columns.len()).filter(|&column| is_nested(&table.columns[column].ty));
+    let (known, left): (Vec<usize>, Vec<usize>) = nested.partition(|column| new.is_some() && !left.contains(column));
+    let positions = new.as_ref().map(|new| new.positions.clone());
     let mut statistics = compute_ordered_statistics(table, positions.clone())?;
-    add_geometry_statistics(table, positions.clone(), &mut statistics)?;
-    add_nested_statistics(table, positions, &mut statistics)?;
+    add_geometry_statistics(table, positions, &mut statistics)?;
+    if let Some(new) = new {
+        // the values of a type that isn't updated where it is are still what they were in the rows that changed
+        let (in_place, moved): (Vec<usize>, Vec<usize>) = known
+            .into_iter()
+            .partition(|&column| updated_in_place(&table.columns[column].ty));
+        add_nested_statistics(table, new.positions, in_place, &mut statistics)?;
+        add_nested_statistics(table, new.appended, moved, &mut statistics)?;
+    }
     mark_variants(table, &mut statistics);
-    Some(statistics)
+    Some((statistics, left))
+}
+
+/// Whether the statistics of a column of type `ty` have those of what is in its values.
+fn is_nested(ty: &LogicalType) -> bool {
+    matches!(
+        ty.id(),
+        LogicalTypeId::List | LogicalTypeId::Array | LogicalTypeId::Map | LogicalTypeId::Struct
+    )
 }
 
 /// `VariantStats::MarkAsNotShredded`: the VARIANT columns that no checkpoint shredded.
@@ -111,22 +143,18 @@ fn mark_variants(table: &Arc<TableCatalogEntry>, statistics: &mut [Stats]) {
     }
 }
 
-/// The statistics of the LIST, ARRAY and STRUCT columns, with their children's, from their values.
+/// The statistics of `columns`, which are nested, with their children's, from their values at `positions`: of no rows
+/// those of no values.
 fn add_nested_statistics(
     table: &Arc<TableCatalogEntry>,
-    positions: Option<Vec<usize>>,
+    positions: Vec<usize>,
+    columns: Vec<usize>,
     statistics: &mut [Stats],
 ) -> Option<()> {
-    let nested = |ty: &LogicalType| {
-        matches!(
-            ty.id(),
-            LogicalTypeId::List | LogicalTypeId::Array | LogicalTypeId::Map | LogicalTypeId::Struct
-        )
-    };
-    let columns: Vec<usize> = (0..table.columns.len())
-        .filter(|&c| nested(&table.columns[c].ty) && statistics[c].children.is_empty())
-        .collect();
-    if columns.is_empty() {
+    for &column in &columns {
+        statistics[column] = empty_stats(&table.columns[column].ty);
+    }
+    if columns.is_empty() || positions.is_empty() {
         return Some(());
     }
     let scan = LogicalOperator::new(
@@ -138,7 +166,7 @@ fn add_nested_statistics(
             zone_filters: Vec::new(),
             optional_filters: Vec::new(),
             projection: None,
-            index_rows: positions.map(Arc::new),
+            index_rows: Some(Arc::new(positions)),
             sample: None,
             extracts: Vec::new(),
         },
@@ -150,8 +178,7 @@ fn add_nested_statistics(
     for (index, &column) in columns.iter().enumerate() {
         let ty = &table.columns[column].ty;
         if let Some(merged) = column_stats(&result, index, ty) {
-            let distinct = statistics[column].distinct;
-            statistics[column] = Stats { distinct, ..merged };
+            statistics[column] = merged;
         }
     }
     Some(())
@@ -323,6 +350,13 @@ fn add_geometry_statistics(
 
 /// The min, max and NULLs of the columns, from an aggregate over the rows (at `positions`).
 fn compute_ordered_statistics(table: &Arc<TableCatalogEntry>, positions: Option<Vec<usize>>) -> Option<Vec<Stats>> {
+    // nested columns, whose values it would take to know anything of them, are not read here
+    let read: Vec<usize> = (0..table.columns.len())
+        .filter(|&column| !is_nested(&table.columns[column].ty))
+        .collect();
+    if read.is_empty() {
+        return Some(vec![unknown(); table.columns.len()]);
+    }
     let functions = BuiltinFunctions::get();
     let aggregate = |name: &str, column: BoundExpr| {
         bind_aggregate_function(functions.aggregate(name)?, vec![column], None, false).ok()
@@ -336,11 +370,11 @@ fn compute_ordered_statistics(table: &Arc<TableCatalogEntry>, positions: Option<
         .columns
         .iter()
         .any(|column| floating(&column.ty))
-        .then(|| BoundExpr::column_ref(ColumnBinding::new(0, table.columns.len()), LogicalType::BIGINT, ""));
+        .then(|| BoundExpr::column_ref(ColumnBinding::new(0, read.len()), LogicalType::BIGINT, ""));
     // per column of floating point numbers where its first zero is, to give a bound that is zero the sign of
     // that: threads find the bounds in any order, and -0.0 and 0.0 are equal to them
     let mut zeros = Vec::new();
-    for (index, column) in table.columns.iter().enumerate() {
+    for (index, column) in read.iter().map(|column| &table.columns[*column]).enumerate() {
         let reference = BoundExpr::column_ref(ColumnBinding::new(0, index), column.ty.clone(), "");
         let ordered = has_ordered_statistics(&column.ty);
         // (before the bounds, which are just before the count)
@@ -370,14 +404,13 @@ fn compute_ordered_statistics(table: &Arc<TableCatalogEntry>, positions: Option<
         aggregates.push(aggregate("count", reference)?);
         columns.push((ordered, aggregates.len() - 1, strings));
     }
-    let rows = columns.len();
     let count_star = functions.aggregate("count_star")?;
     aggregates.push(bind_aggregate_function(count_star, Vec::new(), None, false).ok()?);
     let scan = LogicalOperator::new(
         K::Get {
             table: table.clone(),
             table_index: 0,
-            column_ids: (0..table.columns.len())
+            column_ids: (read.iter().copied())
                 .chain(row_id.is_some().then_some(COLUMN_IDENTIFIER_ROW_ID))
                 .collect(),
             filters: Vec::new(),
@@ -409,8 +442,8 @@ fn compute_ordered_statistics(table: &Arc<TableCatalogEntry>, positions: Option<
     let result = run_plan_on_threads(plan).ok()?;
     let as_count = |value: Value| value.try_to_string().ok()?.parse::<u64>().ok();
     let total = as_count(result.get_value(count_column, 0))?;
-    let mut statistics = Vec::with_capacity(rows);
-    for (index, ((ordered, count_at, strings_at), zero_at)) in columns.into_iter().zip(zeros).enumerate() {
+    let mut statistics = vec![unknown(); table.columns.len()];
+    for (column, ((ordered, count_at, strings_at), zero_at)) in read.into_iter().zip(columns.into_iter().zip(zeros)) {
         let first_zero = zero_at.and_then(|at| match result.get_value(at, 0).data() {
             ValueData::Int64(order) => Some(order % 2 == 0),
             _ => None,
@@ -434,10 +467,10 @@ fn compute_ordered_statistics(table: &Arc<TableCatalogEntry>, positions: Option<
         });
         let bound = |at: usize| {
             let value = result.get_value(at, 0);
-            let usable = ordered && !value.is_null() && value.logical_type() == &table.columns[index].ty;
+            let usable = ordered && !value.is_null() && value.logical_type() == &table.columns[column].ty;
             usable.then(|| with_sign_of_first_zero(value, first_zero))
         };
-        statistics.push(Stats {
+        statistics[column] = Stats {
             lists: None,
             variant: None,
             min: count_at.checked_sub(2).and_then(bound),
@@ -448,7 +481,7 @@ fn compute_ordered_statistics(table: &Arc<TableCatalogEntry>, positions: Option<
             strings,
             distinct: None,
             children: Vec::new(),
-        });
+        };
     }
     Some(statistics)
 }
@@ -468,7 +501,7 @@ fn with_sign_of_first_zero(value: Value, negative: Option<bool>) -> Value {
 
 /// Rows were appended to `table` from position `first_new_row` on: what is known of its columns takes them in, from
 /// their typed values, as C++ keeps its statistics as rows are written, so that the first query to need them
-/// doesn't read the table. Only where that is what [`table_statistics`] would find: of a table in memory (not in a
+/// doesn't read the table. Only where that is what [`known_statistics`] would find: of a table in memory (not in a
 /// database file) that was empty, or whose statistics covered the rows before these and no others, with the new rows
 /// still in memory, and of columns whose statistics come from their values alone (not GEOMETRY, VARIANT or a collated
 /// VARCHAR). Otherwise nothing changes, and the statistics are found when a query needs them.
@@ -571,7 +604,7 @@ pub fn record_appended_statistics(
         Some(known) => known.iter().cloned().zip(new).map(|(a, b)| union(a, b)).collect(),
         None => {
             let mut columns: Vec<Stats> = new.collect();
-            // (as `table_statistics` leaves them)
+            // (as `known_statistics` leaves them)
             if gaps {
                 for key in &keys {
                     if let [column] = key.columns.as_slice() {
@@ -609,24 +642,111 @@ fn as_table_column(mut stats: Stats, ty: &LogicalType) -> Stats {
     stats
 }
 
-/// Makes sure what is known of the columns of `table` is there, for rows written from here on to
-/// add to.
-pub fn warm_statistics(table: &Arc<TableCatalogEntry>) {
-    let _ = table_statistics(table);
+/// Makes sure what is known of the columns of `table` is there, for an update of `columns` to add to. Nested ones among
+/// those are read; what the others have in them stays as it is.
+pub fn warm_statistics(table: &Arc<TableCatalogEntry>, columns: &[usize]) {
+    for column in columns {
+        let _ = column_statistics(table, *column);
+    }
+}
+
+/// What is known of the columns of a table ([`known_statistics`]).
+struct Known {
+    columns: Arc<Vec<Stats>>,
+    /// `TableStatistics::nested_left` of them
+    nested_left: Vec<usize>,
+    /// that of the rows they are of
+    version: u64,
+}
+
+/// What is known of `column` of `table`. A LIST, ARRAY, MAP or STRUCT column is read for it if nobody asked before.
+pub(super) fn column_statistics(table: &Arc<TableCatalogEntry>, column: usize) -> Option<Stats> {
+    let known = known_statistics(table)?;
+    if !known.nested_left.contains(&column) {
+        return known.columns.get(column).cloned();
+    }
+    // One query reads the values, and others that want the same wait for it. It reads them on threads of its own, as the
+    // shared ones may be among those who wait.
+    let work = table.statistics.lock().nested_work.clone();
+    let _reading = work.lock();
+    {
+        let cached = table.statistics.lock();
+        if cached.version == known.version
+            && !cached.nested_left.contains(&column)
+            && let Some(columns) = &cached.columns
+        {
+            return columns.get(column).cloned();
+        }
+    }
+    let threads = crate::execution::temporary::current().threads();
+    let read = workers::on_own_threads(threads, || nested_column_stats(table, column));
+    let Some(stats) = read.ok()? else {
+        // no rows: what would be in them is not known, and rows to come are read when somebody asks again
+        return Some(Stats {
+            can_be_null: false,
+            can_be_valid: false,
+            ..unknown()
+        });
+    };
+    let mut cached = table.statistics.lock();
+    if cached.version == known.version
+        && cached.nested_left.contains(&column)
+        && let Some(columns) = &mut cached.columns
+    {
+        Arc::make_mut(columns)[column] = stats.clone();
+        cached.nested_left.retain(|left| *left != column);
+    }
+    Some(stats)
+}
+
+/// The statistics of a nested column, from its values where they are: a row group of a file at a time, on the query's
+/// threads. `None` of no rows.
+fn nested_column_stats(table: &TableCatalogEntry, column: usize) -> pintaildb_common::Result<Option<Stats>> {
+    use super::nested_statistics::{column_stats, vector_stats};
+    let ty = &table.columns[column].ty;
+    let Some(source) = table.source() else {
+        return Ok(column_stats(&table.rows_in_memory_from().0, column, ty));
+    };
+    let of_chunk = |chunk: &pintaildb_common::vector::DataChunk| {
+        let rows: Vec<u32> = (0..chunk.len() as u32).collect();
+        (!rows.is_empty()).then(|| vector_stats(chunk.column(0), ty, &rows))
+    };
+    let threads = crate::execution::temporary::current().threads();
+    let groups = workers::parts(threads, source.group_count(), |group| {
+        crate::execution::interrupt::check()?;
+        let Some(mut vectors) = source.group_vectors(group, &[column])? else {
+            return Ok(of_chunk(&source.read_group(group, &[column])?));
+        };
+        let mut stats: Option<Stats> = None;
+        while let Some(chunk) = vectors.next_chunk()? {
+            stats = match (stats, of_chunk(&chunk)) {
+                (Some(before), Some(new)) => Some(union(before, new)),
+                (before, new) => before.or(new),
+            };
+        }
+        Ok(stats)
+    })?;
+    Ok(groups.into_iter().flatten().reduce(union))
 }
 
 /// What is known of the columns of `table`. Reading all rows takes long, and a table that is written
 /// to would pay for that with each statement, so this goes on from what was known: new values add to
 /// it, and rows that went don't take anything away, as in C++.
-pub(super) fn table_statistics(table: &Arc<TableCatalogEntry>) -> Option<Arc<Vec<Stats>>> {
+fn known_statistics(table: &Arc<TableCatalogEntry>) -> Option<Known> {
     let rows = table.row_count();
-    let (version, known, new_rows, updated) = {
+    let (version, known, left, new, updated) = {
         let mut cached = table.statistics.lock();
         if cached.unreported {
             cached.forget();
         }
         match cached.columns.clone() {
-            Some(columns) if cached.covered >= rows && cached.updated.is_empty() => return Some(columns),
+            Some(columns) if cached.covered >= rows && cached.updated.is_empty() => {
+                return Some(Known {
+                    columns,
+                    nested_left: cached.nested_left.clone(),
+                    version: cached.version,
+                });
+            }
             Some(columns) => {
                 let updated = !cached.updated.is_empty();
                 // they stay there until what is known covers them: others who ask meanwhile, or a transaction that takes
@@ -636,19 +756,29 @@ pub(super) fn table_statistics(table: &Arc<TableCatalogEntry>) -> Option<Arc<Vec
                 positions.retain(|position| *position < rows);
                 positions.sort_unstable();
                 positions.dedup();
-                (cached.version, Some(columns), positions, updated)
+                let new = NewRows {
+                    positions,
+                    appended: (cached.covered..rows).collect(),
+                };
+                (
+                    cached.version,
+                    Some(columns),
+                    cached.nested_left.clone(),
+                    Some(new),
+                    updated,
+                )
             }
-            None => (cached.version, None, Vec::new(), false),
+            None => (cached.version, None, Vec::new(), None, false),
         }
     };
-    let merged = match known {
+    let (merged, left) = match known {
         Some(known) => {
-            let Some(new) = compute_statistics(table, Some(new_rows)) else {
+            let Some((new, left)) = compute_statistics(table, new, &left) else {
                 table.statistics.lock().forget();
                 return None;
             };
             // `total_string_length` can't take the place of the old lengths of rows that were updated
-            known
+            let merged = known
                 .iter()
                 .cloned()
                 .zip(new)
@@ -659,10 +789,11 @@ pub(super) fn table_statistics(table: &Arc<TableCatalogEntry>) -> Option<Arc<Vec
                     }
                     stats
                 })
-                .collect()
+                .collect();
+            (merged, left)
         }
         None => {
-            let mut columns = compute_statistics(table, None)?;
+            let (mut columns, left) = compute_statistics(table, None, &[])?;
             // C++ doesn't narrow them when rows go, so that it looks for such a key in an index, where
             // it isn't, and reports an index scan rather than an empty result
             if table.row_ids(rows).has_gaps() {
@@ -673,7 +804,7 @@ pub(super) fn table_statistics(table: &Arc<TableCatalogEntry>) -> Option<Arc<Vec
                     }
                 }
             }
-            columns
+            (columns, left)
         }
     };
     let columns = Arc::new(merged);
@@ -682,11 +813,16 @@ pub(super) fn table_statistics(table: &Arc<TableCatalogEntry>) -> Option<Arc<Vec
         cached.columns = Some(columns.clone());
         cached.covered = rows;
         cached.updated.clear();
+        cached.nested_left.clone_from(&left);
     } else {
         // it isn't known what these saw of what came since
         cached.forget();
     }
-    Some(columns)
+    Some(Known {
+        columns,
+        nested_left: left,
+        version,
+    })
 }
 
 /// The distinct values of each column of `table`, as C++'s statistics count them
@@ -1540,7 +1676,7 @@ impl StatisticsPropagator {
         if !self.stats.contains_key(&base)
             && let Some((table, column)) = self.sources.get(&base)
         {
-            let statistics = table_statistics(table).map(|all| all[*column].clone());
+            let statistics = column_statistics(table, *column);
             self.stats.insert(base, statistics.unwrap_or_else(unknown));
         }
         let mut stats = self.stats.get(&base).cloned().unwrap_or_else(unknown);

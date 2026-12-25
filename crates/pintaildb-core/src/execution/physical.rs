@@ -11010,7 +11010,7 @@ impl PhysicalOperator for PhysicalUpdate {
         // C++ keeps statistics as rows are written, and an update only widens them: what is known
         // of the rows before has to be there for the updated values to add to
         if !moves_rows {
-            crate::optimizer::statistics::warm_statistics(&self.table);
+            crate::optimizer::statistics::warm_statistics(&self.table, &self.columns);
         }
         self.table.claim_rows(updates.keys().copied(), count, !moves_rows)?;
         if updates.is_empty() {

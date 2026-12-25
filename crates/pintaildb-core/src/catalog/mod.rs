@@ -839,6 +839,20 @@ pub struct TableCatalogEntry {
     pub unloaded_deletes: std::sync::atomic::AtomicBool,
 }
 
+/// Whether an UPDATE of a column of type `ty` can change its values where they are (`LogicalType::SupportsRegularUpdate`).
+pub(crate) fn updated_in_place(ty: &LogicalType) -> bool {
+    match ty.id() {
+        LogicalTypeId::List
+        | LogicalTypeId::Array
+        | LogicalTypeId::Map
+        | LogicalTypeId::Union
+        | LogicalTypeId::Variant
+        | LogicalTypeId::Geometry => false,
+        LogicalTypeId::Struct => ty.struct_children().iter().all(|(_, ty)| updated_in_place(ty)),
+        _ => true,
+    }
+}
+
 /// The statistics of a table's columns, if they are up to date. Working them out takes a scan, and
 /// `version` tells whether the rows changed in the meantime, as then they must not end up here.
 #[derive(Debug, Default)]
@@ -864,6 +878,11 @@ pub struct TableStatistics {
     pub covered: usize,
     /// Rows that changed in place since, which it doesn't cover, in no particular order.
     pub updated: Vec<usize>,
+    /// The LIST, ARRAY, MAP and STRUCT columns of which `columns` says nothing yet: they are read when a query asks
+    /// about them.
+    pub nested_left: Vec<usize>,
+    /// Held by the query that reads a column of `nested_left`, for others that want to know the same to wait.
+    pub nested_work: Arc<parking_lot::Mutex<()>>,
     /// Rows were written, and nobody said which yet. If nobody does that was all of them.
     pub unreported: bool,
 }
@@ -879,6 +898,7 @@ impl TableStatistics {
         self.columns = None;
         self.covered = 0;
         self.updated.clear();
+        self.nested_left.clear();
         self.zones.clear();
         self.vector_zones.clear();
         self.unreported = false;
@@ -2131,18 +2151,6 @@ impl TableCatalogEntry {
     /// Whether an UPDATE of `columns` is a DELETE and an INSERT, which gives the rows new ids and
     /// moves them to the end (`LogicalUpdate::BindExtraColumns`).
     pub fn update_moves_rows(&self, columns: &[usize]) -> bool {
-        fn regular(ty: &LogicalType) -> bool {
-            match ty.id() {
-                LogicalTypeId::List
-                | LogicalTypeId::Array
-                | LogicalTypeId::Map
-                | LogicalTypeId::Union
-                | LogicalTypeId::Variant
-                | LogicalTypeId::Geometry => false,
-                LogicalTypeId::Struct => ty.struct_children().iter().all(|(_, ty)| regular(ty)),
-                _ => true,
-            }
-        }
         let keyed = self.constraints.iter().any(|constraint| match constraint {
             TableConstraint::Check { .. } | TableConstraint::NotNull(_) => false,
             TableConstraint::Unique { columns: keys, .. } => keys.iter().any(|c| columns.contains(c)),
@@ -2154,7 +2162,7 @@ impl TableCatalogEntry {
                 .read()
                 .iter()
                 .any(|index| index.columns.iter().any(|c| columns.contains(c)))
-            || columns.iter().any(|c| !regular(&self.columns[*c].ty))
+            || columns.iter().any(|c| !updated_in_place(&self.columns[*c].ty))
     }
 
     fn write_loaded_storage(&self) -> parking_lot::RwLockWriteGuard<'_, ColumnDataCollection> {
