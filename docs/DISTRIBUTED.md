@@ -1265,6 +1265,10 @@ workers that read from it on several machines.
 
 - Queries 17, 20 and 21 of TPC-H, where a delim join is below an exchange: the gathers in it go to workers, the cut around
   it does not.
+- The adaptive pre-aggregation of §4.2: skip the first grouping step where rows don't combine. With 60 million groups on
+  two workers of 8 threads each, sharing the frames of an exchange ([#132](https://github.com/pintaildb/pintaildb/pull/132))
+  takes 11% less time for 1.8 to 1.9 times the CPU time: 8% more instructions, but 92% more cycles and 24% more cache
+  misses, so the threads that build large tables at once probably wait for memory. Compare the CPU time again then.
 - Send workers the version of each file, so that one replaced after the query was planned is an error (§7).
 - Tables of a shared file, files in a folder that several machines share, and SAS URLs for Azure.
 
