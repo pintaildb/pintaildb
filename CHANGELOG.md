@@ -185,7 +185,7 @@
   ([#99](https://github.com/pintaildb/pintaildb/pull/99)).
 - Aggregates with ORDER BY inside, such as `list(x ORDER BY y)` and `string_agg(name, ', ' ORDER BY id)`, are 4 to 10 times as
   fast with GROUP BY over many groups, and 3 times without GROUP BY
-  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+  ([#104](https://github.com/pintaildb/pintaildb/pull/104)).
 
 ## 0.2.2
 
