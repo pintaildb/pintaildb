@@ -762,8 +762,8 @@ impl Binder<'_> {
         }
     }
 
-    /// Whether an aggregate over `function`'s arguments belongs to a query around this one: its
-    /// arguments name columns, and all of them are that query's.
+    /// Whether an aggregate of `arguments` belongs to a query around this one: they name columns, or fields of one, and
+    /// all of them are that query's.
     fn aggregate_of_outer_query(&self, arguments: &[Expr]) -> bool {
         let (mut own, mut outer) = (false, false);
         for argument in arguments {
@@ -786,11 +786,12 @@ impl Binder<'_> {
                     **lhs = Expr::from(ExprKind::Default);
                 }
                 if let ExprKind::ColumnRef(names) = &e.kind {
-                    // a USING column reads as ambiguous, and is still that scope's
+                    // a USING column reads as ambiguous, and is still that scope's; so is a field of a column
                     let has = |context: &super::BindContext| {
-                        context
-                            .bind_column_ref(names)
-                            .map_or_else(|error| error.message.starts_with("Ambiguous"), |_| true)
+                        context.struct_field_start(names).is_some()
+                            || context
+                                .bind_column_ref(names)
+                                .map_or_else(|error| error.message.starts_with("Ambiguous"), |_| true)
                     };
                     if has(&self.bind_context) {
                         own = true;
@@ -2045,8 +2046,21 @@ impl Binder<'_> {
             }
             ExprKind::ColumnRef(names) if self.struct_field_start(names).is_some() => {
                 let start = self.struct_field_start(names).expect("checked by the guard");
-                let column = ast::Expr::from(ExprKind::ColumnRef(names[..start].to_vec()));
-                let mut bound = self.bind_expression(&column)?;
+                // `BaseSelectBinder::TryBindGroup` of each struct_extract, the outermost first: `m.b.c` is a field of
+                // the group `m.b`, or else of the group `m`
+                let group = (start..names.len()).rev().find_map(|end| {
+                    // (without its last fields a name can mean something else, see `qualify_column_names`)
+                    if end > start && self.struct_field_start(&names[..end]) != Some(start) {
+                        return None;
+                    }
+                    let mut column = Expr::column(names[..end].to_vec());
+                    self.qualify_column_names(&mut column);
+                    Some((self.try_bind_group(&column)?, end))
+                });
+                let (mut bound, start) = match group {
+                    Some(group) => group,
+                    None => (self.bind_expression(&Expr::column(names[..start].to_vec()))?, start),
+                };
                 for field in &names[start..] {
                     // `STRUCT_EXTRACT` of a MAP is `map_extract_value`
                     if bound.return_type.id() == LogicalTypeId::Map {
@@ -4030,7 +4044,11 @@ impl Binder<'_> {
     }
 
     fn bind_aggregate_call(&mut self, function: &FunctionExpr) -> Result<BoundExpr> {
-        if self.aggregate_of_outer_query(&function.args.iter().map(|a| a.expr.clone()).collect::<Vec<_>>()) {
+        // the columns of its FILTER and ORDER BY count too: with one of this query, the aggregate is this query's
+        let mut parts: Vec<Expr> = function.args.iter().map(|a| a.expr.clone()).collect();
+        parts.extend(function.filter.iter().map(|filter| (**filter).clone()));
+        parts.extend(function.order_by.iter().map(|order| order.expr.clone()));
+        if self.aggregate_of_outer_query(&parts) {
             self.pending_outer_aggregate = Some(Expr::from(ExprKind::Function(function.clone())));
             return Err(crate::unported(OUTER_AGGREGATE));
         }

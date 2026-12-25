@@ -53,6 +53,24 @@
   generated columns. Views and macros that use such a type have to be created again with the cast, and exported databases with
   such definitions need it in their `schema.sql` before they are imported
   ([#126](https://github.com/pintaildb/pintaildb/pull/126)).
+- A subquery that aggregates only fields of the outer query's columns makes the outer query an aggregate query, as in DuckDB, so some
+  queries that ran before are errors now: with another column beside it that is not in `GROUP BY`, as in
+  `SELECT x, (SELECT sum(m.a)) FROM t`, and in `WHERE`, `JOIN ON`, `GROUP BY`, `UPDATE SET`, another aggregate, or a `LATERAL` join
+  over its left side alone. The same holds if only the `FILTER` or `ORDER BY` of the aggregate names a column of the outer query. For
+  the values from before, use the field without the aggregate: `SELECT x, m.a FROM t`.
+  A database file with such a view, macro or trigger opens, but using it is an error, and `IMPORT DATABASE` and `COPY FROM DATABASE`
+  stop at such a view or macro: change it first, or in the `schema.sql` of the export. After the update,
+  `SELECT view_name FROM pintaildb_views() WHERE NOT internal AND column_count IS NULL` lists the views that no longer work
+  ([#151](https://github.com/pintaildb/pintaildb/pull/151)).
+- `trim`, `ltrim` and `rtrim` without a second argument take only spaces off, as in DuckDB, and leave tabs and line breaks;
+  for those write `trim(s, chr(9) || chr(10) || chr(13) || ' ')`. `reverse` of an ASCII text also swaps a carriage return
+  and the line feed after it ([#154](https://github.com/pintaildb/pintaildb/pull/154)).
+- A database on S3, Azure or a web server is no longer opened if the server refuses its log (`.wal`) or does not answer. Until now
+  it opened without its newest changes, and nothing said so. The log of an address with parameters, such as `a.db?token=x`, was
+  not found at all; it is read now. A 403 is an error as well, also where there is no log. S3 gives it if the key may not list
+  the bucket: give the key that right (`s3:ListBucket`). S3 also gives it for signed links: use an `s3://` address with a secret
+  instead, or download the file. A web server that answers 403 for files that aren't there has to answer 404 for the `.wal`
+  ([#158](https://github.com/pintaildb/pintaildb/pull/158)).
 
 ### New features
 
@@ -73,15 +91,22 @@
 - **Linear models in SQL:** `linear_regression(y, [a, b])` and `ridge_regression(y, [a, b], alpha)` fit a model, one for each group
   with `GROUP BY`, and `linear_predict(model, [a, b])` uses it. A model is a value that a table can keep, and is the same on every
   run ([#133](https://github.com/pintaildb/pintaildb/pull/133)).
+- **Metrics and data preparation in SQL:** `mse`, `rmse`, `mae`, `r2_score`, `accuracy`, `precision_score`, `recall_score`, `f1_score`,
+  `log_loss` and `roc_auc` judge predictions; `ml_split`, `one_hot`, `fit_scaler` and `scale` prepare the inputs. Macros of your own
+  with these names are still used first ([#153](https://github.com/pintaildb/pintaildb/pull/153)).
 - **Aggregates written in Rust** (`pintaildb::udf`) can run on all threads and count towards `memory_limit`: implement
   `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before
   ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
 
 ### Fixes
 
-- A `MERGE` that deletes rows and updates others, of a table without keys, no longer loses the updates when the file is opened
-  again. In all versions so far a filter could also miss the updated rows, and every checkpoint after it failed
-  ([#163](https://github.com/pintaildb/pintaildb/pull/163)).
+- **DuckDB could refuse, or read wrongly, some columns of files that PintailDB 0.1.0 to 0.2.4 wrote.** DuckDB 2.0 stopped at
+  BOOLEAN, TINYINT and UTINYINT columns with "Corrupted RLE segment: array offset is misaligned", and a filter on the values of a
+  MAP column, such as `m['a'] = 5`, could leave out rows without an error; the statistics of UNION columns were wrong too.
+  PintailDB itself reads these files correctly. New files are right. A file written before is repaired by copying it with this
+  version of PintailDB: `ATTACH 'old.db' AS old (READ_ONLY); ATTACH 'new.db' AS new; COPY FROM DATABASE old TO new`. Comments and
+  triggers are not copied, so create them again; `CHECKPOINT` alone does not repair a file
+  ([#156](https://github.com/pintaildb/pintaildb/pull/156)).
 - **Saving a view or macro with `UNION`, `EXCEPT` or `INTERSECT` could leave a database file that no longer opened,** in files of
   the storage versions v1.0.0, v1.2.0 and v1.4.0, also in those made by DuckDB. Files damaged this way open again; the view or macro
   is still listed, but its text is lost: create it again, or drop it. If DuckDB made the file, look for the text in a copy
@@ -224,6 +249,20 @@
 - A query with a subquery such as `x <> ANY (SELECT …)` or `x > ALL (SELECT …)` that is large enough to run on several threads no
   longer hangs without end. All earlier versions since at least 0.1.4 are affected
   ([#152](https://github.com/pintaildb/pintaildb/pull/152)).
+- A remote file whose server keeps asking for fewer requests (HTTP 429 or 503) gives its error in half the time, and the error
+  says how long the server asked to wait ([#149](https://github.com/pintaildb/pintaildb/pull/149)).
+- Fields of a struct in GROUP BY can be selected: `SELECT m.a, sum(x) FROM t GROUP BY m` was an error, as were `m.b.c` with
+  `GROUP BY m.b`, and `m.a` with `GROUP BY t.m.a`. In HAVING and QUALIFY, `m.a` is now a field of the column `m`, as in DuckDB,
+  also where the select list has an alias `m` ([#136](https://github.com/pintaildb/pintaildb/pull/136)).
+- An aggregate over a field of a STRUCT, UNION or MAP column of the outer query gave wrong results in a subquery: `SELECT (SELECT
+  sum(m.a)) FROM t` gave one row for each row of `t`, not the sum, and an error with GROUP BY. The same happened when only its
+  FILTER or ORDER BY names a column of the outer query, as in `(SELECT count(*) FILTER (WHERE x > 2))`. `sum(x) FILTER (WHERE q > 1)`
+  with `x` of the outer query and `q` of the subquery was an error
+  ([#151](https://github.com/pintaildb/pintaildb/pull/151)).
+- **A `MERGE` that deletes rows** of a table without constraints, or only CHECK, no longer loses its updates and the rows inserted
+  later when the file is opened again, outside a transaction. Up to 0.2.4 a filter could also miss the updated rows, checkpoints
+  after it failed, and in some cases the file did not open. Check the tables that such a `MERGE` changed
+  ([#163](https://github.com/pintaildb/pintaildb/pull/163)).
 
 ### Performance
 
@@ -312,6 +351,9 @@
 - `len` of an ARRAY takes its length from the type instead of reading the elements, and list functions such as `list_sum` and
   `list_contains` read an ARRAY without copying it value by value: over arrays of ten numbers, `len` takes about 1/20 of the
   time and the others 60% ([#116](https://github.com/pintaildb/pintaildb/pull/116)).
+- The first filter on the elements of a LIST, ARRAY or MAP column of a database file, such as `list_contains(l, 5)`, no longer
+  reads the whole column beforehand to find out which row groups it can skip, in most cases
+  ([#141](https://github.com/pintaildb/pintaildb/pull/141)).
 - ARRAY columns of numbers are read faster from a database file, above all when a filter keeps few rows: with 1 in 1000 rows of
   arrays of ten numbers, a query takes 0.2 to 0.3 of the time. Threads now share the work on a large row group, and less memory is
   needed ([#119](https://github.com/pintaildb/pintaildb/pull/119)).

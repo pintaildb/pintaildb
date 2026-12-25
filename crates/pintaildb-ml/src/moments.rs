@@ -9,7 +9,7 @@ use crate::wide::{Parts, Scaled, Wide};
 /// The most inputs of a model: the sums of a group then take 32 MB.
 pub const MAX_INPUTS: usize = 1000;
 /// How many rows are multiplied at once.
-const BLOCK: usize = 256;
+pub const BLOCK: usize = 256;
 /// Of fewer rows than this, each value is added on its own.
 const FEW_ROWS: usize = 8;
 
@@ -133,6 +133,11 @@ impl Moments {
             .iter()
             .map(|sum| Parts::of_sum(sum).ok_or_else(too_large))
             .collect()
+    }
+
+    /// The average of column `i`, of which there must be rows.
+    pub fn mean(&self, i: usize) -> f64 {
+        self.sums[i].value() / self.rows as f64
     }
 
     /// Of columns `i <= j`, `rows * sum(zi * zj) - sum(zi) * sum(zj)`, rounded once: their covariance times `rows^2`. And
