@@ -55,8 +55,11 @@ pub struct TableOrigin {
     table: Arc<TableCatalogEntry>,
     /// Of the table of the database, to tell whether others changed it.
     version: u64,
+    changes: u64,
     moved: u64,
     rows: usize,
+    /// The id after those of its rows.
+    next_id: u64,
     transaction: u64,
     start: u64,
     /// The rows that this transaction deleted or updated, by id.
@@ -66,10 +69,12 @@ pub struct TableOrigin {
     indexes: Vec<Arc<IndexCatalogEntry>>,
 }
 
-/// The table of the database that an entry has its rows from, and how often a checkpoint had moved them by then.
+/// The table of the database that an entry has its rows from, and how often they had changed, and a checkpoint had moved
+/// them, by then.
 #[derive(Debug, Clone)]
 pub(crate) struct RowsFrom {
     table: Arc<TableCatalogEntry>,
+    changes: u64,
     moved: u64,
 }
 
@@ -258,28 +263,21 @@ impl TableCatalogEntry {
         theirs_only.then_some(&origin.table)
     }
 
-    /// The table of the database where a checkpoint put its rows elsewhere since this copy was made, and that is all
-    /// that happened to them: the blocks this copy has them in are free once its transaction is gone.
-    pub(crate) fn moved_by_checkpoint(&self) -> Option<&Arc<Self>> {
-        let origin = self.origin.as_ref()?;
-        let live = origin.table.statistics.lock();
-        let only_moved = live.moved != origin.moved && live.version - origin.version == live.moved - origin.moved;
-        (only_moved && self.statistics.lock().version == 0).then_some(&origin.table)
-    }
-
     /// Where an entry that an ALTER makes of this one has its rows from: `latest` if it took those of the table of the
     /// database as they are now.
     pub(crate) fn rows_from(&self, latest: bool) -> Option<RowsFrom> {
         let Some(origin) = &self.origin else {
             return self.rows_from.clone();
         };
-        let moved = if latest {
-            origin.table.statistics.lock().moved
+        let (changes, moved) = if latest {
+            let statistics = origin.table.statistics.lock();
+            (statistics.changes(), statistics.moved)
         } else {
-            origin.moved
+            (origin.changes, origin.moved)
         };
         Some(RowsFrom {
             table: origin.table.clone(),
+            changes,
             moved,
         })
     }
@@ -733,15 +731,17 @@ impl TableCatalogEntry {
     fn fork_for(self: &Arc<Self>, schema: &Arc<SchemaCatalogEntry>, transaction: u64, start: u64) -> Arc<Self> {
         let rows = self.row_count();
         self.versions.lock().forks += 1;
-        let (version, moved) = {
+        let (version, changes, moved) = {
             let statistics = self.statistics.lock();
-            (statistics.version, statistics.moved)
+            (statistics.version, statistics.changes(), statistics.moved)
         };
         let origin = TableOrigin {
             table: self.clone(),
             version,
+            changes,
             moved,
             rows,
+            next_id: self.row_ids(rows).next(),
             transaction,
             start,
             claimed: Mutex::default(),
@@ -986,13 +986,27 @@ impl Fork {
                 change,
             });
         }
-        // an entry takes its rows along: where a checkpoint freed the blocks they are in, those go with this transaction
+        // An entry takes its rows along, in the place of those that the database has. That can't be where others changed
+        // these since. And where a checkpoint freed the blocks the rows are in, those go with this transaction.
         for schema in self.catalog.schemas.read().values() {
             for entry in schema.tables.read().values() {
-                if let TableOrView::Table(table) = entry
-                    && let Some(from) = &table.rows_from
-                    && from.table.statistics.lock().moved != from.moved
-                {
+                let TableOrView::Table(table) = entry else { continue };
+                let Some(from) = &table.rows_from else { continue };
+                let (changed, moves) = {
+                    let live = from.table.statistics.lock();
+                    (live.changes() != from.changes, live.moved - from.moved)
+                };
+                if changed {
+                    return Err(Error::new(
+                        ErrorKind::Transaction,
+                        format!(
+                            "Failed to commit: Transaction conflict: table \"{}\" was altered after another transaction \
+                             changed its rows",
+                            from.table.name
+                        ),
+                    ));
+                }
+                if moves > 0 {
                     table.leave_file()?;
                 }
             }
@@ -1192,6 +1206,15 @@ fn merge(
             local.push(position);
         } else if claimed.contains(&id) {
             own.insert(id, position);
+        } else if id >= origin.next_id {
+            // not one the table had, nor marked as added: going on would lose it
+            return Err(Error::new(
+                ErrorKind::Transaction,
+                format!(
+                    "Failed to commit: row {id} of table \"{}\" is neither one it had nor one the transaction added",
+                    table.name
+                ),
+            ));
         }
     }
     let value_row = |position: usize| -> Vec<Value> {
@@ -1334,5 +1357,45 @@ impl Drop for Fork {
             versions.changed.clear();
             versions.dropped.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ColumnDefinition, OnCreateConflict};
+    use super::*;
+
+    /// A row that the transaction added has an id of its own, also after its table took the ids of a file. Were there one
+    /// that has neither this nor one that the table had, the commit would fail rather than lose it.
+    #[test]
+    fn a_commit_loses_no_row_without_saying_so() {
+        let catalog = Arc::new(Catalog::new("rows"));
+        let schema = catalog.get_schema("main").unwrap();
+        let columns = vec![ColumnDefinition::new("i".to_string(), LogicalType::BIGINT)];
+        let table = schema
+            .create_table("t", columns, Vec::new(), Vec::new(), OnCreateConflict::Error)
+            .unwrap()
+            .unwrap();
+        let mut chunk = DataChunk::new(&[LogicalType::BIGINT]);
+        for value in 0..4 {
+            chunk.append_row(&[Value::bigint(value)]).unwrap();
+        }
+        table.append_storage().unwrap().append(&chunk);
+
+        let fork = catalog.fork();
+        let (_, copy) = fork.copies().find(|(_, copy)| copy.name == "t").unwrap();
+        let origin = copy.origin.as_ref().unwrap();
+        let claimed = HashSet::from([0]);
+        copy.append_storage().unwrap().append(&chunk);
+        let rows = copy.rows().unwrap().clone();
+
+        // the ids that a file has of the four rows
+        copy.set_row_ids(RowIds::of_ranges([(0, 4)], 4));
+        let (merged, ids) = merge(copy, origin, &claimed, &rows, &copy.row_ids(8)).unwrap();
+        assert_eq!((merged.len(), ids.len()), (8, 8));
+        // had it gone on from there
+        let wrong = RowIds::of_ranges([(0, 8)], 8);
+        let error = merge(copy, origin, &claimed, &rows, &wrong).unwrap_err().to_string();
+        assert!(error.contains("row 4 of table \"t\" is neither"), "{error}");
     }
 }

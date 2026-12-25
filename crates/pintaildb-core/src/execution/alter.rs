@@ -26,13 +26,9 @@ fn execute_table_alter(alter: BoundTableAlter) -> Result<()> {
     let adding_key = alter.constraints.len() > old.constraints.len();
     let before: Vec<_> = old.types();
     // rows still in a file stay there: only the columns that the ALTER makes are read and written
-    let stored = old.moved_by_checkpoint().unwrap_or(&old);
-    let layered = layered_alter(stored, &alter, &before)?;
     // a transaction that left the rows as they were rewrites those committed since it started too
-    let rows_of = match &layered {
-        None => old.latest_committed().cloned().unwrap_or_else(|| old.clone()),
-        Some(_) => stored.clone(),
-    };
+    let rows_of = old.latest_committed().unwrap_or(&old).clone();
+    let layered = layered_alter(&rows_of, &alter, &before)?;
     let empty;
     let loaded;
     let source = match layered {

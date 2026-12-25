@@ -304,11 +304,7 @@ impl Binder<'_> {
             let right_alias = using_binding(&right_context, None, column, "right")?;
             let left_column = self.bind_using_side(&mut left_context, &left_alias, column)?;
             let right_column = self.bind_using_side(&mut right_context, &right_alias, column)?;
-            using_predicates.push(super::expression::bind_comparison(
-                ComparisonOp::Equal,
-                left_column,
-                right_column,
-            )?);
+            using_predicates.push(self.create_bound_comparison(ComparisonOp::Equal, left_column, right_column)?);
             let bindings = [&left_alias, &right_alias].into_iter().flatten().cloned().collect();
             new_sets.push(UsingColumnSet {
                 column: column.clone(),

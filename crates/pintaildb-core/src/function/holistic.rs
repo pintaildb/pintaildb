@@ -62,6 +62,8 @@ pub enum Holistic {
     ArgMinNullsLastN,
     ArgMaxNullsLastN,
     ApproxTopK,
+    /// `lttb(x, y, n)`: `n` of the points that keep the shape of the line ([`super::lttb`])
+    Lttb,
     BitstringAgg,
     /// `combine_aggr`: a state of the states of its rows
     CombineAggr,
@@ -1581,6 +1583,9 @@ pub fn finish(kind: Holistic, rows: &[Value], ty: &LogicalType) -> Result<Value>
         KurtosisPop => kurtosis(&numbers(rows), false)?,
         Histogram => histogram(rows, ty)?,
         ApproxQuantile => unreachable!("computed from its t-digest above"),
+        // (its states keep points, not rows)
+        Lttb if rows.is_empty() => null(),
+        Lttb => return Err(super::aggregates::state_failure()),
         Sorted if rows.is_empty() => null(),
         Sorted => Value::new(ty.state_layout(), ValueData::List(rows.to_vec()))?,
         HistogramBins => binned_histogram(rows, ty, false)?,

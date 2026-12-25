@@ -277,7 +277,7 @@ while binding, so the binder optimizes those itself. `PRAGMA disable_optimizer` 
   pointer, so that a sum or a count, which most states are, does not carry room for one. The
   memory an aggregate counts against the limit adds those values, and the rows that aggregates keep.
 - **Aggregates that keep their rows** (`function/kept.rs`): a quantile, `mad` and `list` keep values
-  at the width they are stored in, `string_agg` the text joined so far, and those whose result is
+  at the width they are stored in, `lttb` its points likewise (`function/lttb.rs`), `string_agg` the text joined so far, and those whose result is
   that of C++'s fixed-size state (`corr`, `kurtosis`) fold their rows into it, every 256 rows or, with many groups, each. The
   others keep a `Value` a row, and are counted as such. Rows held back by ORDER BY stay in vectors
   with their sort keys. A GROUP BY with one of these, out of memory, writes all its states to 64

@@ -49,9 +49,20 @@
   read again: `ATTACH 'shop.db' AS old (READ_ONLY, IGNORE_METADATA_CHECKSUMS)`, and then copied to a new file. The error of such
   a file names the option, and the manual has a page on it
   ([#65](https://github.com/pintaildb/pintaildb/pull/65)).
+- **`lttb(x, y, n)`** reduces a series of points to at most `n` that keep the shape of its line, for charts of many rows:
+  `SELECT unnest(lttb(ts, price, 500 ORDER BY ts)) FROM trades`. `x` is a number or a timestamp, `y` a number
+  ([#96](https://github.com/pintaildb/pintaildb/pull/96)).
 
 ### Fixes
 
+- A transaction that altered, renamed or commented on a table dropped what other connections had committed to it since the
+  transaction started. It now keeps those rows, or its commit fails with a transaction conflict if it had changed rows of the
+  table itself ([#90](https://github.com/pintaildb/pintaildb/pull/90)).
+- In a database with a `DEFERRED` key, a statement that the key refused at its commit could also take back rows that another
+  connection had committed while it waited, and a key made meanwhile was not checked
+  ([#95](https://github.com/pintaildb/pintaildb/pull/95)).
+- Rows that a transaction inserted after a `DELETE` or `UPDATE` of the same table were missing after its commit, if another
+  connection had changed the table meanwhile ([#89](https://github.com/pintaildb/pintaildb/pull/89)).
 - While a transaction or a streamed result was open, a large `INSERT` of another connection could write over rows that were still
   read, after these were dropped or changed and a checkpoint ran. Queries then failed with "Corrupt database file" or returned
   wrong values, which later statements could save. Such an `INSERT` now writes elsewhere until nobody reads the old rows
@@ -68,6 +79,10 @@
   ([#77](https://github.com/pintaildb/pintaildb/pull/77)).
 - `ORDER BY` of more rows than fit in memory stays near `memory_limit`, where it could take three times the limit
   ([#60](https://github.com/pintaildb/pintaildb/pull/60)).
+- `JOIN ... USING`, `NATURAL JOIN` and `MERGE ... USING (k)` compare texts by their collation, or by `default_collation`, as `ON`
+  does and as in DuckDB. Before, they missed rows such as 'a' and 'A' under `NOCASE`, so a `MERGE` could insert a row where it
+  should have updated one; such rows stay in the table. Two columns with different collations are an error now, as with `ON`
+  ([#94](https://github.com/pintaildb/pintaildb/pull/94)).
 - `finalize(avg(x) EXPORT_STATE)` of times before 1970 gives what `avg(x)` gives. Before, it could be a microsecond less
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - `median`, the quantiles, `mad`, `string_agg`, `list` and aggregates with ORDER BY keep to `memory_limit`, where they

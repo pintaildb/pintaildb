@@ -29,6 +29,7 @@ pub mod json;
 pub mod json_serialize;
 mod kept;
 mod lists;
+pub(crate) mod lttb;
 pub(crate) mod math;
 pub mod nested;
 mod nested_casts;
