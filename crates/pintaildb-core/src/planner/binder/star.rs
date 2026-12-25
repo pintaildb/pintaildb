@@ -217,6 +217,7 @@ impl Binder<'_> {
                 Some(Expr::from(ExprKind::Case {
                     checks: vec![(any, Expr::constant(Literal::integer(1)))],
                     else_expr: Box::new(Expr::constant(Literal::null())),
+                    simple: Default::default(),
                 }))
             }
             // `struct.*` of a NULL-extended relation counts the struct
