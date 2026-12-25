@@ -5005,9 +5005,9 @@ pub struct PhysicalAggregate {
     /// whether the state of a thread went into `state` (one that spilled), so that `state` has more
     /// than what pipelines on one thread sank
     merged_locals: AtomicBool,
-    /// of an aggregate that goes by the order of its rows ([`Self::merges_in_order`]), the states of morsels that were
-    /// done before an earlier one was
-    morsels: Mutex<super::morsel_order::MorselOrder<AggregateSinkState>>,
+    /// of an aggregate that goes by the order of its rows ([`Self::merges_in_order`]), the states of the morsels that
+    /// are done
+    morsels: Mutex<super::morsel_order::MorselRuns<AggregateSinkState>>,
     output: Mutex<Vec<DataChunk>>,
     /// where rows go past the memory limit, for an aggregate that can spill
     spill: Option<AggregateSpill>,
@@ -8107,9 +8107,10 @@ impl PhysicalOperator for PhysicalAggregate {
         let states: &mut Vec<AggregateSinkState> = local.downcast_mut().expect("aggregate local state");
         if self.merges_in_order() {
             let morsel = std::mem::replace(&mut states[0], AggregateSinkState::new(Vec::new(), &self.aggregates));
-            // held until they are combined: another thread may be done with the next ones
-            let mut order = self.morsels.lock();
-            return self.merge_morsels(order.done(batch, morsel));
+            return self
+                .morsels
+                .lock()
+                .done(batch, morsel, |state, next| self.merge_groups(state, next));
         }
         for table in states.iter_mut().filter_map(|state| state.table.as_mut()) {
             table.cut();
@@ -8122,10 +8123,8 @@ impl PhysicalOperator for PhysicalAggregate {
             .expect("aggregate local state");
         if self.merges_in_order() {
             // each of its morsels is done and went to the others
-            let mut order = self.morsels.lock();
-            order.end_thread();
-            let rest = if order.is_idle() { order.rest() } else { Vec::new() };
-            return self.merge_morsels(rest);
+            let morsels = self.morsels.lock().end_thread();
+            return self.merge_morsels(morsels);
         }
         for state in &mut local {
             self.flush_entries(state)?;

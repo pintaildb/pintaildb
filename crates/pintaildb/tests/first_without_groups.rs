@@ -60,8 +60,7 @@ fn threads_give_what_one_gives() {
         "FROM (SELECT * FROM t WHERE i > 200000 UNION ALL SELECT * FROM t WHERE i < 200000)",
         "FROM (SELECT * FROM t ORDER BY i DESC)",
         "FROM (SELECT t.* FROM t JOIN few ON t.i % 90000 = few.i % 90000)",
-        // the rows without a match come after the others, in a pipeline of their own
-        "FROM (SELECT t.* FROM few RIGHT JOIN (SELECT * FROM t LIMIT 5000) t ON t.i = few.i WHERE few.i IS NOT NULL OR t.i < 3)",
+        "FROM (SELECT * FROM t LIMIT 250000 OFFSET 1000)",
     ];
     for source in sources {
         let of_one: Vec<String> = AGGREGATES
@@ -82,7 +81,8 @@ fn threads_give_what_one_gives() {
                 expected,
                 "{aggregate} {source}"
             );
-            let beside = format!("SELECT {aggregate}, median(i) {source}");
+            // (those need all rows on one thread, or keep all values)
+            let beside = format!("SELECT {aggregate}, stddev(d), corr(d, i), median(i) {source}");
             assert_eq!(&row(&mut c, &beside)[0], expected, "{beside}");
         }
         c.query("SET threads = 1").unwrap();
@@ -108,4 +108,78 @@ fn rows_of_a_shared_cte_keep_their_order() {
     for _ in 0..5 {
         assert_eq!(row(&mut c, query), expected);
     }
+}
+
+/// `query` gives on 8 threads what it gives on one, however the threads take their turns.
+fn same_in_many_runs(c: &mut Connection, query: &str) -> Vec<String> {
+    c.query("SET threads = 1").unwrap();
+    let expected = row(c, query);
+    c.query("SET threads = 8").unwrap();
+    for _ in 0..25 {
+        assert_eq!(row(c, query), expected, "{query}");
+    }
+    expected
+}
+
+const FIRST_AND_LAST: &str = "first(i), last(i), any_value(n), first(i ORDER BY k), last(i ORDER BY k), arg_min(i, k), \
+                              arg_max(n, k), first(n) FILTER (n % 2 = 1), last(n ORDER BY k)";
+
+#[test]
+fn files_filters_and_joins_keep_the_order() {
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    let directory = std::env::temp_dir().join(format!("pintail-first-without-groups-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    // `n` is NULL in the first row groups, and `i` has rows in few of them where it is filtered
+    c.query("CREATE TABLE t AS SELECT i, CASE WHEN i > 150000 THEN i END AS n, i % 2 AS k FROM range(300000) r(i)")
+        .unwrap();
+    let file = |name: &str| directory.join(name).display().to_string();
+    let (parquet, csv) = (file("t.parquet"), file("t.csv"));
+    c.query(&format!("COPY t TO '{parquet}' (FORMAT parquet, ROW_GROUP_SIZE 10000)"))
+        .unwrap();
+    c.query(&format!("COPY t TO '{csv}' (HEADER)")).unwrap();
+    let parquet = format!("'{parquet}'");
+    let csv = format!("read_csv('{csv}', buffer_size = 200000)");
+    for source in ["t", &parquet, &csv] {
+        let all = same_in_many_runs(&mut c, &format!("SELECT {FIRST_AND_LAST} FROM {source}"));
+        assert_eq!(all[..6], ["0", "299999", "150001", "0", "1", "0"], "{source}");
+        // most morsels have no row left
+        let few = same_in_many_runs(
+            &mut c,
+            &format!("SELECT {FIRST_AND_LAST} FROM {source} WHERE i % 70001 = 70000"),
+        );
+        assert_eq!(few[..3], ["70000", "280003", "210002"], "{source}");
+        same_in_many_runs(
+            &mut c,
+            &format!("SELECT {FIRST_AND_LAST} FROM (FROM {source} LIMIT 170000)"),
+        );
+    }
+    // the rows of `u` that nothing matched come after all others, in a pipeline whose morsels count from 0 again
+    c.query("CREATE TABLE u AS SELECT i * 100 AS j FROM range(5000) r(i)")
+        .unwrap();
+    for join in ["FULL", "RIGHT"] {
+        let found = same_in_many_runs(
+            &mut c,
+            &format!(
+                "SELECT first(i IS NULL), last(i IS NULL), arg_min(i IS NULL, 1), first(i IS NULL ORDER BY j IS NULL), \
+                 first(i) FROM t {join} JOIN u ON t.i = u.j"
+            ),
+        );
+        assert_eq!(found, ["false", "true", "false", "false", "0"], "{join}");
+    }
+    drop(c);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn long_values_wait_within_the_memory_limit() {
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    c.query("CREATE TABLE t AS SELECT i FROM range(2000000) r(i)").unwrap();
+    // a text of 1 MB from each of some hundred morsels, of which few are kept at once
+    c.query("SET memory_limit = '100MB'").unwrap();
+    let found = same_in_many_runs(
+        &mut c,
+        "SELECT length(first(x)), left(first(x), 7), left(last(x), 7), left(arg_max(x, 1), 7) FROM \
+         (SELECT CASE WHEN i % 10000 = 9999 THEN rpad(i::VARCHAR, 1000000, ' ') END AS x FROM t) WHERE x IS NOT NULL",
+    );
+    assert_eq!(found, ["1000000", "9999   ", "1999999", "9999   "]);
 }
