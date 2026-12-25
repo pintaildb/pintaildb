@@ -432,7 +432,7 @@ impl Binder<'_> {
         }
         // `TableFunctionBinder`: no columns, but the client's variables and settings
         let mut binder = Binder::with_options(self.catalog, self.options.clone());
-        binder.session = self.session.clone();
+        self.share_lookup(&mut binder);
         binder.macro_arguments = self.macro_arguments.clone();
         binder.parameters = self.parameters.clone();
         // `BindInEnclosingScope`: a name no lambda has may be a select list alias of an enclosing query

@@ -163,6 +163,10 @@ tables are created there unless you name another schema. You can leave parts out
 The same applies to views, sequences, macros and schemas: `CREATE SCHEMA sales.staging` creates a schema in
 the database `sales`.
 
+A name without a database is looked up in the current database (or along the `search_path`), also in a statement that
+names another database: in `SELECT f(id) FROM sales.orders`, `f` is not found if only `sales` has a macro of that name;
+write `sales.f(id)`. The names in a view are looked up in the database that holds the view.
+
 ```sql
 SELECT * FROM sales.main.orders WHERE qty > 1;
 ```
