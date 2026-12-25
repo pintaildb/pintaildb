@@ -132,12 +132,14 @@
 - `false IN (1 IN (SELECT 2))` compares with the inner result. `CASE nextval('s') WHEN 1 THEN ... WHEN 2 THEN ...` evaluates its
   operand once per row, not once per WHEN; with a subquery or a window function inside the CASE, and in a view after the
   database is opened again, still once per WHEN ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
-- `random() < 0.5 AND random() < 0.5` evaluates both sides; one of them was left out as a repetition (PR_LINK).
+- `random() < 0.5 AND random() < 0.5` evaluates both sides; one of them was left out as a repetition
+  ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
 - `quantile_disc(x, 0.25 ORDER BY y DESC)` no longer turns the fraction around for an order by something other than `x`, and
   `approx_quantile` of only negative values no longer gives values near 0. States of it saved by earlier versions keep that
-  value (PR_LINK).
+  value ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
 - `lead` and `lag` with ORDER BY and IGNORE NULLS inside the function give the right row, and a window with
-  `RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING` ordered by its own PARTITION BY column no longer ends in an error (PR_LINK).
+  `RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING` ordered by its own PARTITION BY column no longer ends in an error
+  ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
 
 ### Performance
 
