@@ -116,6 +116,12 @@
   collation, and for ORDER BY in an aggregate. DuckDB can combine these states, those of `min` and `max` over VARIANT and those
   of aggregates with ORDER BY with its own, and PintailDB those of DuckDB. `EXPLAIN (SQL)` can write queries with such states
   ([#92](https://github.com/pintaildb/pintaildb/pull/92)).
+- Filters on a TIMESTAMP WITH TIME ZONE cast to a DATE or TIMESTAMP, or the other way round, could leave out rows around the
+  days on which the clocks change. So could filters on `date_trunc`, `date_diff`, `date_sub`, `last_day`, `time_bucket` by days
+  and parts such as `hour` or `month` of such columns, and on `date_trunc` of DATE columns. They now keep all their rows
+  ([#103](https://github.com/pintaildb/pintaildb/pull/103)).
+- `year`, `month`, `day` and the other date parts of a TIMESTAMP_NS in the last nanoseconds of a day gave those of the next
+  day, and a text whose time zone offset ends in a colon was read as a timestamp ([#103](https://github.com/pintaildb/pintaildb/pull/103)).
 
 ### Performance
 
