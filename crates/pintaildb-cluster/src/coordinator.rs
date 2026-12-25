@@ -126,6 +126,9 @@ struct Member {
     here: bool,
     directory: PathBuf,
     threads: usize,
+    /// its memory limit, and whether it can spill what is beyond it
+    memory: u64,
+    spills: bool,
     heard: Instant,
 }
 
@@ -206,7 +209,7 @@ impl Cluster {
     }
 
     /// Lets the cost model send queries to the workers, with `profile` for what each is like and how long a query
-    /// should take; its `nodes` and `threads` are those of the workers there are when a query is planned. Without a profile, as at first,
+    /// should take; its `nodes`, `threads` and memory limits are those of the workers there are, and of this process, when a query is planned. Without a profile, as at first,
     /// only the test modes of the distributed planner send them any.
     pub fn set_profile(&self, profile: Option<ClusterProfile>) {
         *self.profile.lock() = profile;
@@ -698,6 +701,9 @@ impl Workers for Cluster {
         (members.len() > 1).then(|| ClusterProfile {
             nodes: members.len(),
             threads: members.values().map(|member| member.threads).min().unwrap_or(1),
+            // shares are about the same: the worker with the least memory is the first to spill
+            memory_bytes: members.values().map(|member| member.memory).min().unwrap_or(0) as f64,
+            spills: members.values().all(|member| member.spills),
             ..profile
         })
     }
@@ -805,9 +811,15 @@ impl CoordinatorAnswers {
             here: address.ip().is_loopback(),
             directory: register.directory.into(),
             threads: register.threads.max(1) as usize,
+            memory: register.memory,
+            spills: register.spills,
             heard: Instant::now(),
         };
-        tracing::info!("a worker registered: {address}, {} threads", register.threads);
+        tracing::info!(
+            "a worker registered: {address}, {} threads, a memory limit of {} MB",
+            register.threads,
+            register.memory / 1_000_000
+        );
         // it may have started again, elsewhere
         self.members
             .looked

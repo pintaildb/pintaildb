@@ -904,17 +904,33 @@ pub(super) fn cost_model_node(
     choice: &pintaildb_core::optimizer::distribute_cost::Choice,
     plan: ExplainNode,
 ) -> ExplainNode {
+    let limit = |bytes: f64| match bytes < 1e18 {
+        true => format!("{:.0} MB", bytes / 1e6),
+        false => "no limit".to_string(),
+    };
     let mut info = vec![
         ("Nodes".to_string(), choice.nodes.to_string()),
         ("Reason".to_string(), choice.reason.text().to_string()),
+        (
+            "Memory limits".to_string(),
+            format!(
+                "{} here, {} on a worker",
+                limit(choice.memory_here),
+                limit(choice.memory_bytes)
+            ),
+        ),
     ];
     for estimate in &choice.estimates {
+        let time = match estimate.seconds.is_finite() {
+            true => format!("{:.3} s", estimate.seconds),
+            false => "nowhere to spill to".to_string(),
+        };
         info.push((
             format!("On {}", estimate.nodes),
             format!(
-                "{:.3} s, {:.1} MB held, {:.1} MB sent",
-                estimate.seconds,
+                "{time}, {:.1} MB held, {:.1} MB spilled, {:.1} MB sent",
                 estimate.memory_bytes / 1e6,
+                estimate.spilled_bytes / 1e6,
                 estimate.exchanged_bytes / 1e6
             ),
         ));

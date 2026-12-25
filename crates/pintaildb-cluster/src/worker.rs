@@ -143,11 +143,14 @@ pub fn run_worker(options: WorkerOptions, ready: impl FnOnce(SocketAddr)) -> Res
         };
         let called_at = SocketAddr::new(called_at.ip(), port);
         let worker = Arc::new(database.fragment_worker(options.threads.max(1)));
+        let memory = (worker.memory)();
         let register = Register {
             address: called_at.to_string(),
             build: worker.capabilities.build.clone(),
             directory: directory.to_string_lossy().into_owned(),
             threads: worker.threads as u64,
+            memory: memory.limit() as u64,
+            spills: memory.can_spill(),
         };
         let service = Service {
             answers: WorkerAnswers(Arc::new(Shared {

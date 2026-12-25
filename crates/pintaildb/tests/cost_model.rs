@@ -74,19 +74,37 @@ fn the_cost_model_chooses_the_nodes() {
     );
     assert!(!plan.contains("Nodes: 1\n"), "{plan}");
 
-    // a node holds too little for the join's build side: split over enough nodes that each holds its share
+    // a node holds too little for the join's build side: one goes on with files where that is fast enough
     let small = ClusterProfile {
         memory_bytes: 3e6,
+        memory_here: 3e6,
         ..ClusterProfile::default()
     };
     let plan = explain(&mut connection, small, JOIN);
-    assert!(!plan.contains("Nodes: 1\n") && plan.contains("Exchange"), "{plan}");
+    assert!(
+        plan.contains("Nodes: 1\n") && plan.contains("3 MB here, 3 MB on a worker"),
+        "{plan}"
+    );
+    // with a slow disk, or with nowhere to spill to, it is split over enough nodes that each holds its share
+    let slow_disk = ClusterProfile {
+        spill_bytes_per_second: 1e5,
+        ..small
+    };
+    let nowhere = ClusterProfile {
+        spills: false,
+        spills_here: false,
+        ..small
+    };
+    for profile in [slow_disk, nowhere] {
+        let plan = explain(&mut connection, profile, JOIN);
+        assert!(!plan.contains("Nodes: 1\n") && plan.contains("Exchange"), "{plan}");
+    }
 
     // the rows are those of one node
     connection.query("SET explain_output = 'physical_only'").unwrap();
     for sql in [AGGREGATE, JOIN] {
         let single = rows(&mut connection, sql);
-        for profile in [ClusterProfile::default(), slow, small] {
+        for profile in [ClusterProfile::default(), slow, small, slow_disk, nowhere] {
             let distributed = with_cluster_profile(Some(profile), || rows(&mut connection, sql));
             assert_eq!(distributed, single, "{sql} with {profile:?}");
         }

@@ -95,6 +95,12 @@ pub struct Register {
     pub directory: String,
     #[prost(uint64, tag = "4")]
     pub threads: u64,
+    /// its memory limit in bytes, for all the queries it runs
+    #[prost(uint64, tag = "5")]
+    pub memory: u64,
+    /// whether it has somewhere to spill to beyond that
+    #[prost(bool, tag = "6")]
+    pub spills: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]

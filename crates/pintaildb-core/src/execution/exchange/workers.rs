@@ -111,15 +111,28 @@ pub struct WorkFragment {
     pub reads: Vec<(u32, usize)>,
 }
 
-thread_local! {
-    static WORKERS: RefCell<(Option<Arc<dyn Workers>>, usize)> = const { RefCell::new((None, 1)) };
+/// What the query that a thread plans has in this process. The query's memory does not say it yet, as it is made after
+/// the plan.
+#[derive(Debug, Clone, Copy)]
+pub struct Here {
+    pub threads: usize,
+    /// its memory limit in bytes, which the queries of its database share
+    pub memory: usize,
+    /// whether it has somewhere to spill to beyond that
+    pub spills: bool,
 }
 
-/// Runs `f` with `workers` as the workers that the plans it creates send their fragments to, for a query that runs on
-/// `threads` threads in this process (the query's memory does not know them yet, as it is made after its plan).
-pub fn with_workers<T>(workers: Option<Arc<dyn Workers>>, threads: usize, f: impl FnOnce() -> T) -> T {
-    let before = WORKERS.with(|w| std::mem::replace(&mut *w.borrow_mut(), (workers, threads)));
-    struct Restore(Option<(Option<Arc<dyn Workers>>, usize)>);
+thread_local! {
+    static WORKERS: RefCell<(Option<Arc<dyn Workers>>, Here)> = const {
+        RefCell::new((None, Here { threads: 1, memory: usize::MAX, spills: true }))
+    };
+}
+
+/// Runs `f` with `workers` as the workers that the plans it creates send their fragments to, for a query that has
+/// `here` in this process.
+pub fn with_workers<T>(workers: Option<Arc<dyn Workers>>, here: Here, f: impl FnOnce() -> T) -> T {
+    let before = WORKERS.with(|w| std::mem::replace(&mut *w.borrow_mut(), (workers, here)));
+    struct Restore(Option<(Option<Arc<dyn Workers>>, Here)>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let before = self.0.take().expect("restored once");
@@ -135,15 +148,15 @@ pub(crate) fn current() -> Option<Arc<dyn Workers>> {
     WORKERS.with(|w| w.borrow().0.clone())
 }
 
-/// The threads the query that this thread plans runs on in this process.
-pub(crate) fn query_threads() -> usize {
+/// What the query that this thread plans has in this process.
+pub(crate) fn here() -> Here {
     WORKERS.with(|w| w.borrow().1)
 }
 
 /// The most threads the query that this thread plans may use on a worker, 0 for all that the worker has: a session
 /// limits them when it set `threads` to less than its own machine has, which is the default.
 pub(crate) fn thread_limit() -> usize {
-    let threads = query_threads();
+    let threads = here().threads;
     let all = std::thread::available_parallelism().map_or(1, usize::from);
     if threads < all { threads } else { 0 }
 }

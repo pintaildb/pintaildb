@@ -658,6 +658,37 @@ fn a_worker_keeps_to_its_own_memory_and_disk() {
 }
 
 #[test]
+fn plans_with_the_memory_limits_that_are_set() {
+    const GROUPS: &str = "SELECT count(*), max(n) FROM (SELECT i, count(*) AS n FROM range(1000000) r(i) GROUP BY i)";
+    let security = plain(&secret());
+    let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &security).unwrap();
+    cluster.set_profile(Some(pintaildb_cluster::ClusterProfile::default()));
+    let _workers = [["--memory-limit", "300MB"], ["--memory-limit", "200MB"]]
+        .map(|limit| WorkerProcess::start(cluster.address(), &security, &limit));
+    assert!(cluster.wait_for_workers(2, Duration::from_secs(60)));
+    let mut connection = connection(&cluster);
+    connection.query("SET explain_output = 'optimized_only'").unwrap();
+    let mut plan = |setting: &str| {
+        connection.query(setting).unwrap();
+        run(&mut connection, &format!("EXPLAIN {GROUPS}"))
+            .unwrap()
+            .concat()
+            .join("\n")
+    };
+    // the session's own limit, and that of the worker with the least
+    let small = plan("SET memory_limit = '4MB'");
+    assert!(small.contains("4 MB here, 200 MB on a worker"), "{small}");
+    assert!(!small.contains(" 0.0 MB spilled"), "{small}");
+    let large = plan("SET memory_limit = '1GB'");
+    assert!(large.contains("1000 MB here, 200 MB on a worker"), "{large}");
+    assert!(large.contains(" 0.0 MB spilled"), "{large}");
+    // with nowhere to spill to, this process can't run what does not fit
+    plan("SET temp_directory = ''");
+    let nowhere = plan("SET memory_limit = '4MB'");
+    assert!(nowhere.contains("nowhere to spill to"), "{nowhere}");
+}
+
+#[test]
 fn a_worker_that_cannot_be_called_is_not_taken() {
     let security = plain(&secret());
     let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &security).unwrap();

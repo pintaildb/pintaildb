@@ -273,11 +273,13 @@ runs the pass for N and estimates `time(N)` from the written estimates: scan byt
 part below a split scan or a hash, round-robin or broadcast exchange `0.2 + 0.8 ÷ N` of it, and what the
 exchanges send over the network (`(N − 1) ÷ N` of a hash, round-robin or gather exchange, `N − 1` copies of a
 broadcast) at its rate, plus a fixed overhead; `cost(N) = N × price × time(N)`. It also estimates the largest hash
-table or sort a node holds. A query stays single when one node meets the latency target and holds it; otherwise it
-takes the fewest nodes that meet both, or, when none does, adds nodes from the fewest that hold it, one or several at
-once, while they still speed it up by `alpha` each. Joins run broadcast under the 100 MB cap. `PINTAILDB_COST_MODEL=nodes=8,target_ms=1000,...`
+table or sort a node holds. What of that is beyond the node's memory limit is written to disk and read again, which adds
+its time; a node with nowhere to spill to cannot run such a plan. The limits are those that are set: the session's
+`memory_limit` for one node, and for more the least that a worker reported when it registered. A query stays single when
+one node meets the latency target; otherwise it takes the fewest nodes that meet it, or, when none does, adds nodes from
+the fewest that can run it, one or several at once, while they still speed it up by `alpha` each. Joins run broadcast under the 100 MB cap. `PINTAILDB_COST_MODEL=nodes=8,target_ms=1000,...`
 turns it on (the "nodes" are copies of each fragment in one process until phase 4), and `EXPLAIN` shows a `Cost
-Model` node with the choice and each N's time, memory and bytes sent above the plan. It found that the
+Model` node with the choice, the memory limits, and each N's time, memory, bytes spilled and bytes sent above the plan. It found that the
 pass did not split an aggregate with a `sum` of integers that statistics had made a `sum_no_overflow`, so such a query
 read its scan whole and gained nothing from nodes. Since phase 772 it does: the proof that the sum of all rows fits in 64
 bits holds for any of them. A `sum_no_overflow` that a query calls itself still runs in one phase, as it must fail
