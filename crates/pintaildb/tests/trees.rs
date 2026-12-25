@@ -184,6 +184,13 @@ fn every_run_gives_the_same_digits() {
     let first = one(&mut con, wide);
     con.query("SET memory_limit = '60MB'").unwrap();
     assert!(one(&mut con, wide) == first, "limit");
+    // choosing the bins takes 25 MB, which count
+    con.query("SET memory_limit = '30MB'").unwrap();
+    let error = error(&mut con, wide);
+    assert!(
+        error.contains("Out of Memory") && error.contains("to fit a model"),
+        "{error}"
+    );
     let held = "SELECT memory_usage_bytes FROM pintaildb_memory() WHERE tag = 'HASH_TABLE'";
     assert_eq!(one(&mut con, held), "0");
     let _ = std::fs::remove_dir_all(directory);

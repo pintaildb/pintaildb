@@ -43,9 +43,7 @@ pub fn state_mut<T: 'static>(state: &mut UdfState) -> Result<&mut T> {
 /// Counts `bytes` towards `memory_limit` until what it gives is dropped: for what a fit needs beside its states.
 pub fn working_memory(bytes: usize) -> Result<Held> {
     let mut held = current().held(MemoryTag::HashTable);
-    held.set(bytes, || {
-        format!("could not allocate {bytes} bytes for the sums of a model")
-    })?;
+    held.set(bytes, || format!("could not allocate {bytes} bytes to fit a model"))?;
     Ok(held)
 }
 
