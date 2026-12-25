@@ -2178,7 +2178,14 @@ impl Binder<'_> {
                 child.return_type = LogicalType::varchar_collation(collation);
                 child
             }
-            ExprKind::Case { checks, else_expr } => self.bind_case(checks, else_expr)?,
+            ExprKind::Case {
+                checks,
+                else_expr,
+                simple,
+            } => match simple.0.then(|| self.bind_volatile_case(checks, else_expr)).flatten() {
+                Some(bound) => bound,
+                None => self.bind_case(checks, else_expr)?,
+            },
             ExprKind::Between { input, lower, upper } => self.bind_between(input, lower, upper)?,
             ExprKind::Operator {
                 op: op @ (OperatorType::In | OperatorType::NotIn),
@@ -3497,12 +3504,16 @@ impl Binder<'_> {
         }
     }
 
-    /// `BaseSelectBinder::TryBindGroup` + `BindGroup`: a reference to the group `expr` matches.
+    /// `BaseSelectBinder::TryBindGroup`: a reference to the group `expr` matches.
     pub(super) fn try_bind_group(&self, expr: &Expr) -> Option<BoundExpr> {
         let group = self.find_group(expr)?;
-        let state = self.aggregates.as_ref()?;
         // `BindGroup` names the reference after the expression (`GetName`)
-        let name = super::statements::expression_name(expr);
+        Some(self.bind_group(group, super::statements::expression_name(expr)))
+    }
+
+    /// `BaseSelectBinder::BindGroup`: a reference to the group at `group`.
+    pub(super) fn bind_group(&self, group: usize, name: String) -> BoundExpr {
+        let state = self.aggregates.as_ref().expect("groups are bound in a SELECT");
         if let Some((_, aggregate)) = state.collated_groups.iter().find(|(g, _)| *g == group) {
             let return_type = state.aggregates[*aggregate].return_type.clone();
             let first = BoundExpr::column_ref(
@@ -3511,7 +3522,7 @@ impl Binder<'_> {
                 name.clone(),
             );
             if state.grouping_set_count <= 1 {
-                return Some(first);
+                return first;
             }
             // with grouping sets, NULL where the set does not have the group
             let collated = BoundExpr::column_ref(
@@ -3527,22 +3538,20 @@ impl Binder<'_> {
                 LogicalType::BOOLEAN,
             );
             let null = BoundExpr::constant(Value::null(return_type.clone()));
-            return Some(
-                BoundExpr::new(
-                    BoundExprKind::Case {
-                        checks: vec![(is_null, null)],
-                        else_expr: Box::new(first),
-                    },
-                    return_type,
-                )
-                .with_alias(name.clone()),
-            );
+            return BoundExpr::new(
+                BoundExprKind::Case {
+                    checks: vec![(is_null, null)],
+                    else_expr: Box::new(first),
+                },
+                return_type,
+            )
+            .with_alias(name.clone());
         }
-        Some(BoundExpr::column_ref(
+        BoundExpr::column_ref(
             ColumnBinding::new(state.group_index, group),
             state.groups[group].return_type.clone(),
             name.clone(),
-        ))
+        )
     }
 
     /// `BaseSelectBinder::TryBindGroup`: the group `expr` matches.
@@ -4377,6 +4386,80 @@ fn try_comparison_type(left: &LogicalType, right: &LogicalType, is_equality: boo
 }
 
 impl Binder<'_> {
+    /// `CASE x WHEN a THEN ... WHEN b THEN ...` of a volatile `x`, which every comparison must see the same value of:
+    /// `list_transform([x], lambda v: CASE WHEN v = a THEN ... END)[1]`. None where one comparison or an `x` that is
+    /// not volatile makes that needless, and where a lambda can't hold the rest (subqueries, windows, aggregates).
+    fn bind_volatile_case(&mut self, checks: &[(Expr, Expr)], else_expr: &Expr) -> Option<BoundExpr> {
+        use super::pivot::{has_subquery, has_window};
+        fn comparisons(when: &mut Expr) -> &mut [Expr] {
+            if !matches!(when.kind, ExprKind::Conjunction { and: false, .. }) {
+                return std::slice::from_mut(when);
+            }
+            match &mut when.kind {
+                ExprKind::Conjunction { children, .. } => children,
+                _ => unreachable!("a conjunction"),
+            }
+        }
+        let mut checks = checks.to_vec();
+        // a name that none of the expressions has
+        let written = |name: &str| {
+            let has = |e: &Expr| e.to_string().contains(name);
+            has(else_expr) || checks.iter().any(|(when, then)| has(when) || has(then))
+        };
+        let mut name = "__case_operand".to_string();
+        while written(&name) {
+            name.push('_');
+        }
+        let mut operand = None;
+        let mut count = 0;
+        for (when, _) in &mut checks {
+            for comparison in comparisons(when) {
+                let ExprKind::Comparison { left, .. } = &mut comparison.kind else {
+                    return None;
+                };
+                let left = std::mem::replace(&mut **left, Expr::column(vec![name.clone()]));
+                operand.get_or_insert(left);
+                count += 1;
+            }
+        }
+        let operand = operand.filter(|_| count > 1)?;
+        let (mut has_call, mut has_unnest) = (false, false);
+        visit_expr_mut(&mut operand.clone(), &mut |e| {
+            if let ExprKind::Function(function) = &e.kind {
+                has_call = true;
+                has_unnest |= function.name.name.eq_ignore_ascii_case("unnest");
+            }
+        });
+        let rest = || checks.iter().flat_map(|(when, then)| [when, then]).chain([else_expr]);
+        if !has_call || has_unnest || has_window(&operand) || rest().any(|e| has_subquery(e) || has_window(e)) {
+            return None;
+        }
+        // what is bound for nothing leaves no aggregates behind
+        let (aggregates, scopes) = (self.aggregates.clone(), self.lambda_scopes.len());
+        let bind = || {
+            if !self.bind_expression(&operand).ok()?.is_volatile() {
+                return None;
+            }
+            let body = ExprKind::Case {
+                checks,
+                else_expr: Box::new(else_expr.clone()),
+                simple: Default::default(),
+            };
+            let list = FunctionExpr::new("list_value", vec![operand]).into();
+            let lambda = Expr::lambda(&[name], body.into());
+            let results = FunctionExpr::new("list_transform", vec![list, lambda]).into();
+            let first = Expr::constant(Literal::integer(1));
+            self.bind_expression(&FunctionExpr::new("list_extract", vec![results, first]).into())
+                .ok()
+        };
+        let bound = bind();
+        if bound.is_none() {
+            self.aggregates = aggregates;
+            self.lambda_scopes.truncate(scopes);
+        }
+        bound
+    }
+
     /// `ExpressionBinder::BindExpression(CaseExpression)`.
     fn bind_case(&mut self, checks: &[(Expr, Expr)], else_expr: &Expr) -> Result<BoundExpr> {
         let mut bound = Vec::with_capacity(checks.len());

@@ -208,6 +208,10 @@ impl RowIds {
     pub fn committed(&self, next: u64) -> Self {
         let mut result = Self::starting_at(next);
         result.stored_groups = self.stored_groups.clone();
+        // row groups the transaction wrote have other ids now, which what has them says
+        if result.stored_groups.iter().any(|(first, _)| *first >= MAX_ROW_ID) {
+            Arc::make_mut(&mut result.stored_groups).retain(|(first, _)| *first < MAX_ROW_ID);
+        }
         for (id, count) in self.ranges() {
             let id = if id >= MAX_ROW_ID { result.next } else { id };
             result.push(id, count);
@@ -363,6 +367,15 @@ mod tests {
         assert_eq!(local.next_committed(), 4);
         assert_eq!(list(&local.committed(9)), [0, 2, 3, 9, 10]);
         assert_eq!(local.committed(9).next(), 11);
+    }
+
+    /// A checkpoint fills up the ids before each row group that is kept, so none may have an id that a commit replaced.
+    #[test]
+    fn row_groups_of_a_transaction_are_not_kept_by_their_ids_in_it() {
+        let groups = vec![(0, 2048), (MAX_ROW_ID, 2048)];
+        let ids = RowIds::of_ranges([(0, 2048), (MAX_ROW_ID, 2048)], MAX_ROW_ID + 2048).with_stored_groups(groups);
+        assert_eq!(ids.committed(2048).stored_groups(), [(0, 2048)]);
+        assert_eq!(ids.committed(2048).next(), 4096);
     }
 
     proptest! {

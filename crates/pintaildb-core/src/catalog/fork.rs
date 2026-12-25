@@ -17,7 +17,9 @@ use super::{
     TableCatalogEntry, TableConstraint, TableOrView, key,
 };
 use crate::execution::constraints;
+use crate::storage::appended::{self, AppendedPart, AppendedTable};
 use crate::storage::block_manager::BlockReader;
+use crate::storage::writer::WrittenGroup;
 use parking_lot::{Mutex, RwLock};
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::types::LogicalType;
@@ -328,9 +330,12 @@ impl TableCatalogEntry {
             std::sync::atomic::Ordering::Relaxed,
         );
         *table.source.write() = source;
+        table.row_group_rows.store(self.row_group_size(), Ordering::Relaxed);
         if origin.is_none() {
-            // of a transaction, whose rows stay in memory until its commit, a copy has none
             table.set_ahead(schema);
+        } else {
+            // a transaction writes large inserts ahead as the table itself does
+            table.ahead.write().clone_from(&self.ahead.read());
         }
         table.set_checkpointed_columns(self.checkpointed(), self.checkpointed_columns());
         {
@@ -755,10 +760,17 @@ impl TableCatalogEntry {
 /// What a commit does to a table of the database.
 enum TableChange {
     /// Rows at the end, by themselves or ahead of keys that are known.
-    Append(Vec<DataChunk>),
+    Append(Vec<Added>),
     Replace(ColumnDataCollection, Arc<RowIds>),
     /// The rows are still in a file, but for the columns in memory that the source has.
     ReplaceSource(Arc<dyn super::TableSource>, Arc<RowIds>),
+}
+
+/// Rows that a transaction added.
+enum Added {
+    Rows(DataChunk),
+    /// a row group in blocks
+    Written(Arc<WrittenGroup>),
 }
 
 struct PreparedTable {
@@ -856,6 +868,73 @@ impl Fork {
         Ok(())
     }
 
+    /// Before a commit, and before the lock that it takes: the rows of large inserts that are still in memory go to
+    /// blocks, as the others of them did.
+    pub fn write_rest_ahead(&self) -> Result<()> {
+        for schema in self.catalog.schemas.read().values() {
+            for entry in schema.tables.read().values() {
+                if let TableOrView::Table(table) = entry {
+                    table.write_rest_ahead()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The rows that the transaction added to `table`, of which it changed no others: those from the table's file stay
+    /// there, and those added are after them, in memory or in blocks.
+    fn added_rows(table: &TableCatalogEntry, origin: &TableOrigin) -> Result<Vec<Added>> {
+        fn add_rows(added: &mut Vec<Added>, rows: &ColumnDataCollection, mut row: usize, before: usize) {
+            for chunk in rows.chunks() {
+                let count = chunk.len();
+                let skip = before.saturating_sub(row);
+                row += count;
+                if skip >= count {
+                    continue;
+                }
+                let mut part = chunk.clone();
+                if skip > 0 {
+                    let kept = (skip as u32..count as u32).collect();
+                    part.slice(&pintaildb_common::vector::SelectionVector::from_vec(kept), count - skip);
+                }
+                added.push(Added::Rows(part));
+            }
+        }
+        // what checks the rows against others needs them all in memory
+        let in_blocks = table.appends_after_source() && origin.table.appends_after_source();
+        let types = table.types();
+        let mut added = Vec::new();
+        let mut row = 0;
+        let (source, storage) = table.copied_parts();
+        for part in source.iter().flat_map(AppendedTable::parts_of) {
+            let first = row;
+            row += part.rows();
+            if row <= origin.rows {
+                continue;
+            }
+            match &part {
+                AppendedPart::Written(group) if first >= origin.rows => {
+                    check_written(&part)?;
+                    if in_blocks {
+                        added.push(Added::Written(group.clone()));
+                    } else {
+                        let rows = appended::read_written(group, &types, table.row_group_size())?;
+                        add_rows(&mut added, &rows, first, origin.rows);
+                    }
+                }
+                AppendedPart::Memory(rows) => add_rows(&mut added, rows, first, origin.rows),
+                // some of them are gone again, or changed
+                _ => {
+                    added.clear();
+                    add_rows(&mut added, &*table.rows()?, 0, origin.rows);
+                    return Ok(added);
+                }
+            }
+        }
+        add_rows(&mut added, &storage, row, origin.rows);
+        Ok(added)
+    }
+
     /// The change to `table`, whose rows were `origin.table`'s, if it has one.
     fn prepare_table(table: &Arc<TableCatalogEntry>, origin: &TableOrigin) -> Result<Option<TableChange>> {
         let forked_version = table.statistics.lock().version;
@@ -869,39 +948,16 @@ impl Fork {
         let theirs_changed = origin.table.statistics.lock().version != origin.version;
         let claimed = origin.claimed.lock();
         if claimed.is_empty() {
-            // the rows from the table's file stay there: those added are in memory, after them
-            let loaded;
-            let (added_to, first) = table.rows_in_memory_from();
-            let (rows, first) = if first <= origin.rows {
-                (&added_to, first)
-            } else {
-                drop(added_to);
-                loaded = table.rows()?;
-                (&loaded, 0)
-            };
-            let mut added = Vec::new();
-            let mut row = first;
-            for chunk in rows.chunks() {
-                let count = chunk.len();
-                let skip = origin.rows.saturating_sub(row);
-                row += count;
-                if skip >= count {
-                    continue;
-                }
-                let mut part = chunk.clone();
-                if skip > 0 {
-                    let kept = (skip as u32..count as u32).collect();
-                    part.slice(&pintaildb_common::vector::SelectionVector::from_vec(kept), count - skip);
-                }
-                added.push(part);
-            }
-            if theirs_changed {
+            let added = Self::added_rows(table, origin)?;
+            if theirs_changed && !table.keys().is_empty() {
                 check_appended(table, origin, &added)?;
             }
             return Ok(Some(TableChange::Append(added)));
         }
         if let (false, Some(source)) = (theirs_changed, table.source()) {
             let ids = table.row_ids(table.row_count());
+            let source = appended::ready_to_commit(&source)?;
+            AppendedTable::parts_of(&source).iter().try_for_each(check_written)?;
             return Ok(Some(TableChange::ReplaceSource(source, ids)));
         }
         let rows = table.rows()?.clone();
@@ -991,6 +1047,10 @@ impl Fork {
         for schema in self.catalog.schemas.read().values() {
             for entry in schema.tables.read().values() {
                 let TableOrView::Table(table) = entry else { continue };
+                if table.origin.is_none() {
+                    // the ids of its rows change with the commit, one by one
+                    table.uncommitted_in_memory()?;
+                }
                 let Some(from) = &table.rows_from else { continue };
                 let (changed, moves) = {
                     let live = from.table.statistics.lock();
@@ -1178,14 +1238,25 @@ pub fn failed_commit(error: Error) -> Error {
     }
 }
 
-/// Rows added to a table that others added to as well: the keys only held among the older rows.
-fn check_appended(table: &Arc<TableCatalogEntry>, origin: &TableOrigin, added: &[DataChunk]) -> Result<()> {
-    if table.keys().is_empty() {
-        return Ok(());
+/// `part`, if it is a row group in blocks, has all of them in the file: only then can a log say where it is.
+fn check_written(part: &AppendedPart) -> Result<()> {
+    match part {
+        AppendedPart::Written(group) if !group.is_in_file() => Err(Error::new(
+            ErrorKind::Internal,
+            "Failed to commit: a row group of the transaction is in a block that was not written",
+        )),
+        _ => Ok(()),
     }
+}
+
+/// Rows added to a table that others added to as well: the keys only held among the older rows.
+fn check_appended(table: &Arc<TableCatalogEntry>, origin: &TableOrigin, added: &[Added]) -> Result<()> {
     let mut rows = origin.table.rows()?.clone();
-    for chunk in added {
-        rows.append(chunk);
+    for part in added {
+        match part {
+            Added::Rows(chunk) => rows.append(chunk),
+            Added::Written(_) => unreachable!("of a table with a key they are in memory"),
+        }
     }
     constraints::check_all_keys(table, &rows).map_err(failed_commit)
 }
@@ -1267,10 +1338,26 @@ impl TableOrigin {
         let claimed = self.claimed.lock();
         let same_as_fork = table.statistics.lock().version == self.version;
         match change {
-            TableChange::Append(chunks) => {
-                let mut storage = table.append_storage()?;
-                for chunk in &chunks {
-                    storage.append(chunk);
+            TableChange::Append(added) => {
+                drop(table.append_storage()?);
+                for run in added.chunk_by(|a, b| matches!(a, Added::Rows(_)) == matches!(b, Added::Rows(_))) {
+                    let mut written = Vec::new();
+                    let mut storage = None;
+                    for part in run {
+                        match part {
+                            Added::Written(group) => written.push(group.clone()),
+                            Added::Rows(chunk) => {
+                                if storage.is_none() {
+                                    storage = Some(table.append_storage()?);
+                                }
+                                storage.as_mut().expect("just taken").append(chunk);
+                            }
+                        }
+                    }
+                    drop(storage);
+                    if !written.is_empty() {
+                        table.append_written(&written);
+                    }
                 }
             }
             TableChange::Replace(rows, ids) => {
@@ -1284,8 +1371,14 @@ impl TableOrigin {
             TableChange::ReplaceSource(source, ids) => {
                 table.rows_rewritten();
                 let next = table.row_ids(table.row_count()).next();
-                table.keep_in_file(source);
-                table.set_row_ids(ids.committed(next));
+                let ids = ids.committed(next);
+                if appended::has_uncommitted_groups(&source) {
+                    // which sets the ids too, and the row groups that a checkpoint keeps
+                    table.keep_in_file(appended::with_committed_ids(&source, ids));
+                } else {
+                    table.keep_in_file(source);
+                    table.set_row_ids(ids);
+                }
             }
         }
         // others can have changed them too: only what this transaction did goes
