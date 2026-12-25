@@ -216,6 +216,8 @@
 
 ### Performance
 
+- `quantile_cont` and `quantile_disc` of three or more quantiles in one call find them together on all threads, rather than
+  sorting all values on one ([#161](https://github.com/pintaildb/pintaildb/pull/161)).
 - `median`, `quantile_cont` and `quantile_disc` of many numbers, dates and times find their values on all threads, and no
   longer copy them all into one list first
   ([#148](https://github.com/pintaildb/pintaildb/pull/148)).
