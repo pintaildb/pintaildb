@@ -5332,6 +5332,11 @@ struct AggregateSinkState {
     folding: FoldingRows,
     /// what of `bytes` is for states that keep a row per value ([`PhysicalAggregate::recount_condensed`])
     condensed: CondensedRows,
+    /// whether an aggregate is user-defined, whose states may say what they take: looked up once, not for each chunk
+    user_defined: bool,
+    /// what a new state of the user-defined aggregates that say what theirs take was seen to take at most
+    /// ([`PhysicalAggregate::rows_at_once`]); `None` before their first rows
+    user_state_bytes: Option<usize>,
     /// roughly what the groups and states hold, and what of that the memory limit gave them
     bytes: usize,
     reserved: usize,
@@ -5572,6 +5577,8 @@ impl AggregateSinkState {
             ordered: aggregates.iter().map(|_| HeldRows::new(grouped)).collect(),
             folding: FoldingRows::default(),
             condensed: CondensedRows::default(),
+            user_defined: aggregates.iter().any(|a| a.function.user.is_some()),
+            user_state_bytes: None,
             bytes: 0,
             reserved: 0,
             full: false,
@@ -6017,9 +6024,10 @@ impl PhysicalAggregate {
             .iter()
             .zip(&state.states)
             .map(|(aggregate, states)| {
-                states
-                    .listed_bytes()
-                    .unwrap_or_else(|| groups * self.state_bytes_of(aggregate))
+                states.listed_bytes().unwrap_or_else(|| {
+                    groups * self.state_bytes_of(aggregate)
+                        + crate::function::aggregates::AggregateFunction::user_bytes(states)
+                })
             })
             .sum()
     }
@@ -6176,9 +6184,50 @@ impl PhysicalAggregate {
         }
     }
 
+    /// How many rows of a chunk go into `state` before what its states take is counted against the memory limit. All of
+    /// them, but where each may be the first of a group whose user-defined aggregate has large states: a chunk of those
+    /// can take more than the limit. A state that is full gets no new groups.
+    fn rows_at_once(&self, state: &AggregateSinkState) -> usize {
+        const FIRST_ROWS: usize = 64;
+        const BYTES_AT_ONCE: usize = 4 << 20;
+        if !state.user_defined || state.full || self.groups.is_empty() {
+            return usize::MAX;
+        }
+        match state.user_state_bytes {
+            None => FIRST_ROWS,
+            Some(0) => usize::MAX,
+            Some(bytes) => (BYTES_AT_ONCE / bytes).max(1),
+        }
+    }
+
+    /// Sinks `chunk` into `states`, in parts where its states may be large ([`Self::rows_at_once`]).
+    fn sink_chunk(
+        &self,
+        chunk: &DataChunk,
+        states: &mut [AggregateSinkState],
+        target: Option<&SpillTarget>,
+    ) -> Result<()> {
+        let mut from = 0;
+        while from < chunk.len() {
+            let rows = self.rows_at_once(&states[0]).min(chunk.len() - from);
+            if rows == chunk.len() {
+                break;
+            }
+            let mut part = chunk.clone();
+            let selected = (from..from + rows).map(|row| row as u32).collect();
+            part.slice(&SelectionVector::from_vec(selected), rows);
+            self.sink_part(&part, states, target)?;
+            from += rows;
+        }
+        match from {
+            0 => self.sink_part(chunk, states, target),
+            _ => Ok(()),
+        }
+    }
+
     /// Sinks `chunk` into `states`. Past the memory limit, the rows of groups the state does not
     /// have go to `target` instead.
-    fn sink_chunk(
+    fn sink_part(
         &self,
         chunk: &DataChunk,
         states: &mut [AggregateSinkState],
@@ -6264,12 +6313,15 @@ impl PhysicalAggregate {
             }
         }
         let inputs = self.sink_inputs(&known)?;
+        let before = states[0].bytes;
         self.sink_into(&known, &inputs, states)?;
         let state = &mut states[0];
+        // (those of a user-defined aggregate that says what they take)
+        let states_grew = state.user_defined && state.bytes > before;
         state.bytes += self.bytes_of(&inputs.1, known.len()) + self.folding_bytes(state, &inputs.1, known.len());
         if !state.full {
             self.charge_states(state, true)?;
-        } else if self.keeps_values() {
+        } else if self.keeps_values() || states_grew {
             // the rows of the groups it has take memory still, which the limit gives or not
             self.charge_states(state, false)?;
         }
@@ -6461,13 +6513,13 @@ impl PhysicalAggregate {
             state.bytes = state.bytes.saturating_sub(rows.key_bytes());
             let mut states = std::mem::replace(&mut state.states[i], StateList::new(aggregate.function.kind));
             let charged = Mutex::new(&mut *state);
-            rows.update(&aggregate.function, &mut states, threads, |input, count| {
-                let Some(input) = input else {
+            rows.update(&aggregate.function, &mut states, threads, |input, count, grown| {
+                if input.is_none() && grown == 0 {
                     return Ok(());
-                };
-                let bytes = aggregate.function.kept_bytes(input, None, count);
+                }
+                let bytes = input.map_or(0, |input| aggregate.function.kept_bytes(input, None, count));
                 let mut state = charged.lock();
-                state.bytes += bytes;
+                state.bytes = (state.bytes + bytes).saturating_add_signed(grown);
                 self.charge_states(&mut state, false)
             })?;
             state.states[i] = states;
@@ -8004,6 +8056,7 @@ impl PhysicalOperator for PhysicalAggregate {
                     // `combine_aggr` keeps its states and combines them at the end, which threads can each keep
                     // a part of: the states it is planned for combine in any order (`CanCombineAggregateState`)
                     && (a.function.kind.is_order_independent()
+                        || a.function.is_order_independent_user()
                         || (self.has_few_groups()
                             && a.children.first().is_some_and(|input| a.function.splits_exactly(&input.return_type)))
                         // `arg_min` and `arg_max` of groups: a thread's best row of a group, the better of them kept,
@@ -9509,7 +9562,11 @@ impl PhysicalAggregate {
                     pieces_bytes[partition] += piece.value_bytes()
                         + piece.id_bytes()
                         + states.iter().filter_map(StateList::listed_bytes).sum::<usize>()
-                        + piece.hashes.len() * self.unlisted_bytes_per_group(&states);
+                        + piece.hashes.len() * self.unlisted_bytes_per_group(&states)
+                        + states
+                            .iter()
+                            .map(crate::function::aggregates::AggregateFunction::user_bytes)
+                            .sum::<usize>();
                     piece.states = states.into_iter().map(PieceStates::Own).collect();
                     pieces[partition].push(piece);
                 }
@@ -10180,6 +10237,16 @@ impl PhysicalAggregate {
     ) -> Result<()> {
         // the totals of rows by group that a Parquet scan worked out for a row group, a row of the chunk each
         let totals = crate::function::aggregates::GroupTotals::of(chunk);
+        // what the states grew by that say what they take: those of all grouping sets are counted with the first
+        let mut grown = 0;
+        let user_defined = states.first().is_some_and(|state| state.user_defined);
+        let groups_of = |states: &[AggregateSinkState]| -> usize {
+            states
+                .iter()
+                .map(|state| state.states.first().map_or(0, StateList::len))
+                .sum()
+        };
+        let groups_before = if user_defined { groups_of(states) } else { 0 };
         for (set, state) in self.grouping_sets.iter().zip(states.iter_mut()) {
             if totals.is_none() && self.sink_entries(set, vectors, inputs, chunk.len(), state)? {
                 continue;
@@ -10295,9 +10362,12 @@ impl PhysicalAggregate {
                         continue;
                     }
                     let rows = all_rows.get_or_insert_with(|| found.ids().iter().copied().enumerate().collect());
-                    aggregate
-                        .function
-                        .update_list(input.input.as_ref(), chunk.len(), rows, &mut state.states[i])?;
+                    grown += aggregate.function.update_list_counted(
+                        input.input.as_ref(),
+                        chunk.len(),
+                        rows,
+                        &mut state.states[i],
+                    )?;
                     continue;
                 }
                 let ids = found.ids();
@@ -10313,9 +10383,24 @@ impl PhysicalAggregate {
                     state.ordered[i].append(&rows, |row| &keys[row], input.input.as_ref());
                     continue;
                 }
-                aggregate
-                    .function
-                    .update_list(input.input.as_ref(), chunk.len(), &rows, &mut state.states[i])?;
+                grown += aggregate.function.update_list_counted(
+                    input.input.as_ref(),
+                    chunk.len(),
+                    &rows,
+                    &mut state.states[i],
+                )?;
+            }
+        }
+        if user_defined {
+            let groups = groups_of(states);
+            let state = &mut states[0];
+            state.bytes = state.bytes.saturating_add_signed(grown);
+            // from the first rows, and later ones many of which are the first of their group: with few, what they add to
+            // the states there were would count as the new ones'
+            let new = groups.saturating_sub(groups_before);
+            if state.user_state_bytes.is_none() || new * 8 >= chunk.len() {
+                let each = usize::try_from(grown).unwrap_or(0) / new.max(1);
+                state.user_state_bytes = Some(state.user_state_bytes.unwrap_or(0).max(each));
             }
         }
         Ok(())
