@@ -865,6 +865,105 @@ impl Binder<'_> {
         Ok(None)
     }
 
+    /// `BaseSelectBinder::TryBindGroup` at depth > 0: a group of a query around this one that `expr` matches. As
+    /// `ExpressionBinder::BindCorrelatedColumns` goes outward, a name is the nearest query's that has it: `expr` is
+    /// compared with the groups of the first query that has any of its columns, and no group if that is this one.
+    fn try_bind_outer_group(&mut self, expr: &Expr) -> Result<Option<BoundExpr>> {
+        if self.outer_contexts.iter().all(|context| context.groups.is_empty())
+            || matches!(expr.kind, ExprKind::Constant(_))
+        {
+            return Ok(None);
+        }
+        let Some(columns) = self.column_names_in(expr) else {
+            return Ok(None);
+        };
+        if columns.iter().any(|names| self.is_own_name(names)) {
+            return Ok(None);
+        }
+        let nearest = self
+            .outer_contexts
+            .iter()
+            .rposition(|context| columns.iter().any(|names| context.has_column(names)));
+        let Some(at) = nearest.filter(|at| !self.outer_contexts[*at].groups.is_empty()) else {
+            return Ok(None);
+        };
+        // the groups are qualified with the tables of their query, so `expr` is too
+        let mut key = without_aliases(expr);
+        std::mem::swap(&mut self.bind_context, &mut self.outer_contexts[at]);
+        self.qualify_column_names(&mut key);
+        std::mem::swap(&mut self.bind_context, &mut self.outer_contexts[at]);
+        // a column that is a group is read as any other column
+        if matches!(key.kind, ExprKind::ColumnRef(_)) {
+            return Ok(None);
+        }
+        let Some((_, name)) = self.outer_contexts[at].groups.iter().find(|(group, _)| *group == key) else {
+            return Ok(None);
+        };
+        let group = Expr::column(vec![name.clone()]);
+        let name = super::statements::expression_name(expr);
+        Ok(Some(self.bind_expression(&group)?.with_alias(name)))
+    }
+
+    /// The names of the columns in `expr`, those in its subqueries too, without the parameters of its lambdas. `None`
+    /// if it reads something that only this query has: a position, or a parameter of a lambda around `expr`.
+    fn column_names_in(&self, expr: &Expr) -> Option<Vec<Vec<String>>> {
+        let mut parameters: Vec<String> = Vec::new();
+        let mut columns: Vec<Vec<String>> = Vec::new();
+        let mut own = false;
+        let mut visit = |e: &mut Expr| match &e.kind {
+            // the parameters come before the body in this walk
+            ExprKind::Lambda { lhs, .. } => visit_expr_mut(&mut (**lhs).clone(), &mut |p| {
+                if let ExprKind::ColumnRef(names) = &p.kind {
+                    parameters.push(names[0].to_lowercase());
+                }
+            }),
+            ExprKind::ColumnRef(names) if parameters.contains(&names[0].to_lowercase()) => {}
+            ExprKind::ColumnRef(names) => {
+                own |= self.is_lambda_parameter(names);
+                columns.push(names.clone());
+            }
+            ExprKind::Positional(_) => own = true,
+            // `t.d.month()` is `month(t.d)`
+            ExprKind::Function(function) => {
+                let names = &function.name.qualification;
+                let names: Vec<String> = names.iter().filter(|name| !name.is_empty()).cloned().collect();
+                if !names.is_empty() && !parameters.contains(&names[0].to_lowercase()) {
+                    own |= self.is_lambda_parameter(&names);
+                    columns.push(names);
+                }
+            }
+            _ => {}
+        };
+        visit_expr_mut(&mut expr.clone(), &mut |e| {
+            visit(e);
+            if let ExprKind::Subquery { subquery, .. } = &mut e.kind {
+                visit_query_and_subqueries(&mut subquery.node, &mut visit);
+            }
+        });
+        (!own).then_some(columns)
+    }
+
+    /// Whether `names` is something of this query, before the columns of the queries around it: a column or a field of
+    /// one, a table, or an alias of the select list.
+    fn is_own_name(&self, names: &[String]) -> bool {
+        let is_alias = |name: &String| self.alias_fallback.iter().any(|(a, _)| a.eq_ignore_ascii_case(name));
+        // `m.a` of a column `m` of a query around this one is a field of an alias `m` here
+        let is_alias_field = || names.len() > 1 && self.struct_field_start(names) == Some(1);
+        self.bind_context.has_column(names)
+            || self.is_own_table(names)
+            || (is_alias(&names[0]) && (names.len() == 1 || is_alias_field()))
+    }
+
+    /// Whether `names` is a table of this query's FROM clause, as `[schema.]table`.
+    fn is_own_table(&self, names: &[String]) -> bool {
+        let Some((table, qualification)) = names.split_last() else {
+            return false;
+        };
+        let schema =
+            (!qualification.is_empty()).then(|| qualification.join(&crate::catalog::SCHEMA_PATH_SEPARATOR.to_string()));
+        self.bind_context.bindings_of(schema.as_deref(), table).is_ok()
+    }
+
     /// A name a subquery could not find may be a correlated column, which is a missing feature
     /// and not a mistake in the query.
     fn correlated_error(&self, error: Error) -> Error {
@@ -899,52 +998,23 @@ impl Binder<'_> {
         // `BaseSelectBinder::TryBindGroup` at depth > 0: an expression of the subquery that is a
         // group of this query stands for the group
         let group_expressions = std::mem::take(&mut self.subquery_group_expressions);
+        let mut groups: Vec<(Expr, String)> = Vec::new();
         if group_expressions && let Some(state) = self.aggregates.as_ref() {
             let keys: Vec<Expr> = state.group_map.iter().map(|(key, _)| key.clone()).collect();
-            let mut found: Vec<Expr> = Vec::new();
-            // the subqueries in the subquery too: a group stands for itself at any depth
-            visit_query_and_subqueries(&mut rewritten.node, &mut |e| {
-                // an alias of this query's select list that is a group (`k IN (SELECT ... + k)`)
-                let aliased = match &e.kind {
-                    ExprKind::ColumnRef(names)
-                        if names.len() == 1 && self.bind_context.bind_column_ref(names).is_err() =>
-                    {
-                        self.alias_fallback
-                            .iter()
-                            .find(|(alias, _)| alias.eq_ignore_ascii_case(&names[0]))
-                            .map(|(_, aliased)| aliased.clone())
-                            // a USING column of a FULL join, which is the COALESCE it groups by
-                            .or_else(|| self.bind_context.using_expression(&names[0]).ok().flatten())
-                    }
-                    _ => None,
-                };
-                if aliased.is_none() && matches!(e.kind, ExprKind::ColumnRef(_) | ExprKind::Constant(_)) {
-                    return;
-                }
-                let mut qualified = aliased.unwrap_or_else(|| e.clone());
-                self.qualify_column_names(&mut qualified);
-                let qualified = without_aliases(&qualified);
-                if let Some(key) = keys.iter().find(|key| **key == qualified) {
-                    let at = match found.iter().position(|f| f == key) {
-                        Some(at) => at,
-                        None => {
-                            found.push(key.clone());
-                            found.len() - 1
-                        }
-                    };
-                    let alias = std::mem::take(&mut e.alias);
-                    *e = Expr::column(vec![format!("__outer_aggregate_group_{at}")]);
-                    e.alias = alias;
-                }
-            });
-            for (at, key) in found.into_iter().enumerate() {
+            // names of their own: the queries around this one may have groups that stand in the subquery too
+            let scope = self.generate_table_index();
+            for (at, key) in keys.into_iter().enumerate() {
+                let name = format!("__outer_aggregate_group_{scope}_{at}");
                 let ty = self.bind_expression(&key)?.return_type;
-                outer_aggregates.push((format!("__outer_aggregate_group_{at}"), key, ty));
+                outer_aggregates.push((name.clone(), key.clone(), ty));
+                groups.push((key, name));
             }
         }
+        let groups: Arc<[(Expr, String)]> = groups.into();
         let bound_columns = self.aggregates.as_ref().map(|state| state.bound_columns.len());
         let (binder, bound) = loop {
             let mut context = self.bind_context.clone();
+            context.groups = groups.clone();
             if !outer_aggregates.is_empty() {
                 let table_index = self.generate_table_index();
                 context.add_binding(super::Binding {
@@ -1847,6 +1917,9 @@ impl Binder<'_> {
 
     fn bind_expression_inner(&mut self, expr: &Expr) -> Result<BoundExpr> {
         if let Some(group) = self.try_bind_group(expr) {
+            return Ok(group);
+        }
+        if let Some(group) = self.try_bind_outer_group(expr)? {
             return Ok(group);
         }
         // `ParameterNotResolvedException`: what an untyped macro parameter goes into can't be
