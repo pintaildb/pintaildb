@@ -5,7 +5,10 @@
 //! versions that the specs don't list.
 
 use super::generated::enums::{lambda_syntax_type, window_boundary, window_exclude_mode};
-use super::generated::{FunctionArgument, OrderByNode, ParsedExpression, ResultModifier};
+use super::generated::{
+    CommonTableExpressionMap, FunctionArgument, OrderByNode, ParsedExpression, QueryNode, QueryNodeKind,
+    ResultModifier, SetOperationNode, enums,
+};
 use pintaildb_common::Result;
 use pintaildb_common::serializer::{
     BinaryDeserializer, BinarySerializer, Deserialize, Enum, Serialize, StorageVersion,
@@ -255,4 +258,39 @@ fn legacy_children(arguments: &[FunctionArgument]) -> Vec<Child> {
             })
         })
         .collect()
+}
+
+impl SetOperationNode {
+    /// `SetOperationNode::SerializeChildNode`: before v1.5.0 a set operation has no list of children but two sides. The
+    /// left one is the first child, and the right one all the others, in a balanced tree of the same operation.
+    pub(super) fn serialize_child_node(&self, s: &BinarySerializer, index: usize) -> Option<Box<QueryNode>> {
+        if self.children.is_empty() || s.should_serialize(StorageVersion::V1_5_0) {
+            return [&self.left, &self.right][index].clone();
+        }
+        if index == 0 {
+            return self.children[0].clone();
+        }
+        let mut nodes = self.children[1..].to_vec();
+        while nodes.len() > 1 {
+            nodes = nodes
+                .chunks(2)
+                .map(|pair| match pair {
+                    [left, right] => Some(Box::new(QueryNode {
+                        type_: enums::query_node_type::SET_OPERATION_NODE,
+                        modifiers: Vec::new(),
+                        cte_map: CommonTableExpressionMap { map: Vec::new() },
+                        kind: QueryNodeKind::SetOperationNode(SetOperationNode {
+                            setop_type: self.setop_type,
+                            left: None,
+                            right: None,
+                            setop_all: self.setop_all,
+                            children: vec![left.clone(), right.clone()],
+                        }),
+                    })),
+                    last => last[0].clone(),
+                })
+                .collect();
+        }
+        nodes.pop().flatten()
+    }
 }
