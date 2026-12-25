@@ -7,6 +7,7 @@
 use super::bit_functions::strict_rows;
 use super::nested::row_wise;
 use super::{ScalarCallback, ScalarFunction, ScalarFunctionSet};
+use pintaildb_common::string_util;
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, UnifiedFormat, Vector};
@@ -683,8 +684,8 @@ fn like_escape(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 fn ilike_escape(args: &DataChunk, result: &mut Vector) -> Result<()> {
     strict_rows(args, result, |row| {
-        let input: Vec<char> = text(&row[0]).to_lowercase().chars().collect();
-        let pattern: Vec<char> = text(&row[1]).to_lowercase().chars().collect();
+        let input: Vec<char> = string_util::lower(&text(&row[0])).chars().collect();
+        let pattern: Vec<char> = string_util::lower(&text(&row[1])).chars().collect();
         // the pattern is lowercased, so the escape character is as well
         let escape = escape_of(&row[2])?.map(|c| c.to_ascii_lowercase());
         Ok(Value::boolean(like_match(&input, &pattern, escape)?))
@@ -702,8 +703,8 @@ fn not_like_escape(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 fn not_ilike_escape(args: &DataChunk, result: &mut Vector) -> Result<()> {
     strict_rows(args, result, |row| {
-        let input: Vec<char> = text(&row[0]).to_lowercase().chars().collect();
-        let pattern: Vec<char> = text(&row[1]).to_lowercase().chars().collect();
+        let input: Vec<char> = string_util::lower(&text(&row[0])).chars().collect();
+        let pattern: Vec<char> = string_util::lower(&text(&row[1])).chars().collect();
         let escape = escape_of(&row[2])?.map(|c| c.to_ascii_lowercase());
         Ok(Value::boolean(!like_match(&input, &pattern, escape)?))
     })

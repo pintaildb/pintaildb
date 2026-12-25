@@ -280,7 +280,8 @@ impl FilterPushdown {
                 Some(_) => return false,
                 None => {}
             }
-            if !self.filters.iter().any(|f| expressions_equal(&f.filter, &conjunct)) {
+            // two equal volatile filters are two evaluations
+            if conjunct.is_volatile() || !self.filters.iter().any(|f| expressions_equal(&f.filter, &conjunct)) {
                 self.filters.push(Filter::new(conjunct));
             }
         }

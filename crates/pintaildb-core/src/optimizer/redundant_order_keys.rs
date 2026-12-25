@@ -9,7 +9,7 @@
 use crate::catalog::TableConstraint;
 use crate::planner::expression::{BoundExpr, BoundExprKind, BoundWindow, ColumnBinding};
 use crate::planner::logical::{COLUMN_IDENTIFIER_ROW_ID, LogicalOperator, LogicalOperatorKind as K};
-use pintaildb_parser::ast::ConstraintCheckMode;
+use pintaildb_parser::ast::{ConstraintCheckMode, WindowBoundary};
 use std::collections::{HashMap, HashSet};
 
 type Key = HashSet<ColumnBinding>;
@@ -277,6 +277,16 @@ fn visit_partitioning(partitions: &mut Vec<BoundExpr>, keys: &[Key]) {
 fn visit_window(window: &mut BoundWindow, keys: &[Key]) {
     visit_partitioning(&mut window.partitions, keys);
     visit_order_bys(&mut window.orders, keys, |(expr, _)| expr);
+    // a RANGE frame with an offset is measured on the value of the order, so it needs it
+    let range_offset = |boundary| {
+        matches!(
+            boundary,
+            WindowBoundary::ExprPrecedingRange | WindowBoundary::ExprFollowingRange
+        )
+    };
+    if range_offset(window.start) || range_offset(window.end) {
+        return;
+    }
     // a single order decided by the partitions is one peer group, as without one
     if !window.partitions.is_empty() && window.orders.len() == 1 {
         let partitions: Vec<&BoundExpr> = window.partitions.iter().collect();

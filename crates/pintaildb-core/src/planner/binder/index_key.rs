@@ -164,9 +164,8 @@ impl Binder<'_> {
         let catalog: &Catalog = match &catalog_name {
             Some(name)
                 if !self
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| session.database.eq_ignore_ascii_case(name))
+                    .database()
+                    .is_some_and(|database| database.eq_ignore_ascii_case(name))
                     && !name.eq_ignore_ascii_case(&self.catalog.name) =>
             {
                 current = self

@@ -37,6 +37,40 @@ fn jaro_similarity(a: &[u8], b: &[u8]) -> f64 {
     (m / a.len() as f64 + m / b.len() as f64 + (m - transpositions as f64) / m) / 3.0
 }
 
+/// The text in lower case, one character for each as in the C++ baseline: `str::to_lowercase` gives two for `İ`, and
+/// another sigma at the end of a word.
+pub fn lower(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    text.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect()
+}
+
+/// The text in upper case, one character for each as in the C++ baseline.
+pub fn upper(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_uppercase();
+    }
+    text.chars().map(upper_char).collect()
+}
+
+/// Unicode's simple upper case of `c`. The standard library has the full one, of up to three characters; where that has
+/// more than one, the simple one is the character itself but for these.
+fn upper_char(c: char) -> char {
+    let mut full = c.to_uppercase();
+    if let (Some(only), None) = (full.next(), full.next()) {
+        return only;
+    }
+    let simple = match c {
+        'ß' => return 'ẞ',
+        // Greek letters with an iota below
+        '\u{1f80}'..='\u{1faf}' => c as u32 | 8,
+        '\u{1fb3}' | '\u{1fc3}' | '\u{1ff3}' => c as u32 + 9,
+        _ => return c,
+    };
+    char::from_u32(simple).unwrap_or(c)
+}
+
 /// `StringUtil::SimilarityRating`: Jaro-Winkler similarity (prefix weight 0.1, applied above
 /// a Jaro score of 0.7).
 pub fn similarity_rating(a: &str, b: &str) -> f64 {
@@ -242,6 +276,25 @@ pub fn parse_formatted_bytes(text: &str) -> std::result::Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn case_goes_character_by_character() {
+        assert_eq!(lower("ABC z1"), "abc z1");
+        assert_eq!(lower("İ ΑΣ ẞ Ä \u{212a}"), "i ασ ß ä k");
+        assert_eq!(upper("abc Z1"), "ABC Z1");
+        assert_eq!(upper("straße ŉ ﬁ ǆ ä ı ς"), "STRAẞE ŉ ﬁ Ǆ Ä I Σ");
+        assert_eq!(upper("ᾀ ᾯ ᾳ ῃ ῳ ᾲ ΐ"), "ᾈ ᾯ ᾼ ῌ ῼ ᾲ ΐ");
+        // Miri would take hours for all of them
+        let step = if cfg!(miri) { 4099 } else { 1 };
+        for c in (1..=0x10ffff).step_by(step).filter_map(char::from_u32) {
+            let text = c.to_string();
+            assert_eq!(
+                (lower(&text).chars().count(), upper(&text).chars().count()),
+                (1, 1),
+                "{c}"
+            );
+        }
+    }
 
     #[test]
     fn jaro_winkler_matches_the_reference_values() {

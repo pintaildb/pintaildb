@@ -1346,6 +1346,7 @@ pub fn is_json_function(name: &str) -> bool {
             | "json_merge_patch_diff"
             | "json_deep_merge"
             | "json_normalize"
+            | "__json_subscript"
             | "__json_each"
             | "__json_tree"
             | "json_pretty"
@@ -1478,6 +1479,43 @@ fn extract_value(found: Option<&Json>) -> Result<Value> {
 
 fn json_extract(args: &DataChunk, result: &mut Vector) -> Result<()> {
     with_path(args, result, json_type(), extract_json)
+}
+
+/// `SubscriptFunction`: `doc[key]` of a text key, which names a field of an object, or the place of an element in an
+/// array. It is no path: `$.x` is a field with that name.
+fn json_subscript(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    let (documents, keys) = (&args.columns()[0], &args.columns()[1]);
+    let mut error = None;
+    result.write_strs(args.len(), |row, out| {
+        let (Some(document), Some(key)) = (documents.str_at(row), keys.str_at(row)) else {
+            return false;
+        };
+        let json = match parsed(&String::from_utf8_lossy(document)) {
+            Ok(json) => json,
+            Err(e) => {
+                error.get_or_insert(e);
+                return false;
+            }
+        };
+        let found = match &json {
+            Json::Object(items) => items
+                .iter()
+                .find(|(name, _)| name.as_bytes() == key)
+                .map(|(_, value)| value),
+            Json::Array(items) => super::cast::cast_value(
+                &Value::varchar(String::from_utf8_lossy(key).as_ref()),
+                &LogicalType::UINTEGER,
+            )
+            .ok()
+            .and_then(|index| items.get(usize::try_from(index.as_i128()?).ok()?)),
+            _ => None,
+        };
+        found.is_some_and(|value| {
+            out.extend_from_slice(value.text().as_bytes());
+            true
+        })
+    });
+    error.map_or(Ok(()), Err)
 }
 
 fn json_extract_string(args: &DataChunk, result: &mut Vector) -> Result<()> {
@@ -2323,6 +2361,10 @@ pub fn bind_function(
                 return Ok(bound_function(&lower, children, ty, json_extract_wildcard));
             }
             returning_paths(&lower, children, json_type(), json_extract)
+        }
+        "__json_subscript" => {
+            expect_args(&lower, &children, 2, 2)?;
+            Ok(bound_function(&lower, children, json_type(), json_subscript))
         }
         "json_extract_string" | "json_extract_path_text" | "->>" => {
             expect_args(&lower, &children, 2, 2)?;

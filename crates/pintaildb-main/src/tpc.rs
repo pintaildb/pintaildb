@@ -306,7 +306,14 @@ impl ClientContext {
     /// One statement, run as part of the statement that runs it.
     fn run_sql(&mut self, sql: &str) -> Result<MaterializedQueryResult> {
         let statement = pintaildb_parser::parse_ast(sql)?.remove(0);
-        self.execute_statement(&statement)
+        // its names are those of the database it runs in, also when the call was sent there from another one
+        let was_routed = self.routed_from.clone();
+        if was_routed.is_some() {
+            self.routed_from = Some(self.db.name.clone());
+        }
+        let result = self.execute_statement(&statement);
+        self.routed_from = was_routed;
+        result
     }
 
     /// `DbgenBind` / `DsdgenBind`, of the named arguments of the generator.
