@@ -175,6 +175,86 @@ fn a_split_is_always_the_same() {
     }
 }
 
+/// Labels may have any type of numbers, as files and other programs save them.
+#[test]
+fn labels_of_all_types() {
+    let mut con = connect();
+    let metrics = |label: &str| {
+        format!(
+            "SELECT accuracy({label}, d::INTEGER), precision_score({label}, d), recall_score({label}, d), \
+             f1_score({label}, d), log_loss({label}, q), roc_auc({label}, q) FROM d"
+        )
+    };
+    let expected = row(&mut con, &metrics("l"));
+    for of in [
+        "TINYINT",
+        "SMALLINT",
+        "INTEGER",
+        "BIGINT",
+        "HUGEINT",
+        "UTINYINT",
+        "USMALLINT",
+        "UINTEGER",
+        "UBIGINT",
+        "UHUGEINT",
+        "FLOAT",
+        "DOUBLE",
+        "DECIMAL(4, 1)",
+        "DECIMAL(38, 10)",
+    ] {
+        assert_eq!(row(&mut con, &metrics(&format!("l::INTEGER::{of}"))), expected, "{of}");
+    }
+    // a sum is a HUGEINT, and a label other than 0 is TRUE
+    let sums = "SELECT roc_auc(s, q) FROM (SELECT n, sum(3 * l::INTEGER) AS s, any_value(q) AS q FROM d GROUP BY n)";
+    assert_eq!(one(&mut con, sums), expected[5]);
+    assert_eq!(
+        one(&mut con, "SELECT roc_auc(l::INTEGER / 1e300, q) FROM d"),
+        expected[5]
+    );
+}
+
+/// A key that isn't negative stays on its side when its column gets another type of whole numbers, as in an export of the
+/// table. For all others the manual says to cast the key to one type.
+#[test]
+fn a_split_of_keys_of_other_types() {
+    let mut con = connect();
+    let sides = |con: &mut Connection, key: &str| {
+        let sql = format!("SELECT string_agg(ml_split({key}, 0.5)::INTEGER, '' ORDER BY i) FROM range(100) r(i)");
+        one(con, &sql)
+    };
+    let expected = sides(&mut con, "i");
+    for of in [
+        "TINYINT",
+        "SMALLINT",
+        "INTEGER",
+        "HUGEINT",
+        "UTINYINT",
+        "USMALLINT",
+        "UINTEGER",
+        "UBIGINT",
+        "UHUGEINT",
+        "DECIMAL(4, 0)",
+        "DECIMAL(9, 0)",
+        "DECIMAL(18, 0)",
+        "DECIMAL(38, 0)",
+    ] {
+        assert_eq!(sides(&mut con, &format!("i::{of}")), expected, "{of}");
+    }
+    let large = sides(&mut con, "i * 90000000000000000");
+    for of in ["HUGEINT", "UBIGINT", "DECIMAL(38, 0)"] {
+        assert_eq!(
+            sides(&mut con, &format!("(i * 90000000000000000)::{of}")),
+            large,
+            "{of}"
+        );
+    }
+    // the others, cast to one type
+    let negative = sides(&mut con, "(-i)::BIGINT");
+    for of in ["INTEGER", "HUGEINT", "DECIMAL(9, 2)", "DOUBLE", "VARCHAR"] {
+        assert_eq!(sides(&mut con, &format!("(-i)::{of}::BIGINT")), negative, "{of}");
+    }
+}
+
 /// Saved splits must stay as they are from release to release: if this fails, `hash` gives other values, which breaks them.
 #[test]
 fn splits_do_not_change_between_releases() {
