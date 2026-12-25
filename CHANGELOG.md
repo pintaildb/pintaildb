@@ -203,6 +203,9 @@
   ([#105](https://github.com/pintaildb/pintaildb/pull/105)).
 - Lists made from columns, as in `max([a, b])` or `len([a, b, c])`, are built much faster: queries that spend most of their time
   on it take about a fifth of the time or less. `array_value(a, b, c)` gains too ([#111](https://github.com/pintaildb/pintaildb/pull/111)).
+- `len` of an ARRAY takes its length from the type instead of reading the elements, and list functions such as `list_sum` and
+  `list_contains` read an ARRAY without copying it value by value: over arrays of ten numbers, `len` takes about 1/20 of the
+  time and the others 60% ([#116](https://github.com/pintaildb/pintaildb/pull/116)).
 
 ## 0.2.3
 
