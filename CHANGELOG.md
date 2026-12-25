@@ -274,6 +274,8 @@
   ([#125](https://github.com/pintaildb/pintaildb/pull/125)).
 - `GROUP BY` with many groups is faster on one thread: `sum`, `avg` and `count` over 20 million rows in 2 million groups take 0.8 of the
   time ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
+- Lists and maps take less room in a database file: where each one ends is now compressed as in DuckDB. Existing files get
+  smaller as their tables are saved again ([#145](https://github.com/pintaildb/pintaildb/pull/145)).
 
 ## 0.2.3
 
