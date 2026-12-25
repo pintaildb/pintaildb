@@ -204,6 +204,22 @@ fn nulls_constants_and_few_rows() {
     assert_eq!(row(&mut con, sql), ["a", "{a=1.0}"]);
 }
 
+/// What the models of many groups take counts: they fit or end with an error, and give back what they took.
+#[test]
+fn many_groups_keep_to_the_limit() {
+    let mut con = connect();
+    con.query("SET threads = 4").unwrap();
+    con.query("SET memory_limit = '50MB'").unwrap();
+    con.query("SET temp_directory = ''").unwrap();
+    // 3000 groups of 200 inputs: some 100 MB
+    let sql =
+        "SELECT count(m) FROM (SELECT n, naive_bayes(kind, list_resize([a, b], 200, 1)) AS m FROM mails GROUP BY n)";
+    let error = error(&mut con, sql);
+    assert!(error.contains("Out of Memory"), "{error}");
+    let held = "SELECT memory_usage_bytes FROM pintaildb_memory() WHERE tag = 'HASH_TABLE'";
+    assert_eq!(one(&mut con, held), "0");
+}
+
 #[test]
 fn errors_say_what_is_wrong() {
     let mut con = connect();
@@ -222,6 +238,10 @@ fn errors_say_what_is_wrong() {
             "input 2 is NaN",
         ),
         ("SELECT naive_bayes(n, [a, b]) FROM mails", "is the label an id?"),
+        (
+            "SELECT naive_bayes(kind, list_resize([a], 1001, 1)) FROM mails",
+            "1000 inputs at most, got 1001",
+        ),
         (
             "SELECT naive_bayes_predict(m, [a]) FROM mails, models",
             "the model has 2 inputs, got 1",
