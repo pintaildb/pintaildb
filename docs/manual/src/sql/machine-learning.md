@@ -167,7 +167,7 @@ accuracy|roc_auc
 
 | Function | What it gives |
 |---|---|
-| `logistic_regression(label, x)` | a model of how likely the label is `TRUE`; the label is a `BOOLEAN`, or a number where 0 is `FALSE` |
+| `logistic_regression(label, x)` | a model of how likely the label is `TRUE`; the label is a `BOOLEAN`, or a number of any type where 0 is `FALSE` |
 | `logistic_regression(label, x, alpha)` | the same with another penalty: `alpha / 2` times the sum of the squared weights. It is 1 if not given, and 0 is none |
 | `logistic_predict(model, x)` | `TRUE` or `FALSE`, the more likely one |
 | `logistic_proba(model, x)` | the probability of `TRUE` |
