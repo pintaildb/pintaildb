@@ -5187,6 +5187,9 @@ struct AggregateSpill {
     memory: temporary::OperatorMemory,
     /// the partitions to aggregate, with the groups in memory that belong to them
     pending: Mutex<Vec<PendingPartition>>,
+    /// how many groups threads had looked up that then went into the shared tables at the end
+    #[cfg(test)]
+    given_late: AtomicUsize,
 }
 
 /// The partition files of one level of spilling.
@@ -6009,6 +6012,8 @@ impl PhysicalAggregate {
                 reserved: AtomicUsize::new(0),
                 memory: temporary::OperatorMemory::new(MemoryTag::HashTable),
                 pending: Mutex::default(),
+                #[cfg(test)]
+                given_late: AtomicUsize::new(0),
             });
         }
         self
@@ -8800,9 +8805,10 @@ impl PhysicalAggregate {
             return;
         };
         let more = bytes - *reserved;
-        // (rows that wait for the end take more once they are in tables, or with the groups threads looked up)
-        let part = if shared.later() { 4 } else { 2 };
-        let taken = match bytes <= super::temporary::current().limit() / part {
+        // (also rows that wait for the end: they take more once they are in tables, but only as many partitions are at a
+        // time as there are threads. Once the tables are closed, threads look up the groups of all other rows, and those
+        // go into the shared tables after all if they fit)
+        let taken = match bytes <= super::temporary::current().limit() / 2 {
             true => spill.memory.try_grow_ahead(more, more),
             false => None,
         };
@@ -9003,6 +9009,11 @@ impl PhysicalAggregate {
                     state,
                     AggregateSinkState::new(types, &self.aggregates),
                 ));
+            }
+            #[cfg(test)]
+            if let Some(spill) = &self.spill {
+                let groups = locals.iter().map(AggregateSinkState::groups).sum();
+                spill.given_late.store(groups, Ordering::Relaxed);
             }
             let tables = &shared;
             let given = super::workers::each(
@@ -12754,6 +12765,65 @@ mod tests {
             assert_eq!(total as usize, sunk, "{case:?}");
             assert!(groups.len() as i64 >= GROUPS - 1, "{case:?}: {}", groups.len());
         }
+    }
+
+    /// Rows of a group each wait in the shared tables until they take half of the memory limit. No thread looks up a
+    /// group before that; past it they do, and every group still comes out once.
+    #[test]
+    fn rows_of_a_group_each_wait_up_to_half_of_the_limit() {
+        const CHUNKS: i64 = 1500;
+        const GROUPS: i64 = 4_000_037;
+        // gives what the shared tables took, whether they closed, and how many groups went into them at the end
+        let run = |limit: usize| {
+            let pool = crate::storage::buffer_pool::BufferPool::new(limit);
+            let memory = temporary::QueryMemory::new(pool, Some(std::env::temp_dir()), None);
+            temporary::with_memory(memory, || {
+                let types = vec![LogicalType::BIGINT];
+                let key = BoundExpr::new(BoundExprKind::Reference(0), LogicalType::BIGINT);
+                let count = crate::function::BuiltinFunctions::get()
+                    .aggregate("count_star")
+                    .and_then(|set| crate::function::binder::bind_aggregate_function(set, Vec::new(), None, false).ok())
+                    .expect("count(*) binds");
+                let scan = PhysicalDummyScan { types: types.clone() };
+                let aggregate = PhysicalAggregate::new(types, vec![key], vec![count], &[], &[], vec![Box::new(scan)]);
+                let mut local = aggregate.local_sink_state();
+                for chunk in 0..CHUNKS {
+                    let key = |i: usize| ((chunk * STANDARD_VECTOR_SIZE as i64 + i as i64) * 7919 % GROUPS) << 20;
+                    let keys = Vector::from_fn::<i64>(LogicalType::BIGINT, STANDARD_VECTOR_SIZE, key);
+                    let chunk = DataChunk::from_columns(vec![keys], STANDARD_VECTOR_SIZE);
+                    aggregate.sink_local(&mut local, 0, &chunk).unwrap();
+                }
+                let shared = aggregate.shared.lock().as_ref().map(|shared| {
+                    assert!(shared.later());
+                    (
+                        shared.bytes.load(Ordering::Relaxed),
+                        shared.closed.load(Ordering::Relaxed),
+                    )
+                });
+                aggregate.combine_local(local).unwrap();
+                aggregate.finalize().unwrap();
+                let late = aggregate.spill.as_ref().unwrap().given_late.load(Ordering::Relaxed);
+                let mut groups = std::collections::HashSet::new();
+                let mut source = aggregate.source_state();
+                while let Some(chunk) = aggregate.get_data(&mut source).unwrap() {
+                    for row in 0..chunk.len() {
+                        assert!(groups.insert(chunk.column(0).get_value(row).as_i128().unwrap()));
+                        assert_eq!(chunk.column(1).get_value(row).as_i128(), Some(1));
+                    }
+                }
+                assert_eq!(groups.len(), CHUNKS as usize * STANDARD_VECTOR_SIZE);
+                let (bytes, closed) = shared.expect("rows wait in shared tables");
+                (bytes, closed, late)
+            })
+        };
+        let (bytes, closed, late) = run(8 << 30);
+        assert_eq!((closed, late), (false, 0));
+        // a third of the limit, which was too much before
+        let (_, closed, late) = run(3 * bytes);
+        assert_eq!((closed, late), (false, 0));
+        // a little more than half of it: the rest of the rows is looked up, and goes into the shared tables after all
+        let (_, closed, late) = run(bytes / 10 * 19);
+        assert!(closed && late > 0, "{closed} {late}");
     }
 
     /// One pass gives each row its slot and counts it; a chunk with a value outside the ranges has no slots, and

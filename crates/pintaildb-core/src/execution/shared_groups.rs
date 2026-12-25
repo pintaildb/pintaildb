@@ -32,7 +32,7 @@ const WAITING_BYTES: usize = 512 << 10;
 
 /// How many blocks of a partition wait where hardly any two rows are of the same group: a table would take several times
 /// the memory of its rows, and each row a place in it that is in no cache, so that the rows wait for the end, when a
-/// partition's table is made once and given out at once. After this many ([`SharedGroups::later`]), it is seen whether
+/// partition's table is made once and given out at once. After this many ([`SharedGroups::new`]), it is seen whether
 /// the groups do come again, which the tables then put together.
 const LATER_BLOCKS: usize = 1024;
 
@@ -189,6 +189,7 @@ impl SharedGroups {
     }
 
     /// Whether rows wait for the end, so that their tables are still to take memory.
+    #[cfg(test)]
     pub fn later(&self) -> bool {
         self.later
     }
