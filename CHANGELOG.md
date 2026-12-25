@@ -53,6 +53,15 @@
   generated columns. Views and macros that use such a type have to be created again with the cast, and exported databases with
   such definitions need it in their `schema.sql` before they are imported
   ([#126](https://github.com/pintaildb/pintaildb/pull/126)).
+- A subquery that aggregates only fields of the outer query's columns makes the outer query an aggregate query, as in DuckDB, so some
+  queries that ran before are errors now: with another column beside it that is not in `GROUP BY`, as in
+  `SELECT x, (SELECT sum(m.a)) FROM t`, and in `WHERE`, `JOIN ON`, `GROUP BY`, `UPDATE SET`, another aggregate, or a `LATERAL` join
+  over its left side alone. The same holds if only the `FILTER` or `ORDER BY` of the aggregate names a column of the outer query. For
+  the values from before, use the field without the aggregate: `SELECT x, m.a FROM t`.
+  A database file with such a view, macro or trigger opens, but using it is an error, and `IMPORT DATABASE` and `COPY FROM DATABASE`
+  stop at such a view or macro: change it first, or in the `schema.sql` of the export. After the update,
+  `SELECT view_name FROM pintaildb_views() WHERE NOT internal AND column_count IS NULL` lists the views that no longer work
+  ([#151](https://github.com/pintaildb/pintaildb/pull/151)).
 
 ### New features
 
@@ -229,6 +238,11 @@
 - Fields of a struct in GROUP BY can be selected: `SELECT m.a, sum(x) FROM t GROUP BY m` was an error, as were `m.b.c` with
   `GROUP BY m.b`, and `m.a` with `GROUP BY t.m.a`. In HAVING and QUALIFY, `m.a` is now a field of the column `m`, as in DuckDB,
   also where the select list has an alias `m` ([#136](https://github.com/pintaildb/pintaildb/pull/136)).
+- An aggregate over a field of a STRUCT, UNION or MAP column of the outer query gave wrong results in a subquery: `SELECT (SELECT
+  sum(m.a)) FROM t` gave one row for each row of `t`, not the sum, and an error with GROUP BY. The same happened when only its
+  FILTER or ORDER BY names a column of the outer query, as in `(SELECT count(*) FILTER (WHERE x > 2))`. `sum(x) FILTER (WHERE q > 1)`
+  with `x` of the outer query and `q` of the subquery was an error
+  ([#151](https://github.com/pintaildb/pintaildb/pull/151)).
 
 ### Performance
 
