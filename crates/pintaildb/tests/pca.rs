@@ -210,6 +210,36 @@ fn nulls_constants_and_few_rows() {
     assert_eq!(row(&mut con, sql), ["[0.707106781187, -0.707106781187, 0.0]", "1.0"]);
 }
 
+/// In a window, each row gets the model of its frame, also where that grows from row to row.
+#[test]
+fn models_of_windows() {
+    let mut con = connect();
+    let sql = "SELECT count(*), bool_and(w.m = (SELECT pca([a, b], 2) FROM d WHERE n <= w.n)) FROM \
+               (SELECT n, pca([a, b], 2) OVER (ORDER BY n) AS m FROM d WHERE n < 40) w";
+    assert_eq!(row(&mut con, sql), ["40", "true"]);
+    let sql = "SELECT bool_and(w.m = g.m) FROM (SELECT n % 5 AS k, pca([a, b]) OVER (PARTITION BY n % 5) AS m FROM d) w \
+               JOIN (SELECT n % 5 AS k, pca([a, b]) AS m FROM d GROUP BY k) g USING (k)";
+    assert_eq!(one(&mut con, sql), "true");
+}
+
+/// Large inputs give a model as long as its numbers are DOUBLEs, and an error beyond.
+#[test]
+fn inputs_near_the_largest_double() {
+    let mut con = connect();
+    let sql =
+        "SELECT isfinite(m.variance[1]), m.ratio FROM (SELECT pca([x, 0]) AS m FROM (VALUES (-9e153), (9e153)) t(x))";
+    assert_eq!(row(&mut con, sql), ["true", "[1.0, 0.0]"]);
+    // the squares fit, their sum over the rows or the inputs does not
+    for sql in [
+        "SELECT pca([x]) FROM (VALUES (-1.3e154), (1.3e154)) t(x)",
+        "SELECT pca([x, x]) FROM (VALUES (-9e153), (9e153)) t(x)",
+        "SELECT pca([x]) FROM (VALUES (-1e200), (1e200)) t(x)",
+    ] {
+        let error = error(&mut con, sql);
+        assert!(error.contains("too large to multiply"), "{sql}: {error}");
+    }
+}
+
 /// Three rows vary along two directions at most, however many inputs they have.
 #[test]
 fn more_inputs_than_rows() {
