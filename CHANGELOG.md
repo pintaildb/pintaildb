@@ -35,6 +35,17 @@
   an aggregate of something other than the text it orders by, still combine with new ones without an error, and the result can
   then be wrong too
   ([#92](https://github.com/pintaildb/pintaildb/pull/92)).
+- A statement that names an attached database no longer finds that database's macros, tables, views, types and sequences without
+  its name; after `CREATE MACRO second.abs(a) AS 'second'`, `SELECT abs(-1), second.abs(-1)` returned `second` twice. Write
+  `second.name`, or add the database to `search_path`, whose attached databases are now all searched. A table macro of an
+  attached database that reads a table `t` without its database now reads that of the current database if there is one:
+  create the macro again with `second.t`
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- `s.t` is an error where `s` is both a database and a schema of the database it is looked up in, as in DuckDB. That can be the
+  open file itself: with `shop.db` open, `shop.t` is an error if it has a schema `shop`. Write `shop.shop.t` for the schema's
+  table or `shop.main.t` for the other. Views, macros, triggers, defaults and generated columns that are saved go on meaning
+  the schema
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
 
 ### New features
 
@@ -55,6 +66,15 @@
 
 ### Fixes
 
+- Statements that name an attached database could read or change a table of the same name in another database, or a temporary
+  one, since 0.1.0. With a temporary table `t`, `INSERT INTO second.t` and `DELETE FROM second.t` changed the temporary table,
+  and views and subqueries beside a table of `second` read `second.t` instead of the `t` they name
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- A trigger in an attached database wrote to a temporary table that has the name of the table it writes to, and an appender that
+  names a database but no schema did too. The tables a trigger names are now always those of its own database
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- `PREPARE` of an `INSERT`, `UPDATE` or `DELETE` of a table of an attached database no longer fails with "schema does not exist"
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
 - Large inserts inside `BEGIN … COMMIT` go to the database file as they run, instead of staying in memory until the commit: 20
   million rows take 63 MB at a `memory_limit` of 1 GB, where they took 2.6 GB. Tables with keys or indexes still need their
   rows in memory, and so do `ALTER TABLE`, `MERGE`, and `UPDATE` or `DELETE` with `RETURNING` later in the same transaction.
@@ -137,11 +157,22 @@
 - `false IN (1 IN (SELECT 2))` compares with the inner result. `CASE nextval('s') WHEN 1 THEN ... WHEN 2 THEN ...` evaluates its
   operand once per row, not once per WHEN; with a subquery or a window function inside the CASE, and in a view after the
   database is opened again, still once per WHEN ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
+- `random() < 0.5 AND random() < 0.5` evaluates both sides; one of them was left out as a repetition
+  ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
+- `quantile_disc(x, 0.25 ORDER BY y DESC)` no longer turns the fraction around for an order by something other than `x`, and
+  `approx_quantile` of only negative values no longer gives values near 0. States of it saved by earlier versions keep that
+  value ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
+- `lead` and `lag` with ORDER BY and IGNORE NULLS inside the function give the right row, and a window with
+  `RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING` ordered by its own PARTITION BY column no longer ends in an error
+  ([#114](https://github.com/pintaildb/pintaildb/pull/114)).
 - `list_bit_and`, `list_bit_or` and `list_bit_xor` over DECIMAL no longer give a wrong number: `list_bit_and([6.0])` was 60.0
   ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
 
 ### Performance
 
+- `first`, `last` and `any_value` with ORDER BY several columns are about 3 to 4 times as fast, and so are `arg_min` and
+  `arg_max` of DOUBLE, FLOAT, BOOLEAN and INTERVAL values
+  ([#118](https://github.com/pintaildb/pintaildb/pull/118)).
 - Saving tables is faster: `CREATE TABLE AS` and `COPY FROM` of a wide table with numbers, dates and texts take about half the
   time with one thread and about 0.6 of it with eight, and columns of DOUBLEs are saved 4 to 13 times as fast. The files stay
   the same ([#46](https://github.com/pintaildb/pintaildb/pull/46)).
@@ -213,6 +244,9 @@
 - `len` of an ARRAY takes its length from the type instead of reading the elements, and list functions such as `list_sum` and
   `list_contains` read an ARRAY without copying it value by value: over arrays of ten numbers, `len` takes about 1/20 of the
   time and the others 60% ([#116](https://github.com/pintaildb/pintaildb/pull/116)).
+- ARRAY columns of numbers are read faster from a database file, above all when a filter keeps few rows: with 1 in 1000 rows of
+  arrays of ten numbers, a query takes 0.2 to 0.3 of the time. Threads now share the work on a large row group, and less memory is
+  needed ([#119](https://github.com/pintaildb/pintaildb/pull/119)).
 - `list_sum`, `list_max` and the other aggregates of lists, `list_contains` and `list_position` are much faster: over lists and
   arrays of ten numbers, queries that spend most of their time on them take about a tenth of the time on one thread, and
   less than a third on 8 ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
