@@ -126,6 +126,8 @@ The model is a `STRUCT` with these fields, each a list with a place for every cl
 
 - Rows with a `NULL` in the label or in an input are left out. NaN and infinity are errors.
 - A model has 1000 classes at most.
+- With very many groups in `GROUP BY`, the models being fitted have to fit into `memory_limit`; where they don't, the query ends with an
+  out-of-memory error.
 - An input that has the same value in all rows is left out when predicting, also where a new row has another value.
 - A billionth of each input's variance over all rows is added to its `var` in every class, so that an input that is constant in one class
   doesn't rule out every other value. scikit-learn's `GaussianNB` adds a billionth of the largest variance of all inputs instead.
