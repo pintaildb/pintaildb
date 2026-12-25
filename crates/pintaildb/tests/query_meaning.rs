@@ -353,7 +353,7 @@ fn fields_of_a_grouped_struct() {
         let sql = "SELECT column_name FROM (DESCRIBE SELECT m.a, m.b.c, abs(m.a) FROM t GROUP BY m)";
         assert_eq!(
             rows(conn, sql),
-            "[{'column_name': a}, {'column_name': c}, {'column_name': abs(m.a)}]"
+            "[{'column_name': a}, {'column_name': c}, {'column_name': 'abs(m.a)'}]"
         );
         run(conn, "CREATE VIEW v AS SELECT m.a AS r, sum(x) AS s FROM t GROUP BY m");
         assert_eq!(rows(conn, "FROM v ORDER BY 1"), fields);
