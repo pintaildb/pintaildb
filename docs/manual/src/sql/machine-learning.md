@@ -3,7 +3,7 @@
 <!-- doccheck: sql .mode list -->
 <!-- doccheck: sql .headers on -->
 
-PintailDB fits linear models, predicts with them and judges the predictions, all in SQL. The examples use a table of houses whose
+PintailDB fits models, predicts with them and judges the predictions, all in SQL. The examples use a table of houses whose
 price follows from their area, rooms and city, with some noise:
 
 ```sql
@@ -87,6 +87,46 @@ A model is a `STRUCT` with these fields:
 - A model has 1000 inputs at most.
 - With one input, `regr_slope`, `regr_intercept` and `regr_r2` are much faster.
 - A fit gives the same digits on every run, with any number of threads and in any order of the rows.
+
+## Classes
+
+`naive_bayes(label, x)` learns to tell classes apart: the label is a text, a whole number or a `BOOLEAN`, and `x` a list of inputs as
+above. `naive_bayes_predict` gives the most likely class, and `naive_bayes_proba` how likely each one is.
+
+```sql
+CREATE TABLE fruit(kind VARCHAR, grams DOUBLE, sweetness DOUBLE);
+INSERT INTO fruit VALUES ('lemon', 100, 2), ('lemon', 120, 3), ('lemon', 110, 2.5),
+                         ('apple', 180, 6), ('apple', 150, 7), ('apple', 165, 5.5);
+
+CREATE TABLE fruit_model AS SELECT naive_bayes(kind, [grams, sweetness]) AS model FROM fruit;
+
+SELECT naive_bayes_predict(model, [130, 4]) AS kind,
+       round(naive_bayes_proba(model, [130, 4])['lemon'], 3) AS lemon
+FROM fruit_model;
+```
+
+```text
+FRUIT
+```
+
+| Function | What it gives |
+|---|---|
+| `naive_bayes(label, x)` | a model that takes each input to follow a normal distribution in each class (Gaussian naive Bayes) |
+| `naive_bayes_predict(model, x)` | the most likely class |
+| `naive_bayes_proba(model, x)` | a `MAP` from each class to its probability |
+
+The model is a `STRUCT` with these fields, each a list with a place for every class:
+
+| Field | Meaning |
+|---|---|
+| `classes` | the labels, sorted |
+| `n` | how many rows the class has; a class with more of them is more likely before the inputs are seen |
+| `mean`, `var` | the mean and the variance of each input in the class |
+
+- Rows with a `NULL` in the label or in an input are left out. NaN and infinity are errors.
+- A model has 1000 classes at most.
+- The inputs need no scaling. Inputs that say nearly the same count twice, which makes the probabilities too sure of themselves; the
+  most likely class is often right even so.
 
 ## Metrics
 
