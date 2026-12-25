@@ -219,6 +219,8 @@
 - `len` of an ARRAY takes its length from the type instead of reading the elements, and list functions such as `list_sum` and
   `list_contains` read an ARRAY without copying it value by value: over arrays of ten numbers, `len` takes about 1/20 of the
   time and the others 60% ([#116](https://github.com/pintaildb/pintaildb/pull/116)).
+- An element of a list or an array by its index, as in `a[3]` or `list_extract(l, -1)`, is read without reading the others
+  ([#125](https://github.com/pintaildb/pintaildb/pull/125)).
 
 ## 0.2.3
 
