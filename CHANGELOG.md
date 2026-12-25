@@ -153,6 +153,10 @@
 - `GROUP BY 1, x`, where `x` is the alias of the first column, gave wrong groups or an error, as did an alias that is a number
   such as `"0"`. `GROUP BY GROUPING SETS ((), ())` without aggregates gives one row for each set
   ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
+- An aggregate over a field of a STRUCT, UNION or MAP column of the outer query gave wrong results in a subquery: `SELECT (SELECT
+  sum(m.a)) FROM t` gave one row for each row of `t`, not the sum, and an error with GROUP BY. The same happened when only its
+  FILTER or ORDER BY names a column of the outer query, as in `(SELECT count(*) FILTER (WHERE x > 2))`. `sum(x) FILTER (WHERE q > 1)`
+  with `x` of the outer query and `q` of the subquery was an error.
 - A query in parentheses with its own WITH clause uses its own tables, not those of the same name outside it
   ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
 - `~` after another operator binds to the value that follows it: `5 + ~ 2 & 12` is `(5 + (~2)) & 12`. Saved views keep the
