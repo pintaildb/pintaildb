@@ -375,6 +375,11 @@ impl Transformer<'_> {
                 not_null: false,
                 unique: false,
             }));
+            statements.push(alter(AlterKind::SetDefault {
+                path: vec![column_name.clone()],
+                expression: Some(default),
+            }));
+            // (as the default, whose names are looked up in the database of the table)
             statements.push(Statement::Update(Box::new(UpdateStatement {
                 cte_map: CteMap::default(),
                 table: TableRefKind::BaseTable {
@@ -384,16 +389,12 @@ impl Transformer<'_> {
                 .into(),
                 set_info: UpdateSetInfo {
                     columns: vec![column_name.clone()],
-                    expressions: vec![(*default).clone()],
+                    expressions: vec![ExprKind::Default.into()],
                     condition: None,
                 },
                 from_table: None,
                 returning: Vec::new(),
             })));
-            statements.push(alter(AlterKind::SetDefault {
-                path: vec![column_name.clone()],
-                expression: Some(default),
-            }));
         } else {
             statements.push(alter(AlterKind::AddColumn {
                 column,

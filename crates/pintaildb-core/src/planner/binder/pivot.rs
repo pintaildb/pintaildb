@@ -447,6 +447,7 @@ impl Binder<'_> {
             }
             _ => {
                 let mut binder = Binder::new(self.catalog);
+                self.share_lookup(&mut binder);
                 binder.parameters = self.parameters.clone();
                 let bound = binder.bind_expression(expr)?;
                 if !bound.is_foldable() {
@@ -489,8 +490,8 @@ impl Binder<'_> {
             });
         }
         if !column.pivot_enum.is_empty() {
-            let search = self.search_schema.as_deref();
-            let Some(ty) = self.catalog.get_type(None, search, &column.pivot_enum)? else {
+            let ty = self.find_on_path(|schema| schema.get_type(&column.pivot_enum));
+            let Some(ty) = ty.map(|found| found.entry) else {
                 // a built-in type: ENUM without values is incomplete, the others are no ENUM
                 if column.pivot_enum.eq_ignore_ascii_case("enum") {
                     return Err(binder_error("ENUM type is incomplete"));
