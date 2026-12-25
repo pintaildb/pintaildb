@@ -553,10 +553,9 @@ pub enum StateList {
     /// say which of those that compare equal it is of
     Values(ValueList, ExtremeOf),
     /// the rows of an `arg_min` or `arg_max` whose second argument is of a type of `Extremes`, as its order key, and
-    /// whose first is of a fixed width, as its bits ([`BestRow`]): C++'s `ArgMinMaxState<A, B>`, rather than an [`AggregateState::Best`] behind a pointer
-    /// with a sort key of bytes
-    /// (and of a VARCHAR, BLOB or STRUCT first argument, kept as bytes, or a BLOB second argument, the sort key of an
-    /// ORDER BY of several)
+    /// whose first is of a fixed width, as its bits ([`BestRow`]): C++'s `ArgMinMaxState<A, B>`, rather than an
+    /// [`AggregateState::Best`] behind a pointer with a sort key of bytes (and of a VARCHAR, BLOB or STRUCT first
+    /// argument, kept as bytes, or a BLOB second argument, the sort key of an ORDER BY of several)
     Bests(BestList, BestOf),
     States(Vec<AggregateState>),
 }
@@ -614,8 +613,9 @@ impl<A: BestArg, K: BestKey> BestRow<A, K> {
     }
 }
 
-/// How a [`BestRow`] keeps its first argument: as the bits of a value of a type that [`fits_in_bits`] (`u128`), or as bytes (`Box<[u8]>`): those of a VARCHAR or BLOB, or a STRUCT of fixed-width values and strings
-/// packed ([`pack_row`]).
+/// How a [`BestRow`] keeps its first argument: as the bits of a value of a type that [`fits_in_bits`] (`u128`), or as
+/// bytes (`Box<[u8]>`): those of a VARCHAR or BLOB, or a STRUCT of fixed-width values and strings packed
+/// ([`pack_row`]).
 pub trait BestArg: Clone + Default + std::fmt::Debug + PartialEq {
     /// Whether a copy costs enough that a chunk takes only each group's last winner.
     const COSTLY: bool;
