@@ -2271,6 +2271,24 @@ impl StateList {
         map_list!(self, list => list.split_off(at))
     }
 
+    /// Adds the states of `other`, a part of the same list, after these.
+    pub fn append(&mut self, other: Self) {
+        match (&mut *self, other) {
+            (Self::Counts(list), Self::Counts(others)) => list.extend(others),
+            (Self::IntegerSums(list), Self::IntegerSums(others)) => list.extend(others),
+            (Self::NarrowSums(list), Self::NarrowSums(others)) => list.extend(others),
+            (Self::DoubleSums(list), Self::DoubleSums(others)) => list.extend(others),
+            (Self::Extremes(list, _), Self::Extremes(others, _)) => list.extend(others),
+            (Self::Values(list, _), Self::Values(others, _)) => {
+                both_values!(list, others, list, others => list.extend(others));
+            }
+            (Self::Bests(list, _), Self::Bests(others, _)) => {
+                both_best!(list, others, list, others => list.extend(others), unreachable!("the states of one aggregate"));
+            }
+            (_, others) => self.states_mut().extend(others.into_states()),
+        }
+    }
+
     /// `len` states, those past the ones it has the initial state of `kind`.
     pub fn resize(&mut self, len: usize, kind: AggregateKind) {
         /// grows past a megabyte into a block that is not copied as it grows ([`grow_list`])

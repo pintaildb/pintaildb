@@ -431,6 +431,8 @@ struct State {
     /// Of blocks that a checkpoint may have stopped in the middle of writing over: where in the file, past its other
     /// blocks, there are copies of them ([`SingleFileBlockManager::write_over`]).
     copies: BTreeMap<u64, Vec<u64>>,
+    /// How many blocks the header in the file counts: more than there are once [`SingleFileBlockManager::truncate`] cut it.
+    blocks_in_header: u64,
 }
 
 impl SingleFileBlockManager {
@@ -504,6 +506,7 @@ impl SingleFileBlockManager {
         )?;
         let h2 = DatabaseHeader::read(&buffer[header_size..])?;
         let (active_header, header) = if h1.iteration > h2.iteration { (0, h1) } else { (1, h2) };
+        let blocks_in_header = header.block_count;
         verify_block_alloc_size(header.block_alloc_size)?;
         let logger = crate::logging::current_file_logger();
         if log_open && file.is_some() {
@@ -523,6 +526,7 @@ impl SingleFileBlockManager {
                 multi_use_blocks: HashMap::new(),
                 metadata_blocks: BTreeMap::new(),
                 copies: BTreeMap::new(),
+                blocks_in_header,
             }),
             encryption,
             _lock: lock,
@@ -1026,6 +1030,10 @@ impl SingleFileBlockManager {
             bytes: buffer.clone(),
         });
         let mut state = self.state.lock();
+        debug_assert!(
+            state.copies.is_empty() || state.copies.values().flatten().any(|copy| block_id <= *copy),
+            "block {block_id} is written after the copies"
+        );
         state.header.block_count = state.header.block_count.max(block_id + 1);
         Ok(())
     }
@@ -1050,6 +1058,13 @@ impl SingleFileBlockManager {
         }
         // the disk may take what follows before what came first, unless it is told to have that by now
         self.sync()?;
+        // `find_copies` goes by this: they are past the blocks that the header counts, or the last ones of a file that was
+        // cut. A checkpoint has the database to itself, and one that fails is its last, so nothing comes after them.
+        let counted = self.state.lock().blocks_in_header;
+        debug_assert!(
+            end >= counted || self.blocks_in_file() == Some(end + blocks.len() as u64),
+            "a block after the copies"
+        );
         self.state.lock().copies = copies;
         for (block, data) in blocks {
             self.write_block(*block, data)?;
@@ -1067,23 +1082,41 @@ impl SingleFileBlockManager {
     }
 
     /// The copies a checkpoint that stopped left in a file of `size` bytes: past the blocks that the header counts, where
-    /// a file that was closed has nothing. Only those made under this header count, as others can lack what it needs.
+    /// a file that was closed has nothing, or at the end of a file that has fewer, as [`Self::truncate`] cut it after its
+    /// header was written. Only those made under this header count, as others can lack what it needs.
     /// Just their ends are read here, and nothing of a remote file.
     fn find_copies(&self, size: u64) {
         if self.is_remote() {
             return;
         }
         let header = self.header();
-        let mut copies: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-        for at in header.block_count..size.saturating_sub(BLOCK_START) / header.block_alloc_size {
+        // which block the one at `at` is a copy of
+        let copied = |at: u64| {
             // one that can't be read is none
-            let Ok(trailer) = self.read_trailer(at) else { continue };
+            let trailer = self.read_trailer(at).ok()?;
             let block = u64_at(&trailer, 16);
-            if block < header.block_count && trailer == self.copy_trailer(block, header.iteration) {
+            (block < header.block_count && trailer == self.copy_trailer(block, header.iteration)).then_some(block)
+        };
+        let blocks = size.saturating_sub(BLOCK_START) / header.block_alloc_size;
+        let counted = header.block_count.min(blocks);
+        // nothing is written after them until the next header is (`write_over`), so they are the last ones
+        let mut start = counted;
+        while start > 0 && copied(start - 1).is_some() {
+            start -= 1;
+        }
+        let mut copies: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for at in start..blocks {
+            if let Some(block) = copied(at) {
                 copies.entry(block).or_default().push(at);
             }
         }
         self.state.lock().copies = copies;
+    }
+
+    /// How many blocks the file has, whatever its header counts.
+    fn blocks_in_file(&self) -> Option<u64> {
+        let size = self.file.as_ref()?.lock().metadata().ok()?.len();
+        Some(size.saturating_sub(BLOCK_START) / self.header().block_alloc_size)
     }
 
     /// The end of the block at `at`, where a copy has its trailer. Nothing is verified.
@@ -1253,6 +1286,7 @@ impl SingleFileBlockManager {
         file.sync_all().map_err(|e| io_error(&self.path, e))?;
         self.record(|| FileChange::Sync);
         state.active_header = slot;
+        state.blocks_in_header = header.block_count;
         state.header = header;
         // they were of the last header's blocks
         state.copies.clear();
