@@ -316,8 +316,8 @@ thread_local! {
 }
 
 /// Binds `f` as what was bound before: the CHECKs, defaults, generated columns, index keys and `EXPORT_STATE` values of
-/// a database file, and the aggregate of a list as it runs. `bit_and` and its kin then take every type, as they did up to 0.2.x, so that a
-/// file that uses them over another type still opens and its tables can still be written.
+/// a database file, and the aggregate of a list as it runs. `bit_and` and its kin then take every type, as they did up
+/// to 0.2.x, so that a file that uses them over another type still opens and its tables can still be written.
 pub fn as_bound_before<T>(f: impl FnOnce() -> T) -> T {
     /// Sets the flag back, also when `f` panics: the thread may go on to bind other statements.
     struct Reset(bool);

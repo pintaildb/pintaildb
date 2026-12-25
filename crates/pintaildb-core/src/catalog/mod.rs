@@ -4211,7 +4211,7 @@ impl Catalog {
 
     /// `Catalog::CreateMissingEntryException`: suggests the most similar table, and one in a schema
     /// off the search path, qualified, when that one is much closer.
-    fn missing_table(&self, schema: Option<&str>, search_first: Option<&str>, name: &str) -> Error {
+    pub(crate) fn missing_table(&self, schema: Option<&str>, search_first: Option<&str>, name: &str) -> Error {
         const UNSEEN_PENALTY: f64 = 0.2;
         let searched: Vec<String> = match schema {
             Some(schema) => vec![schema.to_string()],

@@ -141,6 +141,7 @@ impl Binder<'_> {
         };
         // the columns of the row and of `excluded` come one after the other
         let mut binder = Binder::new(self.catalog);
+        self.share_lookup(&mut binder);
         binder.aggregate_error = "DO UPDATE SET clause cannot contain aggregates!";
         let alias = insert.table_alias.clone().unwrap_or_else(|| table.name.clone());
         let row_index = binder.generate_table_index();
