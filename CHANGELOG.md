@@ -417,6 +417,10 @@
   smaller as their tables are saved again ([#145](https://github.com/pintaildb/pintaildb/pull/145)).
 - Reading texts inside lists and structs in a database file is faster, above all with a filter that keeps few rows: only
   their texts are decoded ([#173](https://github.com/pintaildb/pintaildb/pull/173)).
+- `x <> ANY (SELECT …)` and other comparisons with a subquery that the query can't turn into a join are 14 to 38 times as
+  fast on one thread, and 60 times or more on eight. For every row, each thread asked for the subquery's result, one thread
+  after another, so that more threads could make them slower
+  ([#172](https://github.com/pintaildb/pintaildb/pull/172)).
 
 ## 0.2.3
 
