@@ -74,6 +74,18 @@ fn the_cost_model_chooses_the_nodes() {
     );
     assert!(!plan.contains("Nodes: 1 "), "{plan}");
 
+    // about as many groups as rows, which more nodes first send and then group: worth it only if that is fast
+    const MANY: &str = "SELECT id, count(*), max(v) FROM t GROUP BY id";
+    let grouping = |sent_groups_per_second: f64| ClusterProfile {
+        target_seconds: 0.0,
+        sent_groups_per_second,
+        ..slow
+    };
+    let plan = explain(&mut connection, grouping(1e9), MANY);
+    assert!(!plan.contains("Nodes: 1 ") && plan.contains("Exchange"), "{plan}");
+    let plan = explain(&mut connection, grouping(1e4), MANY);
+    assert!(plan.contains("Nodes: 1 ") && !plan.contains("Exchange"), "{plan}");
+
     // a node holds too little for the join's build side: one goes on with files where that is fast enough
     let small = ClusterProfile {
         memory_bytes: 3e6,

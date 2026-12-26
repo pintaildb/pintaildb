@@ -4,7 +4,7 @@
 //! For each N up to the profile's `nodes` it estimates the time of the plan, from the estimates the optimizer wrote
 //! into it ([`LogicalOperator::estimate`]) and the plan the pass makes for N:
 //!
-//! `time(N) = scan ÷ scan rate + rows ÷ CPU rate + exchanged bytes ÷ (N × network rate) + spilled bytes ÷ disk rate + overhead`
+//! `time(N) = scan ÷ scan rate + rows ÷ CPU rate + exchanged bytes ÷ (N × network rate) + groups made of sent rows ÷ (N × group rate) + spilled bytes ÷ disk rate + overhead`
 //!
 //! with the rates of a thread times the threads of a node. What runs split (below a split scan or a hash, round-robin
 //! or broadcast exchange) takes `0.2 + 0.8 ÷ N` of its scan and rows, and what runs in one place all of it. A hash, round-robin or gather exchange sends
@@ -66,6 +66,8 @@ pub struct ClusterProfile {
     pub storage_bytes_per_second: f64,
     /// the rows a thread's operators take in, in a second (`cpu_mrows`, in millions)
     pub rows_per_second: f64,
+    /// the groups a thread makes in a second of rows that a hash exchange sent it (`group_mrows`, in millions)
+    pub sent_groups_per_second: f64,
     /// the bytes a node sends or receives in a second (`net_mbps`, in MB/s)
     pub network_bytes_per_second: f64,
     /// the memory of a node for hash tables and sorts (`memory_mb`, in MB); with several nodes, of the one with the
@@ -100,16 +102,20 @@ impl Default for ClusterProfile {
             // 10 Gbit/s
             storage_bytes_per_second: 1.25e9,
             rows_per_second: 40e6,
+            // sent rows have lost the order and the dense keys that make groups cheap where they are read: 60M groups took
+            // two workers of 8 threads 3.9 s and one such process 1.0 s (scale factor 10). That is 0.7 µs of a thread each
+            // beyond what the rest of the model counts
+            sent_groups_per_second: 1.4e6,
             // 10 Gbit/s
             network_bytes_per_second: 1.25e9,
             memory_bytes: 16e9,
             memory_here: 16e9,
             spills: true,
             spills_here: true,
-            // a GROUP BY and a join of TPC-H at scale factor 10 took 0.4 to 2.3 s longer when they spilled: 0.6 to 3.4
-            // GB/s with 4 and 16 threads, on one machine whose NVMe disk writes 2.3 and reads 3.5 GB/s. Most of that time
-            // is the work around the files, not the disk
-            spill_bytes_per_second: 1e9,
+            // fitted to the whole times of GROUP BYs that spill, TPC-H at scale factor 10 with 8 and 16 threads, on one
+            // machine whose NVMe disk writes 2.3 and reads 3.5 GB/s. Most of that time is the work around the files, not
+            // the disk
+            spill_bytes_per_second: 2e9,
             overhead_seconds: 0.002,
             target_seconds: 1.0,
             alpha: 0.1,
@@ -134,6 +140,7 @@ impl ClusterProfile {
                 "remote_mbps" if value > 0.0 => profile.remote_scan_bytes_per_second = value * 1e6,
                 "storage_mbps" if value > 0.0 => profile.storage_bytes_per_second = value * 1e6,
                 "cpu_mrows" if value > 0.0 => profile.rows_per_second = value * 1e6,
+                "group_mrows" if value > 0.0 => profile.sent_groups_per_second = value * 1e6,
                 "net_mbps" if value > 0.0 => profile.network_bytes_per_second = value * 1e6,
                 "memory_mb" => {
                     profile.memory_bytes = value * 1e6;
@@ -343,6 +350,7 @@ pub fn estimate(plan: &LogicalOperator, nodes: usize, profile: &ClusterProfile) 
     seconds += (work.serial_remote + split * work.split_remote) / remote;
     if nodes > 1 {
         seconds += work.exchanged / (n * profile.network_bytes_per_second) + profile.overhead_seconds;
+        seconds += work.sent_groups / (n * threads * profile.sent_groups_per_second);
     }
     seconds += profile.spill_seconds(nodes, work.spilled);
     Estimate {
@@ -368,6 +376,8 @@ pub struct Work {
     pub serial_rows: f64,
     pub split_rows: f64,
     pub exchanged: f64,
+    /// the groups that aggregates make of rows a hash exchange sent
+    pub sent_groups: f64,
     pub memory: f64,
     pub spilled: f64,
 }
@@ -419,6 +429,17 @@ fn walk(op: &LogicalOperator, nodes: f64, split_scan: bool, limit: f64, work: &m
         work.split_rows += rows(op);
     } else {
         work.serial_rows += rows(op);
+    }
+    if matches!(op.kind, K::Aggregate { .. })
+        && matches!(
+            op.children.first().map(|child| &child.kind),
+            Some(K::Exchange {
+                partitioning: ExchangePartitioning::Hash(_),
+                ..
+            })
+        )
+    {
+        work.sent_groups += rows(op);
     }
     // what a node holds at once: a hash join's build side, an aggregate's groups, a sort's rows; split, each node
     // holds its share, but every node holds all of a broadcast build side

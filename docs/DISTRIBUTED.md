@@ -272,7 +272,8 @@ Phase 695 added the cost model of §1.1 (`optimizer/distribute_cost.rs`). For N 
 runs the pass for N and estimates `time(N)` from the written estimates: scan bytes and rows at a node's rates, the
 part below a split scan or a hash, round-robin or broadcast exchange `0.2 + 0.8 ÷ N` of it, and what the
 exchanges send over the network (`(N − 1) ÷ N` of a hash, round-robin or gather exchange, `N − 1` copies of a
-broadcast) at its rate, plus a fixed overhead; `cost(N) = N × price × time(N)`. It also estimates the largest hash
+broadcast) at its rate, plus a fixed overhead, and the time an aggregate takes for each group it makes of rows that a hash
+exchange sent; `cost(N) = N × price × time(N)`. It also estimates the largest hash
 table or sort a node holds, at two bytes of memory for each byte of its rows. An operator that does not fit in the node's
 memory limit writes all it takes in to disk (a join both of its sides) and reads it again, which adds its time; a node with nowhere to spill to cannot run such a plan. The limits are those that are set: the session's
 `memory_limit` for one node, and for more the least that a worker reported when it registered. A query stays single when
@@ -305,6 +306,30 @@ and the N with the least estimated time took 1.07× the time of the best N on av
 holds on average only, and was not checked in node-seconds. Single queries are up to several times off, where the
 estimated rows are (query 18: 8 times). What this does not say: the nodes were processes of one busy machine, so the
 network's rate is still the assumed 10 Gbit/s, and neither S3, larger data nor TPC-DS were timed.
+
+With the memory limits (above) the model was timed at scale factor 10, from Parquet files on the build machine: one
+process on 8 threads and their cores, or two workers with 8 threads and cores each, all with the same limit; median of 3
+fresh runs, no network between them. "Expected" is what the model takes now:
+
+| | limit | one process | expected | two workers | expected |
+|---|---|---|---|---|---|
+| `GROUP BY`, 60M groups | 6000 MB | 1.01 s | 1.26 s | 3.86 s | 3.81 s |
+| `GROUP BY`, 60M groups | 1000 MB | 2.25 s | 2.88 s | 2.85 s | 5.49 s |
+| `GROUP BY` of a long text | 6000 MB | 4.69 s | 0.93 s | 6.94 s | |
+| `GROUP BY` of a long text | 1000 MB | 2.92 s | 3.33 s | 6.15 s | 6.34 s |
+| `GROUP BY`, 15M groups | 6000 MB | 0.79 s | 0.65 s | 2.62 s | |
+| `GROUP BY`, 1M groups | 6000 MB | 0.36 s | 0.56 s | 0.55 s | |
+| `GROUP BY`, 4 groups of two texts | 6000 MB | 0.05 s | 4.41 s | 0.06 s | 4.21 s |
+| `lineitem` join `orders` | 6000 MB | 0.54 s | 0.95 s | 0.78 s | |
+| `lineitem` join `orders` | 1000 MB | 0.84 s | 0.95 s | 0.79 s | |
+
+(Without a number, one node met the target of 1 s and the model looked no further.) It takes one node for all of them.
+
+The model had expected 1.3 s of two workers for the 60M groups. Rows that were sent have lost the order and the dense keys
+that make their groups cheap where they are read, so each group made of them now counts 0.7 µs of a thread. Spilling counts
+as 2 GB/s, written and read; the disk writes 2.3 and reads 3.5 GB/s. A text column of a Parquet file is taken to have as
+many values as rows, which makes 4 groups of two text columns look like 60M. Until that is better, such a query stays on
+one node also where it is large enough to gain from more.
 
 ### 4.1 Pruning and runtime filters (the largest measured gains)
 
