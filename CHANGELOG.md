@@ -92,6 +92,9 @@
   gives the probability and `logistic_predict` the answer. A label is a `BOOLEAN`, or a number that is 0 or 1. The rows of a model can
   be more than fit in memory ([#177](https://github.com/pintaildb/pintaildb/pull/177),
   [#209](https://github.com/pintaildb/pintaildb/pull/209)).
+- **Logistic regression with several classes:** with texts as labels, `logistic_regression(kind, [a, b])` learns how likely each of them
+  is; `logistic_predict(model, [a, b])` gives the most likely one and `logistic_proba` a map with the probability of each. Whole numbers
+  need a cast: `logistic_regression(grade::VARCHAR, [a, b])` ([#212](https://github.com/pintaildb/pintaildb/pull/212)).
 - **Clusters in SQL:** `kmeans([a, b], 3)` finds three groups of rows that are close to each other, and `kmeans_predict(model, [a, b])` gives
   the group of a row ([#188](https://github.com/pintaildb/pintaildb/pull/188)).
 - **Decision trees and random forests in SQL:** `decision_tree(label, [a, b])` and `random_forest(label, [a, b])` learn to tell classes
