@@ -266,7 +266,7 @@
 ### Performance
 
 - `SELECT DISTINCT` and `GROUP BY` over millions of texts that are mostly different take about a quarter less time on 8 threads
-  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+  ([#211](https://github.com/pintaildb/pintaildb/pull/211)).
 - `approx_quantile` without GROUP BY uses all threads, and so do sums and other aggregates in the same SELECT. The result stays
   that of one thread ([#155](https://github.com/pintaildb/pintaildb/pull/155)).
 - `approx_quantile` with GROUP BY uses all threads, and gives the same result on any number of them. It no longer depends on
