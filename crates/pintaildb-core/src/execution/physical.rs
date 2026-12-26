@@ -19,7 +19,7 @@ use super::result_collection::{Ends, Gatherer, ResultCollection};
 use super::special_joins::GatheredSide;
 use super::temporary::OperatorMemory;
 use super::upsert::upsert;
-use super::zone_map::groups_to_scan;
+use super::zone_map::{SourceZones, groups_to_scan};
 use crate::catalog::{
     ColumnDefinition, ColumnStatistics, ColumnVectors, GeneratedColumn, OnCreateConflict, RowIds, SchemaCatalogEntry,
     TableCatalogEntry, TableConstraint, TableCursor, TableSource,
@@ -118,6 +118,11 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     /// A source that threads can read at once: what they share, and how many morsels it has.
     /// Morsels can be claimed in any order, so only an order-independent sink may read it.
     fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
+        None
+    }
+    /// The source as one whose rows arrive from elsewhere (an exchange), which threads can read at once without waiting
+    /// for them.
+    fn arriving_source(&self) -> Option<&dyn super::arrivals::ArrivingSource> {
         None
     }
     /// How many of the `threads` of a query may read [`Self::parallel_source`] at once, for a source whose morsels take
@@ -409,6 +414,9 @@ struct TableScanState {
     remaining: usize,
     /// per row group, whether its rows can pass the filter
     groups: Vec<bool>,
+    /// what the file knows of its row groups, for a filtered scan where they are not those of the table: `groups` is
+    /// of these then
+    source_zones: Option<SourceZones>,
     /// The rows as they were when the scan started, if they are in a file: what the statement appends meanwhile
     /// (`INSERT INTO t FROM t`) adds row groups to those `TableCatalogEntry::source` gives.
     source: Option<Arc<dyn TableSource>>,
@@ -460,6 +468,8 @@ pub struct PhysicalTableScan {
     pub extracts: Vec<Option<Arc<crate::planner::logical::PushedExtract>>>,
     /// `TableScanState::rows_scanned`: the rows of the vectors it read, before its filter
     pub rows_read: std::sync::atomic::AtomicU64,
+    /// of how many row groups the scan reads how many, by its filter, once it has started
+    pub groups_read: Mutex<Option<(usize, usize)>>,
     /// `prune` with each STRUCT field it reads (`struct_extract` of a column) as a position past `column_ids`, and
     /// the column and field of each of those positions, worked out once
     #[allow(
@@ -941,13 +951,15 @@ impl PhysicalTableScan {
         }
         // the zone maps are per group of the table, which are those of the file only when they line up
         let aligned = group_rows.is_multiple_of(STANDARD_VECTOR_SIZE) && TableCursor::is_aligned(&*source, group_rows);
+        let starts = group_starts(&*source);
+        let ids = self.table.row_ids(rows);
         let wanted = if aligned {
             groups_to_scan(&self.table, &self.column_ids, self.prune.as_ref(), rows)
         } else {
-            Vec::new()
+            self.source_zones(&source, &starts, &ids, rows)
+                .groups_to_scan(self.prune.as_ref())
         };
-        let starts = group_starts(&*source);
-        let ids = self.table.row_ids(rows);
+        self.count_groups(&wanted);
         // the fields of VARIANTs by keys, which can be read from the typed part
         let fields = self.variant_fields();
         let (read, types, columns) = self.file_columns_without(&fields);
@@ -990,6 +1002,29 @@ impl PhysicalTableScan {
             }),
             groups * parts,
         ))
+    }
+
+    /// What the file knows of its row groups, where they are not those of the table.
+    fn source_zones(
+        &self,
+        source: &Arc<dyn TableSource>,
+        starts: &[usize],
+        ids: &Arc<RowIds>,
+        rows: usize,
+    ) -> SourceZones {
+        SourceZones::new(
+            &self.table,
+            source.clone(),
+            &self.column_ids,
+            starts.to_vec(),
+            ids.clone(),
+            rows,
+        )
+    }
+
+    /// Notes which row groups the scan reads, for a profile.
+    fn count_groups(&self, wanted: &[bool]) {
+        *self.groups_read.lock() = Some((wanted.iter().filter(|wanted| **wanted).count(), wanted.len()));
     }
 
     /// The chunks of row group `index` of a file, as its morsel gives them: read whole, then by vector, or for a
@@ -1254,7 +1289,7 @@ fn referenced_positions(expr: &BoundExpr) -> Vec<usize> {
 impl PhysicalTableScan {
     /// The chunks of the next row group a filtered scan reads (of those before `rows`, that the zone maps and a
     /// top N leave), into `emit`; `false` once no group is left. `source` is the table's as the scan started, whose
-    /// groups start at `starts`.
+    /// groups start at `starts`; `zones` are those of its groups, unless these are the groups of the table.
     #[allow(clippy::too_many_arguments, reason = "the parts of the state of a scan")]
     fn next_filtered_group(
         &self,
@@ -1263,11 +1298,10 @@ impl PhysicalTableScan {
         starts: &[usize],
         rows: usize,
         groups: &[bool],
+        zones: Option<&SourceZones>,
         ids: &RowIds,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<bool> {
-        let group_rows = self.table.row_group_size();
-        let aligned = group_rows.is_multiple_of(STANDARD_VECTOR_SIZE) && TableCursor::is_aligned(source, group_rows);
         loop {
             if *next_group >= source.group_count() {
                 return Ok(false);
@@ -1275,10 +1309,15 @@ impl PhysicalTableScan {
             let group = *next_group;
             *next_group += 1;
             let first_row = starts[group];
-            if first_row >= rows || (aligned && !groups.get(group).is_none_or(|g| *g)) {
+            if first_row >= rows || !groups.get(group).is_none_or(|g| *g) {
                 continue;
             }
-            if aligned && self.top_n_skips(&self.top_n_passes(), group, rows) {
+            let passes = self.top_n_passes();
+            let skips = match zones {
+                Some(zones) => passes.iter().any(|passes| zones.never_true(group, passes)),
+                None => self.top_n_skips(&passes, group, rows),
+            };
+            if skips {
                 continue;
             }
             let group_rows = source.group_rows(group).min(rows - first_row);
@@ -2066,6 +2105,7 @@ impl PhysicalOperator for PhysicalTableScan {
             return None;
         }
         let groups = groups_to_scan(&self.table, &self.column_ids, self.prune.as_ref(), rows);
+        self.count_groups(&groups);
         let ids = self.table.row_ids(rows);
         let threads = super::temporary::current().threads().max(1);
         let vectors = (chunks / (threads * MORSELS_PER_THREAD)).clamp(1, MORSEL_VECTORS);
@@ -2162,7 +2202,6 @@ impl PhysicalOperator for PhysicalTableScan {
             Some(source) => source.row_count(),
             None => self.table.row_count(),
         };
-        let groups = groups_to_scan(&self.table, &self.column_ids, self.prune.as_ref(), remaining);
         // the VARIANT fields are read by row group, where the chunks are those of the file's groups
         let group_rows = self.table.row_group_size();
         let group_aligned = source.as_ref().is_some_and(|source| {
@@ -2188,6 +2227,23 @@ impl PhysicalOperator for PhysicalTableScan {
             .as_ref()
             .filter(|_| self.filter.is_some() && self.index_rows.is_none())
             .map(|source| (0, group_starts(&**source), std::collections::VecDeque::new()));
+        let source_zones = match (&source, &filtered) {
+            (Some(source), Some((_, starts, _))) if !group_aligned => {
+                Some(self.source_zones(source, starts, &ids, remaining))
+            }
+            _ => None,
+        };
+        let groups = match &source_zones {
+            Some(zones) => zones.groups_to_scan(self.prune.as_ref()),
+            None => groups_to_scan(&self.table, &self.column_ids, self.prune.as_ref(), remaining),
+        };
+        match &source {
+            // read in the table's groups, but whole: a profile counts those of the file
+            Some(source) if !group_aligned && groups.iter().all(|wanted| *wanted) => {
+                self.count_groups(&vec![true; source.group_count()]);
+            }
+            _ => self.count_groups(&groups),
+        }
         // `TableScanState::Initialize`: a seeded sample seeds the scan's engine, and a sample of rows
         // starts at a random phase of its own engine
         let sampling = self.sample.as_ref().map(|sample| {
@@ -2205,6 +2261,7 @@ impl PhysicalOperator for PhysicalTableScan {
             next: 0,
             remaining,
             groups,
+            source_zones,
             source,
             cursor,
             next_index_row: 0,
@@ -2226,6 +2283,9 @@ impl PhysicalOperator for PhysicalTableScan {
         if self.index_rows.is_some() {
             return None;
         }
+        if let Some((read, groups)) = *self.groups_read.lock() {
+            return (groups > 0).then_some((read, groups));
+        }
         let rows = self.table.row_count();
         let groups = groups_to_scan(&self.table, &self.column_ids, self.prune.as_ref(), rows);
         (!groups.is_empty()).then(|| (groups.iter().filter(|g| **g).count(), groups.len()))
@@ -2239,6 +2299,7 @@ impl PhysicalOperator for PhysicalTableScan {
             ids,
             remaining,
             groups,
+            source_zones,
             source,
             filtered,
             ..
@@ -2251,7 +2312,8 @@ impl PhysicalOperator for PhysicalTableScan {
             }
         }
         let source = source.as_deref().expect("a filtered scan reads a file");
-        Some(self.next_filtered_group(source, next_group, starts, *remaining, groups, ids, emit))
+        let zones = source_zones.as_ref();
+        Some(self.next_filtered_group(source, next_group, starts, *remaining, groups, zones, ids, emit))
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let TableScanState {
@@ -2259,6 +2321,7 @@ impl PhysicalOperator for PhysicalTableScan {
             next,
             remaining,
             groups,
+            source_zones,
             source,
             cursor,
             next_index_row,
@@ -2278,11 +2341,20 @@ impl PhysicalOperator for PhysicalTableScan {
                 if let Some(chunk) = pending.pop_front() {
                     return Ok(Some(chunk));
                 }
-                let more =
-                    self.next_filtered_group(source, next_group, starts, *remaining, groups, ids, &mut |chunk| {
+                let zones = source_zones.as_ref();
+                let more = self.next_filtered_group(
+                    source,
+                    next_group,
+                    starts,
+                    *remaining,
+                    groups,
+                    zones,
+                    ids,
+                    &mut |chunk| {
                         pending.push_back(chunk);
                         Ok(())
-                    })?;
+                    },
+                )?;
                 if !more {
                     return Ok(None);
                 }
@@ -5005,6 +5077,9 @@ pub struct PhysicalAggregate {
     /// whether the state of a thread went into `state` (one that spilled), so that `state` has more
     /// than what pipelines on one thread sank
     merged_locals: AtomicBool,
+    /// of an aggregate that goes by the order of its rows ([`Self::merges_in_order`]), the states of the morsels that
+    /// are done
+    morsels: Mutex<super::morsel_order::MorselRuns<AggregateSinkState>>,
     output: Mutex<Vec<DataChunk>>,
     /// where rows go past the memory limit, for an aggregate that can spill
     spill: Option<AggregateSpill>,
@@ -5985,6 +6060,7 @@ impl PhysicalAggregate {
             state: Mutex::new(state),
             locals: Mutex::default(),
             merged_locals: AtomicBool::new(false),
+            morsels: Mutex::default(),
             output: Mutex::default(),
         }
         .with_spill()
@@ -7954,6 +8030,10 @@ impl PhysicalAggregate {
                         &aggregate.return_type,
                         input,
                         &mut column,
+                        &|parts, task| {
+                            let threads = super::temporary::current().threads();
+                            super::workers::parts(threads, parts, task).map(|_| ())
+                        },
                     )?;
                     Ok(column)
                 })
@@ -8017,7 +8097,8 @@ impl PhysicalAggregate {
 impl PhysicalOperator for PhysicalAggregate {
     /// `PhysicalHashAggregate`, `PhysicalPerfectHashAggregate` and `PhysicalUngroupedAggregate`
     fn external_input(&self) -> ExternalInput {
-        if self.partitioned {
+        // (rows pushed from the threads of a CTE or of the branches of a UNION come in no order)
+        if self.partitioned || self.merges_in_order() {
             ExternalInput::Unsupported
         } else {
             ExternalInput::Pipelined
@@ -8048,6 +8129,8 @@ impl PhysicalOperator for PhysicalAggregate {
         self.sink_chunk(chunk, &mut states, self.spill.as_ref().map(|s| &s.target))
     }
     fn parallel_sink(&self) -> bool {
+        use crate::function::aggregates::AggregateKind::{AnyValue, First, Last};
+        let in_order = self.merges_in_order();
         self.grouping_sets.len() == 1
             && self.groups.iter().all(parallel_expression)
             && self.aggregates.iter().all(|a| {
@@ -8060,9 +8143,9 @@ impl PhysicalOperator for PhysicalAggregate {
                         || (self.has_few_groups()
                             && a.children.first().is_some_and(|input| a.function.splits_exactly(&input.return_type)))
                         // `arg_min` and `arg_max` of groups: a thread's best row of a group, the better of them kept,
-                        // as C++'s threads combine `ArgMinMaxState`s. Without groups they see their rows in order, as
-                        // C++'s ungrouped aggregate does an aggregate that depends on it (`SinkOrderDependent`)
-                        || (a.function.kind.keeps_best_row() && !self.groups.is_empty())
+                        // as C++'s threads combine `ArgMinMaxState`s
+                        || (a.function.kind.keeps_best_row() && (in_order || !self.groups.is_empty()))
+                        || (in_order && matches!(a.function.kind, First | Last | AnyValue))
                         || a.function.kind
                             == crate::function::aggregates::AggregateKind::Holistic(
                                 crate::function::holistic::Holistic::CombineAggr,
@@ -8086,15 +8169,25 @@ impl PhysicalOperator for PhysicalAggregate {
         if let Some(spill) = &self.spill {
             spill.threads.store(true, Ordering::Relaxed);
         }
+        if self.merges_in_order() {
+            self.morsels.lock().start_thread();
+        }
         Box::new(states)
     }
     fn sink_local(&self, local: &mut LocalSinkState, _batch: usize, chunk: &DataChunk) -> Result<()> {
         let states: &mut Vec<AggregateSinkState> = local.downcast_mut().expect("aggregate local state");
         self.sink_chunk(chunk, states, self.spill.as_ref().map(|s| &s.target))
     }
-    fn batch_done_local(&self, local: &mut LocalSinkState, _batch: usize) -> Result<()> {
+    fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
         // the groups of the next morsel are not known to go on from those of this one
         let states: &mut Vec<AggregateSinkState> = local.downcast_mut().expect("aggregate local state");
+        if self.merges_in_order() {
+            let morsel = std::mem::replace(&mut states[0], AggregateSinkState::new(Vec::new(), &self.aggregates));
+            return self
+                .morsels
+                .lock()
+                .done(batch, morsel, |state, next| self.merge_groups(state, next));
+        }
         for table in states.iter_mut().filter_map(|state| state.table.as_mut()) {
             table.cut();
         }
@@ -8104,6 +8197,11 @@ impl PhysicalOperator for PhysicalAggregate {
         let mut local = *local
             .downcast::<Vec<AggregateSinkState>>()
             .expect("aggregate local state");
+        if self.merges_in_order() {
+            // each of its morsels is done and went to the others
+            let morsels = self.morsels.lock().end_thread();
+            return self.merge_morsels(morsels);
+        }
         for state in &mut local {
             self.flush_entries(state)?;
         }
@@ -8462,6 +8560,35 @@ fn slots_of_one(ranges: &[PerfectHashGroup], column: &Vector, count: usize, rows
 }
 
 impl PhysicalAggregate {
+    /// Whether threads keep a state per morsel, and the states of the morsels are combined in the order of the input: an
+    /// aggregate without groups whose result can depend on which row came first (`first`, `last`, `any_value`, and
+    /// `arg_min` and `arg_max` where keys are equal), so that it gives what one thread would. C++ gives such an
+    /// aggregate its rows on one thread (`SinkOrderDependent`).
+    fn merges_in_order(&self) -> bool {
+        use crate::function::aggregates::AggregateKind::{AnyValue, First, Last};
+        self.groups.is_empty()
+            && self.grouping_sets.len() == 1
+            && self
+                .aggregates
+                .iter()
+                .any(|a| a.function.kind.keeps_best_row() || matches!(a.function.kind, First | Last | AnyValue))
+            // states of a value per row would be as many as before, and may have to go to files
+            && !self.keeps_values()
+    }
+
+    /// Combines the states of morsels, which come in the order of the input, into the aggregate's.
+    fn merge_morsels(&self, morsels: Vec<AggregateSinkState>) -> Result<()> {
+        if morsels.is_empty() {
+            return Ok(());
+        }
+        self.merged_locals.store(true, Ordering::Relaxed);
+        let mut states = self.state.lock();
+        for morsel in morsels {
+            self.merge_groups(&mut states[0], morsel)?;
+        }
+        Ok(())
+    }
+
     /// Whether there are surely few groups: none are asked for, or the bounds of their values allow no more than some
     /// thousands (`perfect_ht_threshold` by default). Only then do threads each keep states with the values of their
     /// rows: with many groups of few rows, most groups would have a state in every thread, which takes more memory and

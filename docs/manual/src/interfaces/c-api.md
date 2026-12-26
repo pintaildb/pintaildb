@@ -435,5 +435,5 @@ error: Catalog Error: Table with name no_such_table does not exist!
 The header has much more than this page covers: values and logical types of every kind (lists, structs, maps,
 decimals), table descriptions, pending (step-by-step) execution, profiling information, and user-defined scalar,
 aggregate, table, cast and copy functions written in C. Each function is documented in `pintaildb.h`. The
-crate's [README](https://github.com/pintaildb/pintaildb/blob/main/crates/pintaildb-capi/README.md) lists which
+crate's [`DESIGN.md`](https://github.com/pintaildb/pintaildb/blob/main/crates/pintaildb-capi/DESIGN.md) lists which
 source file implements each area.

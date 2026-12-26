@@ -1152,6 +1152,8 @@ pub struct IndexCatalogEntry {
     /// `ART::storage_version` of an index a file had: `Some(None)` where the file says none
     /// (`StorageVersion::INVALID`, of before v1.5.0). `None` for a new index, which has the version of its file.
     pub storage_version: Option<Option<u64>>,
+    /// Why its key can't be evaluated: what it names was not found as the file was opened. Its database can only be read.
+    pub unresolved: Option<String>,
 }
 
 /// The tree of a key, for scans.
@@ -1517,19 +1519,32 @@ impl TableCatalogEntry {
     }
 
     /// One column of each chunk in turn, of rows in memory or in a file, which stay there.
-    pub fn for_each_chunk(&self, column: usize, mut body: impl FnMut(usize, &Vector, usize)) -> Result<()> {
+    pub fn for_each_chunk(&self, column: usize, body: impl FnMut(usize, &Vector, usize)) -> Result<()> {
+        self.for_each_chunk_of(column, |_| true, body)
+    }
+
+    /// [`Self::for_each_chunk`] of the chunks that are `wanted`, by number: of a file, row groups without one aren't
+    /// read where they are those of the table.
+    pub fn for_each_chunk_of(
+        &self,
+        column: usize,
+        wanted: impl Fn(usize) -> bool,
+        mut body: impl FnMut(usize, &Vector, usize),
+    ) -> Result<()> {
         if let Some(source) = self.source() {
             let ty = self.columns[column].ty.clone();
             let chunks = self.row_count().div_ceil(STANDARD_VECTOR_SIZE);
             let mut cursor = TableCursor::new(source, vec![column], vec![ty], self.row_group_size());
-            for index in 0..chunks {
+            for index in (0..chunks).filter(|&index| wanted(index)) {
                 let chunk = cursor.chunk(index)?;
                 body(index, chunk.column(0), chunk.len());
             }
             return Ok(());
         }
         for (index, chunk) in self.storage.read().chunks().enumerate() {
-            body(index, chunk.column(column), chunk.len());
+            if wanted(index) {
+                body(index, chunk.column(column), chunk.len());
+            }
         }
         Ok(())
     }

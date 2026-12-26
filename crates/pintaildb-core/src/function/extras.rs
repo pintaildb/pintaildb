@@ -4,6 +4,7 @@
 //! and each works a row at a time through `Value`s.
 
 use super::nested::{bound_function, row_wise};
+use super::strings::hex_digest;
 use crate::planner::expression::BoundExpr;
 use pintaildb_common::types::{Date, Interval, LogicalType, LogicalTypeId, Timestamp};
 use pintaildb_common::value::{Value, ValueData};
@@ -300,35 +301,21 @@ fn length_grapheme(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
-fn bytes_of(value: &Value) -> Result<Vec<u8>> {
-    match value.data() {
-        ValueData::Bytes(bytes) => Ok(bytes.clone()),
-        _ => Ok(text(value)?.into_bytes()),
-    }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn sha1_function(args: &DataChunk, result: &mut Vector) -> Result<()> {
     use sha1::Digest;
-    row_wise(args, result, |row| {
-        if row[0].is_null() {
-            return Ok(Value::null(LogicalType::VARCHAR));
-        }
-        Ok(Value::varchar(hex(&sha1::Sha1::digest(bytes_of(&row[0])?))))
-    })
+    executor::unary_str_to_fixed_str(args.column(0), result, args.len(), |input| {
+        hex_digest::<20, 40>(sha1::Sha1::digest(input).into())
+    });
+    Ok(())
 }
 
 fn sha256_function(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    use sha2::Digest;
-    row_wise(args, result, |row| {
-        if row[0].is_null() {
-            return Ok(Value::null(LogicalType::VARCHAR));
-        }
-        Ok(Value::varchar(hex(&sha2::Sha256::digest(bytes_of(&row[0])?))))
-    })
+    use ring::digest::{SHA256, digest};
+    executor::unary_str_to_fixed_str(args.column(0), result, args.len(), |input| {
+        let digest = digest(&SHA256, input);
+        hex_digest::<32, 64>(digest.as_ref().try_into().expect("a SHA-256 digest has 32 bytes"))
+    });
+    Ok(())
 }
 
 /// `damerau_levenshtein`: true transpositions, over bytes as in C++.

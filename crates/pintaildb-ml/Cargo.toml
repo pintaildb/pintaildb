@@ -1,0 +1,16 @@
+[package]
+name = "pintaildb-ml"
+description = "Machine learning in SQL for PintailDB, a Rust port of DuckDB"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "CRATES.md"
+license.workspace = true
+
+[dependencies]
+pintaildb-common.workspace = true
+pintaildb-core.workspace = true
+
+[lints]
+workspace = true
