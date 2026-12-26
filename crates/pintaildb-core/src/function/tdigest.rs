@@ -349,12 +349,9 @@ impl TDigest {
         td
     }
 
-    /// The digest as bytes, for [`Self::from_bytes`]. One that waits to process many centroids does so first, which
-    /// leaves far fewer.
-    pub fn write_bytes(&mut self) -> Vec<u8> {
-        if self.unprocessed.len() > self.max_processed {
-            self.process();
-        }
+    /// The digest as bytes, for [`Self::from_bytes`]: as it is, with the values it has yet to process, so that the one
+    /// read takes more values as this one would.
+    pub fn write_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(24 + 16 * self.total_size());
         bytes.extend_from_slice(&(self.processed.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&self.min.to_le_bytes());
@@ -947,6 +944,22 @@ mod tests {
         td.min = std_min(td.min, td.processed[0].mean);
         td.max = std_max(td.max, td.processed[td.processed.len() - 1].mean);
         td.update_cumulative();
+    }
+
+    /// A digest read back from its bytes takes more values as the one that was written, wherever that was.
+    #[test]
+    fn a_digest_goes_on_from_its_bytes() {
+        let value = |at: usize| ((at * 7919) % 100_003) as f64 / 7.0;
+        for written in [0, 1, 150, 201, 800, 801, 802, 5000] {
+            let mut one = TDigest::new(100.0);
+            (0..written).for_each(|at| one.add_value(value(at)));
+            let mut read = TDigest::from_bytes(100.0, &one.write_bytes()).unwrap();
+            for at in written..written + 3000 {
+                one.add_value(value(at));
+                read.add_value(value(at));
+            }
+            assert_eq!(one.write_bytes(), read.write_bytes(), "{written} values");
+        }
     }
 
     #[test]

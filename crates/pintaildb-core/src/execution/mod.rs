@@ -40,6 +40,7 @@ pub mod metric_catalog;
 mod morsel_order;
 pub mod multi_file;
 mod ordered_digests;
+mod ordered_partitions;
 mod ordered_rows;
 pub mod parquet;
 pub mod parquet_copy;

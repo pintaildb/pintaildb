@@ -227,6 +227,9 @@
 
 - `approx_quantile` without GROUP BY uses all threads, and so do sums and other aggregates in the same SELECT. The result stays
   that of one thread ([#155](https://github.com/pintaildb/pintaildb/pull/155)).
+- `approx_quantile` with GROUP BY uses all threads, and gives the same result on any number of them. It no longer depends on
+  `memory_limit` either: groups that don't fit gave slightly different results. Without GROUP BY, reading from Parquet files,
+  8 threads are no longer slower than 2 ([#183](https://github.com/pintaildb/pintaildb/pull/183)).
 - The first query after a table in a file is filled no longer reads the LIST, ARRAY, MAP and STRUCT columns it doesn't use: beside
   a list of three numbers `sum` of a BIGINT column of 20 million rows takes 0.23 s instead of 1.2 s, as without the list
   ([#162](https://github.com/pintaildb/pintaildb/pull/162)).
