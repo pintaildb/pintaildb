@@ -47,7 +47,7 @@ fn model_type() -> LogicalType {
 
 pub(crate) fn register(functions: &UserFunctions) -> Result<()> {
     let mut fits = Vec::new();
-    // (numbers of all types become DOUBLEs without a cast in the query, and none but 0 gets 0)
+    // (numbers of all types become DOUBLEs without a cast in the query)
     for label in [LogicalType::BOOLEAN, LogicalType::DOUBLE] {
         let numbers = label == LogicalType::DOUBLE;
         for penalty in [false, true] {
@@ -80,7 +80,7 @@ pub(crate) fn register(functions: &UserFunctions) -> Result<()> {
 
 /// `logistic_regression(label, x)`, and with `penalty` `logistic_regression(label, x, alpha)`.
 struct LogisticRegression {
-    /// whether the labels are numbers, of which 0 is FALSE
+    /// whether the labels are numbers: 0 for FALSE and 1 for TRUE
     numbers: bool,
     penalty: bool,
 }
@@ -136,8 +136,14 @@ impl AggregateUdf for LogisticRegression {
             let Some(values) = x.range(row).filter(|_| labels.is_valid(row)) else {
                 continue;
             };
-            if self.numbers && double(&labels, row).is_some_and(f64::is_nan) {
-                return Err(invalid(format!("{FIT}: a label is NaN")));
+            // (another number most often stands for one of several classes, which would all be TRUE)
+            if self.numbers
+                && let Some(label) = double(&labels, row).filter(|label| *label != 0.0 && *label != 1.0)
+            {
+                return Err(invalid(format!(
+                    "{FIT}: a label that is a number must be 0 or 1, got {label}; to learn how likely one of several values is, \
+                     compare the label with it"
+                )));
             }
             if let Some(alpha) = &alpha {
                 let Some(alpha) = double(alpha, row) else {

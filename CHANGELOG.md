@@ -86,8 +86,9 @@
   `naive_bayes_predict(model, [a, b])` gives the most likely class, and `naive_bayes_proba` the probability of each
   ([#164](https://github.com/pintaildb/pintaildb/pull/164)).
 - **Logistic regression in SQL:** `logistic_regression(label, [a, b])` learns how likely a label is `TRUE`; `logistic_proba(model, [a, b])`
-  gives the probability and `logistic_predict` the answer. The rows of a model can be more than fit in memory
-  ([#177](https://github.com/pintaildb/pintaildb/pull/177)).
+  gives the probability and `logistic_predict` the answer. A label is a `BOOLEAN`, or a number that is 0 or 1. The rows of a model can
+  be more than fit in memory ([#177](https://github.com/pintaildb/pintaildb/pull/177),
+  [#209](https://github.com/pintaildb/pintaildb/pull/209)).
 - **Clusters in SQL:** `kmeans([a, b], 3)` finds three groups of rows that are close to each other, and `kmeans_predict(model, [a, b])` gives
   the group of a row ([#188](https://github.com/pintaildb/pintaildb/pull/188)).
 - **Decision trees and random forests in SQL:** `decision_tree(label, [a, b])` and `random_forest(label, [a, b])` learn to tell classes
