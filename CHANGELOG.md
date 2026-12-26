@@ -6,8 +6,9 @@
 
 ### Changes that may need attention
 
-- **Committed rows could be lost if the program was killed, in all versions up to 0.2.5,** without an error. It affects tables in a
-  database file, and it takes these steps while the database is open:
+- **Committed rows could be lost if the program was killed, in all versions up to 0.2.5,** without an error
+  ([#193](https://github.com/pintaildb/pintaildb/pull/193)). It affects tables in a database file, and it takes these steps while
+  the database is open:
   - a transaction (`BEGIN` ... `COMMIT`) changes a table with `ALTER TABLE` and deletes its last rows, also with `TRUNCATE`;
   - rows had been added to the table since the last checkpoint, before the transaction or in it;
   - new rows are added, in the same transaction or after it;
