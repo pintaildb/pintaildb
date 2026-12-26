@@ -319,8 +319,8 @@ fresh runs, no network between them. "Expected" is what the model takes now:
 | `GROUP BY` of a long text | 1000 MB | 2.92 s | 3.33 s | 6.15 s | 6.34 s |
 | `GROUP BY`, 15M groups | 6000 MB | 0.79 s | 0.65 s | 2.62 s | |
 | `GROUP BY`, 1M groups | 6000 MB | 0.36 s | 0.56 s | 0.55 s | |
-| `GROUP BY`, 4 groups of two texts | 6000 MB | 0.05 s | 0.68 s | 0.07 s | |
-| the same over 20 such files | 6000 MB | 0.79 s | 13.5 s | 0.81 s | 8.1 s |
+| `GROUP BY`, 4 groups of two texts | 6000 MB | 0.05 s | 0.68 s | 0.05 s | |
+| the same over 20 such files | 6000 MB | 0.81 s | 13.5 s | 0.57 s | 8.1 s |
 | `lineitem` join `orders` | 6000 MB | 0.54 s | 0.95 s | 0.78 s | |
 | `lineitem` join `orders` | 1000 MB | 0.84 s | 0.95 s | 0.79 s | |
 
@@ -331,10 +331,11 @@ The model had expected 1.3 s of two workers for the 60M groups. Rows that were s
 that make their groups cheap where they are read, so each group made of them now counts 0.7 µs of a thread. Spilling counts
 as 2 GB/s, written and read; the disk writes 2.3 and reads 3.5 GB/s.
 
-The two queries of 4 groups are far faster than expected, and two workers gain nothing: on one node the Parquet scan adds up
-the groups itself, by the entries of their dictionaries (`aggregate_in_scan` in `execution/mod.rs`), and hands on a row for
-each group of a row group. Workers read a split scan, for which the planner does not do so yet, so they take twice the
-CPU time. The model does not know of this way of the scan either.
+The two queries of 4 groups are far faster than expected: the Parquet scan adds up the groups itself, by the entries of
+their dictionaries (`aggregate_in_scan` in `execution/mod.rs`), and hands on a row for each group of a row group. The split
+scans of workers do so too (§4.2; the two rows were timed again with that). Before, they handed on all rows, and two workers
+took 0.79 s and twice the CPU time for the 20 files. They don't halve the time of one process, as they share the machine: one
+process on all of its 16 threads takes 0.54 s. The model does not know of this way of the scan.
 
 ### 4.1 Pruning and runtime filters (the largest measured gains)
 
@@ -408,7 +409,7 @@ row group, with the totals attached. A split scan does so as a whole one does, s
 exchange lies between it and the first step, which takes the totals into the states it exports. With an exchange, or any
 operator but a projection of columns, between the two, the scan gives rows. Once a worker's first step has no room for more
 groups, its scan gives rows again from the next row group on, as totals can't spill. The cost model does not know of this
-way of the scan yet, neither for one node nor for more: it expects such a query to take far longer than it does.
+way of the scan yet, neither for one node nor for more (§4).
 
 ### 4.3 Join strategy and plan robustness
 
