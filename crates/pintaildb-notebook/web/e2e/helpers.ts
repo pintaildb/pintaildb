@@ -44,7 +44,9 @@ export function meta(target: Locator): Locator {
   return target.locator('.meta');
 }
 
-/** Shows the sidebar's Data pane: the inputs, the tables and the connections. */
-export async function showData(page: Page): Promise<void> {
+/** Puts the inputs and tables in the sidebar's Data pane and shows it (they start in a panel on the right). */
+export async function dataInSidebar(page: Page): Promise<void> {
+  await page.getByRole('button', { name: 'Notebook menu' }).click();
+  await page.getByRole('menuitemradio', { name: 'Layout: Data in the sidebar' }).click();
   await page.locator('.switch').getByRole('button', { name: /^Data/ }).click();
 }

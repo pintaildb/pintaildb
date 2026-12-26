@@ -125,7 +125,24 @@
     pane = next;
     store.set(PANE, next);
   }
-  // the Data pane's tab: the notebook's inputs, or the tables
+  // Where the inputs and tables are (the menu's Layout): in a panel of their own on the right, beside the cells in a
+  // wide window and else a drawer over them; or in the sidebar, as its Data pane.
+  type Layout = 'right' | 'sidebar';
+  const LAYOUT = 'pintaildb-notebook-layout';
+  const layouts: Layout[] = ['right', 'sidebar'];
+  const layoutName = { right: 'Data on the right', sidebar: 'Data in the sidebar' };
+  let layout = $state<Layout>(store.get<string>(LAYOUT, 'right') === 'sidebar' ? 'sidebar' : 'right');
+  const DATA = 'pintaildb-notebook-tables';
+  const dockQuery = window.matchMedia('(min-width: 1100px)');
+  let docked = $state(dockQuery.matches);
+  let dataOpen = $state(dockQuery.matches && store.get(DATA, true));
+  function pickLayout(next: Layout) {
+    layout = next;
+    store.set(LAYOUT, next);
+    dataOpen = docked && store.get(DATA, true);
+    menuOpen = false;
+  }
+  // the data's tab: the notebook's inputs, or the tables
   const SIDE_TAB = 'pintaildb-notebook-side-tab';
   let sideTab = $state<'inputs' | 'tables'>(store.get<string>(SIDE_TAB, 'tables') === 'inputs' ? 'inputs' : 'tables');
   // a changed input runs the cells that read it, unless turned off in the Inputs panel
@@ -277,6 +294,8 @@
       } else if (e.key === 'Escape' && narrow && sidebarOpen && !document.querySelector('.peek')) {
         // (a table's first rows, open over the drawer, close first)
         sidebarOpen = false;
+      } else if (e.key === 'Escape' && layout === 'right' && !docked && dataOpen && !document.querySelector('.peek')) {
+        dataOpen = false;
       } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'z' && !dialog && !editable(e.target) && undos.length) {
         e.preventDefault();
         undoDelete();
@@ -291,6 +310,10 @@
     const narrowed = () => {
       narrow = narrowQuery.matches;
       sidebarOpen = !narrow && store.get('pintaildb-notebook-sidebar', true);
+    };
+    const docking = () => {
+      docked = dockQuery.matches;
+      dataOpen = docked && store.get(DATA, true);
     };
     const closeMenu = (e: MouseEvent) => {
       const inside = (wrap: string) => !!(e.target as Element).closest?.(wrap);
@@ -311,6 +334,7 @@
     window.addEventListener('dragleave', dragLeave, true);
     window.addEventListener('drop', dropFiles, true);
     narrowQuery.addEventListener('change', narrowed);
+    dockQuery.addEventListener('change', docking);
     // notebooks made or deleted outside the page (another editor, git pull) show when you come back to it, and every
     // half minute while it is in view
     const relist = (unattended = false) => {
@@ -345,6 +369,7 @@
       window.removeEventListener('dragleave', dragLeave, true);
       window.removeEventListener('drop', dropFiles, true);
       narrowQuery.removeEventListener('change', narrowed);
+      dockQuery.removeEventListener('change', docking);
     };
   });
 
@@ -553,6 +578,7 @@
 
   function afterChoice() {
     if (narrow) sidebarOpen = false;
+    if (!docked) dataOpen = false;
   }
 
   /** Opens notebook `target`; false when it couldn't be read (a toast says why). */
@@ -1163,6 +1189,10 @@
   function showSide(tab: 'inputs' | 'tables') {
     sideTab = tab;
     store.set(SIDE_TAB, tab);
+    if (layout === 'right') {
+      if (!dataOpen) toggleData();
+      return;
+    }
     pickPane('data');
     sidebarOpen = true;
   }
@@ -1220,8 +1250,10 @@
     untrack(() => {
       if (loaded && !narrow && cells.some(inPanelOnly)) {
         sideTab = 'inputs';
-        pane = 'data';
-        sidebarOpen = true;
+        if (layout === 'sidebar') {
+          pane = 'data';
+          sidebarOpen = true;
+        } else if (docked) dataOpen = true;
       }
     });
   });
@@ -1343,6 +1375,7 @@
         : []),
       { id: 'sidebar', label: sidebarOpen ? 'Hide the sidebar' : 'Show the sidebar', group: 'View', run: toggleSidebar },
       { id: 'tables', label: dataShown ? 'Hide the tables' : 'Show the tables', group: 'View', run: toggleData },
+      ...layouts.map((l) => ({ id: `layout-${l}`, label: `Layout: ${layoutName[l]}`, group: 'View', run: () => pickLayout(l) })),
       ...themes.map((t) => ({ id: `theme-${t}`, label: `Theme: ${themeName[t]}`, group: 'View', run: () => pickTheme(t) })),
       ...palettes.map((c) => ({ id: `palette-${c}`, label: `Colour: ${paletteName[c]}`, group: 'View', run: () => pickPalette(c) })),
       { id: 'keys', label: 'Keyboard shortcuts', group: 'View', keys: '?', run: () => (dialog = { kind: 'keys' }) },
@@ -1467,10 +1500,18 @@
   function toggleSidebar() {
     sidebarOpen = !sidebarOpen;
     if (!narrow) store.set('pintaildb-notebook-sidebar', sidebarOpen);
+    // one drawer at a time
+    if (sidebarOpen && narrow && !docked) dataOpen = false;
   }
 
-  const dataShown = $derived(sidebarOpen && pane === 'data');
+  const dataShown = $derived(layout === 'right' ? dataOpen : sidebarOpen && pane === 'data');
   function toggleData() {
+    if (layout === 'right') {
+      dataOpen = !dataOpen;
+      if (docked) store.set(DATA, dataOpen);
+      if (dataOpen && narrow) sidebarOpen = false;
+      return;
+    }
     if (dataShown) return pickPane('files');
     pickPane('data');
     sidebarOpen = true;
@@ -1558,10 +1599,84 @@
   ];
 </script>
 
+{#snippet notebooksSide(part: 'all' | 'files' | 'connections')}
+  {#if conn.kind === 'ready'}
+      <Sidebar
+        {part}
+        dir={conn.info.notebook_dir}
+        {notebooks}
+        current={path}
+        untitled={path === null || scratchKept}
+        onuntitled={goUntitled}
+        onopen={(p) => (afterChoice(), open(p))}
+        onnew={() => (afterChoice(), nameDialog('new'))}
+        onrefresh={refreshList}
+        ontrash={() => (afterChoice(), (dialog = { kind: 'trash' }))}
+        {outline}
+        {inView}
+        onjump={jumpTo}
+        connections={usedConnections}
+        canUse={path !== null}
+        withConnections={!conn.info.shared}
+        onconnections={(names) => {
+          usedConnections = names;
+          changed();
+        }}
+      />
+  {/if}
+{/snippet}
+
+{#snippet dataTabs()}
+          <div class="side-tabs">
+            <div class="tablist" role="tablist" aria-label="Data">
+            <button type="button" role="tab" id="side-tab-inputs" aria-selected={sideTab === 'inputs'} aria-controls="side-inputs" onclick={() => showSide('inputs')}
+              >Inputs{#if panelInputs.length}<span class="count">{panelInputs.length}</span>{/if}</button>
+            <button type="button" role="tab" id="side-tab-tables" aria-selected={sideTab === 'tables'} aria-controls="side-tables-panel" onclick={() => showSide('tables')}>Tables</button>
+            </div>
+            {#if layout === 'right'}
+              <button class="side-close" type="button" onclick={toggleData} aria-label="Hide the panel" title="Hide the panel">✕</button>
+            {/if}
+          </div>
+          {#if sideTab === 'inputs'}
+            <div id="side-inputs" role="tabpanel" aria-labelledby="side-tab-inputs">
+              <InputsPanel
+                bind:this={inputsPanel}
+                inputs={panelInputs}
+                {runOnChange}
+                onrunonchange={(run) => {
+                  runOnChange = run;
+                  store.set(RUN_ON_CHANGE, run);
+                }}
+                nameTaken={(n, except) => cells.some((c) => c.id !== except && c.name?.toLowerCase() === n.toLowerCase())}
+                oncommit={inputChanged}
+                onspec={(id, spec) => {
+                  const cell = cells.find((c) => c.id === id);
+                  if (cell) {
+                    cell.input = spec;
+                    changed();
+                  }
+                }}
+                oncreate={createInput}
+                onedit={editInput}
+                ondelete={(id) => {
+                  hoveredInput = null;
+                  removeCell(id);
+                }}
+                onplace={placeInput}
+                ongoto={gotoCell}
+                onhover={(id) => (hoveredInput = id)} />
+            </div>
+          {:else}
+            <div id="side-tables-panel" role="tabpanel" aria-labelledby="side-tab-tables">
+              <SchemaTree oninsert={insertName} onquery={queryTable} />
+            </div>
+          {/if}
+{/snippet}
+
 <div
   class="app"
   class:narrow
-  style:grid-template-columns="{sidebarOpen && !narrow && conn.kind === 'ready' ? '264px ' : ''}minmax(0, 1fr)">
+  style:grid-template-columns="{sidebarOpen && !narrow && conn.kind === 'ready' ? '264px ' : ''}minmax(0, 1fr){layout === 'right' && dataOpen && docked && conn.kind === 'ready' ? ' 300px' : ''}">
   <a class="skip" href="#cells" onclick={skipToCells}>Skip to the cells</a>
   <header class="bar">
     <button class="icon" type="button" onclick={toggleSidebar} aria-label="Show or hide the sidebar" aria-expanded={sidebarOpen}>☰</button>
@@ -1671,6 +1786,10 @@
     {:else if saveState === 'error'}
       <button class="btn" type="button" onclick={() => save()} disabled={!loaded} title="Ctrl/⌘+S">Save</button>
     {/if}
+    {#if layout === 'right'}
+    <button class="icon tables-toggle" class:on={dataOpen} type="button" onclick={toggleData} aria-label="Show or hide the inputs and tables" aria-expanded={dataOpen} title="Inputs, tables and columns"
+      ><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M1.75 6.25h12.5M1.75 9.75h12.5M6 6.25v7" fill="none" stroke="currentColor" stroke-width="1.2" /></svg></button>
+    {/if}
     <div class="menu-wrap notebook">
       <button
         class="icon"
@@ -1706,6 +1825,12 @@
             </button>
           {/each}
           <hr />
+          {#each layouts as l (l)}
+            <button type="button" role="menuitemradio" aria-checked={layout === l} onclick={() => pickLayout(l)}>
+              <span class="tick" aria-hidden="true">{layout === l ? '✓' : ''}</span>Layout: {layoutName[l]}
+            </button>
+          {/each}
+          <hr />
           <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (paletteOpen = true))}>Commands… <span class="key">Ctrl/⌘+K</span></button>
           <button type="button" role="menuitem" onclick={openFind}>Find and replace… <span class="key">Ctrl/⌘+Shift+F</span></button>
           <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'keys' }))}>Keyboard shortcuts</button>
@@ -1724,100 +1849,18 @@
       <div class="drawer-scrim" role="presentation" onclick={() => (sidebarOpen = false)}></div>
     {/if}
     <div class="left">
-      <div class="switch" role="group" aria-label="Sidebar">
-        <button type="button" aria-pressed={pane === 'files'} onclick={() => pickPane('files')}>Files</button>
-        <button type="button" aria-pressed={pane === 'data'} onclick={() => pickPane('data')}>Data{#if panelInputs.length}<span class="count">{panelInputs.length}</span>{/if}</button>
-      </div>
-      {#if pane === 'files'}
-      <Sidebar
-        part="files"
-        dir={conn.info.notebook_dir}
-        {notebooks}
-        current={path}
-        untitled={path === null || scratchKept}
-        onuntitled={goUntitled}
-        onopen={(p) => (afterChoice(), open(p))}
-        onnew={() => (afterChoice(), nameDialog('new'))}
-        onrefresh={refreshList}
-        ontrash={() => (afterChoice(), (dialog = { kind: 'trash' }))}
-        {outline}
-        {inView}
-        onjump={jumpTo}
-        connections={usedConnections}
-        canUse={path !== null}
-        withConnections={!conn.info.shared}
-        onconnections={(names) => {
-          usedConnections = names;
-          changed();
-        }}
-      />
+      {#if layout === 'right'}
+        {@render notebooksSide('all')}
       {:else}
-        <aside class="data" aria-label="Inputs and tables">
-          <div class="side-tabs">
-            <div class="tablist" role="tablist" aria-label="Data">
-            <button type="button" role="tab" id="side-tab-inputs" aria-selected={sideTab === 'inputs'} aria-controls="side-inputs" onclick={() => showSide('inputs')}
-              >Inputs{#if panelInputs.length}<span class="count">{panelInputs.length}</span>{/if}</button>
-            <button type="button" role="tab" id="side-tab-tables" aria-selected={sideTab === 'tables'} aria-controls="side-tables-panel" onclick={() => showSide('tables')}>Tables</button>
-            </div>
-          </div>
-          {#if sideTab === 'inputs'}
-            <div id="side-inputs" role="tabpanel" aria-labelledby="side-tab-inputs">
-              <InputsPanel
-                bind:this={inputsPanel}
-                inputs={panelInputs}
-                {runOnChange}
-                onrunonchange={(run) => {
-                  runOnChange = run;
-                  store.set(RUN_ON_CHANGE, run);
-                }}
-                nameTaken={(n, except) => cells.some((c) => c.id !== except && c.name?.toLowerCase() === n.toLowerCase())}
-                oncommit={inputChanged}
-                onspec={(id, spec) => {
-                  const cell = cells.find((c) => c.id === id);
-                  if (cell) {
-                    cell.input = spec;
-                    changed();
-                  }
-                }}
-                oncreate={createInput}
-                onedit={editInput}
-                ondelete={(id) => {
-                  hoveredInput = null;
-                  removeCell(id);
-                }}
-                onplace={placeInput}
-                ongoto={gotoCell}
-                onhover={(id) => (hoveredInput = id)} />
-            </div>
-          {:else}
-            <div id="side-tables-panel" role="tabpanel" aria-labelledby="side-tab-tables">
-              <SchemaTree oninsert={insertName} onquery={queryTable} />
-            </div>
-          {/if}
-        </aside>
-        {#if !conn.info.shared}
-        <Sidebar
-          part="connections"
-          dir={conn.info.notebook_dir}
-          {notebooks}
-          current={path}
-          untitled={path === null || scratchKept}
-          onuntitled={goUntitled}
-          onopen={(p) => (afterChoice(), open(p))}
-          onnew={() => (afterChoice(), nameDialog('new'))}
-          onrefresh={refreshList}
-          ontrash={() => (afterChoice(), (dialog = { kind: 'trash' }))}
-          {outline}
-          {inView}
-          onjump={jumpTo}
-          connections={usedConnections}
-          canUse={path !== null}
-          withConnections={!conn.info.shared}
-          onconnections={(names) => {
-            usedConnections = names;
-            changed();
-          }}
-        />
+        <div class="switch" role="group" aria-label="Sidebar">
+          <button type="button" aria-pressed={pane === 'files'} onclick={() => pickPane('files')}>Files</button>
+          <button type="button" aria-pressed={pane === 'data'} onclick={() => pickPane('data')}>Data{#if panelInputs.length}<span class="count">{panelInputs.length}</span>{/if}</button>
+        </div>
+        {#if pane === 'files'}
+          {@render notebooksSide('files')}
+        {:else}
+          <aside class="data" aria-label="Inputs and tables">{@render dataTabs()}</aside>
+          {#if !conn.info.shared}{@render notebooksSide('connections')}{/if}
         {/if}
       {/if}
     </div>
@@ -2048,6 +2091,13 @@
     {/if}
   </main>
 
+  {#if layout === 'right' && dataOpen && conn.kind === 'ready'}
+    {#if !docked}
+      <div class="drawer-scrim" role="presentation" onclick={() => (dataOpen = false)}></div>
+    {/if}
+    <aside class="data panel" class:drawer={!docked} aria-label="Inputs and tables">{@render dataTabs()}</aside>
+  {/if}
+
   <footer class="status">
       {#if conn.kind === 'ready'}
         <span
@@ -2254,6 +2304,14 @@
   .switch button:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   .switch .count { font-size: 11.5px; color: var(--mute); }
   .data { padding: 4px 12px 8px; min-width: 0; }
+  /* the data on the right: the third column, or a drawer from the right */
+  .data.panel { border-left: 1px solid var(--line); background: var(--panel); padding: 0 12px 14px; overflow-y: auto; font-size: 14px; }
+  .data.panel .side-tabs { position: sticky; top: 0; z-index: 5; align-items: center; padding-top: 6px; background: var(--panel); }
+  .data.drawer { position: fixed; top: 51px; bottom: 0; right: 0; width: min(340px, 90vw); z-index: 10; box-shadow: -8px 0 24px rgb(0 0 0 / 0.12); }
+  .side-close { margin-left: auto; border: 1px solid transparent; background: none; color: var(--mute); border-radius: 6px; padding: 2px 7px; cursor: pointer; }
+  .side-close:hover { border-color: var(--line); color: var(--ink); }
+  .side-close:focus-visible { outline: 2px solid var(--acc); outline-offset: -2px; }
+  .tables-toggle.on { color: var(--acc); }
   .side-tabs { display: flex; gap: 2px; margin: 0 -12px 12px; padding: 0 8px; border-bottom: 1px solid var(--line); }
   .side-tabs [role='tab'] { font: 600 13px Inter, system-ui, sans-serif; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--mute); padding: 8px 10px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
   .side-tabs [role='tab'][aria-selected='true'] { color: var(--ink); border-bottom-color: var(--acc); }

@@ -1,6 +1,6 @@
 <script lang="ts">
   // The notebooks in the folder and the outline of the open one. Each section folds by its heading; the page keeps
-  // which are folded. (The tables are in their own panel, on the right.)
+  // which are folded. (The tables are in a panel of their own, on the right, or in the sidebar's Data pane.)
   import { onMount } from 'svelte';
   import type { Listed } from './api.svelte';
   import { store } from './notebook';
@@ -9,8 +9,8 @@
   import type { OutlineItem } from './notebook';
 
   interface Props {
-    /** the notebooks and outline, or the connections (the sidebar's Data pane) */
-    part: 'files' | 'connections';
+    /** all of it; or the notebooks and outline, or the connections (the two panes, with the data in the sidebar) */
+    part: 'all' | 'files' | 'connections';
     dir: string;
     notebooks: Listed[];
     current: string | null;
@@ -75,7 +75,7 @@
 {/snippet}
 
 <aside class="side">
-  {#if part === 'files'}
+  {#if part !== 'connections'}
   <section>
     <div class="head">
       <h2>
@@ -146,7 +146,9 @@
     {/if}
   </section>
 
-  {:else if withConnections}
+  {/if}
+
+  {#if part !== 'files' && withConnections}
   <section>
     <div class="head">
       <h2>

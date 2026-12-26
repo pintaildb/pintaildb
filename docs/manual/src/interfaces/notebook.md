@@ -322,7 +322,7 @@ in arithmetic or a `LIMIT`, a date before `::DATE` or an interval, text otherwis
 
 #### The Inputs panel
 
-**Inputs**, the first tab of the sidebar's **Data** pane, lists every input of the notebook as a card: its label, its
+**Inputs**, the first tab of the panel on the right, lists every input of the notebook as a card: its label, its
 `$name`, its kind, its value to set, a help line, and how many cells it runs when it changes. A card under the pointer
 outlines the cells that read it. **Run the cells that read a changed input**, at the bottom, can be turned off to
 set several inputs before running (Run all then runs with them); the browser remembers it.
@@ -504,7 +504,7 @@ to read a file where it is, write its path in a cell.
 ### Connections
 
 Files in cloud storage and behind web servers are read by their URL, as `SELECT * FROM 's3://sales/2026/*.parquet'`,
-`FROM 'az://lake/orders.csv'` or `FROM iceberg_scan('s3://lake/orders')`. The **Connections** section of the sidebar's **Data** pane
+`FROM 'az://lake/orders.csv'` or `FROM iceberg_scan('s3://lake/orders')`. The **Connections** section of the panel on the right
 keeps the credentials they need:
 
 | Kind | URLs | Credentials |
@@ -533,10 +533,12 @@ credentials: use the Connections section for anything you will share or commit.
 
 ## Tables and completion
 
-**Tables**, the second tab of the sidebar's **Data** pane (the first is [Inputs](#the-inputs-panel)), lists the tables
-and views with their columns. **Data** at the top of the sidebar (or **Show the tables** in Commands) shows it, and
-**Files** shows the notebooks again; the browser remembers which, and which tab. In a window narrower than 760 pixels
-the sidebar is a drawer over the cells, opened with **☰**; Escape or a click beside it closes it. Type in **Find a table or
+**Tables**, the second tab of the panel on the right (the first is [Inputs](#the-inputs-panel)), lists the tables
+and views with their columns. The button beside **⋯** (or **Show the tables** in Commands) shows the panel and **✕** hides
+it; the browser remembers that, and which tab. In a window narrower than 1100 pixels the panel is a drawer over the
+cells, closed with Escape or a click beside it. To have the inputs, tables and connections in the sidebar, choose
+**Layout: Data in the sidebar** in the **⋯** menu: **Data** at the top of the sidebar then shows them, and **Files** the
+notebooks. Type in **Find a table or
 column** to filter by name.
 
 - A table shows its row count as the catalog keeps it (`1.2K rows`; hover for the exact count) and, opened, its

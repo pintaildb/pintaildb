@@ -1,7 +1,7 @@
 // The notebook from the browser: run, scroll, stop, save, explore, chart, export.
 import { expect, test, type Locator } from '@playwright/test';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { cell, meta, open, runIn, write, showData } from './helpers';
+import { cell, dataInSidebar, meta, open, runIn, write } from './helpers';
 
 /** A notebook file as saved, each cell's source (a list of its lines in the file) as one string. */
 function readNotebook(path: string) {
@@ -142,7 +142,6 @@ test('find a column, chart it, see the plan, export it', async ({ page }) => {
     "CREATE OR REPLACE TABLE sales AS SELECT DATE '2024-01-01' + INTERVAL (range % 90) DAY AS sold_on, ['north', 'south'][range % 2 + 1] AS region, (range % 17) * 1.5 AS amount FROM range(2000)",
   );
   // the schema tree has the new table; the filter finds its column
-  await showData(page);
   await page.getByLabel('Find a table or column').fill('amount');
   const tree = page.getByRole('list', { name: 'Tables and columns' });
   await expect(tree.getByRole('button', { name: /^amount/ })).toBeVisible();
@@ -606,7 +605,7 @@ test('the notebook list shows a notebook made outside the page', async ({ page }
   }
 });
 
-test('the sidebar: names without .pnb, tables by name per schema; the Data pane stays picked', async ({ page }) => {
+test('the sidebar: names without .pnb, tables by name per schema; the tables panel hides and stays hidden', async ({ page }) => {
   const nested = `${process.env.NOTEBOOK_DIR}/e2e-look/2026`;
   mkdirSync(nested, { recursive: true });
   writeFileSync(`${nested}/a-long-notebook-name.pnb`, JSON.stringify({ format: 'pintaildb-notebook/1', cells: [] }));
@@ -628,20 +627,24 @@ test('the sidebar: names without .pnb, tables by name per schema; the Data pane 
       first,
       'CREATE SCHEMA IF NOT EXISTS side_staging; CREATE OR REPLACE TABLE side_staging.side_raw (a INT); CREATE OR REPLACE TABLE side_cherry (a INT); CREATE OR REPLACE TABLE "Side_Banana" (a INT); CREATE OR REPLACE TABLE side_apple (a INT)',
     );
-    await showData(page);
     await page.getByLabel('Find a table or column').fill('side_');
     const tree = page.getByRole('list', { name: 'Tables and columns' });
     // by name, case aside (by code point Side_Banana would come first); the other schema under a heading of its own
     await expect(tree.locator(':scope > li')).toHaveText([/^main$/, /side_apple/, /Side_Banana/, /side_cherry/, /^side_staging$/, /side_raw/]);
 
-    // the tables are in the sidebar's Data pane, in place of the notebooks; it stays picked after a reload
-    await expect(item).toHaveCount(0);
+    // the tables are in a panel of their own, on the right; ✕ hides it, and it stays hidden after a reload
+    await expect(side.getByLabel('Find a table or column')).toHaveCount(0);
+    const panel = page.locator('aside.data');
+    expect((await panel.boundingBox())!.x).toBeGreaterThan((await page.locator('main.cells').boundingBox())!.x);
+    await panel.getByRole('button', { name: 'Hide the panel' }).click();
+    await expect(tree).toHaveCount(0);
+    const toggle = page.getByRole('button', { name: 'Show or hide the inputs and tables' });
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
     await page.reload();
     await expect(page.locator('section.cell').first()).toBeVisible();
-    await expect(tree).toBeVisible();
-    await page.locator('.switch').getByRole('button', { name: 'Files' }).click();
-    await expect(tree).toHaveCount(0);
-    await expect(item).toBeVisible();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await toggle.click();
+    await expect(page.getByRole('list', { name: 'Tables and columns' })).toBeVisible();
     await runIn(cell(page, 0), 'DROP SCHEMA side_staging CASCADE; DROP TABLE side_apple; DROP TABLE "Side_Banana"; DROP TABLE side_cherry');
   } finally {
     rmSync(`${process.env.NOTEBOOK_DIR}/e2e-look`, { recursive: true, force: true });
@@ -652,12 +655,10 @@ test('Query runs its cell, the title renames, and a file changed on disk offers 
   await open(page);
   const side = page.locator('.side');
   await runIn(cell(page, 0), 'CREATE OR REPLACE TABLE beh_t AS SELECT range AS n FROM range(3)');
-  await showData(page);
   await page.getByLabel('Find a table or column').fill('beh_t');
   await page.getByRole('button', { name: 'Add a cell that selects from beh_t' }).click();
   // Query adds the cell and runs it
   await expect(meta(cell(page, 1))).toContainText('3 rows');
-  await page.locator('.switch').getByRole('button', { name: 'Files' }).click();
 
   // a click on the title renames in place: the name is selected, Escape leaves it, Enter saves Untitled
   await page.getByRole('button', { name: 'Untitled', exact: true }).click();
@@ -1097,7 +1098,6 @@ test('the eye beside a table shows its row count and first rows', async ({ page 
   await open(page);
   const first = cell(page, 0);
   await runIn(first, "CREATE OR REPLACE TABLE peek_me AS SELECT range AS id, CASE WHEN range = 0 THEN NULL ELSE 'v' || range END AS label FROM range(25)");
-  await showData(page);
   await page.getByLabel('Find a table or column').fill('peek_me');
   const tree = page.getByRole('list', { name: 'Tables and columns' });
   await tree.getByRole('button', { name: 'First rows of peek_me' }).click();
@@ -1394,7 +1394,6 @@ test('the tables panel shows keys, NOT NULL, defaults, comments and row counts, 
       "COMMENT ON TABLE dp_people IS 'who signed up'; COMMENT ON COLUMN dp_people.tier IS 'billing plan'; " +
       "INSERT INTO dp_people SELECT range, 'u' || range, 'n' || range, CASE WHEN range % 4 = 0 THEN NULL WHEN range % 2 = 0 THEN 'pro' ELSE 'free' END FROM range(1200)",
   );
-  await showData(page);
   const panel = page.locator('aside.data');
   await panel.getByLabel('Find a table or column').fill('dp_people');
   const row = panel.locator('.row', { hasText: 'dp_people' });
@@ -1422,12 +1421,12 @@ test('the tables panel shows keys, NOT NULL, defaults, comments and row counts, 
   await columns.getByRole('button', { name: /^email/ }).click();
   await expect(cell(page, 0).locator('.cm-content')).toHaveText('SELECT email');
 
-  // in a narrow window the sidebar, on the Data pane still, is a drawer from the left, which Escape closes
-  await page.setViewportSize({ width: 700, height: 800 });
+  // in a narrower window the panel is a drawer from the right, which Escape closes
+  await page.setViewportSize({ width: 900, height: 800 });
   await expect(panel).toHaveCount(0);
-  await page.getByRole('button', { name: 'Show or hide the sidebar' }).click();
+  await page.getByRole('button', { name: 'Show or hide the inputs and tables' }).click();
   await expect(panel).toBeVisible();
-  expect((await panel.boundingBox())!.x).toBeCloseTo(0, 0);
+  expect((await panel.boundingBox())!.x + (await panel.boundingBox())!.width).toBeCloseTo(900, 0);
   await page.keyboard.press('Escape');
   await expect(panel).toHaveCount(0);
   await runIn(cell(page, 0), 'DROP TABLE dp_people');
@@ -1446,6 +1445,7 @@ test('the tabs, the filter, Columns, Copy and Export share one bar over the tabl
     );
   // in a wide cell, all in one row
   await page.getByRole('button', { name: 'Show or hide the sidebar' }).click();
+  await page.getByRole('button', { name: 'Show or hide the inputs and tables' }).click();
   await expect(page.locator('.side')).toHaveCount(0);
   await expect(page.locator('aside.data')).toHaveCount(0);
   await expect(first.getByRole('tab', { name: 'Table' })).toBeInViewport();
@@ -1729,7 +1729,6 @@ test('a named cell runs with the cells that read it, each after the cells it rea
 test('a table drops from the tables panel once asked again, and a failed drop says why', async ({ page }) => {
   await open(page);
   await runIn(cell(page, 0), 'CREATE OR REPLACE TABLE drop_me AS SELECT * FROM range(3) r(i); CREATE TABLE drop_kept (k INTEGER PRIMARY KEY); CREATE TABLE drop_child (k INTEGER REFERENCES drop_kept (k)); CREATE OR REPLACE VIEW drop_view AS SELECT 1 AS v');
-  await showData(page);
   const tree = page.getByRole('list', { name: 'Tables and columns' });
   await expect(tree.getByRole('button', { name: 'Drop drop_me' })).toHaveCount(1);
   // Cancel and Escape keep it
@@ -1858,7 +1857,6 @@ test('a connection is set up from the sidebar, its secret kept out of the notebo
   await page.locator('#notebook-name').press('Enter');
   await expect(page.locator('.title')).toHaveText('e2e-connections.pnb');
 
-  await showData(page);
   await page.getByRole('button', { name: 'Add a connection' }).click();
   const form = page.getByRole('dialog', { name: 'Add a connection' });
   await expect(form).toBeVisible();
@@ -1988,4 +1986,20 @@ test('cells and tables copy where the browser offers no clipboard', async ({ pag
   await editor.press('ControlOrMeta+a');
   await editor.press('ControlOrMeta+v');
   await expect(editor).toHaveText('two');
+});
+
+test('the data moves into the sidebar and back, and the choice stays', async ({ page }) => {
+  await open(page);
+  const panel = page.locator('aside.data');
+  await dataInSidebar(page);
+  await expect(page.locator('.left aside.data')).toBeVisible();
+  await expect(panel).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Show or hide the inputs and tables' })).toHaveCount(0);
+  await page.reload();
+  await expect(page.locator('.left aside.data')).toBeVisible();
+  await page.getByRole('button', { name: 'Notebook menu' }).click();
+  await page.getByRole('menuitemradio', { name: 'Layout: Data on the right' }).click();
+  await expect(page.locator('.switch')).toHaveCount(0);
+  await expect(panel).toBeVisible();
+  expect((await panel.boundingBox())!.x).toBeGreaterThan((await page.locator('main.cells').boundingBox())!.x);
 });
