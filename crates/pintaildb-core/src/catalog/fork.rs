@@ -347,7 +347,8 @@ impl TableCatalogEntry {
         let ids = self.row_ids(self.row_count());
         *table.row_ids.lock() = Arc::new(match &origin {
             Some(_) => ids.for_transaction(),
-            None => ids.committed(ids.next_committed()),
+            // the log takes rows for new by their ids being after those it has, also where the last of these are gone
+            None => ids.committed(ids.next_committed().max(self.log.lock().logged.next())),
         });
         if origin.is_none() {
             // what has the rows gets the ids too, from which later changes take them
