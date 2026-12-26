@@ -88,6 +88,7 @@
 - **Decision trees and random forests in SQL:** `decision_tree(label, [a, b])` and `random_forest(label, [a, b])` learn to tell classes
   apart, and with `_regression` in the name to predict a number. `random_forest_predict(model, [a, b])` gives the answer, and
   `random_forest_proba` the probability of each class
+  ([#195](https://github.com/pintaildb/pintaildb/pull/195)).
 - **Principal components in SQL:** `pca([a, b, c], 2)` finds the two directions in which the rows vary most, and
   `pca_transform(model, [a, b, c])` gives a row's place along them, to turn many inputs into a few
   ([#170](https://github.com/pintaildb/pintaildb/pull/170)).
