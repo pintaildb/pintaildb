@@ -123,6 +123,29 @@ impl HeldRows {
         self.len() * std::mem::size_of::<StringT>()
     }
 
+    /// The rows of the groups that went to each of `parts` parts, in the order they came: `places` has the part of each
+    /// group, and its number there.
+    pub fn split(self, places: &[(usize, usize)], parts: usize) -> Vec<Self> {
+        let grouped = self.grouped;
+        let mut split: Vec<Self> = (0..parts).map(|_| Self::new(grouped)).collect();
+        let chunks: Vec<DataChunk> = self.rows.map_or(Vec::new(), |rows| rows.chunks().cloned().collect());
+        // (each chunk is gone once its rows are in their parts)
+        for chunk in chunks {
+            let last = chunk.column_count() - 1;
+            let mut rows: Vec<Vec<(usize, usize)>> = vec![Vec::new(); parts];
+            for (row, &group) in chunk.column(last).data::<i64>()[..chunk.len()].iter().enumerate() {
+                let (part, id) = places[group as usize];
+                rows[part].push((row, id));
+            }
+            let keys = chunk.column(0).to_unified(chunk.len());
+            let input = (last > 1).then(|| chunk.column(1));
+            for (part, rows) in split.iter_mut().zip(&rows) {
+                part.append(rows, |row| keys.str_at(row), input);
+            }
+        }
+        split
+    }
+
     /// The rows by the numbers [`ChunkRows::id`] gives them.
     pub fn into_rows(self) -> Option<ChunkRows> {
         let rows = self.rows?;
