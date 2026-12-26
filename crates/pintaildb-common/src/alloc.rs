@@ -116,6 +116,20 @@ pub fn list_bytes<T>(list: &Vec<T>) -> usize {
     }
 }
 
+/// Gives the memory that was freed but that malloc keeps back to the system, on Linux with glibc; elsewhere it does
+/// nothing. glibc returns only the free end of each heap by itself, so what a query frees between blocks that live on
+/// stays with the process. This looks through the heaps of all threads, which can wait for it meanwhile: 45 to 130 ms
+/// where it gave back 1.1 to 3.6 GB. So it is for a point where much was freed and more is about to be taken, not for
+/// work that repeats.
+pub fn give_back_freed() {
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+    // SAFETY: `malloc_trim` of the glibc this process links takes no pointers and may be called from any thread at any
+    // time: it locks each heap it looks at, and gives back only pages that lie wholly in free blocks.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// The bytes from which a block is a mapping of its own: below this, mappings would cost more in system calls than
 /// they give back (a scan allocates buffers of 256 KiB per column as it goes).
 pub const MAPPED_FROM: usize = 512 * 1024;
@@ -580,6 +594,34 @@ mod tests {
         assert!(list[..1000].iter().copied().eq(0..1000));
         assert_eq!(list[big * 5 - 1], 7);
         assert_eq!(list[big * 9 - 1], 9);
+    }
+
+    /// Freed blocks between blocks that live on: glibc keeps their pages until it is asked, and the others stay as they
+    /// were.
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+    fn freed_memory_goes_back_to_the_system() {
+        let own_memory = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find_map(|line| line.strip_prefix("RssAnon:")).unwrap();
+            line.split_whitespace().next().unwrap().parse::<usize>().unwrap() * 1024
+        };
+        // 256 MiB in blocks below any size that glibc maps on its own, of which every 16th stays
+        let mut blocks: Vec<Vec<u8>> = (0..4096).map(|i| vec![(i % 251) as u8 + 1; 64 << 10]).collect();
+        let mut place = 0;
+        blocks.retain(|_| {
+            place += 1;
+            place % 16 == 0
+        });
+        let before = own_memory();
+        give_back_freed();
+        let after = own_memory();
+        // other tests run meanwhile, so half of what was freed is enough
+        assert!(after + (120 << 20) < before, "{before} bytes before, {after} after");
+        for (i, block) in blocks.iter().enumerate() {
+            let byte = ((i * 16 + 15) % 251) as u8 + 1;
+            assert!(block.iter().all(|&b| b == byte), "block {i}");
+        }
     }
 
     /// Whether every byte of `block` is `byte`. Miri takes minutes to look at megabytes one byte at a time, so there

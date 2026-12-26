@@ -362,6 +362,10 @@
   fast on one thread, and 60 times or more on eight. For every row, each thread asked for the subquery's result, one thread
   after another, so that more threads could make them slower
   ([#172](https://github.com/pintaildb/pintaildb/pull/172)).
+- Large joins that write to disk under a `memory_limit` take less memory on Linux: what building the join's tables freed goes back
+  to the system before the join goes on. A join of 60 million rows by numbers at 3 GB peaks at 3.2 GB instead of 4.4, one that
+  carries texts at 4.3 instead of 4.7 GB. Joins with texts can still go well past the limit
+  ([#180](https://github.com/pintaildb/pintaildb/pull/180)).
 - GROUP BY on workers with about as many groups as rows no longer groups the rows twice: each worker finds out from its first
   rows whether grouping them before it sends them is worth it. 60 million rows of as many groups on two workers take 3.9
   instead of 5.0 s and 30% less memory ([#171](https://github.com/pintaildb/pintaildb/pull/171)).
