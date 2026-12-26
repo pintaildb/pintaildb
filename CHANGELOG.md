@@ -92,6 +92,7 @@
 - **Gradient boosting in SQL:** `gradient_boosting(label, [a, b])` and `gradient_boosting_regression(y, [a, b])` grow trees that each
   correct those before, often the best model for rows of a table. `gradient_boosting_predict(model, [a, b])` gives the answer, and
   `gradient_boosting_proba` the probability of each class
+  ([#206](https://github.com/pintaildb/pintaildb/pull/206)).
 - **Principal components in SQL:** `pca([a, b, c], 2)` finds the two directions in which the rows vary most, and
   `pca_transform(model, [a, b, c])` gives a row's place along them, to turn many inputs into a few
   ([#170](https://github.com/pintaildb/pintaildb/pull/170)).
