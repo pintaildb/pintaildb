@@ -120,3 +120,77 @@ fn the_time_limit_ends_such_a_query_while_the_subquery_runs() {
     });
     assert!(error.to_lowercase().contains("time"), "{error}");
 }
+
+/// Every comparison with ANY and ALL of a subquery that runs once gives what comparing with each of its rows gives, for
+/// values that are NULL, equal, or beside all of the subquery's, and for no row, one, two that are equal, and NULLs.
+#[test]
+fn any_and_all_give_what_each_comparison_gives() {
+    let mut connection = connect(4);
+    let sets: &[(&str, &[&str])] = &[
+        (
+            "INTEGER",
+            &[
+                "(3)",
+                "(3), (3)",
+                "(2), (4)",
+                "(2), (NULL), (4)",
+                "(NULL)",
+                "(3), (NULL)",
+            ],
+        ),
+        (
+            "DOUBLE",
+            &["(3)", "('2.5'), ('nan')", "('-inf'), (NULL)", "('-0.0')", "('nan')"],
+        ),
+        ("VARCHAR", &["('3')", "('2'), ('30')", "(''), (NULL)", "('ä'), ('3')"]),
+        ("DATE", &["('2026-01-03')", "('2026-01-01'), ('infinity'), (NULL)"]),
+        ("DECIMAL(9, 2)", &["(3)", "(2.99), (3.01)", "(NULL), (3)"]),
+    ];
+    for (ty, sets) in sets {
+        let probes = match *ty {
+            "DATE" => "('2026-01-01'), ('2026-01-03'), ('2026-02-01'), ('infinity'), (NULL)",
+            "VARCHAR" => "('2'), ('3'), ('30'), (''), ('ä'), ('z'), (NULL)",
+            "DOUBLE" => "('2.5'), ('3'), ('4'), ('nan'), ('inf'), ('-inf'), ('0.0'), (NULL)",
+            _ => "(1), (2), (3), (4), (5), (NULL)",
+        };
+        connection
+            .query(&format!(
+                "CREATE OR REPLACE TABLE x AS SELECT v::{ty} AS v FROM (VALUES {probes}) p(v), range(1000)"
+            ))
+            .unwrap();
+        for set in *sets {
+            connection
+                .query(&format!(
+                    "CREATE OR REPLACE TABLE s AS SELECT v::{ty} AS v FROM (VALUES {set}) s(v)"
+                ))
+                .unwrap();
+            for op in ["=", "<>", "<", "<=", ">", ">="] {
+                for (word, decides) in [("ANY", "true"), ("ALL", "false")] {
+                    // the comparison inside a CASE stays an expression
+                    let sql = format!(
+                        "SELECT count(*) FROM (SELECT v, CASE WHEN true THEN v {op} {word} (SELECT v FROM s) END AS a, \
+                           (SELECT CASE WHEN count(*) FILTER (WHERE (x.v {op} s.v) = {decides}) > 0 THEN {decides} \
+                                   WHEN count(*) FILTER (WHERE (x.v {op} s.v) IS NULL) > 0 THEN NULL \
+                                   ELSE NOT {decides} END FROM s) AS b FROM x) WHERE a IS DISTINCT FROM b"
+                    );
+                    assert_eq!(value(&mut connection, &sql), "0", "{ty}: {op} {word} of {set}");
+                }
+            }
+        }
+        let empty = "SELECT count(*) FROM x WHERE (v < ANY (SELECT v FROM s WHERE false)) IS NOT false \
+                     OR (v <> ALL (SELECT v FROM s WHERE false)) IS NOT true";
+        assert_eq!(value(&mut connection, empty), "0", "{ty}: nothing");
+    }
+    // rows compare column by column
+    let rows = "SELECT string_agg(coalesce(a::VARCHAR, 'NULL'), ' ' ORDER BY i) FROM (SELECT i, \
+                CASE WHEN true THEN (i, i + 1) <> ANY (SELECT * FROM (VALUES (1, 2), (1, 2)) t(a, b)) END AS a \
+                FROM (VALUES (1), (2), (NULL)) v(i))";
+    assert_eq!(value(&mut connection, rows), "false true NULL");
+    // no rows ask for nothing, and an error in the subquery is that of the query
+    let none = "SELECT count(*) FROM x WHERE false AND v <> ANY (SELECT error('ran')::DECIMAL(9, 2))";
+    assert_eq!(value(&mut connection, none), "0");
+    let error = connection
+        .query("SELECT count(*) FROM x WHERE v <> ANY (SELECT error('ran')::DECIMAL(9, 2) FROM s)")
+        .unwrap_err();
+    assert!(error.to_string().contains("ran"), "{error}");
+}
