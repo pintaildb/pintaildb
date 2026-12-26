@@ -1359,6 +1359,10 @@ const FILTER_WINDOW: usize = 16 * STANDARD_VECTOR_SIZE;
 /// get their values as their own ([`PhysicalTableScan::filter_part`]).
 const OWN_ROWS_FRACTION: usize = 8;
 
+/// How many rows a filtered scan gives in a chunk at least, if there are more, where it reads lists, arrays or structs for
+/// it: vectors are put together up to these, not up to a full chunk ([`output_chunks`]).
+const ENOUGH_NESTED_ROWS: usize = 128;
+
 /// Of a window of a filtered scan, one row in this many or fewer left: the columns of the filter's next parts are read
 /// at those rows, not whole ([`PhysicalTableScan::mark_part`]).
 const FEW_MARKED: usize = 8;
@@ -1853,7 +1857,25 @@ impl PhysicalTableScan {
         // the chunk, as a join build does (C++ scans a vector at a time, so a slice of it keeps 2048 rows). Of more
         // rows, the copies would cost more than the part's vectors they let go.
         let own = part.len() > STANDARD_VECTOR_SIZE && selection.len() * OWN_ROWS_FRACTION < part.len();
-        let chunks = output_chunks(&selection, fetch_by_chunk);
+        // lists, arrays and structs are given a vector at a time where it keeps enough rows, as C++ does: the rows
+        // of several in a chunk are copied together, elements and all, where those of one are picked by position
+        let nested = |position: &usize| {
+            !done_fields.contains(position)
+                && self
+                    .table
+                    .columns
+                    .get(self.column_ids[*position])
+                    .is_some_and(|column| {
+                        use pintaildb_common::types::PhysicalType::{Array, List, Struct};
+                        matches!(column.ty.physical_type(), Array | List | Struct)
+                    })
+        };
+        let enough = if late.iter().any(nested) {
+            ENOUGH_NESTED_ROWS
+        } else {
+            STANDARD_VECTOR_SIZE
+        };
+        let chunks = output_chunks(&selection, fetch_by_chunk, enough);
         let mut first = 0;
         while first < chunks.len() {
             // the chunks of the batch: the one, or all of them
@@ -1907,8 +1929,8 @@ impl PhysicalTableScan {
 /// The chunks a filtered scan emits of the rows `selection` (ascending, of a group) that it keeps, as ranges of
 /// positions in it: a vector's worth of them each. `by_vector`, they start and end where the rows' vectors of the
 /// group do, as many vectors as fit, so that the output's columns read for one ([`PhysicalTableScan::filter_part`])
-/// decode whole vectors and no vector twice.
-fn output_chunks(selection: &[u32], by_vector: bool) -> Vec<std::ops::Range<usize>> {
+/// decode whole vectors and no vector twice, and no more vectors once one has `enough` rows.
+fn output_chunks(selection: &[u32], by_vector: bool, enough: usize) -> Vec<std::ops::Range<usize>> {
     if !by_vector {
         return (0..selection.len())
             .step_by(STANDARD_VECTOR_SIZE)
@@ -1922,7 +1944,7 @@ fn output_chunks(selection: &[u32], by_vector: bool) -> Vec<std::ops::Range<usiz
         // the rows of the next vector; a vector has no more rows than a chunk
         let vector = vector_of(end);
         let vector_end = end + selection[end..].partition_point(|&row| row as usize / STANDARD_VECTOR_SIZE == vector);
-        if vector_end - start > STANDARD_VECTOR_SIZE {
+        if end - start >= enough || vector_end - start > STANDARD_VECTOR_SIZE {
             chunks.push(start..end);
             start = end;
         }
@@ -13612,7 +13634,10 @@ mod tests {
                     count: kept.len(),
                     conjuncts: 1,
                 };
-                let listed: Vec<usize> = output_chunks(&kept, true).iter().map(|chunk| chunk.len()).collect();
+                let listed: Vec<usize> = output_chunks(&kept, true, STANDARD_VECTOR_SIZE)
+                    .iter()
+                    .map(|chunk| chunk.len())
+                    .collect();
                 assert_eq!(marked.chunk_lengths().collect::<Vec<_>>(), listed);
             }
         }
@@ -13625,7 +13650,7 @@ mod tests {
         let mut selection: Vec<u32> = (0..2 * V).collect();
         selection.extend([2 * V + 5, 3 * V + 1, 3 * V + 7, 4 * V]);
         selection.extend(5 * V + 1..6 * V);
-        let chunks = output_chunks(&selection, true);
+        let chunks = output_chunks(&selection, true, STANDARD_VECTOR_SIZE);
         let full = 2 * STANDARD_VECTOR_SIZE;
         assert_eq!(
             chunks,
@@ -13647,14 +13672,24 @@ mod tests {
         // a vector's worth of rows at most, and all the rows once
         assert!(chunks.iter().all(|chunk| chunk.len() <= STANDARD_VECTOR_SIZE));
         assert_eq!(chunks.iter().map(|chunk| chunk.len()).sum::<usize>(), selection.len());
+        // with 3 rows being enough no vector is added to one that has them, but one is to the vector of a single row
+        assert_eq!(
+            output_chunks(&selection, true, 3),
+            [
+                0..STANDARD_VECTOR_SIZE,
+                STANDARD_VECTOR_SIZE..full,
+                full..full + 3,
+                full + 3..selection.len()
+            ]
+        );
         // otherwise a vector's worth of rows each, wherever their vectors start
-        let by_rows = output_chunks(&selection, false);
+        let by_rows = output_chunks(&selection, false, STANDARD_VECTOR_SIZE);
         assert_eq!(by_rows.len(), selection.len().div_ceil(STANDARD_VECTOR_SIZE));
         assert!(
             by_rows[..by_rows.len() - 1]
                 .iter()
                 .all(|chunk| chunk.len() == STANDARD_VECTOR_SIZE)
         );
-        assert!(output_chunks(&[], true).is_empty());
+        assert!(output_chunks(&[], true, STANDARD_VECTOR_SIZE).is_empty());
     }
 }
