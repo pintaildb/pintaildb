@@ -1123,44 +1123,63 @@ impl ColumnReader {
             }
             Data::Array { .. } | Data::List { .. } | Data::Struct(_) => {
                 // `ArrayColumnData::Select`: the runs of rows beside each other are read one by one, and the elements
-                // between them skipped, if they are few for the elements that all rows have; else all rows are read
-                let few = match keep {
-                    Some(_) => {
-                        let values = self
-                            .data
-                            .value_count(&self.buffer, &self.column, first..first + count)?;
-                        (values / VALUES_PER_RUN).max(count.div_ceil(STANDARD_VECTOR_SIZE))
-                    }
-                    None => 0,
+                // between them skipped, if they are few for the elements that all rows have; else all rows are read.
+                // A vector at a time, though the kept rows may be of many: what is decoded for all rows of one stays in
+                // the thread's cache, where that of ten falls out of it, and more so the more threads decode
+                let kept = keep.map_or(count, <[u32]>::len);
+                let pieces = match keep {
+                    Some(_) => count.div_ceil(STANDARD_VECTOR_SIZE),
+                    _ => 1,
                 };
-                let runs = |keep: &[u32]| keep.chunk_by(|row, next| row + 1 == *next).take(few + 1).count();
-                let by_runs = keep.filter(|keep| runs(keep) <= few);
-                let filled = by_runs.map_or(count, <[u32]>::len);
-                let mut vector = Vector::new(self.ty.clone(), filled.max(1));
+                let mut vector = Vector::new(self.ty.clone(), kept.max(1));
                 let (column, validity) = (&self.column, self.validity.as_deref());
-                let mut fill = |rows: Range<usize>, at: usize| {
-                    self.data
-                        .fill(&self.buffer, column, validity, rows.start, rows.len(), &mut vector, at)
+                let fill = |data: &mut Data, rows: Range<usize>, vector: &mut Vector, at: usize| {
+                    data.fill(&self.buffer, column, validity, rows.start, rows.len(), vector, at)
                 };
-                match by_runs {
-                    Some(keep) => {
-                        let mut at = 0;
-                        for run in keep.chunk_by(|row, next| row + 1 == *next) {
+                let mut from = 0;
+                for piece in 0..pieces {
+                    let start = piece * STANDARD_VECTOR_SIZE;
+                    let end = if piece + 1 == pieces {
+                        count
+                    } else {
+                        start + STANDARD_VECTOR_SIZE
+                    };
+                    let all = first + start..first + end;
+                    let Some(keep) = keep else {
+                        fill(&mut self.data, all, &mut vector, 0)?;
+                        break;
+                    };
+                    let to = from + keep[from..].partition_point(|&row| (row as usize) < end);
+                    let (rows, at) = (&keep[from..to], from);
+                    from = to;
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let values = self.data.value_count(&self.buffer, column, all.clone())?;
+                    let few = (values / VALUES_PER_RUN).max(1);
+                    let runs = || rows.chunk_by(|row, next| row + 1 == *next);
+                    if runs().take(few + 1).count() <= few {
+                        let mut at = at;
+                        for run in runs() {
                             let start = first + run[0] as usize;
-                            fill(start..start + run.len(), at)?;
+                            fill(&mut self.data, start..start + run.len(), &mut vector, at)?;
                             at += run.len();
                         }
+                        continue;
                     }
-                    None => {
-                        fill(first..first + count, 0)?;
-                        if let Some(keep) = kept_rows {
-                            let kept = keep.len();
-                            vector.slice(&SelectionVector::from_vec(keep), kept);
-                            // of few rows kept a vector of their own, as of numbers below
-                            if kept * 2 < count {
-                                vector.flatten(kept);
-                            }
-                        }
+                    let mut decoded = Vector::new(self.ty.clone(), all.len());
+                    fill(&mut self.data, all, &mut decoded, 0)?;
+                    let kept_here = SelectionVector::from_vec(rows.iter().map(|&row| row - start as u32).collect());
+                    if pieces > 1 {
+                        // with texts of its own, so that those decoded go with the vector
+                        vector.copy_from(&decoded, &kept_here, rows.len(), at, StringCopy::Deep);
+                        continue;
+                    }
+                    vector = decoded;
+                    vector.slice(&kept_here, kept);
+                    // of few rows kept a vector of their own, as of numbers below
+                    if kept * 2 < count {
+                        vector.flatten(kept);
                     }
                 }
                 self.next += count;

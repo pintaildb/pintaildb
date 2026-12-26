@@ -1,7 +1,7 @@
 // Ported from cpp-baseline/src/common/vector_operations/vector_copy.cpp (VectorOperations::Copy)
 // @ rust-port-baseline
 
-use super::{SelectionVector, Vector};
+use super::{Repr, SelectionVector, Vector};
 use crate::types::{Interval, ListEntry, PhysicalType, StringT};
 
 /// How copied strings keep their bytes alive.
@@ -198,6 +198,18 @@ impl Vector {
         // validity, so resolve rows through the dictionary/constant layers first.
         let mut flat_source;
         let source = match source.physical_type() {
+            // the fields of a flat one are copied by the same rows, without a vector of those rows between
+            PhysicalType::Struct if matches!(source.repr, Repr::Flat(_)) => {
+                let valid = source.validity();
+                if !(valid.all_valid() && self.validity().all_valid()) {
+                    self.validity_mut()
+                        .set_range(target_offset, count, |i| valid.is_valid(sel.get(i)));
+                }
+                for (target, child) in self.struct_children_mut().iter_mut().zip(source.struct_children()) {
+                    target.copy_from(child, sel, count, target_offset, strings);
+                }
+                return;
+            }
             PhysicalType::Struct | PhysicalType::Array => {
                 flat_source = source.clone();
                 flat_source.slice(sel, count);
