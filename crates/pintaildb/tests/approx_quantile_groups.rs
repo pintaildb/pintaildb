@@ -112,9 +112,10 @@ fn inputs_of_many_kinds() {
         "WITH c AS MATERIALIZED (SELECT * FROM t WHERE i % 2 = 0) \
          SELECT few, approx_quantile(d, 0.5) FROM c GROUP BY few UNION ALL SELECT two, approx_quantile(d, 0.9) FROM c GROUP BY two",
     );
+    // (without the LIMIT, a sort below groups is left out)
     check(
         &mut c,
-        "SELECT few, approx_quantile(x, 0.5) FROM (SELECT few, many, sum(m) AS x FROM t GROUP BY ALL ORDER BY ALL) GROUP BY few",
+        "SELECT few, approx_quantile(x, 0.5) FROM (SELECT few, many, sum(m) AS x FROM t GROUP BY ALL ORDER BY ALL LIMIT 1000000) GROUP BY few",
     );
     std::fs::remove_file(path).unwrap();
 }
