@@ -213,6 +213,8 @@
   ([#152](https://github.com/pintaildb/pintaildb/pull/152)).
 - A remote file whose server keeps asking for fewer requests (HTTP 429 or 503) gives its error in half the time, and the error
   says how long the server asked to wait ([#149](https://github.com/pintaildb/pintaildb/pull/149)).
+- A read of a remote file that starts slowly is no longer given up for a second request that is just as slow. Such a read could
+  take many times as long as it had to, since 0.2.1 ([#187](https://github.com/pintaildb/pintaildb/pull/187)).
 - Fields of a struct in GROUP BY can be selected: `SELECT m.a, sum(x) FROM t GROUP BY m` was an error, as were `m.b.c` with
   `GROUP BY m.b`, and `m.a` with `GROUP BY t.m.a`. In HAVING and QUALIFY, `m.a` is now a field of the column `m`, as in DuckDB,
   also where the select list has an alias `m` ([#136](https://github.com/pintaildb/pintaildb/pull/136)).
@@ -230,6 +232,9 @@
 
 - `approx_quantile` without GROUP BY uses all threads, and so do sums and other aggregates in the same SELECT. The result stays
   that of one thread ([#155](https://github.com/pintaildb/pintaildb/pull/155)).
+- `approx_quantile` with GROUP BY uses all threads, and gives the same result on any number of them. It no longer depends on
+  `memory_limit` either: groups that don't fit gave slightly different results. Without GROUP BY, reading from Parquet files,
+  8 threads are no longer slower than 2 ([#183](https://github.com/pintaildb/pintaildb/pull/183)).
 - The first query after a table in a file is filled no longer reads the LIST, ARRAY, MAP and STRUCT columns it doesn't use: beside
   a list of three numbers `sum` of a BIGINT column of 20 million rows takes 0.23 s instead of 1.2 s, as without the list
   ([#162](https://github.com/pintaildb/pintaildb/pull/162)).
@@ -365,6 +370,13 @@
   fast on one thread, and 60 times or more on eight. For every row, each thread asked for the subquery's result, one thread
   after another, so that more threads could make them slower
   ([#172](https://github.com/pintaildb/pintaildb/pull/172)).
+- Large joins that write to disk under a `memory_limit` take less memory on Linux: what building the join's tables freed goes back
+  to the system before the join goes on. A join of 60 million rows by numbers at 3 GB peaks at 3.2 GB instead of 4.4, one that
+  carries texts at 4.3 instead of 4.7 GB. Joins with texts can still go well past the limit
+  ([#180](https://github.com/pintaildb/pintaildb/pull/180)).
+- GROUP BY on workers with about as many groups as rows no longer groups the rows twice: each worker finds out from its first
+  rows whether grouping them before it sends them is worth it. 60 million rows of as many groups on two workers take 3.9
+  instead of 5.0 s and 30% less memory ([#171](https://github.com/pintaildb/pintaildb/pull/171)).
 
 ## 0.2.5
 
