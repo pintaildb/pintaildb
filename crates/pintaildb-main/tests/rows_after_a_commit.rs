@@ -118,3 +118,152 @@ fn a_checkpoint_of_the_same_session_writes_them() {
     drop(db);
     assert_eq!(text(&DatabaseInstance::open_file(&path, false).unwrap(), ROWS), before);
 }
+
+/// The rows that were there before come from a transaction, or beside one that was rolled back, another connection has a
+/// transaction open meanwhile, and the last change is a MERGE or an INSERT with ON CONFLICT.
+#[test]
+fn other_statements_change_them() {
+    let before = [
+        "BEGIN; INSERT INTO t SELECT -1, 5, 'x' FROM range(30); COMMIT",
+        "INSERT INTO t SELECT -1, 5, 'x' FROM range(30); BEGIN; INSERT INTO t SELECT -3, 5, 'z' FROM range(30); ROLLBACK",
+    ];
+    let commits = [
+        "BEGIN; UPDATE t SET v = 6 WHERE i = 7; COMMIT",
+        "BEGIN; INSERT INTO t SELECT -2, 8, 'y' FROM range(30); COMMIT",
+    ];
+    let last = [
+        "BEGIN; MERGE INTO t USING (SELECT 77 AS w) ON v = w WHEN MATCHED THEN UPDATE SET v = 9999; COMMIT",
+        "BEGIN; MERGE INTO t USING (SELECT 77 AS w) ON v = w WHEN MATCHED THEN DELETE; COMMIT",
+        "BEGIN; ALTER TABLE t ALTER v TYPE BIGINT; UPDATE t SET v = 9999 WHERE v = 77; COMMIT",
+    ];
+    for before in before {
+        for commit in commits {
+            for last in last {
+                for beside in [false, true] {
+                    let steps = format!("{before}; {commit}; {last} (beside another: {beside})");
+                    let path = file("others");
+                    let db = DatabaseInstance::open_file(&path, false).unwrap();
+                    let memory = DatabaseInstance::new();
+                    for db in [&db, &memory] {
+                        run(
+                            db,
+                            "SET checkpoint_threshold='1TB'; PRAGMA disable_checkpoint_on_shutdown; CREATE TABLE t AS \
+                             SELECT range::INTEGER AS i, (range % 50)::INTEGER AS v, 'k' || range AS s FROM \
+                             range(5000); CHECKPOINT",
+                        );
+                        run(db, before);
+                        let mut other = ClientContext::new(db.clone());
+                        if beside {
+                            other.query("BEGIN").unwrap();
+                            other.query("SELECT count(*) FROM t").unwrap();
+                        }
+                        [commit, "DELETE FROM t WHERE i = 2000", NEW_ROWS, last]
+                            .iter()
+                            .for_each(|sql| run(db, sql));
+                    }
+                    let expected = text(&memory, ROWS);
+                    assert_eq!(text(&db, ROWS), expected, "{steps}");
+                    drop(db);
+                    let db = DatabaseInstance::open_file(&path, false).unwrap();
+                    assert_eq!(text(&db, ROWS), expected, "{steps}, from the log");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_table_with_a_key() {
+    let last = [
+        "BEGIN; INSERT INTO t SELECT 9000 + range, 1 FROM range(30) ON CONFLICT DO UPDATE SET v = 9999; COMMIT",
+        "BEGIN; UPDATE t SET v = 9999 WHERE v = 77; COMMIT",
+        "BEGIN; DELETE FROM t WHERE v = 77; COMMIT",
+    ];
+    for change in ["DELETE FROM t WHERE i = 2000", "UPDATE t SET v = 4 WHERE i = 2000"] {
+        for last in last {
+            let path = file("key");
+            let db = DatabaseInstance::open_file(&path, false).unwrap();
+            let memory = DatabaseInstance::new();
+            for db in [&db, &memory] {
+                run(
+                    db,
+                    "PRAGMA disable_checkpoint_on_shutdown; CREATE TABLE t (i INTEGER PRIMARY KEY, v INTEGER); \
+                     INSERT INTO t SELECT range, range % 50 FROM range(5000); CHECKPOINT; \
+                     INSERT INTO t SELECT 8000 + range, 5 FROM range(30); BEGIN; UPDATE t SET v = 6 WHERE i = 7; COMMIT",
+                );
+                run(db, change);
+                run(db, "INSERT INTO t SELECT 9000 + range, 77 FROM range(30)");
+                run(db, last);
+            }
+            let rows = "SELECT count(*) || ' ' || sum(i + 0) || ' ' || sum(v + 0) FROM t";
+            assert_eq!(text(&db, rows), text(&memory, rows), "{change}; {last}");
+            drop(db);
+            let db = DatabaseInstance::open_file(&path, false).unwrap();
+            assert_eq!(text(&db, rows), text(&memory, rows), "{change}; {last}, from the log");
+        }
+    }
+}
+
+/// The transaction also alters the table, or makes it, for which the commit puts a new entry in the database.
+#[test]
+fn a_transaction_that_alters_the_table() {
+    let before = ["", "INSERT INTO t SELECT -1, 5, 'x' FROM range(30)"];
+    let add = "ALTER TABLE t ADD COLUMN e INTEGER DEFAULT 3";
+    let more = "INSERT INTO t BY NAME SELECT -2 AS i, 8 AS v, 'y' AS s FROM range(30)";
+    let update = "UPDATE t SET v = 6 WHERE i = 7";
+    let commits = [
+        add.to_string(),
+        format!("{update}; {add}"),
+        format!("{add}; {update}"),
+        format!("{add}; {more}"),
+        format!("{update}; {more}; {add}"),
+        format!("DELETE FROM t WHERE i = 7; {more}; ALTER TABLE t ALTER v TYPE BIGINT"),
+        format!("{update}; COMMENT ON TABLE t IS 'c'"),
+        format!("{update}; ALTER TABLE t RENAME TO u; ALTER TABLE u RENAME TO t"),
+        format!("CREATE TABLE u AS FROM t; DROP TABLE t; ALTER TABLE u RENAME TO t; {update}"),
+        format!("CREATE TABLE u AS FROM t; DROP TABLE t; ALTER TABLE u RENAME TO t; DELETE FROM t; {more}"),
+    ];
+    let last = [
+        "BEGIN; UPDATE t SET v = 9999 WHERE v = 77; COMMIT",
+        "BEGIN; DELETE FROM t WHERE v = 77; COMMIT",
+    ];
+    let mut wrong = Vec::new();
+    for before in before {
+        for commit in &commits {
+            for between in ["DELETE FROM t WHERE i = 2000", "UPDATE t SET v = 4 WHERE i = 2000"] {
+                for last in last {
+                    let path = file("altered");
+                    let db = DatabaseInstance::open_file(&path, false).unwrap();
+                    let memory = DatabaseInstance::new();
+                    for db in [&db, &memory] {
+                        run(
+                            db,
+                            "SET checkpoint_threshold='1TB'; PRAGMA disable_checkpoint_on_shutdown; CREATE TABLE t AS \
+                             SELECT range::INTEGER AS i, (range % 50)::INTEGER AS v, 'k' || range AS s FROM \
+                             range(5000); CHECKPOINT",
+                        );
+                        run(db, before);
+                        run(db, &format!("BEGIN; {commit}; COMMIT"));
+                        [between, NEW_ROWS, last].iter().for_each(|sql| run(db, sql));
+                    }
+                    let steps = format!("{before}; {commit}; {between}; {last}");
+                    let (found, expected) = (text(&db, ROWS), text(&memory, ROWS));
+                    if found != expected {
+                        wrong.push(format!("{steps}: {found}, not {expected}"));
+                        continue;
+                    }
+                    drop(db);
+                    for when in ["from the log", "from the file"] {
+                        let db = DatabaseInstance::open_file(&path, false).unwrap();
+                        let found = text(&db, ROWS);
+                        if found != expected {
+                            wrong.push(format!("{steps}: {found} {when}, not {expected}"));
+                        }
+                        run(&db, "CHECKPOINT");
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
