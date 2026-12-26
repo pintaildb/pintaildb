@@ -163,3 +163,30 @@ fn groups_in_files() {
     drop(c);
     let _ = std::fs::remove_dir_all(directory);
 }
+
+/// New groups come all along the input, also after the states of their partition went to files for the second time.
+#[test]
+fn groups_that_come_late() {
+    let directory = std::env::temp_dir().join(format!("approx_quantile_late_{}.tmp", std::process::id()));
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    c.query(&format!("SET temp_directory = '{}'", directory.display()))
+        .unwrap();
+    c.query("CREATE TABLE t AS SELECT i, hash(i) % 1000003 / 7 AS d FROM range(1200000) r(i)")
+        .unwrap();
+    let sql = "SELECT count(*), sum(rows), bit_xor(hash(g, a, b, c, d)) \
+               FROM (SELECT i // 30 AS g, count(*) AS rows, approx_quantile(d, 0.5) AS a, approx_quantile(d + 1, 0.5) AS b, \
+                       approx_quantile(-d, 0.5) AS c, approx_quantile(d * 2, 0.5) AS d FROM t GROUP BY g)";
+    c.query("SET threads = 1").unwrap();
+    let one = rows(&mut c, sql);
+    assert!(one[0].starts_with("40000|1200000|"), "{one:?}");
+    for (threads, limit) in [(8, "8MB"), (8, "16MB"), (16, "16MB")] {
+        c.query(&format!("SET threads = {threads}")).unwrap();
+        c.query(&format!("SET memory_limit = '{limit}'")).unwrap();
+        for force in [false, true] {
+            c.query(&format!("SET debug_force_external = {force}")).unwrap();
+            assert_eq!(rows(&mut c, sql), one, "{threads} threads, {limit}, forced: {force}");
+        }
+    }
+    drop(c);
+    let _ = std::fs::remove_dir_all(directory);
+}
