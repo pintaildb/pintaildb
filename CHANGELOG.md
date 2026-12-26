@@ -300,8 +300,10 @@
   ([#169](https://github.com/pintaildb/pintaildb/pull/169)).
 - `upper`, `lower`, `reverse`, `trim`, `ltrim`, `rtrim`, `hex` of integers, `unhex`, `from_base64` and `decode` are 2.5 to 7 times
   faster over different ASCII texts and numbers: `max(upper(s))` over 5 million rows takes 0.14 instead of 0.64 s on one thread. Over
-  other texts, `upper`, `lower` and `reverse` take about 0.6 of the time
+  other texts, `reverse` takes about 0.6 of the time
   ([#159](https://github.com/pintaildb/pintaildb/pull/159)).
+- `upper` and `lower` of texts that aren't ASCII are 4 to 5 times faster: `max(upper(s))` over 5 million different ones takes
+  0.18 instead of 0.99 s on one thread ([#178](https://github.com/pintaildb/pintaildb/pull/178)).
 - `median`, `quantile_cont` and `quantile_disc` of many numbers, dates and times find their values on all threads, and no
   longer copy them all into one list first
   ([#148](https://github.com/pintaildb/pintaildb/pull/148)).
