@@ -34,4 +34,4 @@ many times, so they keep them with the engine's `KeptRows`. The reasons are in [
 | `src/wide.rs` | `Wide`: exact arithmetic on those sums, rounded once at the end |
 | `src/solve.rs` | `fit`: scales the matrix and solves it by its Cholesky factorization |
 
-The tests through SQL are in `boosting.rs`, `linear_regression.rs`, `logistic_regression.rs`, `kmeans.rs`, `ml_metrics.rs`, `naive_bayes.rs`, `pca.rs` and `trees.rs` of `crates/pintaildb/tests`.
+The tests through SQL are in `boosting.rs`, `linear_regression.rs`, `logistic_regression.rs`, `logistic_classes.rs`, `kmeans.rs`, `ml_metrics.rs`, `naive_bayes.rs`, `pca.rs` and `trees.rs` of `crates/pintaildb/tests`.

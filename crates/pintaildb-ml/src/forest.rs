@@ -1,7 +1,6 @@
 //! `decision_tree`, `random_forest`, `gradient_boosting`, their forms for numbers, and the functions that use their models.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -16,15 +15,13 @@ use pintaildb_core::function::udf::{
 };
 
 use crate::boosting::{self, boost, outputs, probabilities};
-use crate::label::{Label, write_maps};
+use crate::label::{Classes, Label, write_maps};
 use crate::rows::{
     Lists, Taken, add_list, by_state, different_lengths, double, inputs_type, invalid, not_finite, set_list, state_mut,
     take_rows,
 };
 use crate::tree::{Settings, Target, Tree, grow};
 
-/// The most classes of a model: more is most likely an id given as the label.
-const MAX_CLASSES: usize = 1000;
 /// The largest number to predict, for sums of any number of rows and trees to be DOUBLEs too.
 const LARGEST: f64 = 1e280;
 
@@ -212,10 +209,7 @@ struct FitState {
     /// whether a fit took the rows
     used: bool,
     settings: Option<Vec<Value>>,
-    /// the labels by their hash
-    classes: BTreeMap<u64, Label<'static>>,
-    /// what the labels take on the heap
-    label_bytes: usize,
+    classes: Classes,
 }
 
 impl Fit {
@@ -251,29 +245,6 @@ impl Fit {
         Ok(())
     }
 
-    /// The hash of a label, which stands for it in the rows.
-    fn class(&self, state: &mut FitState, label: Label<'_>) -> Result<u64> {
-        let hash = label.hash();
-        match state.classes.get(&hash) {
-            Some(have) if *have == label => Ok(hash),
-            // (one chance in billions even with the most classes)
-            Some(_) => Err(invalid(format!(
-                "{}: two of the labels have the same hash; write one of them differently",
-                self.name
-            ))),
-            None if state.classes.len() == MAX_CLASSES => Err(invalid(format!(
-                "{}: a model can have {MAX_CLASSES} classes at most; is the label an id?",
-                self.name
-            ))),
-            None => {
-                let label = label.into_owned();
-                state.label_bytes += label.bytes() + 2 * size_of::<(u64, Label<'static>)>();
-                state.classes.insert(hash, label);
-                Ok(hash)
-            }
-        }
-    }
-
     /// Checks that rows of `inputs` inputs can join those of a state.
     fn check(&self, state: &FitState, inputs: usize) -> Result<()> {
         match state.rows.columns() {
@@ -295,9 +266,12 @@ impl Fit {
         let inputs = rows.columns() - 1;
         let (max_depth, min_rows) = (whole("max_depth", 1) as u32, whole("min_rows", 1) as u64);
         let rows = rows.into_reader()?;
-        let mut sorted: Vec<(&Label<'_>, u64)> = state.classes.iter().map(|(hash, label)| (label, *hash)).collect();
-        sorted.sort();
-        let numbers: HashMap<u64, usize> = sorted.iter().enumerate().map(|(at, (_, hash))| (*hash, at)).collect();
+        let sorted = state.classes.sorted();
+        let numbers: HashMap<u64, usize> = sorted
+            .iter()
+            .zip(0..)
+            .map(|((_, hash), at)| (*hash as u64, at))
+            .collect();
         let class = |hash: f64| numbers.get(&(hash as u64)).copied().unwrap_or_default();
         if self.kind == Kind::Boosted {
             let settings = boosting::Settings {
@@ -405,7 +379,7 @@ impl AggregateUdf for Fit {
                     }
                     y + 0.0
                 }
-                false => self.class(state, Label::read(&targets, ty, row))? as f64,
+                false => state.classes.add(self.name, Label::read(&targets, ty, row))?,
             };
             taken.push(Taken { of, row, values });
         }
@@ -433,9 +407,7 @@ impl AggregateUdf for Fit {
                 continue;
             }
             self.check(target, source.rows.columns() - 1)?;
-            for label in source.classes.values() {
-                self.class(target, label.clone())?;
-            }
+            target.classes.combine(self.name, &source.classes)?;
             target.rows.append(&mut source.rows)?;
         }
         Ok(())
@@ -455,12 +427,7 @@ impl AggregateUdf for Fit {
                 let Some((classes, others)) = fields.split_first_mut() else {
                     return Err(Error::new(ErrorKind::Internal, "a model has four fields"));
                 };
-                let mut labels: Vec<&Label<'_>> = state.classes.values().collect();
-                labels.sort();
-                let from = add_list(classes, row, labels.len());
-                for (at, label) in labels.into_iter().enumerate() {
-                    label.write(classes.list_child_mut(), from + at);
-                }
+                state.classes.write(classes, row);
                 fields = others;
             }
             if self.kind == Kind::Boosted {
@@ -496,7 +463,7 @@ impl AggregateUdf for Fit {
     fn state_bytes(&self, state: &UdfState) -> usize {
         let of = state.downcast_ref::<FitState>();
         of.map_or(0, |of| {
-            size_of::<FitState>() + of.rows.uncounted_bytes() + of.label_bytes
+            size_of::<FitState>() + of.rows.uncounted_bytes() + of.classes.bytes()
         })
     }
 }

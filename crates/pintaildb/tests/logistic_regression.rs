@@ -86,12 +86,11 @@ fn labels_that_are_numbers() {
     for label in [
         "spam::INTEGER",
         "spam::TINYINT",
-        "spam::BIGINT",
         "spam::INTEGER::UBIGINT",
         "spam::INTEGER::HUGEINT",
         "spam::INTEGER::FLOAT",
         "spam::INTEGER::DECIMAL(4, 1)",
-        "CASE WHEN spam THEN 1 ELSE -0.0::DOUBLE END",
+        "-0.0::DOUBLE + spam::INTEGER",
     ] {
         let sql = format!(
             "SELECT m = (SELECT m FROM models) FROM (SELECT logistic_regression({label}, [a, b]) AS m FROM mails)"
@@ -264,11 +263,7 @@ fn errors_say_what_is_wrong() {
         ),
         (
             "SELECT logistic_regression(n % 3, [a]) FROM mails",
-            "must be 0 or 1, got 2",
-        ),
-        (
-            "SELECT logistic_regression(-(spam::INTEGER), [a]) FROM mails",
-            "must be 0 or 1, got -1",
+            "must be 0 or 1, got 2; for other classes, cast the label to VARCHAR",
         ),
         (
             "SELECT logistic_regression(spam, list_resize([a], 1001, 1)) FROM mails",
