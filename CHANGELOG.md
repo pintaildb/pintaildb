@@ -98,6 +98,8 @@
 
 ### Fixes
 
+- `CREATE VIEW`, `ALTER TABLE … SET DEFAULT` and `PREPARE` can name a sequence of another attached database: only running them
+  writes it. The error of a write to a database attached read-only names it as it is attached, not after its file.
 - With a database open read-only, temporary tables, views, macros, types, sequences and indexes can be changed and dropped, as in
   DuckDB. Before, every `DROP`, `INSERT`, `UPDATE`, `DELETE`, `ALTER` and `COMMENT` was refused there, also for temporary ones.
   `DROP INDEX`, and `COMMENT ON` a macro, type, sequence or index, now also find a temporary one without `temp.` before its name

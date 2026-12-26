@@ -601,10 +601,10 @@ impl Binder<'_> {
         let session = self.session.clone();
         let before = session
             .as_ref()
-            .map(|session| session.lists_columns.swap(true, Relaxed));
+            .map(|session| session.names_sequences.swap(true, Relaxed));
         let result = bind(self);
         if let (Some(session), Some(before)) = (session, before) {
-            session.lists_columns.store(before, Relaxed);
+            session.names_sequences.store(before, Relaxed);
         }
         result
     }

@@ -3514,27 +3514,10 @@ impl Binder<'_> {
             name: name.clone(),
         };
         let (sequence, database, counter_derives_last_value) = self.lookup_sequence(&qualified)?;
-        // `NextValModifiedDatabases`: nextval and setval write the database of the sequence
         if op != SequenceOp::Current
             && let Some(database) = database
-            && let Some(session) = &self.session
-            && !session.lists_columns.load(std::sync::atomic::Ordering::Relaxed)
         {
-            let refusal = session
-                .sequence_refusals
-                .iter()
-                .find(|(refused, _)| refused.eq_ignore_ascii_case(&database));
-            if let Some((_, error)) = refusal {
-                return Err(error.clone());
-            }
-            let mut recorded = session.sequence_writes.lock().expect("not poisoned");
-            match session.written_database.clone().or_else(|| recorded.clone()) {
-                Some(written) if !written.eq_ignore_ascii_case(&database) => {
-                    return Err(sequence_write_conflict(&database, &written));
-                }
-                Some(_) => {}
-                None => *recorded = Some(database),
-            }
+            self.note_sequence_write(&database)?;
         }
         Ok(BoundExpr::new(
             BoundExprKind::Sequence {
@@ -3547,13 +3530,37 @@ impl Binder<'_> {
         ))
     }
 
-    /// Refuses a statement that writes rows of `table` if a default of it would advance a sequence that the statement
-    /// can't write: the defaults were bound when they were set, which advances nothing. As in C++, the default of any
-    /// column counts, also of one the statement gives a value.
-    pub(super) fn check_default_sequences(&self, table: &TableCatalogEntry) -> Result<()> {
-        let Some(session) = self.session.as_ref().filter(|s| !s.sequence_refusals.is_empty()) else {
+    /// `NextValModifiedDatabases`: nextval and setval write the database of the sequence, which is refused if the
+    /// statement can't write it, or if it or its transaction writes another one.
+    fn note_sequence_write(&self, database: &str) -> Result<()> {
+        let Some(session) = &self.session else {
             return Ok(());
         };
+        if session.names_sequences.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let refusal = session
+            .sequence_refusals
+            .iter()
+            .find(|(refused, _)| refused.eq_ignore_ascii_case(database));
+        if let Some((_, error)) = refusal {
+            return Err(error.clone());
+        }
+        let mut recorded = session.sequence_writes.lock().expect("not poisoned");
+        match session.written_database.clone().or_else(|| recorded.clone()) {
+            Some(written) if !written.eq_ignore_ascii_case(database) => {
+                return Err(sequence_write_conflict(database, &written));
+            }
+            Some(_) => {}
+            None => *recorded = Some(database.to_string()),
+        }
+        Ok(())
+    }
+
+    /// [`Self::note_sequence_write`] of the sequences that the defaults of `table` advance, of a statement that writes
+    /// rows of it: they were bound when they were set, which advances nothing. As in C++, the default of any column
+    /// counts, also of one the statement gives a value.
+    pub(super) fn note_default_sequences(&self, table: &TableCatalogEntry) -> Result<()> {
         let mut advanced = Vec::new();
         for default in table.columns.iter().filter_map(|column| column.default_value.as_ref()) {
             default.walk(&mut |e| {
@@ -3564,18 +3571,30 @@ impl Binder<'_> {
                 }
             });
         }
-        if advanced.is_empty() {
+        let (false, Some(session)) = (advanced.is_empty(), &self.session) else {
             return Ok(());
-        }
-        // (the entries of a database that can't be written stay the same)
-        for (database, error) in &session.sequence_refusals {
-            let Some(catalog) = (session.attached_catalog)(database) else {
+        };
+        let has = |catalog: &crate::catalog::Catalog, sequence: &Arc<SequenceCatalogEntry>| {
+            let schemas = catalog.schemas();
+            // (a temporary sequence is in no database)
+            let mut stored = schemas.iter().filter(|schema| schema.key() != TEMP_SCHEMA);
+            stored.any(|schema| {
+                schema
+                    .sequence_entries()
+                    .iter()
+                    .any(|entry| Arc::ptr_eq(entry, sequence))
+            })
+        };
+        for sequence in &advanced {
+            if has(self.catalog, sequence) {
+                self.note_sequence_write(&session.database)?;
                 continue;
-            };
-            for schema in catalog.schemas().iter().filter(|schema| schema.key() != TEMP_SCHEMA) {
-                let mut entries = schema.sequence_entries().into_iter();
-                if entries.any(|entry| advanced.iter().any(|sequence| Arc::ptr_eq(sequence, &entry))) {
-                    return Err(error.clone());
+            }
+            for database in self.catalog.databases() {
+                let other = !database.name.eq_ignore_ascii_case(&session.database);
+                if other && (session.attached_catalog)(&database.name).is_some_and(|catalog| has(&catalog, sequence)) {
+                    self.note_sequence_write(&database.name)?;
+                    break;
                 }
             }
         }

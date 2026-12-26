@@ -253,6 +253,8 @@ fn an_attached_database() {
     ] {
         refused_on(&mut c, "r", statement_type, sql);
     }
+    // the other statements name the database it is attached as, too
+    refused_on(&mut c, "r", "INSERT", "INSERT INTO r.t VALUES (1)");
     assert_eq!(one(&mut c, "SELECT currval('r.sq')"), "1");
     run(&mut c, "ALTER TABLE a ALTER i SET DEFAULT nextval('r.sq')");
     refused_on(&mut c, "r", "INSERT", "INSERT INTO a (j) VALUES (1)");

@@ -412,8 +412,8 @@ struct DatabaseFile {
 /// Why a database that came from a file takes no writes.
 #[derive(Debug)]
 enum FileAccess {
-    /// It was opened read-only: this is its name.
-    ReadOnly(String),
+    /// It was opened read-only.
+    ReadOnly,
     /// Storing changes is not ported, and they must not get lost silently.
     WritesNotPorted,
     /// What its log has could not be written to it as it was opened, with why.
@@ -1343,7 +1343,7 @@ impl DatabaseInstance {
             ));
         }
         db.file_access = if read_only {
-            Some(FileAccess::ReadOnly(name.clone()))
+            Some(FileAccess::ReadOnly)
         } else if !storage::takes_checkpoints(&buffer) || db.has_foreign_indexes() {
             Some(FileAccess::WritesNotPorted)
         } else {
@@ -1975,11 +1975,12 @@ impl DatabaseInstance {
     /// Why a statement of type `statement_type` can't write this database, if it can't.
     fn write_refusal(&self, statement_type: &str) -> Option<Error> {
         Some(match self.file_access.as_ref()? {
-            FileAccess::ReadOnly(name) => Error::new(
+            FileAccess::ReadOnly => Error::new(
                 ErrorKind::InvalidInput,
                 format!(
-                    "Cannot execute statement of type \"{statement_type}\" on database \"{name}\" which is attached in \
-                     read-only mode!"
+                    "Cannot execute statement of type \"{statement_type}\" on database \"{}\" which is attached in \
+                     read-only mode!",
+                    self.name
                 ),
             ),
             FileAccess::NotWritten(reason) => Error::new(
@@ -3792,7 +3793,7 @@ impl ClientContext {
                 .or_else(|| self.statement_writes.clone()),
             sequence_writes: self.sequence_writes.clone(),
             sequence_refusals: self.sequence_refusals(),
-            lists_columns: AtomicBool::new(false),
+            names_sequences: AtomicBool::new(self.sequence_statement.is_none()),
             log_manager: self.home.log_manager.clone(),
             log_target: self.log_target_id,
             connection_id: self.id,
@@ -3845,7 +3846,7 @@ impl ClientContext {
             // `dbgen(...)` / `dsdgen(...)` in a FROM clause generate through the engine's scan
             tpc_generator: Some(Arc::new(pintaildb_core::planner::binder::tpc::TpcGenerator {
                 read_only: match &self.db.file_access {
-                    Some(FileAccess::ReadOnly(name)) => Some(name.clone()),
+                    Some(FileAccess::ReadOnly) => Some(self.db.name.clone()),
                     _ => None,
                 },
                 reading_only: self.reading_only.clone(),
@@ -7226,7 +7227,7 @@ impl ClientContext {
         }
         if let Some(existing) = self.find_database(&name) {
             // `DatabaseManager::AttachDatabase`: an attachment of the other access mode is not this one
-            let existing_read_only = matches!(existing.file_access, Some(FileAccess::ReadOnly(_)));
+            let existing_read_only = matches!(existing.file_access, Some(FileAccess::ReadOnly));
             if info.on_conflict != Conflict::Error && mode_given && existing_read_only != options.read_only {
                 let mode = |read_only: bool| if read_only { "READ_ONLY" } else { "READ_WRITE" };
                 return Err(Error::new(
