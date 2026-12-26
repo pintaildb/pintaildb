@@ -1,6 +1,6 @@
 [package]
 name = "pintaildb-ml"
-description = "Linear and ridge regression in SQL for PintailDB, a Rust port of DuckDB"
+description = "Machine learning in SQL for PintailDB, a Rust port of DuckDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

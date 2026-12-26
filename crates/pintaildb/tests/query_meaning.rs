@@ -542,3 +542,268 @@ fn fields_of_a_struct_that_is_no_group() {
         }
     });
 }
+
+/// `t` to group by fields of, and tables with columns of the same names: `u` has `m` and `x` of its
+/// own, and `m` is a table with a column `a`.
+fn tables_with_the_same_names(conn: &mut Connection) {
+    for sql in [
+        "CREATE TABLE t AS SELECT * FROM (VALUES ({'a': 1, 'n': {'b': 5}}, 2, 1), ({'a': 2, 'n': {'b': 6}}, 3, 2), \
+         ({'a': 2, 'n': {'b': 7}}, 4, 3)) v(m, x, y)",
+        "CREATE TABLE u AS SELECT * FROM (VALUES ({'a': 50, 'n': {'b': 60}}, 70, 7), ({'a': 51, 'n': {'b': 61}}, 71, 8)) \
+         v(m, x, z)",
+        "CREATE TABLE m AS SELECT 90 AS a",
+        "CREATE TABLE w AS SELECT unnest([1, 2]) AS q",
+    ] {
+        run(conn, sql);
+    }
+}
+
+/// Each query's rows, as [`rows`] gives them without the names.
+fn check(conn: &mut Connection, cases: &[(&str, &str)]) {
+    for (sql, expected) in cases {
+        let result = conn.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let rows: Vec<String> = (0..result.row_count())
+            .map(|row| {
+                let values: Vec<String> = (0..result.column_count())
+                    .map(|column| result.try_value(column, row).unwrap().try_to_string().unwrap())
+                    .collect();
+                values.join("|")
+            })
+            .collect();
+        assert_eq!(rows.join(" "), *expected, "{sql}");
+    }
+}
+
+#[test]
+fn grouped_fields_in_subqueries() {
+    each_way(|conn| {
+        tables_with_the_same_names(conn);
+        check(
+            conn,
+            &[
+                (
+                    "SELECT (SELECT m.a + 1), sum(x) FROM t GROUP BY m.a ORDER BY 2",
+                    "2|2 3|7",
+                ),
+                (
+                    "SELECT (SELECT t.m.a + 1), sum(x) FROM t GROUP BY m.a ORDER BY 2",
+                    "2|2 3|7",
+                ),
+                (
+                    "SELECT (SELECT m.a + 1), sum(x) FROM t GROUP BY main.t.m.a ORDER BY 2",
+                    "2|2 3|7",
+                ),
+                // fields of a grouped field, and of the whole struct
+                (
+                    "SELECT (SELECT m.n.b), sum(x) FROM t GROUP BY m.n ORDER BY 2",
+                    "5|2 6|3 7|4",
+                ),
+                (
+                    "SELECT (SELECT m.n.b), sum(x) FROM t GROUP BY m.n.b ORDER BY 2",
+                    "5|2 6|3 7|4",
+                ),
+                (
+                    "SELECT (SELECT m.n.b), sum(x) FROM t GROUP BY m ORDER BY 2",
+                    "5|2 6|3 7|4",
+                ),
+                (
+                    "SELECT (SELECT m.n), sum(x) FROM t GROUP BY m.n ORDER BY 2",
+                    "{'b': 5}|2 {'b': 6}|3 {'b': 7}|4",
+                ),
+                // the other clauses
+                ("SELECT sum(x) FROM t GROUP BY m.a HAVING (SELECT m.a) = 2", "7"),
+                (
+                    "SELECT sum(x) FROM t GROUP BY m.n HAVING (SELECT m.n.b + (SELECT m.n.b)) = 12",
+                    "3",
+                ),
+                ("SELECT sum(x) FROM t GROUP BY m.a ORDER BY (SELECT -m.a)", "7 2"),
+                (
+                    "SELECT sum(x) FROM t GROUP BY m.a QUALIFY (SELECT m.a) = row_number() OVER (ORDER BY m.a) ORDER BY 1",
+                    "2 7",
+                ),
+                (
+                    "SELECT (SELECT m.a), m.a, sum(x) FROM t GROUP BY ROLLUP (m.a) ORDER BY 3",
+                    "1|1|2 2|2|7 NULL|NULL|9",
+                ),
+                // subqueries in subqueries, and the other parts of a query
+                (
+                    "SELECT (SELECT (SELECT (SELECT m.a + 1))), sum(x) FROM t GROUP BY m.a ORDER BY 2",
+                    "2|2 3|7",
+                ),
+                (
+                    "SELECT EXISTS (SELECT 1 FROM w WHERE q = m.a AND m.a = 2), sum(x) FROM t GROUP BY m.a ORDER BY 2",
+                    "false|2 true|7",
+                ),
+                (
+                    "SELECT (SELECT m.a UNION ALL SELECT 5 WHERE m.a = 77), sum(x) FROM t GROUP BY m.a ORDER BY 2",
+                    "1|2 2|7",
+                ),
+                (
+                    "SELECT (WITH c AS (SELECT m.a AS v) SELECT v FROM c), sum(x) FROM t GROUP BY m.a ORDER BY 2",
+                    "1|2 2|7",
+                ),
+                (
+                    "SELECT (SELECT c.v FROM w, LATERAL (SELECT q + m.a AS v) c WHERE q = 1), sum(x) FROM t \
+                     GROUP BY m.a ORDER BY 2",
+                    "2|2 3|7",
+                ),
+                (
+                    "SELECT m.a AS k, (SELECT k + 1), sum(y) FROM t GROUP BY k ORDER BY 3",
+                    "1|2|1 2|3|5",
+                ),
+            ],
+        );
+    });
+}
+
+#[test]
+fn names_of_a_subquery_before_the_groups_around_it() {
+    each_way(|conn| {
+        tables_with_the_same_names(conn);
+        check(
+            conn,
+            &[
+                // `m` is a column of `u`
+                (
+                    "SELECT (SELECT max(m.a) + (SELECT t.m.a) FROM u), sum(x) FROM t GROUP BY m.a ORDER BY 2",
+                    "52|2 53|7",
+                ),
+                (
+                    "SELECT (SELECT max(z) FROM u WHERE m.a = 50 AND t.m.a > 0), sum(x) FROM t GROUP BY m.a ORDER BY 2",
+                    "7|2 7|7",
+                ),
+                (
+                    "SELECT (SELECT (SELECT max(z) FROM u WHERE m.a = 50) + m.a), sum(x) FROM t GROUP BY m.a ORDER BY 2",
+                    "8|2 9|7",
+                ),
+                (
+                    "SELECT (SELECT max((SELECT m.a)) FROM u WHERE t.m.a > 0), sum(x) FROM t GROUP BY m.a ORDER BY 2",
+                    "51|2 51|7",
+                ),
+                // `m` is a table
+                (
+                    "SELECT (SELECT m.a FROM m WHERE t.m.a > 0), sum(x) FROM t GROUP BY m.a ORDER BY 2",
+                    "90|2 90|7",
+                ),
+                // `t` is another table
+                (
+                    "SELECT (SELECT max(t.m.a) FROM u t WHERE m.a > 0), sum(x) FROM t GROUP BY m.a ORDER BY 2",
+                    "51|2 51|7",
+                ),
+                // `m` is the parameter of a lambda
+                (
+                    "SELECT (SELECT list_transform([{'a': 9}], lambda m: m.a)[1] + m.a), sum(x) FROM t GROUP BY m.a \
+                     ORDER BY 2",
+                    "10|2 11|7",
+                ),
+                // groups of two queries around the subquery
+                (
+                    "SELECT (SELECT max(r) FROM (SELECT (SELECT u.m.a + t.m.a) AS r FROM u GROUP BY u.m.a)), sum(y) \
+                     FROM t GROUP BY m.a ORDER BY 2",
+                    "52|1 53|5",
+                ),
+            ],
+        );
+    });
+}
+
+#[test]
+fn aggregates_of_the_outer_query_over_fields() {
+    each_way(|conn| {
+        tables_with_the_same_names(conn);
+        check(
+            conn,
+            &[
+                ("SELECT (SELECT sum(m.a)) FROM t", "5"),
+                ("SELECT (SELECT sum(t.m.n.b) + 1) FROM t", "19"),
+                (
+                    "SELECT (SELECT sum(m.a)), sum(x) FROM t GROUP BY m.a ORDER BY 2",
+                    "1|2 4|7",
+                ),
+                (
+                    "SELECT (SELECT sum(m.a)), m.a FROM (FROM t UNION ALL FROM t) t GROUP BY m ORDER BY m",
+                    "2|1 4|2 4|2",
+                ),
+                ("SELECT sum(x) FROM t GROUP BY m.a HAVING (SELECT sum(m.a)) = 4", "7"),
+                // the subquery's own `m`
+                ("SELECT (SELECT sum(m.a) FROM u) FROM t", "101 101 101"),
+                (
+                    "SELECT (SELECT sum(m.a) FROM u), sum(x) FROM t GROUP BY m.a ORDER BY 2",
+                    "101|2 101|7",
+                ),
+            ],
+        );
+    });
+}
+
+#[test]
+fn grouped_fields_in_subqueries_where_everything_has_one_name() {
+    each_way(|conn| {
+        run(conn, "CREATE SCHEMA s");
+        run(
+            conn,
+            "CREATE TABLE s.s AS SELECT * FROM (VALUES ({'s': {'s': 1}}, 5), ({'s': {'s': 2}}, 6)) v(s, x)",
+        );
+        run(
+            conn,
+            "CREATE TABLE a AS SELECT * FROM (VALUES ({'a': {'a': 1, 'b': 9}}, 5), ({'a': {'a': 2, 'b': 8}}, 6)) v(a, x)",
+        );
+        run(conn, "CREATE TABLE b AS SELECT {'a': 70} AS a");
+        check(
+            conn,
+            &[
+                (
+                    "SELECT (SELECT s.s.s.s), sum(x) FROM s.s GROUP BY s.s.s.s ORDER BY 2",
+                    "{'s': 1}|5 {'s': 2}|6",
+                ),
+                (
+                    "SELECT (SELECT s.s.s.s.s), sum(x) FROM s.s GROUP BY s.s.s.s ORDER BY 2",
+                    "1|5 2|6",
+                ),
+                (
+                    "SELECT (SELECT s.s.s.s), sum(x) FROM s.s GROUP BY s.s.s ORDER BY 2",
+                    "{'s': 1}|5 {'s': 2}|6",
+                ),
+                (
+                    "SELECT (SELECT a.a.a.b), sum(x) FROM a GROUP BY a.a.a ORDER BY 2",
+                    "9|5 8|6",
+                ),
+                (
+                    "SELECT (SELECT a.a.a.a), sum(x) FROM a GROUP BY a.a.a.a ORDER BY 2",
+                    "1|5 2|6",
+                ),
+                // `a.a` is a field of `b`'s column
+                (
+                    "SELECT (SELECT max(a.a) FROM b), sum(x) FROM a GROUP BY a.a.a ORDER BY 2",
+                    "70|5 70|6",
+                ),
+            ],
+        );
+    });
+}
+
+#[test]
+fn fields_in_subqueries_that_are_no_group() {
+    each_way(|conn| {
+        tables_with_the_same_names(conn);
+        for (sql, column) in [
+            ("SELECT (SELECT m.n.b), sum(x) FROM t GROUP BY m.a", "m"),
+            ("SELECT (SELECT m.n), sum(x) FROM t GROUP BY m.n.b", "m"),
+            ("SELECT (SELECT m), sum(x) FROM t GROUP BY m.a", "m"),
+            ("SELECT (SELECT (SELECT m.n.b)), sum(x) FROM t GROUP BY m.a", "m"),
+            ("SELECT sum(x) FROM t GROUP BY m.a HAVING (SELECT m.n.b) = 2", "m"),
+            ("SELECT sum(x) FROM t GROUP BY m.a ORDER BY (SELECT -m.n.b)", "m"),
+            ("SELECT (SELECT y + 1), sum(x) FROM t GROUP BY m.a", "y"),
+        ] {
+            let error = conn
+                .query(sql)
+                .err()
+                .unwrap_or_else(|| panic!("{sql}: no error"))
+                .to_string();
+            assert!(
+                error.contains(&format!("column \"{column}\" must appear in the GROUP BY clause")),
+                "{sql}: {error}"
+            );
+        }
+    });
+}

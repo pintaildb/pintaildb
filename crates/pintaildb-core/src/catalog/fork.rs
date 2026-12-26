@@ -1372,11 +1372,10 @@ impl TableOrigin {
                 table.rows_rewritten();
                 let next = table.row_ids(table.row_count()).next();
                 let ids = ids.committed(next);
-                if appended::has_uncommitted_groups(&source) {
-                    // which sets the ids too, and the row groups that a checkpoint keeps
-                    table.keep_in_file(appended::with_committed_ids(&source, ids));
-                } else {
-                    table.keep_in_file(source);
+                let numbered = appended::with_committed_ids(&source, ids.clone());
+                // which sets the ids too, and the row groups that a checkpoint keeps
+                table.keep_in_file(numbered);
+                if !appended::has_uncommitted_groups(&source) {
                     table.set_row_ids(ids);
                 }
             }

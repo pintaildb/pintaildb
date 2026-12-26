@@ -94,6 +94,9 @@
 - **Metrics and data preparation in SQL:** `mse`, `rmse`, `mae`, `r2_score`, `accuracy`, `precision_score`, `recall_score`, `f1_score`,
   `log_loss` and `roc_auc` judge predictions; `ml_split`, `one_hot`, `fit_scaler` and `scale` prepare the inputs. Macros of your own
   with these names are still used first ([#153](https://github.com/pintaildb/pintaildb/pull/153)).
+- **Naive Bayes in SQL:** `naive_bayes(label, [a, b])` learns to tell classes apart, one model for each group with `GROUP BY`.
+  `naive_bayes_predict(model, [a, b])` gives the most likely class, and `naive_bayes_proba` the probability of each
+  ([#164](https://github.com/pintaildb/pintaildb/pull/164)).
 - **Aggregates written in Rust** (`pintaildb::udf`) can run on all threads and count towards `memory_limit`: implement
   `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before
   ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
@@ -107,6 +110,11 @@
   version of PintailDB: `ATTACH 'old.db' AS old (READ_ONLY); ATTACH 'new.db' AS new; COPY FROM DATABASE old TO new`. Comments and
   triggers are not copied, so create them again; `CHECKPOINT` alone does not repair a file
   ([#156](https://github.com/pintaildb/pintaildb/pull/156)).
+- **Committed changes could be lost, without an error,** in a table of a database file: if a transaction had changed rows of the
+  table that were there before and another statement then deleted or updated some, rows added after that kept their values when a
+  later transaction updated or deleted them. `CHECKPOINT`, or closing the database, could then take forever. Versions up to 0.2.4
+  are affected. If you change rows in transactions (`BEGIN` … `COMMIT`), check that later changes to rows added in the same
+  session are there, and run missing ones again ([#166](https://github.com/pintaildb/pintaildb/pull/166)).
 - **Saving a view or macro with `UNION`, `EXCEPT` or `INTERSECT` could leave a database file that no longer opened,** in files of
   the storage versions v1.0.0, v1.2.0 and v1.4.0, also in those made by DuckDB. Files damaged this way open again; the view or macro
   is still listed, but its text is lost: create it again, or drop it. If DuckDB made the file, look for the text in a copy
@@ -198,6 +206,8 @@
 - `GROUP BY 1, x`, where `x` is the alias of the first column, gave wrong groups or an error, as did an alias that is a number
   such as `"0"`. `GROUP BY GROUPING SETS ((), ())` without aggregates gives one row for each set
   ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
+- A subquery can read a field of a struct that the query around it groups by: `SELECT (SELECT m.a + 1) FROM t GROUP BY m.a` was
+  an error ([#165](https://github.com/pintaildb/pintaildb/pull/165)).
 - A correlated subquery gave wrong results when the query around it groups by an expression and the subquery has the same
   expression over a column of its own, written without its table: in `SELECT month(o.d), (SELECT count(*) FROM refunds WHERE
   month(d) = month(o.d)) FROM orders o GROUP BY month(o.d)`, every month counted all refunds. Views and macros with such a query
@@ -263,15 +273,25 @@
   later when the file is opened again, outside a transaction. Up to 0.2.4 a filter could also miss the updated rows, checkpoints
   after it failed, and in some cases the file did not open. Check the tables that such a `MERGE` changed
   ([#163](https://github.com/pintaildb/pintaildb/pull/163)).
+- A subquery's own aggregate was taken for one of the outer query written the same way, which gave wrong results or an error: in
+  `SELECT (SELECT sum(x) + (SELECT sum(x) FROM u)) FROM t`, the inner `sum(x)` was that of `t`, not of `u`. Aggregates of the outer
+  query also work in derived tables and CTEs of a subquery, and with a subquery in their FILTER; both were errors
+  ([#167](https://github.com/pintaildb/pintaildb/pull/167)).
 
 ### Performance
 
+- After a `DELETE` of a few rows from a table in a file, a filter still skips the row groups that can't have a match. Until now
+  it read its column in all of them, up to the next checkpoint
+  ([#169](https://github.com/pintaildb/pintaildb/pull/169)).
 - `median`, `quantile_cont` and `quantile_disc` of many numbers, dates and times find their values on all threads, and no
   longer copy them all into one list first
   ([#148](https://github.com/pintaildb/pintaildb/pull/148)).
 - `first`, `last`, `any_value`, `arg_min` and `arg_max` without GROUP BY use all threads, and so do sums and other aggregates in
   the same SELECT. The result stays that of one thread
   ([#131](https://github.com/pintaildb/pintaildb/pull/131)).
+- Queries on workers use all threads of each worker, also for the rows that workers send each other: joins and GROUP BY
+  behind such an exchange ran on one thread before
+  ([#132](https://github.com/pintaildb/pintaildb/pull/132)).
 - `first`, `last` and `any_value` with ORDER BY several columns are about 3 to 4 times as fast, and so are `arg_min` and
   `arg_max` of DOUBLE, FLOAT, BOOLEAN and INTERVAL values
   ([#118](https://github.com/pintaildb/pintaildb/pull/118)).
@@ -374,6 +394,8 @@
   ([#134](https://github.com/pintaildb/pintaildb/pull/134)).
 - Queries on columns of lists, structs and maps in a database file are faster, above all on several threads: only the rows
   that are asked for are read, not a whole row group at once ([#144](https://github.com/pintaildb/pintaildb/pull/144)).
+- Lists and maps take less room in a database file: where each one ends is now compressed as in DuckDB. Existing files get
+  smaller as their tables are saved again ([#145](https://github.com/pintaildb/pintaildb/pull/145)).
 
 ## 0.2.3
 
