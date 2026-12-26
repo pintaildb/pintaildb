@@ -6330,6 +6330,12 @@ struct MemoizedStatistics {
     files: Option<crate::execution::multi_file::FileList>,
     files_for_stats: usize,
     columns: HashMap<usize, Option<crate::catalog::ColumnStatistics>>,
+    /// by column, [`scan_distinct_counts`] of these files, or of the first of them
+    distinct: Option<(
+        crate::execution::multi_file::FileList,
+        usize,
+        HashMap<usize, Option<u64>>,
+    )>,
     /// what comes after the files' columns (`file_row_number`), once worked out
     after: Option<Vec<Option<crate::catalog::ColumnStatistics>>>,
 }
@@ -6685,6 +6691,7 @@ fn file_scan_statistics(
             *memo = MemoizedStatistics {
                 files: Some(scan.files.clone()),
                 files_for_stats: scan.files_for_stats,
+                distinct: memo.distinct.take(),
                 ..Default::default()
             };
         }
@@ -6713,6 +6720,133 @@ fn file_scan_statistics(
         .collect();
     result.extend(memo.after.iter().flatten().cloned());
     result
+}
+
+/// About how many distinct values the columns `wanted` says (all without it) have in the files of a scan, from the
+/// counts that writers store for row groups with a dictionary: `None` for a column without any, and the others.
+/// Of several files of which the bind opened only the first, as many for each as that one has, like [`scan_cardinality`].
+pub fn scan_distinct_counts(scan: &ParquetScanData, wanted: Option<&[bool]>) -> Vec<Option<u64>> {
+    let columns = scan.names.len();
+    let unknown = vec![None; columns];
+    if scan.initial_reader_pruned {
+        return unknown;
+    }
+    let wants = |column: usize| wanted.is_none_or(|wanted| wanted.get(column).copied().unwrap_or(true));
+    let of_these = |distinct: &(crate::execution::multi_file::FileList, usize, _)| {
+        distinct.0.same(&scan.files) && distinct.1 == scan.files_for_stats
+    };
+    let missing: Vec<usize> = {
+        let mut memo = scan.statistics.0.lock();
+        memo.distinct = memo.distinct.take().filter(|distinct| of_these(distinct));
+        let has = |column: usize| {
+            memo.distinct
+                .as_ref()
+                .is_some_and(|(_, _, counts)| counts.contains_key(&column))
+        };
+        (0..columns).filter(|&column| wants(column) && !has(column)).collect()
+    };
+    if !missing.is_empty() {
+        let counts = compute_distinct_counts(scan, &missing);
+        let mut memo = scan.statistics.0.lock();
+        let (_, _, known) = memo
+            .distinct
+            .get_or_insert_with(|| (scan.files.clone(), scan.files_for_stats, HashMap::new()));
+        known.extend(missing.into_iter().zip(counts));
+    }
+    let memo = scan.statistics.0.lock();
+    let Some((_, _, counts)) = &memo.distinct else {
+        return unknown;
+    };
+    (0..columns)
+        .map(|column| counts.get(&column).copied().flatten().filter(|_| wants(column)))
+        .collect()
+}
+
+/// [`scan_distinct_counts`] of `columns` worked out of the footers.
+fn compute_distinct_counts(scan: &ParquetScanData, columns: &[usize]) -> Vec<Option<u64>> {
+    let mut counts = vec![DistinctCounts::default(); columns.len()];
+    let opened = match all_files_opened(scan) {
+        true => scan.files.all().map(|files| (files, 1)),
+        // (the number of files as `scan_cardinality` has it)
+        false => scan.files.first().and_then(|first| {
+            let (found, all) = scan.files.count(500)?;
+            Ok((first.into_iter().collect(), if all { found } else { found * 2 }))
+        }),
+    };
+    let Ok((files, times)) = opened else {
+        return vec![None; columns.len()];
+    };
+    for path in &files {
+        let Ok((metadata, _)) = scan.footers.metadata(path) else {
+            return vec![None; columns.len()];
+        };
+        let top = TopLeaves::of(&metadata);
+        for (counts, &column) in counts.iter_mut().zip(columns) {
+            let leaf = statistics_leaf(scan, &metadata, &top, column, path);
+            for group in metadata.row_groups() {
+                let rows = group.num_rows().max(0) as u64;
+                match leaf.and_then(|leaf| group.column(leaf).statistics()) {
+                    Some(statistics) => {
+                        let bounds = match (statistics.min_bytes_opt(), statistics.max_bytes_opt()) {
+                            (Some(min), Some(max)) if statistics.min_is_exact() && statistics.max_is_exact() => {
+                                Some((min, max))
+                            }
+                            _ => None,
+                        };
+                        let nulls = statistics.null_count_opt().unwrap_or(0);
+                        counts.add(rows.saturating_sub(nulls), statistics.distinct_count_opt(), bounds);
+                    }
+                    None => counts.add(rows, None, None),
+                }
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .map(|counts| Some(counts.total()?.saturating_mul(times as u64)))
+        .collect()
+}
+
+/// The distinct values of a column over its row groups. Their sum is the most there can be. Row groups that begin and
+/// end with the same values are taken to have the same ones: a column of a few values has all of them in each, while
+/// those of one whose values change along the file differ in their bounds too.
+#[derive(Debug, Default, Clone)]
+struct DistinctCounts {
+    /// whether a row group said how many it has
+    counted: bool,
+    /// of row groups without bounds
+    apart: u64,
+    /// by least and greatest value, the most that a row group with them has
+    by_bounds: HashMap<(Vec<u8>, Vec<u8>), u64>,
+}
+
+impl DistinctCounts {
+    /// Adds a row group of `values` values that are not NULL, `distinct` different ones if it says.
+    fn add(&mut self, values: u64, distinct: Option<u64>, bounds: Option<(&[u8], &[u8])>) {
+        if values == 0 {
+            return;
+        }
+        // none in a row group that has values is no count
+        let distinct = distinct.filter(|&distinct| distinct > 0);
+        self.counted |= distinct.is_some();
+        // without one, each value can be another
+        let most = distinct.map_or(values, |distinct| distinct.min(values));
+        match (distinct, bounds) {
+            (Some(_), Some((min, max))) => {
+                let same = self.by_bounds.entry((min.to_vec(), max.to_vec())).or_default();
+                *same = most.max(*same);
+            }
+            _ => self.apart = self.apart.saturating_add(most),
+        }
+    }
+
+    fn total(self) -> Option<u64> {
+        let total = self
+            .by_bounds
+            .values()
+            .fold(self.apart, |total, &most| total.saturating_add(most));
+        self.counted.then_some(total)
+    }
 }
 
 /// [`file_scan_statistics`] worked out of the footers, of the columns `wanted` says (the others `None`).

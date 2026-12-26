@@ -388,6 +388,8 @@
   fast ([#182](https://github.com/pintaildb/pintaildb/pull/182)).
 - Reading lists, arrays and structs of a database file with a filter that keeps about one row in ten or fewer is up to 3 times
   as fast on 8 threads, and takes less memory ([#185](https://github.com/pintaildb/pintaildb/pull/185)).
+- A filter that computes with a field of a STRUCT column in a database file, such as `s.a % 10 = 0`, reads only that field: with 20
+  fields it is about 8 times as fast ([#192](https://github.com/pintaildb/pintaildb/pull/192)).
 - `x <> ANY (SELECT …)` and other comparisons with a subquery that the query can't turn into a join are 14 to 38 times as
   fast on one thread, and 60 times or more on eight. For every row, each thread asked for the subquery's result, one thread
   after another, so that more threads could make them slower
@@ -399,6 +401,9 @@
 - GROUP BY on workers with about as many groups as rows no longer groups the rows twice: each worker finds out from its first
   rows whether grouping them before it sends them is worth it. 60 million rows of as many groups on two workers take 3.9
   instead of 5.0 s and 30% less memory ([#171](https://github.com/pintaildb/pintaildb/pull/171)).
+- `GROUP BY` and `DISTINCT` of Parquet columns are planned with the counts of distinct values that the files store. Until now a
+  text column was taken to have as many values as rows, so four groups of 60 million rows looked like 60 million
+  ([#191](https://github.com/pintaildb/pintaildb/pull/191)).
 
 ## 0.2.5
 
