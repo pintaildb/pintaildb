@@ -1,7 +1,7 @@
 // What the notebook's session holds: an open transaction, ended from the header, and the temporary tables.
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
-import { cell, meta, runIn } from './helpers';
+import { cell, meta, runIn, showData } from './helpers';
 import { startServer } from './server';
 
 const accessible = async (page: Page) => {
@@ -37,7 +37,7 @@ for (const scheme of ['light', 'dark'] as const) {
       await accessible(page);
       // on a phone's width the header's buttons and the choices stay on the screen
       await page.setViewportSize({ width: 420, height: 800 });
-      for (const shown of [badge, choices, page.getByRole('button', { name: 'Notebook menu' }), page.getByRole('button', { name: 'Show or hide the inputs and tables' })]) {
+      for (const shown of [badge, choices, page.getByRole('button', { name: 'Notebook menu' }), page.getByRole('button', { name: 'Show or hide the sidebar' })]) {
         await expect(shown).toBeInViewport({ ratio: 1 });
       }
       await accessible(page);
@@ -66,6 +66,7 @@ test('temporary tables show in the Tables panel, and drop', async ({ page }) => 
   try {
     await page.setViewportSize({ width: 1300, height: 800 });
     await page.goto(server.url);
+    await showData(page);
     const tree = page.getByRole('list', { name: 'Tables and columns' });
     await runIn(cell(page, 0), 'CREATE TABLE kept AS SELECT 1 AS a; CREATE TEMP TABLE short_lived AS SELECT 2 AS b');
     await expect(tree).toContainText('temporary · this session');

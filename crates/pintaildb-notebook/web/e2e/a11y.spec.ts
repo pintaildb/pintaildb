@@ -1,7 +1,7 @@
 // Accessibility: axe finds no WCAG 2.1 A/AA problems on the notebook's views, in light and in dark.
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
-import { cell, open, runIn } from './helpers';
+import { cell, open, runIn, showData } from './helpers';
 
 async function problems(page: Page, where: string): Promise<string[]> {
   const result = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
@@ -16,6 +16,9 @@ for (const scheme of ['light', 'dark'] as const) {
     await open(page);
     const found: string[] = [];
     found.push(...(await problems(page, 'start')));
+
+    await showData(page);
+    found.push(...(await problems(page, 'data pane')));
 
     const first = cell(page, 0);
     await runIn(first, "SELECT range AS n, 'row ' || range AS label, range * 1.5 AS amount, NULL AS nothing FROM range(50)");
@@ -36,7 +39,8 @@ for (const scheme of ['light', 'dark'] as const) {
     found.push(...(await problems(page, 'plan and export menu')));
     await first.locator('summary', { hasText: 'Export' }).click();
 
-    await page.getByRole('button', { name: 'Keyboard shortcuts' }).click();
+    await page.getByRole('button', { name: 'Notebook menu' }).click();
+    await page.getByRole('menuitem', { name: 'Keyboard shortcuts' }).click();
     found.push(...(await problems(page, 'shortcuts dialog')));
     await page.keyboard.press('Escape');
 
@@ -45,6 +49,7 @@ for (const scheme of ['light', 'dark'] as const) {
     found.push(...(await problems(page, 'stop dialog')));
     await page.keyboard.press('Escape');
 
+    await page.locator('.switch').getByRole('button', { name: 'Files' }).click();
     await page.getByRole('button', { name: 'New', exact: true }).click();
     found.push(...(await problems(page, 'new notebook dialog')));
 

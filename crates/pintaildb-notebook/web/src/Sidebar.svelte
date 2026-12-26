@@ -9,6 +9,8 @@
   import type { OutlineItem } from './notebook';
 
   interface Props {
+    /** the notebooks and outline, or the connections (the sidebar's Data pane) */
+    part: 'files' | 'connections';
     dir: string;
     notebooks: Listed[];
     current: string | null;
@@ -32,7 +34,7 @@
     /** a shared server's connections are its operator's: no section */
     withConnections?: boolean;
   }
-  let { dir, notebooks, current, untitled, onuntitled, onopen, onnew, onrefresh, ontrash, outline, inView, onjump, connections, canUse, onconnections, withConnections = true }: Props = $props();
+  let { part, dir, notebooks, current, untitled, onuntitled, onopen, onnew, onrefresh, ontrash, outline, inView, onjump, connections, canUse, onconnections, withConnections = true }: Props = $props();
   let panel = $state<Connections>();
 
   const FOLDED = 'pintaildb-notebook-folded';
@@ -73,6 +75,7 @@
 {/snippet}
 
 <aside class="side">
+  {#if part === 'files'}
   <section>
     <div class="head">
       <h2>
@@ -143,7 +146,7 @@
     {/if}
   </section>
 
-  {#if withConnections}
+  {:else if withConnections}
   <section>
     <div class="head">
       <h2>
@@ -168,7 +171,7 @@
   /* the heading folds its section */
   .fold { display: flex; align-items: center; gap: 6px; border: 0; background: none; color: inherit; font: inherit; padding: 2px 4px 2px 2px; margin-left: -2px; border-radius: 4px; cursor: pointer; }
   .fold:hover { color: var(--ink); }
-  .fold:focus-visible { outline: 2px solid var(--kw); }
+  .fold:focus-visible { outline: 2px solid var(--acc); }
   .chev { flex: none; transition: transform 0.12s; }
   .chev.shut { transform: rotate(-90deg); }
   .dir { font-size: 12px; color: var(--mute); margin: 0 0 6px 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -176,7 +179,7 @@
   .list { list-style: none; margin: 0 0 4px; padding: 0; }
   .list button { width: 100%; text-align: left; border: 0; background: none; color: var(--ink); font: inherit; padding: 6px 8px; border-radius: 6px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
   .list button:hover { background: var(--active); }
-  .list button:focus-visible { outline: 2px solid var(--kw); }
+  .list button:focus-visible { outline: 2px solid var(--acc); }
   /* the open notebook: the blue tint of the selected cell */
   .list button.active { background: var(--cell-on-cursor-line); }
   .nb button { display: flex; align-items: baseline; gap: 6px; }
@@ -188,7 +191,7 @@
   .nb .age { flex: none; color: var(--mute); font-size: 11.5px; font-variant-numeric: tabular-nums; }
   .trash { border: 0; background: none; color: var(--mute); font: 13px Inter, system-ui, sans-serif; padding: 4px 8px; border-radius: 6px; cursor: pointer; }
   .trash:hover { color: var(--ink); background: var(--active); }
-  .trash:focus-visible { outline: 2px solid var(--kw); }
+  .trash:focus-visible { outline: 2px solid var(--acc); }
   .empty { color: var(--mute); font-size: 13px; padding: 4px 8px; }
   .outline button { padding-top: 4px; padding-bottom: 4px; font-size: 13.5px; }
   .outline .top { font-weight: 600; }

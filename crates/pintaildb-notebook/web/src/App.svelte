@@ -102,7 +102,6 @@
   let newLink = $state('');
   let newLinkError = $state('');
   let menuOpen = $state(false);
-  let themeOpen = $state(false);
   // the file changed or went on disk: the header's save state opens the choices
   let diskOpen = $state(false);
   // a cell began a transaction and none has ended it: the header says so, and opens its ends
@@ -119,12 +118,14 @@
   const narrowQuery = window.matchMedia('(max-width: 760px)');
   let narrow = $state(narrowQuery.matches);
   let sidebarOpen = $state(!narrowQuery.matches && store.get('pintaildb-notebook-sidebar', true));
-  // the tables panel, on the right: beside the cells in a wide window, else a drawer over them
-  const DATA = 'pintaildb-notebook-tables';
-  const dockQuery = window.matchMedia('(min-width: 1100px)');
-  let docked = $state(dockQuery.matches);
-  let dataOpen = $state(dockQuery.matches && store.get(DATA, true));
-  // the right panel's tab: the notebook's inputs, or the tables
+  const PANE = 'pintaildb-notebook-pane';
+  // the sidebar's two panes: the notebooks and outline, or the inputs, tables and connections
+  let pane = $state<'files' | 'data'>(store.get<string>(PANE, 'files') === 'data' ? 'data' : 'files');
+  function pickPane(next: 'files' | 'data') {
+    pane = next;
+    store.set(PANE, next);
+  }
+  // the Data pane's tab: the notebook's inputs, or the tables
   const SIDE_TAB = 'pintaildb-notebook-side-tab';
   let sideTab = $state<'inputs' | 'tables'>(store.get<string>(SIDE_TAB, 'tables') === 'inputs' ? 'inputs' : 'tables');
   // a changed input runs the cells that read it, unless turned off in the Inputs panel
@@ -267,17 +268,15 @@
       } else if (e.key === 'Escape' && dialog) {
         e.preventDefault();
         closeDialog();
-      } else if (e.key === 'Escape' && (menuOpen || themeOpen || diskOpen || transactionOpen)) {
-        menuOpen = themeOpen = diskOpen = transactionOpen = false;
+      } else if (e.key === 'Escape' && (menuOpen || diskOpen || transactionOpen)) {
+        menuOpen = diskOpen = transactionOpen = false;
       } else if (e.key === 'Escape' && cellMenu) {
         const id = cellMenu;
         cellMenu = null;
         document.getElementById(`more-${id}`)?.focus();
-      } else if (e.key === 'Escape' && narrow && sidebarOpen) {
-        sidebarOpen = false;
-      } else if (e.key === 'Escape' && !docked && dataOpen && !document.querySelector('.peek')) {
+      } else if (e.key === 'Escape' && narrow && sidebarOpen && !document.querySelector('.peek')) {
         // (a table's first rows, open over the drawer, close first)
-        dataOpen = false;
+        sidebarOpen = false;
       } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'z' && !dialog && !editable(e.target) && undos.length) {
         e.preventDefault();
         undoDelete();
@@ -293,14 +292,9 @@
       narrow = narrowQuery.matches;
       sidebarOpen = !narrow && store.get('pintaildb-notebook-sidebar', true);
     };
-    const docking = () => {
-      docked = dockQuery.matches;
-      dataOpen = docked && store.get(DATA, true);
-    };
     const closeMenu = (e: MouseEvent) => {
       const inside = (wrap: string) => !!(e.target as Element).closest?.(wrap);
       if (menuOpen && !inside('.menu-wrap.notebook')) menuOpen = false;
-      if (themeOpen && !inside('.menu-wrap.theme')) themeOpen = false;
       if (diskOpen && !inside('.menu-wrap.disk')) diskOpen = false;
       if (transactionOpen && !inside('.menu-wrap.transaction')) transactionOpen = false;
       if (cellMenu && !(e.target as Element).closest?.('.more')) cellMenu = null;
@@ -317,7 +311,6 @@
     window.addEventListener('dragleave', dragLeave, true);
     window.addEventListener('drop', dropFiles, true);
     narrowQuery.addEventListener('change', narrowed);
-    dockQuery.addEventListener('change', docking);
     // notebooks made or deleted outside the page (another editor, git pull) show when you come back to it, and every
     // half minute while it is in view
     const relist = (unattended = false) => {
@@ -352,7 +345,6 @@
       window.removeEventListener('dragleave', dragLeave, true);
       window.removeEventListener('drop', dropFiles, true);
       narrowQuery.removeEventListener('change', narrowed);
-      dockQuery.removeEventListener('change', docking);
     };
   });
 
@@ -561,7 +553,6 @@
 
   function afterChoice() {
     if (narrow) sidebarOpen = false;
-    if (!docked) dataOpen = false;
   }
 
   /** Opens notebook `target`; false when it couldn't be read (a toast says why). */
@@ -1172,7 +1163,8 @@
   function showSide(tab: 'inputs' | 'tables') {
     sideTab = tab;
     store.set(SIDE_TAB, tab);
-    if (!dataOpen) toggleData();
+    pickPane('data');
+    sidebarOpen = true;
   }
 
   /** Opens the Inputs panel's form for a new input `name`, of the kind cell `id`'s SQL suggests. */
@@ -1226,9 +1218,10 @@
   $effect(() => {
     void generation;
     untrack(() => {
-      if (loaded && docked && cells.some(inPanelOnly)) {
+      if (loaded && !narrow && cells.some(inPanelOnly)) {
         sideTab = 'inputs';
-        dataOpen = true;
+        pane = 'data';
+        sidebarOpen = true;
       }
     });
   });
@@ -1349,7 +1342,7 @@
         ? [{ id: 'stop-server', label: 'Stop the notebook server…', group: 'Notebook', run: stopDialog }]
         : []),
       { id: 'sidebar', label: sidebarOpen ? 'Hide the sidebar' : 'Show the sidebar', group: 'View', run: toggleSidebar },
-      { id: 'tables', label: dataOpen ? 'Hide the tables' : 'Show the tables', group: 'View', run: toggleData },
+      { id: 'tables', label: dataShown ? 'Hide the tables' : 'Show the tables', group: 'View', run: toggleData },
       ...themes.map((t) => ({ id: `theme-${t}`, label: `Theme: ${themeName[t]}`, group: 'View', run: () => pickTheme(t) })),
       { id: 'keys', label: 'Keyboard shortcuts', group: 'View', keys: '?', run: () => (dialog = { kind: 'keys' }) },
       ...outline.map((o, i) => ({ id: `go-${i}`, label: o.named ? `as ${o.text}` : o.text, group: 'Go to', run: () => jumpTo(o.id) })),
@@ -1473,14 +1466,13 @@
   function toggleSidebar() {
     sidebarOpen = !sidebarOpen;
     if (!narrow) store.set('pintaildb-notebook-sidebar', sidebarOpen);
-    // one drawer at a time
-    if (sidebarOpen && narrow && !docked) dataOpen = false;
   }
 
+  const dataShown = $derived(sidebarOpen && pane === 'data');
   function toggleData() {
-    dataOpen = !dataOpen;
-    if (docked) store.set(DATA, dataOpen);
-    if (dataOpen && narrow) sidebarOpen = false;
+    if (dataShown) return pickPane('files');
+    pickPane('data');
+    sidebarOpen = true;
   }
 
   function skipToCells(e: MouseEvent) {
@@ -1526,11 +1518,10 @@
   }
 
   const themes: ThemeChoice[] = ['system', 'light', 'dark'];
-  const themeIcon = { system: '◐', light: '☀', dark: '☾' };
   const themeName = { system: 'System', light: 'Light', dark: 'Dark' };
   function pickTheme(choice: ThemeChoice) {
     chooseTheme(choice);
-    themeOpen = menuOpen = false;
+    menuOpen = false;
   }
 
   const nextCount = () => ++counter;
@@ -1565,7 +1556,7 @@
 <div
   class="app"
   class:narrow
-  style:grid-template-columns="{sidebarOpen && !narrow ? '250px ' : ''}minmax(0, 1fr){dataOpen && docked && conn.kind === 'ready' ? ' 300px' : ''}">
+  style:grid-template-columns="{sidebarOpen && !narrow && conn.kind === 'ready' ? '264px ' : ''}minmax(0, 1fr)">
   <a class="skip" href="#cells" onclick={skipToCells}>Skip to the cells</a>
   <header class="bar">
     <button class="icon" type="button" onclick={toggleSidebar} aria-label="Show or hide the sidebar" aria-expanded={sidebarOpen}>☰</button>
@@ -1660,11 +1651,14 @@
       </div>
     {/if}
     <span class="sp"></span>
+    <button class="find-action wide" type="button" onclick={() => (paletteOpen = true)} disabled={!loaded}>
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5" /><path d="M10.5 10.5 14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>Find an action<kbd>Ctrl/⌘+K</kbd>
+    </button>
     {#if runAll}
       <span class="progress">Running {runAll.at} of {runAll.total}</span>
       <button class="btn" type="button" onclick={stopRunning}>Stop</button>
     {:else}
-      <button class="btn pri" type="button" onclick={() => runCells(0)} disabled={!loaded} title="Ctrl/⌘+Shift+Enter">Run all</button>
+      <button class="btn pri run-all" type="button" onclick={() => runCells(0)} disabled={!loaded} title="Ctrl/⌘+Shift+Enter"><svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M3 1.5v9l8-4.5z" fill="currentColor" /></svg>Run all</button>
     {/if}
     <!-- saving is automatic: Save shows when a save failed, and Save as… for a notebook not in a file yet -->
     {#if !path}
@@ -1694,18 +1688,16 @@
             <button type="button" role="menuitem" onclick={showHistory}>History…</button>
             <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'delete', error: '' }))}>Delete…</button>
           {/if}
-          {#if narrow}
-            <hr />
-            {#each themes as t (t)}
-              <button type="button" role="menuitemradio" aria-checked={theme.choice === t} onclick={() => pickTheme(t)}>
-                <span class="tick" aria-hidden="true">{theme.choice === t ? '✓' : ''}</span>Theme: {themeName[t]}
-              </button>
-            {/each}
-            <hr />
-            <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (paletteOpen = true))}>Commands… <span class="key">Ctrl/⌘+K</span></button>
-            <button type="button" role="menuitem" onclick={openFind}>Find and replace… <span class="key">Ctrl/⌘+Shift+F</span></button>
-            <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'keys' }))}>Keyboard shortcuts</button>
-          {/if}
+          <hr />
+          {#each themes as t (t)}
+            <button type="button" role="menuitemradio" aria-checked={theme.choice === t} onclick={() => pickTheme(t)}>
+              <span class="tick" aria-hidden="true">{theme.choice === t ? '✓' : ''}</span>Theme: {themeName[t]}
+            </button>
+          {/each}
+          <hr />
+          <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (paletteOpen = true))}>Commands… <span class="key">Ctrl/⌘+K</span></button>
+          <button type="button" role="menuitem" onclick={openFind}>Find and replace… <span class="key">Ctrl/⌘+Shift+F</span></button>
+          <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'keys' }))}>Keyboard shortcuts</button>
           <hr />
           <button type="button" role="menuitem" onclick={restartDialog}>Restart the session…</button>
           {#if conn.kind === 'ready' && conn.info.can_stop && online}
@@ -1714,68 +1706,110 @@
         </div>
       {/if}
     </div>
-    <div class="menu-wrap theme wide">
-      <button
-        class="icon"
-        type="button"
-        onclick={() => (themeOpen = !themeOpen)}
-        aria-label="Theme: {themeName[theme.choice]}"
-        aria-haspopup="menu"
-        aria-expanded={themeOpen}
-        title="Theme: {themeName[theme.choice]}">{themeIcon[theme.choice]}</button>
-      {#if themeOpen}
-        <div class="menu" role="menu" aria-label="Theme">
-          {#each themes as t (t)}
-            <button type="button" role="menuitemradio" aria-checked={theme.choice === t} onclick={() => pickTheme(t)}>
-              <span class="tick" aria-hidden="true">{theme.choice === t ? '✓' : ''}</span><span class="glyph" aria-hidden="true">{themeIcon[t]}</span>{themeName[t]}
-            </button>
-          {/each}
-        </div>
-      {/if}
-    </div>
-    <button class="icon wide" type="button" onclick={() => (dialog = { kind: 'keys' })} aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
-    <button class="icon tables-toggle" class:on={dataOpen} type="button" onclick={toggleData} aria-label="Show or hide the inputs and tables" aria-expanded={dataOpen} title="Inputs, tables and columns"
-      ><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M1.75 6.25h12.5M1.75 9.75h12.5M6 6.25v7" fill="none" stroke="currentColor" stroke-width="1.2" /></svg></button>
-    {#if conn.kind === 'ready'}
-      <span
-        class="conn"
-        class:ok={online}
-        class:bad={!online && !connection.refused && !connection.stopped}
-        class:warn={connection.refused}
-        title={online ? conn.info.database : connection.refused ? 'The server started again: it needs the new link' : connection.stopped ? 'The notebook server was stopped from this page' : 'The notebook server is not answering'}
-        ><span class="label">{online ? `${fileName(conn.info.database)}${conn.info.read_only ? ' · read-only' : ''}` : connection.refused ? 'needs the new link' : connection.stopped ? 'stopped' : 'not connected'}</span></span>
-    {:else if conn.kind === 'error'}
-      <span class="conn" class:bad={!connection.refused} class:warn={connection.refused}><span class="label">{connection.refused ? 'needs the link' : 'not connected'}</span></span>
-    {:else}
-      <span class="conn"><span class="label">connecting…</span></span>
-    {/if}
   </header>
 
   {#if sidebarOpen && conn.kind === 'ready'}
     {#if narrow}
       <div class="drawer-scrim" role="presentation" onclick={() => (sidebarOpen = false)}></div>
     {/if}
-    <Sidebar
-      dir={conn.info.notebook_dir}
-      {notebooks}
-      current={path}
-      untitled={path === null || scratchKept}
-      onuntitled={goUntitled}
-      onopen={(p) => (afterChoice(), open(p))}
-      onnew={() => (afterChoice(), nameDialog('new'))}
-      onrefresh={refreshList}
-      ontrash={() => (afterChoice(), (dialog = { kind: 'trash' }))}
-      {outline}
-      {inView}
-      onjump={jumpTo}
-      connections={usedConnections}
-      canUse={path !== null}
-      withConnections={!conn.info.shared}
-      onconnections={(names) => {
-        usedConnections = names;
-        changed();
-      }}
-    />
+    <div class="left">
+      <div class="switch" role="group" aria-label="Sidebar">
+        <button type="button" aria-pressed={pane === 'files'} onclick={() => pickPane('files')}>Files</button>
+        <button type="button" aria-pressed={pane === 'data'} onclick={() => pickPane('data')}>Data{#if panelInputs.length}<span class="count">{panelInputs.length}</span>{/if}</button>
+      </div>
+      {#if pane === 'files'}
+      <Sidebar
+        part="files"
+        dir={conn.info.notebook_dir}
+        {notebooks}
+        current={path}
+        untitled={path === null || scratchKept}
+        onuntitled={goUntitled}
+        onopen={(p) => (afterChoice(), open(p))}
+        onnew={() => (afterChoice(), nameDialog('new'))}
+        onrefresh={refreshList}
+        ontrash={() => (afterChoice(), (dialog = { kind: 'trash' }))}
+        {outline}
+        {inView}
+        onjump={jumpTo}
+        connections={usedConnections}
+        canUse={path !== null}
+        withConnections={!conn.info.shared}
+        onconnections={(names) => {
+          usedConnections = names;
+          changed();
+        }}
+      />
+      {:else}
+        <aside class="data" aria-label="Inputs and tables">
+          <div class="side-tabs">
+            <div class="tablist" role="tablist" aria-label="Data">
+            <button type="button" role="tab" id="side-tab-inputs" aria-selected={sideTab === 'inputs'} aria-controls="side-inputs" onclick={() => showSide('inputs')}
+              >Inputs{#if panelInputs.length}<span class="count">{panelInputs.length}</span>{/if}</button>
+            <button type="button" role="tab" id="side-tab-tables" aria-selected={sideTab === 'tables'} aria-controls="side-tables-panel" onclick={() => showSide('tables')}>Tables</button>
+            </div>
+          </div>
+          {#if sideTab === 'inputs'}
+            <div id="side-inputs" role="tabpanel" aria-labelledby="side-tab-inputs">
+              <InputsPanel
+                bind:this={inputsPanel}
+                inputs={panelInputs}
+                {runOnChange}
+                onrunonchange={(run) => {
+                  runOnChange = run;
+                  store.set(RUN_ON_CHANGE, run);
+                }}
+                nameTaken={(n, except) => cells.some((c) => c.id !== except && c.name?.toLowerCase() === n.toLowerCase())}
+                oncommit={inputChanged}
+                onspec={(id, spec) => {
+                  const cell = cells.find((c) => c.id === id);
+                  if (cell) {
+                    cell.input = spec;
+                    changed();
+                  }
+                }}
+                oncreate={createInput}
+                onedit={editInput}
+                ondelete={(id) => {
+                  hoveredInput = null;
+                  removeCell(id);
+                }}
+                onplace={placeInput}
+                ongoto={gotoCell}
+                onhover={(id) => (hoveredInput = id)} />
+            </div>
+          {:else}
+            <div id="side-tables-panel" role="tabpanel" aria-labelledby="side-tab-tables">
+              <SchemaTree oninsert={insertName} onquery={queryTable} />
+            </div>
+          {/if}
+        </aside>
+        {#if !conn.info.shared}
+        <Sidebar
+          part="connections"
+          dir={conn.info.notebook_dir}
+          {notebooks}
+          current={path}
+          untitled={path === null || scratchKept}
+          onuntitled={goUntitled}
+          onopen={(p) => (afterChoice(), open(p))}
+          onnew={() => (afterChoice(), nameDialog('new'))}
+          onrefresh={refreshList}
+          ontrash={() => (afterChoice(), (dialog = { kind: 'trash' }))}
+          {outline}
+          {inView}
+          onjump={jumpTo}
+          connections={usedConnections}
+          canUse={path !== null}
+          withConnections={!conn.info.shared}
+          onconnections={(names) => {
+            usedConnections = names;
+            changed();
+          }}
+        />
+        {/if}
+      {/if}
+    </div>
   {/if}
 
   {#if paletteOpen}
@@ -1841,7 +1875,7 @@
           <button type="button" onclick={() => addCell(i, 'input')}>+ Input</button>
           <button type="button" onclick={() => addCell(i, 'run')} title="A cell that runs another notebook's cells here">+ Run notebook</button>
         </div>
-        <section data-cell={cell.id} class="cell" class:reads-hovered={hoveredReaders.has(cell.id)} class:on={focused === cell.id} class:md={cell.kind === 'markdown'} class:running={runningCells[cell.id]} class:menu-open={cellMenu === cell.id} aria-label="Cell {shown[cell.id]}">
+        <section data-cell={cell.id} class="cell" class:reads-hovered={hoveredReaders.has(cell.id)} class:on={focused === cell.id} class:md={cell.kind === 'markdown'} class:in={cell.kind === 'input'} class:running={runningCells[cell.id]} class:menu-open={cellMenu === cell.id} aria-label="Cell {shown[cell.id]}">
           {#if cell.kind === 'sql'}
             <SqlCell
               bind:this={refs[cell.id]}
@@ -2003,58 +2037,26 @@
     {/if}
   </main>
 
-  {#if dataOpen && conn.kind === 'ready'}
-    {#if !docked}
-      <div class="drawer-scrim" role="presentation" onclick={() => (dataOpen = false)}></div>
-    {/if}
-    <aside class="data" class:drawer={!docked} aria-label="Inputs and tables">
-      <div class="side-tabs">
-        <div class="tablist" role="tablist" aria-label="Right panel">
-        <button type="button" role="tab" id="side-tab-inputs" aria-selected={sideTab === 'inputs'} aria-controls="side-inputs" onclick={() => showSide('inputs')}
-          >Inputs{#if panelInputs.length}<span class="count">{panelInputs.length}</span>{/if}</button>
-        <button type="button" role="tab" id="side-tab-tables" aria-selected={sideTab === 'tables'} aria-controls="side-tables-panel" onclick={() => showSide('tables')}>Tables</button>
-        </div>
-        <button class="side-close" type="button" onclick={toggleData} aria-label="Hide the panel" title="Hide the panel">✕</button>
-      </div>
-      {#if sideTab === 'inputs'}
-        <div id="side-inputs" role="tabpanel" aria-labelledby="side-tab-inputs">
-          <InputsPanel
-            bind:this={inputsPanel}
-            inputs={panelInputs}
-            {runOnChange}
-            onrunonchange={(run) => {
-              runOnChange = run;
-              store.set(RUN_ON_CHANGE, run);
-            }}
-            nameTaken={(n, except) => cells.some((c) => c.id !== except && c.name?.toLowerCase() === n.toLowerCase())}
-            oncommit={inputChanged}
-            onspec={(id, spec) => {
-              const cell = cells.find((c) => c.id === id);
-              if (cell) {
-                cell.input = spec;
-                changed();
-              }
-            }}
-            oncreate={createInput}
-            onedit={editInput}
-            ondelete={(id) => {
-              hoveredInput = null;
-              removeCell(id);
-            }}
-            onplace={placeInput}
-            ongoto={gotoCell}
-            onhover={(id) => (hoveredInput = id)} />
-        </div>
-      {:else}
-        <div id="side-tables-panel" role="tabpanel" aria-labelledby="side-tab-tables">
-          <SchemaTree oninsert={insertName} onquery={queryTable} />
-        </div>
-      {/if}
-    </aside>
-  {/if}
-
   <footer class="status">
+      {#if conn.kind === 'ready'}
+        <span
+          class="conn"
+          class:ok={online}
+          class:bad={!online && !connection.refused && !connection.stopped}
+          class:warn={connection.refused}
+          title={online ? conn.info.database : connection.refused ? 'The server started again: it needs the new link' : connection.stopped ? 'The notebook server was stopped from this page' : 'The notebook server is not answering'}
+          ><span class="label">{online ? `${fileName(conn.info.database)}${conn.info.read_only ? ' · read-only' : ''}` : connection.refused ? 'needs the new link' : connection.stopped ? 'stopped' : 'not connected'}</span></span>
+      {:else if conn.kind === 'error'}
+        <span class="conn" class:bad={!connection.refused} class:warn={connection.refused}><span class="label">{connection.refused ? 'needs the link' : 'not connected'}</span></span>
+      {:else}
+        <span class="conn"><span class="label">connecting…</span></span>
+      {/if}
     {#if conn.kind === 'ready'}
+      {#if online}
+        <span>{Object.values(runningCells).some(Boolean) ? 'Running' : 'Idle'}</span>
+        <span>{transaction ? (transaction.aborted ? 'The transaction failed' : 'A transaction is open') : 'No open transaction'}</span>
+      {/if}
+      <span class="sp"></span>
       <span>PintailDB {conn.info.version}</span><span>{Object.keys(shown).length} {Object.keys(shown).length === 1 ? 'cell' : 'cells'}</span>
       {#if conn.info.shared}
         <span class="who">
@@ -2066,6 +2068,14 @@
     {:else}
       <span>&nbsp;</span>
     {/if}
+    <div class="phone-bar">
+      <button class="btn" type="button" onclick={() => addCell(cells.length, 'sql')} disabled={!loaded}>+ Cell</button>
+      {#if runAll}
+        <button class="btn" type="button" onclick={stopRunning}>Stop</button>
+      {:else}
+        <button class="btn pri" type="button" onclick={() => runCells(0)} disabled={!loaded}>Run all</button>
+      {/if}
+    </div>
   </footer>
 </div>
 
@@ -2224,41 +2234,44 @@
 
 <style>
   .app { display: grid; grid-template-rows: auto 1fr auto; height: 100%; }
-  /* the tables panel: the third column, or a drawer from the right */
-  .data { border-left: 1px solid var(--line); background: var(--panel); padding: 0 12px 14px; overflow-y: auto; font-size: 14px; min-width: 0; }
-  .side-tabs { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 2px; margin: 0 -12px 12px; padding: 6px 8px 0; background: var(--panel); border-bottom: 1px solid var(--line); }
+  /* the sidebar: the Files and Data panes under one switch */
+  .left { border-right: 1px solid var(--line); background: var(--panel); overflow-y: auto; min-width: 0; font-size: 14px; }
+  .left > :global(.side) { border-right: 0; overflow: visible; }
+  .switch { position: sticky; top: 0; z-index: 6; display: flex; gap: 2px; margin: 0; padding: 10px 12px 4px; background: var(--panel); }
+  .switch button { flex: 1; border: 1px solid transparent; border-radius: 8px; background: var(--active); color: var(--mute); font: 500 13px Inter, system-ui, sans-serif; padding: 5px 0; cursor: pointer; display: inline-flex; justify-content: center; gap: 6px; }
+  .switch button[aria-pressed='true'] { background: var(--bg); border-color: var(--line); color: var(--ink); font-weight: 600; }
+  .switch button:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
+  .switch .count { font-size: 11.5px; color: var(--mute); }
+  .data { padding: 4px 12px 8px; min-width: 0; }
+  .side-tabs { display: flex; gap: 2px; margin: 0 -12px 12px; padding: 0 8px; border-bottom: 1px solid var(--line); }
   .side-tabs [role='tab'] { font: 600 13px Inter, system-ui, sans-serif; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--mute); padding: 8px 10px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
-  .side-tabs [role='tab'][aria-selected='true'] { color: var(--ink); border-bottom-color: var(--kw); }
-  .side-tabs [role='tab']:focus-visible, .side-close:focus-visible { outline: 2px solid var(--kw); outline-offset: -2px; }
+  .side-tabs [role='tab'][aria-selected='true'] { color: var(--ink); border-bottom-color: var(--acc); }
+  .side-tabs [role='tab']:focus-visible { outline: 2px solid var(--acc); outline-offset: -2px; }
   .side-tabs .tablist { display: flex; gap: 2px; }
   .side-tabs .count { font-weight: 500; font-size: 11.5px; color: var(--mute); }
-  .side-close { margin-left: auto; border: 1px solid transparent; background: none; color: var(--mute); border-radius: 6px; padding: 2px 7px; cursor: pointer; }
-  .side-close:hover { border-color: var(--line); color: var(--ink); }
-  .cell.reads-hovered { outline: 2px solid var(--kw); outline-offset: 2px; }
-  .data.drawer { position: fixed; top: 51px; bottom: 0; right: 0; width: min(340px, 90vw); z-index: 10; box-shadow: -8px 0 24px rgb(0 0 0 / 0.12); }
-  .tables-toggle.on { color: var(--cell-on-bar); }
+  .cell.reads-hovered { outline: 2px solid var(--acc); outline-offset: 2px; }
   .skip { position: absolute; left: 8px; top: -60px; z-index: 40; background: var(--ink); color: var(--bg); padding: 8px 12px; border-radius: 8px; }
   .skip:focus { top: 8px; }
   .bar { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; padding: 0 14px; height: 51px; box-sizing: border-box; border-bottom: 1px solid var(--line); background: var(--bg); min-width: 0; }
   /* the title is a button: a click renames in place */
   .title { font: 600 15px Inter, system-ui, sans-serif; color: var(--ink); background: none; border: 1px solid transparent; border-radius: 6px; padding: 3px 6px; margin-left: -7px; cursor: text; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40ch; min-width: 4ch; flex-shrink: 1; }
   .title:hover:not(:disabled) { border-color: var(--line); }
-  .title:focus-visible { outline: 2px solid var(--kw); }
+  .title:focus-visible { outline: 2px solid var(--acc); }
   .title:disabled { cursor: default; }
   .title-edit { position: relative; flex: 0 1 36ch; min-width: 12ch; margin-left: -7px; }
   .title-edit .named { gap: 4px; }
-  .title-edit input { font: 600 15px Inter, system-ui, sans-serif; color: var(--ink); background: var(--bg); border: 1px solid var(--kw); border-radius: 6px; padding: 3px 6px; outline: none; }
+  .title-edit input { font: 600 15px Inter, system-ui, sans-serif; color: var(--ink); background: var(--bg); border: 1px solid var(--acc); border-radius: 6px; padding: 3px 6px; outline: none; }
   .title-edit input[aria-invalid='true'] { border-color: var(--err); }
   .title-error { position: absolute; left: 0; top: 36px; z-index: 30; margin: 0; width: max-content; max-width: 46ch; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--err); background: var(--errbg); color: var(--err); font-size: 13px; }
   .disk-btn { display: inline-flex; align-items: center; gap: 4px; border: 1px solid transparent; background: none; border-radius: 6px; padding: 3px 6px; cursor: pointer; font-family: inherit; }
   .disk-btn:hover { border-color: currentColor; }
-  .disk-btn:focus-visible { outline: 2px solid var(--kw); }
+  .disk-btn:focus-visible { outline: 2px solid var(--acc); }
   .menu.pop { left: 0; right: auto; width: 340px; white-space: normal; }
   .menu.pop p { margin: 4px 10px 8px; font-size: 13px; line-height: 1.45; color: var(--mute); }
   .menu.pop p b { color: var(--ink); font-weight: 600; word-break: break-all; }
   .menu.pop button { display: flex; flex-direction: column; white-space: normal; }
   .menu.pop button span { font-size: 12px; color: var(--mute); }
-  .menu .tick { display: inline-block; width: 16px; color: var(--kw); }
+  .menu .tick { display: inline-block; width: 16px; color: var(--acc); }
   .menu .glyph { display: inline-block; width: 20px; }
   .menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; width: auto; }
   .save { font-size: 13px; color: var(--mute); white-space: nowrap; }
@@ -2272,7 +2285,7 @@
   .btn.pri, .dialog :global(.btn.pri) { background: var(--cell-on-bar); color: var(--on-accent); border-color: var(--cell-on-bar); }
   .btn.pri:hover:not(:disabled), .dialog :global(.btn.pri:hover:not(:disabled)) { border-color: var(--cell-on-bar); filter: brightness(1.08); }
   .btn.pri.danger, .dialog :global(.btn.pri.danger) { background: var(--err); border-color: var(--err); color: var(--bg); }
-  .btn:focus-visible, .dialog :global(.btn:focus-visible), .icon:focus-visible { outline: 2px solid var(--kw); outline-offset: 2px; }
+  .btn:focus-visible, .dialog :global(.btn:focus-visible), .icon:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
   .icon { width: 34px; height: 34px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 8px; cursor: pointer; font-size: 15px; flex-shrink: 0; }
   .icon:disabled { opacity: 0.5; cursor: default; }
   .menu-wrap { position: relative; flex-shrink: 0; }
@@ -2287,13 +2300,17 @@
   /* the server answers, but wants the new link: amber, not the red of a server gone */
   .conn.warn { color: var(--warn); }
   .conn.warn::before { background: var(--warn-dot); }
-  .cells { padding: 14px clamp(12px, 3vw, 32px) 40px; overflow: auto; outline: none; background: var(--page); }
-  .cells > * { max-width: 1240px; margin-left: auto; margin-right: auto; }
-  .cell { --line: var(--cell-line); position: relative; border: 1px solid var(--line); border-radius: 10px; background: var(--cell); box-shadow: 0 1px 2px var(--shadow); }
-  .cell.on { border-color: var(--cell-on-line); background: var(--cell-on-tint); }
-  /* a Markdown cell shown (not being edited) reads as part of the page: no border or tint until it is the cell picked */
-  .cell.md:has(:global(.shown)):not(.on):not(.menu-open) { border-color: transparent; background: transparent; box-shadow: none; }
-  .cell > :global(*:not(.tools)) { border-radius: 10px; }
+  .cells { padding: 14px clamp(12px, 3vw, 32px) 40px; overflow: auto; outline: none; background: var(--bg); }
+  .cells > * { max-width: 1080px; margin-left: auto; margin-right: auto; }
+  /* a cell is not a box: its run button stands in a margin at the left, with a line down under it */
+  .cell { position: relative; padding-left: 44px; margin-bottom: 6px; }
+  .cell::before { content: ''; position: absolute; left: 15px; top: 46px; bottom: 6px; width: 2px; border-radius: 2px; background: var(--line); }
+  .cell.md:not(.on)::before, .cell.in::before { content: none; }
+  /* an input is a parameter of the notebook: a strip between two lines */
+  .cell.in > :global(.input) { border-block: 1px solid var(--line); padding: 4px 0; }
+  .cell.in.on > :global(.input) { border-block-color: var(--acc); }
+  .cell.on::before { background: var(--acc); }
+  .cell :global(.run) { position: absolute; left: 0; top: 6px; }
   .tools { position: absolute; top: 6px; right: 8px; z-index: 3; display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
   .cell:hover .tools, .cell.on .tools, .tools:focus-within, .cell.menu-open .tools { opacity: 1; }
   .cell.menu-open { z-index: 4; }
@@ -2305,16 +2322,17 @@
   .more .menu button:disabled { color: var(--mute); cursor: default; background: none; }
   /* a cell whose query runs: its border, the same width all round, pulses blue, so it shows when scrolled to; still
      under reduced motion */
-  .cell.running { border-color: var(--cell-on-bar); animation: pulse 1.4s ease-in-out infinite; }
-  @keyframes pulse { 50% { border-color: var(--line); } }
-  @media (prefers-reduced-motion: reduce) { .cell.running { animation: none; } }
+  .cell.running::before { background: var(--acc); animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: 0.25; } }
+  @media (prefers-reduced-motion: reduce) { .cell.running::before { animation: none; } }
   .tools > button, .more > button { border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; font: 13px Inter, system-ui, sans-serif; height: 30px; min-width: 30px; padding: 0 8px; cursor: pointer; }
   .tools > button:disabled { opacity: 0.4; cursor: default; }
   .tools > button:hover:not(:disabled), .more > button:hover { border-color: var(--ink); }
-  .tools > button:focus-visible, .more > button:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .tools > button:focus-visible, .more > button:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   .add { display: flex; gap: 6px; justify-content: center; height: 22px; align-items: center; opacity: 0; transition: opacity 0.12s; }
   .add:hover, .add:focus-within, .add.end { opacity: 1; }
   .add.end { height: auto; margin-top: 14px; }
+  .add { padding-left: 44px; }
   .add button { border: 1px dashed var(--line); background: var(--bg); color: var(--mute); border-radius: 6px; font: 12px Inter, system-ui, sans-serif; padding: 2px 10px; cursor: pointer; }
   .add.end button { padding: 6px 14px; font-size: 13px; }
   .add button:hover { color: var(--ink); border-color: var(--ink); }
@@ -2323,14 +2341,20 @@
   .banner.warn { background: var(--warnbg); color: var(--ink); border: 1px solid var(--warnline); }
   .banner .link { display: flex; gap: 8px; flex: 1 1 340px; }
   .banner .link input { flex: 1; min-width: 0; font: 13px var(--mono); padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); }
-  .banner .link input:focus { outline: 2px solid var(--kw); }
+  .banner .link input:focus { outline: 2px solid var(--acc); }
   .banner .formerr { flex-basis: 100%; margin: 0; }
   .banner span { flex: 1; min-width: 20ch; }
   .err { background: var(--errbg); color: var(--err); border-radius: 8px; padding: 12px 14px; }
+  .run-all { display: inline-flex; align-items: center; gap: 8px; }
+  .find-action { display: flex; align-items: center; gap: 8px; height: 34px; min-width: 210px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--mute); font: 13px Inter, system-ui, sans-serif; cursor: pointer; white-space: nowrap; }
+  .find-action:hover:not(:disabled) { border-color: var(--mute); }
+  .find-action:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+  .find-action kbd { margin-left: auto; font-size: 11px; }
+  .phone-bar { display: none; }
   .status { grid-column: 1 / -1; display: flex; gap: 16px; padding: 6px 16px; border-top: 1px solid var(--line); background: var(--panel); font-size: 12.5px; color: var(--mute); flex-wrap: wrap; }
   .status .who { margin-left: auto; display: flex; gap: 12px; align-items: center; color: var(--ink); }
   .status .who form { display: contents; }
-  .status .who a, .status .who button { color: var(--kw); font: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; }
+  .status .who a, .status .who button { color: var(--acc); font: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; }
   .dropping { position: fixed; inset: 8px; z-index: 30; pointer-events: none; border: 2px dashed var(--cell-on-bar); border-radius: 14px; background: color-mix(in srgb, var(--cell-on-tint) 70%, transparent); display: grid; place-items: center; }
   .dropping p { margin: 0; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 10px 16px; font-size: 14px; box-shadow: 0 6px 24px rgb(0 0 0 / 0.12); }
   .toast { position: fixed; bottom: 44px; left: 50%; transform: translateX(-50%); background: var(--ink); color: var(--bg); padding: 10px 16px; border-radius: 8px; display: flex; gap: 14px; align-items: center; font-size: 14px; z-index: 20; max-width: calc(100vw - 32px); }
@@ -2343,7 +2367,7 @@
   .dialog :global(p) { margin: 0 0 8px; font-size: 14px; }
   .dialog label { display: block; font-size: 13px; color: var(--mute); margin-bottom: 6px; overflow-wrap: anywhere; }
   .dialog input { width: 100%; font: 16px Inter, system-ui, sans-serif; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); }
-  .dialog input:focus { outline: 2px solid var(--kw); }
+  .dialog input:focus { outline: 2px solid var(--acc); }
   /* the name, then .pnb, which isn't typed */
   .named { display: flex; align-items: center; gap: 6px; }
   .named input { flex: 1; min-width: 0; }
@@ -2367,13 +2391,22 @@
   .actions, .dialog :global(.actions) { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
   .drawer-scrim { position: fixed; inset: 51px 0 0 0; background: rgb(0 0 0 / 0.3); z-index: 9; }
   @media (max-width: 760px) {
-    .app :global(.side) { position: fixed; top: 51px; bottom: 0; left: 0; width: min(300px, 85vw); z-index: 10; }
+    .left { position: fixed; top: 51px; bottom: 0; left: 0; width: min(320px, 88vw); z-index: 10; }
     .bar { gap: 6px; padding: 0 8px; }
     .title { max-width: none; }
     .wide, .progress, .conn .label { display: none; }
     .save { font-size: 12px; }
   }
+  @media (max-width: 1000px) { .find-action { display: none; } }
   @media (max-width: 480px) {
+    /* a phone: Run all and a new cell are under the thumb, in a bar at the bottom */
+    .bar .run-all { display: none; }
+    .phone-bar { display: flex; gap: 8px; flex-basis: 100%; padding: 4px 0; }
+    .phone-bar .btn { flex: 1; height: 44px; }
+    .phone-bar .btn.pri { flex: 2; }
+    .status > span:not(.conn):not(.who) { display: none; }
+    .cell, .add { padding-left: 38px; }
+    .cell.in { padding-left: 0; }
     /* a file changed on disk still shows: its choices are there */
     .save:not(.disk-btn) { display: none; }
     .menu.pop { position: fixed; left: 8px; right: 8px; width: auto; top: 52px; }

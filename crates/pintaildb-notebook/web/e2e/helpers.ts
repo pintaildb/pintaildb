@@ -43,3 +43,8 @@ export async function runIn(target: Locator, sql: string): Promise<void> {
 export function meta(target: Locator): Locator {
   return target.locator('.meta');
 }
+
+/** Shows the sidebar's Data pane: the inputs, the tables and the connections. */
+export async function showData(page: Page): Promise<void> {
+  await page.locator('.switch').getByRole('button', { name: /^Data/ }).click();
+}
