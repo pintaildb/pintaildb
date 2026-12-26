@@ -334,6 +334,9 @@
   block at a time ([#84](https://github.com/pintaildb/pintaildb/pull/84)).
 - `sum` and `avg` of DOUBLE columns with NULLs are faster without GROUP BY
   ([#86](https://github.com/pintaildb/pintaildb/pull/86)).
+- Queries that read DOUBLE and FLOAT columns with many digits from a database file are faster, and so is each `sum` and `avg` of a
+  DOUBLE without GROUP BY: together, such a sum takes about half the time
+  ([#197](https://github.com/pintaildb/pintaildb/pull/197)).
 - `combine_aggr` of many `EXPORT_STATE` values of `list`, `median`, the quantiles, `mad`, `string_agg`, `approx_count_distinct` and
   aggregates with ORDER BY is much faster: 180,000 states of `list` take 0.04 s instead of 88, and those of
   `approx_count_distinct` 0.07 s instead of 8. A `string_agg` state that `combine_aggr(s, n)` would repeat to more than 4 GB
