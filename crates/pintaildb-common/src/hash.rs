@@ -548,6 +548,20 @@ mod tests {
     }
 
     #[test]
+    fn functions_are_worked_out_by_entry_only_where_entries_repeat() {
+        use crate::vector::DictionaryHashes;
+        // each of 1000 entries for one row: never, however many rows have been asked for
+        let distinct = DictionaryHashes::with_uses(1000, 1000);
+        assert!((0..10).all(|_| !distinct.worth_deriving(200)));
+        // for two rows, or not known for how many: once half as many rows are asked for as there are entries
+        for repeated in [DictionaryHashes::with_uses(1000, 2000), DictionaryHashes::new(1000)] {
+            assert!(!repeated.worth_deriving(200));
+            assert!(!repeated.worth_deriving(200));
+            assert!(repeated.worth_deriving(200));
+        }
+    }
+
+    #[test]
     fn struct_hash_combines_children() {
         let s = Value::struct_value(vec![
             ("a".into(), Value::integer(42)),
