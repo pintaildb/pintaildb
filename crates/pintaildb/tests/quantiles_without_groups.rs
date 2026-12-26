@@ -163,3 +163,79 @@ fn a_memory_limit_changes_no_quantile() {
     c.query("SET memory_limit = '80MB'").unwrap();
     assert_eq!(rows(&mut c, sql), expected);
 }
+
+/// With hardly more memory than the values take that are kept, the search still finds its places, and a query that has not
+/// even that fails with the out-of-memory error.
+#[test]
+fn a_search_needs_little_beside_the_values() {
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    c.query("SET threads = 1").unwrap();
+    let sql = |aggregates: &str| {
+        format!("SELECT {aggregates} FROM (SELECT ((i * 7919) % 1000003)::DOUBLE AS d FROM range(1000000) r(i))")
+    };
+    let searches = [
+        "median(d)",
+        "quantile_disc(d, 0.01)",
+        "quantile_cont(d, [0.1, 0.5, 0.9])::VARCHAR",
+    ]
+    .map(sql);
+    let expected = searches.each_ref().map(|search| rows(&mut c, search));
+    // `mad` keeps the same values, and selects among them in place: the least limit it has enough with, in KB
+    let keeps = sql("mad(d)");
+    let (mut little, mut enough) = (4_000, 128_000);
+    while enough - little > 50 {
+        let limit = (little + enough) / 2;
+        c.query(&format!("SET memory_limit = '{limit}KB'")).unwrap();
+        match c.query(&keeps) {
+            Ok(_) => enough = limit,
+            Err(error) => {
+                assert!(error.to_string().contains("Out of Memory"), "{error}");
+                little = limit;
+            }
+        }
+    }
+    assert!(little > 8_000 && enough < 64_000, "{enough} KB for 8,000 of values");
+    c.query(&format!("SET memory_limit = '{}KB'", enough + 400)).unwrap();
+    for (search, expected) in searches.iter().zip(&expected) {
+        assert_eq!(&rows(&mut c, search), expected, "{search} in {enough} + 400 KB");
+    }
+    c.query(&format!("SET memory_limit = '{little}KB'")).unwrap();
+    let error = c.query(&searches[0]).map(|_| ()).unwrap_err().to_string();
+    assert!(error.contains("Out of Memory"), "{error}");
+}
+
+/// Many quantiles at once, more than one pass looks for, in a list and from the greatest value on.
+#[test]
+fn many_quantiles_are_those_one_by_one() {
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    c.query(
+        "CREATE TABLE t AS SELECT i, ((i * 7919) % 1000003) / 8 AS d, i % 3 AS few, i AS up, i % 2 AS g \
+         FROM range(600000) r(i)",
+    )
+    .unwrap();
+    for count in [2, 3, 10, 101] {
+        let fractions: Vec<f64> = (0..count)
+            .map(|i| f64::from(i * 37 % count) / f64::from(count - 1))
+            .collect();
+        // (a zero on its own has no sign in SQL, and is of the ascending order)
+        let down: Vec<f64> = fractions.iter().map(|f| -f.max(0.001)).collect();
+        for (name, sign) in [("d", 1), ("few", 1), ("up", 1), ("d", -1)] {
+            let list = if sign == 1 { &fractions } else { &down };
+            for form in ["quantile_cont", "quantile_disc"] {
+                c.query("SET threads = 8").unwrap();
+                let single: Vec<String> = list.iter().map(|f| format!("{form}({name}, {f:?})")).collect();
+                let single = format!("SELECT [{}]::VARCHAR FROM t", single.join(", "));
+                let single = rows(&mut c, &single);
+                let all = format!("SELECT {form}({name}, {list:?})::VARCHAR FROM t");
+                assert_eq!(rows(&mut c, &all), single, "{all}");
+                c.query("SET threads = 1").unwrap();
+                assert_eq!(rows(&mut c, &all), single, "{all}, one thread");
+                // of groups of 300,000 values each
+                let grouped = format!("SELECT {form}({name}, {list:?})::VARCHAR FROM t GROUP BY g ORDER BY g");
+                let one = rows(&mut c, &grouped);
+                c.query("SET threads = 8").unwrap();
+                assert_eq!(rows(&mut c, &grouped), one, "{grouped}");
+            }
+        }
+    }
+}
