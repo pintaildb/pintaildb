@@ -391,9 +391,10 @@
   that are asked for are read, not a whole row group at once ([#144](https://github.com/pintaildb/pintaildb/pull/144)).
 - Lists and maps take less room in a database file: where each one ends is now compressed as in DuckDB. Existing files get
   smaller as their tables are saved again ([#145](https://github.com/pintaildb/pintaildb/pull/145)).
-- `x <> ANY (SELECT …)` and other comparisons with a subquery that the query can't turn into a join are many times as fast. For
-  every row, each thread asked for the subquery's result, one thread after another, so that more threads could make them
-  slower ([#172](https://github.com/pintaildb/pintaildb/pull/172)).
+- `x <> ANY (SELECT …)` and other comparisons with a subquery that the query can't turn into a join are 14 to 38 times as
+  fast on one thread, and 60 times or more on eight. For every row, each thread asked for the subquery's result, one thread
+  after another, so that more threads could make them slower
+  ([#172](https://github.com/pintaildb/pintaildb/pull/172)).
 
 ## 0.2.3
 
