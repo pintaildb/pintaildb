@@ -222,6 +222,55 @@ fn stored_secrets_are_not_used() {
     assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 1, "it is still there");
 }
 
+/// With external access off, a remote file whose address is allowed needs the folder of the stored secrets too, or none
+/// of them: the error says so.
+#[test]
+fn a_folder_of_secrets_out_of_reach() {
+    let (_private, public) = stores();
+    let folder = Folder::new("out-of-reach");
+    let web = public.url("public/t.csv");
+    let read = format!("SELECT sum(i) FROM '{web}'");
+    let closed = format!(
+        "SET secret_directory = '{}'; SET allowed_paths = ['{web}']; SET enable_external_access = false",
+        folder.0.display()
+    );
+    let (_database, mut connection) = embedded();
+    connection.query(&closed).unwrap();
+    for sql in [read.as_str(), "SELECT count(*) FROM pintaildb_secrets()"] {
+        let error = connection.query(sql).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Permission, "{error}");
+        assert!(error.message.contains("Cannot access directory"), "{error}");
+        assert!(
+            error.message.contains("'SET allow_persistent_secrets=false'"),
+            "{error}"
+        );
+    }
+    // what it says to run helps, also now
+    connection.query("SET allow_persistent_secrets=false").unwrap();
+    assert_eq!(text(&mut connection, &read), "3");
+    // with the folder allowed they are used, and SQL can read their files
+    let (_database, mut connection) = embedded();
+    std::fs::write(folder.0.join("s.pintaildb_secret"), "the-secret-key").unwrap();
+    let directory = format!("'{}'", folder.0.display());
+    connection
+        .query(&closed.replace(
+            "SET allowed_paths",
+            &format!("SET allowed_directories = [{directory}]; SET allowed_paths"),
+        ))
+        .unwrap();
+    let content = format!(
+        "SELECT content FROM read_text('{}/s.pintaildb_secret')",
+        folder.0.display()
+    );
+    assert_eq!(text(&mut connection, &content), "the-secret-key");
+    std::fs::remove_file(folder.0.join("s.pintaildb_secret")).unwrap();
+    assert_eq!(text(&mut connection, &read), "3");
+    // a server uses no stored secrets
+    let (_database, mut connection) = server();
+    connection.query(&closed).unwrap();
+    assert_eq!(text(&mut connection, &read), "3");
+}
+
 const CHILD: &str = "PINTAILDB_TEST_CREDENTIALS_CHILD";
 
 /// Runs the test `name` of this program again, in a process with the variables of `environment`.

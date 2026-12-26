@@ -715,6 +715,20 @@ SET secret_directory = 'other';
 Invalid Input Error: Changing Secret Manager settings after the secret manager is used is not allowed!
 ```
 
+With `enable_external_access` off, a remote file listed in `allowed_paths` can still fail with `Cannot access directory
+"…/stored_secrets"`: PintailDB loads the stored secrets before it reads a remote file. If you need none of them, turn
+them off:
+
+```sql,no-run
+SET allow_persistent_secrets = false;
+SET allowed_paths = ['https://example.com/data.csv'];
+SET enable_external_access = false;
+SELECT * FROM 'https://example.com/data.csv';
+```
+
+If you do need them, add their folder to `allowed_directories` before you turn external access off. Queries can then
+read the files in it too, with the keys in them.
+
 ### DROP SECRET
 
 `DROP SECRET` removes a secret; for a persistent one, it deletes its file too.
