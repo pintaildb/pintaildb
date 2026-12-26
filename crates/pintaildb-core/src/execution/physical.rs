@@ -5397,6 +5397,26 @@ impl GroupingSet {
     }
 }
 
+/// What the results of states get that take many values: the query's threads, and room within its memory limit.
+struct FinishHelp;
+
+impl crate::function::ranks::Help for FinishHelp {
+    fn run(&self, parts: usize, task: &crate::function::ranks::Task) -> Result<()> {
+        let threads = super::temporary::current().threads();
+        super::workers::parts(threads, parts, task).map(|_| ())
+    }
+
+    fn room(&self, bytes: usize) -> Result<crate::function::ranks::Room> {
+        let mut held = super::temporary::current().held(MemoryTag::HashTable);
+        held.set(bytes, || super::temporary::block_error(bytes))?;
+        Ok(Box::new(held))
+    }
+
+    fn threads(&self) -> usize {
+        super::temporary::current().threads()
+    }
+}
+
 /// The groups of a grouping set so far and their aggregate states.
 #[derive(Debug)]
 struct AggregateSinkState {
@@ -8123,10 +8143,7 @@ impl PhysicalAggregate {
                         &aggregate.return_type,
                         input,
                         &mut column,
-                        &|parts, task| {
-                            let threads = super::temporary::current().threads();
-                            super::workers::parts(threads, parts, task).map(|_| ())
-                        },
+                        &FinishHelp,
                     )?;
                     Ok(column)
                 })

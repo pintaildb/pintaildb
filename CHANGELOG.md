@@ -293,6 +293,8 @@
 - The first query after a table in a file is filled no longer reads the LIST, ARRAY, MAP and STRUCT columns it doesn't use: beside
   a list of three numbers `sum` of a BIGINT column of 20 million rows takes 0.23 s instead of 1.2 s, as without the list
   ([#162](https://github.com/pintaildb/pintaildb/pull/162)).
+- `quantile_cont` and `quantile_disc` of three or more quantiles in one call find them together on all threads, rather than
+  sorting all values on one ([#161](https://github.com/pintaildb/pintaildb/pull/161)).
 - After a `DELETE` of a few rows from a table in a file, a filter still skips the row groups that can't have a match. Until now
   it read its column in all of them, up to the next checkpoint
   ([#169](https://github.com/pintaildb/pintaildb/pull/169)).
