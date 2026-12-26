@@ -69,8 +69,9 @@ const HELD: usize = 3;
 /// Of how many places from one stretch of values on it is sorted, rather than each of them looked for.
 const SORTED_PLACES: usize = 4;
 
-/// Whether `places`, in order, of `count` values lie so far apart that the passes for them copy more than three quarters
-/// of the values. One thread is faster then to put the values in order.
+/// Whether `places`, in order, of `count` values lie so that the passes for them copy nearly all of the values, as those
+/// of more than some 20 quantiles do. One thread is faster then to put the values in order: with 5 million of them the
+/// search takes as long as that for 25 to 30 quantiles, and 1.7 times as long for 101.
 pub(crate) fn are_all_over(places: &[usize], count: usize) -> bool {
     // (in values rather than those of the sample)
     let margin = (MARGIN as u128 * count as u128 / SAMPLED as u128) as usize;
@@ -80,7 +81,7 @@ pub(crate) fn are_all_over(places: &[usize], count: usize) -> bool {
         copied += high.saturating_sub(low);
         end = high;
     }
-    copied > count / 4 * 3
+    copied > count / 20 * 19
 }
 
 /// The values of some lists, all of them around the places asked for last.
@@ -633,8 +634,8 @@ mod tests {
     fn many_places_are_all_over() {
         const N: usize = 5_000_000;
         let every = |step: usize| (0..N).step_by(step).collect::<Vec<_>>();
-        assert!(are_all_over(&every(N / 101), N) && are_all_over(&every(N / 20), N));
-        assert!(!are_all_over(&every(N / 10), N) && !are_all_over(&[0, N / 2, N - 1], N));
+        assert!(are_all_over(&every(N / 101), N) && are_all_over(&every(N / 25), N));
+        assert!(!are_all_over(&every(N / 18), N) && !are_all_over(&[0, N / 2, N - 1], N));
         // many of them, but next to each other
         assert!(!are_all_over(&(N / 2..N / 2 + 1000).collect::<Vec<_>>(), N) && !are_all_over(&[], N));
     }
