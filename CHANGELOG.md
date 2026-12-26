@@ -80,6 +80,9 @@
 - **Naive Bayes in SQL:** `naive_bayes(label, [a, b])` learns to tell classes apart, one model for each group with `GROUP BY`.
   `naive_bayes_predict(model, [a, b])` gives the most likely class, and `naive_bayes_proba` the probability of each
   ([#164](https://github.com/pintaildb/pintaildb/pull/164)).
+- **Logistic regression in SQL:** `logistic_regression(label, [a, b])` learns how likely a label is `TRUE`; `logistic_proba(model, [a, b])`
+  gives the probability and `logistic_predict` the answer. The rows of a model can be more than fit in memory
+  ([#177](https://github.com/pintaildb/pintaildb/pull/177)).
 - **Principal components in SQL:** `pca([a, b, c], 2)` finds the two directions in which the rows vary most, and
   `pca_transform(model, [a, b, c])` gives a row's place along them, to turn many inputs into a few
   ([#170](https://github.com/pintaildb/pintaildb/pull/170)).
@@ -210,6 +213,8 @@
   ([#152](https://github.com/pintaildb/pintaildb/pull/152)).
 - A remote file whose server keeps asking for fewer requests (HTTP 429 or 503) gives its error in half the time, and the error
   says how long the server asked to wait ([#149](https://github.com/pintaildb/pintaildb/pull/149)).
+- A read of a remote file that starts slowly is no longer given up for a second request that is just as slow. Such a read could
+  take many times as long as it had to, since 0.2.1 ([#187](https://github.com/pintaildb/pintaildb/pull/187)).
 - Fields of a struct in GROUP BY can be selected: `SELECT m.a, sum(x) FROM t GROUP BY m` was an error, as were `m.b.c` with
   `GROUP BY m.b`, and `m.a` with `GROUP BY t.m.a`. In HAVING and QUALIFY, `m.a` is now a field of the column `m`, as in DuckDB,
   also where the select list has an alias `m` ([#136](https://github.com/pintaildb/pintaildb/pull/136)).
@@ -222,11 +227,17 @@
   `SELECT (SELECT sum(x) + (SELECT sum(x) FROM u)) FROM t`, the inner `sum(x)` was that of `t`, not of `u`. Aggregates of the outer
   query also work in derived tables and CTEs of a subquery, and with a subquery in their FILTER; both were errors
   ([#167](https://github.com/pintaildb/pintaildb/pull/167)).
+- A filter on a SYSTEM sample of a table in a file, as in `FROM t TABLESAMPLE 10% (system) WHERE x > 5`, takes only from the
+  rows of the sample. It gave the matching rows of the whole table
+  ([#179](https://github.com/pintaildb/pintaildb/pull/179)).
 
 ### Performance
 
 - `approx_quantile` without GROUP BY uses all threads, and so do sums and other aggregates in the same SELECT. The result stays
   that of one thread ([#155](https://github.com/pintaildb/pintaildb/pull/155)).
+- `approx_quantile` with GROUP BY uses all threads, and gives the same result on any number of them. It no longer depends on
+  `memory_limit` either: groups that don't fit gave slightly different results. Without GROUP BY, reading from Parquet files,
+  8 threads are no longer slower than 2 ([#183](https://github.com/pintaildb/pintaildb/pull/183)).
 - The first query after a table in a file is filled no longer reads the LIST, ARRAY, MAP and STRUCT columns it doesn't use: beside
   a list of three numbers `sum` of a BIGINT column of 20 million rows takes 0.23 s instead of 1.2 s, as without the list
   ([#162](https://github.com/pintaildb/pintaildb/pull/162)).
@@ -366,6 +377,13 @@
   fast on one thread, and 60 times or more on eight. For every row, each thread asked for the subquery's result, one thread
   after another, so that more threads could make them slower
   ([#172](https://github.com/pintaildb/pintaildb/pull/172)).
+- Large joins that write to disk under a `memory_limit` take less memory on Linux: what building the join's tables freed goes back
+  to the system before the join goes on. A join of 60 million rows by numbers at 3 GB peaks at 3.2 GB instead of 4.4, one that
+  carries texts at 4.3 instead of 4.7 GB. Joins with texts can still go well past the limit
+  ([#180](https://github.com/pintaildb/pintaildb/pull/180)).
+- GROUP BY on workers with about as many groups as rows no longer groups the rows twice: each worker finds out from its first
+  rows whether grouping them before it sends them is worth it. 60 million rows of as many groups on two workers take 3.9
+  instead of 5.0 s and 30% less memory ([#171](https://github.com/pintaildb/pintaildb/pull/171)).
 
 ## 0.2.5
 

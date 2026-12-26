@@ -42,6 +42,11 @@ impl<T> MorselOrder<T> {
         self.threads = self.threads.saturating_sub(1);
     }
 
+    /// Whether threads are at work on a pipeline.
+    pub fn has_threads(&self) -> bool {
+        self.threads > 0
+    }
+
     /// Whether what is made of `batch` goes next.
     pub fn is_next(&self, batch: usize) -> bool {
         self.next == batch

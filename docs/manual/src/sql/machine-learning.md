@@ -137,6 +137,60 @@ The model is a `STRUCT` with these fields, each a list with a place for every cl
 - The inputs need no scaling. Inputs that say nearly the same count twice, which makes the probabilities too sure of themselves; the
   most likely class is often right even so.
 
+## Yes or no
+
+`logistic_regression(label, x)` learns how likely something is. `logistic_proba` gives the probability, and `logistic_predict` whether it
+is at least one half:
+
+```sql
+CREATE TABLE visits AS
+SELECT i AS id, i * 37 % 60 AS minutes, i * 53 % 7 AS pages,
+       (i * 37 % 60) + 5 * (i * 53 % 7) + i * 7919 % 41 > 65 AS bought
+FROM range(5000) t(i);
+
+CREATE TABLE buyers AS
+SELECT logistic_regression(bought, [minutes, pages]) AS model FROM visits WHERE ml_split(id, 0.8);
+
+SELECT round(logistic_proba(model, [20, 3]), 3) AS short_visit, round(logistic_proba(model, [50, 5]), 3) AS long_visit
+FROM buyers;
+
+SELECT round(accuracy(bought, logistic_predict(model, [minutes, pages])), 2) AS accuracy,
+       round(roc_auc(bought, logistic_proba(model, [minutes, pages])), 2) AS roc_auc
+FROM visits, buyers WHERE NOT ml_split(id, 0.8);
+```
+
+```text
+short_visit|long_visit
+0.188|0.985
+accuracy|roc_auc
+0.84|0.94
+```
+
+| Function | What it gives |
+|---|---|
+| `logistic_regression(label, x)` | a model of how likely the label is `TRUE`; the label is a `BOOLEAN`, or a number of any type where 0 is `FALSE` |
+| `logistic_regression(label, x, alpha)` | the same with another penalty: `alpha / 2` times the sum of the squared weights. It is 1 if not given, and 0 is none |
+| `logistic_predict(model, x)` | `TRUE` or `FALSE`, the more likely one |
+| `logistic_proba(model, x)` | the probability of `TRUE` |
+
+| Field | Meaning |
+|---|---|
+| `intercept`, `weights` | the logarithm of the odds for inputs of 0, and what one more of each input adds to it |
+| `n` | how many rows it was fitted on |
+| `iterations`, `converged` | how many times the rows were read, and whether the weights settled |
+
+- If a line separates the labels without an error and `alpha` is 0, no weights are the best: `converged` is `FALSE`. Give a penalty then.
+- The model is `NULL` where all labels are the same.
+- A fit leaves out rows with a `NULL` in the label or in an input, and a prediction gives `NULL` where an input is `NULL`. NaN and
+  infinity are errors in both. A model has 1000 inputs at most.
+- As a window function, `logistic_regression(...) OVER (PARTITION BY ...)` works. With an `ORDER BY` whose frame grows from row to row it
+  is an error, as each row would need a fit of its own.
+- The penalty treats inputs by their size. Where the units differ, scale the inputs first ([Preparation](#preparation)).
+- The rows are read several times. Those that don't fit into half of `memory_limit` wait in the temporary directory, which takes longer.
+  The newest rows of each group stay in memory, up to 2048 of them or 1 MB for each thread. So thousands of groups can end with an
+  out-of-memory error: raise `memory_limit` or lower `threads` then, or fit fewer groups at a time. On 8 threads, groups too small to
+  go to files can need three times the size of their rows, at 8 bytes for the label and for each input.
+
 ## Fewer inputs
 
 `pca(x, k)` finds the `k` directions in which the rows vary most (principal components), and `pca_transform` gives the place of a row

@@ -188,35 +188,59 @@ impl ScalarUdf for Predict {
 
 impl ScalarUdfExecutor for Predict {
     fn execute(&self, arguments: &DataChunk, result: &mut Vector) -> Result<()> {
-        let count = arguments.len();
-        let mut models = arguments.column(0).clone();
-        models.flatten(count);
-        let [intercepts, weights, ..] = models.struct_children() else {
-            return Err(Error::new(ErrorKind::Internal, "a model has five fields"));
-        };
-        let intercepts = intercepts.to_unified(count);
-        let weights = Lists::new(weights, count);
-        let inputs = Lists::new(arguments.column(1), count);
-        result.prepare_flat(count.max(1));
-        for row in 0..count {
-            let model = double(&intercepts, row).filter(|_| models.validity().is_valid(row));
-            let (Some(intercept), Some(weights_at), Some(inputs_at)) = (model, weights.range(row), inputs.range(row))
-            else {
-                result.set_null(row, true);
-                continue;
-            };
-            if weights_at.len() != inputs_at.len() {
-                return Err(invalid(format!(
-                    "linear_predict: the model has {} inputs, got {}",
-                    weights_at.len(),
-                    inputs_at.len()
-                )));
+        result.prepare_flat(arguments.len().max(1));
+        each_value("linear_predict", arguments, false, |row, value| {
+            match value {
+                Some(value) => result.data_mut::<f64>()[row] = value,
+                None => result.set_null(row, true),
             }
-            let products = weights_at
-                .zip(inputs_at)
-                .map(|(w, x)| weights.value(w) * inputs.value(x));
-            result.data_mut::<f64>()[row] = intercept + products.sum::<f64>();
-        }
-        Ok(())
+            Ok(())
+        })
     }
+}
+
+/// `intercept + weights · x` for each row of `(model, x)`, `None` where any of these is NULL. The first two fields of the model
+/// are its intercept and weights; `function` is for errors. An input that is NaN or infinite gives a value that is.
+pub fn each_value(
+    function: &str,
+    arguments: &DataChunk,
+    inputs_have_to_be_finite: bool,
+    mut give: impl FnMut(usize, Option<f64>) -> Result<()>,
+) -> Result<()> {
+    let count = arguments.len();
+    let mut models = arguments.column(0).clone();
+    models.flatten(count);
+    let [intercepts, weights, ..] = models.struct_children() else {
+        return Err(Error::new(ErrorKind::Internal, "a model has five fields"));
+    };
+    let intercepts = intercepts.to_unified(count);
+    let weights = Lists::new(weights, count);
+    let inputs = Lists::new(arguments.column(1), count);
+    for row in 0..count {
+        let model = double(&intercepts, row).filter(|_| models.validity().is_valid(row));
+        let (Some(intercept), Some(weights_at), Some(inputs_at)) = (model, weights.range(row), inputs.range(row))
+        else {
+            give(row, None)?;
+            continue;
+        };
+        if weights_at.len() != inputs_at.len() {
+            return Err(invalid(format!(
+                "{function}: the model has {} inputs, got {}",
+                weights_at.len(),
+                inputs_at.len()
+            )));
+        }
+        let products = weights_at
+            .zip(inputs_at.clone())
+            .map(|(w, x)| weights.value(w) * inputs.value(x));
+        let value = intercept + products.sum::<f64>();
+        if !value.is_finite() && inputs_have_to_be_finite {
+            let mut inputs = inputs_at.map(|at| inputs.value(at)).enumerate();
+            if let Some((at, input)) = inputs.find(|(_, input)| !input.is_finite()) {
+                return Err(invalid(format!("{function}: input {} is {input}", at + 1)));
+            }
+        }
+        give(row, Some(value))?;
+    }
+    Ok(())
 }

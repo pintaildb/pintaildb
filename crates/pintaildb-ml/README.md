@@ -1,7 +1,7 @@
 # pintaildb-ml
 
-Machine learning in SQL. Aggregates fit models: linear and ridge regression, naive Bayes and principal components. Other
-functions use the models, judge the predictions and prepare the inputs. A model is an ordinary value that a table can keep.
+Machine learning in SQL. Aggregates fit models: linear, ridge and logistic regression, naive Bayes and principal components.
+Other functions use the models, judge the predictions and prepare the inputs. A model is an ordinary value that a table can keep.
 
 ## Do you need this crate?
 
@@ -166,6 +166,7 @@ fn main() -> Result<()> {
 |---|---|
 | predict a number | `linear_regression`, `ridge_regression`, then `linear_predict` |
 | tell classes apart | `naive_bayes`, then `naive_bayes_predict` or `naive_bayes_proba` |
+| tell how likely a yes is | `logistic_regression`, then `logistic_proba` or `logistic_predict` |
 | turn many inputs into a few | `pca`, then `pca_transform` |
 | judge predictions | `mse`, `rmse`, `mae`, `r2_score`, `accuracy`, `precision_score`, `recall_score`, `f1_score`, `log_loss`, `roc_auc` |
 | prepare the inputs | `ml_split`, `one_hot`, `fit_scaler`, `scale` |

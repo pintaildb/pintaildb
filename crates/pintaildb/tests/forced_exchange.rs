@@ -7,6 +7,7 @@
 
 use pintaildb::{Connection, Database};
 use pintaildb_core::execution::exchange::forced::{JoinStrategy, with_forced_join_strategy, with_forced_partitions};
+use pintaildb_core::execution::exchange::skip::{SkipRule, with_skip_rule};
 use std::collections::BTreeSet;
 
 fn rows(connection: &mut Connection, sql: &str) -> Vec<Vec<String>> {
@@ -755,6 +756,90 @@ fn forced_spilling_gives_the_same_rows() {
         .to_string();
     assert!(error.contains("max_temp_directory_size"), "{error}");
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Aggregates in two steps of every kind of state, with NULLs, empty groups' states and filters, by keys of every kind.
+const TWO_STEPS: &[&str] = &[
+    "SELECT id, count(*), count(brand), sum(size), avg(size), min(brand), max(brand) FROM t GROUP BY id",
+    "SELECT brand, size, count(*), sum(supplier), min(id), max(id::DOUBLE), min(size::DECIMAL(9, 2)) FROM t GROUP BY ALL",
+    "SELECT id % 1000 AS g, sum(id::DECIMAL(18, 3)), avg(id::DECIMAL(18, 3)), sum(id::HUGEINT), \
+       bit_xor(size), bit_and(size), bit_or(size) FROM t GROUP BY g",
+    "SELECT supplier, count(*) FILTER (WHERE size < 5), sum(id) FILTER (WHERE brand IS NULL), \
+       bool_or(size = 3), bool_and(brand IS NULL), sum(CASE WHEN size > 7 THEN id END) FROM t GROUP BY supplier",
+    "SELECT [size, supplier] AS g, {'a': brand} AS h, max(DATE '2020-01-01' + size), min(INTERVAL (size) DAY), \
+       min(brand::BLOB) FROM t GROUP BY g, h",
+    "SELECT DISTINCT brand, supplier FROM t",
+    "SELECT size, approx_count_distinct(id), count(*) FROM t GROUP BY size",
+];
+
+#[test]
+fn rows_that_skip_the_first_step_of_an_aggregate_give_the_same() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query(FILL).unwrap();
+    for threads in [1, 4] {
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        for sql in TWO_STEPS {
+            let expected = sorted(with_forced_partitions(None, || rows(&mut connection, sql)));
+            for rule in [SkipRule::EveryOther, SkipRule::Measured(5_000)] {
+                let actual = with_skip_rule(rule, || with_forced_partitions(Some(3), || rows(&mut connection, sql)));
+                assert_eq!(sorted(actual), expected, "{sql} on {threads} threads, {rule:?}");
+            }
+        }
+    }
+    for &(sql, ordered) in QUERIES {
+        let expected = with_forced_partitions(None, || rows(&mut connection, sql));
+        let actual = with_skip_rule(SkipRule::EveryOther, || {
+            with_forced_partitions(Some(3), || rows(&mut connection, sql))
+        });
+        match ordered {
+            true => assert_eq!(actual, expected, "{sql}"),
+            false => assert_eq!(sorted(actual), sorted(expected), "{sql}"),
+        }
+    }
+
+    // measured: a group for each row skips the step, few groups don't
+    let analyzed = |connection: &mut Connection, sql: &str| -> String {
+        with_skip_rule(SkipRule::Measured(5_000), || {
+            with_forced_partitions(Some(2), || rows(connection, &format!("EXPLAIN ANALYZE {sql}")))
+        })
+        .concat()
+        .join("\n")
+    };
+    let skipped = analyzed(&mut connection, "SELECT id, sum(size) FROM t GROUP BY id");
+    assert!(skipped.contains("Sent Ungrouped: "), "{skipped}");
+    for sql in [
+        "SELECT brand, sum(size) FROM t GROUP BY brand",
+        "SELECT size, sum(id) FROM t GROUP BY size",
+    ] {
+        let grouped = analyzed(&mut connection, sql);
+        assert!(!grouped.contains("Sent Ungrouped: "), "{sql}:\n{grouped}");
+    }
+
+    // a group that is an expression with an effect is computed once for each row
+    connection.query("CREATE SEQUENCE numbers").unwrap();
+    with_skip_rule(SkipRule::EveryOther, || {
+        with_forced_partitions(Some(3), || {
+            rows(
+                &mut connection,
+                "SELECT nextval('numbers') AS n, count(*) FROM t WHERE id < 5000 GROUP BY n",
+            )
+        })
+    });
+    assert_eq!(
+        rows(&mut connection, "SELECT currval('numbers')"),
+        vec![vec!["5000".to_string()]]
+    );
+
+    // an error in the rows ends the query
+    let error = with_skip_rule(SkipRule::EveryOther, || {
+        with_forced_partitions(Some(3), || {
+            connection
+                .query("SELECT id, sum((brand || 'x')::INTEGER) FROM t GROUP BY id")
+                .unwrap_err()
+        })
+    });
+    assert!(error.to_string().contains("Could not convert"), "{error}");
 }
 
 /// Whether this process has forced exchanges on all of its threads, also where one of the engine's threads plans a
