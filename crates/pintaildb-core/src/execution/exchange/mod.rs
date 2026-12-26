@@ -228,6 +228,7 @@ const WAIT_SLICE: Duration = Duration::from_millis(10);
 
 /// Waits until a producer of `id` may push again, or the query is interrupted.
 pub(crate) fn wait_writable(transport: &dyn ExchangeTransport, id: ExchangeId) -> Result<()> {
+    super::workers::assert_may_wait();
     while !transport.wait_writable(id, WAIT_SLICE) {
         interrupt::check()?;
     }
@@ -321,17 +322,21 @@ pub(crate) fn run_fragments_in(
     fragments: Vec<Fragment<'_>>,
     context: Option<FragmentContext>,
 ) -> Result<()> {
+    let threads = super::workers::for_fragments();
     let results: Vec<Result<()>> = std::thread::scope(|scope| {
         let handles: Vec<_> = fragments
             .into_iter()
             .map(|fragment| {
-                let context = context.clone();
+                let (context, threads) = (context.clone(), threads.clone());
                 scope.spawn(move || {
                     // a panic fails the exchanges too, or the other fragments would wait for it forever; it goes
                     // on at the join below
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match context {
+                    let run = || match context {
                         Some(context) => context.enter(fragment),
                         None => fragment(),
+                    };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        super::workers::with_threads(threads, run)
                     }));
                     let message = match &result {
                         Ok(Ok(())) => None,

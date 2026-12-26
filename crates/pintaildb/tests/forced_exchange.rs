@@ -756,3 +756,87 @@ fn forced_spilling_gives_the_same_rows() {
     assert!(error.contains("max_temp_directory_size"), "{error}");
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+/// Whether this process has forced exchanges on all of its threads, also where one of the engine's threads plans a
+/// subquery. If not, runs the test `name` in a process that has, and fails when that fails or hangs.
+fn forced_in_this_process(name: &str) -> bool {
+    const VARIABLE: &str = "PINTAILDB_FORCE_EXCHANGE";
+    if std::env::var_os(VARIABLE).is_some() {
+        return true;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .env(VARIABLE, "3")
+        .spawn()
+        .unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "{name}: {status}");
+            return false;
+        }
+        if std::time::Instant::now() > end {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("{name} hangs");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// A subquery that runs once while every thread of the engine waits for its result: its fragments must not need one of
+/// them. There are more morsels than threads, so each thread has one that asks for the result.
+#[test]
+fn a_subquery_with_exchanges_needs_none_of_the_threads_that_wait_for_it() {
+    if !forced_in_this_process("a_subquery_with_exchanges_needs_none_of_the_threads_that_wait_for_it") {
+        return;
+    }
+    // this one stays an expression, where a scalar one becomes a join; it is true for every row
+    let holds = "i <> ANY (SELECT k FROM (SELECT i % 5 AS k, count(*) FROM range(60000) s(i) GROUP BY k) g)";
+    let many = "range(400000) r(i)";
+    let queries = [
+        format!("SELECT count(*) FROM {many} WHERE {holds}"),
+        format!("SELECT sum(CASE WHEN {holds} THEN 1 ELSE 0 END) FROM {many}"),
+        format!("SELECT count(*) FROM {many} JOIN range(400000) b(j) ON i = j AND {holds}"),
+        format!(
+            "WITH c AS MATERIALIZED (SELECT i FROM {many} WHERE {holds}) \
+               SELECT count(*) FROM (SELECT i FROM c UNION SELECT i FROM c)"
+        ),
+        format!(
+            "WITH RECURSIVE c(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM c, \
+               (SELECT count(*) AS x FROM {many} WHERE {holds}) WHERE n < 3 AND x > 0) SELECT count(*) * 100000 FROM c"
+        ),
+        format!(
+            "SELECT sum(x) FROM (VALUES (0), (1)) v(a), \
+               LATERAL (SELECT count(*) AS x FROM {many} WHERE {holds} AND i % 2 = a)"
+        ),
+    ];
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    connection.query("SET threads = 64").unwrap();
+    for query in &queries {
+        println!("{query}");
+        for _ in 0..2 {
+            assert_eq!(rows(&mut connection, query), [["400000"]], "{query}");
+        }
+    }
+}
+
+/// An interrupted query ends while its threads wait for the result of a subquery with exchanges.
+#[test]
+fn an_interrupt_ends_a_subquery_that_threads_wait_for() {
+    if !forced_in_this_process("an_interrupt_ends_a_subquery_that_threads_wait_for") {
+        return;
+    }
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    connection.query("SET threads = 64").unwrap();
+    let handle = connection.interrupt_handle();
+    let interrupt = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        handle.interrupt();
+    });
+    let slow = "SELECT count(*) FROM range(400000) r(i) WHERE i <> ANY (SELECT k FROM \
+        (SELECT a % 7 AS k, count(*) FROM range(10000000) s(a), range(1000000) u(b) GROUP BY k) g)";
+    let error = connection.query(slow).expect_err("interrupted").to_string();
+    interrupt.join().unwrap();
+    assert!(error.contains("nterrupt"), "{error}");
+}

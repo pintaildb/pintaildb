@@ -56,7 +56,7 @@ fn pool() -> &'static rayon::ThreadPool {
 }
 
 /// The threads of what runs apart from the shared ones ([`on_own_threads`]), started when it first has several tasks.
-struct OwnThreads {
+pub(crate) struct OwnThreads {
     count: usize,
     pool: OnceLock<rayon::ThreadPool>,
 }
@@ -104,7 +104,7 @@ pub(crate) fn on_own_threads<T: Send>(threads: usize, work: impl FnOnce() -> T +
         count: threads.max(1),
         pool: OnceLock::new(),
     });
-    if rayon::current_thread_index().is_none() {
+    if !is_worker() {
         let _restore = Restore(OWN.replace(Arc::downgrade(&own)));
         return work();
     }
@@ -122,6 +122,33 @@ pub(crate) fn on_own_threads<T: Send>(threads: usize, work: impl FnOnce() -> T +
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
+}
+
+/// The threads for fragments that the calling thread starts on threads of theirs and then waits for: its own ones, if it
+/// has some. If it is itself one of a pool, they get one of their own: every thread of that pool could wait for fragments,
+/// and none would be left for them.
+pub(crate) fn for_fragments() -> Option<Arc<OwnThreads>> {
+    match is_worker() {
+        true => Some(Arc::new(OwnThreads {
+            count: 1,
+            pool: OnceLock::new(),
+        })),
+        false => OwnThreads::here(),
+    }
+}
+
+/// Runs `work` on this new thread, which uses `threads` ([`for_fragments`]) in place of the shared ones.
+pub(crate) fn with_threads<T>(threads: Option<Arc<OwnThreads>>, work: impl FnOnce() -> T) -> T {
+    OWN.set(threads.as_ref().map(Arc::downgrade).unwrap_or_default());
+    let done = work();
+    drop(threads);
+    done
+}
+
+/// Whether the calling thread uses threads of its own, not the shared ones.
+#[cfg(test)]
+pub(crate) fn has_own_threads() -> bool {
+    OwnThreads::here().is_some()
 }
 
 /// The threads that sleep, and whether they may.
@@ -217,6 +244,43 @@ pub(crate) fn install<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     let _installed = Installed;
     wake(usize::MAX);
     pool().install(carried(work))
+}
+
+/// Whether the calling thread is one of the threads, or of those that a subquery or fragments have for themselves.
+pub(crate) fn is_worker() -> bool {
+    rayon::current_thread_index().is_some()
+}
+
+/// Checks in debug builds that the calling thread may wait for an exchange, for rows or for room: not one of a pool, as
+/// the fragments that make the rows or read them may need that thread. A pipeline waits on the thread that runs it, which
+/// for a fragment is one of its own. Only a gather may wait on a pool's thread: its fragments use none of that pool.
+pub(crate) fn assert_may_wait() {
+    debug_assert!(!is_worker(), "a thread that fragments share waits for an exchange");
+}
+
+/// Where [`scope`] gives the threads tasks.
+pub(crate) struct Scope<'a, 'scope> {
+    scope: &'a rayon::Scope<'scope>,
+    shared: bool,
+}
+
+impl<'scope> Scope<'_, 'scope> {
+    /// Runs `task` on one of the threads as soon as one is free.
+    pub(crate) fn spawn(&self, task: impl FnOnce() + Send + 'scope) {
+        let task = carried(task);
+        self.scope.spawn(move |_| task());
+        if self.shared {
+            wake(1);
+        }
+    }
+}
+
+/// Runs `work` on the calling thread, which gives the threads tasks as it finds them, and returns once all are done.
+pub(crate) fn scope<'scope, T>(work: impl FnOnce(&Scope<'_, 'scope>) -> T) -> T {
+    let own = OwnThreads::here();
+    let shared = own.is_none();
+    let threads = own.as_ref().map_or_else(|| pool(), |own| own.pool());
+    threads.in_place_scope(|scope| work(&Scope { scope, shared }))
 }
 
 /// Runs each of `tasks` on a thread at once, and gives what they returned, in their order, once all are done.
