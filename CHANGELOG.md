@@ -54,6 +54,11 @@
 - `trim`, `ltrim` and `rtrim` without a second argument take only spaces off, as in DuckDB, and leave tabs and line breaks;
   for those write `trim(s, chr(9) || chr(10) || chr(13) || ' ')`. `reverse` of an ASCII text also swaps a carriage return
   and the line feed after it ([#154](https://github.com/pintaildb/pintaildb/pull/154)).
+- `nextval` and `setval` of a sequence stored in a database that is open read-only are an error, as in DuckDB; `nextval` gave
+  a number that was not saved, so the next session got it again. This holds in queries, views, macros and prepared
+  statements, and for databases attached with `READ_ONLY`. To advance the sequence, open the database without read-only;
+  `currval` and temporary sequences work as before
+  ([#196](https://github.com/pintaildb/pintaildb/pull/196)).
 
 ### New features
 
@@ -85,6 +90,10 @@
   ([#177](https://github.com/pintaildb/pintaildb/pull/177)).
 - **Clusters in SQL:** `kmeans([a, b], 3)` finds three groups of rows that are close to each other, and `kmeans_predict(model, [a, b])` gives
   the group of a row ([#188](https://github.com/pintaildb/pintaildb/pull/188)).
+- **Decision trees and random forests in SQL:** `decision_tree(label, [a, b])` and `random_forest(label, [a, b])` learn to tell classes
+  apart, and with `_regression` in the name to predict a number. `random_forest_predict(model, [a, b])` gives the answer, and
+  `random_forest_proba` the probability of each class
+  ([#195](https://github.com/pintaildb/pintaildb/pull/195)).
 - **Principal components in SQL:** `pca([a, b, c], 2)` finds the two directions in which the rows vary most, and
   `pca_transform(model, [a, b, c])` gives a row's place along them, to turn many inputs into a few
   ([#170](https://github.com/pintaildb/pintaildb/pull/170)).
@@ -98,10 +107,9 @@
 
 ### Fixes
 
-- Rows added after a transaction altered a table and deleted its last rows are no longer lost when the program is killed before the
-  next checkpoint, nor do the deleted rows come back. It took rows added since the last checkpoint, before the transaction or in
-  it. Databases that were closed normally kept all rows in our checks
-  ([#193](https://github.com/pintaildb/pintaildb/pull/193)).
+- `CREATE VIEW`, `ALTER TABLE … SET DEFAULT` and `PREPARE` can name a sequence of another attached database: only running them
+  writes it. The error of a write to a database attached read-only names it as it is attached, not after its file
+  ([#196](https://github.com/pintaildb/pintaildb/pull/196)).
 - With a database open read-only, temporary tables, views, macros, types, sequences and indexes can be changed and dropped, as in
   DuckDB. Before, every `DROP`, `INSERT`, `UPDATE`, `DELETE`, `ALTER` and `COMMENT` was refused there, also for temporary ones.
   `DROP INDEX`, and `COMMENT ON` a macro, type, sequence or index, now also find a temporary one without `temp.` before its name
@@ -247,6 +255,11 @@
 - A filter on a SYSTEM sample of a table in a file, as in `FROM t TABLESAMPLE 10% (system) WHERE x > 5`, takes only from the
   rows of the sample. It gave the matching rows of the whole table
   ([#179](https://github.com/pintaildb/pintaildb/pull/179)).
+- The notebook run history refuses a path that leads outside its folder. Snapshot CSV files put a `'` in front of a text that starts with `=`, `@`, `+` or `-`, so a spreadsheet does not run it as a formula ([#194](https://github.com/pintaildb/pintaildb/pull/194)).
+- Rows added after a transaction altered a table and deleted its last rows are no longer lost when the program is killed before the
+  next checkpoint, nor do the deleted rows come back. It took rows added since the last checkpoint, before the transaction or in
+  it. Databases that were closed normally kept all rows in our checks
+  ([#193](https://github.com/pintaildb/pintaildb/pull/193)).
 
 ### Performance
 
@@ -338,6 +351,9 @@
   block at a time ([#84](https://github.com/pintaildb/pintaildb/pull/84)).
 - `sum` and `avg` of DOUBLE columns with NULLs are faster without GROUP BY
   ([#86](https://github.com/pintaildb/pintaildb/pull/86)).
+- Queries that read DOUBLE and FLOAT columns with many digits from a database file are faster, and so is each `sum` and `avg` of a
+  DOUBLE without GROUP BY: together, such a sum takes about half the time
+  ([#197](https://github.com/pintaildb/pintaildb/pull/197)).
 - `combine_aggr` of many `EXPORT_STATE` values of `list`, `median`, the quantiles, `mad`, `string_agg`, `approx_count_distinct` and
   aggregates with ORDER BY is much faster: 180,000 states of `list` take 0.04 s instead of 88, and those of
   `approx_count_distinct` 0.07 s instead of 8. A `string_agg` state that `combine_aggr(s, n)` would repeat to more than 4 GB

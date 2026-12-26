@@ -817,6 +817,9 @@ pub struct SessionValues {
     pub sequence_writes: Arc<std::sync::Mutex<Option<String>>>,
     /// the databases whose sequences the statement can't write, each with the error of it
     pub sequence_refusals: Vec<(String, Error)>,
+    /// whether what is bound now only names the sequences it calls and advances none: a view that is made or listed, a
+    /// default that is set, a statement that is prepared
+    pub names_sequences: std::sync::atomic::AtomicBool,
     pub variables: HashMap<String, Value>,
     pub setting: SettingLookup,
     /// `pintaildb_logs()`, and the connection's logger for `write_log`

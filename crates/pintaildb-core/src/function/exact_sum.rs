@@ -23,6 +23,9 @@ const CARRY: i64 = 1 << 62;
 /// How many values [`ExactSum::add_all`] adds at once.
 const BLOCK: usize = 1024;
 
+/// How many sums [`ExactSum::add_all`] adds up side by side.
+const LANES: usize = 8;
+
 /// In the highest step of [`ExactSum::to_steps`]: some values weren't finite.
 const NOT_FINITE: u8 = 1 << 7;
 
@@ -188,7 +191,6 @@ impl ExactSum {
     /// Adds `values`, up to [`BLOCK`] of them, unless some are too large, too small or not finite: then it adds none and
     /// says no.
     fn add_block(&mut self, values: &[f64]) -> bool {
-        const LANES: usize = 8;
         let (chunks, rest) = values.as_chunks::<LANES>();
         let mut largest = [0f64; LANES];
         for chunk in chunks {
@@ -217,23 +219,7 @@ impl ExactSum {
             let rest = rest - middle;
             [(rest + rounders[0]) - rounders[0], middle, high]
         };
-        // sums of up to 2^22 multiples of a unit, each up to 2^31 times it, are exact
-        let (mut low, mut middle, mut high) = ([0f64; LANES], [0f64; LANES], [0f64; LANES]);
-        for chunk in chunks {
-            // (a short loop for each step, which compilers make into vectors for all targets)
-            let mut left = *chunk;
-            for (sums, rounder) in [(&mut high, rounders[2]), (&mut middle, rounders[1])] {
-                for lane in 0..LANES {
-                    let part = (left[lane] + rounder) - rounder;
-                    left[lane] -= part;
-                    sums[lane] += part;
-                }
-            }
-            for lane in 0..LANES {
-                low[lane] += (left[lane] + rounders[0]) - rounders[0];
-            }
-        }
-        let mut sums = [low, middle, high].map(|lanes| lanes.iter().sum::<f64>());
+        let mut sums = sums_of_steps(chunks, rounders).map(|lanes| lanes.iter().sum::<f64>());
         for &value in rest {
             for (sum, part) in sums.iter_mut().zip(cut(value)) {
                 *sum += part;
@@ -529,6 +515,31 @@ fn round(words: [u64; 3], exponent: i32) -> f64 {
         2046.. => f64::INFINITY,
         _ => f64::from_bits(((biased as u64) << 52) + mantissa),
     }
+}
+
+/// The multiples of three units that the values are cut into, added up in lanes, those of the lowest unit first.
+/// `rounders` are what cuts a value at each unit. Of up to 2^22 values, each multiple up to 2^31 times its unit, the sums
+/// are exact.
+///
+/// A function of its own: inlined into [`ExactSum::add_block`] the loop is one the compiler makes no vectors of.
+#[inline(never)]
+fn sums_of_steps(chunks: &[[f64; LANES]], rounders: [f64; 3]) -> [[f64; LANES]; 3] {
+    let (mut low, mut middle, mut high) = ([0f64; LANES], [0f64; LANES], [0f64; LANES]);
+    for chunk in chunks {
+        // (a short loop for each step, which compilers make into vectors for all targets)
+        let mut left = *chunk;
+        for (sums, rounder) in [(&mut high, rounders[2]), (&mut middle, rounders[1])] {
+            for lane in 0..LANES {
+                let part = (left[lane] + rounder) - rounder;
+                left[lane] -= part;
+                sums[lane] += part;
+            }
+        }
+        for lane in 0..LANES {
+            low[lane] += (left[lane] + rounders[0]) - rounders[0];
+        }
+    }
+    [low, middle, high]
 }
 
 #[cfg(test)]
