@@ -95,7 +95,7 @@
 - With a database open read-only, temporary tables, views, macros, types, sequences and indexes can be changed and dropped, as in
   DuckDB. Before, every `DROP`, `INSERT`, `UPDATE`, `DELETE`, `ALTER` and `COMMENT` was refused there, also for temporary ones.
   `DROP INDEX`, and `COMMENT ON` a macro, type, sequence or index, now also find a temporary one without `temp.` before its name
-  ([#0](https://github.com/pintaildb/pintaildb/pull/0)).
+  ([#190](https://github.com/pintaildb/pintaildb/pull/190)).
 - Large inserts inside `BEGIN … COMMIT` go to the database file as they run, instead of staying in memory until the commit: 20
   million rows take 63 MB at a `memory_limit` of 1 GB, where they took 2.6 GB. Tables with keys or indexes still need their
   rows in memory, and so do `ALTER TABLE`, `MERGE`, and `UPDATE` or `DELETE` with `RETURNING` later in the same transaction.
