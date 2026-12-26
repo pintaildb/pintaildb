@@ -125,7 +125,12 @@ impl Moments {
         self.rows
     }
 
-    /// How many inputs its rows have; `None` before the first.
+    /// How many columns its rows have, y among them where there is one; 0 before the first.
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+
+    /// How many inputs its rows have beside y; `None` before the first.
     pub fn inputs(&self) -> Option<usize> {
         self.columns.checked_sub(1)
     }
@@ -199,6 +204,11 @@ impl Moments {
             .collect()
     }
 
+    /// The average of column `i`, of which there must be rows.
+    pub fn mean(&self, i: usize) -> f64 {
+        self.sums[i].value() / self.rows as f64
+    }
+
     /// Of columns `i <= j`, `rows * sum(zi * zj) - sum(zi) * sum(zj)`, rounded once: their covariance times `rows^2`. And
     /// `rows * sum(zi * zj)`.
     pub fn centred(&self, sums: &[Parts], i: usize, j: usize) -> Result<(Scaled, Scaled)> {
@@ -206,7 +216,8 @@ impl Moments {
     }
 }
 
-fn too_large() -> Error {
+/// The error of values whose products, or what is made of them, are too large for a DOUBLE.
+pub fn too_large() -> Error {
     Error::new(
         ErrorKind::OutOfRange,
         "The values of a model are too large to multiply: divide them by a constant first",

@@ -350,7 +350,9 @@ impl TableCatalogEntry {
             if !theirs.unreported {
                 own.columns.clone_from(&theirs.columns);
                 own.covered = theirs.covered;
+                own.nested_left.clone_from(&theirs.nested_left);
                 own.updated.clone_from(&theirs.updated);
+                own.updated_columns.clone_from(&theirs.updated_columns);
                 // zones are of row groups of a size: of another, they are of other rows
                 if table.row_group_size() == self.row_group_size() {
                     own.zones.clone_from(&theirs.zones);

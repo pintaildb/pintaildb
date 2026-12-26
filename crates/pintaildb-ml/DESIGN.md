@@ -1,0 +1,27 @@
+# pintaildb-ml: design
+
+For people working on the crate. To use it, see [`README.md`](README.md).
+
+A model is an ordinary STRUCT value that an aggregate gives. Each fit keeps exact sums of its rows, not the rows, so it has the same
+digits on any number of threads and in any order of the rows. The reasons are in [`docs/ML_DESIGN.md`](../../docs/ML_DESIGN.md).
+`pintaildb-main` registers the functions with its `ml` feature, which is on by default.
+
+## Files
+
+| File | What is in it |
+|---|---|
+| `src/lib.rs` | `register`: adds the functions to a database |
+| `src/linear.rs` | `linear_regression`, `ridge_regression` and `linear_predict` |
+| `src/bayes.rs` | `naive_bayes`, `naive_bayes_predict` and `naive_bayes_proba` |
+| `src/pca.rs` | `pca` and `pca_transform` |
+| `src/eigen.rs` | `eigen`: the eigenvalues and eigenvectors of a symmetric matrix |
+| `src/macros.rs` | The functions that are SQL macros: most metrics, `ml_split` and `one_hot` |
+| `src/metrics.rs` | `r2_score` and `roc_auc` |
+| `src/scaler.rs` | `fit_scaler` and `scale` |
+| `src/columns.rs` | `Columns`: the sums of each input alone, for those that need no pairs |
+| `src/rows.rs` | Reading lists of inputs and checking their values |
+| `src/moments.rs` | `Moments`: the exact sums of the columns and their products, which is all a fit needs of its rows |
+| `src/wide.rs` | `Wide`: exact arithmetic on those sums, rounded once at the end |
+| `src/solve.rs` | `fit`: scales the matrix and solves it by its Cholesky factorization |
+
+The tests through SQL are in `linear_regression.rs`, `ml_metrics.rs`, `naive_bayes.rs` and `pca.rs` of `crates/pintaildb/tests`.
