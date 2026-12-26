@@ -80,6 +80,9 @@
 - **Naive Bayes in SQL:** `naive_bayes(label, [a, b])` learns to tell classes apart, one model for each group with `GROUP BY`.
   `naive_bayes_predict(model, [a, b])` gives the most likely class, and `naive_bayes_proba` the probability of each
   ([#164](https://github.com/pintaildb/pintaildb/pull/164)).
+- **Logistic regression in SQL:** `logistic_regression(label, [a, b])` learns how likely a label is `TRUE`; `logistic_proba(model, [a, b])`
+  gives the probability and `logistic_predict` the answer. The rows of a model can be more than fit in memory
+  ([#177](https://github.com/pintaildb/pintaildb/pull/177)).
 - **Principal components in SQL:** `pca([a, b, c], 2)` finds the two directions in which the rows vary most, and
   `pca_transform(model, [a, b, c])` gives a row's place along them, to turn many inputs into a few
   ([#170](https://github.com/pintaildb/pintaildb/pull/170)).

@@ -35,6 +35,7 @@ pub mod join_filter;
 pub mod json_inference;
 pub mod json_scan;
 mod json_writer;
+pub mod kept_rows;
 pub mod match_recognize;
 pub mod metric_catalog;
 mod morsel_order;

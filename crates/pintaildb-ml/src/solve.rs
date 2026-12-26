@@ -48,7 +48,9 @@ pub fn fit(moments: &Moments, alpha: f64) -> Result<Option<LinearModel>> {
         matrix.push(penalized(j).times_power(2 * power));
     }
     let target = (0..inputs).map(|i| scaled(i, inputs)).collect::<Result<Vec<f64>>>()?;
-    let (solution, rank) = solve(&matrix, &target);
+    // what rounding may leave
+    let tolerance = inputs.max(10) as f64 * 2f64.powi(-50);
+    let (solution, rank) = solve(&matrix, &target, tolerance);
 
     let total = diagonal[inputs].times_power(2 * powers[inputs]);
     let r2 = (total > 0.0).then(|| {
@@ -137,12 +139,11 @@ pub fn check_digits(centred: Scaled, whole: Scaled, rows: u64, j: usize) -> Resu
 }
 
 /// Solves `matrix * w = target` for a symmetric matrix, its lower half by row, whose diagonal is about 1, by its Cholesky
-/// factorization. A column that follows from those before it, up to rounding, gets the weight 0. The weights, and how many
-/// columns there are without those.
-fn solve(matrix: &[f64], target: &[f64]) -> (Vec<f64>, usize) {
+/// factorization. A column that follows from those before it, so that less than `tolerance` of it is left, gets the weight 0.
+/// The weights, and how many columns there are without those.
+pub fn solve(matrix: &[f64], target: &[f64], tolerance: f64) -> (Vec<f64>, usize) {
     let columns = target.len();
     let row = |j: usize| j * (j + 1) / 2;
-    let tolerance = columns.max(10) as f64 * 2f64.powi(-50);
     let mut factor = matrix.to_vec();
     let mut used = vec![true; columns];
     for j in 0..columns {
