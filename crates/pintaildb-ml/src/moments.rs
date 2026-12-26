@@ -88,6 +88,13 @@ impl Column {
         let sum = Parts::of_sum(&self.sum).ok_or_else(too_large)?;
         Ok(self.squares.centred(rows, &sum, &sum, false)?.0)
     }
+
+    /// The variance of its `rows` values, as they are.
+    pub fn variance(&self, rows: u64) -> Result<f64> {
+        let variance = self.variance_by_rows(rows)?;
+        let rows = rows as f64;
+        Ok(Scaled::new(variance.mantissa.max(0.0) / rows / rows, variance.exponent).value())
+    }
 }
 
 /// The sums of a group.
@@ -224,7 +231,7 @@ pub fn too_large() -> Error {
     )
 }
 
-fn add_to(sum: &mut ExactSum, values: &[f64]) {
+pub fn add_to(sum: &mut ExactSum, values: &[f64]) {
     if values.len() < FEW_ROWS {
         values.iter().for_each(|&value| sum.add(value));
     } else {

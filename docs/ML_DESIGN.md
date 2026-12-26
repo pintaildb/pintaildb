@@ -1,7 +1,8 @@
 # Machine learning in SQL: design
 
 Status, 2026-12-25: agreed. Each step of §8 is a pull request of its own. This covers the first functions: metrics, data preparation, linear
-and ridge regression with prediction, naive Bayes, and principal components. §10 says what comes after.
+and ridge regression with prediction, naive Bayes, principal components, logistic
+regression, and k-means. §10 says what comes after.
 
 ## 1. Goal
 
@@ -28,8 +29,7 @@ What it has to keep to:
 - **`memory_limit` holds.** A fit that needs more ends with an out-of-memory error, not with the machine out of memory.
 - **Typed kernels** on the rows, no `Value` per row, and no `unsafe`.
 
-Not in this set: algorithms that read the data many times (logistic regression, k-means, trees), `CREATE MODEL`, models trained
-elsewhere (ONNX), the GPU.
+Not in this set: trees, `CREATE MODEL`, models trained elsewhere (ONNX), the GPU.
 
 ## 2. What exists
 
@@ -186,6 +186,58 @@ component. These are scikit-learn's `components_`, `explained_variance_` and `ex
 - `k` must be the same in all rows, from 1 to the number of inputs. The rules for NULLs, NaN and lists are those of §3.1.
 - With one row, or rows that are all the same, every `variance` and `ratio` is 0. A `variance` too large for a `DOUBLE` is an error.
 
+### 3.6 Classification: logistic regression
+
+| Function | Kind | Result |
+|---|---|---|
+| `logistic_regression(label, x)`, `logistic_regression(label, x, alpha)` | aggregate | model |
+| `logistic_predict(model, x)` | scalar | `BOOLEAN`: whether `TRUE` is at least as likely as `FALSE` |
+| `logistic_proba(model, x)` | scalar | `DOUBLE`: how likely `TRUE` is |
+
+The model:
+
+```sql
+STRUCT(intercept DOUBLE, weights DOUBLE[], n BIGINT, iterations INTEGER, converged BOOLEAN)
+```
+
+- **Two classes**, `BOOLEAN` or a number where 0 is `FALSE`, as for the metrics. For more, fit one model per class.
+- **What it makes smallest** is `sum(log loss) + alpha / 2 * sum(weights²)`, without the intercept. This is scikit-learn's, with the same default,
+  `alpha = 1`. The penalty is on the weights of the inputs as they come, so their unit matters, as in `ridge_regression`.
+- **Newton's method**, about 6 passes over the rows. A step that goes past the lowest point is halved. It ends when a step changes no weight by
+  more than a billionth, or after 100 passes with `converged` as `FALSE`.
+- **The same digits every time.** Inside, inputs have the mean 0 and the standard deviation 1. The slope, which decides where the fit ends,
+  is summed with `ExactSum`. The curvature, which only decides how far a step goes, has `p²/2` sums, so its terms are first rounded to a grid on
+  which a block of 2048 adds up without rounding. `exp` is written out, as the one of the system differs between machines.
+- **Labels that the inputs separate** have no best weights without a penalty: larger ones are always better. The fit then ends with `converged`
+  as `FALSE`. It is not an error, as one such group should not end a query over many.
+- With labels of one kind only, or no rows, the model is NULL. Rows follow §3.1.
+
+### 3.7 Clusters: k-means
+
+| Function | Kind | Result |
+|---|---|---|
+| `kmeans(x, k)`, `kmeans(x, k, seed)` | aggregate | model |
+| `kmeans_predict(model, x)` | scalar | `BIGINT`: the place of the nearest center in `centers`, from 1 on |
+
+The model:
+
+```sql
+STRUCT(centers DOUBLE[][], n BIGINT[], inertia DOUBLE, iterations INTEGER, converged BOOLEAN)
+```
+
+`centers` is sorted, `n` has the rows of each, and `inertia` is the sum of the squared distances of the rows to their centers.
+
+- **Lloyd's algorithm:** each row goes to the nearest center, and each center to the mean of its rows, which comes from an `ExactSum`. As in
+  scikit-learn, it ends when the squares of the centers' moves add up to less than 1e-4 of the average variance of an input, or after 300
+  passes with `converged` as `FALSE`. A last pass counts `n` and `inertia` for the centers that are given.
+- **The first centers** come from greedy k-means++, on a sample of 32,768 rows (fewer with more than 128 inputs): those with the lowest hashes
+  of their values and the seed. So the start doesn't depend on the order of the rows either. A cluster with only a few of very many rows may
+  be missing in the sample.
+- **A center without rows** is replaced by the row farthest from its center. Where there are fewer different rows than `k`, there are fewer
+  centers.
+- **One start.** Another seed gives another one; the model with the smallest `inertia` is the best.
+- `k` is from 1 to 10,000. Inputs are not scaled, as for `pca`.
+
 ## 4. How the fit works
 
 ### 4.1 One pass
@@ -257,6 +309,28 @@ A product takes 64 bytes, for each group and each thread that sees the group:
 Without `GROUP BY` that is nothing to worry about. With many groups and inputs it goes past the limit quickly, so counting
 states against `memory_limit` belongs in the first version.
 
+### 4.6 Reading the rows many times
+
+Logistic regression and k-means read their rows again for each step. Their states keep the rows (`KeptRows` in
+`pintaildb-core/src/execution/kept_rows.rs`):
+
+- **A fit uses its rows up.** A window whose frame grows from row to row finishes the same state after each row, so there it is an error
+  (`take_rows`). Models from sums (§4.1) work there.
+- **Blocks** of up to 2048 rows, column by column, 1 MB at most. A block stays in memory while less than half of `memory_limit` is in use, and
+  goes to a temporary file otherwise. So a fit works on more rows than there is room for, but each step then reads the file.
+- **Threads:** when all rows are in, the query's threads take the blocks one after another. This is within one group; groups are fitted one
+  after another on each thread that finishes some.
+- **What stays in memory** is the newest block of each group and thread, up to 1 MB, and the sums of a step. Each thread also has a buffer of
+  about 1 MB for reading blocks from files, which `memory_limit` does not count.
+- **The files** are those of every operator (`SpillFile`): in `temp_directory`, within `max_temp_directory_size`, encrypted where the others
+  are, and gone after an error, an interrupt or the end of the fit. Each step checks for an interrupt at every block.
+- **Why not the rows of the sort or the window functions:** those are made to be read once, or in order, and hold columns of any type. Here
+  the rows are only DOUBLEs, their order doesn't matter, and all threads read them many times. So only the blocks in memory are new,
+  not the format of the files.
+- **Two states** are joined by taking over blocks and files as they are; only the newest rows, less than a block, are copied.
+- An aggregate, not an operator of its own, as the design first had it: `GROUP BY`, `FILTER` and the syntax of the other models come for free,
+  and only the state knows where its rows are.
+
 ## 5. What the engine needs
 
 `AggregateUdf` gets two methods. Their defaults keep today's behaviour, so other crates and the extension ABI don't change:
@@ -294,6 +368,8 @@ src/scaler.rs      fit_scaler, scale
 src/eigen.rs       eigenvalues and eigenvectors of a symmetric matrix
 src/pca.rs         pca, pca_transform
 src/bayes.rs       naive_bayes, naive_bayes_predict, naive_bayes_proba
+src/logistic.rs    logistic_regression, logistic_predict, logistic_proba
+src/kmeans.rs      kmeans, kmeans_predict
 src/metrics.rs     r2_score, roc_auc
 ```
 
@@ -324,8 +400,10 @@ Each is a pull request that is useful alone.
 | 3 | `feat(sql): metrics and data preparation` | §3.2 and §3.3, with a page in the manual |
 | 4 | `feat(sql): naive Bayes` | §3.4, checked against scikit-learn |
 | 5 | `feat(sql): principal components` | §3.5, checked against scikit-learn; the time for 1000 inputs measured |
+| 6 | `feat(sql): logistic regression` | §3.6 and §4.6, checked against scikit-learn; rows that don't fit in memory |
+| 7 | `feat(sql): k-means` | §3.7, checked against scikit-learn |
 
-2 needs 1, for its threads and memory. 3 needs the crate of 2, and 4 the sums of `fit_scaler` in 3. 5 needs the sums of 2.
+2 needs 1, for its threads and memory. 3 needs the crate of 2, and 4 the sums of `fit_scaler` in 3. 5 needs the sums of 2. 7 needs the kept rows of 6.
 
 ## 9. Decisions needed
 
@@ -344,8 +422,7 @@ Each is a pull request that is useful alone.
 ## 10. After this
 
 1. **From the same sums:** linear discriminant analysis, with the eigenvectors of `pca`.
-2. **Several passes over the data:** logistic regression and k-means. These need an operator that reads its input again, from
-   memory or disk, until the model settles. That is a design of its own.
-3. **Trees:** decision tree, random forest, gradient boosting, on the operator of 2.
+2. **More than two classes** in one logistic regression.
+3. **Trees:** decision tree, random forest, gradient boosting, on the kept rows of §4.6.
 4. **Models from elsewhere:** ONNX, XGBoost and LightGBM files, with a general `predict`. The name is kept free for it.
 5. **A vector index** (HNSW) for nearest neighbours.

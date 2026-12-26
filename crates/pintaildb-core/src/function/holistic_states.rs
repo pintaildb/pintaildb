@@ -1877,7 +1877,7 @@ impl Folding {
             _ if !self.rows.is_empty() => None,
             State::Digest(count, digest, None) => {
                 let mut bytes = count.to_le_bytes().to_vec();
-                bytes.extend(digest.clone().write_bytes());
+                bytes.extend(digest.write_bytes());
                 Some(bytes)
             }
             State::Sketch(sketch) => Some(sketch.to_bytes()),
@@ -2115,7 +2115,10 @@ fn combine_states(kind: Holistic, mut target: State, source: State, constants: &
         (State::Sketch(target), State::Sketch(source)) => target.merge(&source),
         // `ApproxQuantileOperation::Combine`
         (State::Digest(count, digest, _), State::Digest(source_count, source, _)) => {
-            if source_count != 0 {
+            if *count == 0 {
+                // (as it is: merged, it would process values it still waits with)
+                (*count, *digest) = (source_count, source);
+            } else if source_count != 0 {
                 *count = count.checked_add(source_count).ok_or_else(overflow)?;
                 digest.merge(&source);
             }

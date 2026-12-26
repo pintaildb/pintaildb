@@ -179,6 +179,7 @@ Every source file, by module.
 | `execution/match_recognize.rs` | The MATCH_RECOGNIZE operator: `PatternNode`, `Slot`, `Navigation`, `MatchExpression`; sorts by partition, walks the pattern and emits ONE ROW or ALL ROWS PER MATCH. |
 | `execution/merge.rs` | `PhysicalMergeInto`: routes each joined row to its first matching MERGE action and rewrites the table once. |
 | `execution/morsel_order.rs` | `MorselOrder`: puts what threads make of the morsels of a pipeline in the order of the morsels. |
+| `execution/kept_rows.rs` | `KeptRows`: rows of DOUBLEs that an aggregate reads many times, in memory or in a temporary file, on several threads. |
 | `execution/metric_catalog.rs` | The profiler metrics listed by `pintaildb_available_metrics()`. |
 | `execution/multi_file.rs` | Virtual columns of multi-file scans (`filename`, `file_row_number`, ...): `VirtualColumn`, `append_virtual_columns`, `bind_virtual_columns`; the lazily listed `FileList` of a scan, which a plan fragment writes as the files found and the patterns left. |
 | `execution/ordered_rows.rs` | `OrderedRows`: the rows threads gather from the morsels of a pipeline, in the order one thread would have gathered them. |

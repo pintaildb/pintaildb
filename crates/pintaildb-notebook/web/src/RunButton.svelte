@@ -19,5 +19,5 @@
   .run { width: 32px; height: 32px; border-radius: 50%; border: 0; background: var(--cell-on-bar); color: var(--on-accent); cursor: pointer; font-size: 12px; display: grid; place-items: center; flex: none; }
   .run.stop { background: var(--ink); color: var(--bg); }
   .run:disabled { opacity: 0.45; cursor: default; }
-  .run:focus-visible { outline: 2px solid var(--kw); outline-offset: 2px; }
+  .run:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
 </style>
