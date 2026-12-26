@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+## 0.2.6
+
+### Changes that may need attention
+
+- **Committed rows could be lost if the program was killed, in all versions up to 0.2.5,** without an error. It affects tables in a
+  database file, and it takes these steps while the database is open:
+  - a transaction (`BEGIN` ... `COMMIT`) changes a table with `ALTER TABLE` and deletes its last rows, also with `TRUNCATE`;
+  - rows had been added to the table since the last checkpoint, before the transaction or in it;
+  - new rows are added, in the same transaction or after it;
+  - the program ends before the next checkpoint, because it is killed or crashes.
+
+  When the database was opened again, the new rows could be missing and deleted ones back. Everything looked right until then.
+  Databases that were closed normally kept all rows in our checks, as closing writes a checkpoint.
+
+  **What to check:** tables that such a transaction changed, if the program was killed or crashed soon after. Lost rows are not in
+  the file: add them again, and delete those that came back.
+
+  **Until you can update:** run `CHECKPOINT` right after each transaction that has an `ALTER TABLE` and deletes rows.
+
+### Fixes
+
+- Rows added after a transaction altered a table and deleted its last rows are no longer lost when the program is killed, nor do
+  the deleted rows come back ([#193](https://github.com/pintaildb/pintaildb/pull/193)).
+
 ## 0.2.5
 
 ### Changes that may need attention
