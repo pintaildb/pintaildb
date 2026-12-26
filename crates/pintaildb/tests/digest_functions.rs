@@ -144,6 +144,29 @@ fn constants_and_repeated_texts() {
     );
 }
 
+/// Base64 around the lengths where its text is no longer inlined (9 bytes give 12 characters) and where it is no longer
+/// made in an array of fixed size (24 give 32), a longer text before shorter ones, with NULL between them.
+#[test]
+fn base64_of_every_length() {
+    let expected = [
+        "NULL",
+        "eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4",
+        "eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eA==",
+        "eHh4eHh4eHh4",
+        "eHh4eHh4eHh4eA==",
+        "eHh4eHh4eA==",
+        "eHh4eHg=",
+        "eA==",
+        "",
+    ];
+    let sql = "SELECT to_base64(encode(repeat('x', n))) FROM (VALUES (0, NULL), (1, 24), (2, 25), (3, 9), (4, 10), \
+               (5, 7), (6, 5), (7, 1), (8, 0)) v(i, n) ORDER BY i";
+    assert_eq!(rows(sql), expected.map(|text| vec![text]));
+    let sql = "SELECT count(*), count(*) FILTER (from_base64(to_base64(b)) = b AND length(to_base64(b)) = (n + 2) // 3 * 4) \
+               FROM (SELECT n, encode(left(repeat(md5(n::VARCHAR), 10), n)) AS b FROM range(200, -1, -1) r(n))";
+    assert_eq!(rows(sql), [["201", "201"]]);
+}
+
 /// A stored column is read with its dictionary, which functions go through by entry only where texts repeat.
 #[test]
 fn stored_texts_give_what_computed_ones_do() {
