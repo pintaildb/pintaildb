@@ -106,6 +106,13 @@ impl LayeredTable {
         self
     }
 
+    /// The same rows with ids `ids`.
+    pub fn with_ids(mut self, ids: RowIds) -> Self {
+        debug_assert_eq!(self.ids.len(), ids.len());
+        self.ids = ids;
+        self
+    }
+
     pub fn layers(&self) -> &[Layer] {
         &self.columns
     }

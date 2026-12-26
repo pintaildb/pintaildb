@@ -87,7 +87,8 @@ fn unaligned_groups_are_skipped_by_the_file_zones() {
             let sql = format!("SELECT count(*) FROM t WHERE {filter}");
             assert_eq!(one(&mut connection, &sql), expected.to_string(), "{sql}");
             let (groups, read) = scanned(&mut connection, &sql);
-            assert_eq!(groups, (PART * PARTS).div_ceil(122_880), "{sql}");
+            // those of the file
+            assert_eq!(groups, PARTS, "{sql}");
             assert!(read < groups, "{sql}: read {read} of {groups} row groups");
         }
         // the answers are those of the rows themselves, which the filter of the scan doesn't see
