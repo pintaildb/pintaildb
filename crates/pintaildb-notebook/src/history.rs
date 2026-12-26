@@ -9,7 +9,7 @@
 //! A run is compared with the one before it: a result whose snapshot or row count changed is listed in `run.json`
 //! (`changed`) and printed. Only the newest runs are kept (`--keep`).
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -40,9 +40,32 @@ pub(crate) fn civil(days: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// The folder of the runs of notebook `path` (a path in the notebook folder) under `history`.
+/// The folder of the runs of notebook `path` (a path in the notebook folder) under `history`. The path must be
+/// relative and made of plain names (see [`check_path`]); nothing is checked here, so use [`record`] to write runs.
 pub fn runs_of(history: &Path, path: &str) -> PathBuf {
     history.join(path.strip_suffix(".pnb").unwrap_or(path))
+}
+
+/// Checks that notebook `path` names a folder inside the history: relative, with no `..`, `.`, root or prefix
+/// components, no empty names and no control characters or backslashes.
+pub fn check_path(path: &str) -> Result<(), String> {
+    let bad = || format!("{path:?} is not a path inside the history folder");
+    // `components()` drops a `.` in the middle of a path, so those are refused by name
+    let names_ok = path.split('/').all(|name| !matches!(name, "" | "." | ".."));
+    if !names_ok || path.contains(['\\', '\0']) || path.chars().any(char::is_control) {
+        return Err(bad());
+    }
+    let relative = path.strip_suffix(".pnb").unwrap_or(path);
+    if relative.is_empty() {
+        return Err(bad());
+    }
+    for component in Path::new(relative).components() {
+        match component {
+            Component::Normal(_) => {}
+            _ => return Err(bad()),
+        }
+    }
+    Ok(())
 }
 
 /// A run as it is recorded.
@@ -70,6 +93,7 @@ pub struct Recorded {
 
 /// Writes the run's folder, compares it with the run before and drops the runs past the newest `keep`.
 pub fn record(history: &Path, record: &Record<'_>, keep: usize) -> Result<Recorded, String> {
+    check_path(record.path)?;
     let runs = runs_of(history, record.path);
     std::fs::create_dir_all(&runs).map_err(|e| format!("cannot make {}: {e}", runs.display()))?;
     let before = latest(&runs);
@@ -249,10 +273,27 @@ fn prune(runs: &Path, keep: usize) {
     }
 }
 
+/// Whether a text, written as it is, would start a formula in a spreadsheet: `=`, `@`, a tab or a return, or `+` or
+/// `-` followed by something that is not a number.
+fn starts_formula(text: &str) -> bool {
+    match text.chars().next() {
+        Some('=' | '@' | '\t' | '\r') => true,
+        Some('+' | '-') => text.parse::<f64>().is_err(),
+        _ => false,
+    }
+}
+
 /// The first rows of a result as CSV: a header of the column names, a NULL an empty field, text quoted when it has
-/// to be (an empty text as `""`).
+/// to be (an empty text as `""`). A text that would start a formula in a spreadsheet gets a `'` in front of it, so
+/// opening the snapshot in one does not run it.
 pub fn csv_of(rows: &Rows) -> String {
     let field = |text: &str| {
+        let guarded = if starts_formula(text) {
+            format!("'{text}")
+        } else {
+            text.to_string()
+        };
+        let text = guarded.as_str();
         if text.is_empty() || text.contains([',', '"', '\n', '\r']) || text.starts_with(' ') || text.ends_with(' ') {
             format!("\"{}\"", text.replace('"', "\"\""))
         } else {
@@ -310,6 +351,86 @@ mod tests {
             chart: None,
         };
         assert_eq!(csv_of(&rows), "a,\"b, c\"\n\"x \"\"y\"\"\",\n\"\",2\n");
+    }
+
+    fn text_rows(texts: &[&str]) -> Rows {
+        Rows {
+            columns: vec![Column {
+                name: "t".into(),
+                ty: "VARCHAR".into(),
+                numeric: false,
+            }],
+            rows: texts.iter().map(|t| vec![Some((*t).to_string())]).collect(),
+            total: texts.len(),
+            chart: None,
+        }
+    }
+
+    #[test]
+    fn a_formula_in_a_snapshot_is_not_a_formula() {
+        let csv = csv_of(&text_rows(&[
+            "=1+1", "@SUM(A1)", "+A1", "-A1", "-", "-5", "+2.5", "plain", "a=b",
+        ]));
+        assert_eq!(csv, "t\n'=1+1\n'@SUM(A1)\n'+A1\n'-A1\n'-\n-5\n+2.5\nplain\na=b\n");
+    }
+
+    #[test]
+    fn a_formula_guard_keeps_commas_quoted() {
+        assert_eq!(csv_of(&text_rows(&["=a,b"])), "t\n\"'=a,b\"\n");
+    }
+
+    #[test]
+    fn paths_must_be_plain_names_inside_the_history() {
+        for bad in [
+            "",
+            "/etc/x",
+            "../x",
+            "a/../../x",
+            "a/./b",
+            "./a",
+            ".pnb",
+            "a\\b",
+            "a/b\nc",
+            "a//b/",
+        ] {
+            assert!(check_path(bad).is_err(), "{bad:?} should be refused");
+        }
+        for good in [
+            "report.pnb",
+            "sales/daily.pnb",
+            "sales/daily",
+            ".hidden/x.pnb",
+            "a..b/c",
+        ] {
+            assert!(check_path(good).is_ok(), "{good:?} should be allowed");
+        }
+    }
+
+    #[test]
+    fn record_refuses_paths_outside_the_history_and_writes_nothing() {
+        let base = std::env::temp_dir().join(format!("pintail-history-{}", std::process::id()));
+        let history = base.join("history");
+        std::fs::create_dir_all(&history).unwrap();
+        let outside = base.join("outside");
+        std::fs::create_dir_all(outside.join("victim")).unwrap();
+        std::fs::write(outside.join("victim").join("run.json"), "{}").unwrap();
+
+        for bad in ["../outside", "../../outside/victim", outside.to_str().unwrap()] {
+            let run = Record {
+                path: bad,
+                started: SystemTime::now(),
+                ms: 0,
+                cells: &[],
+                failed: None,
+                inputs: vec![],
+                report: String::new(),
+            };
+            assert!(record(&history, &run, 1).is_err(), "{bad:?} should be refused");
+        }
+        // nothing was pruned or written outside the history folder
+        assert!(outside.join("victim").join("run.json").is_file());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

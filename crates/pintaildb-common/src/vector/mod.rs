@@ -83,6 +83,15 @@ enum Repr {
     },
 }
 
+/// A string that [`Vector::write_made_strs`] writes.
+pub enum MadeStr<F> {
+    /// one of at most [`StringT::INLINE_LENGTH`] bytes: these as a little-endian number, the others zero, and how many
+    /// they are. It stays in registers: a string read back whole just after its parts were written waits for them.
+    Inlined(u128, usize),
+    /// one of as many bytes, which the function writes over zeros
+    Written(usize, F),
+}
+
 /// What tells a function, what it gave for the rows of a dictionary's child, and the cache that stands for that.
 type Derived = (Box<[u8]>, Vector, Arc<DictionaryHashes>);
 
@@ -923,6 +932,42 @@ impl Vector {
         }
     }
 
+    /// Writes strings into rows `0..rows`: `produce` gives that of a row, `None` for NULL.
+    pub fn write_made_strs<F: FnOnce(&mut [u8])>(
+        &mut self,
+        rows: usize,
+        mut produce: impl FnMut(usize) -> Option<MadeStr<F>>,
+    ) {
+        let buffer = self.string_buffer();
+        let mut nulls = Vec::new();
+        {
+            let mut buffer = buffer.writer();
+            // SAFETY: every string written is inlined or lives in `buffer`, this vector's own string buffer.
+            let strings = unsafe { self.string_data_mut() };
+            for (row, slot) in strings[..rows].iter_mut().enumerate() {
+                match produce(row) {
+                    Some(MadeStr::Inlined(word, length)) => {
+                        // the bytes past its length are zero in every inlined string
+                        debug_assert!(length <= StringT::INLINE_LENGTH && word >> (8 * length) == 0);
+                        *slot = StringT::inlined_word(word, length);
+                    }
+                    Some(MadeStr::Written(length, write)) if length > StringT::INLINE_LENGTH => {
+                        *slot = buffer.add_with(length, write);
+                    }
+                    Some(MadeStr::Written(length, write)) => {
+                        let mut bytes = [0; StringT::INLINE_LENGTH];
+                        write(&mut bytes[..length]);
+                        *slot = StringT::inlined(&bytes[..length]);
+                    }
+                    None => nulls.push(row),
+                }
+            }
+        }
+        for row in nulls {
+            self.set_null(row, true);
+        }
+    }
+
     /// [`Self::write_strs`] of strings that all have `N` bytes, more than an inlined string has: `produce` gives them, or
     /// `None` for a NULL.
     pub fn write_fixed_strs<const N: usize>(&mut self, rows: usize, mut produce: impl FnMut(usize) -> Option<[u8; N]>) {
@@ -1020,8 +1065,17 @@ impl Vector {
             .iter()
             .map(|&end| {
                 assert!(start <= end && end <= len, "strings out of order");
-                // SAFETY: `start..end` is within the adopted bytes, which the string buffer keeps where they are.
-                let string = unsafe { StringT::from_raw_parts(base.add(start), end - start) };
+                // SAFETY: `start..end` is within the adopted bytes, which the string buffer keeps where they are, and 16
+                // bytes are read from `start` on only where there are as many.
+                let string = unsafe {
+                    let bytes = base.add(start);
+                    if end - start <= StringT::INLINE_LENGTH && len - start >= 16 {
+                        // one load for any length, rather than a copy whose way depends on it
+                        StringT::inlined_start(&bytes.cast::<[u8; 16]>().read(), end - start)
+                    } else {
+                        StringT::from_raw_parts(bytes, end - start)
+                    }
+                };
                 start = end;
                 string
             })

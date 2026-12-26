@@ -178,7 +178,7 @@ impl StringT {
 
     /// The inlined string of `len` bytes, the low ones of `word`, whose others are zero.
     #[inline]
-    fn inlined_word(word: u128, len: usize) -> Self {
+    pub(crate) fn inlined_word(word: u128, len: usize) -> Self {
         let [p0, p1, p2, p3, t0, t1, t2, t3, t4, t5, t6, t7, ..] = word.to_le_bytes();
         Self {
             len: len as u32,
@@ -396,6 +396,25 @@ impl StringHeapWriter<'_> {
             return StringT::inlined(bytes);
         }
         StringHeap::add_to(&mut self.arena, bytes)
+    }
+
+    /// [`Self::add`] of the `len` bytes that `write` makes where they stay, zeros before; more than an inlined string has.
+    #[inline]
+    pub fn add_with(&mut self, len: usize, write: impl FnOnce(&mut [u8])) -> StringT {
+        assert!(len > StringT::INLINE_LENGTH, "a string to inline");
+        let arena = &mut *self.arena;
+        let start = arena.reserve(len);
+        let chunk = arena.chunks.last_mut().expect("chunk was just ensured");
+        assert!(start + len <= chunk.len, "a write past the end of the chunk");
+        // SAFETY: `start..start + len` is within the block (checked above), which the chunk owns and never moves or frees
+        // before the heap, and which no string points into yet, so the slice, of bytes just written, is the only way to
+        // them; it ends before the string is made.
+        unsafe {
+            let to = chunk.ptr.as_ptr().add(start);
+            to.write_bytes(0, len);
+            write(std::slice::from_raw_parts_mut(to, len));
+            StringT::from_raw_parts(to.cast_const(), len)
+        }
     }
 
     /// [`Self::add`] of the `N` bytes of `bytes`, more than an inlined string has. They are copied eight at a time, which

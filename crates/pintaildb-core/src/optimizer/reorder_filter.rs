@@ -46,7 +46,7 @@ fn reorder_conjunctions(expr: &mut BoundExpr) {
     }
 }
 
-fn has_barrier(expr: &BoundExpr) -> bool {
+pub(crate) fn has_barrier(expr: &BoundExpr) -> bool {
     let mut found = false;
     expr.clone().walk_mut(&mut |e| {
         found |= matches!(&e.kind, BoundExprKind::Function { function, .. } if function.name == "__internal_barrier");
@@ -69,9 +69,6 @@ fn reorder(expressions: &mut Vec<BoundExpr>) {
 /// order. Tests of a column of numbers with constants and the filters that joins and Top-Ns make go first, as they are
 /// ordered, then the others, cheapest first, so that those see only the rows the cheap ones left. A barrier stays last.
 pub(crate) fn order_scan_filters(filters: &mut [BoundExpr]) {
-    // what can fail may have a guard before it, and what is volatile counts its rows: as in `ReorderExpressions`,
-    // nothing moves around those
-    let stays = |filter: &BoundExpr| !has_barrier(filter) && (can_throw(filter) || filter.is_volatile());
     if filters.len() < 2 || filters.iter().any(stays) {
         return;
     }
@@ -82,6 +79,22 @@ pub(crate) fn order_scan_filters(filters: &mut [BoundExpr]) {
             scan_cost(filter)
         }
     });
+}
+
+/// Whether nothing may move around a filter: what can fail may have a guard before it, and what is volatile counts its
+/// rows, as in `ReorderExpressions`.
+pub(crate) fn stays(filter: &BoundExpr) -> bool {
+    !has_barrier(filter) && (can_throw(filter) || filter.is_volatile())
+}
+
+/// Whether a filter makes a text for each row, such as a number cast to VARCHAR, which takes longer than reading a
+/// column and comparing it.
+pub(crate) fn makes_text(filter: &BoundExpr) -> bool {
+    let is_made = !matches!(
+        filter.kind,
+        BoundExprKind::ColumnRef { .. } | BoundExprKind::Reference(_) | BoundExprKind::Constant(_)
+    ) && filter.return_type.physical_type() == PhysicalType::Varchar;
+    is_made || filter.children().into_iter().any(makes_text)
 }
 
 /// 0 for what [`order_scan_filters`] leaves where it is.
@@ -224,6 +237,17 @@ mod tests {
         let mut filters: Vec<BoundExpr> = filters.iter().map(|&filter| filter.clone()).collect();
         order_scan_filters(&mut filters);
         filters.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn filters_that_make_texts_are_known() {
+        let as_text = cast(column(LogicalType::INTEGER), LogicalType::VARCHAR);
+        assert!(makes_text(&compare(ComparisonOp::Equal, as_text, Value::varchar("7"))));
+        // reading a text, or comparing a number, makes none
+        let text = compare(ComparisonOp::Equal, column(LogicalType::VARCHAR), Value::varchar("a"));
+        assert!(!makes_text(&text));
+        let wider = cast(column(LogicalType::INTEGER), LogicalType::BIGINT);
+        assert!(!makes_text(&compare(ComparisonOp::Equal, wider, Value::bigint(7))));
     }
 
     #[test]

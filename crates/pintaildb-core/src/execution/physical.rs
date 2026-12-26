@@ -36,6 +36,7 @@ use crate::function::aggregates::{
 };
 use crate::function::run_states::{PackedStates, RunStates};
 use crate::function::slot_rows::{KeyShape, KeyTable, SlotAggregate, SlotRows, is_key};
+use crate::optimizer::reorder_filter;
 use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind, ColumnBinding};
 use crate::planner::logical::{
     BoundOrderByNode, COLUMN_IDENTIFIER_ROW_ID, COLUMN_IDENTIFIER_ROW_NUMBER, CteKey, LogicalOperator, OnConflict,
@@ -1644,7 +1645,11 @@ impl PhysicalTableScan {
         // of those of as many columns, a join filter that has its keys goes first: it hashes an integer
         // and often drops most rows. Then come those of numbers, then those that read strings. A join
         // filter that drops too few rows for now goes last, so that its column is only read for the rows
-        // the others keep
+        // the others keep. After those of any number of columns come those that make a text for each row, in the order
+        // of `order_scan_filters`, unless one of the conjuncts can fail, whose guards may be among them, or is a barrier
+        let texts_last = !conjuncts
+            .iter()
+            .any(|(conjunct, _)| reorder_filter::stays(conjunct) || reorder_filter::has_barrier(conjunct));
         let cost = |conjunct: &BoundExpr, positions: &[usize]| match &conjunct.kind {
             BoundExprKind::JoinFilter { filter, .. } => {
                 if filter.is_active() && !filter.is_paused() {
@@ -1661,7 +1666,13 @@ impl PhysicalTableScan {
             }
             _ => 2,
         };
-        conjuncts.sort_by_key(|(conjunct, positions)| (positions.len(), cost(conjunct, positions)));
+        conjuncts.sort_by_cached_key(|(conjunct, positions)| {
+            if texts_last && reorder_filter::makes_text(conjunct) {
+                (usize::MAX, 0)
+            } else {
+                (positions.len(), cost(conjunct, positions))
+            }
+        });
         // those of the same columns that follow each other are one pass over their rows, each seeing the rows the
         // ones before it kept (`SelectAnd`), as they would one after another
         let mut merged: Vec<(std::borrow::Cow<'_, BoundExpr>, Vec<usize>)> = Vec::with_capacity(conjuncts.len());
@@ -5619,7 +5630,8 @@ struct SpilledOutput {
 /// A partition of spilled rows still to aggregate.
 #[derive(Debug)]
 struct PendingPartition {
-    file: SpillFile,
+    /// none only of [`OrderedGroups`], where no group of the partition had come when the states spilled
+    file: Option<SpillFile>,
     /// of [`OrderedGroups`] that spilled, the rows after those of the states in `file`
     rows: Option<SpillFile>,
     level: u32,
@@ -7303,7 +7315,7 @@ impl PhysicalAggregate {
             .enumerate()
             .filter_map(|(partition, file)| {
                 file.map(|file| PendingPartition {
-                    file,
+                    file: Some(file),
                     rows: None,
                     level: target.level + 1,
                     groups: groups[partition].take(),
@@ -7349,7 +7361,10 @@ impl PhysicalAggregate {
         }
         let mut states = vec![state];
         let target = (partition.level <= MAX_AGGREGATE_SPILL_LEVEL).then(|| SpillTarget::new(partition.level));
-        let mut reader = partition.file.into_reader()?;
+        let file = partition
+            .file
+            .expect("only partitions of ordered groups come without one");
+        let mut reader = file.into_reader()?;
         let of_states = self.spills_states();
         while let Some(chunk) = reader.next_chunk()? {
             if of_states {
@@ -9135,10 +9150,11 @@ impl PhysicalAggregate {
         }
         let states = target.take()?;
         let rows = target.files.take()?;
-        let partitions = states.into_iter().zip(rows).filter_map(|(states, rows)| {
-            debug_assert!(states.is_some() || rows.is_none(), "rows spill after the states");
-            Some(PendingPartition {
-                file: states?,
+        let partitions = states.into_iter().zip(rows).filter_map(|(file, rows)| {
+            // (the first rows of a group may come after the states: below the first level, where the groups of one
+            // partition are split again, there may be no other group with it)
+            (file.is_some() || rows.is_some()).then_some(PendingPartition {
+                file,
                 rows,
                 level: target.level + 1,
                 groups: None,
@@ -9159,13 +9175,14 @@ impl PhysicalAggregate {
     ) -> Result<(Vec<DataChunk>, usize)> {
         let target = (partition.level <= MAX_AGGREGATE_SPILL_LEVEL).then(|| SpillTarget::new(partition.level));
         let mut state = Box::new(self.new_state());
-        let mut reader = partition.file.into_reader()?;
-        while let Some(chunk) = reader.next_chunk()? {
-            self.read_states(&chunk, &mut state)?;
-            // (the states of other groups come next, so that none is written twice)
-            self.charge_or_spill_states(&mut state, target.as_ref())?;
+        if let Some(states) = partition.file {
+            let mut reader = states.into_reader()?;
+            while let Some(chunk) = reader.next_chunk()? {
+                self.read_states(&chunk, &mut state)?;
+                // (the states of other groups come next, so that none is written twice)
+                self.charge_or_spill_states(&mut state, target.as_ref())?;
+            }
         }
-        drop(reader);
         let mut groups = OrderedGroups {
             state: Some(state),
             spilled: false,
@@ -10697,7 +10714,7 @@ impl PhysicalAggregate {
             .enumerate()
             .filter_map(|(partition, file)| {
                 file.map(|file| PendingPartition {
-                    file,
+                    file: Some(file),
                     rows: None,
                     level: 1,
                     groups: None,
