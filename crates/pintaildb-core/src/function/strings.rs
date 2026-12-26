@@ -443,12 +443,25 @@ fn translate(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
-fn hex_text(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02X}")).collect()
+fn hex_pair(byte: u8, digits: &[u8; 16]) -> [u8; 2] {
+    [digits[usize::from(byte >> 4)], digits[usize::from(byte & 15)]]
+}
+
+/// The digits of a digest of `N` bytes, in lower case; `M` is twice `N`.
+pub(super) fn hex_digest<const N: usize, const M: usize>(digest: [u8; N]) -> [u8; M] {
+    const { assert!(M == 2 * N) };
+    let mut text = [0; M];
+    for (pair, byte) in text.chunks_exact_mut(2).zip(digest) {
+        pair.copy_from_slice(&hex_pair(byte, b"0123456789abcdef"));
+    }
+    text
 }
 
 fn hex(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| Ok(Value::varchar(hex_text(bytes_of(&row[0])))))
+    executor::unary_str_to_str(args.column(0), result, args.len(), |input, out| {
+        out.extend(input.iter().flat_map(|&byte| hex_pair(byte, b"0123456789ABCDEF")));
+    });
+    Ok(())
 }
 
 /// `HexIntegralOperator` (BIGINT, UBIGINT) and `HexHugeIntOperator` (HUGEINT): a negative value
@@ -788,60 +801,17 @@ fn glob(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
-/// RFC 1321.
 fn md5_digest(input: &[u8]) -> [u8; 16] {
-    const SHIFTS: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14,
-        20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6,
-        10, 15, 21,
-    ];
-    let table: Vec<u32> = (0..64)
-        .map(|i| (f64::from(i + 1).sin().abs() * 4_294_967_296.0) as u32)
-        .collect();
-    let mut message = input.to_vec();
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
-    message.extend_from_slice(&((input.len() as u64).wrapping_mul(8)).to_le_bytes());
-    let (mut a0, mut b0, mut c0, mut d0) = (0x6745_2301u32, 0xefcd_ab89u32, 0x98ba_dcfeu32, 0x1032_5476u32);
-    for block in message.chunks(64) {
-        let words: Vec<u32> = block
-            .chunks(4)
-            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-            .collect();
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64 {
-            let (f, g) = match i / 16 {
-                0 => ((b & c) | (!b & d), i),
-                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                2 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | !d), (7 * i) % 16),
-            };
-            let rotated = a
-                .wrapping_add(f)
-                .wrapping_add(table[i])
-                .wrapping_add(words[g])
-                .rotate_left(SHIFTS[i]);
-            (a, d, c, b) = (d, c, b, b.wrapping_add(rotated));
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
-    }
-    let mut digest = [0; 16];
-    for (i, word) in [a0, b0, c0, d0].iter().enumerate() {
-        digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
-    }
-    digest
+    use md5::Digest;
+    md5::Md5::digest(input).into()
 }
 
 /// `MD5Number128Operator`: the digest's bytes as a little-endian UHUGEINT.
 fn md5_number(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        Ok(Value::uhugeint(u128::from_le_bytes(md5_digest(bytes_of(&row[0])))))
-    })
+    executor::unary_str(args.column(0), result, args.len(), |input| {
+        u128::from_le_bytes(md5_digest(input))
+    });
+    Ok(())
 }
 
 /// `OverlayFunction`: `replacement` in place of `count` characters (by default as many as it has) from
@@ -885,9 +855,10 @@ fn overlay(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 fn md5(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        Ok(Value::varchar(hex_text(&md5_digest(bytes_of(&row[0]))).to_lowercase()))
-    })
+    executor::unary_str_to_fixed_str(args.column(0), result, args.len(), |input| {
+        hex_digest::<16, 32>(md5_digest(input))
+    });
+    Ok(())
 }
 
 fn encode(args: &DataChunk, result: &mut Vector) -> Result<()> {
@@ -930,22 +901,22 @@ fn decode_with(args: &DataChunk, result: &mut Vector) -> Result<()> {
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn to_base64(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let mut out = String::new();
-        for group in bytes_of(&row[0]).chunks(3) {
-            let bits = u32::from(group[0]) << 16
-                | u32::from(*group.get(1).unwrap_or(&0)) << 8
-                | u32::from(*group.get(2).unwrap_or(&0));
-            for i in 0..4 {
-                if i <= group.len() {
-                    out.push(BASE64[(bits >> (18 - 6 * i) & 63) as usize] as char);
-                } else {
-                    out.push('=');
-                }
-            }
+    let digits = |group: [u8; 3]| {
+        let bits = u32::from_be_bytes([0, group[0], group[1], group[2]]);
+        [18, 12, 6, 0].map(|shift| BASE64[(bits >> shift & 63) as usize])
+    };
+    executor::unary_str_to_str(args.column(0), result, args.len(), |input, out| {
+        let (groups, rest) = input.as_chunks::<3>();
+        out.extend(groups.iter().flat_map(|&group| digits(group)));
+        if !rest.is_empty() {
+            let mut group = [0; 3];
+            group[..rest.len()].copy_from_slice(rest);
+            let mut last = digits(group);
+            last[rest.len() + 1..].fill(b'=');
+            out.extend_from_slice(&last);
         }
-        Ok(Value::varchar(out))
-    })
+    });
+    Ok(())
 }
 
 fn from_base64(args: &DataChunk, result: &mut Vector) -> Result<()> {

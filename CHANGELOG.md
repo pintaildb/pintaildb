@@ -94,6 +94,9 @@
 - **Metrics and data preparation in SQL:** `mse`, `rmse`, `mae`, `r2_score`, `accuracy`, `precision_score`, `recall_score`, `f1_score`,
   `log_loss` and `roc_auc` judge predictions; `ml_split`, `one_hot`, `fit_scaler` and `scale` prepare the inputs. Macros of your own
   with these names are still used first ([#153](https://github.com/pintaildb/pintaildb/pull/153)).
+- **Naive Bayes in SQL:** `naive_bayes(label, [a, b])` learns to tell classes apart, one model for each group with `GROUP BY`.
+  `naive_bayes_predict(model, [a, b])` gives the most likely class, and `naive_bayes_proba` the probability of each
+  ([#164](https://github.com/pintaildb/pintaildb/pull/164)).
 - **Aggregates written in Rust** (`pintaildb::udf`) can run on all threads and count towards `memory_limit`: implement
   `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before
   ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
@@ -198,6 +201,8 @@
 - `GROUP BY 1, x`, where `x` is the alias of the first column, gave wrong groups or an error, as did an alias that is a number
   such as `"0"`. `GROUP BY GROUPING SETS ((), ())` without aggregates gives one row for each set
   ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
+- A subquery can read a field of a struct that the query around it groups by: `SELECT (SELECT m.a + 1) FROM t GROUP BY m.a` was
+  an error ([#165](https://github.com/pintaildb/pintaildb/pull/165)).
 - A correlated subquery gave wrong results when the query around it groups by an expression and the subquery has the same
   expression over a column of its own, written without its table: in `SELECT month(o.d), (SELECT count(*) FROM refunds WHERE
   month(d) = month(o.d)) FROM orders o GROUP BY month(o.d)`, every month counted all refunds. Views and macros with such a query
@@ -263,6 +268,10 @@
   later when the file is opened again, outside a transaction. Up to 0.2.4 a filter could also miss the updated rows, checkpoints
   after it failed, and in some cases the file did not open. Check the tables that such a `MERGE` changed
   ([#163](https://github.com/pintaildb/pintaildb/pull/163)).
+- A subquery's own aggregate was taken for one of the outer query written the same way, which gave wrong results or an error: in
+  `SELECT (SELECT sum(x) + (SELECT sum(x) FROM u)) FROM t`, the inner `sum(x)` was that of `t`, not of `u`. Aggregates of the outer
+  query also work in derived tables and CTEs of a subquery, and with a subquery in their FILTER; both were errors
+  ([#167](https://github.com/pintaildb/pintaildb/pull/167)).
 
 ### Performance
 
@@ -274,6 +283,9 @@
 - `first`, `last`, `any_value`, `arg_min` and `arg_max` without GROUP BY use all threads, and so do sums and other aggregates in
   the same SELECT. The result stays that of one thread
   ([#131](https://github.com/pintaildb/pintaildb/pull/131)).
+- Queries on workers use all threads of each worker, also for the rows that workers send each other: joins and GROUP BY
+  behind such an exchange ran on one thread before
+  ([#132](https://github.com/pintaildb/pintaildb/pull/132)).
 - `first`, `last` and `any_value` with ORDER BY several columns are about 3 to 4 times as fast, and so are `arg_min` and
   `arg_max` of DOUBLE, FLOAT, BOOLEAN and INTERVAL values
   ([#118](https://github.com/pintaildb/pintaildb/pull/118)).
@@ -359,6 +371,9 @@
 - ARRAY columns of numbers are read faster from a database file, above all when a filter keeps few rows: with 1 in 1000 rows of
   arrays of ten numbers, a query takes 0.2 to 0.3 of the time. Threads now share the work on a large row group, and less memory is
   needed ([#119](https://github.com/pintaildb/pintaildb/pull/119)).
+- `md5`, `md5_number`, `sha1`, `sha256` and `hex` of a text are 4 to 7 times faster over short texts: `max(md5(s))` over 5 million
+  rows takes 1.3 instead of 8.6 s on one thread. `to_base64` takes about 0.6 of the time
+  ([#137](https://github.com/pintaildb/pintaildb/pull/137)).
 - `list_sum`, `list_max` and the other aggregates of lists, `list_contains` and `list_position` are much faster: over lists and
   arrays of ten numbers, queries that spend most of their time on them take about a tenth of the time on one thread, and
   less than a third on 8 ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
@@ -373,6 +388,8 @@
   ([#134](https://github.com/pintaildb/pintaildb/pull/134)).
 - Queries on columns of lists, structs and maps in a database file are faster, above all on several threads: only the rows
   that are asked for are read, not a whole row group at once ([#144](https://github.com/pintaildb/pintaildb/pull/144)).
+- Lists and maps take less room in a database file: where each one ends is now compressed as in DuckDB. Existing files get
+  smaller as their tables are saved again ([#145](https://github.com/pintaildb/pintaildb/pull/145)).
 
 ## 0.2.3
 
