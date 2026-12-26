@@ -201,8 +201,10 @@ pub struct PhysicalJoin {
     pub predicate: Option<BoundExpr>,
     pub children: Vec<Box<dyn PhysicalOperator>>,
     pub build: SleepingMutex<JoinBuild>,
-    /// the build side once all of it is there
-    finished: OnceLock<FinishedBuild>,
+    /// the build side once all of it is there, until nothing reads it any more ([`Self::let_go`])
+    finished: Mutex<Option<Arc<FinishedBuild>>>,
+    /// what the spilled partitions need to know of the whole build side
+    facts: OnceLock<BuildFacts>,
     /// SINGLE: a left row with two matches fails, instead of taking the first one
     pub error_on_multiple_rows: bool,
     /// where the partitions of a hash join past the memory limit go
@@ -1769,6 +1771,14 @@ impl Partition {
     }
 }
 
+/// What stays known of the build side of a join after its rows are gone.
+#[derive(Debug, Clone, Copy)]
+struct BuildFacts {
+    /// the build rows, those in files included
+    total_count: usize,
+    has_null_key: bool,
+}
+
 /// The build side once all of it is there, which threads probe at once.
 #[derive(Debug)]
 struct FinishedBuild {
@@ -2306,6 +2316,8 @@ impl DistinctKeys {
 /// What a thread probing a join keeps between calls.
 #[derive(Default)]
 struct JoinProbeState {
+    /// the build side, which the thread asks the join for once and not for each chunk
+    build: Option<Arc<FinishedBuild>>,
     probe: Option<Probe>,
     /// the rows of the input chunk that are probed now, when others went to a file
     input: Option<DataChunk>,
@@ -2335,6 +2347,8 @@ struct PendingPartition {
 struct SpilledMorsels {
     /// how many morsels the build rows in memory are
     memory: usize,
+    /// how many of them are not done yet
+    memory_left: AtomicUsize,
     /// each spilled partition and its build rows, until a thread takes them
     spilled: Vec<(usize, Mutex<Option<SpillFile>>)>,
     /// the probe rows of each partition, taken from their files by the first thread that joins a partition
@@ -2410,7 +2424,8 @@ impl PhysicalJoin {
             predicate,
             children,
             build: SleepingMutex::new(build),
-            finished: OnceLock::new(),
+            finished: Mutex::default(),
+            facts: OnceLock::new(),
             error_on_multiple_rows: false,
             spill,
             memory: OperatorMemory::new(MemoryTag::HashTable),
@@ -2626,8 +2641,20 @@ impl PhysicalJoin {
         )
     }
 
-    fn finished(&self) -> &FinishedBuild {
-        self.finished.get().expect("the build side is finished")
+    fn finished(&self) -> Result<Arc<FinishedBuild>> {
+        let finished = self.finished.lock().clone();
+        finished.ok_or_else(|| Error::new(ErrorKind::Internal, "a join has no build side to probe"))
+    }
+
+    /// The probe is over, and the build rows in memory that come after it are out: they go, and so does what they take
+    /// of the memory limit. The spilled partitions, which threads read back next, then have all of it (as C++'s
+    /// `PrepareExternalFinalize` resets the hash table before the next partitions).
+    fn let_go(&self) {
+        let finished = self.finished.lock().take();
+        if finished.is_some() {
+            drop(finished);
+            self.memory.finish();
+        }
     }
 
     /// Whether a build row only says that its key is there: the join emits no build rows, and its conditions are all
@@ -3074,8 +3101,8 @@ impl PhysicalJoin {
             let keys = self.build_keys(&chunk, false)?;
             Self::append_rows(&mut build, &chunk, keys);
         }
-        let main = self.finished();
-        let mut finished = Self::finish_build(&mut build, 1, main.total_count, main.has_null_key);
+        let facts = self.facts.get().expect("the build side was finished");
+        let mut finished = Self::finish_build(&mut build, 1, facts.total_count, facts.has_null_key);
         finished.spilled = vec![false; PARTITIONS];
         Ok(LoadedPartition::Whole(Box::new(finished), memory))
     }
@@ -3371,6 +3398,7 @@ impl PhysicalJoin {
         let JoinProbeState {
             probe: slot,
             input: kept,
+            build: _,
         } = state;
         // `EmptyResultIfRHSIsEmpty`: without build rows these joins give nothing, and the keys of the probe rows are
         // not evaluated (a cast of them that would fail does not)
@@ -4303,9 +4331,15 @@ impl PhysicalOperator for PhysicalJoin {
                 }
             }
         }
-        self.finished
-            .set(finished)
-            .map_err(|_| Error::new(ErrorKind::Internal, "a join build side was finished twice"))
+        let facts = BuildFacts {
+            total_count,
+            has_null_key,
+        };
+        self.facts
+            .set(facts)
+            .map_err(|_| Error::new(ErrorKind::Internal, "a join build side was finished twice"))?;
+        *self.finished.lock() = Some(Arc::new(finished));
+        Ok(())
     }
     fn parallel_operator(&self) -> bool {
         self.conditions
@@ -4319,7 +4353,13 @@ impl PhysicalOperator for PhysicalJoin {
     }
     fn execute_stateful(&self, input: &DataChunk, state: &mut OperatorState) -> Result<(DataChunk, OperatorResult)> {
         let state = state.downcast_mut::<JoinProbeState>().expect("join state");
-        self.probe_with(self.finished(), input, state, true)
+        let build = match state.build.take() {
+            Some(build) => build,
+            None => self.finished()?,
+        };
+        let output = self.probe_with(&build, input, state, true);
+        state.build = Some(build);
+        output
     }
     fn has_unmatched_source(&self) -> bool {
         // a join that can spill may have partitions to join after the probe
@@ -4336,9 +4376,9 @@ impl PhysicalOperator for PhysicalJoin {
     /// external partitions that threads join at once): a thread reads the partition's build rows, builds its table,
     /// probes it with the partition's probe rows and gives the build rows nothing matched.
     fn parallel_source(&self) -> Option<(super::SharedSourceState, usize)> {
-        let finished = self.finished.get()?;
+        let count = self.finished.lock().as_ref()?.count;
         let memory = match self.emits_build_rows() {
-            true => finished.count.div_ceil(UNMATCHED_MORSEL_ROWS),
+            true => count.div_ceil(UNMATCHED_MORSEL_ROWS),
             false => 0,
         };
         let spilled: Vec<_> = match &self.spill {
@@ -4349,12 +4389,16 @@ impl PhysicalOperator for PhysicalJoin {
                 .collect(),
             None => Vec::new(),
         };
-        if spilled.is_empty() && (memory == 0 || finished.count < MIN_PARALLEL_BUILD_ROWS) {
+        if spilled.is_empty() && (memory == 0 || count < MIN_PARALLEL_BUILD_ROWS) {
             return None;
+        }
+        if memory == 0 {
+            self.let_go();
         }
         let morsels = memory + spilled.len();
         let state = SpilledMorsels {
             memory,
+            memory_left: AtomicUsize::new(memory),
             spilled,
             probes: Mutex::new(None),
         };
@@ -4370,11 +4414,15 @@ impl PhysicalOperator for PhysicalJoin {
         if index >= state.memory {
             return self.join_spilled_morsel(state, index - state.memory, emit);
         }
-        let build = self.finished();
+        let build = self.finished()?;
         let mut next = index * UNMATCHED_MORSEL_ROWS;
         let end = (next + UNMATCHED_MORSEL_ROWS).min(build.count);
-        while let Some(chunk) = self.build_rows_chunk_until(build, &mut next, end) {
+        while let Some(chunk) = self.build_rows_chunk_until(&build, &mut next, end) {
             emit(chunk)?;
+        }
+        drop(build);
+        if state.memory_left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.let_go();
         }
         Ok(())
     }
@@ -4384,11 +4432,12 @@ impl PhysicalOperator for PhysicalJoin {
         let source = state.downcast_mut::<JoinSource>().expect("join source state");
         if !source.memory_done {
             if self.emits_build_rows()
-                && let Some(chunk) = self.build_rows_chunk(self.finished(), &mut source.next)
+                && let Some(chunk) = self.build_rows_chunk(&*self.finished()?, &mut source.next)
             {
                 return Ok(Some(chunk));
             }
             source.memory_done = true;
+            self.let_go();
         }
         self.next_spilled(source)
     }
