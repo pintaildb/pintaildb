@@ -477,6 +477,10 @@ SELECT list_transform([1, 2, 3], lambda x: x * 10) AS times_ten,
 └──────────────┴─────────┴───────┘
 ```
 
+A parameter hides a column or a table of the same name inside the lambda, also in front of a dot: in
+`lambda m: m.a`, `m.a` is the field `a` of the parameter, even if the query has a column `m`. Give the parameter
+another name to read the column.
+
 The older arrow form `x -> x + 1` is an error by default. `SET lambda_syntax = 'ENABLE_SINGLE_ARROW'` turns it
 on.
 
