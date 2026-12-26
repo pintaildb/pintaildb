@@ -251,9 +251,9 @@
 - `approx_quantile` with GROUP BY uses all threads, and gives the same result on any number of them. It no longer depends on
   `memory_limit` either: groups that don't fit gave slightly different results. Without GROUP BY, reading from Parquet files,
   8 threads are no longer slower than 2 ([#183](https://github.com/pintaildb/pintaildb/pull/183)).
-- `list`, `array_agg` and `string_agg` with GROUP BY use all threads, also with ORDER BY inside: about 2 to 8 times faster on 8
-  threads. The values stay in the order of the input. Groups may come out in another order than before unless the query has
-  an ORDER BY ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+- `list`, `array_agg` and `string_agg` with GROUP BY use all threads, also with ORDER BY inside: mostly 2 to 4 times
+  faster on 8 threads, more where they do not fit in `memory_limit`. The values stay in the order of the input. Groups may
+  come out in another order than before unless the query has an ORDER BY ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
 - The first query after a table in a file is filled no longer reads the LIST, ARRAY, MAP and STRUCT columns it doesn't use: beside
   a list of three numbers `sum` of a BIGINT column of 20 million rows takes 0.23 s instead of 1.2 s, as without the list
   ([#162](https://github.com/pintaildb/pintaildb/pull/162)).
