@@ -992,12 +992,7 @@ impl Binder<'_> {
         for child in &node.children {
             let mut binder = self.child_binder();
             binder.ctes = self.ctes.clone();
-            let bound = binder.bind_query_node(child);
-            // an aggregate of an outer query's columns in a branch is the subquery's to move out
-            if bound.is_err() && binder.pending_outer_aggregate.is_some() {
-                self.pending_outer_aggregate = binder.pending_outer_aggregate.take();
-            }
-            let bound = bound?;
+            let bound = binder.bind_query_node(child)?;
             self.next_table_index = binder.next_table_index;
             children.push(bound);
         }
@@ -2094,6 +2089,30 @@ impl Binder<'_> {
             if let ExprKind::ColumnRef(names) = &e.kind
                 && parameters.contains(&names[0].to_lowercase())
             {
+                return;
+            }
+            // `ColumnQualifier::CreateStructExtract`: of the field of a struct, the column is qualified
+            if let ExprKind::ColumnRef(names) = &mut e.kind
+                && let Some(start) = self.bind_context.struct_field_start(names)
+            {
+                let mut column = Expr::column(names[..start].to_vec());
+                self.qualify_column_names(&mut column);
+                // (a USING column of a FULL join is an expression, which has no name to put before the field's)
+                if let ExprKind::ColumnRef(column) = column.kind {
+                    let mut qualified = column.clone();
+                    qualified.extend_from_slice(&names[start..]);
+                    // with a schema, table, column and field of one name, `t.t.t.t` would become `t.t.t`, the column:
+                    // both names are bound, and one that would mean something else stays as it is written
+                    let bind = |column: &[String]| self.bind_context.bind_column_ref(column).ok().map(|bound| bound.0);
+                    let written = (bind(&column), &names[start..]);
+                    let fields = self
+                        .bind_context
+                        .struct_field_start(&qualified)
+                        .unwrap_or(qualified.len());
+                    if written.0.is_some() && written == (bind(&qualified[..fields]), &qualified[fields..]) {
+                        *names = qualified;
+                    }
+                }
                 return;
             }
             let using = match &e.kind {
