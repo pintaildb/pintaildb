@@ -105,7 +105,8 @@
 - A `MERGE` that deletes rows of a table without constraints no longer loses its updates and the rows inserted later when the file is
   opened again, and checkpoints after it work ([#163](https://github.com/pintaildb/pintaildb/pull/163)).
 - After a transaction that changed a table or its rows, later transactions no longer lose their changes to rows added since, and a
-  checkpoint comes to an end ([#166](https://github.com/pintaildb/pintaildb/pull/166)).
+  checkpoint comes to an end ([#166](https://github.com/pintaildb/pintaildb/pull/166),
+  [#175](https://github.com/pintaildb/pintaildb/pull/175)).
 - In a correlated subquery of a query with `GROUP BY`, an expression over a column of the subquery's own is no longer taken for
   the same expression in the outer `GROUP BY`. This also holds for a table of the subquery that has the name of an outer one, for
   the parameter of a lambda, and for subqueries in subqueries ([#143](https://github.com/pintaildb/pintaildb/pull/143)).
