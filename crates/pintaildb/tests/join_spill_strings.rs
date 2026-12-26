@@ -115,11 +115,23 @@ fn joins_let_go_of_their_build_side_after_the_probe() {
             .into(),
     );
     let unlimited: Vec<_> = queries.iter().map(|query| one(&mut c, query)).collect();
+    run(&mut c, "CALL enable_logging('PhysicalOperator')");
     for threads in [1, 4] {
         run(&mut c, &format!("SET threads = {threads}"));
-        run(&mut c, "SET memory_limit = '24MiB'");
+        run(&mut c, "SET memory_limit = '8MiB'");
         for (query, expected) in queries.iter().zip(&unlimited) {
+            run(&mut c, "CALL truncate_pintaildb_logs()");
             assert_eq!(&one(&mut c, query), expected, "{query} on {threads} threads");
+            let in_files = one(
+                &mut c,
+                "SELECT count(*) > 0 AND bool_and(message LIKE '%external%true%') FROM pintaildb_logs \
+                 WHERE type = 'PhysicalOperator' AND message LIKE '%external%'",
+            );
+            assert_eq!(
+                in_files,
+                ["true"],
+                "a build side stayed in memory: {query} on {threads} threads"
+            );
         }
         run(&mut c, "RESET memory_limit");
     }
