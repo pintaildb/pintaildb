@@ -81,6 +81,33 @@ fn cmp_mean(a: &Centroid, b: &Centroid) -> Ordering {
 /// more than `maxUnprocessed`, it is dirty.
 pub const DIGEST_BLOCK: usize = 801;
 
+/// The end of the centroids a digest is compressed to. Its numbers stay in registers from one value to the next: nothing
+/// that is called gets a pointer to it.
+struct Compression<'a> {
+    digest: &'a TDigest,
+    /// the centroid that values still go into
+    last: Centroid,
+    /// the weight up to here, and up to where `last` goes
+    weight: f64,
+    limit: f64,
+    total: f64,
+}
+
+impl Compression<'_> {
+    #[inline(always)]
+    fn take(&mut self, centroid: Centroid, processed: &mut Vec<Centroid>) {
+        let weight = self.weight + centroid.weight;
+        if weight <= self.limit {
+            self.last.add(&centroid);
+        } else {
+            processed.push(self.last);
+            self.limit = self.digest.limit_after(self.weight, self.total);
+            self.last = centroid;
+        }
+        self.weight = weight;
+    }
+}
+
 /// What a digest is compressed with: a centroid, or a value of weight 1.
 trait Weighted {
     fn centroid(&self) -> Centroid;
@@ -787,36 +814,38 @@ impl TDigest {
             }
             (None, None) => return,
         };
-        let mut last = first;
-        let mut w_so_far = first.weight;
-        let mut w_limit = total * self.integrated_q(1.0);
-        let mut take = |centroid: Centroid| {
-            let projected_w = w_so_far + centroid.weight;
-            if projected_w <= w_limit {
-                last.add(&centroid);
-            } else {
-                processed.push(last);
-                let k1 = self.integrated_location(w_so_far / total);
-                w_limit = total * self.integrated_q(k1 + 1.0);
-                last = centroid;
-            }
-            w_so_far = projected_w;
+        let mut end = Compression {
+            digest: self,
+            last: first,
+            weight: first.weight,
+            limit: total * self.integrated_q(1.0),
+            total,
         };
         for old in &own[from..] {
             while let Some(new) = sorted.get(at).map(T::centroid)
                 && old.mean >= new.mean
             {
-                take(new);
+                end.take(new, &mut processed);
                 at += 1;
             }
-            take(*old);
+            end.take(*old, &mut processed);
         }
-        sorted[at..].iter().for_each(|new| take(new.centroid()));
+        for new in &sorted[at..] {
+            end.take(new.centroid(), &mut processed);
+        }
+        let last = end.last;
         processed.push(last);
         self.min = std_min(self.min, processed[0].mean);
         self.max = std_max(self.max, last.mean);
         self.processed = processed;
         self.update_cumulative();
+    }
+
+    /// Up to which weight the centroid goes that starts after `weight` of `total`.
+    #[inline(never)]
+    fn limit_after(&self, weight: f64, total: f64) -> f64 {
+        let k1 = self.integrated_location(weight / total);
+        total * self.integrated_q(k1 + 1.0)
     }
 
     /// `TDigest::integratedLocation`: maps a quantile to the centroid scale k.

@@ -32,7 +32,7 @@ const FILE_SHARE: usize = 4;
 /// Threads stop taking morsels while the values that wait take more than this part of the memory limit, or
 /// [`PAUSE_BYTES`].
 const PAUSE_SHARE: usize = 8;
-const PAUSE_BYTES: usize = 64 << 20;
+const PAUSE_BYTES: usize = 32 << 20;
 
 /// What the values of a morsel take of the memory limit, given back once they are folded.
 #[derive(Debug)]
