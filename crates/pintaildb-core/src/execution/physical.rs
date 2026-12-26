@@ -6940,7 +6940,9 @@ impl PhysicalAggregate {
                     }
                 })
                 .collect();
+            let mut places = Vec::with_capacity(destination_of.len());
             for (id, &destination) in destination_of.iter().enumerate() {
+                places.push((destination, ids[destination].len()));
                 ids[destination].push(id);
             }
             let mut states: Vec<Vec<StateList>> = (0..destinations)
@@ -6968,6 +6970,7 @@ impl PhysicalAggregate {
                 };
                 self.absorb(into, &table, &ids, states)?;
             }
+            Self::move_held(old.ordered, &places, state, &mut taken);
             return Ok(taken);
         }
         let old = std::mem::replace(state, new_state());
@@ -6977,6 +6980,7 @@ impl PhysicalAggregate {
             keys[id] = Some(key);
         }
         let mut old_states: Vec<Vec<AggregateState>> = old.states.into_iter().map(StateList::into_states).collect();
+        let mut places = Vec::with_capacity(old.group_count);
         let mut first = 0;
         for chunk in old.group_values.chunks() {
             // per destination (a partition, or what stays at the end), the rows of this chunk
@@ -6995,6 +6999,7 @@ impl PhysicalAggregate {
                 } else {
                     taken[destination].get_or_insert_with(new_state)
                 };
+                places.push((destination, into.group_count));
                 into.group_ids.insert(key, into.group_count);
                 into.group_count += 1;
                 for ((states, old), aggregate) in
@@ -7017,7 +7022,27 @@ impl PhysicalAggregate {
             }
             first += chunk.len();
         }
+        Self::move_held(old.ordered, &places, state, &mut taken);
         Ok(taken)
+    }
+
+    /// The rows ORDER BY holds back go where [`Self::take_partitions`] put their groups: `places` has for each its
+    /// partition, or [`AGGREGATE_PARTITIONS`] for `state`, and its number there.
+    fn move_held(
+        ordered: Vec<HeldRows>,
+        places: &[(usize, usize)],
+        state: &mut AggregateSinkState,
+        taken: &mut [Option<AggregateSinkState>],
+    ) {
+        for (i, held) in ordered.into_iter().enumerate().filter(|(_, held)| held.len() > 0) {
+            for (destination, held) in held.split(places, AGGREGATE_PARTITIONS + 1).into_iter().enumerate() {
+                match taken.get_mut(destination) {
+                    Some(Some(part)) => part.ordered[i] = held,
+                    Some(None) => debug_assert_eq!(held.len(), 0, "rows of no group"),
+                    None => state.ordered[i] = held,
+                }
+            }
+        }
     }
 
     /// What ORDER BY held back goes in now, in order (stably, like the C++ baseline), on up to `threads` threads.
