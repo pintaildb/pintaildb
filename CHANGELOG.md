@@ -243,6 +243,7 @@
 - A filter on a SYSTEM sample of a table in a file, as in `FROM t TABLESAMPLE 10% (system) WHERE x > 5`, takes only from the
   rows of the sample. It gave the matching rows of the whole table
   ([#179](https://github.com/pintaildb/pintaildb/pull/179)).
+- The notebook run history refuses a path that leads outside its folder. Snapshot CSV files put a `'` in front of a text that starts with `=`, `@`, `+` or `-`, so a spreadsheet does not run it as a formula ([#194](https://github.com/pintaildb/pintaildb/pull/194)).
 
 ### Performance
 
