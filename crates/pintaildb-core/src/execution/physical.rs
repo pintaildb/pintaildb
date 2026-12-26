@@ -36,6 +36,7 @@ use crate::function::aggregates::{
 };
 use crate::function::run_states::{PackedStates, RunStates};
 use crate::function::slot_rows::{KeyShape, KeyTable, SlotAggregate, SlotRows, is_key};
+use crate::optimizer::reorder_filter;
 use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind, ColumnBinding};
 use crate::planner::logical::{
     BoundOrderByNode, COLUMN_IDENTIFIER_ROW_ID, COLUMN_IDENTIFIER_ROW_NUMBER, CteKey, LogicalOperator, OnConflict,
@@ -1644,7 +1645,11 @@ impl PhysicalTableScan {
         // of those of as many columns, a join filter that has its keys goes first: it hashes an integer
         // and often drops most rows. Then come those of numbers, then those that read strings. A join
         // filter that drops too few rows for now goes last, so that its column is only read for the rows
-        // the others keep
+        // the others keep. After those of any number of columns come those that make a text for each row, in the order
+        // of `order_scan_filters`, unless one of the conjuncts can fail, whose guards may be among them, or is a barrier
+        let texts_last = !conjuncts
+            .iter()
+            .any(|(conjunct, _)| reorder_filter::stays(conjunct) || reorder_filter::has_barrier(conjunct));
         let cost = |conjunct: &BoundExpr, positions: &[usize]| match &conjunct.kind {
             BoundExprKind::JoinFilter { filter, .. } => {
                 if filter.is_active() && !filter.is_paused() {
@@ -1661,7 +1666,13 @@ impl PhysicalTableScan {
             }
             _ => 2,
         };
-        conjuncts.sort_by_key(|(conjunct, positions)| (positions.len(), cost(conjunct, positions)));
+        conjuncts.sort_by_cached_key(|(conjunct, positions)| {
+            if texts_last && reorder_filter::makes_text(conjunct) {
+                (usize::MAX, 0)
+            } else {
+                (positions.len(), cost(conjunct, positions))
+            }
+        });
         // those of the same columns that follow each other are one pass over their rows, each seeing the rows the
         // ones before it kept (`SelectAnd`), as they would one after another
         let mut merged: Vec<(std::borrow::Cow<'_, BoundExpr>, Vec<usize>)> = Vec::with_capacity(conjuncts.len());
