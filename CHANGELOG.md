@@ -62,6 +62,15 @@
   stop at such a view or macro: change it first, or in the `schema.sql` of the export. After the update,
   `SELECT view_name FROM pintaildb_views() WHERE NOT internal AND column_count IS NULL` lists the views that no longer work
   ([#151](https://github.com/pintaildb/pintaildb/pull/151)).
+- `trim`, `ltrim` and `rtrim` without a second argument take only spaces off, as in DuckDB, and leave tabs and line breaks;
+  for those write `trim(s, chr(9) || chr(10) || chr(13) || ' ')`. `reverse` of an ASCII text also swaps a carriage return
+  and the line feed after it ([#154](https://github.com/pintaildb/pintaildb/pull/154)).
+- A database on S3, Azure or a web server is no longer opened if the server refuses its log (`.wal`) or does not answer. Until now
+  it opened without its newest changes, and nothing said so. The log of an address with parameters, such as `a.db?token=x`, was
+  not found at all; it is read now. A 403 is an error as well, also where there is no log. S3 gives it if the key may not list
+  the bucket: give the key that right (`s3:ListBucket`). S3 also gives it for signed links: use an `s3://` address with a secret
+  instead, or download the file. A web server that answers 403 for files that aren't there has to answer 404 for the `.wal`
+  ([#158](https://github.com/pintaildb/pintaildb/pull/158)).
 
 ### New features
 
@@ -85,12 +94,22 @@
 - **Metrics and data preparation in SQL:** `mse`, `rmse`, `mae`, `r2_score`, `accuracy`, `precision_score`, `recall_score`, `f1_score`,
   `log_loss` and `roc_auc` judge predictions; `ml_split`, `one_hot`, `fit_scaler` and `scale` prepare the inputs. Macros of your own
   with these names are still used first ([#153](https://github.com/pintaildb/pintaildb/pull/153)).
+- **Naive Bayes in SQL:** `naive_bayes(label, [a, b])` learns to tell classes apart, one model for each group with `GROUP BY`.
+  `naive_bayes_predict(model, [a, b])` gives the most likely class, and `naive_bayes_proba` the probability of each
+  ([#164](https://github.com/pintaildb/pintaildb/pull/164)).
 - **Aggregates written in Rust** (`pintaildb::udf`) can run on all threads and count towards `memory_limit`: implement
   `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before
   ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
 
 ### Fixes
 
+- **DuckDB could refuse, or read wrongly, some columns of files that PintailDB 0.1.0 to 0.2.4 wrote.** DuckDB 2.0 stopped at
+  BOOLEAN, TINYINT and UTINYINT columns with "Corrupted RLE segment: array offset is misaligned", and a filter on the values of a
+  MAP column, such as `m['a'] = 5`, could leave out rows without an error; the statistics of UNION columns were wrong too.
+  PintailDB itself reads these files correctly. New files are right. A file written before is repaired by copying it with this
+  version of PintailDB: `ATTACH 'old.db' AS old (READ_ONLY); ATTACH 'new.db' AS new; COPY FROM DATABASE old TO new`. Comments and
+  triggers are not copied, so create them again; `CHECKPOINT` alone does not repair a file
+  ([#156](https://github.com/pintaildb/pintaildb/pull/156)).
 - **Saving a view or macro with `UNION`, `EXCEPT` or `INTERSECT` could leave a database file that no longer opened,** in files of
   the storage versions v1.0.0, v1.2.0 and v1.4.0, also in those made by DuckDB. Files damaged this way open again; the view or macro
   is still listed, but its text is lost: create it again, or drop it. If DuckDB made the file, look for the text in a copy
@@ -245,6 +264,10 @@
   FILTER or ORDER BY names a column of the outer query, as in `(SELECT count(*) FILTER (WHERE x > 2))`. `sum(x) FILTER (WHERE q > 1)`
   with `x` of the outer query and `q` of the subquery was an error
   ([#151](https://github.com/pintaildb/pintaildb/pull/151)).
+- **A `MERGE` that deletes rows** of a table without constraints, or only CHECK, no longer loses its updates and the rows inserted
+  later when the file is opened again, outside a transaction. Up to 0.2.4 a filter could also miss the updated rows, checkpoints
+  after it failed, and in some cases the file did not open. Check the tables that such a `MERGE` changed
+  ([#163](https://github.com/pintaildb/pintaildb/pull/163)).
 - A subquery's own aggregate was taken for one of the outer query written the same way, which gave wrong results or an error: in
   `SELECT (SELECT sum(x) + (SELECT sum(x) FROM u)) FROM t`, the inner `sum(x)` was that of `t`, not of `u`. Aggregates of the outer
   query also work in derived tables and CTEs of a subquery, and with a subquery in their FILTER; both were errors
@@ -258,6 +281,9 @@
 - `first`, `last`, `any_value`, `arg_min` and `arg_max` without GROUP BY use all threads, and so do sums and other aggregates in
   the same SELECT. The result stays that of one thread
   ([#131](https://github.com/pintaildb/pintaildb/pull/131)).
+- Queries on workers use all threads of each worker, also for the rows that workers send each other: joins and GROUP BY
+  behind such an exchange ran on one thread before
+  ([#132](https://github.com/pintaildb/pintaildb/pull/132)).
 - `first`, `last` and `any_value` with ORDER BY several columns are about 3 to 4 times as fast, and so are `arg_min` and
   `arg_max` of DOUBLE, FLOAT, BOOLEAN and INTERVAL values
   ([#118](https://github.com/pintaildb/pintaildb/pull/118)).
@@ -343,6 +369,9 @@
 - ARRAY columns of numbers are read faster from a database file, above all when a filter keeps few rows: with 1 in 1000 rows of
   arrays of ten numbers, a query takes 0.2 to 0.3 of the time. Threads now share the work on a large row group, and less memory is
   needed ([#119](https://github.com/pintaildb/pintaildb/pull/119)).
+- `md5`, `md5_number`, `sha1`, `sha256` and `hex` of a text are 4 to 7 times faster over short texts: `max(md5(s))` over 5 million
+  rows takes 1.3 instead of 8.6 s on one thread. `to_base64` takes about 0.6 of the time
+  ([#137](https://github.com/pintaildb/pintaildb/pull/137)).
 - `list_sum`, `list_max` and the other aggregates of lists, `list_contains` and `list_position` are much faster: over lists and
   arrays of ten numbers, queries that spend most of their time on them take about a tenth of the time on one thread, and
   less than a third on 8 ([#120](https://github.com/pintaildb/pintaildb/pull/120)).

@@ -6,6 +6,7 @@ use super::{
     Compression, CompressionChoice, ExchangeId, ExchangeTransport, Fetch, Frame, FrameEncoding, Partitioning,
     StreamCompression, WAIT_SLICE, wait_writable,
 };
+use crate::execution::arrivals::{Arrival, ArrivingSource};
 use crate::execution::interrupt;
 use crate::execution::physical::{LocalSinkState, PhysicalOperator, SourceState};
 use parking_lot::Mutex;
@@ -18,7 +19,7 @@ use pintaildb_common::vector::{DataChunk, SelectionVector};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Writes the rows of its child into an exchange, split into partitions by [`Partitioning`]. It is one producer of
 /// the exchange: it tells the transport it is done when it finalizes.
@@ -338,7 +339,8 @@ struct SourceRead {
     decoded: VecDeque<DataChunk>,
 }
 
-/// Reads one partition of an exchange, frame by frame, until its producers are done.
+/// Reads one partition of an exchange, frame by frame, until its producers are done: on several threads as an
+/// [`ArrivingSource`], or on one.
 #[derive(Debug)]
 pub struct PhysicalExchangeSource {
     pub types: Vec<LogicalType>,
@@ -361,6 +363,9 @@ impl PhysicalOperator for PhysicalExchangeSource {
     fn is_source(&self) -> bool {
         true
     }
+    fn arriving_source(&self) -> Option<&dyn ArrivingSource> {
+        Some(self)
+    }
     fn source_state(&self) -> SourceState {
         Box::new(SourceRead {
             next: 0,
@@ -368,6 +373,15 @@ impl PhysicalOperator for PhysicalExchangeSource {
         })
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
+        crate::execution::workers::assert_may_wait();
+        self.read(state)
+    }
+}
+
+impl PhysicalExchangeSource {
+    /// The next chunk, waiting for it: for the fragment that reads the partition ([`PhysicalOperator::get_data`]), or a
+    /// gather.
+    pub(super) fn read(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let SourceRead { next, decoded } = state.downcast_mut::<SourceRead>().expect("exchange source state");
         loop {
             if let Some(chunk) = decoded.pop_front() {
@@ -397,5 +411,35 @@ impl PhysicalOperator for PhysicalExchangeSource {
                 }
             }
         }
+    }
+}
+
+impl ArrivingSource for PhysicalExchangeSource {
+    fn take(&self, number: usize) -> Result<Arrival> {
+        Ok(match self.transport.fetch(self.id, self.partition, number as u64)? {
+            Fetch::Frame(frame) => {
+                // at once, as in `get_data`
+                self.transport.acknowledge(self.id, self.partition, number as u64)?;
+                Arrival::Frame(frame)
+            }
+            Fetch::NotReady => Arrival::NotYet,
+            Fetch::Finished => Arrival::End,
+        })
+    }
+    fn wait(&self, number: usize, timeout: Duration) {
+        crate::execution::workers::assert_may_wait();
+        self.transport
+            .wait_readable(self.id, self.partition, number as u64, timeout);
+    }
+    fn leave(&self) {
+        self.transport.leave(self.id, self.partition);
+    }
+    fn chunks(&self, frame: Frame) -> Result<Vec<DataChunk>> {
+        let mut chunks = match frame {
+            Frame::Chunk(chunk) => vec![chunk],
+            Frame::Encoded(frame) => decode_frame(&frame.bytes, &self.types)?,
+        };
+        chunks.retain(|chunk| !chunk.is_empty());
+        Ok(chunks)
     }
 }

@@ -541,6 +541,23 @@ pub fn unary_str_to_str(input: &Vector, result: &mut Vector, count: usize, mut f
     });
 }
 
+/// [`unary_str_to_str`] of strings that all have `N` bytes, more than an inlined string has (e.g. digests).
+pub fn unary_str_to_fixed_str<const N: usize>(
+    input: &Vector,
+    result: &mut Vector,
+    count: usize,
+    mut f: impl FnMut(&[u8]) -> [u8; N],
+) {
+    let u = input.to_unified(count);
+    let constant = input.vector_type() == VectorType::Constant;
+    let rows = if constant { 1 } else { count };
+    result.prepare_flat(rows);
+    result.write_fixed_strs(rows, |i| u.is_valid(i).then(|| f(u.str_at(i))));
+    if constant {
+        result.set_constant();
+    }
+}
+
 /// Like [`unary_str_to_str`], but `f` may fail; the first error stops execution.
 pub fn unary_str_to_str_fallible(
     input: &Vector,
