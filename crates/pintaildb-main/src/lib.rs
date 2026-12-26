@@ -3651,6 +3651,23 @@ impl ClientContext {
         cache
     }
 
+    /// What the next query has in this process, for its plan. Only the choice between this process and workers asks for
+    /// its memory.
+    fn here(&self) -> Result<pintaildb_core::execution::exchange::workers::Here> {
+        let (memory, spills) = match &self.workers {
+            Some(_) => {
+                let memory = self.query_memory()?;
+                (memory.limit(), memory.can_spill())
+            }
+            None => (usize::MAX, true),
+        };
+        Ok(pintaildb_core::execution::exchange::workers::Here {
+            threads: self.thread_count(),
+            memory,
+            spills,
+        })
+    }
+
     /// What spilling operators may hold, from `memory_limit`, and where they spill to, from
     /// `temp_directory` (by default `.tmp`, or next to the database file) and `max_temp_directory_size`.
     fn query_memory(&self) -> Result<Arc<pintaildb_core::execution::temporary::QueryMemory>> {
@@ -8050,11 +8067,8 @@ impl ClientContext {
         let asof_plans = self.asof_plans(&plan);
         use pintaildb_core::execution::exchange::workers::with_workers;
         let workers = self.workers.clone();
-        let distributed = with_workers(
-            workers.clone(),
-            self.thread_count(),
-            pintaildb_core::execution::distributed_planning,
-        );
+        let here = self.here()?;
+        let distributed = with_workers(workers.clone(), here, pintaildb_core::execution::distributed_planning);
         if distributed {
             pintaildb_core::optimizer::join_order::stamp_estimates(&mut plan);
         }
@@ -8063,9 +8077,7 @@ impl ClientContext {
         pintaildb_core::execution::check_plan(&plan)?;
         // a choice of an earlier plan is not this one's
         pintaildb_core::optimizer::distribute_cost::take_last_choice();
-        let plan = with_workers(workers, self.thread_count(), || {
-            pintaildb_core::execution::prepare_plan(plan)
-        });
+        let plan = with_workers(workers, here, || pintaildb_core::execution::prepare_plan(plan));
         // with forced exchanges or the cost model the optimized plan shows the exchanges and split scans the
         // distributed planner placed, and the cost model's choice above them
         if distributed {
@@ -9316,9 +9328,10 @@ impl ClientContext {
         let binding_start = profiling.map(|_| std::time::Instant::now());
         // the distributed planner's pass plans after the bindings are resolved, from the estimates of before
         let workers = self.workers.clone();
+        let here = self.here()?;
         if pintaildb_core::execution::exchange::workers::with_workers(
             workers.clone(),
-            self.thread_count(),
+            here,
             pintaildb_core::execution::distributed_planning,
         ) {
             pintaildb_core::optimizer::join_order::stamp_estimates(&mut plan);
@@ -9350,9 +9363,7 @@ impl ClientContext {
         let snapshot = self.snapshot.clone();
         let plan = pintaildb_core::execution::snapshot::planning_with(snapshot.clone(), || {
             pintaildb_core::execution::temporary::with_gpu(self.gpu_mode(), self.thread_count(), || {
-                pintaildb_core::execution::exchange::workers::with_workers(workers, self.thread_count(), || {
-                    create_plan(plan)
-                })
+                pintaildb_core::execution::exchange::workers::with_workers(workers, here, || create_plan(plan))
             })
         });
         let physical = profiling.map(|_| std::time::Instant::now());

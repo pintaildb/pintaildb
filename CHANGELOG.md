@@ -69,6 +69,9 @@
 - **Workers:** `pintaildb-server worker` takes `--memory-limit`, `--temp-directory` and `--max-temp-directory-size`. Until now,
   each worker on a shared machine took up to 80 % of its memory, whatever the others used
   ([#54](https://github.com/pintaildb/pintaildb/pull/54)).
+- **Workers:** the server plans with the memory limits that are set, its own and the smallest of its workers', and counts the
+  time of spilling to disk. Until now it took every machine to have 16 GB for a query. `EXPLAIN` shows the limits and what it
+  expects to spill ([#128](https://github.com/pintaildb/pintaildb/pull/128)).
 - **Damaged files:** a database file that a crash during a checkpoint of version 0.2.0 or earlier left with a wrong checksum can be
   read again: `ATTACH 'shop.db' AS old (READ_ONLY, IGNORE_METADATA_CHECKSUMS)`, and then copied to a new file. The error of such
   a file names the option, and the manual has a page on it

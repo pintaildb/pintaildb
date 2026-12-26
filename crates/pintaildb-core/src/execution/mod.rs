@@ -275,11 +275,14 @@ pub fn prepare_plan(mut op: LogicalOperator) -> LogicalOperator {
     use crate::optimizer::distribute_cost::{cluster_profile, plan_nodes};
     let workers = exchange::workers::current();
     let of_this_query = |mut profile: crate::optimizer::distribute_cost::ClusterProfile| {
-        profile.threads_here = exchange::workers::query_threads();
+        let here = exchange::workers::here();
+        profile.threads_here = here.threads;
         profile.threads = match exchange::workers::thread_limit() {
             0 => profile.threads,
             limit => profile.threads.min(limit),
         };
+        profile.memory_here = here.memory as f64;
+        profile.spills_here = here.spills;
         profile
     };
     match exchange::forced::forced_partitions() {
