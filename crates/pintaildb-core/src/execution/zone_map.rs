@@ -172,7 +172,7 @@ fn compute_zones(table: &TableCatalogEntry, column: usize, known: &[ColumnZone])
     // intervals sort by their normalized form, as they compare
     let ty = &table.columns[column].ty;
     if let Some(element) = nested_element_type(ty) {
-        return compute_nested_zones(table, column, &element);
+        return compute_nested_zones(table, column, &element, known);
     }
     // UUIDs and ENUMs keep the statistics of the integers they are stored as
     if !has_ordered_statistics(ty)
@@ -357,7 +357,8 @@ fn zone_of_stats(
 fn add_to_zone(zone: &mut ColumnZone, vector: &pintaildb_common::vector::Vector, count: usize) {
     let validity = vector.to_unified(count);
     // strings ordered by their bytes: bounds and lengths in one pass
-    let by_bytes = vector.logical_type().id() == LogicalTypeId::Varchar && vector.logical_type().collation().is_none();
+    let by_bytes = matches!(vector.logical_type().id(), LogicalTypeId::Varchar | LogicalTypeId::Blob)
+        && vector.logical_type().collation().is_none();
     let (smallest, largest) = if by_bytes {
         let strings = string_extremes(&validity, count);
         zone.has_null |= strings.has_null;
@@ -540,6 +541,8 @@ fn typed_extremes(
             | Decimal
             | Float
             | Double
+            | Boolean
+            | Interval
             | Varchar
     ) || vector.logical_type().collation().is_some()
     {
@@ -581,6 +584,9 @@ fn typed_extremes(
         a == a && (b != b || a < b)
     }
     Some(match format.physical_type() {
+        P::Bool => by::<bool>(format, count, |a, b| !a & b),
+        // ordered by their normalized form
+        P::Interval => by::<pintaildb_common::types::Interval>(format, count, |a, b| a < b),
         P::Int8 => by::<i8>(format, count, |a, b| a < b),
         P::Int16 => by::<i16>(format, count, |a, b| a < b),
         P::Int32 => by::<i32>(format, count, |a, b| a < b),
@@ -831,75 +837,156 @@ fn nested_element_type(ty: &LogicalType) -> Option<LogicalType> {
         .then_some(element)
 }
 
-/// The zones of a nested column: what is NULL, and the bounds of its elements.
-fn compute_nested_zones(table: &TableCatalogEntry, column: usize, element: &LogicalType) -> Vec<ColumnZone> {
-    let mut zones: Vec<ColumnZone> = Vec::new();
+/// The zones of a nested column: what is NULL, and the bounds of its elements. `known` are those of the first row
+/// groups of a table in memory.
+fn compute_nested_zones(
+    table: &TableCatalogEntry,
+    column: usize,
+    element: &LogicalType,
+    known: &[ColumnZone],
+) -> Vec<ColumnZone> {
     let map = table.columns[column].ty.id() == LogicalTypeId::Map;
+    let groups = row_group_count(table, table.row_count());
+    let mut zones: Vec<Option<ColumnZone>> = match table.source() {
+        Some(source) => stored_nested_zones(table, &*source, column, element),
+        None => known.iter().cloned().map(Some).collect(),
+    };
+    zones.resize(groups, None);
+    let wanted: Vec<bool> = zones.iter().map(Option::is_none).collect();
     let chunks_per_group = table.chunks_per_row_group();
-    let read = table.for_each_chunk(column, |index, vector, count| {
-        if index % chunks_per_group == 0 {
-            zones.push(ColumnZone {
+    let read = table.for_each_chunk_of(
+        column,
+        |index| wanted.get(index / chunks_per_group) == Some(&true),
+        |index, vector, count| {
+            let Some(zone) = zones.get_mut(index / chunks_per_group) else {
+                return;
+            };
+            let zone = zone.get_or_insert_with(|| ColumnZone {
                 // the elements of the group are known until one is not
                 elements: Some(Box::default()),
                 ..ColumnZone::default()
             });
-        }
-        let zone = zones.last_mut().expect("just pushed one");
-        for row in 0..count {
-            let value = vector.get_value(row);
-            if value.is_null() {
-                zone.has_null = true;
-                continue;
-            }
-            let pintaildb_common::value::ValueData::List(items) = value.data() else {
-                zone.elements = None;
-                continue;
-            };
-            let Some(elements) = zone.elements.as_mut() else {
-                continue;
-            };
-            for item in items {
-                let item = match (map, item.data()) {
-                    (true, pintaildb_common::value::ValueData::Struct(fields)) if fields.len() == 2 => &fields[1],
-                    (true, _) => {
-                        zone.elements = None;
-                        break;
-                    }
-                    (false, _) => item,
-                };
-                if item.is_null() {
-                    elements.has_null = true;
-                    continue;
-                }
-                if item.logical_type() != element {
-                    zone.elements = None;
-                    break;
-                }
-                if elements
-                    .min
-                    .as_ref()
-                    .is_none_or(|min| compare_values(ComparisonOp::LessThan, item, min) == Some(true))
-                {
-                    elements.min = Some(item.clone());
-                }
-                if elements
-                    .max
-                    .as_ref()
-                    .is_none_or(|max| compare_values(ComparisonOp::GreaterThan, item, max) == Some(true))
-                {
-                    elements.max = Some(item.clone());
-                }
-            }
-        }
-    });
+            add_nested_to_zone(zone, vector, count, map);
+        },
+    );
     if read.is_err() {
         return Vec::new();
     }
     // the bounds of the column itself are not known, only its elements' (where those could be told)
-    for zone in &mut zones {
+    let known = |mut zone: ColumnZone| {
         zone.unknown = zone.elements.is_none();
+        zone
+    };
+    zones.into_iter().flatten().map(known).collect()
+}
+
+/// Per row group of `table`, the zone of a nested column that `source` has from the statistics of the file, where they
+/// are those of the elements: `None` where the elements have to be read. The bounds of texts can be cut, and those of
+/// rows that were deleted since are still in them.
+fn stored_nested_zones(
+    table: &TableCatalogEntry,
+    source: &dyn crate::catalog::TableSource,
+    column: usize,
+    element: &LogicalType,
+) -> Vec<Option<ColumnZone>> {
+    let group_rows = table.row_group_size();
+    let rows = table.row_count();
+    if element.collation().is_some()
+        || source.row_count() != rows
+        || !group_rows.is_multiple_of(STANDARD_VECTOR_SIZE)
+        || !TableCursor::is_aligned(source, group_rows)
+        || table.row_ids(rows).has_gaps()
+    {
+        return Vec::new();
     }
-    zones
+    let zones = source.zones(column).unwrap_or_default();
+    let usable = |zone: ColumnZone| {
+        let elements = zone.elements.as_ref()?;
+        (!zone.unknown && !elements.unknown && !elements.cut).then_some(zone)
+    };
+    zones.into_iter().map(usable).collect()
+}
+
+/// What `count` rows of `vector`, of LISTs, ARRAYs or (with `map`) MAPs, add to `zone`: whether one is NULL, and to
+/// the zone of its elements what those of the others are.
+fn add_nested_to_zone(zone: &mut ColumnZone, vector: &pintaildb_common::vector::Vector, count: usize, map: bool) {
+    use pintaildb_common::types::ListEntry;
+    use pintaildb_common::vector::{SelectionVector, Vector, VectorType};
+    let rows = vector.to_unified(count);
+    let mut stored = vector;
+    while let Some((_, inner)) = stored.dictionary() {
+        stored = inner;
+    }
+    let size = vector.logical_type().array_size().map(|size| size as usize);
+    let lists = size.is_none().then(|| rows.data::<ListEntry>());
+    // where the elements are, in the order of the rows, as few runs as there can be: those of a NULL are none, nor
+    // is what lies between two lists
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut last = None;
+    for row in 0..count {
+        if !rows.is_valid(row) {
+            zone.has_null = true;
+            continue;
+        }
+        let at = rows.sel.get(row);
+        let (start, length) = match (lists, size) {
+            (Some(lists), _) => (lists[at].offset as usize, lists[at].length as usize),
+            (None, size) => {
+                let size = size.unwrap_or(0);
+                (at * size, size)
+            }
+        };
+        // the same list again, as in a constant vector, adds nothing
+        if length == 0 || last == Some((start, length)) {
+            continue;
+        }
+        last = Some((start, length));
+        match runs.last_mut() {
+            Some(run) if run.end == start => run.end += length,
+            _ => runs.push(start..start + length),
+        }
+    }
+    let Some(elements) = zone.elements.as_mut().filter(|_| !runs.is_empty()) else {
+        return;
+    };
+    let mut child = Cow::Borrowed(if size.is_some() {
+        stored.array_child()
+    } else {
+        stored.list_child()
+    });
+    if map {
+        // the values of the entries
+        if child.vector_type() != VectorType::Flat {
+            let end = runs.iter().map(|run| run.end).max().unwrap_or(0);
+            child.to_mut().flatten(end);
+        }
+        if !child.validity().all_valid() && runs.iter().cloned().flatten().any(|at| !child.is_valid(at)) {
+            zone.elements = None;
+            return;
+        }
+        child = match child {
+            Cow::Borrowed(entries) => Cow::Borrowed(&entries.struct_children()[1]),
+            Cow::Owned(entries) => Cow::Owned(entries.struct_children()[1].clone()),
+        };
+    }
+    let total = runs.iter().map(|run| run.len()).sum();
+    let child: Cow<'_, Vector> = match &runs[..] {
+        [run] if run.start == 0 => child,
+        [run] => Cow::Owned(child.range(run.start, total)),
+        _ => {
+            let of = runs.iter().cloned().flatten().map(|at| at as u32).collect();
+            let mut taken = child.into_owned();
+            taken.slice(&SelectionVector::from_vec(of), total);
+            Cow::Owned(taken)
+        }
+    };
+    add_to_zone(elements, &child, total);
+    // of texts, only the bounds are kept
+    elements.lengths = None;
+    elements.has_unicode = false;
+    if elements.unknown {
+        zone.elements = None;
+    }
 }
 
 /// `compute_zones`, once per state of the rows.
@@ -1187,6 +1274,9 @@ struct Group<'a> {
     zone: &'a dyn Fn(usize) -> Option<ColumnZone>,
     /// the statistics of the VARIANT columns, where they are known
     variant: Option<&'a dyn Fn(usize) -> Option<crate::catalog::ColumnStatistics>>,
+    /// the zones are those of the row groups of a table, which of a LIST, ARRAY or MAP know only its NULLs and its
+    /// elements, and may have to read the column for that
+    of_table: bool,
 }
 
 /// The zone of the output column `index` of a scan of `table` reading `column_ids`, in row group `group`.
@@ -1217,7 +1307,12 @@ fn table_zone(
 /// Whether no row can make `filter` true, where `zone` gives what is known of the column at each position of
 /// the rows `filter` reads (`ExpressionFilter::CheckStatistics`).
 pub fn never_true(zone: &dyn Fn(usize) -> Option<ColumnZone>, filter: &BoundExpr) -> bool {
-    Group { zone, variant: None }.never_true(filter)
+    Group {
+        zone,
+        variant: None,
+        of_table: false,
+    }
+    .never_true(filter)
 }
 
 /// [`never_true`], where `variant` gives the statistics of the VARIANT columns, which the paths of them cast to
@@ -1230,6 +1325,7 @@ pub fn never_true_with_variants(
     Group {
         zone,
         variant: Some(variant),
+        of_table: false,
     }
     .never_true(filter)
 }
@@ -1239,11 +1335,19 @@ impl Group<'_> {
         (self.zone)(index).filter(|zone| !zone.unknown)
     }
 
-    fn column_range(&self, index: usize) -> Range {
-        match self.zone(index) {
+    /// The zone of the values of the column at `index`, of type `ty`: `None` for a nested one of which only the
+    /// elements have bounds. Of a table that is known without its zones, so those aren't made for a filter that has no
+    /// use for them.
+    fn value_zone(&self, ty: &LogicalType, index: usize) -> Option<ColumnZone> {
+        if self.of_table && matches!(ty.id(), LogicalTypeId::List | LogicalTypeId::Array | LogicalTypeId::Map) {
+            return None;
+        }
+        self.zone(index).filter(|zone| zone.elements.is_none())
+    }
+
+    fn column_range(&self, ty: &LogicalType, index: usize) -> Range {
+        match self.value_zone(ty, index) {
             None => Range::Unknown,
-            // a nested column: only its elements have bounds
-            Some(ColumnZone { elements: Some(_), .. }) => Range::Unknown,
             Some(ColumnZone {
                 min: Some(min),
                 max: Some(max),
@@ -1265,7 +1369,7 @@ impl Group<'_> {
             };
         }
         match &expr.kind {
-            BoundExprKind::Reference(index) => self.column_range(*index),
+            BoundExprKind::Reference(index) => self.column_range(&expr.return_type, *index),
             BoundExprKind::Cast { child, .. } if child.return_type == expr.return_type => self.range(child),
             // a timestamp in another unit sorts the same; a value that doesn't fit leaves the range unknown
             BoundExprKind::Cast {
@@ -1406,6 +1510,7 @@ impl Group<'_> {
                 let range = Group {
                     zone: &zone,
                     variant: None,
+                    of_table: false,
                 }
                 .range(body);
                 match range {
@@ -1426,7 +1531,7 @@ impl Group<'_> {
         let BoundExprKind::Reference(index) = &expr.kind else {
             return None;
         };
-        let zone = self.zone(*index)?;
+        let zone = self.value_zone(&expr.return_type, *index)?;
         let (low, high) = zone.lengths?;
         Some((low, high, zone.has_unicode))
     }
@@ -1723,7 +1828,7 @@ impl Group<'_> {
             }
             // the position of a value outside of the bounds of the elements is NULL
             ("list_position" | "list_indexof" | "array_position" | "array_indexof", [input, value])
-                if self.elements(input).is_some() && constant(value).is_some() =>
+                if constant(value).is_some() && self.elements(input).is_some() =>
             {
                 let elements = self.elements(input).expect("checked");
                 let value = constant(value).expect("checked");
@@ -1732,7 +1837,7 @@ impl Group<'_> {
             }
             // a list holds no value outside of the bounds of its elements
             ("list_contains" | "list_has" | "array_contains" | "array_has" | "contains", [input, value])
-                if self.elements(input).is_some() && constant(value).is_some() =>
+                if constant(value).is_some() && self.elements(input).is_some() =>
             {
                 let elements = self.elements(input).expect("checked");
                 let value = constant(value).expect("checked");
@@ -1944,7 +2049,7 @@ impl Group<'_> {
                 for child in children {
                     match &child.kind {
                         BoundExprKind::Constant(_) => arguments.push(child.clone()),
-                        BoundExprKind::Reference(index) => match self.zone(*index) {
+                        BoundExprKind::Reference(index) => match self.value_zone(&child.return_type, *index) {
                             Some(ColumnZone {
                                 min: Some(min),
                                 max: Some(max),
@@ -2048,7 +2153,7 @@ impl Group<'_> {
         let BoundExprKind::Reference(index) = child.kind else {
             return self.never_true(&list.expression(child));
         };
-        let Some(zone) = self.zone(index).filter(|zone| !zone.unknown && zone.elements.is_none()) else {
+        let Some(zone) = self.value_zone(&child.return_type, index).filter(|zone| !zone.unknown) else {
             return false;
         };
         let (Some(min), Some(max)) = (&zone.min, &zone.max) else {
@@ -2174,8 +2279,8 @@ impl Group<'_> {
                 };
                 // the zones of a table in memory take a pass over the column, so only for a filter that has keys
                 filter.is_active()
-                    && self.zone(index).is_some_and(|zone| match (&zone.min, &zone.max) {
-                        (Some(min), Some(max)) if zone.elements.is_none() => {
+                    && (self.value_zone(&child.return_type, index)).is_some_and(|zone| match (&zone.min, &zone.max) {
+                        (Some(min), Some(max)) => {
                             filter.excludes_rows(&child.return_type, min, max, zone.has_null, *keep_null)
                         }
                         _ => false,
@@ -2226,7 +2331,7 @@ impl Group<'_> {
                         left
                     };
                     let zone = match &column.kind {
-                        BoundExprKind::Reference(index) => self.zone(*index),
+                        BoundExprKind::Reference(index) => self.value_zone(&column.return_type, *index),
                         _ => None,
                     };
                     let is = |a: &Value| compare_values(ComparisonOp::Equal, a, constant) == Some(true);
@@ -2433,7 +2538,7 @@ impl Group<'_> {
     fn comparison_fails(&self, op: ComparisonOp, expr: &BoundExpr, constant: &Value) -> bool {
         // a column: by its zone, as a scan asks of each vector
         if let BoundExprKind::Reference(index) = expr.kind {
-            return zone_comparison_fails(op, self.zone(index).as_ref(), constant);
+            return zone_comparison_fails(op, self.value_zone(&expr.return_type, index).as_ref(), constant);
         }
         let is = |op, a: &Value, b: &Value| compare_values(op, a, b) == Some(true);
         if matches!(
@@ -2601,8 +2706,12 @@ pub fn group_never_true(
     rows: usize,
     filter: &BoundExpr,
 ) -> bool {
-    let zone = |index| table_zone(table, column_ids, group, rows, index);
-    never_true(&zone, filter)
+    Group {
+        zone: &|index| table_zone(table, column_ids, group, rows, index),
+        variant: None,
+        of_table: true,
+    }
+    .never_true(filter)
 }
 
 /// Per row group of the table, whether a scan with `filter` must read it.
@@ -2620,11 +2729,102 @@ pub fn groups_to_scan(
         return vec![true; groups];
     }
     (0..groups)
-        .map(|group| {
-            let zone = |index| table_zone(table, column_ids, group, rows, index);
-            !never_true(&zone, filter)
-        })
+        .map(|group| !group_never_true(table, column_ids, group, rows, filter))
         .collect()
+}
+
+/// The zones of the row groups of a table's file as the file has them, for a scan of `source` whose row groups are not
+/// those of the table: some have rows deleted, or are smaller. The bounds can be wider than those of the rows that are
+/// left, which only means that a group is read that needn't be.
+pub(crate) struct SourceZones {
+    source: Arc<dyn crate::catalog::TableSource>,
+    /// per column of the scan, the one of the source, if its zones say anything
+    columns: Vec<Option<usize>>,
+    /// where the column of the row ids is in the scan
+    row_id: Option<usize>,
+    /// the first row of each group
+    starts: Vec<usize>,
+    ids: Arc<crate::catalog::RowIds>,
+    /// how many rows the scan sees
+    rows: usize,
+    /// per column of the scan, its zones, once a filter asks for them
+    zones: Vec<std::sync::OnceLock<Vec<ColumnZone>>>,
+}
+
+impl SourceZones {
+    /// `starts`: the first row of each group of `source`, whose rows have the `ids`; a scan of the first `rows` of them
+    /// reads `column_ids` of `table`.
+    pub(crate) fn new(
+        table: &TableCatalogEntry,
+        source: Arc<dyn crate::catalog::TableSource>,
+        column_ids: &[usize],
+        starts: Vec<usize>,
+        ids: Arc<crate::catalog::RowIds>,
+        rows: usize,
+    ) -> Self {
+        // the columns that `compute_zones` has zones for, too
+        let has_zones = |column: usize| {
+            let Some(ty) = table.columns.get(column).map(|column| &column.ty) else {
+                return false;
+            };
+            match nested_element_type(ty) {
+                Some(element) => element.collation().is_none(),
+                None => has_ordered_statistics(ty) || gathers_zones(ty),
+            }
+        };
+        Self {
+            columns: column_ids
+                .iter()
+                .map(|&column| Some(column).filter(|&column| has_zones(column)))
+                .collect(),
+            row_id: column_ids.iter().position(|&column| column == COLUMN_IDENTIFIER_ROW_ID),
+            zones: column_ids.iter().map(|_| std::sync::OnceLock::new()).collect(),
+            source,
+            starts,
+            ids,
+            rows,
+        }
+    }
+
+    fn zone(&self, group: usize, index: usize) -> Option<ColumnZone> {
+        if self.row_id == Some(index) {
+            let first = *self.starts.get(group)?;
+            let last = (first + self.source.group_rows(group)).min(self.rows).checked_sub(1)?;
+            if last < first {
+                return None;
+            }
+            return Some(ColumnZone {
+                min: Some(Value::bigint(self.ids.id(first) as i64)),
+                max: Some(Value::bigint(self.ids.id(last) as i64)),
+                ..ColumnZone::default()
+            });
+        }
+        let column = (*self.columns.get(index)?)?;
+        // with what can't be read there is nothing to go by
+        let zones = self.zones[index].get_or_init(|| self.source.zones(column).unwrap_or_default());
+        let zone = zones.get(group).filter(|zone| !zone.unknown)?;
+        // the bounds of texts can be cut
+        (zone.elements.as_ref())
+            .is_none_or(|elements| !elements.unknown && !elements.cut)
+            .then(|| zone.clone())
+    }
+
+    /// Whether the rows of row group `group` of the source all fail `filter`.
+    pub(crate) fn never_true(&self, group: usize, filter: &BoundExpr) -> bool {
+        Group {
+            zone: &|index| self.zone(group, index),
+            variant: None,
+            of_table: true,
+        }
+        .never_true(filter)
+    }
+
+    /// Per row group of the source, whether a scan with `filter` must read it.
+    pub(crate) fn groups_to_scan(&self, filter: Option<&BoundExpr>) -> Vec<bool> {
+        (0..self.source.group_count())
+            .map(|group| filter.is_none_or(|filter| !self.never_true(group, filter)))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -2632,7 +2832,8 @@ mod tests {
     use super::*;
     use crate::catalog::{Catalog, ColumnDefinition, DEFAULT_CATALOG, OnCreateConflict};
     use pintaildb_common::column_data::ColumnDataCollection;
-    use pintaildb_common::vector::DataChunk;
+    use pintaildb_common::value::ValueData;
+    use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 
     fn types() -> Vec<LogicalType> {
         vec![
@@ -2816,6 +3017,250 @@ mod tests {
         }
         // every column of every chunk but the one with a NULL among its numbers
         assert_eq!(derived, 4 * types.len() - 1);
+    }
+
+    /// What [`add_nested_to_zone`] did a value at a time.
+    fn add_nested_by_value(zone: &mut ColumnZone, vector: &Vector, count: usize, map: bool) {
+        for row in 0..count {
+            let value = vector.get_value(row);
+            if value.is_null() {
+                zone.has_null = true;
+                continue;
+            }
+            let ValueData::List(items) = value.data() else {
+                zone.elements = None;
+                continue;
+            };
+            let Some(elements) = zone.elements.as_mut() else {
+                continue;
+            };
+            for item in items {
+                let item = match (map, item.data()) {
+                    (true, ValueData::Struct(fields)) if fields.len() == 2 => &fields[1],
+                    (true, _) => {
+                        zone.elements = None;
+                        break;
+                    }
+                    (false, _) => item,
+                };
+                if item.is_null() {
+                    elements.has_null = true;
+                    continue;
+                }
+                let beyond = |bound: &Option<Value>, op| {
+                    bound
+                        .as_ref()
+                        .is_none_or(|bound| compare_values(op, item, bound) == Some(true))
+                };
+                if beyond(&elements.min, ComparisonOp::LessThan) {
+                    elements.min = Some(item.clone());
+                }
+                if beyond(&elements.max, ComparisonOp::GreaterThan) {
+                    elements.max = Some(item.clone());
+                }
+            }
+        }
+    }
+
+    const NESTED_ROWS: usize = 60;
+
+    /// Element `i` of `ty`: few different ones, also ones that are equal but not the same.
+    fn element(ty: &LogicalType, i: usize) -> Value {
+        use LogicalTypeId as L;
+        let text = |text: &str| crate::execution::parquet::try_cast_value(&Value::varchar(text), ty).unwrap();
+        match ty.id() {
+            L::Double | L::Float => {
+                let special = [0.0, -0.0, 1.5, f64::NAN, -7.0, f64::INFINITY, f64::NEG_INFINITY];
+                // stretches of zeros only, without NaN, and with all
+                let value = special[i % [2, 3, 7][i / 40 % 3]];
+                if ty.id() == L::Float {
+                    Value::float(value as f32)
+                } else {
+                    Value::double(value)
+                }
+            }
+            L::Interval => text(["30 days", "1 month", "720 hours", "2 days", "1 year"][i % 5]),
+            L::Varchar => Value::new(
+                ty.clone(),
+                ValueData::Bytes(
+                    [
+                        "b",
+                        "B",
+                        "a text past twelve bytes",
+                        "A TEXT past twelve bytes",
+                        "é",
+                        "",
+                        "b\0",
+                    ][i % 7]
+                        .into(),
+                ),
+            )
+            .unwrap(),
+            L::Blob => text(["b", "\\x00", "\\xFF", "a blob past twelve bytes", "b\\x00", ""][i % 6]),
+            L::Boolean => Value::boolean(i.is_multiple_of(3)),
+            L::Date | L::Timestamp | L::TimestampTz | L::TimestampSec | L::TimestampMs | L::TimestampNs => {
+                text(&format!("20{}0-01-02", i % 7 + 1))
+            }
+            L::Time => text(&format!("1{}:00:00", i % 7)),
+            _ => text(&(i % 11).to_string()),
+        }
+    }
+
+    /// Row `i` of `ty`, a nested type; with `nulls`, some rows and some elements are NULL.
+    fn nested_row(ty: &LogicalType, i: usize, nulls: bool) -> Value {
+        if nulls && i % 7 == 5 {
+            return Value::null(ty.clone());
+        }
+        let length = ty.array_size().map_or([3, 0, 1, 17, 6][i % 5], |size| size as usize);
+        let of = nested_element_type(ty).unwrap();
+        let items = (0..length)
+            .map(|k| {
+                let null = nulls && (i + k) % 5 == 3;
+                let item = if null {
+                    Value::null(of.clone())
+                } else {
+                    element(&of, i * 3 + k)
+                };
+                if ty.id() == LogicalTypeId::Map {
+                    let fields = vec![Value::integer(k as i32), item];
+                    Value::new(ty.child_type().unwrap().clone(), ValueData::Struct(fields)).unwrap()
+                } else {
+                    item
+                }
+            })
+            .collect();
+        Value::new(ty.clone(), ValueData::List(items)).unwrap()
+    }
+
+    /// Vectors of `ty`, a nested type, of each kind, for [`NESTED_ROWS`] rows.
+    fn nested_vectors(ty: &LogicalType) -> Vec<(&'static str, Vector)> {
+        let array = ty.id() == LogicalTypeId::Array;
+        let flat = |nulls| {
+            let mut vector = Vector::new(ty.clone(), NESTED_ROWS);
+            (0..NESTED_ROWS).for_each(|i| vector.set_value(i, &nested_row(ty, i, nulls)).unwrap());
+            vector
+        };
+        let slice = |vector: &Vector, of: fn(usize) -> usize| {
+            let mut sliced = vector.clone();
+            let of = (0..NESTED_ROWS).map(|i| of(i) as u32).collect();
+            sliced.slice(&SelectionVector::from_vec(of), NESTED_ROWS);
+            sliced
+        };
+        // rows made NULL that keep their elements, which are no elements of the column
+        let mut kept = flat(false);
+        (0..NESTED_ROWS)
+            .step_by(3)
+            .for_each(|i| kept.validity_mut().set(i, false));
+        // elements that are a dictionary themselves
+        let mut inner = flat(true);
+        let size = if array {
+            NESTED_ROWS * ty.array_size().unwrap() as usize
+        } else {
+            inner.list_size()
+        };
+        let backwards = SelectionVector::from_vec((0..size as u32).rev().collect());
+        if array {
+            inner.array_child_mut().slice(&backwards, size);
+        } else {
+            inner.list_child_mut().slice(&backwards, size);
+        }
+        let mut vectors = vec![
+            ("no NULLs", flat(false)),
+            ("NULLs", flat(true)),
+            ("a dictionary", slice(&flat(true), |i| i * 7 % NESTED_ROWS)),
+            ("a dictionary of few", slice(&flat(true), |i| 20 + i % 4)),
+            ("the later rows", slice(&flat(false), |i| NESTED_ROWS / 2 + i / 2)),
+            ("a dictionary of a dictionary", {
+                slice(&slice(&flat(true), |i| i * 7 % NESTED_ROWS), |i| i / 3)
+            }),
+            ("NULLs that keep their elements", kept),
+            ("elements in a dictionary", inner),
+            ("a constant", Vector::constant(&nested_row(ty, 3, true))),
+            ("a constant NULL", Vector::constant_null(ty.clone())),
+        ];
+        if !array {
+            // entries that go backwards
+            let mut unordered = flat(false);
+            let entries = unordered.data_mut::<pintaildb_common::types::ListEntry>();
+            entries[..NESTED_ROWS].reverse();
+            let empty = Value::new(ty.clone(), ValueData::List(Vec::new())).unwrap();
+            vectors.push(("entries out of order", unordered));
+            vectors.push(("no elements", Vector::constant(&empty)));
+        }
+        vectors
+    }
+
+    #[test]
+    fn nested_zones_are_those_of_each_value() {
+        use LogicalTypeId as L;
+        let mut elements: Vec<LogicalType> = [
+            L::Boolean,
+            L::TinyInt,
+            L::SmallInt,
+            L::Integer,
+            L::BigInt,
+            L::HugeInt,
+            L::UTinyInt,
+            L::USmallInt,
+            L::UInteger,
+            L::UBigInt,
+            L::UHugeInt,
+            L::Float,
+            L::Double,
+            L::Date,
+            L::Time,
+            L::TimestampSec,
+            L::TimestampMs,
+            L::Timestamp,
+            L::TimestampNs,
+            L::TimestampTz,
+            L::Interval,
+            L::Varchar,
+            L::Blob,
+        ]
+        .map(LogicalType::new)
+        .to_vec();
+        elements.extend([
+            LogicalType::decimal(4, 1),
+            LogicalType::decimal(30, 3),
+            LogicalType::VARCHAR.with_collation(Some("nocase")),
+        ]);
+        // no bounds are kept of BIGNUMs
+        assert_eq!(
+            nested_element_type(&LogicalType::list(LogicalType::new(L::Bignum))),
+            None
+        );
+        for of in elements {
+            for ty in [
+                LogicalType::list(of.clone()),
+                LogicalType::array(of.clone(), 3),
+                LogicalType::map(LogicalType::INTEGER, of.clone()),
+            ] {
+                assert_eq!(nested_element_type(&ty), Some(of.clone()), "{ty}");
+                let map = ty.id() == L::Map;
+                let empty = ColumnZone {
+                    elements: Some(Box::default()),
+                    ..ColumnZone::default()
+                };
+                // each on its own, and all of them in one row group
+                let (mut all, mut all_by_value) = (empty.clone(), empty.clone());
+                for (kind, vector) in nested_vectors(&ty) {
+                    for count in [NESTED_ROWS, 1, 0] {
+                        let (mut zone, mut by_value) = (empty.clone(), empty.clone());
+                        add_nested_to_zone(&mut zone, &vector, count, map);
+                        add_nested_by_value(&mut by_value, &vector, count, map);
+                        assert_eq!(
+                            format!("{zone:?}"),
+                            format!("{by_value:?}"),
+                            "{ty}, {kind}, {count} rows"
+                        );
+                    }
+                    add_nested_to_zone(&mut all, &vector, NESTED_ROWS, map);
+                    add_nested_by_value(&mut all_by_value, &vector, NESTED_ROWS, map);
+                    assert_eq!(format!("{all:?}"), format!("{all_by_value:?}"), "{ty}, up to {kind}");
+                }
+            }
+        }
     }
 
     /// A function of a column is NULL in all of a row group only where the column is: not where the zone of one with

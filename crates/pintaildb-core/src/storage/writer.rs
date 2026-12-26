@@ -339,11 +339,12 @@ impl Stats {
     }
 }
 
-/// The types of the children of `ty` that statistics have: a LIST's or ARRAY's element, a STRUCT's fields.
+/// The types of the children of `ty` that statistics have: the element of a LIST, an ARRAY or a MAP, the fields of a
+/// STRUCT, the tag and the members of a UNION.
 fn child_types(ty: &LogicalType) -> Vec<LogicalType> {
-    match ty.id() {
-        LogicalTypeId::List | LogicalTypeId::Array => ty.child_type().cloned().into_iter().collect(),
-        LogicalTypeId::Struct => ty.struct_children().iter().map(|(_, ty)| ty.clone()).collect(),
+    match ty.physical_type() {
+        PhysicalType::List | PhysicalType::Array => ty.child_type().cloned().into_iter().collect(),
+        PhysicalType::Struct => ty.struct_children().iter().map(|(_, ty)| ty.clone()).collect(),
         _ => Vec::new(),
     }
 }
@@ -2222,10 +2223,14 @@ impl<'a> Writer<'a> {
     /// the order of `internal_compression_methods`, each scored by its `final_analyze`; the lowest score
     /// wins, the first of equal ones. With `force_compression` only that method and UNCOMPRESSED (to
     /// fall back on) are left, and the forced one is chosen whenever it can store the column.
-    /// ALP and ALPRD are scored by what they encode to, as their analyze isn't ported yet.
+    /// ALP and ALPRD are scored by what they encode to, as their analyze isn't ported yet. Of a LIST the data is where
+    /// each list ends, which are UBIGINTs.
     fn encode_fixed(&self, ty: &LogicalType, data: &[u8], valid: &[bool], width: usize) -> (Vec<Encoded>, u8) {
         use super::bitpacking;
-        let physical = ty.physical_type();
+        let physical = match ty.physical_type() {
+            PhysicalType::List => PhysicalType::UInt64,
+            physical => physical,
+        };
         let count = valid.len();
         let force = self.force_compression.as_str();
         // `AlpInitAnalyze`: before v1.5.0 vectors can't be stored uncompressed, which small blocks need
@@ -2937,18 +2942,21 @@ impl<'a> Writer<'a> {
                 }
                 let child_type = ty.child_type().ok_or_else(|| internal("a list has no child type"))?;
                 let child = self.write_column_data(child_type, &child_parts)?;
-                let mut segments = Vec::new();
-                let rows_per_segment = self.block_size / 8;
-                for (bytes, valid) in offsets.chunks(rows_per_segment * 8).zip(valid.chunks(rows_per_segment)) {
-                    let (block_id, offset) = self.place(bytes)?;
+                // a NULL list ends where the one before it does, so each row has an end
+                let (encoded, compression) = self.encode_fixed(ty, &offsets, &vec![true; rows], 8);
+                let mut segments = Vec::with_capacity(encoded.len());
+                let mut row = 0;
+                for (bytes, rows) in encoded {
+                    let (block_id, offset) = self.place(&bytes)?;
                     segments.push(SegmentOut {
-                        tuple_count: valid.len(),
+                        tuple_count: rows,
                         block_id,
                         offset,
-                        compression: COMPRESSION_UNCOMPRESSED,
-                        stats: Stats::of_validity(valid),
+                        compression,
+                        stats: Stats::of_validity(&valid[row..row + rows]),
                         overflow_blocks: Vec::new(),
                     });
+                    row += rows;
                 }
                 list_lengths = Some(lengths);
                 (segments, vec![child])
@@ -3755,36 +3763,49 @@ impl<'a> Writer<'a> {
         Ok((pointer, stored_rows, next_row_id))
     }
 
-    /// The entries of a schema, in an order in which each can be read: tables can use macros and
-    /// sequences in their defaults, and C++ doesn't bind macros or views when it reads them.
-    fn write_schema(&mut self, schema: &Arc<SchemaCatalogEntry>, entries: &mut Vec<Vec<u8>>) -> Result<()> {
-        let version = self.version;
-        let simple = |entry_type: u64, info: g::CreateInfo| {
-            let mut s = serializer(version);
-            s.write_object_value(|s| {
-                s.write_property(99, "type", &entry_type);
-                s.write_property(100, "info", &Some(Box::new(info)));
-            });
-            s.into_bytes()
-        };
-        let name = self.name.clone();
-        entries.push(simple(catalog_type::SCHEMA_ENTRY, schema_info(&name, &schema.path)));
-        for (type_name, logical_type) in schema.type_entries() {
-            let info = type_info(&name, schema, type_name, logical_type);
-            entries.push(simple(catalog_type::TYPE_ENTRY, info));
+    fn simple_entry(&self, entry_type: u64, info: g::CreateInfo) -> Vec<u8> {
+        let mut s = serializer(self.version);
+        s.write_object_value(|s| {
+            s.write_property(99, "type", &entry_type);
+            s.write_property(100, "info", &Some(Box::new(info)));
+        });
+        s.into_bytes()
+    }
+
+    /// The schemas and what a table of any of them can use in its defaults, checks, generated columns and index
+    /// keys, which other programs bind in the order of the file: these come before the first table.
+    fn write_used_by_tables(&self, schemas: &[Arc<SchemaCatalogEntry>], entries: &mut Vec<Vec<u8>>) -> Result<()> {
+        let name = &self.name;
+        for schema in schemas {
+            entries.push(self.simple_entry(catalog_type::SCHEMA_ENTRY, schema_info(name, &schema.path)));
         }
-        for sequence in schema.sequence_entries() {
-            entries.push(simple(
-                catalog_type::SEQUENCE_ENTRY,
-                sequence_info(&name, schema, &sequence),
-            ));
-        }
-        for table_macro in [false, true] {
-            for entry in schema.macro_entries(table_macro) {
-                let info = macro_info(&name, schema, &entry, self.catalog)?;
-                entries.push(simple(info.type_, info));
+        for schema in schemas {
+            for (type_name, logical_type) in schema.type_entries() {
+                let info = type_info(name, schema, type_name, logical_type);
+                entries.push(self.simple_entry(catalog_type::TYPE_ENTRY, info));
             }
         }
+        for schema in schemas {
+            for sequence in schema.sequence_entries() {
+                let info = sequence_info(name, schema, &sequence);
+                entries.push(self.simple_entry(catalog_type::SEQUENCE_ENTRY, info));
+            }
+        }
+        for schema in schemas {
+            for table_macro in [false, true] {
+                for entry in schema.macro_entries(table_macro) {
+                    let info = macro_info(name, schema, &entry, self.catalog)?;
+                    entries.push(self.simple_entry(info.type_, info));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The tables, views, indexes and triggers of a schema, in an order in which each can be read: C++ doesn't bind
+    /// views when it reads them.
+    fn write_schema(&mut self, schema: &Arc<SchemaCatalogEntry>, entries: &mut Vec<Vec<u8>>) -> Result<()> {
+        let name = self.name.clone();
         let mut views = Vec::new();
         let mut tables = Vec::new();
         for entry in schema.tables_and_views() {
@@ -3820,23 +3841,17 @@ impl<'a> Writer<'a> {
             entries.push(s.into_bytes());
         }
         for view in views {
-            entries.push(simple(
-                catalog_type::VIEW_ENTRY,
-                view_info(&name, schema, &view, self.version)?,
-            ));
+            entries.push(self.simple_entry(catalog_type::VIEW_ENTRY, view_info(&name, schema, &view, self.version)?));
         }
         for table in &tables {
             for index in table.indexes.read().iter() {
                 let info = index_info(&name, schema, table, index)?;
-                entries.push(simple(catalog_type::INDEX_ENTRY, info));
+                entries.push(self.simple_entry(catalog_type::INDEX_ENTRY, info));
             }
         }
         // after the tables they are on and read
         for trigger in schema.trigger_entries() {
-            entries.push(simple(
-                catalog_type::TRIGGER_ENTRY,
-                trigger_info(&name, schema, &trigger)?,
-            ));
+            entries.push(self.simple_entry(catalog_type::TRIGGER_ENTRY, trigger_info(&name, schema, &trigger)?));
         }
         Ok(())
     }
@@ -4721,6 +4736,12 @@ pub fn has_repaired_statistics(catalog: &Catalog) -> bool {
     })
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    /// For tests: checkpoints of this thread write a catalog that can't be read again.
+    pub static CUT_CATALOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn write_checkpoint(
     path: &Path,
     buffer: &Arc<BufferManager>,
@@ -4740,16 +4761,23 @@ pub fn write_checkpoint(
     let pointer = writer.pointer(&mut root);
     mark(pointer)?;
     let mut entries = Vec::new();
-    for schema in catalog.schemas() {
-        if !schema.name.eq_ignore_ascii_case(TEMP_SCHEMA) {
-            writer.write_schema(&schema, &mut entries)?;
-        }
+    let mut schemas = catalog.schemas();
+    schemas.retain(|schema| !schema.name.eq_ignore_ascii_case(TEMP_SCHEMA));
+    writer.write_used_by_tables(&schemas, &mut entries)?;
+    for schema in &schemas {
+        writer.write_schema(schema, &mut entries)?;
     }
     let mut s = serializer(writer.version);
     s.write_object_value(|s| {
         s.write_list(100, "catalog_entries", entries.len(), |s, i| s.write_raw(&entries[i]));
     });
-    writer.write_metadata(&mut root, &s.into_bytes());
+    let mut catalog_bytes = s.into_bytes();
+    #[cfg(debug_assertions)]
+    if CUT_CATALOG.get() {
+        catalog_bytes.truncate(catalog_bytes.len() / 2);
+    }
+    checkpoint::check_catalog(&catalog_bytes, writer.version < StorageVersion::V2_0_0)?;
+    writer.write_metadata(&mut root, &catalog_bytes);
     let loaded = std::mem::take(&mut writer.loaded);
     let memory_statistics = std::mem::take(&mut writer.memory_statistics);
     writer.finish(pointer)?;

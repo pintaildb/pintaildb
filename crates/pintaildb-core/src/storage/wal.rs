@@ -148,7 +148,7 @@ fn entry_name(schema: String, name: String, path: Option<QualifiedName>) -> Resu
 
 fn create(info: Option<Box<g::CreateInfo>>) -> Result<Record> {
     let info = *info.ok_or_else(|| corrupt("a log entry has no create info"))?;
-    Ok(Record::Create(Box::new(match checkpoint::convert_entry(info)? {
+    Ok(Record::Create(Box::new(match checkpoint::convert_entry(info, true)? {
         Converted::Entry(entry) => entry,
         Converted::Table(table) => StoredEntry::Table(table),
     })))
@@ -775,12 +775,18 @@ fn scan(data: &[u8], file: &FileState, kind: LogKind, abort: bool) -> Result<Sca
 
 /// The log of the database at `path` whose name ends in `suffix`, whole, if there is one and it isn't empty.
 fn read_log(path: &Path, suffix: &str, buffer: &BufferManager) -> Result<Option<Vec<u8>>> {
-    let path = &with_suffix(path, suffix);
+    let database = path;
+    let path = &with_suffix(database, suffix);
     let text = path.to_string_lossy();
     if pintaildb_common::file_system::is_remote(&text) {
         // the log of a remote database, if its file system has one (`FileExists`, then the whole of it)
         use crate::execution::file_system as files;
-        return match files::file_stats(&text) {
+        use pintaildb_common::file_system::FileSystem;
+        let stats = match files::file_system().stats(&text, &*files::opener()) {
+            Ok(stats) => stats,
+            Err(error) => return Err(unread_log(&database.to_string_lossy(), &text, error)),
+        };
+        return match stats {
             Some(stats) if stats.size > 0 => match buffer.block_manager().disk_cache() {
                 Some(cache) if cache.enabled() => {
                     read_log_cached(&text, suffix.trim_start_matches('.'), cache).map(Some)
@@ -796,6 +802,30 @@ fn read_log(path: &Path, suffix: &str, buffer: &BufferManager) -> Result<Option<
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(Error::new(ErrorKind::Io, format!("{}: {error}", path.display()))),
     }
+}
+
+/// The error of a remote `database` that is not opened, as its log at `log` could not be asked for.
+fn unread_log(database: &str, log: &str, mut error: Error) -> Error {
+    // a query that was stopped says so
+    if error.kind != ErrorKind::Interrupt {
+        let hint = match error.status {
+            Some(403) => {
+                "\n\nThere may be no log: S3 answers 403 instead of 404 where the key may not list the bucket \
+                 (s3:ListBucket). It also does for a signed link, which is for one file alone: open the database with \
+                 an s3:// address and a secret instead, or download it."
+            }
+            _ => "",
+        };
+        error.message = format!(
+            "Cannot open database \"{}\": there may be a log \"{}\" with its newest changes, which could not be \
+             read. {}{hint}",
+            // the parameters can have a token
+            split_parameters(database).0,
+            split_parameters(log).0,
+            error.message
+        );
+    }
+    error
 }
 
 /// The remote log at `url`: from the disk cache of its database's blocks, where it is `name`, if that has the version
@@ -831,7 +861,36 @@ fn read_log_cached(url: &str, name: &str, cache: &super::remote_block_cache::Rem
     Ok(log)
 }
 
+/// The name in `path` and its parameters, from the question mark on: those of an HTTP address, and of one in S3 where
+/// `s3_enable_deprecated_url_parameters` is on. Elsewhere a question mark is part of the name.
+fn split_parameters(path: &str) -> (&str, &str) {
+    use crate::execution::file_system::opener;
+    let Some(at) = path
+        .find('?')
+        .filter(|_| pintaildb_common::file_system::is_remote(path))
+    else {
+        return (path, "");
+    };
+    let starts_with = |schemes: &[&str]| schemes.iter().any(|scheme| path.starts_with(scheme));
+    let on = |setting| {
+        let value = opener().setting(setting);
+        value.is_some_and(|value| value.try_to_string().is_ok_and(|text| text == "true"))
+    };
+    let has_parameters = starts_with(&["http://", "https://"])
+        || !starts_with(&["az://", "azure://", "abfss://", "hf://"])
+            && on("s3_enable_deprecated_url_parameters")
+            && !on("s3_url_compatibility_mode");
+    if has_parameters { path.split_at(at) } else { (path, "") }
+}
+
+/// `Path::AddSuffixToPath`: the suffix goes before the parameters of an address (`?token=...`). Where a question mark
+/// is part of the name, the log is at the end of it, where it was written.
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let text = path.to_string_lossy();
+    let (name, parameters) = split_parameters(&text);
+    if !parameters.is_empty() {
+        return format!("{name}{suffix}{parameters}").into();
+    }
     let mut result = path.as_os_str().to_owned();
     result.push(suffix);
     result.into()
@@ -1128,7 +1187,7 @@ impl<'a> Replay<'a> {
         schema.attach_type_dependencies(&entry, &type_dependencies);
         entry.set_source(disk.clone());
         // the deleted rows of the file are known only by scanning it
-        let ids = crate::catalog::TableSource::row_ids(&*disk);
+        let ids = entry.row_ids(0);
         let stored: usize = ids.stored_groups().iter().map(|&(_, rows)| rows).sum();
         entry
             .unloaded_deletes
@@ -1184,6 +1243,10 @@ impl<'a> Replay<'a> {
 
     /// Puts an entry in the catalog.
     pub(super) fn add_entry(&mut self, entry: StoredEntry) -> Result<()> {
+        crate::function::binder::as_bound_before(|| self.add_stored_entry(entry))
+    }
+
+    fn add_stored_entry(&mut self, entry: StoredEntry) -> Result<()> {
         match entry {
             // `CheckpointReader::ReadSchema` ignores a conflict: older files hold the internal schemas of the system
             // catalog too, which exist already
@@ -1256,7 +1319,7 @@ impl<'a> Replay<'a> {
                     _ => unreachable!("an index has the info of an index"),
                 };
                 // the file has these rows under the index already, so they aren't checked again
-                if let Some((table, mut index)) = Binder::new(self.catalog).bind_create_index(&info)? {
+                if let Some((table, mut index)) = Binder::new(self.catalog).bind_stored_index(&info)? {
                     let name = key(&(table.schema.clone(), index.name.clone()));
                     index.storage_version = self.index_versions.get(&name).copied();
                     index.index_type = index_type;
@@ -1506,7 +1569,7 @@ impl<'a> Replay<'a> {
         // the database is this one, whatever it was called
         let mut info = info.clone();
         info.name.qualification = vec![schema.clone()];
-        let bound = Binder::new(self.catalog).bind_alter(&info)?;
+        let bound = crate::function::binder::as_bound_before(|| Binder::new(self.catalog).bind_alter(&info))?;
         crate::execution::alter::execute_alter(bound)?;
         // the rows keep the ids the log has them under, which C++ doesn't change (`RowGroup::AlterType`)
         if !self.tables.contains_key(&table_key) {

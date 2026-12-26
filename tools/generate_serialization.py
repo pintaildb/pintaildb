@@ -357,6 +357,11 @@ class Generator:
         if status in ("deleted", "read_only") and not conditional:
             return ""
         code = self.plain_write(member)
+        # what the C++ class computes for older versions: `custom.rs` has it
+        if child := re.fullmatch(r"SerializeChildNode\(serializer, (\d)\)", member.get("serialize_property", "")):
+            name = f"&self.{self.field_name(member)}"
+            assert name in code
+            code = code.replace(name, f"&self.serialize_child_node(s, {child[1]})")
         if "serialize_until" in member:
             return f'        if !s.should_serialize({self.version_const(member["serialize_until"])}) {{ {code} }}\n'
         if "required_until" in member:

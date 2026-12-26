@@ -151,7 +151,8 @@ STRUCT(classes T[], n BIGINT[], mean DOUBLE[][], var DOUBLE[][])
 - **An input that is constant in all rows** has the variance 0 in the model, as there is nothing to take a billionth of. It is left out of
   the score of every class, also for a new row with another value: the rows fitted say nothing about that. The same holds for a
   variance too small for its inverse to be a DOUBLE. So nothing is divided by 0, and a score is always a finite number: one that
-  would be infinite, for a value extremely far from a class, is the lowest DOUBLE.
+  would be infinite, for a value extremely far from a class, is the lowest DOUBLE. This is decided for each class alone, so of an input
+  that varies by about 1e-150, one class may leave it out while another still counts it. That is accepted, as no real unit is so small.
 - **Rows** follow §3.1: a NULL in the label or in `x` leaves the row out of the fit, and `x` with a NULL gives NULL. NaN and infinity are
   errors, also when predicting, as a class has no way to say "not a number".
 - **Memory:** 96 bytes per input and class, for each group and each thread that sees it. A state grows when its group gets a new class, and

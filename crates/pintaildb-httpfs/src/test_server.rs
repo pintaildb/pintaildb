@@ -94,8 +94,14 @@ pub struct Behaviour {
     /// the listings being answered, and the most there were at once
     pub lists_in_flight: AtomicUsize,
     pub most_lists_in_flight: AtomicUsize,
+    /// every request for one of these paths (`/name`) gets this status, or no answer where that is empty
+    pub refuse_paths: Mutex<HashMap<String, &'static str>>,
+    /// a file is only given where what follows its name is this (`token=...`), otherwise 401
+    pub token: Mutex<Option<&'static str>>,
     /// HEAD is answered with 405
     pub refuse_head: AtomicBool,
+    /// how HEADs are answered in place of what they ask for: the status, more headers, and how many of them
+    pub refuse_heads: Mutex<Option<(&'static str, &'static str, usize)>>,
     /// a GET with a range gets the whole file, as 200
     pub ignore_ranges: AtomicBool,
     /// a GET with a range gets a 206 with the first half of what it asked for, with no ETag and its conditions
@@ -369,7 +375,11 @@ impl TestServer {
                             let delay = self.behaviour.get_delay_ms.load(Ordering::SeqCst);
                             std::thread::sleep(std::time::Duration::from_millis(delay as u64));
                         }
-                        let answer = self.answer(head, &percent_decode(file), range, &conditions);
+                        let answer = if self.behaviour.token.lock().unwrap().is_some_and(|token| token != query) {
+                            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_vec()
+                        } else {
+                            self.answer(head, &percent_decode(file), range, &conditions)
+                        };
                         if !head {
                             self.behaviour.gets_in_flight.fetch_sub(1, Ordering::SeqCst);
                         }
@@ -852,6 +862,13 @@ impl TestServer {
         {
             return status_only("503 Service Unavailable");
         }
+        if let Some(status) = b.refuse_paths.lock().unwrap().get(path) {
+            return if status.is_empty() {
+                Vec::new()
+            } else {
+                status_only(status)
+            };
+        }
         if !head
             && let Some((start, _)) = range
             && let Some((bytes, retry_after, left)) = &mut *b.throttle_range.lock().unwrap()
@@ -862,6 +879,13 @@ impl TestServer {
             b.throttled.fetch_add(1, Ordering::SeqCst);
             let retry_after = format!("Retry-After: {retry_after}\r\n");
             return Self::s3_error("503 Slow Down", "SlowDown", &retry_after, "");
+        }
+        if head
+            && let Some((status, headers, left)) = &mut *b.refuse_heads.lock().unwrap()
+            && *left > 0
+        {
+            *left -= 1;
+            return format!("HTTP/1.1 {status}\r\n{headers}Content-Length: 0\r\n\r\n").into_bytes();
         }
         if head && b.refuse_head.load(Ordering::SeqCst) {
             return status_only("405 Method Not Allowed");
