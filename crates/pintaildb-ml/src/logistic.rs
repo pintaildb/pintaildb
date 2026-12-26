@@ -510,7 +510,8 @@ impl Grid {
 
 /// `exp(x)` for x of 0 or less, right to about the last bit. In plain arithmetic, without a branch: the same on every
 /// machine, and compilers make it a vector loop.
-fn exp_of_negative(x: f64) -> f64 {
+#[inline]
+pub fn exp_of_negative(x: f64) -> f64 {
     const SHIFT: f64 = 6755399441055744.0; // 1.5 * 2^52
     // ln(2) in two parts, the first with zeros at its end, for its products to be exact
     const LN2_HIGH: f64 = 6.931_471_803_691_238e-1;

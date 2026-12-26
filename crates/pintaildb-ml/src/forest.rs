@@ -1,5 +1,6 @@
-//! `decision_tree`, `random_forest`, their forms for numbers, and the functions that use their models.
+//! `decision_tree`, `random_forest`, `gradient_boosting`, their forms for numbers, and the functions that use their models.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -14,28 +15,97 @@ use pintaildb_core::function::udf::{
     UserFunctions, user_aggregate_function, user_aggregate_set,
 };
 
+use crate::boosting::{self, boost, outputs, probabilities};
 use crate::label::{Label, write_maps};
 use crate::rows::{
     Lists, Taken, add_list, by_state, different_lengths, double, inputs_type, invalid, not_finite, set_list, state_mut,
     take_rows,
 };
-use crate::tree::{Forest, Settings, Target, grow};
+use crate::tree::{Settings, Target, Tree, grow};
 
 /// The most classes of a model: more is most likely an id given as the label.
 const MAX_CLASSES: usize = 1000;
 /// The largest number to predict, for sums of any number of rows and trees to be DOUBLEs too.
 const LARGEST: f64 = 1e280;
 
+/// The value of a setting.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Value {
+    Whole(i64),
+    Number(f64),
+}
+
+use Value::{Number, Whole};
+
+impl Value {
+    fn logical_type(self) -> LogicalType {
+        match self {
+            Whole(_) => LogicalType::BIGINT,
+            Number(_) => LogicalType::DOUBLE,
+        }
+    }
+
+    /// The value of `row`, which is not NULL, of settings like this one.
+    fn read(self, settings: &UnifiedFormat, row: usize) -> Self {
+        let at = settings.sel.get(row);
+        match self {
+            Whole(_) => Whole(settings.data::<i64>()[at]),
+            Number(_) => Number(settings.data::<f64>()[at]),
+        }
+    }
+}
+
+impl std::fmt::Display for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Whole(value) => value.fmt(f),
+            Number(value) => value.fmt(f),
+        }
+    }
+}
+
 /// A setting that can follow the inputs: its name, the value it has if it isn't given, and the smallest and largest.
-type Setting = (&'static str, i64, i64, i64);
+type Setting = (&'static str, Value, Value, Value);
 
-const DEPTH: Setting = ("max_depth", 12, 1, 50);
-const LEAST: Setting = ("min_rows", 1, 1, i64::MAX / 4);
-const TREE_SETTINGS: &[Setting] = &[DEPTH, LEAST];
-const FOREST_SETTINGS: &[Setting] = &[("trees", 100, 1, 1000), DEPTH, LEAST, ("seed", 0, i64::MIN, i64::MAX)];
+const LEAST: Setting = ("min_rows", Whole(1), Whole(1), Whole(i64::MAX / 4));
 
-/// A model of classes has the labels in order; one of numbers has no such field.
-fn model_type(label: Option<&LogicalType>) -> LogicalType {
+const fn depth(default: i64) -> Setting {
+    ("max_depth", Whole(default), Whole(1), Whole(50))
+}
+
+/// What a model is made of.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Tree,
+    Forest,
+    Boosted,
+}
+
+impl Kind {
+    fn settings(self) -> &'static [Setting] {
+        const TREE: &[Setting] = &[depth(12), LEAST];
+        const FOREST: &[Setting] = &[
+            ("trees", Whole(100), Whole(1), Whole(1000)),
+            depth(12),
+            LEAST,
+            ("seed", Whole(0), Whole(i64::MIN), Whole(i64::MAX)),
+        ];
+        const BOOSTED: &[Setting] = &[
+            ("rounds", Whole(100), Whole(1), Whole(10_000)),
+            ("learning_rate", Number(0.1), Number(1e-6), Number(1.0)),
+            depth(3),
+            LEAST,
+        ];
+        match self {
+            Self::Tree => TREE,
+            Self::Forest => FOREST,
+            Self::Boosted => BOOSTED,
+        }
+    }
+}
+
+/// A model of classes has the labels in order; one of numbers has no such field. Only a boosted one has `start`.
+fn model_type(label: Option<&LogicalType>, boosted: bool) -> LogicalType {
     let integers = || LogicalType::list(LogicalType::INTEGER);
     let tree = LogicalType::struct_type(vec![
         ("input".to_string(), integers()),
@@ -47,6 +117,9 @@ fn model_type(label: Option<&LogicalType>) -> LogicalType {
     if let Some(label) = label {
         fields.push(("classes".to_string(), LogicalType::list(label.clone())));
     }
+    if boosted {
+        fields.push(("start".to_string(), inputs_type()));
+    }
     fields.push(("trees".to_string(), LogicalType::list(tree)));
     fields.push(("importance".to_string(), inputs_type()));
     fields.push(("n".to_string(), LogicalType::BIGINT));
@@ -55,19 +128,22 @@ fn model_type(label: Option<&LogicalType>) -> LogicalType {
 
 pub(crate) fn register(functions: &UserFunctions) -> Result<()> {
     let labels = [LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::BOOLEAN];
-    for (name, forest) in [("decision_tree", false), ("random_forest", true)] {
-        let settings = if forest { FOREST_SETTINGS } else { TREE_SETTINGS };
+    for (name, regression, kind) in [
+        ("decision_tree", "decision_tree_regression", Kind::Tree),
+        ("random_forest", "random_forest_regression", Kind::Forest),
+        ("gradient_boosting", "gradient_boosting_regression", Kind::Boosted),
+    ] {
+        let settings = kind.settings();
         let fits = |name: &'static str, targets: &[(LogicalType, LogicalType)], numbers: bool| {
             let mut fits = Vec::new();
             for (target, model) in targets {
                 for given in 0..=settings.len() {
                     let mut arguments = vec![target.clone(), inputs_type()];
-                    arguments.extend(std::iter::repeat_n(LogicalType::BIGINT, given));
+                    arguments.extend(settings[..given].iter().map(|(_, value, ..)| value.logical_type()));
                     let fit = Arc::new(Fit {
                         name,
                         numbers,
-                        forest,
-                        settings,
+                        kind,
                         given,
                     });
                     fits.push(user_aggregate_function(name, arguments, model.clone(), fit));
@@ -75,24 +151,24 @@ pub(crate) fn register(functions: &UserFunctions) -> Result<()> {
             }
             functions.register_aggregate(user_aggregate_set(name, fits))
         };
-        let classes = labels.clone().map(|label| (label.clone(), model_type(Some(&label))));
+        let classes = labels
+            .clone()
+            .map(|label| (label.clone(), model_type(Some(&label), kind == Kind::Boosted)));
         fits(name, &classes, false)?;
-        let regression = if forest {
-            "random_forest_regression"
-        } else {
-            "decision_tree_regression"
-        };
-        fits(regression, &[(LogicalType::DOUBLE, model_type(None))], true)?;
+        let number = (LogicalType::DOUBLE, model_type(None, kind == Kind::Boosted));
+        fits(regression, &[number], true)?;
     }
-    for (name, probabilities) in [
-        ("decision_tree_predict", false),
-        ("decision_tree_proba", true),
-        ("random_forest_predict", false),
-        ("random_forest_proba", true),
+    for (name, probabilities, boosted) in [
+        ("decision_tree_predict", false, false),
+        ("decision_tree_proba", true, false),
+        ("random_forest_predict", false, false),
+        ("random_forest_proba", true, false),
+        ("gradient_boosting_predict", false, true),
+        ("gradient_boosting_proba", true, true),
     ] {
         let overload = |label: Option<&LogicalType>| ScalarUdfOverload {
             name: name.to_string(),
-            arguments: vec![model_type(label), inputs_type()],
+            arguments: vec![model_type(label, boosted), inputs_type()],
             varargs: None,
             return_type: match label {
                 Some(label) if probabilities => LogicalType::map(label.clone(), LogicalType::DOUBLE),
@@ -101,7 +177,11 @@ pub(crate) fn register(functions: &UserFunctions) -> Result<()> {
             },
             special_handling: false,
             volatile: false,
-            function: Arc::new(Predict { name, probabilities }),
+            function: Arc::new(Predict {
+                name,
+                probabilities,
+                boosted,
+            }),
         };
         let mut overloads: Vec<_> = labels.iter().map(|label| overload(Some(label))).collect();
         if !probabilities {
@@ -120,8 +200,7 @@ struct Fit {
     name: &'static str,
     /// whether it predicts a number and not a class
     numbers: bool,
-    forest: bool,
-    settings: &'static [Setting],
+    kind: Kind,
     /// how many of the settings are arguments
     given: usize,
 }
@@ -132,7 +211,7 @@ struct FitState {
     rows: KeptRows,
     /// whether a fit took the rows
     used: bool,
-    settings: Option<Vec<i64>>,
+    settings: Option<Vec<Value>>,
     /// the labels by their hash
     classes: BTreeMap<u64, Label<'static>>,
     /// what the labels take on the heap
@@ -140,11 +219,11 @@ struct FitState {
 }
 
 impl Fit {
-    fn set(&self, state: &mut FitState, settings: &[i64]) -> Result<()> {
+    fn set(&self, state: &mut FitState, settings: &[Value]) -> Result<()> {
         match &state.settings {
             Some(have) if have == settings => return Ok(()),
             Some(_) => {
-                let names: Vec<&str> = self.settings.iter().map(|(name, ..)| *name).collect();
+                let names: Vec<&str> = self.kind.settings().iter().map(|(name, ..)| *name).collect();
                 return Err(invalid(format!(
                     "{}: {} must be the same for all rows of a model",
                     self.name,
@@ -153,8 +232,9 @@ impl Fit {
             }
             None => {}
         }
-        for (value, (name, _, least, most)) in settings.iter().zip(self.settings) {
-            if value < least {
+        for (value, (name, _, least, most)) in settings.iter().zip(self.kind.settings()) {
+            // (or it is NaN)
+            if value.partial_cmp(least).is_none_or(Ordering::is_lt) {
                 return Err(invalid(format!(
                     "{}: {name} must be at least {least}, got {value}",
                     self.name
@@ -202,49 +282,88 @@ impl Fit {
         }
     }
 
-    fn grow(&self, state: &FitState, rows: KeptRows) -> Result<Forest> {
+    fn grow(&self, state: &FitState, rows: KeptRows) -> Result<Grown> {
         let set = |name: &str| {
-            let at = self.settings.iter().position(|(have, ..)| *have == name)?;
-            Some(state.settings.as_ref()?[at])
+            let settings = self.kind.settings();
+            let at = settings.iter().position(|(have, ..)| *have == name)?;
+            Some(state.settings.as_ref().map_or(settings[at].1, |given| given[at]))
+        };
+        let whole = |name: &str, otherwise: i64| match set(name) {
+            Some(Whole(value)) => value,
+            _ => otherwise,
         };
         let inputs = rows.columns() - 1;
+        let (max_depth, min_rows) = (whole("max_depth", 1) as u32, whole("min_rows", 1) as u64);
+        let rows = rows.into_reader()?;
+        let mut sorted: Vec<(&Label<'_>, u64)> = state.classes.iter().map(|(hash, label)| (label, *hash)).collect();
+        sorted.sort();
+        let numbers: HashMap<u64, usize> = sorted.iter().enumerate().map(|(at, (_, hash))| (*hash, at)).collect();
+        let class = |hash: f64| numbers.get(&(hash as u64)).copied().unwrap_or_default();
+        if self.kind == Kind::Boosted {
+            let settings = boosting::Settings {
+                rounds: whole("rounds", 1) as usize,
+                learning_rate: match set("learning_rate") {
+                    Some(Number(value)) => value,
+                    _ => 1.0,
+                },
+                max_depth,
+                min_rows,
+            };
+            let model = boost(rows, (!self.numbers).then_some(numbers.len()), class, settings)?;
+            return Ok(Grown {
+                start: model.start,
+                trees: model.trees,
+                importance: model.importance,
+            });
+        }
+        let forest = self.kind == Kind::Forest;
         let settings = Settings {
-            trees: set("trees").unwrap_or(1) as usize,
-            max_depth: set("max_depth").unwrap_or(DEPTH.1) as u32,
-            min_rows: set("min_rows").unwrap_or(LEAST.1) as u64,
-            seed: set("seed").unwrap_or(0) as u64,
-            draw: self.forest,
+            trees: whole("trees", 1) as usize,
+            max_depth,
+            min_rows,
+            seed: whole("seed", 0) as u64,
+            draw: forest,
             // as in scikit-learn
-            tried: match self.forest && !self.numbers {
+            tried: match forest && !self.numbers {
                 true => (inputs as f64).sqrt() as usize,
                 false => inputs,
             },
         };
-        let rows = rows.into_reader()?;
-        if !self.numbers {
-            let mut sorted: Vec<(&Label<'_>, u64)> = state.classes.iter().map(|(hash, label)| (label, *hash)).collect();
-            sorted.sort();
-            let numbers: HashMap<u64, f64> = sorted
-                .iter()
-                .zip(0..)
-                .map(|((_, hash), at)| (*hash, f64::from(at)))
-                .collect();
-            let number = |hash: f64| numbers.get(&(hash as u64)).copied().unwrap_or_default();
-            return grow(rows, Target::Classes(numbers.len()), number, settings);
-        }
-        let ends = rows.read(
-            || (f64::INFINITY, f64::NEG_INFINITY),
-            |ends, block| {
-                let fold = |(low, high): (f64, f64), y: &f64| (low.min(*y), high.max(*y));
-                *ends = block.column(inputs).iter().fold(*ends, fold);
-                Ok(())
-            },
-        )?;
-        let low = ends.iter().fold(f64::INFINITY, |low, ends| low.min(ends.0));
-        let high = ends.iter().fold(f64::NEG_INFINITY, |high, ends| high.max(ends.1));
-        let target = Target::number(low, high, rows.rows());
-        grow(rows, target, |y| y, settings)
+        let forest = if self.numbers {
+            let ends = rows.read(
+                || (f64::INFINITY, f64::NEG_INFINITY),
+                |ends, block| {
+                    let fold = |(low, high): (f64, f64), y: &f64| (low.min(*y), high.max(*y));
+                    *ends = block.column(inputs).iter().fold(*ends, fold);
+                    Ok(())
+                },
+            )?;
+            let low = ends.iter().fold(f64::INFINITY, |low, ends| low.min(ends.0));
+            let high = ends.iter().fold(f64::NEG_INFINITY, |high, ends| high.max(ends.1));
+            let target = Target::number(low, high, rows.rows());
+            grow(rows, target, |y| y, settings)?
+        } else {
+            grow(
+                rows,
+                Target::Classes(numbers.len()),
+                |hash| class(hash) as f64,
+                settings,
+            )?
+        };
+        Ok(Grown {
+            start: Vec::new(),
+            trees: forest.trees,
+            importance: forest.importance,
+        })
     }
+}
+
+/// A model without its classes.
+struct Grown {
+    /// only of a boosted one
+    start: Vec<f64>,
+    trees: Vec<Tree>,
+    importance: Vec<f64>,
 }
 
 impl AggregateUdf for Fit {
@@ -259,7 +378,7 @@ impl AggregateUdf for Fit {
         let given: Vec<UnifiedFormat> = (0..self.given)
             .map(|at| input.column(2 + at).to_unified(count))
             .collect();
-        let mut settings: Vec<i64> = self.settings.iter().map(|(_, value, ..)| *value).collect();
+        let mut settings: Vec<Value> = self.kind.settings().iter().map(|(_, value, ..)| *value).collect();
         let mut taken = Vec::with_capacity(count);
         let mut numbers = vec![0.0; count];
         for (row, &of) in rows.iter().enumerate().take(count) {
@@ -268,7 +387,7 @@ impl AggregateUdf for Fit {
                 continue;
             };
             for (value, given) in settings.iter_mut().zip(&given) {
-                *value = given.data::<i64>()[given.sel.get(row)];
+                *value = value.read(given, row);
             }
             let state = state_mut::<FitState>(states[of])?;
             self.set(state, &settings)?;
@@ -330,7 +449,7 @@ impl AggregateUdf for Fit {
                 continue;
             };
             let rows = kept.rows();
-            let forest = self.grow(state, kept)?;
+            let model = self.grow(state, kept)?;
             let mut fields = result.struct_children_mut();
             if !self.numbers {
                 let Some((classes, others)) = fields.split_first_mut() else {
@@ -344,20 +463,27 @@ impl AggregateUdf for Fit {
                 }
                 fields = others;
             }
+            if self.kind == Kind::Boosted {
+                let Some((start, others)) = fields.split_first_mut() else {
+                    return Err(Error::new(ErrorKind::Internal, "a boosted model has a start"));
+                };
+                set_list(start, row, &model.start);
+                fields = others;
+            }
             let [trees, importance, n] = fields else {
                 return Err(Error::new(ErrorKind::Internal, "a model has three more fields"));
             };
-            let from = add_list(trees, row, forest.trees.len());
+            let from = add_list(trees, row, model.trees.len());
             let [input, threshold, above, value] = trees.list_child_mut().struct_children_mut() else {
                 return Err(Error::new(ErrorKind::Internal, "a tree has four fields"));
             };
-            for (at, tree) in forest.trees.iter().enumerate() {
+            for (at, tree) in model.trees.iter().enumerate() {
                 set_integers(input, from + at, &tree.input);
                 set_list(threshold, from + at, &tree.threshold);
                 set_integers(above, from + at, &tree.above);
                 set_list(value, from + at, &tree.value);
             }
-            set_list(importance, row, &forest.importance);
+            set_list(importance, row, &model.importance);
             n.data_mut::<i64>()[row] = rows as i64;
         }
         Ok(())
@@ -386,6 +512,8 @@ fn set_integers(lists: &mut Vector, row: usize, values: &[i32]) {
 struct Predict {
     name: &'static str,
     probabilities: bool,
+    /// whether the models are those of `gradient_boosting`
+    boosted: bool,
 }
 
 impl ScalarUdf for Predict {
@@ -485,12 +613,49 @@ impl Trees {
     }
 }
 
+impl Predict {
+    /// Writes the answers for the rows of a model, by `sums`, each `by` times the number or the probabilities of the classes.
+    /// The labels of those are from `first_class` on.
+    #[expect(clippy::too_many_arguments)]
+    fn write(
+        &self,
+        group: &[Taken],
+        sums: &[f64],
+        by: f64,
+        first_class: usize,
+        labels: Option<&(UnifiedFormat, LogicalType)>,
+        maps: &mut Vec<(usize, f64)>,
+        result: &mut Vector,
+    ) {
+        let width = sums.len() / group.len();
+        for (taken, sums) in group.iter().zip(sums.chunks_exact(width)) {
+            let Some((labels, ty)) = labels else {
+                result.data_mut::<f64>()[taken.row] = sums[0] / by;
+                continue;
+            };
+            if self.probabilities {
+                result.data_mut::<ListEntry>()[taken.row] = ListEntry::new(maps.len() as u64, width as u64);
+                let shares = sums.iter().enumerate();
+                maps.extend(shares.map(|(class, sum)| (first_class + class, sum / by)));
+                continue;
+            }
+            let best = (0..width).fold(0, |best, class| if sums[class] > sums[best] { class } else { best });
+            Label::read(labels, ty, first_class + best).write(result, taken.row);
+        }
+    }
+}
+
 impl ScalarUdfExecutor for Predict {
     fn execute(&self, arguments: &DataChunk, result: &mut Vector) -> Result<()> {
         let not_a_model = || {
             invalid(format!(
-                "{}: this is not a model of decision_tree or random_forest",
-                self.name
+                "{}: this is not a model of {}",
+                self.name,
+                if self.boosted {
+                    "gradient_boosting"
+                } else {
+                    "decision_tree or random_forest"
+                }
             ))
         };
         let count = arguments.len();
@@ -501,11 +666,15 @@ impl ScalarUdfExecutor for Predict {
             field.flatten(count);
             field
         };
-        let (classes, trees, importance) = match models.struct_children() {
-            [classes, trees, importance, _] => (Some(flat(classes)), flat(trees), flat(importance)),
-            [trees, importance, _] => (None, flat(trees), flat(importance)),
-            _ => return Err(Error::new(ErrorKind::Internal, "a model has three or four fields")),
+        let (classes, start, trees, importance) = match (self.boosted, models.struct_children()) {
+            (false, [classes, trees, importance, _]) => (Some(classes), None, trees, importance),
+            (false, [trees, importance, _]) => (None, None, trees, importance),
+            (true, [classes, start, trees, importance, _]) => (Some(classes), Some(start), trees, importance),
+            (true, [start, trees, importance, _]) => (None, Some(start), trees, importance),
+            _ => return Err(Error::new(ErrorKind::Internal, "a model has other fields")),
         };
+        let (classes, trees, importance) = (classes.map(flat), flat(trees), flat(importance));
+        let start = start.map(|start| Lists::new(start, count));
         let labels = classes.as_ref().map(|classes| {
             let child = classes.list_child();
             (child.to_unified(classes.list_size()), child.logical_type().clone())
@@ -515,15 +684,16 @@ impl ScalarUdfExecutor for Predict {
         let x = Lists::new(arguments.column(1), count);
         *result = Vector::new(result.logical_type().clone(), count.max(1));
 
-        // the rows of each model: those with the same list of trees and of classes
-        let mut places: HashMap<[(u64, u64); 2], usize> = HashMap::new();
+        // the rows of each model: those with the same lists of trees, of classes and of where to start
+        let mut places: HashMap<[(u64, u64); 3], usize> = HashMap::new();
         let mut taken = Vec::with_capacity(count);
         let mut entries = Vec::new();
         for row in 0..count {
             let valid = models.validity().is_valid(row)
                 && trees.validity().is_valid(row)
                 && importance.validity().is_valid(row)
-                && classes.as_ref().is_none_or(|classes| classes.validity().is_valid(row));
+                && classes.as_ref().is_none_or(|classes| classes.validity().is_valid(row))
+                && start.as_ref().is_none_or(|start| start.range(row).is_some());
             let Some(values) = x.range(row).filter(|_| valid) else {
                 result.set_null(row, true);
                 continue;
@@ -532,19 +702,22 @@ impl ScalarUdfExecutor for Predict {
                 let entry = lists.data::<ListEntry>()[row];
                 (entry.offset, entry.length)
             };
-            let place = [entry(&trees), classes.as_ref().map_or((0, 1), entry)];
+            let start_at = start.as_ref().and_then(|start| start.range(row));
+            let start_at = start_at.map_or((0, 0), |at| (at.start as u64, at.len() as u64));
+            let place = [entry(&trees), classes.as_ref().map_or((0, 1), entry), start_at];
             let of = *places.entry(place).or_insert_with(|| {
-                entries.push((place, entry(&importance).1));
+                entries.push((place, entry(&importance).1, row));
                 entries.len() - 1
             });
             taken.push(Taken { of, row, values });
         }
 
         let (mut values, mut sums) = (Vec::new(), Vec::new());
+        let (mut scores, mut likely) = (Vec::new(), Vec::new());
         let mut maps: Vec<(usize, f64)> = Vec::new();
         for group in by_state(&mut taken) {
             let inputs = x.columns(self.name, group, &mut values)?;
-            let ([(from, trees), (first_class, width)], have) = entries[group[0].of];
+            let ([(from, trees), (first_class, width), _], have, of_row) = entries[group[0].of];
             if have != inputs as u64 {
                 return Err(invalid(format!(
                     "{}: the model has {have} inputs, got {inputs}",
@@ -555,8 +728,48 @@ impl ScalarUdfExecutor for Predict {
             let valid = |(labels, _): &(UnifiedFormat, LogicalType)| {
                 (0..width).all(|class| labels.is_valid(first_class as usize + class))
             };
-            if width == 0 || trees == 0 || !labels.as_ref().is_none_or(valid) {
+            if width == 0 || (trees == 0 && !self.boosted) || !labels.as_ref().is_none_or(valid) {
                 return Err(not_a_model());
+            }
+            if let Some(start) = &start {
+                let start: Vec<f64> = start
+                    .range(of_row)
+                    .unwrap_or_default()
+                    .map(|at| start.value(at))
+                    .collect();
+                if start.len() != outputs(labels.as_ref().map(|_| width)) || trees % start.len() as u64 != 0 {
+                    return Err(not_a_model());
+                }
+                // the scores, all rows of one after another
+                sums.clear();
+                sums.extend(start.iter().flat_map(|start| std::iter::repeat_n(*start, group.len())));
+                for (tree, output) in (from..from + trees).zip((0..start.len()).cycle()) {
+                    let sums = &mut sums[output * group.len()..][..group.len()];
+                    all.add(tree as usize, &values, group.len(), 1, sums)
+                        .ok_or_else(not_a_model)?;
+                }
+                if labels.is_some() {
+                    likely.clear();
+                    likely.resize(group.len() * width, 1.0);
+                    if width > 1 {
+                        for (row, likely) in likely.chunks_exact_mut(width).enumerate() {
+                            scores.clear();
+                            scores.extend((0..start.len()).map(|output| sums[output * group.len() + row]));
+                            probabilities(&scores, likely);
+                        }
+                    }
+                    std::mem::swap(&mut sums, &mut likely);
+                }
+                self.write(
+                    group,
+                    &sums,
+                    1.0,
+                    first_class as usize,
+                    labels.as_ref(),
+                    &mut maps,
+                    result,
+                );
+                continue;
             }
             sums.clear();
             sums.resize(group.len() * width, 0.0);
@@ -564,20 +777,15 @@ impl ScalarUdfExecutor for Predict {
                 all.add(tree as usize, &values, group.len(), width, &mut sums)
                     .ok_or_else(not_a_model)?;
             }
-            for (taken, sums) in group.iter().zip(sums.chunks_exact(width)) {
-                let Some((labels, ty)) = &labels else {
-                    result.data_mut::<f64>()[taken.row] = sums[0] / trees as f64;
-                    continue;
-                };
-                if self.probabilities {
-                    result.data_mut::<ListEntry>()[taken.row] = ListEntry::new(maps.len() as u64, width as u64);
-                    let shares = sums.iter().enumerate();
-                    maps.extend(shares.map(|(class, sum)| (first_class as usize + class, sum / trees as f64)));
-                    continue;
-                }
-                let best = (0..width).fold(0, |best, class| if sums[class] > sums[best] { class } else { best });
-                Label::read(labels, ty, first_class as usize + best).write(result, taken.row);
-            }
+            self.write(
+                group,
+                &sums,
+                trees as f64,
+                first_class as usize,
+                labels.as_ref(),
+                &mut maps,
+                result,
+            );
         }
         if let (true, Some((labels, ty))) = (self.probabilities, &labels) {
             write_maps(result, labels, ty, &maps)?;

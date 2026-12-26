@@ -2,7 +2,7 @@
 
 Status, 2026-12-25: agreed. Each step of §8 is a pull request of its own. This covers the first functions: metrics, data preparation, linear
 and ridge regression with prediction, naive Bayes, principal components, logistic
-regression, k-means, decision trees, and random forests. §10 says what comes after.
+regression, k-means, decision trees, random forests, and gradient boosting. §10 says what comes after.
 
 ## 1. Goal
 
@@ -279,6 +279,38 @@ leaves. A decision tree is a forest of one tree, so each `_predict` takes the mo
   fit in memory.
 - **A model per group** grows with one group after another on each thread.
 
+### 3.9 Gradient boosting
+
+| Function | Kind | Result |
+|---|---|---|
+| `gradient_boosting(label, x [, rounds, learning_rate, max_depth, min_rows])` | aggregate | model of classes |
+| `gradient_boosting_regression(y, x [, rounds, learning_rate, max_depth, min_rows])` | aggregate | model of a number |
+| `gradient_boosting_predict(model, x)` | scalar | the class or the number |
+| `gradient_boosting_proba(model, x)` | scalar | `MAP` from class to probability |
+
+If not given, `rounds` is 100, `learning_rate` 0.1, `max_depth` 3 and `min_rows` 1, as in scikit-learn. The model is that of §3.8 with one more field,
+`start DOUBLE[]`, before `trees`.
+
+- **How it learns:** a model starts with the mean, or with how frequent each class is (`start`). Each round grows a tree on what is left: a row's
+  number less the prediction so far, or for a class 1 or 0 less its probability. The predictions then move by `learning_rate` times the tree's.
+  `value` has this product already, so a score is `start` plus the values of the leaves.
+- **Classes:** two classes have one score, the logarithm of the odds of the second. More have one each, a tree for each in every round, and
+  the probabilities are their softmax. A leaf's value is one step of Newton's method, for `k` classes times `(k - 1) / k` as in
+  scikit-learn's `GradientBoostingClassifier`. Its `HistGradientBoostingClassifier` leaves that out, so the same `learning_rate` learns faster
+  there.
+- **The same results as scikit-learn**, except for ties and inputs with more than 256 different values (§3.8). A fit ends early
+  when no tree of a round has a split, as no later one would.
+- **The same model on every run:** the splits use whole numbers as in §3.8, the leaves come from an `ExactSum`, and what is left of a row
+  depends only on the row and the trees. `exp` is computed by the crate itself, so it is the same on every CPU.
+- **Rows in memory:** if the rows and the counts of their bins take no more than a quarter of `memory_limit`, and trees are at most 10 deep,
+  the rows are in memory while the trees grow, sorted by node. A node then reads only its own rows, and of the two sides of a split only the
+  smaller one is counted: the other is the node less that, which is exact, as these are whole numbers. This memory counts against
+  `memory_limit`.
+- **Rows in files:** otherwise the rows are kept rows (§4.6), which each level of a tree reads all of, and which are written again after each
+  round with what is left of them. For a moment there are two copies. Both ways give the same model to the last bit, which a test compares.
+- **Left out:** growing each tree on a part of the rows or the inputs, and stopping when rows held back get no better. More rounds or a
+  smaller `learning_rate` can be compared with `ml_split` and a metric.
+
 ## 4. How the fit works
 
 ### 4.1 One pass
@@ -412,6 +444,7 @@ src/bayes.rs       naive_bayes, naive_bayes_predict, naive_bayes_proba
 src/logistic.rs    logistic_regression, logistic_predict, logistic_proba
 src/kmeans.rs      kmeans, kmeans_predict
 src/forest.rs      decision_tree, random_forest and the functions that use their models
+src/boosting.rs    the rounds of gradient_boosting
 src/tree.rs        growing trees
 src/bins.rs        the bins of an input
 src/label.rs       labels of classes
@@ -449,9 +482,10 @@ Each is a pull request that is useful alone.
 | 6 | `feat(sql): logistic regression` | §3.6 and §4.6, checked against scikit-learn; rows that don't fit in memory |
 | 7 | `feat(sql): k-means` | §3.7, checked against scikit-learn |
 | 8 | `feat(sql): decision trees and random forests` | §3.8, checked against scikit-learn |
+| 9 | `feat(sql): gradient boosting` | §3.9, checked against scikit-learn |
 
 2 needs 1, for its threads and memory. 3 needs the crate of 2, and 4 the sums of `fit_scaler` in 3. 5 needs the sums of 2. 7 and 8 need the kept rows of 6, and 8 the
-samples of 7.
+samples of 7. 9 needs the trees of 8.
 
 ## 9. Decisions needed
 
@@ -471,6 +505,5 @@ samples of 7.
 
 1. **From the same sums:** linear discriminant analysis, with the eigenvectors of `pca`.
 2. **More than two classes** in one logistic regression.
-3. **Gradient boosting**, on the trees of §3.8.
-4. **Models from elsewhere:** ONNX, XGBoost and LightGBM files, with a general `predict`. The name is kept free for it.
-5. **A vector index** (HNSW) for nearest neighbours.
+3. **Models from elsewhere:** ONNX, XGBoost and LightGBM files, with a general `predict`. The name is kept free for it.
+4. **A vector index** (HNSW) for nearest neighbours.
