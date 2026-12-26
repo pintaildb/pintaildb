@@ -289,7 +289,7 @@
 - Large joins that write to disk under a `memory_limit` take less memory on Linux: what building the join's tables freed goes back
   to the system before the join goes on. A join of 60 million rows by numbers at 3 GB peaks at 3.2 GB instead of 4.4, one that
   carries texts at 4.3 instead of 4.7 GB. Joins with texts can still go well past the limit
-  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+  ([#180](https://github.com/pintaildb/pintaildb/pull/180)).
 - The first query after a table in a file is filled no longer reads the LIST, ARRAY, MAP and STRUCT columns it doesn't use: beside
   a list of three numbers `sum` of a BIGINT column of 20 million rows takes 0.23 s instead of 1.2 s, as without the list
   ([#162](https://github.com/pintaildb/pintaildb/pull/162)).
