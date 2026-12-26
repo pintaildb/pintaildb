@@ -1,0 +1,170 @@
+//! `list` and `string_agg` with GROUP BY give on many threads, and when their groups go to files, what they give on one:
+//! the values of a group in the order of the input.
+
+use pintaildb::{Connection, Database};
+
+fn rows(connection: &mut Connection, sql: &str) -> Vec<String> {
+    let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let text = |column, row| result.value(column, row).try_to_string().unwrap_or("NULL".into());
+    let mut rows: Vec<String> = (0..result.row_count())
+        .map(|row| {
+            let values: Vec<String> = (0..result.column_count()).map(|column| text(column, row)).collect();
+            values.join("|")
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// `n` and `s` have NULLs, `w` is too long to be inlined; `skewed` is one group for nine rows in ten.
+const TABLE: &str = "SELECT i, CASE WHEN i % 5 > 0 THEN (hash(i) % 90001)::INTEGER END AS n, (i % 2 = 0) AS b, \
+     CASE WHEN i % 7 > 0 THEN (hash(i) % 1000)::VARCHAR END AS s, 'a text that is not inlined ' || (hash(i) % 500) AS w, \
+     (hash(i) % 100000)::DECIMAL(9, 2) AS m, (hash(i + 7) % 2)::INTEGER AS two, \
+     CASE WHEN i % 11 > 0 THEN (hash(i + 9) % 30)::INTEGER END AS few, 'group ' || (hash(i + 3) % 5000) AS many, \
+     CASE WHEN hash(i + 5) % 10 = 0 THEN hash(i + 6) % 100 ELSE 0 END AS skewed, i // 100 AS sorted FROM range(300000) r(i)";
+
+fn table(connection: &mut Connection) {
+    connection.query("SET threads = 1").unwrap();
+    connection.query(&format!("CREATE TABLE t AS {TABLE}")).unwrap();
+}
+
+fn check(connection: &mut Connection, sql: &str) {
+    connection.query("SET threads = 1").unwrap();
+    let one = rows(connection, sql);
+    for threads in [2, 8] {
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        for _ in 0..2 {
+            assert!(rows(connection, sql) == one, "{threads} threads: {sql}");
+        }
+    }
+}
+
+/// Each list as its hash, so that a test does not print and compare millions of values.
+const ALL: &str = "hash(list(i)), hash(list(n)), hash(list(b)), hash(list(s)), hash(list(w)), hash(list(m)), \
+     hash(array_agg({'a': i, 'b': s})), hash(list([i, n])), hash(list(i) FILTER (i % 3 = 1)), list(i) FILTER (i < 0), \
+     hash(list(i ORDER BY m)), hash(list(s ORDER BY n DESC NULLS LAST)), \
+     hash(string_agg(s, ',')), hash(string_agg(w)), hash(string_agg(s, '')), hash(string_agg(w, '; ' ORDER BY n)), \
+     string_agg(s, ',') FILTER (i < 0), count(*), sum(i), avg(n), median(n), first(i), any_value(n), arg_max(i, m)";
+
+#[test]
+fn threads_give_what_one_gives() {
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    table(&mut c);
+    for group in ["two", "few", "many", "skewed", "sorted", "few, two", "i % 3 + 0.5"] {
+        for list in [
+            ALL,
+            "hash(list(i))",
+            "hash(string_agg(s, ','))",
+            "hash(list(i ORDER BY two))",
+        ] {
+            check(&mut c, &format!("SELECT {group}, {list} FROM t GROUP BY {group}"));
+        }
+    }
+    // a DISTINCT aggregate, and more than one set of groups, stay on one thread
+    check(
+        &mut c,
+        "SELECT few, hash(list(i)), count(DISTINCT n) FROM t GROUP BY few",
+    );
+    check(
+        &mut c,
+        "SELECT few, hash(list(DISTINCT n ORDER BY n)) FROM t GROUP BY few",
+    );
+    check(&mut c, "SELECT few, two, hash(list(i)) FROM t GROUP BY CUBE (few, two)");
+}
+
+/// The lists themselves, not only what threads agree on.
+#[test]
+fn lists_are_in_the_order_of_the_input() {
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    table(&mut c);
+    c.query("SET threads = 8").unwrap();
+    for group in ["two", "many", "skewed"] {
+        // rows come in the order of `i`, so a list of it is sorted, and has each row of its group
+        let sql = format!(
+            "SELECT count(*) FILTER (l IS DISTINCT FROM list_sort(l)), sum(len(l)), sum(list_sum(l)) \
+             FROM (SELECT list(i) AS l FROM t GROUP BY {group})"
+        );
+        assert_eq!(rows(&mut c, &sql), ["0|300000|44999850000"], "{group}");
+        let sql = format!(
+            "SELECT count(*) FROM (SELECT string_agg(i::VARCHAR, ',') AS s, list(i) AS l FROM t GROUP BY {group}) \
+             WHERE s IS DISTINCT FROM list_aggregate(l, 'string_agg', ',')"
+        );
+        assert_eq!(rows(&mut c, &sql), ["0"], "{group}");
+    }
+}
+
+#[test]
+fn inputs_of_many_kinds() {
+    let path = std::env::temp_dir().join(format!("list_groups_{}.parquet", std::process::id()));
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    table(&mut c);
+    c.query("CREATE TABLE part AS SELECT i FROM t WHERE i % 7 < 3").unwrap();
+    let file = path.display();
+    c.query(&format!("COPY t TO '{file}' (FORMAT parquet, ROW_GROUP_SIZE 20000)"))
+        .unwrap();
+    for source in [
+        "(SELECT * FROM t WHERE i < 0)",
+        "(SELECT * FROM t WHERE i % 499 = 5)",
+        "(SELECT * FROM t WHERE i > 290000)",
+        "(SELECT * FROM t WHERE i > 200000 UNION ALL SELECT * FROM t WHERE i < 200000)",
+        "t JOIN part USING (i)",
+        "(SELECT * FROM t LIMIT 200000)",
+        &format!("'{file}'"),
+    ] {
+        for group in ["few", "many"] {
+            let list = "hash(list(i)), hash(list(w)), hash(string_agg(s, ',')), sum(i)";
+            check(
+                &mut c,
+                &format!("SELECT {group}, {list} FROM {source} GROUP BY {group}"),
+            );
+        }
+    }
+    // the rows of the first group are lists already
+    check(
+        &mut c,
+        "SELECT few, hash(list(l)) FROM (SELECT sorted, any_value(few) AS few, list(i) AS l FROM t GROUP BY sorted \
+         ORDER BY sorted LIMIT 1000000) GROUP BY few",
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+/// The values of the groups take more than the limit: they go to files, and go on from there.
+#[test]
+fn groups_in_files() {
+    let directory = std::env::temp_dir().join(format!("list_groups_{}.tmp", std::process::id()));
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    c.query(&format!("SET temp_directory = '{}'", directory.display()))
+        .unwrap();
+    c.query("CREATE TABLE t AS SELECT i, (hash(i) % 1000003)::VARCHAR AS s FROM range(3000000) r(i)")
+        .unwrap();
+    let sums = |groups: &str, list: &str| {
+        format!(
+            "SELECT count(*), bit_xor(hash(g, a, b)) \
+             FROM (SELECT {groups} AS g, {list} FROM t GROUP BY g)"
+        )
+    };
+    let all = [
+        // of hundreds of rows each, few of a chunk
+        sums("hash(i + 1) % 5000", "list(i) AS a, string_agg(s, ',') AS b"),
+        // of about ten rows each
+        sums("(hash(i + 1) % 300000)::VARCHAR", "list(s) AS a, sum(i) AS b"),
+        // the rows that ORDER BY holds back
+        sums("hash(i + 1) % 5000", "list(i ORDER BY s) AS a, count(*) AS b"),
+    ];
+    for sql in all {
+        c.query("RESET memory_limit").unwrap();
+        c.query("SET threads = 1").unwrap();
+        let one = rows(&mut c, &sql);
+        for threads in [1, 2, 8] {
+            c.query(&format!("SET threads = {threads}")).unwrap();
+            for limit in ["200MB", "100MB"] {
+                c.query(&format!("SET memory_limit = '{limit}'")).unwrap();
+                assert_eq!(rows(&mut c, &sql), one, "{threads} threads, {limit}: {sql}");
+            }
+            c.query("RESET memory_limit").unwrap();
+            assert_eq!(rows(&mut c, &sql), one, "{threads} threads: {sql}");
+        }
+    }
+    drop(c);
+    let _ = std::fs::remove_dir_all(directory);
+}
