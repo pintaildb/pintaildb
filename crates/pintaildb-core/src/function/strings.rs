@@ -152,15 +152,16 @@ fn replace(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 fn reverse(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let input = text(&row[0]);
-        // ASCII goes character by character: a carriage return and line feed would be one grapheme cluster.
-        Ok(Value::varchar(if input.is_ascii() {
-            input.chars().rev().collect::<String>()
+    executor::unary_str_to_str(args.column(0), result, args.len(), |input, out| {
+        // ASCII goes byte by byte: a carriage return and line feed would be one grapheme cluster.
+        if input.is_ascii() {
+            out.extend(input.iter().rev());
         } else {
-            input.graphemes(true).rev().collect::<String>()
-        }))
-    })
+            let input = String::from_utf8_lossy(input);
+            out.extend(input.graphemes(true).rev().flat_map(str::bytes));
+        }
+    });
+    Ok(())
 }
 
 /// Whether `c` is a space (Unicode's category Zs), which tabs and line breaks are not.
@@ -168,13 +169,11 @@ fn is_space(c: char) -> bool {
     c.is_whitespace() && !matches!(c, '\t'..='\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
-fn trim_with(row: &[Value], left: bool, right: bool) -> Value {
+/// `input` without the characters in `row[1]` at its ends.
+fn trim_characters(row: &[Value], left: bool, right: bool) -> Value {
     let input = text(&row[0]);
-    let characters: Option<Vec<char>> = row.get(1).map(|v| text(v).chars().collect());
-    let in_set = |c: char| match &characters {
-        Some(set) => set.contains(&c),
-        None => is_space(c),
-    };
+    let characters: Vec<char> = text(&row[1]).chars().collect();
+    let in_set = |c: char| characters.contains(&c);
     let mut out = input.as_str();
     if left {
         out = out.trim_start_matches(in_set);
@@ -185,16 +184,44 @@ fn trim_with(row: &[Value], left: bool, right: bool) -> Value {
     Value::varchar(out)
 }
 
+fn trim_with(args: &DataChunk, result: &mut Vector, left: bool, right: bool) -> Result<()> {
+    if args.columns().len() > 1 {
+        return strict_rows(args, result, |row| Ok(trim_characters(row, left, right)));
+    }
+    executor::unary_str_to_str(args.column(0), result, args.len(), |mut input, out| {
+        if input.is_ascii() {
+            while let (true, [b' ', rest @ ..]) = (left, input) {
+                input = rest;
+            }
+            while let (true, [rest @ .., b' ']) = (right, input) {
+                input = rest;
+            }
+            out.extend_from_slice(input);
+        } else {
+            let input = String::from_utf8_lossy(input);
+            let mut trimmed = &*input;
+            if left {
+                trimmed = trimmed.trim_start_matches(is_space);
+            }
+            if right {
+                trimmed = trimmed.trim_end_matches(is_space);
+            }
+            out.extend_from_slice(trimmed.as_bytes());
+        }
+    });
+    Ok(())
+}
+
 fn trim(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| Ok(trim_with(row, true, true)))
+    trim_with(args, result, true, true)
 }
 
 fn ltrim(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| Ok(trim_with(row, true, false)))
+    trim_with(args, result, true, false)
 }
 
 fn rtrim(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| Ok(trim_with(row, false, true)))
+    trim_with(args, result, false, true)
 }
 
 /// `LeftScalarFunction` over grapheme clusters.
@@ -443,47 +470,71 @@ fn translate(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
-fn hex_pair(byte: u8, digits: &[u8; 16]) -> [u8; 2] {
-    [digits[usize::from(byte >> 4)], digits[usize::from(byte & 15)]]
+/// The two hexadecimal digits of `byte`, with those from ten on counted from `ten`. Worked out rather than looked up,
+/// so that a loop over bytes becomes one over vectors of them.
+#[inline(always)]
+fn hex_pair(byte: u8, ten: u8) -> [u8; 2] {
+    let digit = |half: u8| half + if half < 10 { b'0' } else { ten - 10 };
+    [digit(byte >> 4), digit(byte & 15)]
 }
 
-/// The digits of a digest of `N` bytes, in lower case; `M` is twice `N`.
+/// The digits of a digest of `N` bytes, in lower case; `M` is twice `N`. Those of MD5 and SHA-1 are too short for vectors
+/// of bytes to pay off: looking their digits up is faster.
 pub(super) fn hex_digest<const N: usize, const M: usize>(digest: [u8; N]) -> [u8; M] {
     const { assert!(M == 2 * N) };
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut text = [0; M];
-    for (pair, byte) in text.chunks_exact_mut(2).zip(digest) {
-        pair.copy_from_slice(&hex_pair(byte, b"0123456789abcdef"));
+    for i in 0..N {
+        let byte = digest[i];
+        [text[2 * i], text[2 * i + 1]] = if N < 32 {
+            [DIGITS[usize::from(byte >> 4)], DIGITS[usize::from(byte & 15)]]
+        } else {
+            hex_pair(byte, b'a')
+        };
     }
     text
 }
 
 fn hex(args: &DataChunk, result: &mut Vector) -> Result<()> {
     executor::unary_str_to_str(args.column(0), result, args.len(), |input, out| {
-        out.extend(input.iter().flat_map(|&byte| hex_pair(byte, b"0123456789ABCDEF")));
+        out.resize(2 * input.len(), 0);
+        for (pair, &byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(input) {
+            *pair = hex_pair(byte, b'A');
+        }
     });
     Ok(())
+}
+
+/// The digits of `value` in upper case at the start of `text`, without leading zeros; gives their number.
+fn hex_digits<const N: usize>(value: u128, text: &mut [u8; N]) -> usize {
+    let digits = (128 - value.leading_zeros()).div_ceil(4).max(1) as usize;
+    for (i, digit) in text[..digits].iter_mut().enumerate() {
+        *digit = b"0123456789ABCDEF"[(value >> (4 * (digits - 1 - i))) as usize & 15];
+    }
+    digits
 }
 
 /// `HexIntegralOperator` (BIGINT, UBIGINT) and `HexHugeIntOperator` (HUGEINT): a negative value
 /// prints as two's complement of the width of its type.
 fn hex_integer(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let text = match row[0].data() {
-            ValueData::Int128(v) => format!("{:X}", *v as u128),
-            ValueData::UInt64(v) => format!("{v:X}"),
-            _ => format!("{:X}", row[0].as_i128().expect("an integer") as i64 as u64),
-        };
-        Ok(Value::varchar(text))
-    })
+    let input = args.column(0);
+    match input.logical_type().id() {
+        LogicalTypeId::HugeInt => executor::unary_to_short_str(input, result, args.len(), |v: i128, text| {
+            hex_digits::<32>(v as u128, text)
+        }),
+        LogicalTypeId::UBigInt => executor::unary_to_short_str(input, result, args.len(), |v: u64, text| {
+            hex_digits::<16>(v.into(), text)
+        }),
+        _ => executor::unary_to_short_str(input, result, args.len(), |v: i64, text| {
+            hex_digits::<16>((v as u64).into(), text)
+        }),
+    }
+    Ok(())
 }
 
 fn hex_uhugeint(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let ValueData::UInt128(value) = row[0].data() else {
-            unreachable!("a UHUGEINT")
-        };
-        Ok(Value::varchar(format!("{value:X}")))
-    })
+    executor::unary_to_short_str(args.column(0), result, args.len(), hex_digits::<32>);
+    Ok(())
 }
 
 fn bin_uhugeint(args: &DataChunk, result: &mut Vector) -> Result<()> {
@@ -555,22 +606,24 @@ fn bin_integer(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 fn unhex(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let input = text(&row[0]);
-        let digits: Vec<char> = input.chars().collect();
-        let digit = |c: char| {
-            c.to_digit(16)
-                .ok_or_else(|| invalid_input(format!("Invalid input for hex digit: {c}")))
-        };
-        let first = digits.len() % 2;
-        let mut bytes = Vec::with_capacity(digits.len() / 2 + 1);
+    // The value of the digit at the start of `rest`.
+    let digit = |rest: &[u8]| {
+        (rest[0] as char).to_digit(16).map(|digit| digit as u8).ok_or_else(|| {
+            let c = String::from_utf8_lossy(rest).chars().next().expect("a character");
+            invalid_input(format!("Invalid input for hex digit: {c}"))
+        })
+    };
+    executor::unary_str_to_str_fallible(args.column(0), result, args.len(), |input, out| {
+        // An odd number of characters: the first digit is a byte of its own. In a text that isn't ASCII, where the
+        // number of bytes may differ in this, the character that isn't a digit is found either way.
+        let first = input.len() % 2;
         if first == 1 {
-            bytes.push(digit(digits[0])? as u8);
+            out.push(digit(input)?);
         }
-        for pair in digits[first..].chunks(2) {
-            bytes.push((digit(pair[0])? * 16 + digit(pair[1])?) as u8);
+        for at in (first..input.len()).step_by(2) {
+            out.push(digit(&input[at..])? << 4 | digit(&input[at + 1..])?);
         }
-        Ok(Value::blob(bytes))
+        Ok(())
     })
 }
 
@@ -862,7 +915,10 @@ fn md5(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 fn encode(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| Ok(Value::blob(bytes_of(&row[0]).to_vec())))
+    executor::unary_str_to_str(args.column(0), result, args.len(), |input, out| {
+        out.extend_from_slice(input)
+    });
+    Ok(())
 }
 
 const DECODE_ERROR: &str = "Failure in decode: could not convert blob to UTF8 string, the blob contained invalid UTF8 \
@@ -871,10 +927,10 @@ const DECODE_ERROR: &str = "Failure in decode: could not convert blob to UTF8 st
      characters when encountered.";
 
 fn decode(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let text =
-            std::str::from_utf8(bytes_of(&row[0])).map_err(|_| Error::new(ErrorKind::Conversion, DECODE_ERROR))?;
-        Ok(Value::varchar(text))
+    executor::unary_str_to_str_fallible(args.column(0), result, args.len(), |input, out| {
+        std::str::from_utf8(input).map_err(|_| Error::new(ErrorKind::Conversion, DECODE_ERROR))?;
+        out.extend_from_slice(input);
+        Ok(())
     })
 }
 
@@ -920,55 +976,63 @@ fn to_base64(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 fn from_base64(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| Ok(Value::blob(decode_base64(&text(&row[0]))?)))
+    executor::unary_str_to_str_fallible(args.column(0), result, args.len(), append_base64_decoded)
 }
 
 /// `Blob::FromBase64`.
 pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>> {
-    if !input.len().is_multiple_of(4) {
-        return Err(Error::new(
-            ErrorKind::Conversion,
-            format!("Could not decode string \"{input}\" as base64: length must be a multiple of 4"),
-        ));
-    }
     let mut out = Vec::with_capacity(input.len() / 4 * 3);
-    let final_group = input.len().saturating_sub(4);
-    for (index, group) in input.as_bytes().chunks(4).enumerate() {
-        let base = index * 4;
-        let last = base == final_group;
-        if last && group[2] == b'=' && group[3] != b'=' {
-            return Err(Error::new(
-                ErrorKind::Conversion,
-                format!(
-                    "Could not decode string \"{input}\" as base64: data after the padding at position {}",
-                    base + 3
-                ),
-            ));
-        }
-        let mut bits = 0u32;
-        let mut padding = 0;
-        for (at, c) in group.iter().enumerate() {
-            bits <<= 6;
-            if last && at >= 2 && *c == b'=' {
-                padding += 1;
-            } else {
-                let Some(digit) = BASE64.iter().position(|b| b == c) else {
-                    return Err(Error::new(
-                        ErrorKind::Conversion,
-                        format!(
-                            "Could not decode string \"{input}\" as base64: invalid byte value '{c}' at \
-                             position {}",
-                            base + at
-                        ),
-                    ));
-                };
-                bits |= digit as u32;
-            }
-        }
-        let bytes = bits.to_be_bytes();
-        out.extend_from_slice(&bytes[1..4 - padding]);
-    }
+    append_base64_decoded(input.as_bytes(), &mut out)?;
     Ok(out)
+}
+
+/// What each byte stands for in Base64, `NO_DIGIT` for those that aren't digits.
+const BASE64_VALUES: [u8; 256] = {
+    let mut values = [NO_DIGIT; 256];
+    let mut i = 0;
+    while i < BASE64.len() {
+        values[BASE64[i] as usize] = i as u8;
+        i += 1;
+    }
+    values
+};
+const NO_DIGIT: u8 = 0xff;
+
+/// Appends the bytes that the Base64 text `input` stands for to `out`.
+fn append_base64_decoded(input: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let refused = |reason: String| {
+        let input = String::from_utf8_lossy(input);
+        Error::new(
+            ErrorKind::Conversion,
+            format!("Could not decode string \"{input}\" as base64: {reason}"),
+        )
+    };
+    let (groups, rest) = input.as_chunks::<4>();
+    if !rest.is_empty() {
+        return Err(refused("length must be a multiple of 4".into()));
+    }
+    for (index, group) in groups.iter().enumerate() {
+        let base = index * 4;
+        let last = index + 1 == groups.len();
+        let mut values = group.map(|c| BASE64_VALUES[c as usize]);
+        let mut padding = 0;
+        if last && group[3] == b'=' {
+            padding = if group[2] == b'=' { 2 } else { 1 };
+            values[4 - padding..].fill(0);
+        } else if last && group[2] == b'=' {
+            return Err(refused(format!("data after the padding at position {}", base + 3)));
+        }
+        if let Some(at) = values.iter().position(|&value| value == NO_DIGIT) {
+            return Err(refused(format!(
+                "invalid byte value '{}' at position {}",
+                group[at],
+                base + at
+            )));
+        }
+        let bits = values.iter().fold(0u32, |bits, &value| bits << 6 | u32::from(value));
+        out.extend_from_slice(&bits.to_be_bytes()[1..4 - padding]);
+    }
+    Ok(())
 }
 
 fn set_of(name: &str, overloads: Vec<(Vec<LogicalType>, LogicalType, ScalarCallback)>) -> ScalarFunctionSet {

@@ -22,6 +22,74 @@ struct ProductSum {
     left_out: ExactSum,
 }
 
+impl ProductSum {
+    /// Adds `a[i] * b[i]` of a [`BLOCK`] of rows at most.
+    fn add(&mut self, a: &[f64], b: &[f64], buffers: &mut Buffers) {
+        let (rounded, left_out) = (&mut buffers.products[..a.len()], &mut buffers.left_out[..a.len()]);
+        multiply(a, b, rounded, left_out);
+        add_to(&mut self.rounded, rounded);
+        add_to(&mut self.left_out, left_out);
+    }
+
+    fn combine(&mut self, other: &Self) {
+        self.rounded.combine(&other.rounded);
+        self.left_out.combine(&other.left_out);
+    }
+
+    /// With this as the sum of the products of two columns of `rows` rows whose sums are `a` and `b`, `rows * product - a *
+    /// b`, rounded once. And, `whole`, `rows * product`.
+    fn centred(&self, rows: u64, a: &Parts, b: &Parts, whole: bool) -> Result<(Scaled, Scaled)> {
+        let rounded = Parts::of_sum(&self.rounded).ok_or_else(too_large)?;
+        let left_out = Parts::of_sum(&self.left_out).ok_or_else(too_large)?;
+        let add = |wide: &mut Wide| {
+            wide.add_sum(&rounded, rows as i64);
+            wide.add_sum(&left_out, rows as i64);
+        };
+        let mut wide = Wide::new();
+        add(&mut wide);
+        wide.add_product(a, b, -1);
+        let centred = wide.value();
+        let mut wide = Wide::new();
+        if whole {
+            add(&mut wide);
+        }
+        Ok((centred, wide.value()))
+    }
+}
+
+/// The sums of a column alone: of its values and of their squares.
+#[derive(Clone, Copy, Default)]
+pub struct Column {
+    sum: ExactSum,
+    squares: ProductSum,
+}
+
+impl Column {
+    /// Adds finite values.
+    pub fn add(&mut self, values: &[f64], buffers: &mut Buffers) {
+        for values in values.chunks(BLOCK) {
+            add_to(&mut self.sum, values);
+            self.squares.add(values, values, buffers);
+        }
+    }
+
+    pub fn combine(&mut self, other: &Self) {
+        self.sum.combine(&other.sum);
+        self.squares.combine(&other.squares);
+    }
+
+    /// The average of its values, of which there are `rows`, more than 0.
+    pub fn mean(&self, rows: u64) -> f64 {
+        self.sum.value() / rows as f64
+    }
+
+    /// The variance of its `rows` values (as they are, not as a sample) times `rows^2`, rounded once.
+    pub fn variance_by_rows(&self, rows: u64) -> Result<Scaled> {
+        let sum = Parts::of_sum(&self.sum).ok_or_else(too_large)?;
+        Ok(self.squares.centred(rows, &sum, &sum, false)?.0)
+    }
+}
+
 /// The sums of a group.
 #[derive(Default)]
 pub struct Moments {
@@ -57,7 +125,12 @@ impl Moments {
         self.rows
     }
 
-    /// How many inputs its rows have; `None` before the first.
+    /// How many columns its rows have, y among them where there is one; 0 before the first.
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+
+    /// How many inputs its rows have beside y; `None` before the first.
     pub fn inputs(&self) -> Option<usize> {
         self.columns.checked_sub(1)
     }
@@ -101,10 +174,7 @@ impl Moments {
             let mut products = self.products.iter_mut();
             for j in 0..columns {
                 for (i, sum) in products.by_ref().take(j + 1).enumerate() {
-                    let (rounded, left_out) = (&mut buffers.products[..count], &mut buffers.left_out[..count]);
-                    multiply(column(i), column(j), rounded, left_out);
-                    add_to(&mut sum.rounded, rounded);
-                    add_to(&mut sum.left_out, left_out);
+                    sum.add(column(i), column(j), buffers);
                 }
             }
         }
@@ -121,8 +191,7 @@ impl Moments {
             sum.combine(other);
         }
         for (sum, other) in self.products.iter_mut().zip(&other.products) {
-            sum.rounded.combine(&other.rounded);
-            sum.left_out.combine(&other.left_out);
+            sum.combine(other);
         }
         Ok(())
     }
@@ -143,27 +212,12 @@ impl Moments {
     /// Of columns `i <= j`, `rows * sum(zi * zj) - sum(zi) * sum(zj)`, rounded once: their covariance times `rows^2`. And
     /// `rows * sum(zi * zj)`.
     pub fn centred(&self, sums: &[Parts], i: usize, j: usize) -> Result<(Scaled, Scaled)> {
-        let product = &self.products[place(i, j)];
-        let rounded = Parts::of_sum(&product.rounded).ok_or_else(too_large)?;
-        let left_out = Parts::of_sum(&product.left_out).ok_or_else(too_large)?;
-        let rows = self.rows as i64;
-        let whole = |wide: &mut Wide| {
-            wide.add_sum(&rounded, rows);
-            wide.add_sum(&left_out, rows);
-        };
-        let mut wide = Wide::new();
-        whole(&mut wide);
-        wide.add_product(&sums[i], &sums[j], -1);
-        let centred = wide.value();
-        let mut wide = Wide::new();
-        if i == j {
-            whole(&mut wide);
-        }
-        Ok((centred, wide.value()))
+        self.products[place(i, j)].centred(self.rows, &sums[i], &sums[j], i == j)
     }
 }
 
-fn too_large() -> Error {
+/// The error of values whose products, or what is made of them, are too large for a DOUBLE.
+pub fn too_large() -> Error {
     Error::new(
         ErrorKind::OutOfRange,
         "The values of a model are too large to multiply: divide them by a constant first",

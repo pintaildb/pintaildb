@@ -20,7 +20,7 @@ use super::relation_statistics::{
     equivalence_binding, estimate_distinct_cardinality, semi_anti_join_stats,
 };
 use super::rewriter::split_conjuncts;
-use super::statistics::{table_distinct_counts, table_statistics};
+use super::statistics::{column_statistics, table_distinct_counts};
 use crate::catalog::{ColumnStatistics, TableCatalogEntry};
 use crate::planner::expression::{BoundExpr, BoundExprKind, BoundOperator, ColumnBinding};
 use crate::planner::logical::{COLUMN_IDENTIFIER_ROW_ID, JoinCondition, LogicalOperator, LogicalOperatorKind as K};
@@ -2584,11 +2584,9 @@ fn is_proven_not_null(filter: &BoundExpr, table: &Arc<TableCatalogEntry>, table_
     if column.table_index != table_index {
         return false;
     }
-    let Some(statistics) = table_statistics(table) else {
-        return false;
-    };
     let id = ids.get(column.column_index).copied();
-    id.and_then(|id| statistics.get(id)).is_some_and(|s| !s.can_be_null)
+    id.and_then(|id| column_statistics(table, id))
+        .is_some_and(|s| !s.can_be_null)
 }
 
 /// `FilterFraction`: `fraction` of `cardinality`, at least one row and at most all of them.
@@ -2887,7 +2885,6 @@ fn scan_filter_cardinality(
     stats: &RelationStats,
 ) -> f64 {
     let base = stats.cardinality;
-    let statistics = super::statistics::table_statistics(table);
     // the filters of each column, in the order of their first
     let mut groups: Vec<(Option<usize>, Vec<&BoundExpr>)> = Vec::new();
     for filter in filters {
@@ -2915,7 +2912,9 @@ fn scan_filter_cardinality(
             .and_then(|at| column_ids.get(at))
             .copied()
             .filter(|&c| c != COLUMN_IDENTIFIER_ROW_ID);
-        let column_stats = column.and_then(|c| Some((statistics.as_ref()?.get(c)?, &table.columns.get(c)?.ty)));
+        let ty = column.and_then(|c| Some(&table.columns.get(c)?.ty));
+        let known = column.and_then(|c| column_statistics(table, c));
+        let column_stats = known.as_ref().zip(ty);
         let mut range = IntegerRange::default();
         for filter in members {
             let (rows, modeled) = scan_conjunct_rows(base, filter, stats, column_stats, &mut range);

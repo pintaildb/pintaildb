@@ -33,6 +33,15 @@ output types and column bindings, so a rewrite can check what it changes. Types 
 literals keep their literal type until they meet a column, implicit casts are chosen by a cost table
 (`function::cast_rules`), and the function binder picks the cheapest overload.
 
+**A lambda's parameters come before columns and tables.** In `lambda m: m.a`, `m.a` is always a field of the
+parameter, in every clause, also where the query has a column or a table called `m`. The C++ baseline (2.0.1)
+reads the column there: a pass over the SELECT list compares only the last part of a dotted name with the
+parameters. We don't follow it. Its documentation puts parameters before columns, its own WHERE, JOIN conditions
+and UPDATE read the parameter in the same expression, and a proposed fix of its developers calls the result
+wrong. For a parameter named like a table (`lambda t: t.x`) the baseline reads the table in every clause; here
+the parameter wins too, so that a table's alias can't change what a lambda means. The test is
+`a_field_of_a_lambda_parameter_named_like_a_column_or_table` in `crates/pintaildb/tests/query_meaning.rs`.
+
 **The optimizer is a list of passes.** `optimizer::optimize` runs about forty rewrites in a fixed order:
 filter pushdown and pullup, join ordering by estimated cardinality, statistics propagation, common
 subexpressions and subplans, Top-N, late materialization, unused columns, and more. Each pass has a name, so

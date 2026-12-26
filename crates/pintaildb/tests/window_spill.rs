@@ -497,6 +497,9 @@ fn encrypted_files_give_the_rows_back() {
     let mut expected = rows(&mut connection, sql);
     expected.sort();
     connection.query("SET memory_limit = '8MB'").unwrap();
+    // one thread reads the files one after another, and waits once a few chunks are not read yet: most files are still there
+    // when the first chunk comes. Several may have read them all by then, if the one with the first rows is slow
+    connection.query("SET threads = 1").unwrap();
     for encrypted in [false, true] {
         connection
             .query(&format!("SET temp_file_encryption = {encrypted}"))

@@ -11,10 +11,11 @@
 //! each copy reading its share of the scan ([`PhysicalScanSplit`]).
 
 use super::forced::{FORCED_BYTE_CAP, forced_encoding};
+use super::skip::fragment_sink;
 use super::workers::{Ran, Work, WorkFragment, Workers, partitioning_of, run_here};
 use super::{
     ExchangeId, ExchangeLocation, ExchangeSpec, ExchangeTransport, Fragment, FragmentContext, InMemoryTransport,
-    PhysicalExchangeSink, PhysicalExchangeSource, run_fragments,
+    PhysicalExchangeSource, run_fragments,
 };
 use crate::execution::execute_plan_with;
 use crate::execution::file_system::with_file_system;
@@ -159,8 +160,9 @@ pub(crate) fn create_exchange(
             .collect();
         crate::planner::envelope::bind_placeholders(&mut plan, &location);
         let partitioning = partitioning_of(output.partitioning);
-        let sink: Box<dyn PhysicalOperator> = Box::new(PhysicalExchangeSink::new(
-            crate::planner::fragment::without_verification(|| create(plan)),
+        let sink: Box<dyn PhysicalOperator> = Box::new(fragment_sink(
+            plan,
+            |plan| crate::planner::fragment::without_verification(|| create(plan)),
             Arc::clone(&transport),
             id(output.exchange),
             partitioning,

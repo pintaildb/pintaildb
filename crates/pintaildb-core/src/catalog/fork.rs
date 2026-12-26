@@ -134,7 +134,12 @@ impl TableCatalogEntry {
             return;
         }
         let ids = self.row_ids(count);
-        let changed: Vec<u64> = positions.into_iter().map(|position| ids.id(position)).collect();
+        // rows that only an open transaction has are new to the log, whatever happened to them
+        let committed = |position| Some(ids.id(position)).filter(|id| *id < MAX_ROW_ID);
+        let changed: Vec<u64> = positions.into_iter().filter_map(committed).collect();
+        if changed.is_empty() {
+            return;
+        }
         {
             let mut log = self.log.lock();
             changed.iter().for_each(|id| log.updated.insert(*id));
@@ -345,7 +350,9 @@ impl TableCatalogEntry {
             if !theirs.unreported {
                 own.columns.clone_from(&theirs.columns);
                 own.covered = theirs.covered;
+                own.nested_left.clone_from(&theirs.nested_left);
                 own.updated.clone_from(&theirs.updated);
+                own.updated_columns.clone_from(&theirs.updated_columns);
                 // zones are of row groups of a size: of another, they are of other rows
                 if table.row_group_size() == self.row_group_size() {
                     own.zones.clone_from(&theirs.zones);
@@ -357,6 +364,23 @@ impl TableCatalogEntry {
             Some(_) => ids.for_transaction(),
             None => ids.committed(ids.next_committed()),
         });
+        if origin.is_none() {
+            // what has the rows gets the ids too, from which later changes take them
+            let mut source = table.source.write();
+            if let Some(uncommitted) = source
+                .as_ref()
+                .filter(|source| appended::has_uncommitted_groups(source))
+            {
+                // row groups that the transaction wrote are where the ids of their rows say
+                let committed = appended::with_committed_ids(uncommitted, (**table.row_ids.lock()).clone());
+                *table.row_ids.lock() = Arc::new(committed.row_ids());
+                *source = Some(committed);
+            } else if let Some(theirs) = source.as_ref().filter(|source| source.row_ids().next() >= MAX_ROW_ID) {
+                let mut own = (**table.row_ids.lock()).clone();
+                own.truncate(theirs.row_count());
+                *source = Some(appended::with_committed_ids(theirs, own));
+            }
+        }
         *table.indexes.write() = self.indexes.read().clone();
         if origin.is_some() {
             table.versions = self.versions.clone();
@@ -372,7 +396,21 @@ impl TableCatalogEntry {
             table.alters.lock().clone_from(&self.alters.lock());
         }
         table.origin = origin;
+        if table.origin.is_none() {
+            table.debug_check_committed_ids();
+        }
         Arc::new(table)
+    }
+
+    /// After a commit, a table of the database: the ids of its rows, and of those that come next, are none of a
+    /// transaction's, also in what has the rows, from which later changes take them.
+    fn debug_check_committed_ids(&self) {
+        debug_assert!(self.row_ids(self.row_count()).next() < MAX_ROW_ID, "{}", self.name);
+        debug_assert!(
+            self.source().is_none_or(|source| source.row_ids().next() < MAX_ROW_ID),
+            "{}",
+            self.name
+        );
     }
 }
 
@@ -664,6 +702,8 @@ impl Catalog {
         catalog.skipped_rows = Mutex::new(self.skipped_rows.lock().clone());
         catalog.unverified = Mutex::new(self.unverified.lock().clone());
         catalog.forked = true;
+        // the schemas it makes write ahead as those of the database
+        catalog.ahead = self.ahead.clone();
         let catalog = Arc::new(catalog);
         *catalog.database_list.write() = self.database_list.read().clone();
         let schemas = self.schema_map();
@@ -671,7 +711,7 @@ impl Catalog {
         let mut base = Vec::with_capacity(schemas.len());
         let mut tables = Vec::new();
         for (name, schema) in &schemas {
-            let copy = Arc::new(schema.empty_like());
+            let copy = Arc::new(schema.empty_like().in_transaction(true));
             let saved = schema.tables.read().clone();
             let mut copies = BTreeMap::new();
             for (table_name, entry) in &saved {
@@ -1048,8 +1088,12 @@ impl Fork {
             for entry in schema.tables.read().values() {
                 let TableOrView::Table(table) = entry else { continue };
                 if table.origin.is_none() {
-                    // the ids of its rows change with the commit, one by one
-                    table.uncommitted_in_memory()?;
+                    table.ready_to_commit()?;
+                    if table.is_made_in_transaction()
+                        && let Some(source) = table.source()
+                    {
+                        AppendedTable::parts_of(&source).iter().try_for_each(check_written)?;
+                    }
                 }
                 let Some(from) = &table.rows_from else { continue };
                 let (changed, moves) = {
@@ -1144,7 +1188,7 @@ impl Fork {
                 Some(temp) => temp,
                 None => schemas
                     .entry(name.clone())
-                    .or_insert_with(|| Arc::new(schema.empty_like().with_ahead(&self.database)))
+                    .or_insert_with(|| Arc::new(schema.empty_like()))
                     .clone(),
             };
             {
@@ -1372,11 +1416,10 @@ impl TableOrigin {
                 table.rows_rewritten();
                 let next = table.row_ids(table.row_count()).next();
                 let ids = ids.committed(next);
-                if appended::has_uncommitted_groups(&source) {
-                    // which sets the ids too, and the row groups that a checkpoint keeps
-                    table.keep_in_file(appended::with_committed_ids(&source, ids));
-                } else {
-                    table.keep_in_file(source);
+                let numbered = appended::with_committed_ids(&source, ids.clone());
+                // which sets the ids too, and the row groups that a checkpoint keeps
+                table.keep_in_file(numbered);
+                if !appended::has_uncommitted_groups(&source) {
                     table.set_row_ids(ids);
                 }
             }
@@ -1416,6 +1459,8 @@ impl TableOrigin {
             .any(|id| versions.owners.get(id).is_some_and(|(_, update)| *update));
         versions.unseen_update |= versions.forks > 1 && updated;
         versions.changed.extend(claimed.iter().map(|id| (*id, now)));
+        drop(versions);
+        table.debug_check_committed_ids();
         Ok(())
     }
 }
