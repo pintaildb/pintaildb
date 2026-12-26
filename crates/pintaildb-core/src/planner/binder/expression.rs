@@ -316,7 +316,7 @@ fn visit_query_and_subqueries(node: &mut ast::QueryNode, f: &mut dyn FnMut(&mut 
 }
 
 /// What an aggregate of an outer query's columns is, until the subquery around it moves it out.
-pub(super) const OUTER_AGGREGATE: &str = "aggregates of the columns of an outer query";
+const OUTER_AGGREGATE: &str = "aggregates of the columns of an outer query";
 
 impl Binder<'_> {
     /// `Binder::BindLogicalType` for the types slice 1 executes: the scalar types without
@@ -762,10 +762,10 @@ impl Binder<'_> {
         }
     }
 
-    /// Whether an aggregate of `arguments` belongs to a query around this one: they name columns, or fields of one, and
-    /// all of them are that query's.
-    fn aggregate_of_outer_query(&self, arguments: &[Expr]) -> bool {
-        let (mut own, mut outer) = (false, false);
+    /// The query around this one that an aggregate of `arguments` belongs to, as its place in `outer_contexts`: the
+    /// nearest that has any of the columns, or fields of one, they name. `None` if this query has one, or if they name none.
+    fn outer_query_of_aggregate(&self, arguments: &[Expr]) -> Option<usize> {
+        let (mut own, mut outer) = (false, None);
         for argument in arguments {
             visit_expr_mut(&mut argument.clone(), &mut |e| {
                 // the parameters of a lambda in the arguments are none of the query's columns
@@ -786,22 +786,37 @@ impl Binder<'_> {
                     **lhs = Expr::from(ExprKind::Default);
                 }
                 if let ExprKind::ColumnRef(names) = &e.kind {
-                    // a USING column reads as ambiguous, and is still that scope's; so is a field of a column
-                    let has = |context: &super::BindContext| {
-                        context.struct_field_start(names).is_some()
-                            || context
-                                .bind_column_ref(names)
-                                .map_or_else(|error| error.message.starts_with("Ambiguous"), |_| true)
-                    };
-                    if has(&self.bind_context) {
+                    if self.bind_context.has_column(names) {
                         own = true;
-                    } else if self.outer_contexts.iter().any(has) {
-                        outer = true;
+                    } else {
+                        outer = outer.max(
+                            self.outer_contexts
+                                .iter()
+                                .rposition(|context| context.has_column(names)),
+                        );
                     }
                 }
             });
         }
-        outer && !own
+        outer.filter(|_| !own)
+    }
+
+    /// The column that stands for the aggregate `expr` of the query at `at` of `outer_contexts`. If that query does not
+    /// know the aggregate yet, the error stops this binder, and the subquery is bound again when it does.
+    fn bind_outer_aggregate(&mut self, expr: &Expr, at: usize) -> Result<BoundExpr> {
+        // `LateralBinder::BindExpression`
+        if self.outer_contexts[at].left_of_lateral {
+            return Err(binder_error("LATERAL join cannot contain aggregates"));
+        }
+        let key = without_aliases(expr);
+        let known = self.outer_contexts[at].aggregates.iter().find(|(e, _)| *e == key);
+        let Some((_, name)) = known else {
+            *self.pending_outer_aggregate.lock() = Some(key);
+            return Err(crate::unported(OUTER_AGGREGATE));
+        };
+        let column = Expr::column(vec![name.clone()]);
+        let name = super::statements::expression_name(expr);
+        Ok(self.bind_expression(&column)?.with_alias(name))
     }
 
     /// `Binder::BindCorrelatedColumns`: a column of a query around this one.
@@ -893,8 +908,10 @@ impl Binder<'_> {
         std::mem::swap(&mut self.bind_context, &mut self.outer_contexts[at]);
         self.qualify_column_names(&mut key);
         std::mem::swap(&mut self.bind_context, &mut self.outer_contexts[at]);
-        // a column that is a group is read as any other column
-        if matches!(key.kind, ExprKind::ColumnRef(_)) {
+        // a column that is a group is read as any other column; a field of one is an expression
+        if let ExprKind::ColumnRef(names) = &key.kind
+            && self.outer_contexts[at].struct_field_start(names).is_none()
+        {
             return Ok(None);
         }
         let Some((_, name)) = self.outer_contexts[at].groups.iter().find(|(group, _)| *group == key) else {
@@ -993,21 +1010,20 @@ impl Binder<'_> {
         comparison: ComparisonOp,
     ) -> Result<BoundExpr> {
         let parsed_child = child;
-        let mut rewritten = subquery.clone();
         // aggregates of this query's columns stand in the subquery under a name of their own
-        let mut outer_aggregates: Vec<(String, Expr, LogicalType)> = Vec::new();
+        let mut outer_aggregates: Vec<(String, BoundExpr)> = Vec::new();
+        let mut aggregates: Vec<(Expr, String)> = Vec::new();
+        // names of their own: the queries around this one may have some that stand in the subquery too
+        let scope = self.generate_table_index();
         // `BaseSelectBinder::TryBindGroup` at depth > 0: an expression of the subquery that is a
         // group of this query stands for the group
         let group_expressions = std::mem::take(&mut self.subquery_group_expressions);
         let mut groups: Vec<(Expr, String)> = Vec::new();
         if group_expressions && let Some(state) = self.aggregates.as_ref() {
             let keys: Vec<Expr> = state.group_map.iter().map(|(key, _)| key.clone()).collect();
-            // names of their own: the queries around this one may have groups that stand in the subquery too
-            let scope = self.generate_table_index();
             for (at, key) in keys.into_iter().enumerate() {
                 let name = format!("__outer_aggregate_group_{scope}_{at}");
-                let ty = self.bind_expression(&key)?.return_type;
-                outer_aggregates.push((name.clone(), key.clone(), ty));
+                outer_aggregates.push((name.clone(), self.bind_expression(&key)?));
                 groups.push((key, name));
             }
         }
@@ -1016,6 +1032,7 @@ impl Binder<'_> {
         let (binder, bound) = loop {
             let mut context = self.bind_context.clone();
             context.groups = groups.clone();
+            context.aggregates = aggregates.clone().into();
             if !outer_aggregates.is_empty() {
                 let table_index = self.generate_table_index();
                 context.add_binding(super::Binding {
@@ -1024,8 +1041,8 @@ impl Binder<'_> {
                     schema: None,
                     catalog: None,
                     table_index,
-                    names: outer_aggregates.iter().map(|(n, ..)| n.clone()).collect(),
-                    types: outer_aggregates.iter().map(|(.., t)| t.clone()).collect(),
+                    names: outer_aggregates.iter().map(|(n, _)| n.clone()).collect(),
+                    types: outer_aggregates.iter().map(|(_, b)| b.return_type.clone()).collect(),
                     row_id: None,
                     virtual_columns: Vec::new(),
                     generated: Vec::new(),
@@ -1052,42 +1069,22 @@ impl Binder<'_> {
                     .push((alias.clone(), aliased, self.later_select_aliases.is_some()));
             }
             binder.correlated = Arc::default();
-            match binder.bind_select_statement(&rewritten) {
+            binder.pending_outer_aggregate = Arc::default();
+            match binder.bind_select_statement(subquery) {
                 Ok(bound) => break (binder, bound),
                 Err(error) => {
-                    let Some(expr) = binder.pending_outer_aggregate.take() else {
+                    let Some(expr) = binder.pending_outer_aggregate.lock().take() else {
                         return Err(self.correlated_error(error));
                     };
+                    // binding again would not end if the subquery did not find the aggregate it was given
+                    if aggregates.iter().any(|(e, _)| *e == expr) {
+                        return Err(self.correlated_error(error));
+                    }
                     self.next_table_index = binder.next_table_index;
                     let bound = self.bind_expression(&expr)?;
-                    let name = format!("__outer_aggregate_{}", outer_aggregates.len());
-                    let ty = bound.return_type.clone();
-                    let mut replaced = false;
-                    // where it is, in the subquery or one of its own
-                    visit_query_and_subqueries(&mut rewritten.node, &mut |e| {
-                        if e.kind == expr.kind {
-                            let alias = std::mem::take(&mut e.alias);
-                            *e = Expr::column(vec![name.clone()]);
-                            e.alias = alias;
-                            replaced = true;
-                        }
-                    });
-                    // the aggregate came through an alias of this query (`HavingBinder`): it can't be moved out, and
-                    // binding again would find it again
-                    if !replaced {
-                        let alias = self
-                            .alias_fallback
-                            .iter()
-                            .find(|(_, aliased)| aliased.kind == expr.kind)
-                            .map(|(alias, _)| alias.clone());
-                        return Err(match alias {
-                            Some(alias) => binder_error(format!(
-                                "Having clause cannot reference alias \"{alias}\" in correlated subquery"
-                            )),
-                            None => self.correlated_error(error),
-                        });
-                    }
-                    outer_aggregates.push((name, expr, ty));
+                    let name = format!("__outer_aggregate_{scope}_{}", aggregates.len());
+                    outer_aggregates.push((name.clone(), bound));
+                    aggregates.push((expr, name));
                 }
             }
         };
@@ -1096,12 +1093,17 @@ impl Binder<'_> {
         let columns: Vec<CorrelatedColumn> = binder.correlated.lock().clone();
         let mut correlated = Vec::with_capacity(columns.len());
         let mut bindings = Vec::with_capacity(columns.len());
-        let fallback_size = self.alias_fallback.len();
-        self.alias_fallback
-            .extend(outer_aggregates.iter().map(|(n, e, _)| (n.clone(), e.clone())));
         for column in columns {
             let names = match column.names.as_slice() {
-                [alias, name] if alias == "__outer_aggregates" => vec![name.clone()],
+                [alias, name] if alias == "__outer_aggregates" => {
+                    if let Some((_, bound)) = outer_aggregates.iter().find(|(n, _)| n == name) {
+                        correlated.push(bound.clone());
+                        bindings.push(column.binding);
+                        continue;
+                    }
+                    // of a query around this one
+                    vec![name.clone()]
+                }
                 _ => column.names,
             };
             let outer = std::mem::replace(&mut self.binding_correlated, true);
@@ -1110,7 +1112,6 @@ impl Binder<'_> {
             match bound {
                 Ok(bound) => correlated.push(bound),
                 Err(error) => {
-                    self.alias_fallback.truncate(fallback_size);
                     // in HAVING a column that is no group is an error at once: try again with the expressions of
                     // the groups, as the select list does below
                     if !group_expressions
@@ -1132,7 +1133,6 @@ impl Binder<'_> {
             }
             bindings.push(column.binding);
         }
-        self.alias_fallback.truncate(fallback_size);
         // a correlated column that is no group: try again with the expressions of the groups
         if !group_expressions
             && let (Some(before), Some(state)) = (bound_columns, self.aggregates.as_mut())
@@ -1168,7 +1168,7 @@ impl Binder<'_> {
                     }
                     let names: Vec<String> = (0..width).map(|i| format!("__subquery_column_{i}")).collect();
                     let row = FunctionExpr::new("row", names.iter().map(|n| Expr::column(vec![n.clone()])).collect());
-                    let mut from = ast::TableRef::subquery(rewritten);
+                    let mut from = ast::TableRef::subquery(subquery.clone());
                     from.alias = "__subquery_row".to_string();
                     from.column_name_alias = names;
                     let select = ast::SelectNode {
@@ -2048,15 +2048,23 @@ impl Binder<'_> {
                 let start = self.struct_field_start(names).expect("checked by the guard");
                 // `BaseSelectBinder::TryBindGroup` of each struct_extract, the outermost first: `m.b.c` is a field of
                 // the group `m.b`, or else of the group `m`
-                let group = (start..names.len()).rev().find_map(|end| {
+                let mut group = None;
+                for end in (start..names.len()).rev() {
                     // (without its last fields a name can mean something else, see `qualify_column_names`)
                     if end > start && self.struct_field_start(&names[..end]) != Some(start) {
-                        return None;
+                        continue;
                     }
                     let mut column = Expr::column(names[..end].to_vec());
                     self.qualify_column_names(&mut column);
-                    Some((self.try_bind_group(&column)?, end))
-                });
+                    let bound = match self.try_bind_group(&column) {
+                        Some(bound) => Some(bound),
+                        None => self.try_bind_outer_group(&column)?,
+                    };
+                    if let Some(bound) = bound {
+                        group = Some((bound, end));
+                        break;
+                    }
+                }
                 let (mut bound, start) = match group {
                     Some(group) => group,
                     None => (self.bind_expression(&Expr::column(names[..start].to_vec()))?, start),
@@ -2414,10 +2422,7 @@ impl Binder<'_> {
             ExprKind::Operator {
                 op: OperatorType::Grouping,
                 children,
-            } if self.aggregate_of_outer_query(children) => {
-                self.pending_outer_aggregate = Some(expr.clone());
-                return Err(crate::unported(OUTER_AGGREGATE));
-            }
+            } if let Some(at) = self.outer_query_of_aggregate(children) => return self.bind_outer_aggregate(expr, at),
             ExprKind::Operator {
                 op: OperatorType::Grouping,
                 children,
@@ -3705,8 +3710,7 @@ impl Binder<'_> {
                 .iter()
                 .position(|(a, _)| a.eq_ignore_ascii_case(name))
         {
-            // (the aggregates of this query that a subquery reads are no aliases of the query)
-            if self.binding_correlated && !name.starts_with("__outer_aggregate") {
+            if self.binding_correlated {
                 return Err(binder_error(format!(
                     "Having clause cannot reference alias {} in correlated subquery",
                     sql_quoted_identifier(name)
@@ -4048,9 +4052,8 @@ impl Binder<'_> {
         let mut parts: Vec<Expr> = function.args.iter().map(|a| a.expr.clone()).collect();
         parts.extend(function.filter.iter().map(|filter| (**filter).clone()));
         parts.extend(function.order_by.iter().map(|order| order.expr.clone()));
-        if self.aggregate_of_outer_query(&parts) {
-            self.pending_outer_aggregate = Some(Expr::from(ExprKind::Function(function.clone())));
-            return Err(crate::unported(OUTER_AGGREGATE));
+        if let Some(at) = self.outer_query_of_aggregate(&parts) {
+            return self.bind_outer_aggregate(&Expr::from(ExprKind::Function(function.clone())), at);
         }
         if self.inside_try {
             return Err(binder_error("aggregates are not allowed inside the TRY expression"));
