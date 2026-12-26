@@ -320,6 +320,14 @@ impl KeptData {
         Value::new(ty.clone(), data)
     }
 
+    /// What [`Self::sort`] takes for numbers beside them: room for half of them, or for all if they are few.
+    fn sort_bytes(&self) -> usize {
+        fn half<T>(values: &[T]) -> usize {
+            size_of_val(values).min((size_of_val(values) / 2).max(8_000_000))
+        }
+        each_kept!(self, values => half(values), texts => texts.bytes.len())
+    }
+
     /// Puts all values in order.
     fn sort(&mut self) {
         each_kept!(self, values => values.sort_by(KeptNumber::order), texts => {
@@ -678,13 +686,26 @@ impl KeptQuantile {
         let Some(quantile) = Quantile::new(kind, self.arguments.row.clone(), ty)? else {
             return Err(failure());
         };
+        let mut sorted = quantile.fraction_count() > SELECTED_FRACTIONS;
         if count >= RANKED_VALUES && self.data.exact_numbers() {
-            return self.ranked(&quantile, count, ty, run);
-        }
-        self.join()?;
-        let sorted = quantile.fraction_count() > SELECTED_FRACTIONS;
-        if sorted {
+            let places = quantile.places(count);
+            // one thread with places all over puts its values in order, if there is room for that
+            let alone = run.threads() == 1 && self.apart.is_empty() && super::ranks::are_all_over(&places, count);
+            let room = if alone {
+                run.room(self.data.sort_bytes()).ok()
+            } else {
+                None
+            };
+            if room.is_none() {
+                return self.ranked(&quantile, &places, ty, run);
+            }
             self.data.sort();
+            sorted = true;
+        } else {
+            self.join()?;
+            if sorted {
+                self.data.sort();
+            }
         }
         let mut failed = None;
         let (data, of) = (&mut self.data, &self.arguments.ty);
@@ -703,7 +724,8 @@ impl KeptQuantile {
     }
 
     /// [`Self::finish`] of many numbers.
-    fn ranked(&self, quantile: &Quantile, count: usize, ty: &LogicalType, run: Run) -> Result<Value> {
+    fn ranked(&self, quantile: &Quantile, places: &[usize], ty: &LogicalType, run: Run) -> Result<Value> {
+        let count = self.len();
         macro_rules! ranked {
             ($($variant:ident)*) => {
                 match &self.data {
@@ -717,7 +739,7 @@ impl KeptQuantile {
                         }
                         let mut ranks = Ranks::new(lists, run);
                         if quantile.fraction_count() > 1 {
-                            ranks.look_for(&quantile.places(count))?;
+                            ranks.look_for(places)?;
                         }
                         let mut failed = None;
                         let result = quantile.value(count, ty, |at| {

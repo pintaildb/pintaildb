@@ -22,6 +22,11 @@ pub(crate) trait Help {
 
     /// Room for so many bytes within the memory limit, or the out-of-memory error.
     fn room(&self, bytes: usize) -> Result<Room>;
+
+    /// How many threads run the tasks.
+    fn threads(&self) -> usize {
+        1
+    }
 }
 
 /// Memory that is given back when this is dropped.
@@ -63,6 +68,20 @@ const COPIED: usize = 4;
 const HELD: usize = 3;
 /// Of how many places from one stretch of values on it is sorted, rather than each of them looked for.
 const SORTED_PLACES: usize = 4;
+
+/// Whether `places`, in order, of `count` values lie so far apart that the passes for them copy more than three quarters
+/// of the values. One thread is faster then to put the values in order.
+pub(crate) fn are_all_over(places: &[usize], count: usize) -> bool {
+    // (in values rather than those of the sample)
+    let margin = (MARGIN as u128 * count as u128 / SAMPLED as u128) as usize;
+    let (mut copied, mut end) = (0, 0);
+    for &at in places {
+        let (low, high) = (at.saturating_sub(margin).max(end), (at + margin).min(count));
+        copied += high.saturating_sub(low);
+        end = high;
+    }
+    copied > count / 4 * 3
+}
 
 /// The values of some lists, all of them around the places asked for last.
 pub(crate) struct Ranks<'a, T> {
@@ -608,6 +627,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn many_places_are_all_over() {
+        const N: usize = 5_000_000;
+        let every = |step: usize| (0..N).step_by(step).collect::<Vec<_>>();
+        assert!(are_all_over(&every(N / 101), N) && are_all_over(&every(N / 20), N));
+        assert!(!are_all_over(&every(N / 10), N) && !are_all_over(&[0, N / 2, N - 1], N));
+        // many of them, but next to each other
+        assert!(!are_all_over(&(N / 2..N / 2 + 1000).collect::<Vec<_>>(), N) && !are_all_over(&[], N));
     }
 
     #[test]

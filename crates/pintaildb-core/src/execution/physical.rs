@@ -5330,6 +5330,10 @@ impl crate::function::ranks::Help for FinishHelp {
         held.set(bytes, || super::temporary::block_error(bytes))?;
         Ok(Box::new(held))
     }
+
+    fn threads(&self) -> usize {
+        super::temporary::current().threads()
+    }
 }
 
 /// The groups of a grouping set so far and their aggregate states.
