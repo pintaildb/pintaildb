@@ -201,6 +201,8 @@
 - `GROUP BY 1, x`, where `x` is the alias of the first column, gave wrong groups or an error, as did an alias that is a number
   such as `"0"`. `GROUP BY GROUPING SETS ((), ())` without aggregates gives one row for each set
   ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
+- A subquery can read a field of a struct that the query around it groups by: `SELECT (SELECT m.a + 1) FROM t GROUP BY m.a` was
+  an error ([#165](https://github.com/pintaildb/pintaildb/pull/165)).
 - A correlated subquery gave wrong results when the query around it groups by an expression and the subquery has the same
   expression over a column of its own, written without its table: in `SELECT month(o.d), (SELECT count(*) FROM refunds WHERE
   month(d) = month(o.d)) FROM orders o GROUP BY month(o.d)`, every month counted all refunds. Views and macros with such a query
