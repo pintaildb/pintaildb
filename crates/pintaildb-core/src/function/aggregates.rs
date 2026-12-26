@@ -519,6 +519,9 @@ pub enum AggregateState {
     Counted(Box<CountedValues>),
     /// of an aggregate that folds its rows into a state of a fixed size, once it had many ([`Self::Rows`] until then)
     Folding(Box<super::holistic_states::Folding>),
+    /// of an `approx_quantile` on many threads: the values a thread collects of a morsel
+    /// ([`AggregateFunction::collects_values`]), which the sink takes out at its end
+    Collecting(Box<super::holistic_states::DigestInput>),
     /// the state of a [`Holistic`] aggregate as C++ keeps it, read from an `AGGREGATE_STATE`
     /// ([`super::holistic_states`]), as a value of its layout
     Exported(Box<Value>),
@@ -3232,7 +3235,14 @@ fn state_to_value_of(
         },
         S::Exported(value) => Value::clone(value),
         // (states to export keep their rows)
-        S::Quantile(_) | S::Listed(_) | S::Nested(_) | S::Points(_) | S::Joined(_) | S::Counted(_) | S::User(_) => {
+        S::Quantile(_)
+        | S::Listed(_)
+        | S::Nested(_)
+        | S::Points(_)
+        | S::Joined(_)
+        | S::Counted(_)
+        | S::Collecting(_)
+        | S::User(_) => {
             return Err(state_failure());
         }
     };
@@ -3939,6 +3949,7 @@ fn encode_state(state: &AggregateState) -> Result<Vec<u8>> {
         | AggregateState::Joined(_)
         | AggregateState::Counted(_)
         | AggregateState::Folding(_)
+        | AggregateState::Collecting(_)
         | AggregateState::Exported(_)
         | AggregateState::User(_) => {
             return Err(state_failure());
@@ -6536,6 +6547,54 @@ impl AggregateFunction {
         bytes.sum()
     }
 
+    /// Whether threads can collect its values in [`AggregateState::Collecting`], for a digest that takes them in order.
+    pub fn collects_values(&self) -> bool {
+        self.kind == AggregateKind::Holistic(super::holistic::Holistic::ApproxQuantile)
+            && self.export.is_none()
+            && self.user.is_none()
+    }
+
+    /// Adds the values of `rows`, or of all rows, of an `approx_quantile` that are finite as doubles.
+    fn collect_values(
+        &self,
+        input: &Vector,
+        count: usize,
+        rows: Option<&[(usize, usize)]>,
+        collected: &mut super::holistic_states::DigestInput,
+    ) -> Result<()> {
+        let arguments = packed_arguments(input, count);
+        let [values, fractions] = arguments.as_slice() else {
+            return Err(state_failure());
+        };
+        let mut values = values.clone();
+        values.flatten(count);
+        let numbers = super::holistic_states::quantile_inputs(&values, count);
+        let valid = values.to_unified(count);
+        if collected.fractions.is_none() {
+            // (the fractions are bound to a constant)
+            let first = match rows {
+                Some(rows) => rows.iter().map(|&(row, _)| row).find(|&row| valid.is_valid(row)),
+                None => (0..count).find(|&row| valid.is_valid(row)),
+            };
+            collected.fractions = first.map(|row| fractions.get_value(row));
+        }
+        let all_valid = valid.validity.all_valid();
+        let taken = |&row: &usize| (all_valid || valid.is_valid(row)) && numbers[row].is_finite();
+        if rows.is_none() && all_valid && numbers.iter().all(|number| number.is_finite()) {
+            collected.extend_from_slice(&numbers);
+            return Ok(());
+        }
+        let numbers: Vec<f64> = match rows {
+            None => (0..count).filter(taken).map(|row| numbers[row]).collect(),
+            Some(rows) => {
+                let rows = rows.iter().map(|&(row, _)| row);
+                rows.filter(taken).map(|row| numbers[row]).collect()
+            }
+        };
+        collected.extend_from_slice(&numbers);
+        Ok(())
+    }
+
     /// About what the values in `states` take.
     pub fn condensed_bytes(states: &StateList) -> usize {
         let StateList::States(states) = states else {
@@ -7705,6 +7764,10 @@ impl AggregateFunction {
             return Ok(false);
         }
         match (self.kind, input, state) {
+            (_, Some(input), AggregateState::Collecting(collected)) => {
+                self.collect_values(input, count, None, collected)?;
+                Ok(true)
+            }
             (CountStar, None, AggregateState::Count(n)) => {
                 *n += count as i64;
                 Ok(true)
@@ -8197,6 +8260,11 @@ impl AggregateFunction {
             Holistic(_) | List if self.keep_rows(input, count, rows, states)? => {}
             Holistic(super::holistic::Holistic::CombineAggr) if self.add_states(input, count, rows, states)? => {}
             Holistic(_) if self.update_best_rows(input, count, rows, states)? => {}
+            Holistic(super::holistic::Holistic::ApproxQuantile)
+                if let [AggregateState::Collecting(collected)] = &mut *states =>
+            {
+                self.collect_values(input, count, Some(rows), collected)?;
+            }
             Holistic(super::holistic::Holistic::ApproxQuantile) if self.export.is_none() => {
                 let arguments = packed_arguments(input, count);
                 let [values, fractions] = arguments.as_slice() else {

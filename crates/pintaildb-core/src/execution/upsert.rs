@@ -129,7 +129,7 @@ pub fn upsert(
             removed.sort_unstable();
             table.rows_moved(&removed, count);
         } else {
-            table.rows_updated_in_place(updates.keys().copied());
+            table.rows_updated_in_place(updates.keys().copied(), &action.set_columns);
             // a commit that writes the log takes its lock first, and then the rows
             drop(storage);
             table.rows_updated(updates.keys().copied(), &action.set_columns, count);

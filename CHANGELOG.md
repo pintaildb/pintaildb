@@ -97,6 +97,9 @@
 - **Naive Bayes in SQL:** `naive_bayes(label, [a, b])` learns to tell classes apart, one model for each group with `GROUP BY`.
   `naive_bayes_predict(model, [a, b])` gives the most likely class, and `naive_bayes_proba` the probability of each
   ([#164](https://github.com/pintaildb/pintaildb/pull/164)).
+- **Principal components in SQL:** `pca([a, b, c], 2)` finds the two directions in which the rows vary most, and
+  `pca_transform(model, [a, b, c])` gives a row's place along them, to turn many inputs into a few
+  ([#170](https://github.com/pintaildb/pintaildb/pull/170)).
 - **Aggregates written in Rust** (`pintaildb::udf`) can run on all threads and count towards `memory_limit`: implement
   `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before
   ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
@@ -110,11 +113,13 @@
   version of PintailDB: `ATTACH 'old.db' AS old (READ_ONLY); ATTACH 'new.db' AS new; COPY FROM DATABASE old TO new`. Comments and
   triggers are not copied, so create them again; `CHECKPOINT` alone does not repair a file
   ([#156](https://github.com/pintaildb/pintaildb/pull/156)).
-- **Committed changes could be lost, without an error,** in a table of a database file: if a transaction had changed rows of the
-  table that were there before and another statement then deleted or updated some, rows added after that kept their values when a
-  later transaction updated or deleted them. `CHECKPOINT`, or closing the database, could then take forever. Versions up to 0.2.4
-  are affected. If you change rows in transactions (`BEGIN` … `COMMIT`), check that later changes to rows added in the same
-  session are there, and run missing ones again ([#166](https://github.com/pintaildb/pintaildb/pull/166)).
+- **Committed changes could be lost, without an error,** in a table of a database file: if a transaction had changed rows of
+  the table that were there before, or had altered or renamed the table or given it a comment, and another statement then
+  deleted or updated some, rows added after that kept their values when a later transaction updated or deleted them.
+  `CHECKPOINT`, or closing the database, could then take forever. Versions up to 0.2.4 are affected. If you change rows or
+  tables in transactions (`BEGIN` … `COMMIT`), check that later changes to rows added in the same session are there, and run
+  missing ones again ([#166](https://github.com/pintaildb/pintaildb/pull/166),
+  [#175](https://github.com/pintaildb/pintaildb/pull/175)).
 - **Saving a view or macro with `UNION`, `EXCEPT` or `INTERSECT` could leave a database file that no longer opened,** in files of
   the storage versions v1.0.0, v1.2.0 and v1.4.0, also in those made by DuckDB. Files damaged this way open again; the view or macro
   is still listed, but its text is lost: create it again, or drop it. If DuckDB made the file, look for the text in a copy
@@ -157,6 +162,9 @@
 - `median`, the quantiles, `mad`, `string_agg`, `list` and aggregates with ORDER BY keep to `memory_limit`, where they
   could take many times the limit: with GROUP BY they write to disk what does not fit. They also need much less memory and
   time without a limit ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- `GROUP BY` with many groups is faster past `memory_limit` and needs less memory: all threads put the groups together at the
+  end, not one, and the groups that wait in memory take less room and count towards the limit
+  ([#150](https://github.com/pintaildb/pintaildb/pull/150)).
 - `count_if`, `approx_top_k` and `approx_quantile` no longer keep their rows in memory, and are faster
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - The out-of-memory error says what to do about it: raise `memory_limit` or use fewer `threads`
@@ -280,11 +288,20 @@
 
 ### Performance
 
+- `approx_quantile` without GROUP BY uses all threads, and so do sums and other aggregates in the same SELECT. The result stays
+  that of one thread ([#155](https://github.com/pintaildb/pintaildb/pull/155)).
+- The first query after a table in a file is filled no longer reads the LIST, ARRAY, MAP and STRUCT columns it doesn't use: beside
+  a list of three numbers `sum` of a BIGINT column of 20 million rows takes 0.23 s instead of 1.2 s, as without the list
+  ([#162](https://github.com/pintaildb/pintaildb/pull/162)).
 - `quantile_cont` and `quantile_disc` of three or more quantiles in one call find them together on all threads, rather than
   sorting all values on one ([#161](https://github.com/pintaildb/pintaildb/pull/161)).
 - After a `DELETE` of a few rows from a table in a file, a filter still skips the row groups that can't have a match. Until now
   it read its column in all of them, up to the next checkpoint
   ([#169](https://github.com/pintaildb/pintaildb/pull/169)).
+- `upper`, `lower`, `reverse`, `trim`, `ltrim`, `rtrim`, `hex` of integers, `unhex`, `from_base64` and `decode` are 2.5 to 7 times
+  faster over different ASCII texts and numbers: `max(upper(s))` over 5 million rows takes 0.14 instead of 0.64 s on one thread. Over
+  other texts, `upper`, `lower` and `reverse` take about 0.6 of the time
+  ([#159](https://github.com/pintaildb/pintaildb/pull/159)).
 - `median`, `quantile_cont` and `quantile_disc` of many numbers, dates and times find their values on all threads, and no
   longer copy them all into one list first
   ([#148](https://github.com/pintaildb/pintaildb/pull/148)).

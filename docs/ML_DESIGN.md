@@ -1,7 +1,7 @@
 # Machine learning in SQL: design
 
 Status, 2026-12-25: agreed. Each step of §8 is a pull request of its own. This covers the first functions: metrics, data preparation, linear
-and ridge regression with prediction, and naive Bayes. §10 says what comes after.
+and ridge regression with prediction, naive Bayes, and principal components. §10 says what comes after.
 
 ## 1. Goal
 
@@ -151,13 +151,40 @@ STRUCT(classes T[], n BIGINT[], mean DOUBLE[][], var DOUBLE[][])
 - **An input that is constant in all rows** has the variance 0 in the model, as there is nothing to take a billionth of. It is left out of
   the score of every class, also for a new row with another value: the rows fitted say nothing about that. The same holds for a
   variance too small for its inverse to be a DOUBLE. So nothing is divided by 0, and a score is always a finite number: one that
-  would be infinite, for a value extremely far from a class, is the lowest DOUBLE.
+  would be infinite, for a value extremely far from a class, is the lowest DOUBLE. This is decided for each class alone, so of an input
+  that varies by about 1e-150, one class may leave it out while another still counts it. That is accepted, as no real unit is so small.
 - **Rows** follow §3.1: a NULL in the label or in `x` leaves the row out of the fit, and `x` with a NULL gives NULL. NaN and infinity are
   errors, also when predicting, as a class has no way to say "not a number".
 - **Memory:** 96 bytes per input and class, for each group and each thread that sees it. A state grows when its group gets a new class, and
   only rows of new groups can go to disk, so many groups need room for all their classes.
 - **1000 classes at most**, as more is almost always an ID given as the label by mistake.
 - Between classes that are equally likely, the first wins.
+
+### 3.5 Principal components
+
+| Function | Kind | Result |
+|---|---|---|
+| `pca(x)`, `pca(x, k)` | aggregate | model of all components, or of the first `k` |
+| `pca_transform(model, x)` | scalar | `DOUBLE[]`: where the row lies along each component |
+
+The model:
+
+```sql
+STRUCT(mean DOUBLE[], components DOUBLE[][], variance DOUBLE[], ratio DOUBLE[], n BIGINT)
+```
+
+A component is a direction of length 1, a weight for each input. They come in the order of how much the rows vary along them:
+`variance`, as of a sample (divided by `n - 1`), and `ratio`, its share of the whole. `pca_transform` takes the mean away and multiplies by each
+component. These are scikit-learn's `components_`, `explained_variance_` and `explained_variance_ratio_`.
+
+- **From the sums of §4**, so the covariances are exact until they are rounded once, and the result does not depend on the threads.
+- **A direction and its opposite** are equally right. As in scikit-learn, the largest weight is positive; of weights that are equal
+  up to rounding, the first is.
+- **Eigenvalues** come from Householder's reduction to three diagonals and the QL method (`eigen.rs`): plain Rust on one thread, for the
+  reasons of §4.3. They take 0.5 ms for 100 inputs, 12 ms for 300 and 0.43 s for 1000 (x86_64).
+- **Inputs are not scaled**, as the unit of an input is part of the question. For inputs of different units, `scale` comes first.
+- `k` must be the same in all rows, from 1 to the number of inputs. The rules for NULLs, NaN and lists are those of §3.1.
+- With one row, or rows that are all the same, every `variance` and `ratio` is 0. A `variance` too large for a `DOUBLE` is an error.
 
 ## 4. How the fit works
 
@@ -264,12 +291,14 @@ src/solve.rs       centring, scaling, Cholesky
 src/linear.rs      linear_regression, ridge_regression, linear_predict
 src/columns.rs     the sums of each input alone
 src/scaler.rs      fit_scaler, scale
+src/eigen.rs       eigenvalues and eigenvectors of a symmetric matrix
+src/pca.rs         pca, pca_transform
 src/bayes.rs       naive_bayes, naive_bayes_predict, naive_bayes_proba
 src/metrics.rs     r2_score, roc_auc
 ```
 
 It depends on `pintaildb-common` and `pintaildb-core`; `ExactSum` has to be public from the core. `moments.rs` is also what PCA
-needs later.
+uses.
 
 A database that has its own macro named `rmse` keeps it: a user's macro is found before a built-in function (tried with `stem`).
 A saved model is a plain STRUCT, so a file with models opens without the feature.
@@ -294,8 +323,9 @@ Each is a pull request that is useful alone.
 | 2 | `feat(sql): linear and ridge regression` | the crate, `linear_regression`, `ridge_regression`, `linear_predict`; §7 passes; speed measured for 10 and 100 inputs |
 | 3 | `feat(sql): metrics and data preparation` | §3.2 and §3.3, with a page in the manual |
 | 4 | `feat(sql): naive Bayes` | §3.4, checked against scikit-learn |
+| 5 | `feat(sql): principal components` | §3.5, checked against scikit-learn; the time for 1000 inputs measured |
 
-2 needs 1, for its threads and memory. 3 needs the crate of 2, and 4 the sums of `fit_scaler` in 3.
+2 needs 1, for its threads and memory. 3 needs the crate of 2, and 4 the sums of `fit_scaler` in 3. 5 needs the sums of 2.
 
 ## 9. Decisions needed
 
@@ -313,7 +343,7 @@ Each is a pull request that is useful alone.
 
 ## 10. After this
 
-1. **From the same sums:** PCA, linear discriminant analysis. Small additions to `moments.rs`.
+1. **From the same sums:** linear discriminant analysis, with the eigenvectors of `pca`.
 2. **Several passes over the data:** logistic regression and k-means. These need an operator that reads its input again, from
    memory or disk, until the model settles. That is a design of its own.
 3. **Trees:** decision tree, random forest, gradient boosting, on the operator of 2.

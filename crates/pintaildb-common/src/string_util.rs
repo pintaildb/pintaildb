@@ -43,7 +43,7 @@ pub fn lower(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
     }
-    text.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect()
+    text.chars().map(lower_char).collect()
 }
 
 /// The text in upper case, one character for each as in the C++ baseline.
@@ -52,6 +52,39 @@ pub fn upper(text: &str) -> String {
         return text.to_ascii_uppercase();
     }
     text.chars().map(upper_char).collect()
+}
+
+/// Appends [`lower`] of the text in `bytes` to `out`.
+pub fn append_lower(bytes: &[u8], out: &mut Vec<u8>) {
+    if bytes.is_ascii() {
+        let start = out.len();
+        out.extend_from_slice(bytes);
+        out[start..].make_ascii_lowercase();
+    } else {
+        append_mapped(bytes, out, lower_char);
+    }
+}
+
+/// Appends [`upper`] of the text in `bytes` to `out`.
+pub fn append_upper(bytes: &[u8], out: &mut Vec<u8>) {
+    if bytes.is_ascii() {
+        let start = out.len();
+        out.extend_from_slice(bytes);
+        out[start..].make_ascii_uppercase();
+    } else {
+        append_mapped(bytes, out, upper_char);
+    }
+}
+
+fn append_mapped(bytes: &[u8], out: &mut Vec<u8>, map: impl Fn(char) -> char) {
+    for c in String::from_utf8_lossy(bytes).chars() {
+        out.extend_from_slice(map(c).encode_utf8(&mut [0; 4]).as_bytes());
+    }
+}
+
+/// Unicode's simple lower case of `c`.
+fn lower_char(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
 }
 
 /// Unicode's simple upper case of `c`. The standard library has the full one, of up to three characters; where that has
