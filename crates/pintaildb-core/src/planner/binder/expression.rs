@@ -6,7 +6,7 @@
 //! Binding parsed expressions into [`BoundExpr`]s.
 
 use super::{Binder, ColumnMode, CorrelatedColumn, binder_error};
-use crate::catalog::{DEFAULT_CATALOG, SequenceCatalogEntry};
+use crate::catalog::{DEFAULT_CATALOG, SequenceCatalogEntry, TEMP_SCHEMA, TableCatalogEntry};
 use crate::execution::expression_executor::{evaluate_scalar, try_evaluate_scalar};
 use crate::function::binder::{bind_scalar_function, expression_return_type};
 use crate::function::combine_types::{force_max_logical_type, normalize_type, try_max_logical_type};
@@ -3518,6 +3518,7 @@ impl Binder<'_> {
         if op != SequenceOp::Current
             && let Some(database) = database
             && let Some(session) = &self.session
+            && !session.lists_columns.load(std::sync::atomic::Ordering::Relaxed)
         {
             let refusal = session
                 .sequence_refusals
@@ -3544,6 +3545,41 @@ impl Binder<'_> {
             },
             LogicalType::BIGINT,
         ))
+    }
+
+    /// Refuses a statement that writes rows of `table` if a default of it would advance a sequence that the statement
+    /// can't write: the defaults were bound when they were set, which advances nothing. As in C++, the default of any
+    /// column counts, also of one the statement gives a value.
+    pub(super) fn check_default_sequences(&self, table: &TableCatalogEntry) -> Result<()> {
+        let Some(session) = self.session.as_ref().filter(|s| !s.sequence_refusals.is_empty()) else {
+            return Ok(());
+        };
+        let mut advanced = Vec::new();
+        for default in table.columns.iter().filter_map(|column| column.default_value.as_ref()) {
+            default.walk(&mut |e| {
+                if let BoundExprKind::Sequence { op, sequence, .. } = &e.kind
+                    && *op != SequenceOp::Current
+                {
+                    advanced.push(sequence.clone());
+                }
+            });
+        }
+        if advanced.is_empty() {
+            return Ok(());
+        }
+        // (the entries of a database that can't be written stay the same)
+        for (database, error) in &session.sequence_refusals {
+            let Some(catalog) = (session.attached_catalog)(database) else {
+                continue;
+            };
+            for schema in catalog.schemas().iter().filter(|schema| schema.key() != TEMP_SCHEMA) {
+                let mut entries = schema.sequence_entries().into_iter();
+                if entries.any(|entry| advanced.iter().any(|sequence| Arc::ptr_eq(sequence, &entry))) {
+                    return Err(error.clone());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `BindSequence`: the sequence `name` names along the search path, and the database it is in (`None`

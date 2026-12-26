@@ -54,6 +54,10 @@
 - `trim`, `ltrim` and `rtrim` without a second argument take only spaces off, as in DuckDB, and leave tabs and line breaks;
   for those write `trim(s, chr(9) || chr(10) || chr(13) || ' ')`. `reverse` of an ASCII text also swaps a carriage return
   and the line feed after it ([#154](https://github.com/pintaildb/pintaildb/pull/154)).
+- `nextval` and `setval` of a sequence stored in a database that is open read-only are an error, as in DuckDB; `nextval` gave
+  a number that was not saved, so the next session got it again. This holds in queries, views, macros and prepared
+  statements, and for databases attached with `READ_ONLY`. To advance the sequence, open the database without read-only;
+  `currval` and temporary sequences work as before.
 
 ### New features
 

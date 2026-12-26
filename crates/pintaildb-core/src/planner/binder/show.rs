@@ -592,7 +592,16 @@ impl Binder<'_> {
             .as_ref()
             .map_or_else(|| self.catalog.name.clone(), |session| session.database.clone());
         let other = !listed.database.eq_ignore_ascii_case(&current) && !listed.database.eq_ignore_ascii_case("temp");
-        self.view_columns_in(other.then_some(listed.database.as_str()), view)
+        let session = self.session.clone();
+        let lists = |lists: bool| {
+            session
+                .as_ref()
+                .is_some_and(|session| session.lists_columns.swap(lists, std::sync::atomic::Ordering::Relaxed))
+        };
+        let listed_before = lists(true);
+        let columns = self.view_columns_in(other.then_some(listed.database.as_str()), view);
+        lists(listed_before);
+        columns
     }
 
     fn view_columns_in(
