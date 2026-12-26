@@ -247,7 +247,8 @@ fn open_error(path: &str, failure: RequestFailure) -> Error {
         RequestFailure::Storage(error) => io_error(format!(
             "AzureStorageFileSystem open file '{path}' failed with code '{}', Reason Phrase: '{}', Message: '{}'",
             error.code, error.reason, error.message
-        )),
+        ))
+        .with_status(error.status),
         RequestFailure::Other(message) => io_error(format!(
             "AzureStorageFileSystem could not open file: '{path}', unknown error occurred, this could mean the \
              credentials used were wrong. Original error message: '{message}' "
@@ -262,7 +263,8 @@ fn operation_error(file_system: &str, operation: &str, path: &str, failure: Requ
         RequestFailure::Storage(error) => io_error(format!(
             "{file_system} {operation} {path} failed with {} Reason Phrase: {}",
             error.code, error.reason
-        )),
+        ))
+        .with_status(error.status),
         RequestFailure::Other(message) => io_error(message),
     }
 }

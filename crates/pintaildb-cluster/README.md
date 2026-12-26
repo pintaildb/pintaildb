@@ -1,17 +1,66 @@
 # pintaildb-cluster
 
-Runs the fragments of a query on worker processes. The design is in `docs/DISTRIBUTED.md` §7.
+Runs large PintailDB queries on several processes, on one machine or many: a coordinator sends parts of a query to
+workers, which exchange rows and send the result back. It is experimental.
 
-| File | What it holds |
-|---|---|
-| `src/lib.rs` | What the crate is, and its modules |
-| `src/coordinator.rs` | `Cluster`: the workers that registered, which of them runs which fragment, and one run of a cut |
-| `src/worker.rs` | `run_worker`: a worker process, which registers, runs its share of a cut and keeps what it wrote until it is read |
-| `src/service.rs` | The Flight service both sides serve, which checks the secret of every call, and its client |
-| `src/objects.rs` | The rights to read remote files that a session gives the workers, and whether a worker finds a server as the session does |
-| `src/security.rs` | The secret every call carries, and TLS, where each side shows a certificate of the cluster's CA |
-| `src/stream.rs` | The frames of an exchange between processes: `serve` gives them, `pump` takes them |
-| `src/wire.rs` | The messages of the control plane and the ticket of a stream |
+## Do you need this crate?
 
-The tests that start worker processes are in `crates/pintaildb-server/tests/cluster.rs`, next to the binary they run
-(`pintaildb-server worker`).
+Usually not: [`pintaildb-server`](../pintaildb-server/) has it built in, and a `[cluster]` section in its configuration
+turns it on. The crate is not published on crates.io.
+
+## Examples
+
+### With the server
+
+Add the section to the server's configuration. `external_access` is a key of the top level, so it goes above the first
+section:
+
+```toml
+external_access = true               # queries may read files
+
+[cluster]
+listen = "127.0.0.1:31338"           # where the workers register
+secret_file = "cluster-secret"       # 16 characters or more, readable by its owner only
+```
+
+Then start two or more workers of the same version, with the same secret:
+
+```bash
+export PINTAILDB_CLUSTER_SECRET="$(cat cluster-secret)"
+pintaildb-server worker --coordinator 127.0.0.1:31338
+```
+
+Queries of Parquet, CSV and JSON files that are expected to take long can now go to the workers; queries of tables run
+on the server. `EXPLAIN` shows which it is, and why. Between machines, every process also needs a TLS certificate: see
+the manual.
+
+### In Rust
+
+A `Cluster` is the coordinator's side. Give it to a database, and its connections use the workers:
+
+```rust,no_run
+use pintaildb::Database;
+use pintaildb_cluster::{Cluster, ClusterProfile, SecurityOptions};
+use std::time::Duration;
+
+fn main() -> pintaildb::Result<()> {
+    let security = SecurityOptions { secret: "a-long-shared-secret".to_string(), tls: None };
+    let cluster = Cluster::listen("127.0.0.1:31338".parse().unwrap(), &security)?;
+    cluster.set_profile(Some(ClusterProfile::default()));
+    assert!(cluster.wait_for_workers(2, Duration::from_secs(30)), "no workers came");
+
+    let db = Database::open_in_memory()?;
+    db.set_workers(Some(cluster));
+    db.connect()?.query("SELECT city, sum(amount) FROM 'sales/*.parquet' GROUP BY city")?;
+    Ok(())
+}
+```
+
+A worker is a process that calls `run_worker` with the coordinator's address and the same secret.
+
+## Learn more
+
+- [Workers in the manual](https://pintaildb.github.io/pintaildb/interfaces/server/#workers): TLS, limits, and when
+  workers help
+- [`docs/DISTRIBUTED.md`](../../docs/DISTRIBUTED.md): the design
+- [`DESIGN.md`](DESIGN.md): what each file does

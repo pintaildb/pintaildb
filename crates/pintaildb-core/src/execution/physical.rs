@@ -120,6 +120,11 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
         None
     }
+    /// The source as one whose rows arrive from elsewhere (an exchange), which threads can read at once without waiting
+    /// for them.
+    fn arriving_source(&self) -> Option<&dyn super::arrivals::ArrivingSource> {
+        None
+    }
     /// How many of the `threads` of a query may read [`Self::parallel_source`] at once, for a source whose morsels take
     /// memory.
     fn source_threads(&self, _state: &SharedSourceState, threads: usize) -> usize {
@@ -7958,6 +7963,10 @@ impl PhysicalAggregate {
                         &aggregate.return_type,
                         input,
                         &mut column,
+                        &|parts, task| {
+                            let threads = super::temporary::current().threads();
+                            super::workers::parts(threads, parts, task).map(|_| ())
+                        },
                     )?;
                     Ok(column)
                 })

@@ -27,12 +27,15 @@ pub(crate) fn is_throttled(response: &Response) -> bool {
 }
 
 /// What the error of `response`, the last answer to a request, says of being throttled.
-pub(crate) fn throttled_hint(response: &Response) -> &'static str {
-    if is_throttled(response) {
-        " The server asked for fewer requests: the setting http_retries says how often they are sent again."
-    } else {
-        ""
+pub(crate) fn throttled_hint(response: &Response) -> String {
+    if !is_throttled(response) {
+        return String::new();
     }
+    let wait = (response.header("Retry-After"))
+        .and_then(|value| retry_after_ms(value, SystemTime::now()))
+        .filter(|ms| *ms > 0)
+        .map_or_else(String::new, |ms| format!(", and to wait {} s", ms.div_ceil(1000)));
+    format!(" The server asked for fewer requests{wait}: the setting http_retries says how often they are sent again.")
 }
 
 /// The retries of one request.

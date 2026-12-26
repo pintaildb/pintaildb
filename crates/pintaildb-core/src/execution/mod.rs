@@ -6,6 +6,7 @@
 //! (a source, streaming operators, a sink) and running the pipelines in dependency order on
 //! the calling thread.
 
+pub mod arrivals;
 pub mod art;
 pub mod asof_join;
 pub mod asof_loop_join;
@@ -2195,6 +2196,8 @@ impl Pipeline<'_> {
         let direct: Vec<&Pipeline<'_>> = schedule.direct[me].iter().map(|&j| &pipelines[j]).collect();
         if schedule.fed[me] {
             // fed by the CTE's pipelines
+        } else if let Some(source) = self.arriving_source(threads, &direct) {
+            self.run_arriving(self.sink.sink_threads(threads), source)?;
         } else if let Some((shared, morsels)) = self.parallel_source(threads) {
             let threads = self.source.source_threads(&shared, self.sink.sink_threads(threads));
             self.run_parallel(threads, shared, morsels, &direct, me)?;
