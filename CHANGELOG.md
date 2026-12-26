@@ -283,6 +283,10 @@
 - After a `DELETE` of a few rows from a table in a file, a filter still skips the row groups that can't have a match. Until now
   it read its column in all of them, up to the next checkpoint
   ([#169](https://github.com/pintaildb/pintaildb/pull/169)).
+- `upper`, `lower`, `reverse`, `trim`, `ltrim`, `rtrim`, `hex` of integers, `unhex`, `from_base64` and `decode` are 2.5 to 7 times
+  faster over different ASCII texts and numbers: `max(upper(s))` over 5 million rows takes 0.14 instead of 0.64 s on one thread. Over
+  other texts, `upper`, `lower` and `reverse` take about 0.6 of the time
+  ([#159](https://github.com/pintaildb/pintaildb/pull/159)).
 - `median`, `quantile_cont` and `quantile_disc` of many numbers, dates and times find their values on all threads, and no
   longer copy them all into one list first
   ([#148](https://github.com/pintaildb/pintaildb/pull/148)).
