@@ -65,6 +65,8 @@ fn execute_table_alter(alter: BoundTableAlter) -> Result<()> {
     table.generated = alter.generated;
     table.catalog = old.catalog.clone();
     table.lineage = old.lineage;
+    // a transaction may have row groups in blocks that are not written yet
+    table.append_blocks = old.append_blocks.clone();
     table.rows_from = old.rows_from(!Arc::ptr_eq(&rows_of, &old));
     // `RemoveColumn` and the others bind the table again: the types of the columns it keeps, by their new names
     let old_name_of = |index: usize| -> Option<&str> {
@@ -121,7 +123,13 @@ fn execute_table_alter(alter: BoundTableAlter) -> Result<()> {
         before.len() == table.columns.len() && table.columns.iter().zip(&before).any(|(new, old)| new.ty != *old);
     table.set_row_ids(if retyped {
         let rows = table.row_count();
-        RowIds::of_ranges([(0, rows)], rows as u64)
+        // (those of a table that its transaction made stay that transaction's)
+        let first = if old.is_made_in_transaction() {
+            crate::catalog::MAX_ROW_ID
+        } else {
+            0
+        };
+        RowIds::of_ranges([(first, rows)], first + rows as u64)
     } else {
         (*row_ids).clone()
     });

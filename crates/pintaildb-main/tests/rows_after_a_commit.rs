@@ -267,3 +267,133 @@ fn a_transaction_that_alters_the_table() {
     }
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
+
+/// Whatever else a transaction does with the table, in the database that was opened and in one that is attached.
+#[test]
+fn whatever_the_transaction_does() {
+    let update = "UPDATE t SET v = 6 WHERE i = 7";
+    let ends = "DELETE FROM t WHERE k >= 4990";
+    let alters = [
+        "ALTER TABLE t ADD COLUMN e INTEGER DEFAULT 3",
+        "ALTER TABLE t DROP COLUMN x",
+        "ALTER TABLE t ALTER v TYPE BIGINT",
+        "ALTER TABLE t ALTER v SET DEFAULT 5",
+        "ALTER TABLE t ALTER k DROP DEFAULT",
+        "ALTER TABLE t ALTER i SET NOT NULL",
+        "ALTER TABLE t ALTER x DROP NOT NULL",
+        "ALTER TABLE t ADD PRIMARY KEY (k)",
+        "ALTER TABLE t RENAME x TO y",
+        "ALTER TABLE t RENAME TO u; ALTER TABLE u RENAME TO t",
+        "CREATE INDEX at_v ON t(v)",
+        "CREATE INDEX at_v ON t(v); DROP INDEX at_v",
+        "COMMENT ON TABLE t IS 'c'",
+        "COMMENT ON COLUMN t.v IS 'c'",
+        "TRUNCATE t",
+        "MERGE INTO t USING (SELECT 7 AS i) AS n ON t.i = n.i WHEN MATCHED THEN DELETE",
+        "CREATE OR REPLACE TABLE t AS FROM t",
+        "",
+    ];
+    let mut wrong = Vec::new();
+    let mut refused = Vec::new();
+    for attached in [false, true] {
+        for alter in alters {
+            for with in ["", update, ends] {
+                for (after, last) in [
+                    (false, "BEGIN; UPDATE t SET v = 9999 WHERE v = 77; COMMIT"),
+                    (true, "BEGIN; DELETE FROM t WHERE v = 77; COMMIT"),
+                ] {
+                    // the change comes before the ALTER or after it; and one in two is tried first and rolled back
+                    let work = if after {
+                        format!("{alter}; {with}")
+                    } else {
+                        format!("{with}; {alter}")
+                    };
+                    let first = if after {
+                        format!("BEGIN; {work}; ROLLBACK; ")
+                    } else {
+                        String::new()
+                    };
+                    let commit = format!("{first}BEGIN; {work}; COMMIT");
+                    let steps = format!("attached {attached}: {commit}; {last}");
+                    let path = file("whatever");
+                    let db = if attached {
+                        let db = DatabaseInstance::new();
+                        run(&db, &format!("ATTACH '{}' AS other", path.display()));
+                        db
+                    } else {
+                        DatabaseInstance::open_file(&path, false).unwrap()
+                    };
+                    let memory = DatabaseInstance::new();
+                    let used = |db: &Arc<DatabaseInstance>| {
+                        if attached && !Arc::ptr_eq(db, &memory) {
+                            "USE other; "
+                        } else {
+                            ""
+                        }
+                    };
+                    let rows = |db: &Arc<DatabaseInstance>, name: &str| {
+                        text(db, &ROWS.replace("FROM t", &format!("FROM {name}")))
+                    };
+                    for db in [&db, &memory] {
+                        run(
+                            db,
+                            &format!(
+                                "SET checkpoint_threshold='1TB'; PRAGMA disable_checkpoint_on_shutdown; {}CREATE \
+                                 SEQUENCE q START 100000; CREATE TABLE t(i INTEGER, v INTEGER, s VARCHAR, k BIGINT \
+                                 DEFAULT nextval('q'), x INTEGER); INSERT INTO t SELECT range, range % 50, 'k' || range, \
+                                 range, 1 FROM range(5000); CHECKPOINT; INSERT INTO t BY NAME SELECT -1 AS i, 5 AS v, \
+                                 'x' AS s FROM range(30)",
+                                used(db)
+                            ),
+                        );
+                    }
+                    let mut failed = false;
+                    for db in [&db, &memory] {
+                        let mut connection = ClientContext::new(db.clone());
+                        for sql in format!("{}{commit}", used(db))
+                            .split(';')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if let Err(error) = connection.query(sql) {
+                                refused.push(format!("{steps}: {sql}: {error}"));
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if failed {
+                        continue;
+                    }
+                    let between = "DELETE FROM t WHERE i = 2000";
+                    let new = NEW_ROWS.replace("'new' AS s", "'new' AS s, 200000 + range AS k");
+                    for db in [&db, &memory] {
+                        [between, new.as_str(), last]
+                            .iter()
+                            .for_each(|sql| run(db, &format!("{}{sql}", used(db))));
+                    }
+                    let (found, expected) = (rows(&db, if attached { "other.t" } else { "t" }), rows(&memory, "t"));
+                    if found != expected {
+                        wrong.push(format!("{steps}: {found}, not {expected}"));
+                        continue;
+                    }
+                    drop(db);
+                    for when in ["from the log", "from the file"] {
+                        match DatabaseInstance::open_file(&path, false) {
+                            Ok(db) => {
+                                let found = rows(&db, "t");
+                                if found != expected {
+                                    wrong.push(format!("{steps}: {found} {when}, not {expected}"));
+                                }
+                                run(&db, "CHECKPOINT");
+                            }
+                            Err(error) => wrong.push(format!("{steps}: not opened {when}: {error}")),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("{} refused:\n{}", refused.len(), refused.join("\n"));
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
