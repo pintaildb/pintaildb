@@ -83,15 +83,25 @@
 - **Logistic regression in SQL:** `logistic_regression(label, [a, b])` learns how likely a label is `TRUE`; `logistic_proba(model, [a, b])`
   gives the probability and `logistic_predict` the answer. The rows of a model can be more than fit in memory
   ([#177](https://github.com/pintaildb/pintaildb/pull/177)).
+- **Clusters in SQL:** `kmeans([a, b], 3)` finds three groups of rows that are close to each other, and `kmeans_predict(model, [a, b])` gives
+  the group of a row ([#188](https://github.com/pintaildb/pintaildb/pull/188)).
 - **Principal components in SQL:** `pca([a, b, c], 2)` finds the two directions in which the rows vary most, and
   `pca_transform(model, [a, b, c])` gives a row's place along them, to turn many inputs into a few
   ([#170](https://github.com/pintaildb/pintaildb/pull/170)).
 - **Aggregates written in Rust** (`pintaildb::udf`) can run on all threads and count towards `memory_limit`: implement
   `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before
   ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
+- The notebook has a new look: the inputs and tables on the right or, if you choose, in the sidebar, cells without boxes,
+  a choice of four colours, a status bar that shows the database and whether a transaction is open, and on phones a bar
+  with Run all. The page has a version of its own, shown in the status bar
+  ([#184](https://github.com/pintaildb/pintaildb/pull/184)).
 
 ### Fixes
 
+- With a database open read-only, temporary tables, views, macros, types, sequences and indexes can be changed and dropped, as in
+  DuckDB. Before, every `DROP`, `INSERT`, `UPDATE`, `DELETE`, `ALTER` and `COMMENT` was refused there, also for temporary ones.
+  `DROP INDEX`, and `COMMENT ON` a macro, type, sequence or index, now also find a temporary one without `temp.` before its name
+  ([#190](https://github.com/pintaildb/pintaildb/pull/190)).
 - Large inserts inside `BEGIN … COMMIT` go to the database file as they run, instead of staying in memory until the commit: 20
   million rows take 63 MB at a `memory_limit` of 1 GB, where they took 2.6 GB. Tables with keys or indexes still need their
   rows in memory, and so do `ALTER TABLE`, `MERGE`, and `UPDATE` or `DELETE` with `RETURNING` later in the same transaction.
@@ -215,6 +225,9 @@
   says how long the server asked to wait ([#149](https://github.com/pintaildb/pintaildb/pull/149)).
 - A read of a remote file that starts slowly is no longer given up for a second request that is just as slow. Such a read could
   take many times as long as it had to, since 0.2.1 ([#187](https://github.com/pintaildb/pintaildb/pull/187)).
+- With `enable_external_access` off, reading an allowed remote file can fail because the folder of the stored secrets is not allowed.
+  The error now says so, and that `SET allow_persistent_secrets=false` helps
+  ([#189](https://github.com/pintaildb/pintaildb/pull/189)).
 - Fields of a struct in GROUP BY can be selected: `SELECT m.a, sum(x) FROM t GROUP BY m` was an error, as were `m.b.c` with
   `GROUP BY m.b`, and `m.a` with `GROUP BY t.m.a`. In HAVING and QUALIFY, `m.a` is now a field of the column `m`, as in DuckDB,
   also where the select list has an alias `m` ([#136](https://github.com/pintaildb/pintaildb/pull/136)).

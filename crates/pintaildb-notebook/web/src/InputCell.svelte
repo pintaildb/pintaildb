@@ -189,7 +189,7 @@
   .name { border: 1px dashed var(--line); background: none; color: var(--mute); font: 12.5px var(--mono); padding: 2px 10px; border-radius: 999px; cursor: pointer; }
   .name:hover { color: var(--ink); border-color: var(--mute); }
   .name.set { border-style: solid; border-color: var(--line); color: var(--type); background: var(--panel); }
-  .name:focus-visible, .naming input:focus-visible, select:focus-visible, .sql:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .name:focus-visible, .naming input:focus-visible, select:focus-visible, .sql:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   .naming { display: inline-flex; align-items: center; gap: 4px; }
   .naming .dollar { font: 12.5px var(--mono); color: var(--ink); }
   .naming input { font: 12.5px var(--mono); width: 14ch; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--ink); }
