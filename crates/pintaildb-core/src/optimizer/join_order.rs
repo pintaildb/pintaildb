@@ -1501,6 +1501,14 @@ impl JoinOrderOptimizer {
                         }
                     }
                 }
+                // what the files say of columns with a dictionary, for groups: joins and filters go without, as a count of
+                // only some of the columns they compare makes their estimates worse
+                let counts = crate::execution::parquet::scan_distinct_counts(scan, wanted.as_deref());
+                for (column, count) in counts.into_iter().take(file_columns).enumerate() {
+                    if let Some(stats) = stats.columns.get_mut(&ColumnBinding::new(*table_index, column)) {
+                        stats.counted = count.map(|count| count as f64);
+                    }
+                }
                 let filters: Vec<BoundExpr> = scan
                     .filters
                     .iter()
@@ -1671,14 +1679,14 @@ impl JoinOrderOptimizer {
                         op.children[0]
                             .column_bindings()
                             .iter()
-                            .map(|b| child.column(b).current)
+                            .map(|b| child.column(b).groups())
                             .collect(),
                     )
                 } else {
                     targets
                         .iter()
                         .map(|target| match &target.kind {
-                            BoundExprKind::ColumnRef { binding, depth: 0 } => Some(child.column(binding).current),
+                            BoundExprKind::ColumnRef { binding, depth: 0 } => Some(child.column(binding).groups()),
                             BoundExprKind::Constant(_) => {
                                 Some(DistinctCount::new(child.cardinality.min(1.0), CountSource::Hll))
                             }
@@ -1989,7 +1997,7 @@ impl JoinOrderOptimizer {
                 }) else {
                     continue;
                 };
-                let mut count = child.column(&binding).current;
+                let mut count = child.column(&binding).groups();
                 count.count = count.count.max(1.0);
                 set_counts.push(count);
             }

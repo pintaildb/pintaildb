@@ -397,6 +397,9 @@
 - GROUP BY on workers with about as many groups as rows no longer groups the rows twice: each worker finds out from its first
   rows whether grouping them before it sends them is worth it. 60 million rows of as many groups on two workers take 3.9
   instead of 5.0 s and 30% less memory ([#171](https://github.com/pintaildb/pintaildb/pull/171)).
+- `GROUP BY` and `DISTINCT` of Parquet columns are planned with the counts of distinct values that the files store. Until now a
+  text column was taken to have as many values as rows, so four groups of 60 million rows looked like 60 million
+  ([#191](https://github.com/pintaildb/pintaildb/pull/191)).
 
 ## 0.2.5
 
