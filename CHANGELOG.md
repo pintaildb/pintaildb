@@ -434,7 +434,8 @@
   rows whether grouping them before it sends them is worth it. 60 million rows of as many groups on two workers take 3.9
   instead of 5.0 s and 30% less memory ([#171](https://github.com/pintaildb/pintaildb/pull/171)).
 - GROUP BY of text columns of Parquet files is added up inside the scan on workers too, as on one machine, where the texts
-  are dictionary-encoded and the aggregates are counts, sums and averages of integers and decimals
+  are dictionary-encoded and the aggregates are counts, sums and averages of integers and decimals: 1.2
+  billion rows in four groups take 0.57 instead of 0.79 s on two workers with 8 threads each
   ([#207](https://github.com/pintaildb/pintaildb/pull/207)).
 - `GROUP BY` and `DISTINCT` of Parquet columns are planned with the counts of distinct values that the files store. Until now a
   text column was taken to have as many values as rows, so four groups of 60 million rows looked like 60 million
