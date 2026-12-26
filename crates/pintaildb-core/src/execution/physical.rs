@@ -8505,8 +8505,14 @@ impl PhysicalOperator for PhysicalAggregate {
         Ok(())
     }
     fn finalize(&self) -> Result<()> {
-        if let Some(ordered) = self.ordered.as_ref().filter(|ordered| ordered.is_started()) {
-            return self.finish_ordered_groups(ordered);
+        if let Some(ordered) = &self.ordered {
+            let written = self.spill.as_ref().is_some_and(|spill| spill.target.has_states());
+            if written {
+                self.start_ordered(ordered)?;
+            }
+            if written || ordered.is_started() {
+                return self.finish_ordered_groups(ordered);
+            }
         }
         // (not locked while threads work on them)
         let mut states = std::mem::take(&mut *self.state.lock());
@@ -8768,8 +8774,7 @@ impl PhysicalAggregate {
     fn add_ordered(&self, groups: &mut OrderedGroups, chunk: &DataChunk, target: Option<&SpillTarget>) -> Result<()> {
         let state = groups.state.get_or_insert_with(|| Box::new(self.new_state()));
         self.sink_uncharged(&self.widen(chunk), state)?;
-        // states of many values are written again and again, as their rows would take more to write and to add later
-        let again = state.bytes / state.groups().max(1) >= REWRITTEN_STATE_BYTES && self.combines_exactly();
+        let again = self.writes_again(state);
         if self.charge_or_spill_states(state, target)? {
             *groups = OrderedGroups {
                 state: None,
@@ -8778,6 +8783,12 @@ impl PhysicalAggregate {
             };
         }
         Ok(())
+    }
+
+    /// Whether `state`, when there is no more room, is written each time rather than once with the rows after it: states
+    /// of many values, as those rows would take more to write and to add later.
+    fn writes_again(&self, state: &AggregateSinkState) -> bool {
+        state.bytes / state.groups().max(1) >= REWRITTEN_STATE_BYTES && self.combines_exactly()
     }
 
     /// Writes what is in memory of `groups` to `target`, if other states of them are there.
@@ -8821,6 +8832,11 @@ impl PhysicalAggregate {
             self.sink_uncharged(chunk, &mut states[0])?;
             if !self.charge_or_fill(&mut states[0])? {
                 return Ok(());
+            }
+            if self.writes_again(&states[0])
+                && let Some(spill) = &self.spill
+            {
+                return self.spill_states(&mut states[0], &spill.target);
             }
             drop(states);
             return self.start_ordered(ordered);
@@ -8870,6 +8886,9 @@ impl PhysicalAggregate {
             if let Some(state) = parts.iter_mut().find_map(|part| part.state.as_mut()) {
                 state.bytes += bytes_left;
                 state.reserved += reserved_left;
+            }
+            if spill.target.has_states() {
+                parts.iter_mut().for_each(|part| part.written = true);
             }
             Ok(parts)
         })
