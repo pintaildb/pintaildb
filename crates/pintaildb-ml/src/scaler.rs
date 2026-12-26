@@ -10,8 +10,9 @@ use pintaildb_core::function::udf::{
     UserFunctions, user_aggregate_function, user_aggregate_set,
 };
 
-use crate::moments::{Buffers, Moments};
-use crate::rows::{Lists, Taken, by_state, different_lengths, inputs_type, invalid, set_list, state_mut};
+use crate::columns::Columns;
+use crate::moments::Buffers;
+use crate::rows::{Lists, Taken, by_state, inputs_type, invalid, set_list, state_mut};
 use crate::wide::Scaled;
 
 /// What `fit_scaler` gives: the mean and the standard deviation (of the rows as they are, not as a sample) of each input.
@@ -42,12 +43,9 @@ pub(crate) fn register(functions: &UserFunctions) -> Result<()> {
 /// `fit_scaler(x)`. As the regressions do, it leaves out rows with a NULL.
 struct FitScaler;
 
-/// The sums of each input.
-type ScalerState = Vec<Moments>;
-
 impl AggregateUdf for FitScaler {
     fn new_state(&self) -> Result<UdfState> {
-        Ok(Box::new(ScalerState::new()))
+        Ok(Box::new(Columns::default()))
     }
 
     fn update(&self, input: &DataChunk, states: &mut [&mut UdfState], rows: &[usize]) -> Result<()> {
@@ -61,25 +59,14 @@ impl AggregateUdf for FitScaler {
         let mut values = Vec::new();
         for group in by_state(&mut taken) {
             let inputs = x.columns("fit_scaler", group, &mut values)?;
-            let state = state_mut::<ScalerState>(states[group[0].of])?;
-            start(state, inputs)?;
-            for (moments, values) in state.iter_mut().zip(values.chunks(group.len())) {
-                moments.add(1, values, &mut buffers)?;
-            }
+            state_mut::<Columns>(states[group[0].of])?.add("fit_scaler", inputs, &values, &mut buffers)?;
         }
         Ok(())
     }
 
     fn combine(&self, sources: &mut [&mut UdfState], targets: &mut [&mut UdfState]) -> Result<()> {
         for (source, target) in sources.iter_mut().zip(targets.iter_mut()) {
-            let (source, target) = (state_mut::<ScalerState>(source)?, state_mut::<ScalerState>(target)?);
-            if source.is_empty() {
-                continue;
-            }
-            start(target, source.len())?;
-            for (source, target) in source.iter().zip(target) {
-                target.combine(source)?;
-            }
+            state_mut::<Columns>(target)?.combine("fit_scaler", state_mut(source)?)?;
         }
         Ok(())
     }
@@ -87,18 +74,17 @@ impl AggregateUdf for FitScaler {
     fn finalize(&self, states: &mut [&mut UdfState], result: &mut Vector) -> Result<()> {
         let (mut mean, mut std) = (Vec::new(), Vec::new());
         for (row, state) in states.iter_mut().enumerate() {
-            let state = state_mut::<ScalerState>(state)?;
-            if state.is_empty() {
+            let state = state_mut::<Columns>(state)?;
+            if state.inputs() == 0 {
                 result.set_null(row, true);
                 continue;
             }
             mean.clear();
             std.clear();
-            for moments in state.iter() {
-                let rows = moments.rows() as f64;
-                mean.push(moments.mean(0));
-                // the variance times rows²
-                let (centred, _) = moments.centred(&moments.sums()?, 0, 0)?;
+            let rows = state.rows() as f64;
+            for input in 0..state.inputs() {
+                mean.push(state.mean(input));
+                let centred = state.variance_by_rows(input)?;
                 let odd = centred.exponent.rem_euclid(2);
                 let root = (centred.mantissa * f64::from(1 + odd)).max(0.0).sqrt();
                 std.push(Scaled::new(root / rows, (centred.exponent - odd) / 2).value());
@@ -117,22 +103,8 @@ impl AggregateUdf for FitScaler {
     }
 
     fn state_bytes(&self, state: &UdfState) -> usize {
-        let of = state.downcast_ref::<ScalerState>();
-        of.map_or(0, |of| {
-            size_of::<ScalerState>()
-                + of.capacity() * size_of::<Moments>()
-                + of.iter().map(Moments::bytes).sum::<usize>()
-        })
-    }
-}
-
-fn start(state: &mut ScalerState, inputs: usize) -> Result<()> {
-    if state.is_empty() {
-        state.resize_with(inputs, Moments::default);
-    }
-    match state.len() {
-        have if have != inputs => Err(different_lengths("fit_scaler", have, inputs)),
-        _ => Ok(()),
+        let of = state.downcast_ref::<Columns>();
+        of.map_or(0, |of| size_of::<Columns>() + of.bytes())
     }
 }
 
