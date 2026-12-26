@@ -386,6 +386,8 @@
   ([#134](https://github.com/pintaildb/pintaildb/pull/134)).
 - Queries on columns of lists, structs and maps in a database file are faster, above all on several threads: only the rows
   that are asked for are read, not a whole row group at once ([#144](https://github.com/pintaildb/pintaildb/pull/144)).
+- Lists and maps take less room in a database file: where each one ends is now compressed as in DuckDB. Existing files get
+  smaller as their tables are saved again ([#145](https://github.com/pintaildb/pintaildb/pull/145)).
 
 ## 0.2.3
 

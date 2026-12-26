@@ -124,15 +124,15 @@ ORDER BY column_id, column_path;
 ```
 
 ```text
-┌─────────────┬─────────────┬──────────────┬──────────────┐
-│ column_name │ column_path │ segment_type │ compression  │
-│   varchar   │   varchar   │   varchar    │   varchar    │
-├─────────────┼─────────────┼──────────────┼──────────────┤
-│ pair        │ [0, 1]      │ BIGINT       │ BitPacking   │
-│ pair        │ [0]         │ BIGINT[]     │ Uncompressed │
-│ info        │ [1, 1]      │ INTEGER      │ Constant     │
-│ info        │ [1, 2]      │ BIGINT       │ BitPacking   │
-└─────────────┴─────────────┴──────────────┴──────────────┘
+┌─────────────┬─────────────┬──────────────┬─────────────┐
+│ column_name │ column_path │ segment_type │ compression │
+│   varchar   │   varchar   │   varchar    │   varchar   │
+├─────────────┼─────────────┼──────────────┼─────────────┤
+│ pair        │ [0, 1]      │ BIGINT       │ BitPacking  │
+│ pair        │ [0]         │ BIGINT[]     │ BitPacking  │
+│ info        │ [1, 1]      │ INTEGER      │ Constant    │
+│ info        │ [1, 2]      │ BIGINT       │ BitPacking  │
+└─────────────┴─────────────┴──────────────┴─────────────┘
 ```
 
 ## Force a method
