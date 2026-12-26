@@ -268,6 +268,10 @@
   later when the file is opened again, outside a transaction. Up to 0.2.4 a filter could also miss the updated rows, checkpoints
   after it failed, and in some cases the file did not open. Check the tables that such a `MERGE` changed
   ([#163](https://github.com/pintaildb/pintaildb/pull/163)).
+- A subquery's own aggregate was taken for one of the outer query written the same way, which gave wrong results or an error: in
+  `SELECT (SELECT sum(x) + (SELECT sum(x) FROM u)) FROM t`, the inner `sum(x)` was that of `t`, not of `u`. Aggregates of the outer
+  query also work in derived tables and CTEs of a subquery, and with a subquery in their FILTER; both were errors
+  ([#167](https://github.com/pintaildb/pintaildb/pull/167)).
 
 ### Performance
 

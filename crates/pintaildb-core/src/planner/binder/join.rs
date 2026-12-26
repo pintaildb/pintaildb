@@ -10,9 +10,9 @@ use super::statements::not_implemented;
 use super::{BindContext, Binder, Binding, UsingColumnSet, binder_error};
 use crate::planner::expression::{BoundExpr, BoundExprKind, ColumnBinding};
 use crate::planner::logical::{JoinCondition, LogicalOperator, LogicalOperatorKind};
+use pintaildb_common::Result;
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::Value;
-use pintaildb_common::{ErrorKind, Result};
 use pintaildb_parser::ast::{
     ComparisonOp, Expr, ExprKind, JoinRef, JoinRefType, JoinType, Literal, NullOrder, OperatorType, OrderByNode,
     OrderType, QueryNode, ResultModifier, SelectNode, SelectStatement, TableRef, TableRefKind, sql_quoted_identifier,
@@ -324,19 +324,13 @@ impl Binder<'_> {
         self.left_of_join.push(left_context);
         // the right side can read the columns of the left side
         let enclosing = std::mem::take(&mut self.correlated);
-        self.outer_contexts
-            .push(self.left_of_join.last().expect("pushed above").clone());
+        let mut left_side = self.left_of_join.last().expect("pushed above").clone();
+        left_side.left_of_lateral = true;
+        self.outer_contexts.push(left_side);
         let right = self.bind_table_ref(&join.right);
         self.outer_contexts.pop();
         let lateral_columns = std::mem::replace(&mut self.correlated, enclosing);
-        // `LateralBinder::BindExpression`: an aggregate of the left side's columns can't be bound in the right side
-        let right = right.map_err(|error| {
-            if error.kind == ErrorKind::NotImplemented && error.message.contains(super::expression::OUTER_AGGREGATE) {
-                binder_error("LATERAL join cannot contain aggregates")
-            } else {
-                error
-            }
-        })?;
+        let right = right?;
         let lateral_columns = lateral_columns.lock().clone();
         let mut left_context = self.left_of_join.pop().expect("pushed above");
         // what the left side does not have is correlated with a query around this one
