@@ -5512,6 +5512,9 @@ struct AggregateSinkState {
 /// than once with the rows after them.
 const REWRITTEN_STATE_BYTES: usize = 1024;
 
+/// About what the rows of a thread take that it has split for [`OrderedGroups`], or that wait for the partitions.
+const SPLIT_ROWS_BYTES: usize = 8 << 20;
+
 /// The groups of a partition whose states take their rows in order ([`PhysicalAggregate::takes_rows_in_order`]).
 #[derive(Debug, Default)]
 struct OrderedGroups {
@@ -8508,6 +8511,11 @@ impl PhysicalOperator for PhysicalAggregate {
         if let Some(ordered) = &self.ordered {
             let written = self.spill.as_ref().is_some_and(|spill| spill.target.has_states());
             if written {
+                if !ordered.is_started()
+                    && let Some(spill) = &self.spill
+                {
+                    self.spill_states(&mut self.state.lock()[0], &spill.target)?;
+                }
                 self.start_ordered(ordered)?;
             }
             if written || ordered.is_started() {
@@ -8775,7 +8783,13 @@ impl PhysicalAggregate {
         let state = groups.state.get_or_insert_with(|| Box::new(self.new_state()));
         self.sink_uncharged(&self.widen(chunk), state)?;
         let again = self.writes_again(state);
-        if self.charge_or_spill_states(state, target)? {
+        // (no rows wait for the partitions of a file)
+        let crowds = |target: &&SpillTarget| target.level == 0 && self.crowds_rows(state);
+        let spills = match target.filter(crowds) {
+            Some(target) => self.spill_states(state, target).map(|()| true)?,
+            None => self.charge_or_spill_states(state, target)?,
+        };
+        if spills {
             *groups = OrderedGroups {
                 state: None,
                 spilled: !again,
@@ -8783,6 +8797,21 @@ impl PhysicalAggregate {
             };
         }
         Ok(())
+    }
+
+    /// Whether the states of all partitions leave too little of the memory limit for the rows that threads split, and
+    /// `state` is one of the larger. Those rows would go to files, from which one thread alone gives them to the
+    /// partitions.
+    fn crowds_rows(&self, state: &AggregateSinkState) -> bool {
+        let Some(spill) = &self.spill else {
+            return false;
+        };
+        let memory = temporary::current();
+        let rows = (memory.threads() * SPLIT_ROWS_BYTES).min(memory.limit() / 2);
+        let most = memory.limit() - rows;
+        memory.can_spill()
+            && spill.reserved.load(Ordering::Relaxed) > most
+            && state.bytes > most / (2 * AGGREGATE_PARTITIONS)
     }
 
     /// Whether `state`, when there is no more room, is written each time rather than once with the rows after it: states
