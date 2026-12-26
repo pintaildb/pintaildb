@@ -296,7 +296,8 @@ test('the keyboard reaches the result tabs, and the theme switches', async ({ pa
   // one set of colours: the menu offers the side only, and the SQL sits in a box of its own
   await menu.click();
   await expect(page.getByRole('menuitemradio', { name: 'Theme: Dark' })).toHaveAttribute('aria-checked', 'true');
-  await expect(page.getByRole('menuitemradio')).toHaveCount(3);
+  await expect(page.getByRole('menuitemradio', { name: /^Theme:/ })).toHaveCount(3);
+  await expect(page.getByRole('menuitemradio', { name: /^Colour:/ })).toHaveCount(4);
   await page.keyboard.press('Escape');
   await expect(page.locator('.query').first()).toHaveCSS('background-color', 'rgb(21, 30, 31)');
 });

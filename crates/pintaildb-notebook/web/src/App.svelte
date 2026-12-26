@@ -44,7 +44,7 @@
   import Sidebar from './Sidebar.svelte';
   import { catalog, forgetCellViews, refreshCatalog } from './catalog.svelte';
   import { inTurn } from './turns';
-  import { chooseTheme, theme, type ThemeChoice } from './theme.svelte';
+  import { choosePalette, chooseTheme, paletteName, palettes, theme, type Palette, type ThemeChoice } from './theme.svelte';
   import SqlCell from './SqlCell.svelte';
 
   type Refs = {
@@ -1344,6 +1344,7 @@
       { id: 'sidebar', label: sidebarOpen ? 'Hide the sidebar' : 'Show the sidebar', group: 'View', run: toggleSidebar },
       { id: 'tables', label: dataShown ? 'Hide the tables' : 'Show the tables', group: 'View', run: toggleData },
       ...themes.map((t) => ({ id: `theme-${t}`, label: `Theme: ${themeName[t]}`, group: 'View', run: () => pickTheme(t) })),
+      ...palettes.map((c) => ({ id: `palette-${c}`, label: `Colour: ${paletteName[c]}`, group: 'View', run: () => pickPalette(c) })),
       { id: 'keys', label: 'Keyboard shortcuts', group: 'View', keys: '?', run: () => (dialog = { kind: 'keys' }) },
       ...outline.map((o, i) => ({ id: `go-${i}`, label: o.named ? `as ${o.text}` : o.text, group: 'Go to', run: () => jumpTo(o.id) })),
       ...notebooks
@@ -1517,6 +1518,10 @@
     }
   }
 
+  function pickPalette(palette: Palette) {
+    choosePalette(palette);
+    menuOpen = false;
+  }
   const themes: ThemeChoice[] = ['system', 'light', 'dark'];
   const themeName = { system: 'System', light: 'Light', dark: 'Dark' };
   function pickTheme(choice: ThemeChoice) {
@@ -1692,6 +1697,12 @@
           {#each themes as t (t)}
             <button type="button" role="menuitemradio" aria-checked={theme.choice === t} onclick={() => pickTheme(t)}>
               <span class="tick" aria-hidden="true">{theme.choice === t ? '✓' : ''}</span>Theme: {themeName[t]}
+            </button>
+          {/each}
+          <hr />
+          {#each palettes as c (c)}
+            <button type="button" role="menuitemradio" aria-checked={theme.palette === c} onclick={() => pickPalette(c)}>
+              <span class="tick" aria-hidden="true">{theme.palette === c ? '✓' : ''}</span>Colour: {paletteName[c]}
             </button>
           {/each}
           <hr />
@@ -2292,6 +2303,8 @@
   .menu { position: absolute; right: 0; top: 40px; z-index: 25; display: flex; flex-direction: column; min-width: 190px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 4px; box-shadow: 0 6px 20px rgb(0 0 0 / 0.15); }
   .menu button { text-align: left; border: 0; background: none; color: var(--ink); font: 14px Inter, system-ui, sans-serif; padding: 7px 10px; border-radius: 6px; cursor: pointer; white-space: nowrap; }
   .menu button:hover, .menu button:focus-visible { background: var(--active); outline: none; }
+  .menu-wrap.notebook > .menu { max-height: calc(100vh - 70px); overflow-y: auto; }
+  .menu-wrap.notebook > .menu > button { flex: none; }
   .conn { font-size: 13px; color: var(--mute); display: flex; align-items: center; gap: 6px; white-space: nowrap; flex-shrink: 0; }
   .conn::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--line); }
   .conn.ok::before { background: var(--ok); }

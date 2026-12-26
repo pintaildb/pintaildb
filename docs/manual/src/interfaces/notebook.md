@@ -940,12 +940,13 @@ named cells, in order. Click one to go to its cell. As you scroll, the one at th
 
 ## Appearance
 
-The **⋯** menu in the header has the theme: System, Light or Dark. The browser remembers the choice, and charts
-follow it.
+The **⋯** menu in the header has the theme (System, Light or Dark) and the colour: **Teal** (the default), **Indigo**,
+**Amber** (paper and brown ink) or **Contrast** (black and white), each with a light and a dark side. The browser
+remembers both, and charts follow light or dark.
 
 A cell has no box: its run button stands in the left margin with a line under it, and looks the same before and after it
 runs. Each query sits in a box of its own, a step off the cell, and its result opens below on white (near-black at
-night). One teal marks what is picked or run: the run buttons, Run all, the selected cell's
+night). One accent, teal unless another colour is chosen, marks what is picked or run: the run buttons, Run all, the selected cell's
 line. Blue is for SQL keywords and a chart's first series. Amber marks what needs a look (a result out of date, a link to renew) and
 red what failed. Every text colour has a contrast of at least 4.5:1 with its background.
 

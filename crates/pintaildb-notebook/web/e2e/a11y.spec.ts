@@ -56,3 +56,26 @@ for (const scheme of ['light', 'dark'] as const) {
     expect(found, found.join('\n')).toEqual([]);
   });
 }
+
+// each colour set has its own light and dark sides: the contrast of both is checked over a table, a chip and the menu
+for (const colour of ['Indigo', 'Amber', 'Contrast']) {
+  test(`no axe problems in the ${colour} colours, and they stay over a reload`, async ({ page }) => {
+    await open(page);
+    await page.getByRole('button', { name: 'Notebook menu' }).click();
+    await page.getByRole('menuitemradio', { name: `Colour: ${colour}` }).click();
+    const found: string[] = [];
+    for (const scheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme: scheme });
+      await page.reload();
+      await expect(page.locator('html')).toHaveAttribute('data-palette', colour.toLowerCase());
+      await runIn(cell(page, 0), 'SELECT range AS n, 1.5 AS amount FROM range(5)');
+      found.push(...(await problems(page, `${scheme} table`)));
+      await showData(page);
+      found.push(...(await problems(page, `${scheme} data pane`)));
+      await page.getByRole('button', { name: 'Notebook menu' }).click();
+      found.push(...(await problems(page, `${scheme} menu`)));
+      await page.keyboard.press('Escape');
+    }
+    expect(found).toEqual([]);
+  });
+}
