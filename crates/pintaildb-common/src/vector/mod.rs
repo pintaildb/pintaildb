@@ -83,6 +83,15 @@ enum Repr {
     },
 }
 
+/// A string that [`Vector::write_made_strs`] writes.
+pub enum MadeStr<F> {
+    /// one of at most [`StringT::INLINE_LENGTH`] bytes: these as a little-endian number, the others zero, and how many
+    /// they are. It stays in registers: a string read back whole just after its parts were written waits for them.
+    Inlined(u128, usize),
+    /// one of as many bytes, which the function writes over zeros
+    Written(usize, F),
+}
+
 /// What tells a function, what it gave for the rows of a dictionary's child, and the cache that stands for that.
 type Derived = (Box<[u8]>, Vector, Arc<DictionaryHashes>);
 
@@ -923,14 +932,11 @@ impl Vector {
         }
     }
 
-    /// Writes strings whose lengths are known before their bytes into rows `0..rows`: `length` gives that of a row, `None`
-    /// for NULL, and `write` fills that many bytes, whose content before is not defined. Short ones, which most are, are
-    /// made in an array of fixed size, with no buffer that grows and no copy of any length.
-    pub fn write_sized_strs(
+    /// Writes strings into rows `0..rows`: `produce` gives that of a row, `None` for NULL.
+    pub fn write_made_strs<F: FnOnce(&mut [u8])>(
         &mut self,
         rows: usize,
-        mut length: impl FnMut(usize) -> Option<usize>,
-        mut write: impl FnMut(usize, &mut [u8]),
+        mut produce: impl FnMut(usize) -> Option<MadeStr<F>>,
     ) {
         let buffer = self.string_buffer();
         let mut nulls = Vec::new();
@@ -938,27 +944,23 @@ impl Vector {
             let mut buffer = buffer.writer();
             // SAFETY: every string written is inlined or lives in `buffer`, this vector's own string buffer.
             let strings = unsafe { self.string_data_mut() };
-            let mut short = [0u8; 32];
-            let mut long = Vec::new();
             for (row, slot) in strings[..rows].iter_mut().enumerate() {
-                let Some(length) = length(row) else {
-                    nulls.push(row);
-                    continue;
-                };
-                *slot = if length <= short.len() {
-                    write(row, &mut short[..length]);
-                    if length <= StringT::INLINE_LENGTH {
-                        StringT::inlined_start(&short, length)
-                    } else {
-                        buffer.add(&short[..length])
+                match produce(row) {
+                    Some(MadeStr::Inlined(word, length)) => {
+                        // the bytes past its length are zero in every inlined string
+                        debug_assert!(length <= StringT::INLINE_LENGTH && word >> (8 * length) == 0);
+                        *slot = StringT::inlined_word(word, length);
                     }
-                } else {
-                    if long.len() < length {
-                        long.resize(length, 0);
+                    Some(MadeStr::Written(length, write)) if length > StringT::INLINE_LENGTH => {
+                        *slot = buffer.add_with(length, write);
                     }
-                    write(row, &mut long[..length]);
-                    buffer.add(&long[..length])
-                };
+                    Some(MadeStr::Written(length, write)) => {
+                        let mut bytes = [0; StringT::INLINE_LENGTH];
+                        write(&mut bytes[..length]);
+                        *slot = StringT::inlined(&bytes[..length]);
+                    }
+                    None => nulls.push(row),
+                }
             }
         }
         for row in nulls {

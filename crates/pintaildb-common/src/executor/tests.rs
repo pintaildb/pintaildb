@@ -441,8 +441,25 @@ fn strings_of_a_known_length() {
         &mut got,
         count,
         |length| length,
+        |bytes, _| bytes,
         |text, out| out.copy_from_slice(text),
     );
+    // half of each: some long ones give a short one
+    let mut half = Vector::new(LogicalType::VARCHAR, count);
+    unary_str_to_sized_str(
+        &input,
+        &mut half,
+        count,
+        |length| length / 2,
+        |bytes, length| bytes & ((1 << (8 * (length / 2))) - 1),
+        |text, out| out.copy_from_slice(&text[..out.len()]),
+    );
+    for (row, length) in lengths.iter().enumerate() {
+        assert_eq!(
+            half.get_value(row),
+            Value::varchar("abcdefghi"[row..=row].repeat(length / 2))
+        );
+    }
     for row in 0..count {
         assert_eq!(got.get_value(row), input.get_value(row));
     }

@@ -13,7 +13,7 @@
 
 use crate::Result;
 use crate::types::{NativeType, StringT};
-use crate::vector::{SelectionVector, Slots, ValidityMask, Vector, VectorType, max_index};
+use crate::vector::{MadeStr, SelectionVector, Slots, ValidityMask, Vector, VectorType, max_index};
 use std::cmp::Ordering;
 use std::convert::Infallible;
 
@@ -559,24 +559,38 @@ pub fn unary_str_to_fixed_str<const N: usize>(
     }
 }
 
-/// [`unary_str_to_str`] where the length of a result follows from that of its string: `length` gives it, and `f` fills
-/// that many bytes (e.g. Base64).
+/// [`unary_str_to_str`] where the length of a result follows from that of its string: `length` gives it, and `long` fills
+/// that many zeros (e.g. Base64). Where both are short enough to be inlined, `short` gives the bytes of the result from
+/// those of the string, as little-endian numbers with zeros past their ends.
 pub fn unary_str_to_sized_str(
     input: &Vector,
     result: &mut Vector,
     count: usize,
     length: impl Fn(usize) -> usize,
-    mut f: impl FnMut(&[u8], &mut [u8]),
+    short: impl Fn(u128, usize) -> u128,
+    long: impl Fn(&[u8], &mut [u8]),
 ) {
     let u = input.to_unified(count);
+    let strings = u.data::<StringT>();
     let constant = input.vector_type() == VectorType::Constant;
     let rows = if constant { 1 } else { count };
     result.prepare_flat(rows);
-    result.write_sized_strs(
-        rows,
-        |i| u.is_valid(i).then(|| length(u.str_at(i).len())),
-        |i, out| f(u.str_at(i), out),
-    );
+    result.write_made_strs(rows, |i| {
+        if !u.is_valid(i) {
+            return None;
+        }
+        let string = &strings[u.sel.get(i)];
+        let made = length(string.len());
+        if made <= StringT::INLINE_LENGTH
+            && let Some((low, high)) = string.inlined_words()
+        {
+            let bytes = u128::from(low) | u128::from(high) << 64;
+            return Some(MadeStr::Inlined(short(bytes, string.len()), made));
+        }
+        let long = &long;
+        let bytes = u.str_at(i);
+        Some(MadeStr::Written(made, move |out: &mut [u8]| long(bytes, out)))
+    });
     if constant {
         result.set_constant();
     }

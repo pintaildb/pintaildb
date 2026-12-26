@@ -962,7 +962,22 @@ fn to_base64(args: &DataChunk, result: &mut Vector) -> Result<()> {
         [18, 12, 6, 0].map(|shift| BASE64[(bits >> shift & 63) as usize])
     };
     let length = |bytes: usize| bytes.div_ceil(3) * 4;
-    executor::unary_str_to_sized_str(args.column(0), result, args.len(), length, |input, out| {
+    // at most 9 bytes, which give up to three groups
+    let short = |bytes: u128, count: usize| {
+        let mut text = 0;
+        for group in 0..count.div_ceil(3) {
+            let [a, b, c, ..] = (bytes >> (24 * group)).to_le_bytes();
+            text |= u128::from(u32::from_le_bytes(digits([a, b, c]))) << (32 * group);
+        }
+        let padding = count.next_multiple_of(3) - count;
+        if padding > 0 {
+            let end = 8 * (count.div_ceil(3) * 4 - padding);
+            let signs = u128::from(u16::from_le_bytes(*b"==")) & ((1 << (8 * padding)) - 1);
+            text = text & ((1 << end) - 1) | signs << end;
+        }
+        text
+    };
+    executor::unary_str_to_sized_str(args.column(0), result, args.len(), length, short, |input, out| {
         let (groups, rest) = input.as_chunks::<3>();
         let (texts, _) = out.as_chunks_mut::<4>();
         for (text, &group) in texts.iter_mut().zip(groups) {
