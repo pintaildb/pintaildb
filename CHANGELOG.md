@@ -35,17 +35,6 @@
   an aggregate of something other than the text it orders by, still combine with new ones without an error, and the result can
   then be wrong too
   ([#92](https://github.com/pintaildb/pintaildb/pull/92)).
-- A statement that names an attached database no longer finds that database's macros, tables, views, types and sequences without
-  its name; after `CREATE MACRO second.abs(a) AS 'second'`, `SELECT abs(-1), second.abs(-1)` returned `second` twice. Write
-  `second.name`, or add the database to `search_path`, whose attached databases are now all searched. A table macro of an
-  attached database that reads a table `t` without its database now reads that of the current database if there is one:
-  create the macro again with `second.t`
-  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
-- `s.t` is an error where `s` is both a database and a schema of the database it is looked up in, as in DuckDB. That can be the
-  open file itself: with `shop.db` open, `shop.t` is an error if it has a schema `shop`. Write `shop.shop.t` for the schema's
-  table or `shop.main.t` for the other. Views, macros, triggers, defaults and generated columns that are saved go on meaning
-  the schema
-  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
 - `bit_and`, `bit_or`, `bit_xor` and `list_bit_and`, `list_bit_or`, `list_bit_xor` take only integers and BIT, as in DuckDB. Over
   whole numbers in a DECIMAL they worked and are an error now: cast them, as in `bit_and(x::BIGINT)` or
   `list_bit_and(xs::BIGINT[])`. Over most other types they gave NULL, a wrong number or a cast error; for BOOLEAN there are
@@ -65,12 +54,6 @@
 - `trim`, `ltrim` and `rtrim` without a second argument take only spaces off, as in DuckDB, and leave tabs and line breaks;
   for those write `trim(s, chr(9) || chr(10) || chr(13) || ' ')`. `reverse` of an ASCII text also swaps a carriage return
   and the line feed after it ([#154](https://github.com/pintaildb/pintaildb/pull/154)).
-- A database on S3, Azure or a web server is no longer opened if the server refuses its log (`.wal`) or does not answer. Until now
-  it opened without its newest changes, and nothing said so. The log of an address with parameters, such as `a.db?token=x`, was
-  not found at all; it is read now. A 403 is an error as well, also where there is no log. S3 gives it if the key may not list
-  the bucket: give the key that right (`s3:ListBucket`). S3 also gives it for signed links: use an `s3://` address with a secret
-  instead, or download the file. A web server that answers 403 for files that aren't there has to answer 404 for the `.wal`
-  ([#158](https://github.com/pintaildb/pintaildb/pull/158)).
 
 ### New features
 
@@ -106,41 +89,15 @@
 
 ### Fixes
 
-- **DuckDB could refuse, or read wrongly, some columns of files that PintailDB 0.1.0 to 0.2.4 wrote.** DuckDB 2.0 stopped at
-  BOOLEAN, TINYINT and UTINYINT columns with "Corrupted RLE segment: array offset is misaligned", and a filter on the values of a
-  MAP column, such as `m['a'] = 5`, could leave out rows without an error; the statistics of UNION columns were wrong too.
-  PintailDB itself reads these files correctly. New files are right. A file written before is repaired by copying it with this
-  version of PintailDB: `ATTACH 'old.db' AS old (READ_ONLY); ATTACH 'new.db' AS new; COPY FROM DATABASE old TO new`. Comments and
-  triggers are not copied, so create them again; `CHECKPOINT` alone does not repair a file
-  ([#156](https://github.com/pintaildb/pintaildb/pull/156)).
-- **Committed changes could be lost, without an error,** in a table of a database file: if a transaction had changed rows of
-  the table that were there before, or had altered or renamed the table or given it a comment, and another statement then
-  deleted or updated some, rows added after that kept their values when a later transaction updated or deleted them.
-  `CHECKPOINT`, or closing the database, could then take forever. Versions up to 0.2.4 are affected. If you change rows or
-  tables in transactions (`BEGIN` … `COMMIT`), check that later changes to rows added in the same session are there, and run
-  missing ones again ([#166](https://github.com/pintaildb/pintaildb/pull/166),
-  [#175](https://github.com/pintaildb/pintaildb/pull/175)).
-- **Saving a view or macro with `UNION`, `EXCEPT` or `INTERSECT` could leave a database file that no longer opened,** in files of
-  the storage versions v1.0.0, v1.2.0 and v1.4.0, also in those made by DuckDB. Files damaged this way open again; the view or macro
-  is still listed, but its text is lost: create it again, or drop it. If DuckDB made the file, look for the text in a copy
-  before you write to the file: `strings COPY.db | grep "CREATE VIEW"`
-  ([#138](https://github.com/pintaildb/pintaildb/pull/138)).
-- `SHOW ALL TABLES` lists a view that can't be used, for example because its table was dropped, and no longer fails
-  ([#138](https://github.com/pintaildb/pintaildb/pull/138)).
-- Statements that name an attached database could read or change a table of the same name in another database, or a temporary
-  one, since 0.1.0. With a temporary table `t`, `INSERT INTO second.t` and `DELETE FROM second.t` changed the temporary table,
-  and views and subqueries beside a table of `second` read `second.t` instead of the `t` they name
-  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
-- A trigger in an attached database wrote to a temporary table that has the name of the table it writes to, and an appender that
-  names a database but no schema did too. The tables a trigger names are now always those of its own database
-  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
-- `PREPARE` of an `INSERT`, `UPDATE` or `DELETE` of a table of an attached database no longer fails with "schema does not exist"
-  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
 - Large inserts inside `BEGIN … COMMIT` go to the database file as they run, instead of staying in memory until the commit: 20
   million rows take 63 MB at a `memory_limit` of 1 GB, where they took 2.6 GB. Tables with keys or indexes still need their
   rows in memory, and so do `ALTER TABLE`, `MERGE`, and `UPDATE` or `DELETE` with `RETURNING` later in the same transaction.
   Large inserts after an `ALTER TABLE` no longer stay in memory until the database is opened again
   ([#117](https://github.com/pintaildb/pintaildb/pull/117)).
+- `CREATE TABLE … AS` inside `BEGIN … COMMIT`, and large inserts into a table made there, go to the database file as they run too:
+  20 million rows take about 300 MB on 8 threads, where they took 3 GB. Until the commit, `rowid` of such a table is a large number, as
+  in DuckDB, and after it the rows are numbered from 0 without gaps
+  ([#135](https://github.com/pintaildb/pintaildb/pull/135)).
 - A transaction that adds rows to a large table no longer reads the whole table into memory when it commits: one row added to
   6 million takes 13 MB and 0.02 s, where it took 1.7 GB and 0.9 s. A large `INSERT` into a table that a transaction made
   keeps to `memory_limit` right after the commit, not only once the database is opened again
@@ -216,11 +173,6 @@
   ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
 - A subquery can read a field of a struct that the query around it groups by: `SELECT (SELECT m.a + 1) FROM t GROUP BY m.a` was
   an error ([#165](https://github.com/pintaildb/pintaildb/pull/165)).
-- A correlated subquery gave wrong results when the query around it groups by an expression and the subquery has the same
-  expression over a column of its own, written without its table: in `SELECT month(o.d), (SELECT count(*) FROM refunds WHERE
-  month(d) = month(o.d)) FROM orders o GROUP BY month(o.d)`, every month counted all refunds. Views and macros with such a query
-  give the right rows without creating them again; tables filled, updated or deleted from by one need a check
-  ([#143](https://github.com/pintaildb/pintaildb/pull/143)).
 - A query in parentheses with its own WITH clause uses its own tables, not those of the same name outside it
   ([#113](https://github.com/pintaildb/pintaildb/pull/113)).
 - `~` after another operator binds to the value that follows it: `5 + ~ 2 & 12` is `(5 + (~2)) & 12`. Saved views keep the
@@ -251,17 +203,6 @@
   so do GROUP BY, DISTINCT, joins and ORDER BY: `İ` equals `i`, and `ΑΣ` equals `ασ`. If a UNIQUE index on `lower(...)`
   or `upper(...)` now has two equal texts, writing to the file gives a "Duplicate key" error until one of the rows or the index
   is dropped ([#108](https://github.com/pintaildb/pintaildb/pull/108)).
-- Filters by a function of a LIST or MAP column with NULLs, such as `len(l) = 3` or `list_sum(l) > 0`, find all their rows. They
-  could find none, also in Parquet files without NULLs, and DELETE and UPDATE with such a filter left rows out
-  ([#127](https://github.com/pintaildb/pintaildb/pull/127)).
-- `list_contains` and other searches in filters on a list column of a Parquet file find their rows where the lists have many NULL
-  elements ([#127](https://github.com/pintaildb/pintaildb/pull/127)).
-- A database file opens again when a table uses a sequence, macro or type of a schema that comes later in the file, in a
-  default, a check, a generated column or an index. Files that earlier versions wrote and could not open any more open too,
-  with all their data ([#115](https://github.com/pintaildb/pintaildb/pull/115)).
-- A database file also opens when a macro or type that a table uses is gone, for example a temporary one: only statements that
-  need it fail, and say what is missing. With an index over such a macro the file can only be read
-  ([#115](https://github.com/pintaildb/pintaildb/pull/115)).
 - Notebook: when a file dropped on the page is refused, for example for its name, the page shows the reason. With a large file it
   could show a lost connection instead ([#139](https://github.com/pintaildb/pintaildb/pull/139)).
 - A query with a subquery such as `x <> ANY (SELECT …)` or `x > ALL (SELECT …)` that is large enough to run on several threads no
@@ -277,10 +218,6 @@
   FILTER or ORDER BY names a column of the outer query, as in `(SELECT count(*) FILTER (WHERE x > 2))`. `sum(x) FILTER (WHERE q > 1)`
   with `x` of the outer query and `q` of the subquery was an error
   ([#151](https://github.com/pintaildb/pintaildb/pull/151)).
-- **A `MERGE` that deletes rows** of a table without constraints, or only CHECK, no longer loses its updates and the rows inserted
-  later when the file is opened again, outside a transaction. Up to 0.2.4 a filter could also miss the updated rows, checkpoints
-  after it failed, and in some cases the file did not open. Check the tables that such a `MERGE` changed
-  ([#163](https://github.com/pintaildb/pintaildb/pull/163)).
 - A subquery's own aggregate was taken for one of the outer query written the same way, which gave wrong results or an error: in
   `SELECT (SELECT sum(x) + (SELECT sum(x) FROM u)) FROM t`, the inner `sum(x)` was that of `t`, not of `u`. Aggregates of the outer
   query also work in derived tables and CTEs of a subquery, and with a subquery in their FILTER; both were errors
@@ -300,8 +237,10 @@
   ([#169](https://github.com/pintaildb/pintaildb/pull/169)).
 - `upper`, `lower`, `reverse`, `trim`, `ltrim`, `rtrim`, `hex` of integers, `unhex`, `from_base64` and `decode` are 2.5 to 7 times
   faster over different ASCII texts and numbers: `max(upper(s))` over 5 million rows takes 0.14 instead of 0.64 s on one thread. Over
-  other texts, `upper`, `lower` and `reverse` take about 0.6 of the time
+  other texts, `reverse` takes about 0.6 of the time
   ([#159](https://github.com/pintaildb/pintaildb/pull/159)).
+- `upper` and `lower` of texts that aren't ASCII are 4 to 5 times faster: `max(upper(s))` over 5 million different ones takes
+  0.18 instead of 0.99 s on one thread ([#178](https://github.com/pintaildb/pintaildb/pull/178)).
 - `median`, `quantile_cont` and `quantile_disc` of many numbers, dates and times find their values on all threads, and no
   longer copy them all into one list first
   ([#148](https://github.com/pintaildb/pintaildb/pull/148)).
@@ -425,6 +364,183 @@
   fast on one thread, and 60 times or more on eight. For every row, each thread asked for the subquery's result, one thread
   after another, so that more threads could make them slower
   ([#172](https://github.com/pintaildb/pintaildb/pull/172)).
+
+## 0.2.5
+
+### Changes that may need attention
+
+- **A `MERGE` that deletes rows could lose changes for good, in all versions up to 0.2.4.** It affects tables in a database file
+  that have no constraints, or only CHECK, if the `MERGE` runs outside `BEGIN` ... `COMMIT`. A primary key, UNIQUE or NOT NULL
+  keeps a table safe. Until the database was closed, the rows looked right. Once it was opened again:
+  - rows that the same `MERGE` updated had their old values;
+  - rows inserted into that table later could be missing;
+  - in some cases, the file didn't open: "a log names a row that does not exist".
+
+  Checkpoints failed after such a `MERGE` too, also the one at closing, with an error such as "index out of bounds". The rows
+  it should delete were deleted. A `MERGE` that inserts at least as many rows as it deletes, and updates none, is not
+  affected.
+
+  **If a program with an older version still has such a database open, save its data before you close it.** Everything is still
+  there: `ATTACH 'new.db' AS new; COPY FROM DATABASE old TO new`, where `old` is the name of the open database, and use the new
+  file from then on. Comments and triggers are not copied.
+
+  **What to check otherwise:** tables that such a `MERGE` changed, and what was inserted into them after it. Lost changes are
+  not in the file. After the update, run the `MERGE` again if its source is still the same, compare the rows inserted later with
+  where they came from, and add the missing ones; or go back to a backup. If the file doesn't open, copy both files,
+  then move the log, `a.db.wal`, away: the database opens as it was at its last checkpoint, without everything that came
+  after it.
+
+  **Until you can update:** put `BEGIN` and `COMMIT` around every `MERGE` that deletes rows, and run `CHECKPOINT` right after it,
+  because of the next fault. Splitting the `MERGE` in two doesn't help.
+
+- **Committed changes could be lost, in all versions up to 0.2.4,** without an error. It affects tables in a database file, and it
+  takes these steps, in one session or several, while the database is open:
+  - a transaction (`BEGIN` ... `COMMIT`) updates or deletes rows that were in the table before it, or changes the table itself
+    with `ALTER TABLE` or `COMMENT ON`;
+  - a later `UPDATE`, `DELETE` or `MERGE` changes the table again;
+  - new rows are inserted;
+  - another transaction updates or deletes some of these new rows. This last change is lost: updated rows keep their old values,
+    and deleted rows are still there.
+
+  A `CHECKPOINT` could then take forever, also the one at closing. If a program doesn't end for that reason, you can stop it:
+  the file isn't damaged, and everything but the lost changes is there when you open it again.
+
+  **What to check:** rows that were changed or deleted in a transaction after they had been added in the same session, before the
+  database was closed or a checkpoint ran. Lost changes are not in the file, so run them again.
+
+  **Until you can update:** run `CHECKPOINT` right after each transaction that updates or deletes rows, or that has an `ALTER TABLE`
+  or `COMMENT ON`.
+
+- **Reports with `GROUP BY` and a subquery could show wrong numbers or wrong groups, in all versions up to 0.2.4,** without an
+  error, if three things come together:
+  - the query groups by an expression such as `month(o.d)`, also as `GROUP BY 1` or by its alias, and not by a plain column;
+  - a subquery in it, in the select list, `HAVING` or elsewhere, uses the same expression over a column of its own that has the
+    same name;
+  - that column is written without its table.
+
+  In `SELECT month(o.d), (SELECT count(*) FROM refunds WHERE month(d) = month(o.d)) FROM orders o GROUP BY month(o.d)`, every
+  month counted all refunds.
+
+  **What to check:** tables that such a query filled with `INSERT` or `CREATE TABLE AS`, or whose rows it changed or removed with
+  `UPDATE`, `DELETE` or `MERGE`, and files written from one with `COPY`. Views and macros give the right results after the
+  update; you don't need to create them again.
+
+  **Until you can update:** write the column with its table, here `month(refunds.d)`. A lambda parameter with the name of the
+  column has the same fault; give it another name.
+
+- **A database opened from a web server, S3 or Azure could be missing its newest rows, in all versions up to 0.2.4,** without an
+  error. The newest changes of a database are in a log beside it, `a.db.wal`, until a checkpoint. If the server refused that log,
+  for example because it was overloaded, the database was opened without it. For addresses with parameters, such as
+  `https://host/a.db?token=x`, the log was looked for at a wrong address and never found. Local files are not affected, and the
+  files on the server were never changed.
+
+  **Such a database now stops with an error, also when the server answers 403 (forbidden) for the log,** as in DuckDB. S3
+  answers 403 for a log that doesn't exist if the key may not list the bucket, and for every signed link, so some databases
+  that opened before no longer do. Give the key the right to list the bucket (`s3:ListBucket`). Instead of a signed link, use an
+  `s3://` address with a secret, or download the file.
+
+- **DuckDB could refuse, or read wrongly, some columns of files that PintailDB wrote, in all versions up to 0.2.4.** DuckDB 2.0
+  stopped at BOOLEAN, TINYINT and UTINYINT columns with "Corrupted RLE segment: array offset is misaligned", and a filter on the
+  values of a MAP column, such as `m['a'] = 5`, could leave out rows without an error. PintailDB itself reads these files
+  correctly, so you only need to act if DuckDB opens them too.
+
+  New files are right. The data in a file written before stays as it is until it is written again, with this version of
+  PintailDB; a checkpoint or `VACUUM` doesn't do that:
+  `ATTACH 'old.db' AS old (READ_ONLY); ATTACH 'new.db' AS new; COPY FROM DATABASE old TO new`. Comments and triggers are not
+  copied; create them again in the new file.
+
+- **Known fault: a subquery that aggregates a field of the outer query can give wrong numbers, in all versions up to this one,**
+  without an error. `SELECT (SELECT sum(m.a)) FROM t`, where `m` is a STRUCT, UNION or MAP column of `t`, gives one row for each row
+  of `t` instead of one row with the sum. `(SELECT count(*) FILTER (WHERE x > 2)) FROM t` has the same fault with ordinary columns,
+  if only the FILTER or ORDER BY of the aggregate names a column of the outer query.
+
+  Write the field as `m['a']`, and the condition as `count(CASE WHEN x > 2 THEN 1 END)`; both give the right result. A field in
+  such a condition needs the brackets too. The fix comes with 0.3.0, as it makes queries errors that run today, among them `SELECT
+  x, (SELECT sum(m.a)) FROM t`: with the aggregate in the outer query, `x` has to be in `GROUP BY`. DuckDB gives the same errors.
+
+- **Known fault: an aggregate in a subquery can be taken for one of the outer query that is written the same way, in all versions
+  up to this one.** It needs a subquery in a subquery: in `SELECT (SELECT sum(x) + (SELECT sum(x) FROM u)) FROM t`, the second
+  `sum(x)` became that of `t`, which gives a wrong number or an error. Write the column of the inner aggregate with its table,
+  here `sum(u.x)`; that gives the right result. The fix comes with 0.3.0.
+
+### Fixes
+
+- A `MERGE` that deletes rows of a table without constraints no longer loses its updates and the rows inserted later when the file is
+  opened again, and checkpoints after it work ([#163](https://github.com/pintaildb/pintaildb/pull/163)).
+- After a transaction that changed a table or its rows, later transactions no longer lose their changes to rows added since, and a
+  checkpoint comes to an end ([#166](https://github.com/pintaildb/pintaildb/pull/166),
+  [#175](https://github.com/pintaildb/pintaildb/pull/175)).
+- In a correlated subquery of a query with `GROUP BY`, an expression over a column of the subquery's own is no longer taken for
+  the same expression in the outer `GROUP BY`. This also holds for a table of the subquery that has the name of an outer one, for
+  the parameter of a lambda, and for subqueries in subqueries ([#143](https://github.com/pintaildb/pintaildb/pull/143)).
+- BOOLEAN, TINYINT and UTINYINT columns are stored so that DuckDB 2.0 can read them, and the statistics of MAP and UNION columns
+  cover the whole table ([#156](https://github.com/pintaildb/pintaildb/pull/156)).
+- A database on a web server, S3 or Azure is no longer opened without its log when the server refuses that log or doesn't answer,
+  and the log of an address with parameters is found ([#158](https://github.com/pintaildb/pintaildb/pull/158)).
+
+## 0.2.4
+
+### Changes that may need attention
+
+- **Writing to a database file could leave it unreadable, in all versions up to 0.2.3,** for PintailDB and for DuckDB, if the file
+  is in the storage format of v1.0.0, v1.2.0 or v1.4.0 and has a view or macro with `UNION`, `EXCEPT` or `INTERSECT`. Files that
+  DuckDB made are affected too. Files in the default format of this version are not. This version opens the damaged files, with
+  all their tables; only the text of the view or macro is lost, and using it says so. Create it again with `CREATE OR REPLACE`.
+  If DuckDB made the file, the old text is often still in it: before you write to the file again, look in a copy with
+  `strings COPY.db | grep "CREATE VIEW"`.
+- **Statements that use an attached database could read or change the wrong table, in all versions up to 0.2.3,** if the same name
+  exists in both databases or as a temporary table. Everyone who uses `ATTACH` with a second database should update; sessions
+  with one database are not affected. Until you can update: write every table with its database and schema (`shop.main.t`,
+  `second.main.t`), and don't give a temporary table or a macro a name that an attached database uses. The update doesn't repair
+  rows that were written to the wrong table or removed from it: check tables that you changed with such statements.
+- **A database file with several schemas could fail to open again, in 0.2.3 and earlier,** with an error such as "Sequence with
+  name s does not exist!", if a table uses a sequence, macro or type of another schema in a default, a check, a generated
+  column or an index. The data is all there: this version opens such files, and you don't need to repair anything.
+- **Filters that use a function of a LIST or MAP column could miss rows, in 0.2.3 and earlier,** without an error, for example
+  `WHERE len(l) = 3`. It happens in tables of more than 122,880 rows if some rows have no list (NULL), and in Parquet files of any
+  size, also without such rows. `DELETE` and `UPDATE` with such a filter left rows out. A `DELETE` can simply be run again after
+  the update; check the rows that an `UPDATE` should have changed. Until you can update: write the filter as
+  `len(coalesce(l, NULL)) = 3`.
+- A statement whose names now mean two databases, where it wrote only one by mistake, can be an error: for example
+  `SELECT nextval('s'), nextval('second.s')` with a sequence `s` in both, as one transaction can't write two databases.
+
+### Fixes
+
+- When a statement named an attached database, as in `second.t`, its other names were looked up in `second` first.
+  `UPDATE second.w SET x = 'new' WHERE i IN (SELECT i FROM t)` read `second.t` instead of your own `t` and could change the wrong
+  rows, and `SELECT abs(-1), second.f(1)` could call a macro `abs` of `second`. These names now follow the search path. One that
+  is found nowhere else is still looked up in `second`
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- With a temporary table `t`, `INSERT INTO second.t`, `UPDATE`, `DELETE`, `TRUNCATE`, `ALTER TABLE` and `DROP TABLE` changed the
+  temporary table, and so did appenders and triggers that write to such a table
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- Views and generated columns of an attached database could use a macro of the same name from your own database, and gave wrong
+  results. They are computed when they are read, so they are right after the update
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- If a file has a schema `shop` and a database is also called `shop`, `shop.t` in a saved macro and `nextval('shop.s')` in a view
+  could mean that database. They mean the file's own schema now
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- `PREPARE` of an `INSERT`, `UPDATE` or `DELETE` of a table of an attached database no longer fails with "schema does not exist"
+  ([#110](https://github.com/pintaildb/pintaildb/pull/110)).
+- A database file opens whatever the order of its schemas; the defaults, checks, generated columns and indexes of a table can use
+  sequences, macros and types of any of them
+  ([#115](https://github.com/pintaildb/pintaildb/pull/115)).
+- A database file also opens if a macro or type that a table uses is gone, such as a temporary one. Only statements that need it
+  fail, and say what is missing. If an index needs it, the file can only be read; `EXPORT DATABASE` and `IMPORT DATABASE` into a
+  new file, without that `CREATE INDEX` in `schema.sql`, make it writable again
+  ([#115](https://github.com/pintaildb/pintaildb/pull/115)).
+- Views and macros with `UNION`, `EXCEPT` or `INTERSECT` are saved in full in files of older storage formats
+  ([#112](https://github.com/pintaildb/pintaildb/pull/112)).
+- A checkpoint checks that what it wrote of the tables, views and macros can be read before the file switches to it. If not, the
+  file keeps its last state
+  ([#112](https://github.com/pintaildb/pintaildb/pull/112)).
+- `SHOW ALL TABLES` no longer fails if a view can't be used, for example because its table was dropped
+  ([#112](https://github.com/pintaildb/pintaildb/pull/112)).
+- Filters by a function of a LIST or MAP column with NULLs, such as `len(l) = 3` or `list_sum(l) > 0`, find all their rows. They
+  could find none, also in Parquet files without NULLs, and DELETE and UPDATE with such a filter left rows out
+  ([#127](https://github.com/pintaildb/pintaildb/pull/127)).
+- `list_contains` and other searches in filters on a list column of a Parquet file find their rows where the lists have many NULL
+  elements ([#127](https://github.com/pintaildb/pintaildb/pull/127)).
 
 ## 0.2.3
 
