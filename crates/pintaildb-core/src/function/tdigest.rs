@@ -81,8 +81,7 @@ fn cmp_mean(a: &Centroid, b: &Centroid) -> Ordering {
 /// more than `maxUnprocessed`, it is dirty.
 pub const DIGEST_BLOCK: usize = 801;
 
-/// The end of the centroids a digest is compressed to. Its numbers stay in registers from one value to the next: nothing
-/// that is called gets a pointer to it.
+/// The end of the centroids a digest is compressed to.
 struct Compression<'a> {
     digest: &'a TDigest,
     /// the centroid that values still go into
@@ -94,6 +93,7 @@ struct Compression<'a> {
 }
 
 impl Compression<'_> {
+    /// Takes the next centroid.
     #[inline(always)]
     fn take(&mut self, centroid: Centroid, processed: &mut Vec<Centroid>) {
         let weight = self.weight + centroid.weight;
@@ -105,6 +105,30 @@ impl Compression<'_> {
             self.last = centroid;
         }
         self.weight = weight;
+    }
+
+    /// Takes centroids that follow each other. Many go into the last one, each of which waits for the one before, so
+    /// they do that in a loop without a call: a call would have the numbers leave the registers.
+    #[inline]
+    fn take_all<T: Weighted>(&mut self, centroids: &[T], processed: &mut Vec<Centroid>) {
+        let mut rest = centroids.iter().map(T::centroid);
+        loop {
+            let (mut last, mut weight, limit) = (self.last, self.weight, self.limit);
+            let next = rest.find(|centroid| {
+                let more = weight + centroid.weight;
+                let fits = more <= limit;
+                if fits {
+                    last.add(centroid);
+                    weight = more;
+                }
+                !fits
+            });
+            (self.last, self.weight) = (last, weight);
+            let Some(next) = next else {
+                return;
+            };
+            self.take(next, processed);
+        }
     }
 }
 
@@ -830,9 +854,7 @@ impl TDigest {
             }
             end.take(*old, &mut processed);
         }
-        for new in &sorted[at..] {
-            end.take(new.centroid(), &mut processed);
-        }
+        end.take_all(&sorted[at..], &mut processed);
         let last = end.last;
         processed.push(last);
         self.min = std_min(self.min, processed[0].mean);
