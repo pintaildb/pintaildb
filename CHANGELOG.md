@@ -260,6 +260,8 @@
   next checkpoint, nor do the deleted rows come back. It took rows added since the last checkpoint, before the transaction or in
   it. Databases that were closed normally kept all rows in our checks
   ([#193](https://github.com/pintaildb/pintaildb/pull/193)).
+- A `GROUP BY` over tens of millions of rows with millions of groups could run forever where one group has many of the later
+  rows ([#201](https://github.com/pintaildb/pintaildb/pull/201)).
 
 ### Performance
 

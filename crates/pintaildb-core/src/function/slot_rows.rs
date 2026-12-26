@@ -1433,11 +1433,16 @@ impl KeyTable {
         })
     }
 
-    /// An empty one of the same kind and size.
+    /// An empty one of the same kind and size, or a small one if the groups are packed: it has slots, whose number is a
+    /// power of two, as no other can be searched.
     pub fn empty_like(&self) -> Self {
+        let slots = match self.index {
+            Some(_) => 2 * BLOCK,
+            None => self.rows.slots(),
+        };
         Self {
             rows: SlotRows {
-                words: vec![0; self.rows.words.len()],
+                words: vec![0; slots * self.rows.stride],
                 stride: self.rows.stride,
                 cells: self.rows.cells.clone(),
                 values: Vec::new(),
@@ -1738,6 +1743,16 @@ impl KeyTable {
         }
     }
 
+    /// Finds the slot of `key`, of `width` words, all numbers, and counts a row of it, whether or not the groups are packed.
+    #[inline(always)]
+    fn find_number_key<const K: usize>(&mut self, key: &[u64], width: usize) {
+        match self.index.is_some() {
+            // (which has no free slots, where a search for a new key would not end)
+            true => self.find_packed::<K>(key, width),
+            false => self.find_numbers::<K>(key, width),
+        }
+    }
+
     /// Finds the slot of each of `rows`, of `width` words that start with a key of `K` numbers, and counts the row.
     fn find_numbers<const K: usize>(&mut self, rows: &[u64], width: usize) {
         let stride = self.rows.stride;
@@ -1801,7 +1816,7 @@ impl KeyTable {
         }
     }
 
-    /// Puts groups in, before the table is packed, that were looked up elsewhere: those at the places `groups` of `keys` and of `lists`, their
+    /// Puts groups in that were looked up elsewhere: those at the places `groups` of `keys` and of `lists`, their
     /// states by aggregate, which have to be of the kinds it [`takes`](Self::takes). `texts` are those of `keys`.
     pub fn absorb(&mut self, keys: &Keys, texts: &[&[u8]], lists: &[StateList], groups: &[u32]) {
         self.reserve(groups.len());
@@ -1826,10 +1841,10 @@ impl KeyTable {
                     let slot = self.find_texts(&key, &bytes);
                     self.ids.push(slot);
                 }
-                (false, 1) => self.find_numbers::<1>(&key, width),
-                (false, 2) => self.find_numbers::<2>(&key, width),
-                (false, 3) => self.find_numbers::<3>(&key, width),
-                (false, _) => self.find_numbers::<4>(&key, width),
+                (false, 1) => self.find_number_key::<1>(&key, width),
+                (false, 2) => self.find_number_key::<2>(&key, width),
+                (false, 3) => self.find_number_key::<3>(&key, width),
+                (false, _) => self.find_number_key::<4>(&key, width),
             }
         }
         targets.extend(self.ids.iter().copied().zip(groups.iter().copied()));
@@ -1872,10 +1887,10 @@ impl KeyTable {
                     let slot = self.find_texts(&key, &bytes);
                     self.ids.push(slot);
                 }
-                (false, 1) => self.find_numbers::<1>(&key, width),
-                (false, 2) => self.find_numbers::<2>(&key, width),
-                (false, 3) => self.find_numbers::<3>(&key, width),
-                (false, _) => self.find_numbers::<4>(&key, width),
+                (false, 1) => self.find_number_key::<1>(&key, width),
+                (false, 2) => self.find_number_key::<2>(&key, width),
+                (false, 3) => self.find_number_key::<3>(&key, width),
+                (false, _) => self.find_number_key::<4>(&key, width),
             }
         }
         for (i, cell) in self.rows.cells.iter().enumerate() {
@@ -1920,10 +1935,10 @@ impl KeyTable {
                 let slot = self.find_texts(key, bytes);
                 self.ids.push(slot);
             }
-            (false, 1) => self.find_numbers::<1>(key, 1),
-            (false, 2) => self.find_numbers::<2>(key, 2),
-            (false, 3) => self.find_numbers::<3>(key, 3),
-            (false, _) => self.find_numbers::<4>(key, 4),
+            (false, 1) => self.find_number_key::<1>(key, 1),
+            (false, 2) => self.find_number_key::<2>(key, 2),
+            (false, 3) => self.find_number_key::<3>(key, 3),
+            (false, _) => self.find_number_key::<4>(key, 4),
         }
         let stride = self.rows.stride;
         let state = &mut self.rows.words[self.ids[0] as usize * stride..][..stride];
@@ -1989,10 +2004,10 @@ impl KeyTable {
                     let slot = self.find_texts(key, &other.bytes);
                     self.ids.push(slot);
                 }
-                (false, 1) => self.find_numbers::<1>(key, width),
-                (false, 2) => self.find_numbers::<2>(key, width),
-                (false, 3) => self.find_numbers::<3>(key, width),
-                (false, _) => self.find_numbers::<4>(key, width),
+                (false, 1) => self.find_number_key::<1>(key, width),
+                (false, 2) => self.find_number_key::<2>(key, width),
+                (false, 3) => self.find_number_key::<3>(key, width),
+                (false, _) => self.find_number_key::<4>(key, width),
             }
             let stride = self.rows.stride;
             let to = &mut self.rows.words[self.ids[0] as usize * stride..][..stride];
@@ -2452,6 +2467,55 @@ mod tests {
         };
         assert!(packed.groups > 30_000);
         assert_eq!(groups(&packed), groups(&slots));
+    }
+
+    /// A table whose groups are one after another takes those of another table, and single keys, as any does.
+    #[test]
+    fn packed_groups_take_others() {
+        let table = || KeyTable {
+            rows: SlotRows {
+                words: vec![0; 2 * BLOCK * 2],
+                stride: 2,
+                cells: cells(vec![CellKind::Count], 2),
+                values: Vec::new(),
+            },
+            shape: KeyShape::new(&[LogicalType::BIGINT]).unwrap(),
+            groups: 0,
+            bytes: Vec::new(),
+            ids: Vec::new(),
+            spare: Vec::new(),
+            index: None,
+        };
+        let block = |at: u64| RowBlock {
+            words: (at * 256..(at + 1) * 256).collect(),
+            nulls: false,
+            bytes: Vec::new(),
+        };
+        let blocks: Vec<RowBlock> = (0..200).map(block).collect();
+        let (mut packed, mut other) = (table(), table());
+        packed.add_many(&blocks);
+        assert!(packed.is_packed());
+        // half of its groups are there already
+        other.add_all(&(100..300).map(block).collect::<Vec<_>>());
+        packed.merge(&other);
+        assert_eq!(packed.groups, 300 * 256);
+        let mut groups: Vec<(u64, u64)> = packed.rows.words.chunks_exact(2).map(|row| (row[1], row[0])).collect();
+        groups.sort_unstable();
+        let expected: Vec<(u64, u64)> = (0..300 * 256)
+            .map(|key| (key, if (100 * 256..200 * 256).contains(&key) { 2 } else { 1 }))
+            .collect();
+        assert!(groups == expected);
+        // a table like it is any empty one, and not of as many slots as it has groups
+        packed.add_all(&[block(1000)]);
+        packed.add(&RowBlock {
+            words: vec![1 << 40],
+            ..RowBlock::default()
+        });
+        assert!(packed.is_packed() && !packed.groups.is_power_of_two());
+        let mut like = packed.empty_like();
+        assert!(like.rows.slots().is_power_of_two());
+        like.add_all(&blocks);
+        assert_eq!(like.groups, 200 * 256);
     }
 
     /// Rows with sums that leave 64 bits and the values zero stands for, added by two threads of which one had looked
