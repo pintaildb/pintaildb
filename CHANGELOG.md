@@ -256,6 +256,10 @@
   rows of the sample. It gave the matching rows of the whole table
   ([#179](https://github.com/pintaildb/pintaildb/pull/179)).
 - The notebook run history refuses a path that leads outside its folder. Snapshot CSV files put a `'` in front of a text that starts with `=`, `@`, `+` or `-`, so a spreadsheet does not run it as a formula ([#194](https://github.com/pintaildb/pintaildb/pull/194)).
+- Rows added after a transaction altered a table and deleted its last rows are no longer lost when the program is killed before the
+  next checkpoint, nor do the deleted rows come back. It took rows added since the last checkpoint, before the transaction or in
+  it. Databases that were closed normally kept all rows in our checks
+  ([#193](https://github.com/pintaildb/pintaildb/pull/193)).
 
 ### Performance
 
