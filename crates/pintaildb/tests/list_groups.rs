@@ -170,3 +170,53 @@ fn groups_in_files() {
     drop(c);
     let _ = std::fs::remove_dir_all(directory);
 }
+
+/// New groups come all along the input, also after the states of their partition went to files for the second time.
+#[test]
+fn groups_that_come_late() {
+    let directory = std::env::temp_dir().join(format!("list_groups_late_{}.tmp", std::process::id()));
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    c.query(&format!("SET temp_directory = '{}'", directory.display()))
+        .unwrap();
+    c.query("CREATE TABLE t AS SELECT i, (hash(i) % 1000003)::VARCHAR AS s FROM range(1200000) r(i)")
+        .unwrap();
+    let all = [
+        // short lists, written once
+        (30, "list(i) AS a, string_agg(s, ',') AS b"),
+        // long ones, written again each time
+        (300, "list(s) AS a, string_agg(s, ',') AS b"),
+        // states that are not combined
+        (300, "list(i) AS a, corr(i, length(s)) AS b"),
+        // the rows that ORDER BY holds back
+        (30, "list(i ORDER BY s) AS a, count(*) AS b"),
+        (
+            300,
+            "string_agg(s, ',' ORDER BY s, i) AS a, approx_quantile(i, 0.5) AS b",
+        ),
+    ];
+    for (size, list) in all {
+        let sql = format!(
+            "SELECT count(*), sum(rows), bit_xor(hash(g, a, b)) \
+             FROM (SELECT i // {size} AS g, count(*) AS rows, {list} FROM t GROUP BY g)"
+        );
+        c.query("RESET memory_limit").unwrap();
+        c.query("SET debug_force_external = false").unwrap();
+        c.query("SET threads = 1").unwrap();
+        let one = rows(&mut c, &sql);
+        assert!(one[0].starts_with(&format!("{}|1200000|", 1200000 / size)), "{one:?}");
+        for (threads, limit) in [(1, "30MB"), (8, "30MB"), (16, "30MB")] {
+            c.query(&format!("SET threads = {threads}")).unwrap();
+            c.query(&format!("SET memory_limit = '{limit}'")).unwrap();
+            for force in [false, true] {
+                c.query(&format!("SET debug_force_external = {force}")).unwrap();
+                assert_eq!(
+                    rows(&mut c, &sql),
+                    one,
+                    "{threads} threads, {limit}, forced: {force}: {sql}"
+                );
+            }
+        }
+    }
+    drop(c);
+    let _ = std::fs::remove_dir_all(directory);
+}
