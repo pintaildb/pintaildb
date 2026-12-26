@@ -1,7 +1,7 @@
-# Machine learning in SQL: design draft
+# Machine learning in SQL: design
 
-Status, 2026-12-25: agreed. Steps 1 and 2 of §8 are written, not merged; the rest is not built. It covers the first set of functions: metrics, data preparation,
-and linear and ridge regression with prediction. §10 says what comes after.
+Status, 2026-12-25: agreed. Each step of §8 is a pull request of its own. This covers the first functions: metrics, data preparation, linear
+and ridge regression with prediction, and naive Bayes. §10 says what comes after.
 
 ## 1. Goal
 
@@ -90,23 +90,23 @@ The label or true value comes first, the prediction second. Rows with a NULL in 
 | Function | As a macro over |
 |---|---|
 | `mse`, `rmse`, `mae` | `avg` |
-| `r2_score` | `avg`, `var_pop` |
 | `accuracy` | `avg` |
-| `precision_score`, `recall_score`, `f1_score` | `count(*) FILTER`; labels are BOOLEAN |
+| `precision_score`, `recall_score` | `avg` of the rows predicted TRUE, and of those that are; labels are BOOLEAN, or numbers with 0 as FALSE |
+| `f1_score` | `count_if` |
 | `log_loss` | `avg` of logarithms, probabilities kept within 1e-15 of 0 and 1 |
-| `roc_auc` | an aggregate of its own |
+| `r2_score`, `roc_auc` | aggregates of their own |
 
 As macros they get what the built-in aggregates have (threads, spilling, exact sums) for no new kernels. They work with
 `GROUP BY`. A metric that divides by zero gives NULL. The limits of macros (§2) remain:
 
 - Instead of `rmse(y, p) FILTER (c)`, write `rmse(CASE WHEN c THEN y END, p)`, as rows with a NULL are left out.
-- `OVER` works for those with one aggregate (`mse`, `rmse`, `mae`, `accuracy`, `log_loss`), not for the others.
+- `OVER` works for those with one aggregate, which are all but `f1_score`.
 
 If users miss these, a metric can become a real aggregate later under the same name.
 
-`roc_auc(label, score)` has to sort all scores. Its state keeps a score and a label per row, and the result is counted in
-integers with ties as half, so the order of the rows doesn't matter. The manual also gives the form with `rank()`, which
-spills to disk, for data that doesn't fit.
+`r2_score` takes the exact sums of the fit (§4), so it does not depend on the order of the rows. `roc_auc(label, score)` has to
+sort all scores. Its state keeps those of each label, and the result is counted in whole numbers with ties as half, so the order
+of the rows doesn't matter there either.
 
 A confusion matrix is `SELECT label, prediction, count(*) ... GROUP BY ALL`, so it gets a line in the manual, not a function.
 
@@ -114,14 +114,50 @@ A confusion matrix is `SELECT label, prediction, count(*) ... GROUP BY ALL`, so 
 
 | Function | Kind | What it does |
 |---|---|---|
-| `ml_split(key, fraction, seed := 0)` | macro | TRUE for about `fraction` of the keys, always the same ones: `hash(key, seed) / 2^64 < fraction` |
+| `ml_split(key, fraction, seed := 0)` | macro | TRUE for about `fraction` of the keys, always the same ones: `hash(hash(key, seed)) / 2^64 < fraction` |
 | `one_hot(value, categories)` | macro | a list of 0 and 1, a place per category; all 0 for others, NULL for NULL |
 | `fit_scaler(x)` | aggregate | `STRUCT(mean DOUBLE[], std DOUBLE[])` |
 | `scale(scaler, x)` | scalar | `(x - mean) / std` for each element; 0 where `std` is 0 |
 
 The split goes by a key, not by `random()`, so that a row stays on its side when the query runs again or the table grows, and
 all rows of one customer can stay together. It lasts as long as `hash` gives the same values; if `hash` ever changes, that is a
-breaking change for the changelog. Binning exists already (`equi_width_bins`).
+breaking change for the changelog, and a test fails. A fraction that isn't between 0 and 1 is an error. Binning exists already (`equi_width_bins`).
+
+### 3.4 Classification: naive Bayes
+
+| Function | Kind | Result |
+|---|---|---|
+| `naive_bayes(label, x)` | aggregate | model |
+| `naive_bayes_predict(model, x)` | scalar | the most likely class, of the type of the label |
+| `naive_bayes_proba(model, x)` | scalar | `MAP(label, DOUBLE)`: the probability of each class |
+
+This is Gaussian naive Bayes: in each class, each input is taken to follow a normal distribution of its own, independent of the
+others. The label is `VARCHAR`, `BIGINT` or `BOOLEAN`, an overload each; smaller integers and enums are cast, and the
+other types need a cast in the query. The model:
+
+```sql
+STRUCT(classes T[], n BIGINT[], mean DOUBLE[][], var DOUBLE[][])
+```
+
+`classes` is sorted, and the other fields have a place per class: its rows, and the mean and the variance of each input in it.
+
+- **One pass.** Per class, the sums of each input and of its square, which `fit_scaler` also keeps (`columns.rs`). They are exact, so the
+  model has the same digits in any order of the rows and on any number of threads.
+- **How likely a class is before its inputs are seen** is its share of the rows, as in scikit-learn.
+- **An input that is constant in a class** would have the variance 0, and any other value would rule the class out. As in scikit-learn, a
+  billionth of a variance over all classes is added. scikit-learn takes that of the input that varies most, so one input in large
+  units (a timestamp) blurs those in small ones. Here each input gets its own, so its unit does not matter. Where the inputs have
+  similar sizes, the two agree to about 9 digits.
+- **An input that is constant in all rows** has the variance 0 in the model, as there is nothing to take a billionth of. It is left out of
+  the score of every class, also for a new row with another value: the rows fitted say nothing about that. The same holds for a
+  variance too small for its inverse to be a DOUBLE. So nothing is divided by 0, and a score is always a finite number: one that
+  would be infinite, for a value extremely far from a class, is the lowest DOUBLE.
+- **Rows** follow §3.1: a NULL in the label or in `x` leaves the row out of the fit, and `x` with a NULL gives NULL. NaN and infinity are
+  errors, also when predicting, as a class has no way to say "not a number".
+- **Memory:** 96 bytes per input and class, for each group and each thread that sees it. A state grows when its group gets a new class, and
+  only rows of new groups can go to disk, so many groups need room for all their classes.
+- **1000 classes at most**, as more is almost always an ID given as the label by mistake.
+- Between classes that are equally likely, the first wins.
 
 ## 4. How the fit works
 
@@ -178,8 +214,8 @@ call, so the factors are cut into halves whose products are exact (Dekker): the 
 `update` gets a chunk and the group of each row. It checks the lengths, turns the lists into columns of a block, multiplies pairs
 of columns into a buffer, and calls `add_all`. With many small groups the runs are short, so there it adds a row at a time.
 
-A row costs about `p²/2` products, each added twice. **How fast that is has not been measured.** Step 2 of §8 measures it first,
-and compares keeping `e` with leaving it out.
+A row costs about `p²/2` products, each added twice. On x86_64 it takes 8 ns with 1
+input, 154 ns with 10 and 11.5 µs with 100. Leaving `e` out would make it about three times as fast (§9, 4).
 
 ### 4.5 Memory
 
@@ -211,24 +247,29 @@ fn state_bytes(&self, state: &UdfState) -> usize { 0 }
 
 Step 1 showed that this is enough for many groups with large states: writing the states themselves to disk is not needed.
 
-`UserFunctions` gets `register_macro`, so that the macros live in the crate and are absent when the feature is off.
+`UserFunctions` gets `register_macro`, so that the macros live in the crate and are absent when the feature is off. A macro or
+function of the user's with the same name is found first.
 
 ## 6. The crate
 
 `crates/pintaildb-ml`, built like `pintaildb-fts`: `register(&UserFunctions)`, called by `pintaildb-main` behind the feature `ml`.
 
 ```
-src/lib.rs         registration and macros
+src/lib.rs         registration
+src/macros.rs      the functions that are macros
+src/rows.rs        reading lists of inputs
 src/moments.rs     the sums of products
 src/wide.rs        exact arithmetic on the sums
 src/solve.rs       centring, scaling, Cholesky
 src/linear.rs      linear_regression, ridge_regression, linear_predict
+src/columns.rs     the sums of each input alone
 src/scaler.rs      fit_scaler, scale
-src/roc_auc.rs
+src/bayes.rs       naive_bayes, naive_bayes_predict, naive_bayes_proba
+src/metrics.rs     r2_score, roc_auc
 ```
 
-It depends on `pintaildb-common` and `pintaildb-core`; `ExactSum` has to be public from the core. `moments.rs` is also what naive
-Bayes and PCA need later.
+It depends on `pintaildb-common` and `pintaildb-core`; `ExactSum` has to be public from the core. `moments.rs` is also what PCA
+needs later.
 
 A database that has its own macro named `rmse` keeps it: a user's macro is found before a built-in function (tried with `stem`).
 A saved model is a plain STRUCT, so a file with models opens without the feature.
@@ -252,8 +293,9 @@ Each is a pull request that is useful alone.
 | 1 | `feat(execution): aggregates from crates on all threads` | an order-independent test aggregate uses 8 threads, and its states count against `memory_limit` |
 | 2 | `feat(sql): linear and ridge regression` | the crate, `linear_regression`, `ridge_regression`, `linear_predict`; §7 passes; speed measured for 10 and 100 inputs |
 | 3 | `feat(sql): metrics and data preparation` | §3.2 and §3.3, with a page in the manual |
+| 4 | `feat(sql): naive Bayes` | §3.4, checked against scikit-learn |
 
-2 needs 1, for its threads and memory. 3 needs the crate of 2.
+2 needs 1, for its threads and memory. 3 needs the crate of 2, and 4 the sums of `fit_scaler` in 3.
 
 ## 9. Decisions needed
 
@@ -261,12 +303,17 @@ Each is a pull request that is useful alone.
    format, and gives a model per group. `CREATE MODEL` can come later on top, when models are too large for a STRUCT.
 2. **Is `ml` on by default?** Proposed: yes, as `fts` is, since it adds little code and no dependency.
 3. **A new crate on crates.io, `pintaildb-ml`.** It has to be published before `pintaildb-main`, and needs a yes before the release.
-4. **Two sums for each product.** Proposed: yes, for the timestamp case, unless step 2 shows that it costs too much. The other choice is
-   one sum and an error for such columns.
+4. **Two sums for each product.** Yes, for the timestamp case. They make adding a row about three times as slow (154 ns against 48
+   for 10 inputs, x86_64). Two ways around it did not pay off. One sum after taking away each state's first row gives other digits
+   for each split of the rows, and is worse for nearly dependent inputs. FMA through a copy of the loops for x86-64-v3 made
+   whole queries only 2 to 5% faster.
+
+5. **Names of the metrics and of the preparation functions.** Short ones, as in scikit-learn, without a prefix (decided on 2026-12-25). A
+   user's own macros, tables and columns with these names keep working.
 
 ## 10. After this
 
-1. **From the same sums:** naive Bayes, PCA, linear discriminant analysis. Small additions to `moments.rs`.
+1. **From the same sums:** PCA, linear discriminant analysis. Small additions to `moments.rs`.
 2. **Several passes over the data:** logistic regression and k-means. These need an operator that reads its input again, from
    memory or disk, until the model settles. That is a design of its own.
 3. **Trees:** decision tree, random forest, gradient boosting, on the operator of 2.

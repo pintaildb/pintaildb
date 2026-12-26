@@ -247,7 +247,10 @@ impl ExchangeTransport for InMemoryTransport {
         let ready = |state: &State| {
             state.failure.is_some()
                 || state.producers_left == 0
-                || state.partitions.get(partition).is_none_or(|p| sequence < p.next())
+                || state
+                    .partitions
+                    .get(partition)
+                    .is_none_or(|p| p.left || sequence < p.next())
         };
         if !ready(&state) {
             exchange.changed.wait_for(&mut state, timeout);

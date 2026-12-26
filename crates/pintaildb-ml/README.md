@@ -1,7 +1,8 @@
 # pintaildb-ml
 
-Machine learning in SQL: `linear_regression` and `ridge_regression` fit a model as an aggregate, and `linear_predict` uses it. A
-model is an ordinary STRUCT value. `pintaildb-main` registers the functions with the `ml` feature, which is on by default.
+Machine learning in SQL: `linear_regression` and `ridge_regression` fit a model as an aggregate, and `linear_predict` uses it;
+`naive_bayes` and `naive_bayes_predict` do the same for classes. A model is an ordinary STRUCT value. Metrics judge the predictions, and a few
+functions prepare the inputs. `pintaildb-main` registers the functions with the `ml` feature, which is on by default.
 
 The design, with the reasons for exact sums, is in [`docs/ML_DESIGN.md`](../../docs/ML_DESIGN.md).
 
@@ -10,9 +11,15 @@ The design, with the reasons for exact sums, is in [`docs/ML_DESIGN.md`](../../d
 | File | What is in it |
 |---|---|
 | `src/lib.rs` | `register`: adds the functions to a database |
-| `src/linear.rs` | The SQL functions: reading lists, checking values, writing models |
+| `src/linear.rs` | `linear_regression`, `ridge_regression` and `linear_predict` |
+| `src/bayes.rs` | `naive_bayes`, `naive_bayes_predict` and `naive_bayes_proba` |
+| `src/macros.rs` | The functions that are SQL macros: most metrics, `ml_split` and `one_hot` |
+| `src/metrics.rs` | `r2_score` and `roc_auc` |
+| `src/scaler.rs` | `fit_scaler` and `scale` |
+| `src/columns.rs` | `Columns`: the sums of each input alone, for those that need no pairs |
+| `src/rows.rs` | Reading lists of inputs and checking their values |
 | `src/moments.rs` | `Moments`: the exact sums of the columns and their products, which is all a fit needs of its rows |
 | `src/wide.rs` | `Wide`: exact arithmetic on those sums, rounded once at the end |
 | `src/solve.rs` | `fit`: scales the matrix and solves it by its Cholesky factorization |
 
-The tests through SQL are in `crates/pintaildb/tests/linear_regression.rs`.
+The tests through SQL are in `linear_regression.rs`, `ml_metrics.rs` and `naive_bayes.rs` of `crates/pintaildb/tests`.

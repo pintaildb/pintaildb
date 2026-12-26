@@ -2733,6 +2733,100 @@ pub fn groups_to_scan(
         .collect()
 }
 
+/// The zones of the row groups of a table's file as the file has them, for a scan of `source` whose row groups are not
+/// those of the table: some have rows deleted, or are smaller. The bounds can be wider than those of the rows that are
+/// left, which only means that a group is read that needn't be.
+pub(crate) struct SourceZones {
+    source: Arc<dyn crate::catalog::TableSource>,
+    /// per column of the scan, the one of the source, if its zones say anything
+    columns: Vec<Option<usize>>,
+    /// where the column of the row ids is in the scan
+    row_id: Option<usize>,
+    /// the first row of each group
+    starts: Vec<usize>,
+    ids: Arc<crate::catalog::RowIds>,
+    /// how many rows the scan sees
+    rows: usize,
+    /// per column of the scan, its zones, once a filter asks for them
+    zones: Vec<std::sync::OnceLock<Vec<ColumnZone>>>,
+}
+
+impl SourceZones {
+    /// `starts`: the first row of each group of `source`, whose rows have the `ids`; a scan of the first `rows` of them
+    /// reads `column_ids` of `table`.
+    pub(crate) fn new(
+        table: &TableCatalogEntry,
+        source: Arc<dyn crate::catalog::TableSource>,
+        column_ids: &[usize],
+        starts: Vec<usize>,
+        ids: Arc<crate::catalog::RowIds>,
+        rows: usize,
+    ) -> Self {
+        // the columns that `compute_zones` has zones for, too
+        let has_zones = |column: usize| {
+            let Some(ty) = table.columns.get(column).map(|column| &column.ty) else {
+                return false;
+            };
+            match nested_element_type(ty) {
+                Some(element) => element.collation().is_none(),
+                None => has_ordered_statistics(ty) || gathers_zones(ty),
+            }
+        };
+        Self {
+            columns: column_ids
+                .iter()
+                .map(|&column| Some(column).filter(|&column| has_zones(column)))
+                .collect(),
+            row_id: column_ids.iter().position(|&column| column == COLUMN_IDENTIFIER_ROW_ID),
+            zones: column_ids.iter().map(|_| std::sync::OnceLock::new()).collect(),
+            source,
+            starts,
+            ids,
+            rows,
+        }
+    }
+
+    fn zone(&self, group: usize, index: usize) -> Option<ColumnZone> {
+        if self.row_id == Some(index) {
+            let first = *self.starts.get(group)?;
+            let last = (first + self.source.group_rows(group)).min(self.rows).checked_sub(1)?;
+            if last < first {
+                return None;
+            }
+            return Some(ColumnZone {
+                min: Some(Value::bigint(self.ids.id(first) as i64)),
+                max: Some(Value::bigint(self.ids.id(last) as i64)),
+                ..ColumnZone::default()
+            });
+        }
+        let column = (*self.columns.get(index)?)?;
+        // with what can't be read there is nothing to go by
+        let zones = self.zones[index].get_or_init(|| self.source.zones(column).unwrap_or_default());
+        let zone = zones.get(group).filter(|zone| !zone.unknown)?;
+        // the bounds of texts can be cut
+        (zone.elements.as_ref())
+            .is_none_or(|elements| !elements.unknown && !elements.cut)
+            .then(|| zone.clone())
+    }
+
+    /// Whether the rows of row group `group` of the source all fail `filter`.
+    pub(crate) fn never_true(&self, group: usize, filter: &BoundExpr) -> bool {
+        Group {
+            zone: &|index| self.zone(group, index),
+            variant: None,
+            of_table: true,
+        }
+        .never_true(filter)
+    }
+
+    /// Per row group of the source, whether a scan with `filter` must read it.
+    pub(crate) fn groups_to_scan(&self, filter: Option<&BoundExpr>) -> Vec<bool> {
+        (0..self.source.group_count())
+            .map(|group| filter.is_none_or(|filter| !self.never_true(group, filter)))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

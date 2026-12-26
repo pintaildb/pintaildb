@@ -49,6 +49,7 @@
 - [Joins](sql/joins.md)
 - [Window functions](sql/window.md)
 - [PIVOT and UNPIVOT](sql/pivot.md)
+- [Machine learning](sql/machine-learning.md)
 - [INSERT, UPDATE, DELETE and MERGE](sql/dml.md)
 - [CREATE, ALTER and DROP](sql/ddl.md)
 - [Databases and transactions](sql/databases.md)
