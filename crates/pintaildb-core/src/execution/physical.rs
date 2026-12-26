@@ -14,6 +14,7 @@ use super::constraints;
 use super::expression_executor::{execute, execute_cached, select};
 use super::held_rows::HeldRows;
 use super::join_filter::{mask_of, select_blocks};
+use super::ordered_partitions::{Morsel, OrderedPartitions, Partitions};
 use super::ordered_rows::OrderedRows;
 use super::result_collection::{Ends, Gatherer, ResultCollection};
 use super::special_joins::GatheredSide;
@@ -5082,6 +5083,9 @@ pub struct PhysicalAggregate {
     morsels: Mutex<super::morsel_order::MorselRuns<AggregateSinkState>>,
     /// per aggregate, the digest that threads make of its values together ([`Self::makes_digest`])
     digests: Vec<Option<super::ordered_digests::OrderedDigest>>,
+    /// the groups of an aggregate whose threads take the rows of a group in order ([`Self::takes_rows_in_order`]), by
+    /// partition of [`SpillTarget::partition_of_hash`]
+    ordered: Option<OrderedPartitions<OrderedGroups>>,
     output: Mutex<Vec<DataChunk>>,
     /// where rows go past the memory limit, for an aggregate that can spill
     spill: Option<AggregateSpill>,
@@ -5360,6 +5364,8 @@ struct SpilledOutput {
 #[derive(Debug)]
 struct PendingPartition {
     file: SpillFile,
+    /// of [`OrderedGroups`] that spilled, the rows after those of the states in `file`
+    rows: Option<SpillFile>,
     level: u32,
     /// the groups in memory of this partition
     groups: Option<AggregateSinkState>,
@@ -5497,6 +5503,16 @@ struct AggregateSinkState {
     asked_early: usize,
     /// of a thread, what the values of the morsel take that it collects for each digest ([`PhysicalAggregate::digests`])
     collected: Vec<super::ordered_digests::Collected>,
+}
+
+/// The groups of a partition whose states take their rows in order ([`PhysicalAggregate::takes_rows_in_order`]).
+#[derive(Debug, Default)]
+struct OrderedGroups {
+    /// none before the first row
+    state: Option<Box<AggregateSinkState>>,
+    /// whether the states went to a file, for good: the rows from then on go to files as they are, to be added to them
+    /// when they are read. States that began anew would have to be combined, which is not the same for a digest.
+    spilled: bool,
 }
 
 /// The states of the rows a thread read so far with one stored dictionary, which go to the groups once it reads another.
@@ -6158,10 +6174,19 @@ impl PhysicalAggregate {
             merged_locals: AtomicBool::new(false),
             morsels: Mutex::default(),
             digests: Vec::new(),
+            ordered: None,
             output: Mutex::default(),
         }
         .with_spill()
         .with_digests()
+        .with_ordered()
+    }
+
+    fn with_ordered(mut self) -> Self {
+        self.ordered = self
+            .takes_rows_in_order()
+            .then(|| OrderedPartitions::new(AGGREGATE_PARTITIONS));
+        self
     }
 
     fn with_digests(mut self) -> Self {
@@ -6448,7 +6473,8 @@ impl PhysicalAggregate {
             self.sink_into(chunk, &inputs, states)?;
             states[0].bytes +=
                 self.bytes_of(&inputs.1, chunk.len()) + self.folding_bytes(&mut states[0], &inputs.1, chunk.len());
-            return self.charge_or_spill_states(&mut states[0], Some(target));
+            self.charge_or_spill_states(&mut states[0], Some(target))?;
+            return Ok(());
         }
         // the chunk, or the rows of it whose groups are known while the others spill: copied only for those
         let mut known = std::borrow::Cow::Borrowed(chunk);
@@ -6516,11 +6542,21 @@ impl PhysicalAggregate {
     }
 
     /// [`Self::charge_states`] of an aggregate that [`Self::spills_states`], which it does to `target` when the limit
-    /// gives no more.
-    fn charge_or_spill_states(&self, state: &mut AggregateSinkState, target: Option<&SpillTarget>) -> Result<()> {
+    /// gives no more: whether it did.
+    fn charge_or_spill_states(&self, state: &mut AggregateSinkState, target: Option<&SpillTarget>) -> Result<bool> {
         let Some(target) = target else {
-            return self.charge_states(state, false);
+            return self.charge_states(state, false).map(|()| false);
         };
+        let spills = self.charge_or_fill(state)?;
+        if spills {
+            self.spill_states(state, target)?;
+        }
+        Ok(spills)
+    }
+
+    /// [`Self::charge_states`] of an aggregate that can write its states to files: whether it should, as the limit gives
+    /// no more.
+    fn charge_or_fill(&self, state: &mut AggregateSinkState) -> Result<bool> {
         self.charge_states(state, true)?;
         // a few rows a file, over and over, take far longer than the memory is worth
         if state.full
@@ -6535,10 +6571,7 @@ impl PhysicalAggregate {
                 state.full = false;
             }
         }
-        if state.full {
-            self.spill_states(state, target)?;
-        }
-        Ok(())
+        Ok(state.full)
     }
 
     /// What the groups of `state` grew by is taken from the limit. When the aggregate may spill and gets a no, the
@@ -6987,6 +7020,7 @@ impl PhysicalAggregate {
             .filter_map(|(partition, file)| {
                 file.map(|file| PendingPartition {
                     file,
+                    rows: None,
                     level: target.level + 1,
                     groups: groups[partition].take(),
                     pieces: Vec::new(),
@@ -7003,6 +7037,9 @@ impl PhysicalAggregate {
         partition: PendingPartition,
         pending: &mut Vec<PendingPartition>,
     ) -> Result<(Vec<DataChunk>, usize)> {
+        if self.ordered.is_some() {
+            return self.aggregate_ordered_partition(partition, pending);
+        }
         let set = &self.grouping_sets[0];
         let types = set.groups.iter().map(|&g| self.groups[g].return_type.clone()).collect();
         let mut state = partition
@@ -8208,7 +8245,7 @@ impl PhysicalOperator for PhysicalAggregate {
     /// `PhysicalHashAggregate`, `PhysicalPerfectHashAggregate` and `PhysicalUngroupedAggregate`
     fn external_input(&self) -> ExternalInput {
         // (rows pushed from the threads of a CTE or of the branches of a UNION come in no order)
-        if self.partitioned || self.merges_in_order() || self.makes_digests() {
+        if self.partitioned || self.merges_in_order() || self.makes_digests() || self.ordered.is_some() {
             ExternalInput::Unsupported
         } else {
             ExternalInput::Pipelined
@@ -8235,11 +8272,17 @@ impl PhysicalOperator for PhysicalAggregate {
         true
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
+        if let Some(ordered) = &self.ordered {
+            return self.sink_ordered(ordered, chunk);
+        }
         let mut states = self.state.lock();
         self.sink_chunk(chunk, &mut states, self.spill.as_ref().map(|s| &s.target))
     }
     fn parallel_sink(&self) -> bool {
         use crate::function::aggregates::AggregateKind::{AnyValue, First, Last};
+        if self.ordered.is_some() {
+            return true;
+        }
         let in_order = self.merges_in_order();
         self.grouping_sets.len() == 1
             && self.groups.iter().all(parallel_expression)
@@ -8266,6 +8309,13 @@ impl PhysicalOperator for PhysicalAggregate {
             })
     }
     fn local_sink_state(&self) -> LocalSinkState {
+        if let Some(ordered) = &self.ordered {
+            let started = self
+                .start_ordered(ordered)
+                .and_then(|()| ordered.start_thread(&InOrder(self)));
+            // (a failure is told with the first rows, as there is no other way from here)
+            return Box::new(started.map(|()| ordered.collect()));
+        }
         let mut states: Vec<AggregateSinkState> = self
             .grouping_sets
             .iter()
@@ -8301,14 +8351,22 @@ impl PhysicalOperator for PhysicalAggregate {
         Box::new(states)
     }
     fn sink_local(&self, local: &mut LocalSinkState, _batch: usize, chunk: &DataChunk) -> Result<()> {
+        if self.ordered.is_some() {
+            return morsel_of(local)?.add(chunk, &InOrder(self), AGGREGATE_PARTITIONS);
+        }
         let states: &mut Vec<AggregateSinkState> = local.downcast_mut().expect("aggregate local state");
         self.sink_chunk(chunk, states, self.spill.as_ref().map(|s| &s.target))?;
         self.count_collected(&mut states[0])
     }
     fn pause_local(&self, _local: &mut LocalSinkState) -> bool {
         self.digests().any(|(_, digest)| digest.is_behind())
+            || self.ordered.as_ref().is_some_and(OrderedPartitions::is_behind)
     }
     fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
+        if let Some(ordered) = &self.ordered {
+            let morsel = std::mem::replace(morsel_of(local)?, ordered.collect());
+            return ordered.done(batch, morsel, &InOrder(self));
+        }
         // the groups of the next morsel are not known to go on from those of this one
         let states: &mut Vec<AggregateSinkState> = local.downcast_mut().expect("aggregate local state");
         self.give_collected(&mut states[0], batch)?;
@@ -8326,7 +8384,12 @@ impl PhysicalOperator for PhysicalAggregate {
         }
         Ok(())
     }
-    fn combine_local(&self, local: LocalSinkState) -> Result<()> {
+    fn combine_local(&self, mut local: LocalSinkState) -> Result<()> {
+        if let Some(ordered) = &self.ordered {
+            // (the rows of each of its morsels went to the partitions)
+            morsel_of(&mut local)?;
+            return ordered.end_thread(&InOrder(self));
+        }
         let mut local = *local
             .downcast::<Vec<AggregateSinkState>>()
             .expect("aggregate local state");
@@ -8397,6 +8460,9 @@ impl PhysicalOperator for PhysicalAggregate {
         Ok(())
     }
     fn finalize(&self) -> Result<()> {
+        if let Some(ordered) = self.ordered.as_ref().filter(|ordered| ordered.is_started()) {
+            return self.finish_ordered_groups(ordered);
+        }
         // (not locked while threads work on them)
         let mut states = std::mem::take(&mut *self.state.lock());
         let done = self.finish_states(&mut states);
@@ -8508,6 +8574,33 @@ impl PhysicalOperator for PhysicalAggregate {
     }
 }
 
+/// The rows a thread of an aggregate that takes them in order has of its morsel.
+fn morsel_of(local: &mut LocalSinkState) -> Result<&mut Morsel> {
+    let morsel: &mut Result<Morsel> = local.downcast_mut().expect("aggregate local state");
+    morsel.as_mut().map_err(|error| error.clone())
+}
+
+/// An aggregate whose partitions take the rows of the input in order.
+struct InOrder<'a>(&'a PhysicalAggregate);
+
+impl Partitions for InOrder<'_> {
+    type State = OrderedGroups;
+
+    fn partitions_of(&self, chunk: &DataChunk) -> Result<Vec<u8>> {
+        let target = self.0.spill.as_ref().map(|spill| &spill.target);
+        let target = target.ok_or_else(|| Error::new(ErrorKind::Internal, "ordered groups that can't spill"))?;
+        self.0.partitions_at(chunk, target)
+    }
+
+    fn add(&self, partition: usize, groups: &mut OrderedGroups, chunk: &DataChunk) -> Result<()> {
+        let target = self.0.spill.as_ref().map(|spill| &spill.target);
+        match target.filter(|_| groups.spilled) {
+            Some(target) => target.write(partition, chunk),
+            None => self.0.add_ordered(groups, chunk, target),
+        }
+    }
+}
+
 /// The slots of a perfect hash aggregate of one group column, `column`, of `slots` slots, when its rows lie as they are
 /// and none is NULL: the value's offset from the minimum plus one, in one loop that checks the range of all rows
 /// together. `None` otherwise, and when a value is out of its range, for the general way to find, or fail.
@@ -8585,6 +8678,246 @@ impl PhysicalAggregate {
             && !aggregate.distinct
             && aggregate.order_by.is_empty()
             && aggregate.function.collects_values()
+    }
+
+    /// Whether threads split the rows by group and add those of a group in the order of the input
+    /// ([`super::ordered_partitions`]): an aggregate with groups that has an `approx_quantile`, whose digest depends on
+    /// that order. The states of the others beside it are then those of one thread too. Not where states can't go to
+    /// files, or need what is not written there.
+    fn takes_rows_in_order(&self) -> bool {
+        self.aggregates
+            .iter()
+            .any(|a| !a.distinct && a.order_by.is_empty() && a.function.collects_values())
+            && self.spills_states()
+            && self.spills_by_hash()
+            && self.aggregates.iter().all(|a| {
+                a.children.iter().all(parallel_expression)
+                    && a.filter.as_ref().is_none_or(parallel_expression)
+                    && a.order_by.iter().all(|(by, _)| parallel_expression(by))
+            })
+    }
+
+    /// The partition of `target` of each row of `chunk`.
+    fn partitions_at(&self, chunk: &DataChunk, target: &SpillTarget) -> Result<Vec<u8>> {
+        let groups = self.grouping_sets[0].groups.iter();
+        let vectors = groups
+            .map(|&group| execute(&self.groups[group], chunk))
+            .collect::<Result<Vec<_>>>()?;
+        let hashes = GroupTable::hash(&DataChunk::from_columns(vectors, chunk.len()))?;
+        Ok(hashes
+            .into_iter()
+            .map(|hash| target.partition_of_hash(hash) as u8)
+            .collect())
+    }
+
+    fn new_state(&self) -> AggregateSinkState {
+        let set = &self.grouping_sets[0];
+        let types = set.groups.iter().map(|&g| self.groups[g].return_type.clone()).collect();
+        AggregateSinkState::new(types, &self.aggregates)
+    }
+
+    /// Adds `chunk` to the states of `groups`, which have not spilled. They do to `target` when the memory limit gives no
+    /// more; without one, they go past their part of it.
+    fn add_ordered(&self, groups: &mut OrderedGroups, chunk: &DataChunk, target: Option<&SpillTarget>) -> Result<()> {
+        let state = groups.state.get_or_insert_with(|| Box::new(self.new_state()));
+        self.sink_uncharged(chunk, state)?;
+        if self.charge_or_spill_states(state, target)? {
+            *groups = OrderedGroups {
+                state: None,
+                spilled: true,
+            };
+        }
+        Ok(())
+    }
+
+    /// Sinks `chunk` into `state` and counts what it grows by, which is not taken from the memory limit yet.
+    fn sink_uncharged(&self, chunk: &DataChunk, state: &mut AggregateSinkState) -> Result<()> {
+        let inputs = self.sink_inputs(chunk)?;
+        self.sink_into(chunk, &inputs, std::slice::from_mut(state))?;
+        state.bytes += self.bytes_of(&inputs.1, chunk.len()) + self.folding_bytes(state, &inputs.1, chunk.len());
+        Ok(())
+    }
+
+    /// [`PhysicalOperator::sink`] of an aggregate that takes rows in order: into one state, until the memory limit gives
+    /// no more or threads have sunk, from when on the groups are in the partitions.
+    fn sink_ordered(&self, ordered: &OrderedPartitions<OrderedGroups>, chunk: &DataChunk) -> Result<()> {
+        if !ordered.is_started() {
+            let mut states = self.state.lock();
+            self.sink_uncharged(chunk, &mut states[0])?;
+            if !self.charge_or_fill(&mut states[0])? {
+                return Ok(());
+            }
+            drop(states);
+            return self.start_ordered(ordered);
+        }
+        ordered.add_serial(chunk, &InOrder(self))
+    }
+
+    /// Moves the groups that rows on one thread made, if any, to the partitions, unless they are there.
+    fn start_ordered(&self, ordered: &OrderedPartitions<OrderedGroups>) -> Result<()> {
+        let Some(spill) = &self.spill else {
+            return Err(Error::new(ErrorKind::Internal, "ordered groups that can't spill"));
+        };
+        ordered.start(|| {
+            let mut states = self.state.lock();
+            let mut state = std::mem::replace(&mut states[0], self.new_state());
+            drop(states);
+            let (bytes, reserved, groups) = (state.bytes, state.reserved, state.groups().max(1));
+            let folding = std::mem::take(&mut state.folding);
+            let parts = self.take_partitions(&mut state, &spill.target, &[true; AGGREGATE_PARTITIONS])?;
+            let (mut bytes_left, mut reserved_left) = (bytes, reserved);
+            let mut parts: Vec<OrderedGroups> = parts
+                .into_iter()
+                .map(|part| {
+                    let state = part.map(|mut part| {
+                        // about its share of what they were counted to take
+                        let own = part.groups();
+                        let share = |of: usize| (of as u128 * own as u128 / groups as u128) as usize;
+                        let (bytes, reserved) = (share(bytes).min(bytes_left), share(reserved).min(reserved_left));
+                        bytes_left -= bytes;
+                        reserved_left -= reserved;
+                        (part.bytes, part.reserved, part.full) = (bytes, reserved, false);
+                        part.folding = FoldingRows {
+                            groups: own,
+                            rows: share(folding.rows),
+                            bytes: share(folding.bytes),
+                        };
+                        part.table_bytes = part.table.as_ref().map_or(0, GroupTable::size_in_bytes);
+                        Box::new(part)
+                    });
+                    OrderedGroups { state, spilled: false }
+                })
+                .collect();
+            // what rounding left
+            if let Some(state) = parts.iter_mut().find_map(|part| part.state.as_mut()) {
+                state.bytes += bytes_left;
+                state.reserved += reserved_left;
+            }
+            Ok(parts)
+        })
+    }
+
+    /// [`PhysicalOperator::finalize`] of groups in partitions: those in memory are the output, put out on threads, and
+    /// the partitions that spilled wait to be aggregated.
+    fn finish_ordered_groups(&self, ordered: &OrderedPartitions<OrderedGroups>) -> Result<()> {
+        let Some(spill) = &self.spill else {
+            return Err(Error::new(ErrorKind::Internal, "ordered groups that can't spill"));
+        };
+        let parts = ordered.finish(&InOrder(self))?;
+        let pending = Self::spilled_partitions(&spill.target)?;
+        let outputs = super::workers::each(
+            parts
+                .into_iter()
+                .filter_map(|part| part.state)
+                .map(|mut state| {
+                    move || -> Result<Vec<DataChunk>> {
+                        let mut output = Vec::new();
+                        self.finish_ordered(&mut state, 1)?;
+                        self.set_output(&self.grouping_sets[0], &mut state, &mut output)?;
+                        Ok(output)
+                    }
+                })
+                .collect(),
+        )?;
+        // the partitions of few groups together
+        let mut output: Vec<DataChunk> = Vec::new();
+        let mut small = ColumnDataCollection::new(self.types.clone());
+        for chunk in outputs.into_iter().flatten() {
+            match chunk.len() < STANDARD_VECTOR_SIZE / 2 {
+                true => small.append_shared(&chunk),
+                false => output.push(chunk),
+            }
+        }
+        output.extend(small.chunks().cloned());
+        spill.spilled.store(!pending.is_empty(), Ordering::Relaxed);
+        *spill.pending.lock() = pending;
+        spill.memory.release(spill.reserved.swap(0, Ordering::Relaxed));
+        *self.output.lock() = output;
+        Ok(())
+    }
+
+    /// The partitions of [`OrderedGroups`] that spilled to `target`: their states, and the rows after those.
+    fn spilled_partitions(target: &SpillTarget) -> Result<Vec<PendingPartition>> {
+        if !target.has_states() {
+            return Ok(Vec::new());
+        }
+        let states = target.take()?;
+        let rows = target.files.take()?;
+        let partitions = states.into_iter().zip(rows).filter_map(|(states, rows)| {
+            debug_assert!(states.is_some() || rows.is_none(), "rows spill after the states");
+            Some(PendingPartition {
+                file: states?,
+                rows,
+                level: target.level + 1,
+                groups: None,
+                pieces: Vec::new(),
+                pieces_bytes: 0,
+            })
+        });
+        Ok(partitions.collect())
+    }
+
+    /// [`Self::aggregate_partition`] of [`OrderedGroups`] that spilled: each group's state goes on from where it was
+    /// with the rows after, in order. When they take too much again, all states go to partitions of their own, once,
+    /// and the rows left follow them.
+    fn aggregate_ordered_partition(
+        &self,
+        partition: PendingPartition,
+        pending: &mut Vec<PendingPartition>,
+    ) -> Result<(Vec<DataChunk>, usize)> {
+        let target = (partition.level <= MAX_AGGREGATE_SPILL_LEVEL).then(|| SpillTarget::new(partition.level));
+        let mut state = Box::new(self.new_state());
+        let mut reader = partition.file.into_reader()?;
+        while let Some(chunk) = reader.next_chunk()? {
+            self.read_states(&chunk, &mut state)?;
+            // (the states of other groups come next, so that none is written twice)
+            self.charge_or_spill_states(&mut state, target.as_ref())?;
+        }
+        drop(reader);
+        let mut groups = OrderedGroups {
+            state: Some(state),
+            spilled: false,
+        };
+        if let Some(target) = target.as_ref().filter(|target| target.has_states())
+            && let Some(mut state) = groups.state.take()
+        {
+            self.spill_states(&mut state, target)?;
+            groups.spilled = true;
+        }
+        if let Some(rows) = partition.rows {
+            let mut reader = rows.into_reader()?;
+            while let Some(chunk) = reader.next_chunk()? {
+                match target.as_ref().filter(|_| groups.spilled) {
+                    Some(target) => self.write_rows(&chunk, target)?,
+                    None => self.add_ordered(&mut groups, &chunk, target.as_ref())?,
+                }
+            }
+        }
+        if let Some(target) = &target {
+            pending.extend(Self::spilled_partitions(target)?);
+        }
+        let Some(mut state) = groups.state else {
+            return Ok((Vec::new(), 0));
+        };
+        self.finish_ordered(&mut state, 1)?;
+        let mut output = Vec::new();
+        self.set_output(&self.grouping_sets[0], &mut state, &mut output)?;
+        Ok((output, state.reserved))
+    }
+
+    /// Writes the rows of `chunk` to their partitions of `target`.
+    fn write_rows(&self, chunk: &DataChunk, target: &SpillTarget) -> Result<()> {
+        let mut rows: Vec<Vec<u32>> = vec![Vec::new(); AGGREGATE_PARTITIONS];
+        for (row, partition) in self.partitions_at(chunk, target)?.into_iter().enumerate() {
+            rows[usize::from(partition)].push(row as u32);
+        }
+        for (partition, rows) in rows.into_iter().enumerate().filter(|(_, rows)| !rows.is_empty()) {
+            let count = rows.len();
+            let mut part = chunk.clone();
+            part.slice(&SelectionVector::from_vec(rows), count);
+            target.write(partition, &part)?;
+        }
+        Ok(())
     }
 
     fn makes_digests(&self) -> bool {
@@ -10073,6 +10406,7 @@ impl PhysicalAggregate {
             .filter_map(|(partition, file)| {
                 file.map(|file| PendingPartition {
                     file,
+                    rows: None,
                     level: 1,
                     groups: None,
                     pieces: std::mem::take(&mut pieces[partition]),

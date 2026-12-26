@@ -27,7 +27,7 @@ const RUN_BLOCKS: usize = DigestInput::PIECE / DIGEST_BLOCK;
 const FILE_VALUES: usize = 1 << 16;
 
 /// Values that wait to be folded may take this part of the memory limit before those of morsels go to files.
-const FILE_SHARE: usize = 4;
+pub(super) const FILE_SHARE: usize = 4;
 
 /// Threads stop taking morsels while the values that wait take more than this part of the memory limit, or
 /// [`PAUSE_BYTES`].
@@ -36,14 +36,37 @@ const PAUSE_BYTES: usize = 32 << 20;
 
 /// What the values of a morsel take of the memory limit, given back once they are folded.
 #[derive(Debug)]
-struct Room {
+pub(super) struct Room {
     held: Held,
     waiting: Arc<AtomicUsize>,
 }
 
+/// Whether so many values wait, `waiting` bytes of them, that threads should take no more for now.
+pub(super) fn is_behind(waiting: &AtomicUsize) -> bool {
+    let limit = temporary::current().limit() / PAUSE_SHARE;
+    waiting.load(Ordering::Relaxed) > limit.min(PAUSE_BYTES)
+}
+
 impl Room {
+    /// None yet, of all that is counted in `waiting`.
+    pub fn new(waiting: &Arc<AtomicUsize>) -> Self {
+        Self {
+            held: temporary::current().held(MemoryTag::HashTable),
+            waiting: Arc::clone(waiting),
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.held.bytes()
+    }
+
+    /// What all that is counted with it takes.
+    pub fn all_waiting(&self) -> usize {
+        self.waiting.load(Ordering::Relaxed)
+    }
+
     /// `bytes` more, if there is room for them.
-    fn try_grow(&mut self, bytes: usize) -> bool {
+    pub fn try_grow(&mut self, bytes: usize) -> bool {
         let taken = self.held.try_grow_beside_blocks(bytes);
         if taken {
             self.waiting.fetch_add(bytes, Ordering::Relaxed);
@@ -52,7 +75,7 @@ impl Room {
     }
 
     /// `bytes` in all, or the out-of-memory error.
-    fn set(&mut self, bytes: usize) -> Result<()> {
+    pub fn set(&mut self, bytes: usize) -> Result<()> {
         let before = self.held.bytes();
         self.held.set(bytes, || temporary::block_error(bytes))?;
         self.waiting.fetch_add(bytes, Ordering::Relaxed);
@@ -156,17 +179,13 @@ impl OrderedDigest {
         Collected {
             file: None,
             pieces: Vec::new(),
-            room: Room {
-                held: temporary::current().held(MemoryTag::HashTable),
-                waiting: Arc::clone(&self.waiting),
-            },
+            room: Room::new(&self.waiting),
         }
     }
 
     /// Whether so many values wait that threads should take no more for now.
     pub fn is_behind(&self) -> bool {
-        let limit = temporary::current().limit() / PAUSE_SHARE;
-        self.waiting.load(Ordering::Relaxed) > limit.min(PAUSE_BYTES)
+        is_behind(&self.waiting)
     }
 
     /// Takes what a thread collected of the morsel `batch`, all of it, and sorts and folds what is there to be.
