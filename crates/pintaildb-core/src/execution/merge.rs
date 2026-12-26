@@ -253,13 +253,19 @@ impl PhysicalMergeInto {
         *storage = rewritten;
         check_buffered(&storage)?;
         *table.unique_keys.lock() = None;
-        let updated = updates.keys().filter(|_| has_keys);
-        let mut removed: Vec<usize> = deletes.iter().chain(updated).copied().collect();
+        let moved = updates.keys().filter(|_| has_keys);
+        let mut removed: Vec<usize> = deletes.iter().chain(moved).copied().collect();
         removed.sort_unstable();
         removed.dedup();
         table.rows_moved(&removed, count);
+        // where the updated rows are now, after those that went before them, and how many rows are left of the old ones
+        let updated: Vec<usize> = updates
+            .keys()
+            .filter_map(|position| Some(position - removed.binary_search(position).err()?))
+            .collect();
+        let left = count - removed.len();
         if !has_keys {
-            table.rows_updated_in_place(updates.keys().copied());
+            table.rows_updated_in_place(updated.iter().copied());
         }
         drop(storage);
         if !has_keys {
@@ -267,7 +273,7 @@ impl PhysicalMergeInto {
                 .values()
                 .flat_map(|update| update.iter().map(|(c, _)| *c))
                 .collect();
-            table.rows_updated(updates.keys().copied(), &columns, count);
+            table.rows_updated(updated, &columns, left);
         }
 
         let mut output = self.output.lock();
