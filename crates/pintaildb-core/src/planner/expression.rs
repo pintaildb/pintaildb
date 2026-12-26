@@ -113,6 +113,8 @@ pub struct SubqueryResult {
     pub first: Option<Value>,
     /// the sort keys of the non-NULL values, for ANY
     pub keys: HashSet<Vec<u8>>,
+    /// the least and the greatest of `keys`
+    pub bounds: Option<(Vec<u8>, Vec<u8>)>,
     pub has_null: bool,
     /// the rows of a row subquery, which compare column by column
     pub rows_values: Vec<Value>,

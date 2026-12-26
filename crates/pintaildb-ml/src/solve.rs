@@ -117,7 +117,7 @@ fn add(a: Scaled, b: Scaled) -> Scaled {
 /// An error where the values of input `j` are so large compared with how much they vary that the sums may not have the
 /// digits of that. The sums of a column alone do: values of about the same size leave nothing out. Its products with a
 /// column of values of all sizes leave out up to 2^-64 of the largest from each row.
-fn check_digits(centred: Scaled, whole: Scaled, rows: u64, j: usize) -> Result<()> {
+pub fn check_digits(centred: Scaled, whole: Scaled, rows: u64, j: usize) -> Result<()> {
     const MOST: f64 = 44.0;
     if centred.mantissa == 0.0 {
         return Ok(());
@@ -183,7 +183,7 @@ fn solve(matrix: &[f64], target: &[f64]) -> (Vec<f64>, usize) {
 }
 
 /// The sum of the products, in lanes that compilers make into vectors: the same on every machine.
-fn dot(a: &[f64], b: &[f64]) -> f64 {
+pub fn dot(a: &[f64], b: &[f64]) -> f64 {
     const LANES: usize = 8;
     let ((a_chunks, a_rest), (b_chunks, b_rest)) = (a.as_chunks::<LANES>(), b.as_chunks::<LANES>());
     let mut lanes = [0.0; LANES];

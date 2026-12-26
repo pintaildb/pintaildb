@@ -121,7 +121,8 @@ impl<T> MorselRuns<T> {
             combine(&mut run, made)?;
             (first, made) = (start, run);
         }
-        self.runs.insert(first, (last, made));
+        let twice = self.runs.insert(first, (last, made));
+        debug_assert!(twice.is_none(), "a morsel is done once");
         Ok(())
     }
 

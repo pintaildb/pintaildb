@@ -864,8 +864,17 @@ pub struct TableStatistics {
     pub covered: usize,
     /// Rows that changed in place since, which it doesn't cover, in no particular order.
     pub updated: Vec<usize>,
+    /// The columns whose values changed in them.
+    pub updated_columns: std::collections::BTreeSet<usize>,
+    /// The LIST, ARRAY, MAP and STRUCT columns of which `columns` says nothing yet: they are read when a query asks
+    /// about them.
+    pub nested_left: Vec<usize>,
+    /// Held by the query that reads a column of `nested_left`, for others that want to know the same to wait.
+    pub nested_work: Arc<parking_lot::Mutex<()>>,
     /// Rows were written, and nobody said which yet. If nobody does that was all of them.
     pub unreported: bool,
+    /// How often [`Self::forget`] was called: rows can go back to what they were without a new `version`.
+    forgotten: u64,
 }
 
 impl TableStatistics {
@@ -874,11 +883,19 @@ impl TableStatistics {
         self.version - self.moved - self.undone
     }
 
+    /// What was read of the rows belongs here only if this is still what it was before.
+    pub(crate) fn state(&self) -> (u64, u64) {
+        (self.version, self.forgotten)
+    }
+
     /// Nothing that was known holds any more.
     pub fn forget(&mut self) {
         self.columns = None;
         self.covered = 0;
         self.updated.clear();
+        self.updated_columns.clear();
+        self.nested_left.clear();
+        self.forgotten += 1;
         self.zones.clear();
         self.vector_zones.clear();
         self.unreported = false;
@@ -1348,9 +1365,21 @@ impl TableCatalogEntry {
     /// which are the last part of the source this gives.
     pub fn source(&self) -> Option<Arc<dyn TableSource>> {
         let (source, storage) = self.parts();
-        let source = source?;
+        Some(self.with_appended(source?, &storage))
+    }
+
+    /// The rows: [`Self::source`], or those in memory if none are in a file. Both from one moment: asked for one after
+    /// the other, the rows could go from memory to a file in between, and be in neither.
+    pub(crate) fn source_or_rows(&self) -> std::result::Result<Arc<dyn TableSource>, ColumnDataCollection> {
+        match self.parts() {
+            (Some(source), storage) => Ok(self.with_appended(source, &storage)),
+            (None, storage) => Err(storage.clone()),
+        }
+    }
+
+    fn with_appended(&self, source: Arc<dyn TableSource>, storage: &ColumnDataCollection) -> Arc<dyn TableSource> {
         if storage.is_empty() {
-            return Some(source);
+            return source;
         }
         let mut parts = crate::storage::appended::AppendedTable::parts_of(&source);
         parts.push(crate::storage::appended::AppendedPart::Memory(Arc::new(
@@ -1359,7 +1388,7 @@ impl TableCatalogEntry {
         let ids = self.row_ids(source.row_count() + storage.len());
         let ids = (*ids).clone();
         let appended = crate::storage::appended::AppendedTable::new(parts, ids, self.types(), self.row_group_size());
-        Some(Arc::new(appended))
+        Arc::new(appended)
     }
 
     /// The `DistinctStatistics` of each column, as C++ keeps them while rows are appended: those of the file and
@@ -2173,8 +2202,8 @@ impl TableCatalogEntry {
     }
 
     /// Whoever calls `write_storage` says what became of the rows, for what is known of them to
-    /// stay: the rows at these positions changed, and only their values.
-    pub fn rows_updated_in_place(&self, positions: impl IntoIterator<Item = usize>) {
+    /// stay: the rows at these positions changed, and only their values in `columns`, whatever their types.
+    pub fn rows_updated_in_place(&self, positions: impl IntoIterator<Item = usize>, columns: &[usize]) {
         let mut statistics = self.statistics.lock();
         statistics.unreported = false;
         let positions: Vec<usize> = positions.into_iter().collect();
@@ -2184,6 +2213,7 @@ impl TableCatalogEntry {
         // without any statistics they'd only pile up
         if statistics.columns.is_some() {
             statistics.updated.extend(positions);
+            statistics.updated_columns.extend(columns);
         }
     }
 

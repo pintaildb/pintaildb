@@ -10,13 +10,15 @@ use std::path::PathBuf;
 const ROWS: usize = 125_000;
 
 /// Which rows are read: all, few, many, and those around the borders of vectors and of the row group.
-const FILTERS: [&str; 7] = [
+const FILTERS: [&str; 9] = [
     "true",
     "i % 1000 = 0",
+    "i % 60 = 7",
     "i % 10 = 0",
     "i % 100 < 97",
     "i % 2048 IN (0, 1, 2046, 2047)",
     "i BETWEEN 122870 AND 122890",
+    "i BETWEEN 40000 AND 47000",
     "i IN (0, 77777, 122879, 122880, 124999)",
 ];
 
