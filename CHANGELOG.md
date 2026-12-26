@@ -221,6 +221,9 @@
   says how long the server asked to wait ([#149](https://github.com/pintaildb/pintaildb/pull/149)).
 - A read of a remote file that starts slowly is no longer given up for a second request that is just as slow. Such a read could
   take many times as long as it had to, since 0.2.1 ([#187](https://github.com/pintaildb/pintaildb/pull/187)).
+- With `enable_external_access` off, reading an allowed remote file can fail because the folder of the stored secrets is not allowed.
+  The error now says so, and that `SET allow_persistent_secrets=false` helps
+  ([#189](https://github.com/pintaildb/pintaildb/pull/189)).
 - Fields of a struct in GROUP BY can be selected: `SELECT m.a, sum(x) FROM t GROUP BY m` was an error, as were `m.b.c` with
   `GROUP BY m.b`, and `m.a` with `GROUP BY t.m.a`. In HAVING and QUALIFY, `m.a` is now a field of the column `m`, as in DuckDB,
   also where the select list has an alias `m` ([#136](https://github.com/pintaildb/pintaildb/pull/136)).
