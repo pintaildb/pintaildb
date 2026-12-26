@@ -98,6 +98,10 @@
 - **Aggregates written in Rust** (`pintaildb::udf`) can run on all threads and count towards `memory_limit`: implement
   `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before
   ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
+- The notebook has a new look: the inputs and tables on the right or, if you choose, in the sidebar, cells without boxes,
+  a choice of four colours, a status bar that shows the database and whether a transaction is open, and on phones a bar
+  with Run all. The page has a version of its own, shown in the status bar
+  ([#184](https://github.com/pintaildb/pintaildb/pull/184)).
 
 ### Fixes
 
@@ -228,6 +232,9 @@
   says how long the server asked to wait ([#149](https://github.com/pintaildb/pintaildb/pull/149)).
 - A read of a remote file that starts slowly is no longer given up for a second request that is just as slow. Such a read could
   take many times as long as it had to, since 0.2.1 ([#187](https://github.com/pintaildb/pintaildb/pull/187)).
+- With `enable_external_access` off, reading an allowed remote file can fail because the folder of the stored secrets is not allowed.
+  The error now says so, and that `SET allow_persistent_secrets=false` helps
+  ([#189](https://github.com/pintaildb/pintaildb/pull/189)).
 - Fields of a struct in GROUP BY can be selected: `SELECT m.a, sum(x) FROM t GROUP BY m` was an error, as were `m.b.c` with
   `GROUP BY m.b`, and `m.a` with `GROUP BY t.m.a`. In HAVING and QUALIFY, `m.a` is now a field of the column `m`, as in DuckDB,
   also where the select list has an alias `m` ([#136](https://github.com/pintaildb/pintaildb/pull/136)).
@@ -243,6 +250,7 @@
 - A filter on a SYSTEM sample of a table in a file, as in `FROM t TABLESAMPLE 10% (system) WHERE x > 5`, takes only from the
   rows of the sample. It gave the matching rows of the whole table
   ([#179](https://github.com/pintaildb/pintaildb/pull/179)).
+- The notebook run history refuses a path that leads outside its folder. Snapshot CSV files put a `'` in front of a text that starts with `=`, `@`, `+` or `-`, so a spreadsheet does not run it as a formula ([#194](https://github.com/pintaildb/pintaildb/pull/194)).
 
 ### Performance
 
@@ -334,6 +342,9 @@
   block at a time ([#84](https://github.com/pintaildb/pintaildb/pull/84)).
 - `sum` and `avg` of DOUBLE columns with NULLs are faster without GROUP BY
   ([#86](https://github.com/pintaildb/pintaildb/pull/86)).
+- Queries that read DOUBLE and FLOAT columns with many digits from a database file are faster, and so is each `sum` and `avg` of a
+  DOUBLE without GROUP BY: together, such a sum takes about half the time
+  ([#197](https://github.com/pintaildb/pintaildb/pull/197)).
 - `combine_aggr` of many `EXPORT_STATE` values of `list`, `median`, the quantiles, `mad`, `string_agg`, `approx_count_distinct` and
   aggregates with ORDER BY is much faster: 180,000 states of `list` take 0.04 s instead of 88, and those of
   `approx_count_distinct` 0.07 s instead of 8. A `string_agg` state that `combine_aggr(s, n)` would repeat to more than 4 GB
@@ -386,6 +397,8 @@
   fast ([#182](https://github.com/pintaildb/pintaildb/pull/182)).
 - Reading lists, arrays and structs of a database file with a filter that keeps about one row in ten or fewer is up to 3 times
   as fast on 8 threads, and takes less memory ([#185](https://github.com/pintaildb/pintaildb/pull/185)).
+- A filter that computes with a field of a STRUCT column in a database file, such as `s.a % 10 = 0`, reads only that field: with 20
+  fields it is about 8 times as fast ([#192](https://github.com/pintaildb/pintaildb/pull/192)).
 - `x <> ANY (SELECT …)` and other comparisons with a subquery that the query can't turn into a join are 14 to 38 times as
   fast on one thread, and 60 times or more on eight. For every row, each thread asked for the subquery's result, one thread
   after another, so that more threads could make them slower
@@ -397,6 +410,9 @@
 - GROUP BY on workers with about as many groups as rows no longer groups the rows twice: each worker finds out from its first
   rows whether grouping them before it sends them is worth it. 60 million rows of as many groups on two workers take 3.9
   instead of 5.0 s and 30% less memory ([#171](https://github.com/pintaildb/pintaildb/pull/171)).
+- `GROUP BY` and `DISTINCT` of Parquet columns are planned with the counts of distinct values that the files store. Until now a
+  text column was taken to have as many values as rows, so four groups of 60 million rows looked like 60 million
+  ([#191](https://github.com/pintaildb/pintaildb/pull/191)).
 
 ## 0.2.5
 
