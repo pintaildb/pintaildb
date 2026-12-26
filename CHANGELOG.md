@@ -99,6 +99,7 @@
   ([#164](https://github.com/pintaildb/pintaildb/pull/164)).
 - **Logistic regression in SQL:** `logistic_regression(label, [a, b])` learns how likely a label is `TRUE`; `logistic_proba(model, [a, b])`
   gives the probability and `logistic_predict` the answer. The rows of a model can be more than fit in memory
+  ([#177](https://github.com/pintaildb/pintaildb/pull/177)).
 - **Clusters in SQL:** `kmeans([a, b], 3)` finds three groups of rows that are close to each other, and `kmeans_predict(model, [a, b])` gives
   the group of a row
 - **Principal components in SQL:** `pca([a, b, c], 2)` finds the two directions in which the rows vary most, and
@@ -287,6 +288,9 @@
 
 ### Performance
 
+- The first query after a table in a file is filled no longer reads the LIST, ARRAY, MAP and STRUCT columns it doesn't use: beside
+  a list of three numbers `sum` of a BIGINT column of 20 million rows takes 0.23 s instead of 1.2 s, as without the list
+  ([#162](https://github.com/pintaildb/pintaildb/pull/162)).
 - After a `DELETE` of a few rows from a table in a file, a filter still skips the row groups that can't have a match. Until now
   it read its column in all of them, up to the next checkpoint
   ([#169](https://github.com/pintaildb/pintaildb/pull/169)).
