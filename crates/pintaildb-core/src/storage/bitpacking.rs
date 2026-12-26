@@ -574,6 +574,59 @@ mod tests {
 
     const BIGINT: Kind = Kind { width: 8, signed: true };
 
+    /// Where lists end, as a LIST column stores it: over several segments, and past 2^32 and 2^53 elements.
+    #[test]
+    fn ends_of_lists_come_back() {
+        use crate::storage::compression::{bitpacking_rows, scan_bitpacking, scan_rle};
+        use crate::storage::encode::encode_rle;
+        const UBIGINT: Kind = Kind {
+            width: 8,
+            signed: false,
+        };
+        const BLOCK: usize = 262144 - 8;
+        let rows = 122_880u64;
+        let ends = |length: &dyn Fn(u64) -> u64| -> Vec<u8> {
+            let ends = (0..rows).scan(0u64, |end, row| {
+                *end += length(row);
+                Some(*end)
+            });
+            ends.flat_map(u64::to_le_bytes).collect()
+        };
+        let cases: [(&str, Vec<u8>); 6] = [
+            ("short", ends(&|row| row * 7919 % 11)),
+            ("equal", ends(&|_| 3)),
+            ("empty", ends(&|_| 0)),
+            ("one huge", ends(&|row| if row == 70_000 { 1 << 40 } else { row % 2 })),
+            ("past 32 bits", ends(&|row| 100_000 + row % 7)),
+            ("past 53 bits", ends(&|row| (1 << 37) + row * 791_929 % 1_000_003)),
+        ];
+        for (what, data) in cases {
+            let valid = vec![true; rows as usize];
+            let groups = groups(&data, &valid, UBIGINT, Mode::Auto, BLOCK).expect(what);
+            let packed = segments(groups, BLOCK);
+            assert!(packed.iter().all(|(bytes, _)| bytes.len() <= BLOCK), "{what}");
+            let (mut all, mut firsts, mut at) = (Vec::new(), Vec::new(), 0);
+            for (bytes, count) in &packed {
+                scan_bitpacking(bytes, *count, 8, &mut all).unwrap();
+                // the first and the last of each segment, read alone
+                firsts.clear();
+                bitpacking_rows(bytes, *count, 8, &[0, *count as u32 - 1], &mut firsts).unwrap();
+                assert_eq!(firsts[..8], data[at..at + 8], "{what}");
+                at += count * 8;
+                assert_eq!(firsts[8..], data[at - 8..at], "{what}");
+            }
+            assert!(all == data, "{what}, packed");
+            if what == "past 53 bits" {
+                assert!(packed.len() > 1, "one segment");
+            }
+            let mut all = Vec::new();
+            for (bytes, count) in encode_rle(&data, 8, BLOCK) {
+                scan_rle(&bytes, count, 8, &mut all).unwrap();
+            }
+            assert!(all == data, "{what}, run lengths");
+        }
+    }
+
     #[test]
     fn selected_rows_read_as_the_segment_decoded() {
         use crate::storage::compression::{scan_bitpacking, select_bitpacking_rows};
