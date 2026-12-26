@@ -300,8 +300,10 @@
   ([#169](https://github.com/pintaildb/pintaildb/pull/169)).
 - `upper`, `lower`, `reverse`, `trim`, `ltrim`, `rtrim`, `hex` of integers, `unhex`, `from_base64` and `decode` are 2.5 to 7 times
   faster over different ASCII texts and numbers: `max(upper(s))` over 5 million rows takes 0.14 instead of 0.64 s on one thread. Over
-  other texts, `upper`, `lower` and `reverse` take about 0.6 of the time
+  other texts, `reverse` takes about 0.6 of the time
   ([#159](https://github.com/pintaildb/pintaildb/pull/159)).
+- `upper` and `lower` of texts that aren't ASCII are 4 to 5 times faster: `max(upper(s))` over 5 million different ones takes
+  0.18 instead of 0.99 s on one thread ([#178](https://github.com/pintaildb/pintaildb/pull/178)).
 - `median`, `quantile_cont` and `quantile_disc` of many numbers, dates and times find their values on all threads, and no
   longer copy them all into one list first
   ([#148](https://github.com/pintaildb/pintaildb/pull/148)).
@@ -396,9 +398,11 @@
 - ARRAY columns of numbers are read faster from a database file, above all when a filter keeps few rows: with 1 in 1000 rows of
   arrays of ten numbers, a query takes 0.2 to 0.3 of the time. Threads now share the work on a large row group, and less memory is
   needed ([#119](https://github.com/pintaildb/pintaildb/pull/119)).
-- `md5`, `md5_number`, `sha1`, `sha256` and `hex` of a text are 4 to 7 times faster over short texts: `max(md5(s))` over 5 million
-  rows takes 1.3 instead of 8.6 s on one thread. `to_base64` takes about 0.6 of the time
+- `md5`, `md5_number`, `sha1`, `sha256` and `hex` of a text are 7 to 11 times faster over short texts: `max(md5(s))` over 5 million
+  rows takes 0.7 instead of 8.2 s on one thread. `to_base64` of a BLOB takes about 0.4 of the time
   ([#137](https://github.com/pintaildb/pintaildb/pull/137)).
+- Functions of a stored text column whose values are mostly different take about two thirds of the time, as they no longer run
+  over part of the values twice. `encode` is faster too ([#168](https://github.com/pintaildb/pintaildb/pull/168)).
 - `list_sum`, `list_max` and the other aggregates of lists, `list_contains` and `list_position` are much faster: over lists and
   arrays of ten numbers, queries that spend most of their time on them take about a tenth of the time on one thread, and
   less than a third on 8 ([#120](https://github.com/pintaildb/pintaildb/pull/120)).

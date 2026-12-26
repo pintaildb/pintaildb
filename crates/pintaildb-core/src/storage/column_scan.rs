@@ -1155,7 +1155,7 @@ impl ColumnReader {
                                 let (bytes, ends) = entries.into_parts();
                                 dictionary.set_strs_owned(bytes, &ends);
                                 dictionary.set_null(0, true);
-                                let cache = DictionaryHashes::new(dictionary.capacity());
+                                let cache = DictionaryHashes::with_uses(dictionary.capacity(), part_rows);
                                 whole.insert((dictionary, cache))
                             }
                         };
