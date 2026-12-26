@@ -353,7 +353,7 @@
   over part of the values twice. `encode` is faster too ([#168](https://github.com/pintaildb/pintaildb/pull/168)).
 - `to_base64` takes half to three quarters of the time. Filters that compare a stored text with a constant by `<`, `<=`, `>` or
   `>=` are up to a third faster on one thread, and gain less on 8 threads
-  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+  ([#200](https://github.com/pintaildb/pintaildb/pull/200)).
 - `list_sum`, `list_max` and the other aggregates of lists, `list_contains` and `list_position` are much faster: over lists and
   arrays of ten numbers, queries that spend most of their time on them take about a tenth of the time on one thread, and
   less than a third on 8 ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
