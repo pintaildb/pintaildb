@@ -99,6 +99,7 @@
   ([#164](https://github.com/pintaildb/pintaildb/pull/164)).
 - **Principal components in SQL:** `pca([a, b, c], 2)` finds the two directions in which the rows vary most, and
   `pca_transform(model, [a, b, c])` gives a row's place along them, to turn many inputs into a few
+  ([#170](https://github.com/pintaildb/pintaildb/pull/170)).
 - **Aggregates written in Rust** (`pintaildb::udf`) can run on all threads and count towards `memory_limit`: implement
   `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before
   ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
