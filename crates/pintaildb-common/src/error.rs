@@ -113,6 +113,9 @@ pub struct Error {
     /// How many bytes from `position` the error covers (the length of the `location` extra info), which the carets
     /// under the query span; 0 for a point.
     pub length: usize,
+    /// The HTTP status a server refused a request with (the `status_code` extra info). It stays in the process.
+    #[serde(skip)]
+    pub status: Option<u16>,
 }
 
 impl Error {
@@ -122,7 +125,13 @@ impl Error {
             message: message.into(),
             position: None,
             length: 0,
+            status: None,
         }
+    }
+
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status = Some(status);
+        self
     }
 
     pub fn with_position(mut self, position: usize) -> Self {

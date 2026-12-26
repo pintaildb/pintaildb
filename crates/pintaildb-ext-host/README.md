@@ -1,36 +1,61 @@
 # pintaildb-ext-host
 
-`pintaildb-ext-host` loads PintailDB extensions: it checks a `.pintaildb_extension` file's footer, opens the library,
-runs its entry point with the host's function table (`HostApi`), and turns what the extension registers into the
-engine's user functions, replacement scans and settings. It is the host side of `pintaildb-extension-abi`; the
-`unsafe` of that side lives here. [`pintaildb-main`](../pintaildb-main/README.md) uses it for `LOAD 'path'` and to
-register the extensions it links in (`load_static`).
+Loads extensions into PintailDB, and has the command-line tool `pintaildb-pack`, which makes and signs extension files.
 
-- **`check_file(path, policy)`** reads the file before any code runs: the footer's magic, ABI version and platform,
-  and the signature. A signature that does not verify is always refused; a file signed by a key of the
-  `LoadPolicy`'s trusted keys loads, and any other file needs `allow_unsigned_extensions`.
-- **`load(path, registrar, policy)`** opens the library (once per process: it is never unloaded), runs its entry
-  point, and checks that the code's name is the footer's before anything is registered. A signed file is opened
-  from a private copy of the bytes that were checked, so it cannot be swapped after the check.
-- **`signing`**: ed25519 key pairs as PKCS#8 PEM files, `sign` and `verify` of a file's bytes, and public keys as
-  64 hexadecimal digits.
-- **`load_static(entry, registrar)`** runs the entry point of an extension linked into PintailDB.
-- **`Registrar`** is where registrations go: the database's `UserFunctions`, and callbacks that add a replacement
-  scan or a setting.
-- **`pack(library, output, name, version, key)`**, and the binary `pintaildb-pack LIBRARY OUTPUT NAME VERSION
-  [--sign KEY]`, append the footer to a built library, signed if a key is given. The binary also has `keygen`,
-  `pubkey`, `sign` and `info`.
+## Do you need this crate?
 
-A panic of the extension never unwinds into the engine, nor a panic of the host into the extension: both sides
-run the other's code inside `catch_unwind`, and a panic becomes an error of the query.
+- **To load extensions,** no: it is built into [`pintaildb`](../pintaildb/), where you use `LOAD` in SQL.
+- **To write extensions,** install its tool, `pintaildb-pack`. The extension itself is written with
+  [`pintaildb-extension`](../pintaildb-extension/).
 
-## Files
+```bash
+cargo install pintaildb-ext-host --bin pintaildb-pack
+```
 
-| File | What it holds |
-|---|---|
-| [`src/lib.rs`](src/lib.rs) | `check_file`, `pack`, `load`, `load_static`, `Registrar`, the `register_*` functions and the `HostApi` table |
-| [`src/wrap.rs`](src/wrap.rs) | the engine's function traits over the extension's callbacks: scalar, table, aggregate and copy functions |
-| [`src/vector.rs`](src/vector.rs) | `HostVector`, the handle of a vector an extension sees, and the vector functions of `HostApi` |
-| [`src/signing.rs`](src/signing.rs) | keys, `sign` and `verify`, and the PEM and hexadecimal forms of keys |
-| [`src/files.rs`](src/files.rs) | the file functions of `HostApi`, on the engine's file system |
-| [`src/bin/pack.rs`](src/bin/pack.rs) | `pintaildb-pack` |
+## Examples
+
+### Pack and load an extension
+
+Give `pintaildb-pack` the built library, the file to write, and the extension's name and version. The file is for the
+platform the tool runs on:
+
+```bash
+pintaildb-pack target/release/libtextstats.so textstats.pintaildb_extension textstats 0.1.0
+```
+
+```sql
+SET allow_unsigned_extensions = true;
+LOAD 'textstats.pintaildb_extension';
+```
+
+### Sign it
+
+Make a key pair once, and pack with it. Users who trust the printed public key can load the file without allowing
+unsigned extensions:
+
+```bash
+pintaildb-pack keygen textstats.key
+pintaildb-pack target/release/libtextstats.so textstats.pintaildb_extension textstats 0.1.0 --sign textstats.key
+pintaildb-pack info textstats.pintaildb_extension
+```
+
+They add the key to the setting `trusted_extension_keys`.
+
+### Check a file from Rust
+
+`check_file` reads a file and verifies its platform and signature, without running any of its code:
+
+```rust,no_run
+use pintaildb_ext_host::{LoadPolicy, check_file};
+use std::path::Path;
+
+let policy = LoadPolicy { allow_unsigned: true, ..Default::default() };
+let file = check_file(Path::new("textstats.pintaildb_extension"), &policy).unwrap();
+println!("{} {}, signed: {}", file.footer.name, file.footer.version, file.signed_by.is_some());
+```
+
+## Learn more
+
+- [Writing an extension](https://pintaildb.github.io/pintaildb/extensions/writing/)
+- [API documentation](https://docs.rs/pintaildb-ext-host)
+- [`DESIGN.md`](DESIGN.md): how an extension is checked and loaded, and what each file does
