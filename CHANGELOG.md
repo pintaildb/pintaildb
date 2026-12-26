@@ -107,7 +107,8 @@
 ### Fixes
 
 - A filter on a SYSTEM sample of a table in a file, as in `FROM t TABLESAMPLE 10% (system) WHERE x > 5`, takes only from the
-  rows of the sample. It gave the matching rows of the whole table.
+  rows of the sample. It gave the matching rows of the whole table
+  ([#179](https://github.com/pintaildb/pintaildb/pull/179)).
 - **DuckDB could refuse, or read wrongly, some columns of files that PintailDB 0.1.0 to 0.2.4 wrote.** DuckDB 2.0 stopped at
   BOOLEAN, TINYINT and UTINYINT columns with "Corrupted RLE segment: array offset is misaligned", and a filter on the values of a
   MAP column, such as `m['a'] = 5`, could leave out rows without an error; the statistics of UNION columns were wrong too.
