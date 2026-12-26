@@ -168,7 +168,7 @@ accuracy|roc_auc
 
 | Function | What it gives |
 |---|---|
-| `logistic_regression(label, x)` | a model of how likely the label is `TRUE`; the label is a `BOOLEAN`, or a number of any type where 0 is `FALSE` |
+| `logistic_regression(label, x)` | a model of how likely the label is `TRUE`; the label is a `BOOLEAN`, or a number of any type that is 0 or 1 |
 | `logistic_regression(label, x, alpha)` | the same with another penalty: `alpha / 2` times the sum of the squared weights. It is 1 if not given, and 0 is none |
 | `logistic_predict(model, x)` | `TRUE` or `FALSE`, the more likely one |
 | `logistic_proba(model, x)` | the probability of `TRUE` |
@@ -179,6 +179,8 @@ accuracy|roc_auc
 | `n` | how many rows it was fitted on |
 | `iterations`, `converged` | how many times the rows were read, and whether the weights settled |
 
+- A label that is another number is an error, as it most often stands for one of several classes. Compare it to learn how likely one
+  value is: `logistic_regression(grade = 3, x)`.
 - If a line separates the labels without an error and `alpha` is 0, no weights are the best: `converged` is `FALSE`. Give a penalty then.
 - The model is `NULL` where all labels are the same.
 - A fit leaves out rows with a `NULL` in the label or in an input, and a prediction gives `NULL` where an input is `NULL`. NaN and

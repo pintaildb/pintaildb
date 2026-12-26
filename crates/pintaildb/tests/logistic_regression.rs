@@ -79,19 +79,19 @@ fn the_model_is_that_of_scikit_learn() {
     assert_eq!(one(&mut con, sql), "0");
 }
 
-/// Labels that are numbers: 0 is FALSE, all others are TRUE.
+/// Labels that are numbers: 0 is FALSE and 1 is TRUE.
 #[test]
 fn labels_that_are_numbers() {
     let mut con = connect();
     for label in [
         "spam::INTEGER",
-        "7 * spam::TINYINT",
-        "-(spam::BIGINT)",
+        "spam::TINYINT",
+        "spam::BIGINT",
         "spam::INTEGER::UBIGINT",
         "spam::INTEGER::HUGEINT",
         "spam::INTEGER::FLOAT",
         "spam::INTEGER::DECIMAL(4, 1)",
-        "spam::INTEGER / 1e300",
+        "CASE WHEN spam THEN 1 ELSE -0.0::DOUBLE END",
     ] {
         let sql = format!(
             "SELECT m = (SELECT m FROM models) FROM (SELECT logistic_regression({label}, [a, b]) AS m FROM mails)"
@@ -260,7 +260,15 @@ fn errors_say_what_is_wrong() {
         ),
         (
             "SELECT logistic_regression(CASE WHEN spam THEN 'nan'::DOUBLE ELSE 0 END, [a]) FROM mails",
-            "a label is NaN",
+            "must be 0 or 1, got NaN",
+        ),
+        (
+            "SELECT logistic_regression(n % 3, [a]) FROM mails",
+            "must be 0 or 1, got 2",
+        ),
+        (
+            "SELECT logistic_regression(-(spam::INTEGER), [a]) FROM mails",
+            "must be 0 or 1, got -1",
         ),
         (
             "SELECT logistic_regression(spam, list_resize([a], 1001, 1)) FROM mails",

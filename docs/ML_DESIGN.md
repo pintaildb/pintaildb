@@ -200,7 +200,8 @@ The model:
 STRUCT(intercept DOUBLE, weights DOUBLE[], n BIGINT, iterations INTEGER, converged BOOLEAN)
 ```
 
-- **Two classes**, `BOOLEAN` or a number where 0 is `FALSE`, as for the metrics. For more, fit one model per class.
+- **Two classes**, `BOOLEAN` or the numbers 0 and 1. Any other number is an error: it most often stands for one of several classes, which
+  would all be `TRUE`. For more classes, fit one model per class.
 - **What it makes smallest** is `sum(log loss) + alpha / 2 * sum(weights²)`, without the intercept. This is scikit-learn's, with the same default,
   `alpha = 1`. The penalty is on the weights of the inputs as they come, so their unit matters, as in `ridge_regression`.
 - **Newton's method**, about 6 passes over the rows. A step that goes past the lowest point is halved. It ends when a step changes no weight by
