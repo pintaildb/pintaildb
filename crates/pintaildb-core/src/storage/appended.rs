@@ -8,7 +8,7 @@
 
 use super::layered::LayeredTable;
 use super::writer::WrittenGroup;
-use crate::catalog::{ColumnStatistics, ColumnZone, MAX_ROW_ID, RowIds, SegmentInfo, TableSource};
+use crate::catalog::{ColumnStatistics, ColumnZone, MAX_ROW_ID, RowIds, ScanColumn, SegmentInfo, TableSource};
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
@@ -516,7 +516,11 @@ impl TableSource for AppendedTable {
         self.groups[group].2
     }
 
-    fn group_vectors(&self, group: usize, columns: &[usize]) -> Result<Option<Box<dyn crate::catalog::GroupVectors>>> {
+    fn group_vectors(
+        &self,
+        group: usize,
+        columns: &[ScanColumn],
+    ) -> Result<Option<Box<dyn crate::catalog::GroupVectors>>> {
         let (part, inner, _) = self.groups[group];
         match &self.parts[part] {
             AppendedPart::Source(source) => source.group_vectors(inner, columns),
@@ -537,7 +541,7 @@ impl TableSource for AppendedTable {
         }
     }
 
-    fn part_starts(&self, group: usize, columns: &[usize], parts: usize) -> Result<Option<Vec<usize>>> {
+    fn part_starts(&self, group: usize, columns: &[ScanColumn], parts: usize) -> Result<Option<Vec<usize>>> {
         let (part, inner, _) = self.groups[group];
         match &self.parts[part] {
             AppendedPart::Source(source) => source.part_starts(inner, columns, parts),
@@ -561,7 +565,11 @@ impl TableSource for AppendedTable {
         }
     }
 
-    fn column_vectors(&self, group: usize, column: usize) -> Result<Option<Box<dyn crate::catalog::ColumnVectors>>> {
+    fn column_vectors(
+        &self,
+        group: usize,
+        column: &ScanColumn,
+    ) -> Result<Option<Box<dyn crate::catalog::ColumnVectors>>> {
         let (part, inner, _) = self.groups[group];
         match &self.parts[part] {
             AppendedPart::Source(source) => source.column_vectors(inner, column),

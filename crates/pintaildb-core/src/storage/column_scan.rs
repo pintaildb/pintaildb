@@ -33,10 +33,49 @@ use std::sync::Arc;
 
 use super::block_manager::{corrupt, corrupted};
 
+/// A column of a row group, or a field in it that is read without the others.
+pub(super) struct StoredColumn {
+    whole: Arc<PersistentColumn>,
+    /// the way to the field through the STRUCTs it is in; empty for the whole column
+    field: Vec<usize>,
+}
+
+impl StoredColumn {
+    pub(super) fn new(whole: Arc<PersistentColumn>, field: Vec<usize>) -> Result<Self> {
+        let mut at = &*whole;
+        for &place in &field {
+            at = at
+                .children
+                .get(place)
+                .ok_or_else(|| corrupt("a STRUCT column has too few fields"))?;
+        }
+        Ok(Self { whole, field })
+    }
+
+    /// The STRUCTs that the field is in, from the outermost; none of a whole column.
+    pub(super) fn around(&self) -> impl Iterator<Item = &PersistentColumn> {
+        let mut at = &*self.whole;
+        self.field.iter().map(move |&place| {
+            let around = at;
+            at = &at.children[place];
+            around
+        })
+    }
+}
+
+impl std::ops::Deref for StoredColumn {
+    type Target = PersistentColumn;
+
+    fn deref(&self) -> &PersistentColumn {
+        // (`new` has gone the same way)
+        self.field.iter().fold(&*self.whole, |at, &place| &at.children[place])
+    }
+}
+
 /// `ColumnScanState` of a persistent column of a row group.
 pub(super) struct ColumnReader {
     buffer: Arc<BufferManager>,
-    column: Arc<PersistentColumn>,
+    column: StoredColumn,
     ty: LogicalType,
     rows: usize,
     /// the rows of the group that are read, all or those of a part of it
@@ -420,6 +459,20 @@ impl SegmentAt {
     }
 }
 
+/// Which of the `rows` rows of `column` have a value; `None` if all have.
+fn open_validity(buffer: &BufferManager, column: &PersistentColumn, rows: usize) -> Result<Option<Vec<bool>>> {
+    let validity = column
+        .validity
+        .as_ref()
+        .ok_or_else(|| corrupt("a column has no validity"))?;
+    // the statistics of the validity segments say whether there are NULLs to read
+    if validity.pointers.iter().all(|p| !p.statistics.has_null) {
+        check_rows(validity, rows)?;
+        return Ok(None);
+    }
+    scan_validity_column(buffer, validity, rows).map(Some)
+}
+
 impl Data {
     /// What to read a column of `rows` rows with, before its first row, and which of the rows have a value; `None` for
     /// one that is read whole.
@@ -505,18 +558,7 @@ impl Data {
         if !matches!(data, Self::Array { .. } | Self::Struct(_)) {
             check_rows(column, rows)?;
         }
-        let validity_column = column
-            .validity
-            .as_ref()
-            .ok_or_else(|| corrupt("a column has no validity"))?;
-        // the statistics of the validity segments say whether there are NULLs to read
-        let validity = if validity_column.pointers.iter().all(|p| !p.statistics.has_null) {
-            check_rows(validity_column, rows)?;
-            None
-        } else {
-            Some(scan_validity_column(buffer, validity_column, rows)?)
-        };
-        Ok(Some((validity, data)))
+        Ok(Some((open_validity(buffer, column, rows)?, data)))
     }
 
     /// Rows `first..first + count` of `column` into the rows of `vector` from `at` on, which are valid before; the
@@ -950,18 +992,14 @@ fn fixed_compression(compression: u8) -> bool {
 /// part decodes the dictionaries of its segments whole, as a reader of the group does. With fewer segments the parts are
 /// as long as each other, and a part of a segment decodes the strings of its rows ([`ColumnReader::read_part`]). Numbers
 /// are decoded from any vector on.
-pub(super) fn part_starts(
-    columns: &[(Arc<PersistentColumn>, &LogicalType)],
-    rows: usize,
-    parts: usize,
-) -> Option<Vec<usize>> {
+pub(super) fn part_starts(columns: &[(StoredColumn, &LogicalType)], rows: usize, parts: usize) -> Option<Vec<usize>> {
     let mut strings: Option<&PersistentColumn> = None;
     for (column, ty) in columns {
         match Reading::of(column, ty) {
             // (each part would decode it)
             reading if reading.decodes_whole() => return None,
             Reading::Dictionary if strings.is_none_or(|most| most.pointers.len() < column.pointers.len()) => {
-                strings = Some(column);
+                strings = Some(&**column);
             }
             _ => {}
         }
@@ -990,16 +1028,20 @@ pub(super) fn part_starts(
 }
 
 impl ColumnReader {
-    pub(super) fn new(
-        buffer: Arc<BufferManager>,
-        column: Arc<PersistentColumn>,
-        ty: &LogicalType,
-        rows: usize,
-    ) -> Result<Self> {
-        let (validity, data) = match Data::open(&buffer, &column, Reading::of(&column, ty), rows)? {
+    pub(super) fn new(buffer: Arc<BufferManager>, column: StoredColumn, ty: &LogicalType, rows: usize) -> Result<Self> {
+        let (mut validity, data) = match Data::open(&buffer, &column, Reading::of(&column, ty), rows)? {
             Some(opened) => opened,
             None => (None, Data::Whole(None)),
         };
+        // the fields of a NULL STRUCT are NULL, whatever is stored of them
+        for around in column.around() {
+            if let Some(valid) = open_validity(&buffer, around, rows)? {
+                validity = Some(match validity {
+                    Some(own) => own.iter().zip(&valid).map(|(own, valid)| *own && *valid).collect(),
+                    None => valid,
+                });
+            }
+        }
         Ok(Self {
             buffer,
             column,
@@ -1035,7 +1077,16 @@ impl ColumnReader {
             Data::Whole(whole) => {
                 let whole = match whole {
                     Some(whole) => whole,
-                    None => whole.insert(scan_table_column(&self.buffer, &self.column, &self.ty, self.rows)?),
+                    None => {
+                        let mut read = scan_table_column(&self.buffer, &self.column, &self.ty, self.rows)?;
+                        // (its own NULLs come with its values; these are of the STRUCTs around it)
+                        if let Some(valid) = &self.validity {
+                            for (row, _) in valid.iter().enumerate().filter(|(_, valid)| !**valid) {
+                                read.set_null(row, true);
+                            }
+                        }
+                        whole.insert(read)
+                    }
                 };
                 let mut vector = whole.clone();
                 match keep {

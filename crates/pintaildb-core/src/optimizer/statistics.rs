@@ -722,7 +722,7 @@ fn nested_column_stats(table: &TableCatalogEntry, column: usize) -> pintaildb_co
     let threads = crate::execution::temporary::current().threads();
     let groups = workers::parts(threads, source.group_count(), |group| {
         crate::execution::interrupt::check()?;
-        let Some(mut vectors) = source.group_vectors(group, &[column])? else {
+        let Some(mut vectors) = source.group_vectors(group, &[column.into()])? else {
             return Ok(of_chunk(&source.read_group(group, &[column])?));
         };
         let mut stats: Option<Stats> = None;
