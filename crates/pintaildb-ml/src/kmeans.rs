@@ -1,6 +1,5 @@
 //! `kmeans` and `kmeans_predict`: groups of rows that are close to each other.
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -21,6 +20,7 @@ use crate::rows::{
     Lists, Taken, add_list, by_state, different_lengths, inputs_type, invalid, set_list, state_mut, take_rows,
     working_memory,
 };
+use crate::sample::{Random, Sample, compare, row_of};
 
 const FIT: &str = "kmeans";
 const PREDICT: &str = "kmeans_predict";
@@ -205,7 +205,7 @@ fn fit(reader: &KeptRowsReader, k: usize, seed: i64) -> Result<Clusters> {
     let threads = current().threads();
     let _sums = working_memory(threads.saturating_add(1) * k * inputs * size_of::<ExactSum>())?;
     let settled = SETTLED * average_variance(reader)?;
-    let mut centers = Starts::choose(reader, k, seed)?;
+    let mut centers = choose_starts(reader, k, seed)?;
     let mut passes = 0;
     // whether the centers of this pass are the last ones, which it only counts
     let mut last = false;
@@ -262,15 +262,6 @@ fn too_large() -> Error {
         ErrorKind::OutOfRange,
         format!("{FIT}: the values are too large for their distances: divide them by a constant first"),
     )
-}
-
-/// The order of two rows by their values, of which none is NaN.
-fn compare(a: &[f64], b: &[f64]) -> Ordering {
-    a.iter()
-        .zip(b)
-        .map(|(a, b)| a.total_cmp(b))
-        .find(|order| order.is_ne())
-        .unwrap_or(Ordering::Equal)
 }
 
 fn average_variance(reader: &KeptRowsReader) -> Result<f64> {
@@ -385,10 +376,6 @@ fn pass(reader: &KeptRowsReader, centers: &[f64]) -> Result<Pass> {
     Ok(all)
 }
 
-fn row_of(block: RowsBlock<'_>, row: usize, inputs: usize) -> Vec<f64> {
-    (0..inputs).map(|input| block.column(input)[row]).collect()
-}
-
 /// Of the rows of a block, the center nearest to each (the first of those as near) and the square of the distance.
 #[derive(Default)]
 struct Distances {
@@ -426,174 +413,59 @@ fn squares(block: RowsBlock<'_>, center: &[f64], distances: &mut Vec<f64>) {
     }
 }
 
-/// The rows that the first centers are chosen from, in an order that is random but always the same: that of a hash of
-/// their values and the seed.
-struct Starts {
-    /// the sample, column by column
-    values: Vec<f64>,
-    rows: usize,
-}
-
-impl Starts {
-    /// The first centers, by greedy k-means++: each next one is a row drawn with the square of its distance to those before
-    /// as its weight, the best of a few draws. Fewer than `k` where the sample has fewer different rows.
-    fn choose(reader: &KeptRowsReader, k: usize, seed: i64) -> Result<Vec<f64>> {
-        let inputs = reader.columns();
-        let wanted = (SAMPLE_VALUES / inputs).min(SAMPLE_ROWS).max(10 * k);
-        let _held = working_memory(3 * wanted.min(reader.rows() as usize) * inputs * size_of::<f64>())?;
-        let sample = Self::take(reader, wanted, seed)?;
-        let block = RowsBlock {
-            rows: sample.rows,
-            values: &sample.values,
-        };
-        let mut random = Random(seed as u64);
-        let mut centers = row_of(block, random.below(sample.rows), inputs);
-        let mut nearest = Vec::new();
-        squares(block, &centers, &mut nearest);
-        // as many draws as in scikit-learn (ln k, by its whole part)
-        let draws = 2 + (k as f64).ln() as usize;
-        let mut distances = Vec::new();
-        while centers.len() < k * inputs {
-            interrupt::check()?;
-            let total: f64 = nearest.iter().sum();
-            if !total.is_finite() {
-                return Err(too_large());
-            }
-            if total == 0.0 {
-                break;
-            }
-            let mut best: Option<(f64, usize, Vec<f64>)> = None;
-            for _ in 0..draws {
-                let mut left = random.share() * total;
-                let mut drawn = None;
-                for (row, weight) in nearest.iter().enumerate().filter(|(_, weight)| **weight > 0.0) {
-                    drawn = Some(row);
-                    left -= weight;
-                    if left < 0.0 {
-                        break;
-                    }
-                }
-                let Some(row) = drawn else { break };
-                squares(block, &row_of(block, row, inputs), &mut distances);
-                for (distance, nearest) in distances.iter_mut().zip(&nearest) {
-                    *distance = distance.min(*nearest);
-                }
-                let sum: f64 = distances.iter().sum();
-                if best.as_ref().is_none_or(|(least, ..)| sum < *least) {
-                    best = Some((sum, row, std::mem::take(&mut distances)));
+/// The first centers, by greedy k-means++: each next one is a row drawn with the square of its distance to those before
+/// as its weight, the best of a few draws. Fewer than `k` where the sample has fewer different rows.
+fn choose_starts(reader: &KeptRowsReader, k: usize, seed: i64) -> Result<Vec<f64>> {
+    let inputs = reader.columns();
+    let wanted = (SAMPLE_VALUES / inputs).min(SAMPLE_ROWS).max(10 * k);
+    let _held = working_memory(3 * wanted.min(reader.rows() as usize) * inputs * size_of::<f64>())?;
+    let sample = Sample::take(reader, wanted, seed)?;
+    let block = RowsBlock {
+        rows: sample.rows,
+        values: &sample.values,
+    };
+    let mut random = Random::new(seed as u64);
+    let mut centers = row_of(block, random.below(sample.rows), inputs);
+    let mut nearest = Vec::new();
+    squares(block, &centers, &mut nearest);
+    // as many draws as in scikit-learn (ln k, by its whole part)
+    let draws = 2 + (k as f64).ln() as usize;
+    let mut distances = Vec::new();
+    while centers.len() < k * inputs {
+        interrupt::check()?;
+        let total: f64 = nearest.iter().sum();
+        if !total.is_finite() {
+            return Err(too_large());
+        }
+        if total == 0.0 {
+            break;
+        }
+        let mut best: Option<(f64, usize, Vec<f64>)> = None;
+        for _ in 0..draws {
+            let mut left = random.share() * total;
+            let mut drawn = None;
+            for (row, weight) in nearest.iter().enumerate().filter(|(_, weight)| **weight > 0.0) {
+                drawn = Some(row);
+                left -= weight;
+                if left < 0.0 {
+                    break;
                 }
             }
-            let Some((_, row, distances)) = best else { break };
-            centers.extend(row_of(block, row, inputs));
-            nearest = distances;
-        }
-        Ok(centers)
-    }
-
-    /// The `wanted` rows with the lowest hashes, or all.
-    fn take(reader: &KeptRowsReader, wanted: usize, seed: i64) -> Result<Self> {
-        let inputs = reader.columns();
-        // the highest hash that is still in the sample
-        let mut highest = u64::MAX;
-        if reader.rows() > wanted as u64 {
-            let mut lowest: Vec<u64> = Vec::new();
-            let parts = reader.read(
-                || (Vec::new(), Vec::new()),
-                |(lowest, hashes): &mut (Vec<u64>, Vec<u64>), block| {
-                    hash(block, inputs, seed, hashes);
-                    lowest.extend_from_slice(hashes);
-                    if lowest.len() > 2 * wanted {
-                        lowest.select_nth_unstable(wanted - 1);
-                        lowest.truncate(wanted);
-                    }
-                    Ok(())
-                },
-            )?;
-            for (part, _) in parts {
-                lowest.extend(part);
+            let Some(row) = drawn else { break };
+            squares(block, &row_of(block, row, inputs), &mut distances);
+            for (distance, nearest) in distances.iter_mut().zip(&nearest) {
+                *distance = distance.min(*nearest);
             }
-            highest = *lowest.select_nth_unstable(wanted - 1).1;
+            let sum: f64 = distances.iter().sum();
+            if best.as_ref().is_none_or(|(least, ..)| sum < *least) {
+                best = Some((sum, row, std::mem::take(&mut distances)));
+            }
         }
-        // Rows with that hash are the same row many times, and may be too many: one is kept.
-        type Found = (Vec<(u64, Vec<f64>)>, Option<Vec<f64>>, Vec<u64>);
-        let parts = reader.read(
-            || (Vec::new(), None, Vec::new()),
-            |(found, last, hashes): &mut Found, block| {
-                hash(block, inputs, seed, hashes);
-                for (row, &hash) in hashes.iter().enumerate() {
-                    if hash < highest || (highest == u64::MAX) {
-                        found.push((hash, row_of(block, row, inputs)));
-                    } else if hash == highest {
-                        let row = row_of(block, row, inputs);
-                        if last.as_ref().is_none_or(|last| compare(&row, last).is_lt()) {
-                            *last = Some(row);
-                        }
-                    }
-                }
-                Ok(())
-            },
-        )?;
-        let (mut found, mut last) = (Vec::new(), None::<Vec<f64>>);
-        for (part, other, _) in parts {
-            found.extend(part);
-            last = match (last, other) {
-                (Some(a), Some(b)) => Some(if compare(&b, &a).is_lt() { b } else { a }),
-                (a, b) => a.or(b),
-            };
-        }
-        found.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| compare(&a.1, &b.1)));
-        let copies = last
-            .iter()
-            .flat_map(|last| std::iter::repeat_n(last, wanted.saturating_sub(found.len())));
-        let rows: Vec<&Vec<f64>> = found.iter().map(|(_, row)| row).chain(copies).collect();
-        let mut values = Vec::with_capacity(rows.len() * inputs);
-        for input in 0..inputs {
-            values.extend(rows.iter().map(|row| row[input]));
-        }
-        Ok(Self {
-            rows: rows.len(),
-            values,
-        })
+        let Some((_, row, distances)) = best else { break };
+        centers.extend(row_of(block, row, inputs));
+        nearest = distances;
     }
-}
-
-/// The steps of splitmix64, which spread a number over all bits.
-fn mix(value: u64) -> u64 {
-    let value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    let value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    value ^ (value >> 31)
-}
-
-const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
-
-/// The hash of each row of a block.
-fn hash(block: RowsBlock<'_>, inputs: usize, seed: i64, hashes: &mut Vec<u64>) {
-    hashes.clear();
-    hashes.resize(block.rows, mix((seed as u64).wrapping_add(GOLDEN)));
-    for input in 0..inputs {
-        for (hash, value) in hashes.iter_mut().zip(block.column(input)) {
-            *hash = mix(hash.wrapping_add(GOLDEN) ^ value.to_bits());
-        }
-    }
-}
-
-/// splitmix64
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(GOLDEN);
-        mix(self.0)
-    }
-
-    /// From 0 to below 1.
-    fn share(&mut self) -> f64 {
-        (self.next() >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    fn below(&mut self, count: usize) -> usize {
-        ((self.share() * count as f64) as usize).min(count - 1)
-    }
+    Ok(centers)
 }
 
 /// `kmeans_predict(model, x)`: which of `model.centers` is nearest, from 1 on, as lists count.
