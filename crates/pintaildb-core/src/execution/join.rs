@@ -446,8 +446,9 @@ const UNMATCHED_MORSEL_ROWS: usize = 4 * STANDARD_VECTOR_SIZE;
 /// How many build rows it takes to put them together and look up their keys on more than one thread.
 const MIN_PARALLEL_BUILD_ROWS: usize = 16_384;
 
-/// From how many build rows a join that spilled gives freed memory back to the system once its tables are made
-/// ([`pintaildb_common::alloc::give_back_freed`]). With fewer it frees too little for the time that takes.
+/// From how many build rows a join that spilled gives freed memory back to the system
+/// ([`pintaildb_common::alloc::give_back_freed`]): before its tables are made, and once the probe is over
+/// and they go. With fewer it frees too little for the time that takes.
 const GIVE_BACK_ROWS: usize = 1_000_000;
 
 /// A key of a hash join. A single integer key column (not `IS NOT DISTINCT FROM`, so never NULL) is its value as
@@ -1777,6 +1778,8 @@ struct BuildFacts {
     /// the build rows, those in files included
     total_count: usize,
     has_null_key: bool,
+    /// whether it is large and some of it in files, so that freed memory goes back to the system ([`GIVE_BACK_ROWS`])
+    gives_back: bool,
 }
 
 /// The build side once all of it is there, which threads probe at once.
@@ -2654,6 +2657,9 @@ impl PhysicalJoin {
         if finished.is_some() {
             drop(finished);
             self.memory.finish();
+            if self.facts.get().is_some_and(|facts| facts.gives_back) {
+                pintaildb_common::alloc::give_back_freed();
+            }
         }
     }
 
@@ -4264,13 +4270,13 @@ impl PhysicalOperator for PhysicalJoin {
                 &[("external", (!complete).to_string())],
             );
         }
-        let mut finished = Self::finish_build(&mut build, threads, total_count, has_null_key);
-        // the rows were copied to columns and to files, and what they took before lies free between blocks that stay; the
-        // probe and the partitions read back take new memory on top of it. A build that is all in memory reads nothing
-        // back, and its peak stays as it is.
-        if !complete && total_count >= GIVE_BACK_ROWS {
+        // what the rows in files took lies free between blocks that stay, and the columns and tables made next take new
+        // memory on top of it. A build that is all in memory freed little so far.
+        let gives_back = !complete && total_count >= GIVE_BACK_ROWS;
+        if gives_back {
             pintaildb_common::alloc::give_back_freed();
         }
+        let mut finished = Self::finish_build(&mut build, threads, total_count, has_null_key);
         if !self.range.is_empty() {
             finished.range = Some(self.range_index(&finished.data, finished.count)?);
         }
@@ -4334,6 +4340,7 @@ impl PhysicalOperator for PhysicalJoin {
         let facts = BuildFacts {
             total_count,
             has_null_key,
+            gives_back,
         };
         self.facts
             .set(facts)
