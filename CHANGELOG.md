@@ -110,6 +110,11 @@
   version of PintailDB: `ATTACH 'old.db' AS old (READ_ONLY); ATTACH 'new.db' AS new; COPY FROM DATABASE old TO new`. Comments and
   triggers are not copied, so create them again; `CHECKPOINT` alone does not repair a file
   ([#156](https://github.com/pintaildb/pintaildb/pull/156)).
+- **Committed changes could be lost, without an error,** in a table of a database file: if a transaction had changed rows of the
+  table that were there before and another statement then deleted or updated some, rows added after that kept their values when a
+  later transaction updated or deleted them. `CHECKPOINT`, or closing the database, could then take forever. Versions up to 0.2.4
+  are affected. If you change rows in transactions (`BEGIN` … `COMMIT`), check that later changes to rows added in the same
+  session are there, and run missing ones again ([#166](https://github.com/pintaildb/pintaildb/pull/166)).
 - **Saving a view or macro with `UNION`, `EXCEPT` or `INTERSECT` could leave a database file that no longer opened,** in files of
   the storage versions v1.0.0, v1.2.0 and v1.4.0, also in those made by DuckDB. Files damaged this way open again; the view or macro
   is still listed, but its text is lost: create it again, or drop it. If DuckDB made the file, look for the text in a copy
