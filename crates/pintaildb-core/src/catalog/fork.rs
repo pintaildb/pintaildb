@@ -134,7 +134,12 @@ impl TableCatalogEntry {
             return;
         }
         let ids = self.row_ids(count);
-        let changed: Vec<u64> = positions.into_iter().map(|position| ids.id(position)).collect();
+        // rows that only an open transaction has are new to the log, whatever happened to them
+        let committed = |position| Some(ids.id(position)).filter(|id| *id < MAX_ROW_ID);
+        let changed: Vec<u64> = positions.into_iter().filter_map(committed).collect();
+        if changed.is_empty() {
+            return;
+        }
         {
             let mut log = self.log.lock();
             changed.iter().for_each(|id| log.updated.insert(*id));
@@ -362,7 +367,15 @@ impl TableCatalogEntry {
         if origin.is_none() {
             // what has the rows gets the ids too, from which later changes take them
             let mut source = table.source.write();
-            if let Some(theirs) = source.as_ref().filter(|source| source.row_ids().next() >= MAX_ROW_ID) {
+            if let Some(uncommitted) = source
+                .as_ref()
+                .filter(|source| appended::has_uncommitted_groups(source))
+            {
+                // row groups that the transaction wrote are where the ids of their rows say
+                let committed = appended::with_committed_ids(uncommitted, (**table.row_ids.lock()).clone());
+                *table.row_ids.lock() = Arc::new(committed.row_ids());
+                *source = Some(committed);
+            } else if let Some(theirs) = source.as_ref().filter(|source| source.row_ids().next() >= MAX_ROW_ID) {
                 let mut own = (**table.row_ids.lock()).clone();
                 own.truncate(theirs.row_count());
                 *source = Some(appended::with_committed_ids(theirs, own));
@@ -689,6 +702,8 @@ impl Catalog {
         catalog.skipped_rows = Mutex::new(self.skipped_rows.lock().clone());
         catalog.unverified = Mutex::new(self.unverified.lock().clone());
         catalog.forked = true;
+        // the schemas it makes write ahead as those of the database
+        catalog.ahead = self.ahead.clone();
         let catalog = Arc::new(catalog);
         *catalog.database_list.write() = self.database_list.read().clone();
         let schemas = self.schema_map();
@@ -696,7 +711,7 @@ impl Catalog {
         let mut base = Vec::with_capacity(schemas.len());
         let mut tables = Vec::new();
         for (name, schema) in &schemas {
-            let copy = Arc::new(schema.empty_like());
+            let copy = Arc::new(schema.empty_like().in_transaction(true));
             let saved = schema.tables.read().clone();
             let mut copies = BTreeMap::new();
             for (table_name, entry) in &saved {
@@ -1073,8 +1088,12 @@ impl Fork {
             for entry in schema.tables.read().values() {
                 let TableOrView::Table(table) = entry else { continue };
                 if table.origin.is_none() {
-                    // the ids of its rows change with the commit, one by one
-                    table.uncommitted_in_memory()?;
+                    table.ready_to_commit()?;
+                    if table.is_made_in_transaction()
+                        && let Some(source) = table.source()
+                    {
+                        AppendedTable::parts_of(&source).iter().try_for_each(check_written)?;
+                    }
                 }
                 let Some(from) = &table.rows_from else { continue };
                 let (changed, moves) = {
@@ -1169,7 +1188,7 @@ impl Fork {
                 Some(temp) => temp,
                 None => schemas
                     .entry(name.clone())
-                    .or_insert_with(|| Arc::new(schema.empty_like().with_ahead(&self.database)))
+                    .or_insert_with(|| Arc::new(schema.empty_like()))
                     .clone(),
             };
             {

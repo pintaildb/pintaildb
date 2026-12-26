@@ -274,6 +274,7 @@ Each crate's README shows what it is for and how to use it, with examples, and i
 | [`pintaildb-capi`](crates/pintaildb-capi/) | the C API (`pintaildb.h`) |
 | [`pintaildb-httpfs`](crates/pintaildb-httpfs/), [`pintaildb-aws`](crates/pintaildb-aws/), [`pintaildb-azure`](crates/pintaildb-azure/) | remote files and their credentials |
 | [`pintaildb-excel`](crates/pintaildb-excel/), [`pintaildb-avro`](crates/pintaildb-avro/), [`pintaildb-iceberg`](crates/pintaildb-iceberg/), [`pintaildb-inet`](crates/pintaildb-inet/), [`pintaildb-encodings`](crates/pintaildb-encodings/), [`pintaildb-fts`](crates/pintaildb-fts/) | Excel (.xlsx) and Avro files, Iceberg tables, the INET type, text encodings for CSV, full-text search |
+| [`pintaildb-ml`](crates/pintaildb-ml/) | machine learning in SQL: fitting models, predicting with them, judging the predictions |
 | [`pintaildb-gpu`](crates/pintaildb-gpu/) | parts of queries on a GPU that shares memory with the processor (experimental) |
 | [`pintaildb-tpch`](crates/pintaildb-tpch/), [`pintaildb-tpcds`](crates/pintaildb-tpcds/) | the TPC-H and TPC-DS generators, queries and answers |
 | [`pintaildb-extension`](crates/pintaildb-extension/), [`pintaildb-extension-abi`](crates/pintaildb-extension-abi/), [`pintaildb-ext-host`](crates/pintaildb-ext-host/) | the SDK extensions are written with, the binary interface they use, and the loader behind `LOAD` |

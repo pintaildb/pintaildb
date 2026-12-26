@@ -370,6 +370,8 @@ impl Rewriting<'_> {
             let count = layered.group_rows(group);
             if layered.is_unchanged(group)
                 && let Some(written) = written_group(layered.base(), group)
+                // (it has a column more where an ALTER dropped the last one)
+                && written.types() == self.types
             {
                 self.keep(AppendedPart::Written(written))?;
                 continue;
