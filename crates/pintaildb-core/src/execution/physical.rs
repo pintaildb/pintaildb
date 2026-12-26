@@ -5672,6 +5672,10 @@ const REWRITTEN_STATE_BYTES: usize = 1024;
 /// About what the rows of a thread take that it has split for [`OrderedGroups`], or that wait for the partitions.
 const SPLIT_ROWS_BYTES: usize = 8 << 20;
 
+/// What the states of [`OrderedGroups`] leave of the memory limit at least, unless that is more than half of it: also
+/// for what the scan and few threads take.
+const LEFT_BY_STATES: usize = 64 << 20;
+
 /// The groups of a partition whose states take their rows in order ([`PhysicalAggregate::takes_rows_in_order`]).
 #[derive(Debug, Default)]
 struct OrderedGroups {
@@ -8964,7 +8968,9 @@ impl PhysicalAggregate {
             return false;
         };
         let memory = temporary::current();
-        let rows = (memory.threads() * SPLIT_ROWS_BYTES).min(memory.limit() / 2);
+        let rows = (memory.threads() * SPLIT_ROWS_BYTES)
+            .max(LEFT_BY_STATES)
+            .min(memory.limit() / 2);
         let most = memory.limit() - rows;
         memory.can_spill()
             && spill.reserved.load(Ordering::Relaxed) > most
