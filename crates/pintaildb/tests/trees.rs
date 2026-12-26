@@ -361,6 +361,38 @@ fn a_saved_forest() {
     let _ = std::fs::remove_file(&file);
 }
 
+/// Models can go to another database as a Parquet file, and be fitted again in their table.
+#[test]
+fn models_in_parquet_and_fitted_again() {
+    let file = std::env::temp_dir().join(format!("pintail-models-{}.parquet", std::process::id()));
+    let path = file.to_str().unwrap().replace('\'', "''");
+    let mut con = connect();
+    con.query(
+        "CREATE TABLE models AS SELECT n % 2 AS half, random_forest(label, [a, b, c], 5) AS forest, \
+         decision_tree_regression(y, [a, b, c]) AS tree, linear_regression(y, [a, b, c]) AS line, \
+         kmeans([a, b, c], 3) AS groups FROM points GROUP BY half",
+    )
+    .unwrap();
+    let sql = "SELECT md5(string_agg(concat_ws(' ', random_forest_proba(forest, [a, b, c]), decision_tree_predict(tree, [a, b, c]), \
+               linear_predict(line, [a, b, c]), kmeans_predict(groups, [a, b, c])), ',' ORDER BY n)) \
+               FROM points JOIN models ON half = n % 2";
+    let first = one(&mut con, sql);
+    con.query(&format!("COPY models TO '{path}'")).unwrap();
+
+    let mut other = connect();
+    other.query(&format!("CREATE TABLE models AS FROM '{path}'")).unwrap();
+    assert_eq!(one(&mut other, sql), first);
+    let _ = std::fs::remove_file(&file);
+
+    let fit = "SELECT decision_tree_regression(y + 1000, [a, b, c]) FROM points WHERE n % 2 = 0";
+    other
+        .query(&format!("UPDATE models SET tree = ({fit}) WHERE half = 0"))
+        .unwrap();
+    let sql = "SELECT min(decision_tree_predict(tree, [a, b, c])) > 900 FROM points JOIN models ON half = n % 2 WHERE half = ";
+    assert_eq!(one(&mut other, &format!("{sql}0")), "true");
+    assert_eq!(one(&mut other, &format!("{sql}1")), "false");
+}
+
 #[test]
 fn nulls() {
     let mut con = connect();
