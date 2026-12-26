@@ -612,8 +612,9 @@ impl Data {
         Ok(())
     }
 
-    /// How many values rows `rows` of `column` have, those of nested ones counted in their innermost elements, and of a
-    /// STRUCT as many as a field of it has on average. The rows come after those read before.
+    /// How many values rows `rows` of `column` have, a string as [`VALUES_PER_STRING`], those of nested ones counted in
+    /// their innermost elements, and of a STRUCT as many as a field of it has on average. The rows come after those read
+    /// before.
     fn value_count(&mut self, buffer: &BufferManager, column: &PersistentColumn, rows: Range<usize>) -> Result<usize> {
         match self {
             _ if rows.is_empty() => Ok(0),
@@ -633,6 +634,7 @@ impl Data {
                 }
                 Ok(total / fields.len().max(1))
             }
+            Self::Dictionary { .. } => Ok(rows.len() * VALUES_PER_STRING),
             _ => Ok(rows.len()),
         }
     }
@@ -836,7 +838,10 @@ fn dictionary_rows(
     let mut dictionary = Vector::new(ty.clone(), entries.len());
     let (bytes, ends) = entries.into_parts();
     dictionary.set_strs_owned(bytes, &ends);
-    dictionary.set_null(0, true);
+    // (without NULLs no row has entry 0, and a copy of the rows need not look at each one's validity)
+    if validity.is_some() {
+        dictionary.set_null(0, true);
+    }
     dictionary.slice(&SelectionVector::from_vec(selection), kept);
     Ok(dictionary)
 }
@@ -1150,7 +1155,7 @@ impl ColumnReader {
                                 let (bytes, ends) = entries.into_parts();
                                 dictionary.set_strs_owned(bytes, &ends);
                                 dictionary.set_null(0, true);
-                                let cache = DictionaryHashes::new(dictionary.capacity());
+                                let cache = DictionaryHashes::with_uses(dictionary.capacity(), part_rows);
                                 whole.insert((dictionary, cache))
                             }
                         };
@@ -1213,6 +1218,10 @@ impl ColumnReader {
 /// Of a nested column, how many values a window has to have for each run of rows a filter keeps, for the runs to be read
 /// one by one rather than all of the window.
 const VALUES_PER_RUN: usize = 4096;
+
+/// How many numbers a string counts as there, as it takes much longer to decode: with 128, strings of 8, 30 and 200 bytes
+/// are read on their own only where that isn't slower than all of the window on one thread.
+const VALUES_PER_STRING: usize = 128;
 
 /// The entries of a DICT_FSST dictionary up to which a scan reads its rows as a slice of the whole dictionary however
 /// few of them it keeps: decoding a dictionary of few strings once for the segment costs less than mapping each row

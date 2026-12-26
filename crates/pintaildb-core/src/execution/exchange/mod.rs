@@ -25,6 +25,7 @@ pub mod forced;
 mod memory;
 mod operators;
 pub mod plan;
+pub mod skip;
 #[cfg(test)]
 mod tests;
 pub mod workers;

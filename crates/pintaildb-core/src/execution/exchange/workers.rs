@@ -11,7 +11,7 @@
 use super::forced::FORCED_BYTE_CAP;
 use super::{
     DEFAULT_BROADCAST_BYTE_CAP, DEFAULT_BYTE_CAP, ExchangeId, ExchangeLocation, ExchangeSpec, ExchangeTransport,
-    Fragment, Partitioning, PhysicalExchangeSink, run_fragments_in,
+    Fragment, Partitioning, run_fragments_in, skip::fragment_sink,
 };
 use crate::execution::file_system::{current_file_system, with_file_system};
 use crate::execution::temporary::{QueryMemory, with_memory};
@@ -212,9 +212,10 @@ impl Worker {
                     bind_placeholders(&mut envelope.plan, &location);
                     let writes = envelope.output;
                     let plan = envelope.plan;
-                    let sink = PhysicalExchangeSink::new(
+                    let sink = fragment_sink(
+                        plan,
                         // the plan the coordinator prepared, which is not prepared again (split, given join filters)
-                        without_verification(|| create_physical(plan)),
+                        |plan| without_verification(|| create_physical(plan)),
                         Arc::clone(output),
                         ExchangeId {
                             query: envelope.query,
