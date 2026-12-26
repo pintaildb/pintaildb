@@ -8362,6 +8362,13 @@ impl PhysicalOperator for PhysicalAggregate {
         self.digests().any(|(_, digest)| digest.is_behind())
             || self.ordered.as_ref().is_some_and(OrderedPartitions::is_behind)
     }
+    fn wait_resume(&self) -> Result<()> {
+        self.digests().for_each(|(_, digest)| digest.resume());
+        if let Some(ordered) = &self.ordered {
+            ordered.resume();
+        }
+        Ok(())
+    }
     fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
         if let Some(ordered) = &self.ordered {
             let morsel = std::mem::replace(morsel_of(local)?, ordered.collect());

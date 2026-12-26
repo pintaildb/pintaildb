@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use pintaildb_common::memory_tag::MemoryTag;
@@ -38,18 +38,41 @@ const PAUSE_BYTES: usize = 32 << 20;
 #[derive(Debug)]
 pub(super) struct Room {
     held: Held,
-    waiting: Arc<AtomicUsize>,
+    waiting: Arc<Waiting>,
 }
 
-/// Whether so many values wait, `waiting` bytes of them, that threads should take no more for now.
-pub(super) fn is_behind(waiting: &AtomicUsize) -> bool {
-    let limit = temporary::current().limit() / PAUSE_SHARE;
-    waiting.load(Ordering::Relaxed) > limit.min(PAUSE_BYTES)
+/// What the values take that wait to be folded.
+#[derive(Debug, Default)]
+pub(super) struct Waiting {
+    bytes: AtomicUsize,
+    /// whether threads stop until all of them have ([`Self::resume`])
+    pausing: AtomicBool,
+}
+
+impl Waiting {
+    pub fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// Whether threads should take no more for now, as too much waits. Once one is told so, every thread is: a pipeline
+    /// has those that stopped go on only when all others are back, which would be at its end if they did not stop too.
+    pub fn is_behind(&self) -> bool {
+        let limit = temporary::current().limit() / PAUSE_SHARE;
+        if self.bytes() > limit.min(PAUSE_BYTES) {
+            self.pausing.store(true, Ordering::Relaxed);
+        }
+        self.pausing.load(Ordering::Relaxed)
+    }
+
+    /// All threads stopped: they go on.
+    pub fn resume(&self) {
+        self.pausing.store(false, Ordering::Relaxed);
+    }
 }
 
 impl Room {
     /// None yet, of all that is counted in `waiting`.
-    pub fn new(waiting: &Arc<AtomicUsize>) -> Self {
+    pub fn new(waiting: &Arc<Waiting>) -> Self {
         Self {
             held: temporary::current().held(MemoryTag::HashTable),
             waiting: Arc::clone(waiting),
@@ -62,14 +85,14 @@ impl Room {
 
     /// What all that is counted with it takes.
     pub fn all_waiting(&self) -> usize {
-        self.waiting.load(Ordering::Relaxed)
+        self.waiting.bytes()
     }
 
     /// `bytes` more, if there is room for them.
     pub fn try_grow(&mut self, bytes: usize) -> bool {
         let taken = self.held.try_grow_beside_blocks(bytes);
         if taken {
-            self.waiting.fetch_add(bytes, Ordering::Relaxed);
+            self.waiting.bytes.fetch_add(bytes, Ordering::Relaxed);
         }
         taken
     }
@@ -78,15 +101,15 @@ impl Room {
     pub fn set(&mut self, bytes: usize) -> Result<()> {
         let before = self.held.bytes();
         self.held.set(bytes, || temporary::block_error(bytes))?;
-        self.waiting.fetch_add(bytes, Ordering::Relaxed);
-        self.waiting.fetch_sub(before, Ordering::Relaxed);
+        self.waiting.bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.waiting.bytes.fetch_sub(before, Ordering::Relaxed);
         Ok(())
     }
 }
 
 impl Drop for Room {
     fn drop(&mut self) {
-        self.waiting.fetch_sub(self.held.bytes(), Ordering::Relaxed);
+        self.waiting.bytes.fetch_sub(self.held.bytes(), Ordering::Relaxed);
     }
 }
 
@@ -143,12 +166,12 @@ pub(super) struct OrderedDigest {
     order: Mutex<Order>,
     work: Mutex<Work>,
     /// what the values that wait take, also those of the other digests of the query's SELECT
-    waiting: Arc<AtomicUsize>,
+    waiting: Arc<Waiting>,
 }
 
 impl OrderedDigest {
     /// `waiting` is that of all digests made together.
-    pub fn new(waiting: Arc<AtomicUsize>) -> Self {
+    pub fn new(waiting: Arc<Waiting>) -> Self {
         Self {
             waiting,
             ..Self::default()
@@ -185,7 +208,12 @@ impl OrderedDigest {
 
     /// Whether so many values wait that threads should take no more for now.
     pub fn is_behind(&self) -> bool {
-        is_behind(&self.waiting)
+        self.waiting.is_behind()
+    }
+
+    /// All threads that [`Self::is_behind`] stopped are back, and go on.
+    pub fn resume(&self) {
+        self.waiting.resume();
     }
 
     /// Takes what a thread collected of the morsel `batch`, all of it, and sorts and folds what is there to be.
@@ -322,8 +350,7 @@ impl Collected {
         }
         let memory = temporary::current();
         let more = bytes - held;
-        let many = input.count() >= FILE_VALUES
-            && self.room.waiting.load(Ordering::Relaxed) + more > memory.limit() / FILE_SHARE;
+        let many = input.count() >= FILE_VALUES && self.room.waiting.bytes() + more > memory.limit() / FILE_SHARE;
         if !(many && memory.can_spill()) && self.room.try_grow(more) {
             return Ok(());
         }
@@ -389,7 +416,7 @@ mod tests {
                 scope.spawn(|| temporary::with_memory(Arc::clone(&memory), thread));
             }
         });
-        assert_eq!(digest.waiting.load(Ordering::Relaxed), 0);
+        assert_eq!(digest.waiting.bytes(), 0);
         let state = result.into_inner().expect("the state of the last thread");
         (state.sketch_bytes().unwrap(), wrote.into_inner() > 0)
     }
@@ -444,9 +471,12 @@ mod tests {
         assert!(one.is_behind() && other.is_behind());
         let (input, collected) = collect(10);
         one.done(0, input, collected).unwrap();
+        // every thread stops, also one that asks when nothing waits any more
+        assert!(one.is_behind() && other.is_behind());
+        one.resume();
         assert!(!one.is_behind() && !other.is_behind());
         assert!(one.end_thread().unwrap().is_some());
-        assert_eq!(waiting.load(Ordering::Relaxed), 0);
+        assert_eq!(waiting.bytes(), 0);
     }
 
     #[test]

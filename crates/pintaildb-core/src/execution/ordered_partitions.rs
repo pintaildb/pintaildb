@@ -4,7 +4,6 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 use parking_lot::Mutex;
 use pintaildb_common::memory_tag::MemoryTag;
@@ -13,7 +12,7 @@ use pintaildb_common::vector::{ChunkRows, DataChunk};
 use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
 
 use super::morsel_order::MorselOrder;
-use super::ordered_digests::{FILE_SHARE, Room, is_behind};
+use super::ordered_digests::{FILE_SHARE, Room, Waiting};
 use super::temporary::{self, SpillFile};
 
 /// How many rows of a morsel are split at once: about those of a row group, so that a partition gets whole chunks.
@@ -47,7 +46,7 @@ pub(super) struct Morsel {
 
 /// Rows of a partition that wait to be added.
 #[derive(Debug)]
-struct Waiting {
+struct Rows {
     chunks: Vec<DataChunk>,
     /// that of the morsel they are of
     _room: Arc<Room>,
@@ -55,7 +54,7 @@ struct Waiting {
 
 #[derive(Debug)]
 struct Partition<S> {
-    waiting: Mutex<VecDeque<Waiting>>,
+    waiting: Mutex<VecDeque<Rows>>,
     /// locked by the thread that adds rows; `waiting` may be taken meanwhile, not the other way around
     state: Mutex<S>,
 }
@@ -75,7 +74,7 @@ pub(super) struct OrderedPartitions<S> {
     order: Mutex<Order>,
     partitions: Vec<Partition<S>>,
     /// what the rows that wait take
-    waiting: Arc<AtomicUsize>,
+    waiting: Arc<Waiting>,
 }
 
 impl<S: Default> OrderedPartitions<S> {
@@ -129,7 +128,12 @@ impl<S: Default> OrderedPartitions<S> {
 
     /// Whether so many rows wait that threads should take no more for now.
     pub fn is_behind(&self) -> bool {
-        is_behind(&self.waiting)
+        self.waiting.is_behind()
+    }
+
+    /// All threads that [`Self::is_behind`] stopped are back, and go on.
+    pub fn resume(&self) {
+        self.waiting.resume();
     }
 
     /// Takes the rows of the morsel `batch`, all of them, and adds what is there to be added.
@@ -212,7 +216,7 @@ impl<S: Default> OrderedPartitions<S> {
     fn push(&self, split: Vec<Vec<DataChunk>>, room: &Arc<Room>) {
         for (partition, chunks) in self.partitions.iter().zip(split) {
             if !chunks.is_empty() {
-                let rows = Waiting {
+                let rows = Rows {
                     chunks,
                     _room: Arc::clone(room),
                 };
@@ -339,7 +343,7 @@ mod tests {
     use super::*;
     use crate::execution::temporary::QueryMemory;
     use pintaildb_common::vector::Vector;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Each partition keeps its rows, which are their own partition's number and their place.
     struct Kept;
@@ -426,7 +430,7 @@ mod tests {
         all.add_serial(&chunks(from..from + 3).next().unwrap(), &Kept).unwrap();
         let states = all.finish(&Kept).unwrap();
         assert!(!all.is_started() && !all.is_behind());
-        assert_eq!(all.waiting.load(Ordering::Relaxed), 0);
+        assert_eq!(all.waiting.bytes(), 0);
         (states, from + 3, wrote.into_inner() > 0)
     }
 
