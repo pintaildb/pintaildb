@@ -1,8 +1,9 @@
 //! Gradient boosting: trees grown one after another, each on what those before leave to explain.
 //!
 //! If the rows fit, they are in memory while the trees grow ([`crate::shards`]). Otherwise they are kept as the trees read them,
-//! each with what is left of it, and are written again after each round, so that they can be in files. Either way each row's numbers come from its own values and the trees alone: the model is the same whatever the order
-//! of the rows and the number of threads.
+//! each with what is left of it, and are written again after each round, so that they can be in files. Either way each row's
+//! numbers come from its own values and the trees alone: the model is the same whatever the order of the rows and the number of
+//! threads.
 
 use pintaildb_common::Result;
 use pintaildb_core::execution::kept_rows::{KeptRows, KeptRowsReader};

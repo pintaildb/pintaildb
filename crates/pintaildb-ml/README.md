@@ -1,8 +1,8 @@
 # pintaildb-ml
 
 Machine learning in SQL. Aggregates fit models: linear, ridge and logistic regression, naive Bayes, decision trees, random forests,
-gradient boosting, k-means and principal components. Other functions use the models, judge the predictions and prepare the inputs. A model is an
-ordinary value that a table can keep.
+gradient boosting, k-means and principal components. Other functions use the models, judge the predictions and prepare the
+inputs. A model is an ordinary value that a table can keep.
 
 ## Do you need this crate?
 
