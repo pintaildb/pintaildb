@@ -112,7 +112,7 @@ fn table_column_stats(vector: &Vector, ty: &LogicalType, rows: &[u32]) -> Stats 
 }
 
 /// The statistics of the values of `vector` at `rows`.
-fn vector_stats(vector: &Vector, ty: &LogicalType, rows: &[u32]) -> Stats {
+pub(super) fn vector_stats(vector: &Vector, ty: &LogicalType, rows: &[u32]) -> Stats {
     use LogicalTypeId as T;
     if rows.is_empty() {
         return empty_stats(ty);

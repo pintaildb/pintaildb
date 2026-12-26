@@ -345,7 +345,9 @@ impl TableCatalogEntry {
             if !theirs.unreported {
                 own.columns.clone_from(&theirs.columns);
                 own.covered = theirs.covered;
+                own.nested_left.clone_from(&theirs.nested_left);
                 own.updated.clone_from(&theirs.updated);
+                own.updated_columns.clone_from(&theirs.updated_columns);
                 // zones are of row groups of a size: of another, they are of other rows
                 if table.row_group_size() == self.row_group_size() {
                     own.zones.clone_from(&theirs.zones);
@@ -357,6 +359,15 @@ impl TableCatalogEntry {
             Some(_) => ids.for_transaction(),
             None => ids.committed(ids.next_committed()),
         });
+        if origin.is_none() {
+            // what has the rows gets the ids too, from which later changes take them
+            let mut source = table.source.write();
+            if let Some(theirs) = source.as_ref().filter(|source| source.row_ids().next() >= MAX_ROW_ID) {
+                let mut own = (**table.row_ids.lock()).clone();
+                own.truncate(theirs.row_count());
+                *source = Some(appended::with_committed_ids(theirs, own));
+            }
+        }
         *table.indexes.write() = self.indexes.read().clone();
         if origin.is_some() {
             table.versions = self.versions.clone();
@@ -372,7 +383,21 @@ impl TableCatalogEntry {
             table.alters.lock().clone_from(&self.alters.lock());
         }
         table.origin = origin;
+        if table.origin.is_none() {
+            table.debug_check_committed_ids();
+        }
         Arc::new(table)
+    }
+
+    /// After a commit, a table of the database: the ids of its rows, and of those that come next, are none of a
+    /// transaction's, also in what has the rows, from which later changes take them.
+    fn debug_check_committed_ids(&self) {
+        debug_assert!(self.row_ids(self.row_count()).next() < MAX_ROW_ID, "{}", self.name);
+        debug_assert!(
+            self.source().is_none_or(|source| source.row_ids().next() < MAX_ROW_ID),
+            "{}",
+            self.name
+        );
     }
 }
 
@@ -1372,11 +1397,10 @@ impl TableOrigin {
                 table.rows_rewritten();
                 let next = table.row_ids(table.row_count()).next();
                 let ids = ids.committed(next);
-                if appended::has_uncommitted_groups(&source) {
-                    // which sets the ids too, and the row groups that a checkpoint keeps
-                    table.keep_in_file(appended::with_committed_ids(&source, ids));
-                } else {
-                    table.keep_in_file(source);
+                let numbered = appended::with_committed_ids(&source, ids.clone());
+                // which sets the ids too, and the row groups that a checkpoint keeps
+                table.keep_in_file(numbered);
+                if !appended::has_uncommitted_groups(&source) {
                     table.set_row_ids(ids);
                 }
             }
@@ -1416,6 +1440,8 @@ impl TableOrigin {
             .any(|id| versions.owners.get(id).is_some_and(|(_, update)| *update));
         versions.unseen_update |= versions.forks > 1 && updated;
         versions.changed.extend(claimed.iter().map(|id| (*id, now)));
+        drop(versions);
+        table.debug_check_committed_ids();
         Ok(())
     }
 }
