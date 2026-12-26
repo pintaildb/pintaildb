@@ -349,6 +349,15 @@ impl TableCatalogEntry {
             Some(_) => ids.for_transaction(),
             None => ids.committed(ids.next_committed()),
         });
+        if origin.is_none() {
+            // what has the rows gets the ids too, from which later changes take them
+            let mut source = table.source.write();
+            if let Some(theirs) = source.as_ref().filter(|source| source.row_ids().next() >= MAX_ROW_ID) {
+                let mut own = (**table.row_ids.lock()).clone();
+                own.truncate(theirs.row_count());
+                *source = Some(appended::with_committed_ids(theirs, own));
+            }
+        }
         *table.indexes.write() = self.indexes.read().clone();
         if origin.is_some() {
             table.versions = self.versions.clone();
@@ -364,7 +373,21 @@ impl TableCatalogEntry {
             table.alters.lock().clone_from(&self.alters.lock());
         }
         table.origin = origin;
+        if table.origin.is_none() {
+            table.debug_check_committed_ids();
+        }
         Arc::new(table)
+    }
+
+    /// After a commit, a table of the database: the ids of its rows, and of those that come next, are none of a
+    /// transaction's, also in what has the rows, from which later changes take them.
+    fn debug_check_committed_ids(&self) {
+        debug_assert!(self.row_ids(self.row_count()).next() < MAX_ROW_ID, "{}", self.name);
+        debug_assert!(
+            self.source().is_none_or(|source| source.row_ids().next() < MAX_ROW_ID),
+            "{}",
+            self.name
+        );
     }
 }
 
@@ -1311,6 +1334,8 @@ impl TableOrigin {
             .any(|id| versions.owners.get(id).is_some_and(|(_, update)| *update));
         versions.unseen_update |= versions.forks > 1 && updated;
         versions.changed.extend(claimed.iter().map(|id| (*id, now)));
+        drop(versions);
+        table.debug_check_committed_ids();
         Ok(())
     }
 }
