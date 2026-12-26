@@ -3519,6 +3519,13 @@ impl Binder<'_> {
             && let Some(database) = database
             && let Some(session) = &self.session
         {
+            let refusal = session
+                .sequence_refusals
+                .iter()
+                .find(|(refused, _)| refused.eq_ignore_ascii_case(&database));
+            if let Some((_, error)) = refusal {
+                return Err(error.clone());
+            }
             let mut recorded = session.sequence_writes.lock().expect("not poisoned");
             match session.written_database.clone().or_else(|| recorded.clone()) {
                 Some(written) if !written.eq_ignore_ascii_case(&database) => {

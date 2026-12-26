@@ -815,6 +815,8 @@ pub struct SessionValues {
     /// the database the sequences that `nextval` and `setval` bound so far write, which the connection
     /// counts as written by the statement's transaction
     pub sequence_writes: Arc<std::sync::Mutex<Option<String>>>,
+    /// the databases whose sequences the statement can't write, each with the error of it
+    pub sequence_refusals: Vec<(String, Error)>,
     pub variables: HashMap<String, Value>,
     pub setting: SettingLookup,
     /// `pintaildb_logs()`, and the connection's logger for `write_log`
