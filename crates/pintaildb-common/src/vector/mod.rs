@@ -923,6 +923,49 @@ impl Vector {
         }
     }
 
+    /// Writes strings whose lengths are known before their bytes into rows `0..rows`: `length` gives that of a row, `None`
+    /// for NULL, and `write` fills that many bytes, whose content before is not defined. Short ones, which most are, are
+    /// made in an array of fixed size, with no buffer that grows and no copy of any length.
+    pub fn write_sized_strs(
+        &mut self,
+        rows: usize,
+        mut length: impl FnMut(usize) -> Option<usize>,
+        mut write: impl FnMut(usize, &mut [u8]),
+    ) {
+        let buffer = self.string_buffer();
+        let mut nulls = Vec::new();
+        {
+            let mut buffer = buffer.writer();
+            // SAFETY: every string written is inlined or lives in `buffer`, this vector's own string buffer.
+            let strings = unsafe { self.string_data_mut() };
+            let mut short = [0u8; 32];
+            let mut long = Vec::new();
+            for (row, slot) in strings[..rows].iter_mut().enumerate() {
+                let Some(length) = length(row) else {
+                    nulls.push(row);
+                    continue;
+                };
+                *slot = if length <= short.len() {
+                    write(row, &mut short[..length]);
+                    if length <= StringT::INLINE_LENGTH {
+                        StringT::inlined_start(&short, length)
+                    } else {
+                        buffer.add(&short[..length])
+                    }
+                } else {
+                    if long.len() < length {
+                        long.resize(length, 0);
+                    }
+                    write(row, &mut long[..length]);
+                    buffer.add(&long[..length])
+                };
+            }
+        }
+        for row in nulls {
+            self.set_null(row, true);
+        }
+    }
+
     /// [`Self::write_strs`] of strings that all have `N` bytes, more than an inlined string has: `produce` gives them, or
     /// `None` for a NULL.
     pub fn write_fixed_strs<const N: usize>(&mut self, rows: usize, mut produce: impl FnMut(usize) -> Option<[u8; N]>) {
@@ -1020,8 +1063,17 @@ impl Vector {
             .iter()
             .map(|&end| {
                 assert!(start <= end && end <= len, "strings out of order");
-                // SAFETY: `start..end` is within the adopted bytes, which the string buffer keeps where they are.
-                let string = unsafe { StringT::from_raw_parts(base.add(start), end - start) };
+                // SAFETY: `start..end` is within the adopted bytes, which the string buffer keeps where they are, and 16
+                // bytes are read from `start` on only where there are as many.
+                let string = unsafe {
+                    let bytes = base.add(start);
+                    if end - start <= StringT::INLINE_LENGTH && len - start >= 16 {
+                        // one load for any length, rather than a copy whose way depends on it
+                        StringT::inlined_start(&bytes.cast::<[u8; 16]>().read(), end - start)
+                    } else {
+                        StringT::from_raw_parts(bytes, end - start)
+                    }
+                };
                 start = end;
                 string
             })

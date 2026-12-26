@@ -961,15 +961,19 @@ fn to_base64(args: &DataChunk, result: &mut Vector) -> Result<()> {
         let bits = u32::from_be_bytes([0, group[0], group[1], group[2]]);
         [18, 12, 6, 0].map(|shift| BASE64[(bits >> shift & 63) as usize])
     };
-    executor::unary_str_to_str(args.column(0), result, args.len(), |input, out| {
+    let length = |bytes: usize| bytes.div_ceil(3) * 4;
+    executor::unary_str_to_sized_str(args.column(0), result, args.len(), length, |input, out| {
         let (groups, rest) = input.as_chunks::<3>();
-        out.extend(groups.iter().flat_map(|&group| digits(group)));
+        let (texts, _) = out.as_chunks_mut::<4>();
+        for (text, &group) in texts.iter_mut().zip(groups) {
+            *text = digits(group);
+        }
         if !rest.is_empty() {
             let mut group = [0; 3];
             group[..rest.len()].copy_from_slice(rest);
             let mut last = digits(group);
             last[rest.len() + 1..].fill(b'=');
-            out.extend_from_slice(&last);
+            texts[groups.len()] = last;
         }
     });
     Ok(())

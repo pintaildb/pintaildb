@@ -14,6 +14,7 @@
 use crate::Result;
 use crate::types::{NativeType, StringT};
 use crate::vector::{SelectionVector, Slots, ValidityMask, Vector, VectorType, max_index};
+use std::cmp::Ordering;
 use std::convert::Infallible;
 
 const ENTRY: usize = 64;
@@ -558,6 +559,29 @@ pub fn unary_str_to_fixed_str<const N: usize>(
     }
 }
 
+/// [`unary_str_to_str`] where the length of a result follows from that of its string: `length` gives it, and `f` fills
+/// that many bytes (e.g. Base64).
+pub fn unary_str_to_sized_str(
+    input: &Vector,
+    result: &mut Vector,
+    count: usize,
+    length: impl Fn(usize) -> usize,
+    mut f: impl FnMut(&[u8], &mut [u8]),
+) {
+    let u = input.to_unified(count);
+    let constant = input.vector_type() == VectorType::Constant;
+    let rows = if constant { 1 } else { count };
+    result.prepare_flat(rows);
+    result.write_sized_strs(
+        rows,
+        |i| u.is_valid(i).then(|| length(u.str_at(i).len())),
+        |i, out| f(u.str_at(i), out),
+    );
+    if constant {
+        result.set_constant();
+    }
+}
+
 /// Like [`unary_str_to_str`], but `f` may fail; the first error stops execution.
 pub fn unary_str_to_str_fallible(
     input: &Vector,
@@ -652,6 +676,38 @@ pub fn equals_str(input: &Vector, constant: &[u8], result: &mut Vector, count: u
                     *slot = same == equal;
                 }
             }
+        }
+    }
+    if !u.validity.all_valid() {
+        (0..count)
+            .filter(|&i| !u.is_valid(i))
+            .for_each(|i| result.set_null(i, true));
+    }
+}
+
+/// Whether the order of each string of `input` to `constant` is one that `keep` takes, into a BOOLEAN `result`, NULL where
+/// the string is (`string_t::operator>`). The first four bytes decide most rows, as one number; the others are read only
+/// where these are the same.
+pub fn order_str(input: &Vector, constant: &[u8], result: &mut Vector, count: usize, keep: impl Fn(Ordering) -> bool) {
+    let u = input.to_unified(count);
+    result.prepare_flat(count);
+    let strings = u.data::<StringT>();
+    let mut start = [0; 4];
+    let length = constant.len().min(4);
+    start[..length].copy_from_slice(&constant[..length]);
+    // a shorter string has zeros past its end: where the four bytes differ, they have the order of the strings
+    let start = u32::from_be_bytes(start);
+    let (less, greater) = (keep(Ordering::Less), keep(Ordering::Greater));
+    {
+        let out = result.data_mut::<bool>();
+        for (i, slot) in out[..count].iter_mut().enumerate() {
+            let prefix = u32::from_be_bytes(strings[u.sel.get(i)].prefix());
+            *slot = if prefix == start {
+                u.is_valid(i) && keep(u.str_at(i).cmp(constant))
+            } else {
+                // both are worked out, so that rows in no order cost no wrong guesses
+                (prefix < start) & less | (prefix > start) & greater
+            };
         }
     }
     if !u.validity.all_valid() {
