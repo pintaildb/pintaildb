@@ -113,6 +113,11 @@
   version of PintailDB: `ATTACH 'old.db' AS old (READ_ONLY); ATTACH 'new.db' AS new; COPY FROM DATABASE old TO new`. Comments and
   triggers are not copied, so create them again; `CHECKPOINT` alone does not repair a file
   ([#156](https://github.com/pintaildb/pintaildb/pull/156)).
+- **Committed changes could be lost, without an error,** in a table of a database file: if a transaction had changed rows of the
+  table that were there before and another statement then deleted or updated some, rows added after that kept their values when a
+  later transaction updated or deleted them. `CHECKPOINT`, or closing the database, could then take forever. Versions up to 0.2.4
+  are affected. If you change rows in transactions (`BEGIN` … `COMMIT`), check that later changes to rows added in the same
+  session are there, and run missing ones again ([#166](https://github.com/pintaildb/pintaildb/pull/166)).
 - **Saving a view or macro with `UNION`, `EXCEPT` or `INTERSECT` could leave a database file that no longer opened,** in files of
   the storage versions v1.0.0, v1.2.0 and v1.4.0, also in those made by DuckDB. Files damaged this way open again; the view or macro
   is still listed, but its text is lost: create it again, or drop it. If DuckDB made the file, look for the text in a copy
@@ -278,6 +283,13 @@
 
 ### Performance
 
+- After a `DELETE` of a few rows from a table in a file, a filter still skips the row groups that can't have a match. Until now
+  it read its column in all of them, up to the next checkpoint
+  ([#169](https://github.com/pintaildb/pintaildb/pull/169)).
+- `upper`, `lower`, `reverse`, `trim`, `ltrim`, `rtrim`, `hex` of integers, `unhex`, `from_base64` and `decode` are 2.5 to 7 times
+  faster over different ASCII texts and numbers: `max(upper(s))` over 5 million rows takes 0.14 instead of 0.64 s on one thread. Over
+  other texts, `upper`, `lower` and `reverse` take about 0.6 of the time
+  ([#159](https://github.com/pintaildb/pintaildb/pull/159)).
 - `median`, `quantile_cont` and `quantile_disc` of many numbers, dates and times find their values on all threads, and no
   longer copy them all into one list first
   ([#148](https://github.com/pintaildb/pintaildb/pull/148)).
@@ -389,6 +401,8 @@
   ([#134](https://github.com/pintaildb/pintaildb/pull/134)).
 - Queries on columns of lists, structs and maps in a database file are faster, above all on several threads: only the rows
   that are asked for are read, not a whole row group at once ([#144](https://github.com/pintaildb/pintaildb/pull/144)).
+- Lists and maps take less room in a database file: where each one ends is now compressed as in DuckDB. Existing files get
+  smaller as their tables are saved again ([#145](https://github.com/pintaildb/pintaildb/pull/145)).
 
 ## 0.2.3
 

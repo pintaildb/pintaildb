@@ -675,7 +675,7 @@ pub fn supports_rle(physical: PhysicalType) -> bool {
     )
 }
 
-/// `BitpackingFun::TypeIsSupported` (LIST offsets are written uncompressed here).
+/// `BitpackingFun::TypeIsSupported` (LIST offsets are given as UBIGINTs).
 pub fn supports_bitpacking(physical: PhysicalType) -> bool {
     use PhysicalType::*;
     matches!(

@@ -142,3 +142,57 @@ fn what_a_merge_updates_beside_deletes_is_kept() {
     }
     let _ = std::fs::remove_file(path);
 }
+
+/// Rows that come after a MERGE that only deletes, and what is done to them, are there when the file is opened again.
+#[test]
+fn rows_added_after_a_merge_that_deletes_are_kept() {
+    let path = std::env::temp_dir().join(format!("pintaildb_merge_deletes_{}.db", std::process::id()));
+    let path = path.to_str().unwrap();
+    let merges = [
+        "USING (SELECT i AS k FROM range(4500) r(i) WHERE i % 5 = 0) u ON t.k = u.k WHEN MATCHED THEN DELETE",
+        "USING (VALUES (4499)) u(k) ON t.k = u.k WHEN MATCHED THEN DELETE",
+        "USING (SELECT i AS k FROM range(4000) r(i)) u ON t.k = u.k WHEN NOT MATCHED BY SOURCE THEN DELETE",
+        // fewer rows inserted than deleted
+        "USING (SELECT i AS k FROM range(4000, 4510) r(i)) u ON t.k = u.k WHEN MATCHED THEN DELETE \
+         WHEN NOT MATCHED THEN INSERT VALUES (u.k, u.k)",
+    ];
+    let insert = "INSERT INTO t SELECT i, i FROM range(20000, 21000) r(i)";
+    let later: [&[&str]; 4] = [
+        &[],
+        &[insert],
+        &["UPDATE t SET v = -1 WHERE k % 5 = 3"],
+        &[
+            insert,
+            "UPDATE t SET v = -1 WHERE k >= 20500",
+            "DELETE FROM t WHERE k BETWEEN 20100 AND 20199",
+        ],
+    ];
+    let all = "SELECT * FROM t ORDER BY k";
+    for merge in merges {
+        for changes in later {
+            for (check, checkpoint) in [("", false), ("CHECK (k >= 0)", false), ("", true)] {
+                let what = format!("{merge}, then {changes:?}, {check}, checkpoint {checkpoint}");
+                let _ = std::fs::remove_file(path);
+                let mut connection = open(path);
+                let connection = &mut connection;
+                rows(connection, "PRAGMA disable_checkpoint_on_shutdown");
+                rows(connection, &format!("CREATE TABLE t (k BIGINT {check}, v BIGINT)"));
+                rows(
+                    connection,
+                    &format!("INSERT INTO t SELECT i, i FROM range({ROWS}) r(i)"),
+                );
+                rows(connection, "CHECKPOINT");
+                rows(connection, &format!("MERGE INTO t {merge}"));
+                if checkpoint {
+                    rows(connection, "CHECKPOINT");
+                }
+                changes.iter().for_each(|sql| drop(rows(connection, sql)));
+                let expected = rows(connection, all);
+                rows(connection, "USE memory");
+                rows(connection, "DETACH f");
+                assert!(rows(&mut open(path), all) == expected, "{what}");
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
