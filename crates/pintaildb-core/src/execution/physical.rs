@@ -8719,14 +8719,15 @@ impl PhysicalAggregate {
     }
 
     /// Whether threads split the rows by group and add those of a group in the order of the input
-    /// ([`super::ordered_partitions`]): an aggregate with groups that has an `approx_quantile`, whose digest depends on
-    /// that order. The states of the others beside it are then those of one thread too. Not where states can't go to
+    /// ([`super::ordered_partitions`]): an aggregate with groups that has an `approx_quantile`, a `list` or a
+    /// `string_agg`, whose results depend on that order. The states of the others beside it are then those of one thread too. Not where states can't go to
     /// files, or need what is not written there.
     fn takes_rows_in_order(&self) -> bool {
-        self.aggregates
-            .iter()
-            .any(|a| !a.distinct && a.order_by.is_empty() && a.function.collects_values())
-            && self.spills_states()
+        self.aggregates.iter().any(|a| {
+            // (ORDER BY leaves the rows it finds equal in the order of the input)
+            let ordered = a.order_by.is_empty() && a.function.collects_values();
+            !a.distinct && (ordered || a.function.joins_rows())
+        }) && self.spills_states()
             && self.spills_by_hash()
             && self.aggregates.iter().all(|a| {
                 a.children.iter().all(parallel_expression)

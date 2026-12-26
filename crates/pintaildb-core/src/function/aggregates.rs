@@ -6554,6 +6554,15 @@ impl AggregateFunction {
             && self.user.is_none()
     }
 
+    /// Whether its result is the values in the order of the input: `list` and `string_agg`.
+    pub fn joins_rows(&self) -> bool {
+        matches!(
+            self.kind,
+            AggregateKind::List | AggregateKind::Holistic(super::holistic::Holistic::StringAgg)
+        ) && self.export.is_none()
+            && self.user.is_none()
+    }
+
     /// Adds the values of `rows`, or of all rows, of an `approx_quantile` that are finite as doubles.
     fn collect_values(
         &self,
