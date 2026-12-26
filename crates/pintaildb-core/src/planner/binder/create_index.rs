@@ -158,6 +158,15 @@ fn type_name(ty: &LogicalType) -> String {
 }
 
 impl Binder<'_> {
+    /// [`Self::bind_create_index`] of an index of a file that is being opened.
+    pub fn bind_stored_index(
+        &mut self,
+        info: &CreateInfo,
+    ) -> Result<Option<(Arc<TableCatalogEntry>, IndexCatalogEntry)>> {
+        self.loading = true;
+        self.bind_create_index(info)
+    }
+
     /// The table and the index to add to it; `None` for an IF NOT EXISTS that finds the index.
     pub fn bind_create_index(
         &mut self,
@@ -200,8 +209,25 @@ impl Binder<'_> {
         let mut bound = Vec::with_capacity(expressions.len());
         let mut names = Vec::with_capacity(expressions.len());
         let mut columns = Vec::new();
+        let mut unresolved = None;
         for expression in expressions {
-            let (key, display) = self.bind_index_expression(&table, expression)?;
+            let (key, display) = match self.bind_index_expression(&table, expression) {
+                Err(error) if self.loading => {
+                    // the columns it reads, which can't be dropped while the index is there
+                    visit_expr_mut(&mut expression.clone(), &mut |e: &mut Expr| {
+                        if let ExprKind::ColumnRef(names) = &e.kind
+                            && let Some(column) = names.last().and_then(|name| table.column_index(name))
+                            && !columns.contains(&column)
+                        {
+                            columns.push(column);
+                        }
+                    });
+                    unresolved.get_or_insert_with(|| error.to_string());
+                    let key = self.or_unresolved(Err(error), expression, &LogicalType::VARCHAR)?;
+                    (key, expression.to_string())
+                }
+                bound => bound?,
+            };
             // lambda functions need a ClientContext to execute, which appends and deletes do not have
             let mut lambda = None;
             key.clone().walk_mut(&mut |e| {
@@ -250,6 +276,7 @@ impl Binder<'_> {
                 sql: info.to_string(),
                 comment: None,
                 storage_version: None,
+                unresolved,
             },
         )))
     }
@@ -277,6 +304,10 @@ impl Binder<'_> {
         let mut binder = Binder::new(self.catalog);
         // the macros of the key are looked up along the connection's search path
         binder.session = self.session.clone();
+        // (in another database its own first, where they are found when it is read back)
+        if self.is_routed() {
+            binder.search_schema = Some(table.schema.clone());
+        }
         binder.aggregate_error = "aggregate functions are not allowed in index expressions";
         let table_index = binder.generate_table_index();
         if table.generated.is_empty() {

@@ -42,6 +42,8 @@ pub struct RunConfig {
     /// results that show the plan (EXPLAIN, profiles) are not checked, queries without ORDER BY may give their rows
     /// in any order, and a LIMIT without ORDER BY any of them.
     pub any_order: bool,
+    /// Print the HTTP requests of the files that download ([`crate::downloads`]), for a parent that reads the output.
+    pub print_requests: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -741,6 +743,10 @@ impl<'a> FileRunner<'a> {
         // load any previously loaded extensions again
         for extension in &self.extensions {
             con.load_extension(extension);
+        }
+        if self.config.print_requests && crate::downloads::prints_requests(&self.shared.file_name) {
+            // (without it the test runs all the same)
+            let _ = con.query(crate::downloads::LOG_REQUESTS);
         }
         self.con = Some(con);
         self.db = Some(db);

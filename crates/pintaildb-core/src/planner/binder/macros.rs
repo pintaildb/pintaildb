@@ -8,6 +8,7 @@
 //! parameters, and that binds like anything the query could have spelled out itself.
 
 use super::expression::checked_cast;
+use super::search_path::PathEntry;
 use super::{Binder, binder_error};
 use crate::catalog::{MacroCatalogEntry, MacroDependency};
 use crate::function::binder::expression_return_type;
@@ -324,12 +325,22 @@ impl Binder<'_> {
     /// The user's macro this name refers to, of the kind wanted if there are both. Macros come
     /// before the built-in functions on the search path, and a qualification that does not name
     /// a schema of theirs means a built-in.
+    /// After those of the catalogs comes one that a crate registered, which has no schema.
     pub(super) fn find_macro(&self, name: &QualifiedName, table_macro: bool) -> Result<Option<Arc<MacroCatalogEntry>>> {
+        let found = self.find_catalog_macro(name, table_macro)?;
+        if found.is_none() && !table_macro && name.qualification.iter().all(String::is_empty) {
+            return Ok(self.registered_macro(&name.name));
+        }
+        Ok(found)
+    }
+
+    fn find_catalog_macro(&self, name: &QualifiedName, table_macro: bool) -> Result<Option<Arc<MacroCatalogEntry>>> {
+        self.check_ambiguous(name)?;
         // `db.schema.f`: a macro of another attached database
-        if let Some((catalog, schema)) = self.other_database_of(name) {
-            let found = match catalog.get_macro_in(schema.as_deref(), None, &name.name, table_macro)? {
+        if let Some((catalog, schema, _)) = self.other_database_of(name) {
+            let found = match catalog.get_macro_in(Some(&schema), None, &name.name, table_macro)? {
                 Some(found) => Some(found),
-                None => catalog.get_macro_in(schema.as_deref(), None, &name.name, !table_macro)?,
+                None => catalog.get_macro_in(Some(&schema), None, &name.name, !table_macro)?,
             };
             return Ok(found.map(|(_, entry)| entry));
         }
@@ -352,31 +363,32 @@ impl Binder<'_> {
         if schema.is_some() && name.qualification.len() == 2 && name.qualification[0].eq_ignore_ascii_case("system") {
             return Ok(None);
         }
-        let search_first = self.search_schema.as_deref();
-        // `Catalog::GetEntry` along the search path: a statement routed to another database still has the default
-        // database on its path, which comes first
-        if schema.is_none()
-            && let Some(session) = &self.session
-            && !session.default_database.eq_ignore_ascii_case(&session.database)
-            && let Some(default) = (session.attached_catalog)(&session.default_database)
-            && !std::ptr::eq(Arc::as_ptr(&default), self.catalog)
-        {
-            let found = match default.get_macro_in(None, None, &name.name, table_macro)? {
-                Some(found) => Some(found),
-                None => default.get_macro_in(None, None, &name.name, !table_macro)?,
+        // a macro of the wanted kind anywhere on the search path comes before one of the other kind
+        let found = if parts.is_empty() {
+            // (a built-in function comes before the macros of a database off the path)
+            let last = self.macro_database.as_deref();
+            let last = last.filter(|_| {
+                system_function(&name.name).is_none() && !super::expression::is_system_function(&name.name)
+            });
+            let find = |table_macro| self.find_on_path_or_in(last, |schema| schema.get_macro(&name.name, table_macro));
+            find(table_macro).or_else(|| find(!table_macro))
+        } else {
+            let own = |table_macro| match schema {
+                Some(schema) => self.catalog.get_macro_in(Some(schema), None, &name.name, table_macro),
+                None => {
+                    let found = self.find_in_own_database(|schema| schema.get_macro(&name.name, table_macro));
+                    Ok(found.map(|found| (found.schema, found.entry)))
+                }
             };
-            if let Some((_, entry)) = found {
-                return Ok(Some(entry));
-            }
-        }
-        let found = match self
-            .catalog
-            .get_macro_in(schema, search_first, &name.name, table_macro)?
-        {
-            Some(found) => Some(found),
-            None => self
-                .catalog
-                .get_macro_in(schema, search_first, &name.name, !table_macro)?,
+            let found = match own(table_macro)? {
+                Some(found) => Some(found),
+                None => own(!table_macro)?,
+            };
+            found.map(|(schema, entry)| PathEntry {
+                entry,
+                schema,
+                other: None,
+            })
         };
         // `pg_catalog.current_schema()` and the like call the function of the same name in `system.main`, which
         // the search path reaches first
@@ -388,8 +400,12 @@ impl Binder<'_> {
                     .any(|n| n.eq_ignore_ascii_case(&entry.name));
             entry.internal && (own_database || wraps_main)
         };
-        let found = found.filter(|(found_in, entry)| !hidden(found_in, entry));
-        Ok(found.map(|(schema, entry)| {
+        let found = found.filter(|found| !hidden(&found.schema, &found.entry));
+        Ok(found.map(|PathEntry { entry, schema, other }| {
+            // the dependencies are of one database
+            if other.is_some() {
+                return entry;
+            }
             let mut read = self.read_macros.lock().expect("not poisoned");
             let noted = (schema, entry.name.clone(), entry.table_macro);
             if !read.contains(&noted) {
@@ -576,7 +592,13 @@ impl Binder<'_> {
         replace_in_expr(&mut body, &parameter_names(function), &arguments);
         self.macro_depth += 1;
         self.system_macro_depth += usize::from(entry.internal);
+        let macro_database = self.macro_database_of(&call.name);
+        let outer_database = std::mem::replace(&mut self.macro_database, macro_database);
+        let outer_definition = self.in_definition;
+        self.in_definition |= !entry.internal;
         let bound = self.bind_expression(&body);
+        self.in_definition = outer_definition;
+        self.macro_database = outer_database;
         self.system_macro_depth -= usize::from(entry.internal);
         self.macro_depth -= 1;
         let bound = bound?;
@@ -615,6 +637,8 @@ impl Binder<'_> {
         replace_in_query(&mut body, &parameter_names(function), &arguments);
         let mut binder = self.child_binder();
         binder.left_of_join = std::mem::take(&mut self.left_of_join);
+        binder.macro_database = self.macro_database_of(&call.name);
+        binder.in_definition |= !entry.internal;
         binder.bound_macros.push(entry.clone());
         binder.system_macro_depth += usize::from(entry.internal);
         let bound = binder.bind_select_statement(&SelectStatement { node: body });

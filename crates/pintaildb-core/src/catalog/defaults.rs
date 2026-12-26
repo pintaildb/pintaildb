@@ -138,7 +138,12 @@ fn build_macro(schema: &str, name: &str, table_macro: bool) -> Option<Arc<MacroC
         let (_, _, body) = MACROS.iter().find(|(s, n, _)| *s == schema && *n == name)?;
         format!("CREATE MACRO \"{name}\"{body}")
     };
-    let statements = pintaildb_parser::parse_ast(&sql).ok()?;
+    parse_macro(name, &sql)
+}
+
+/// The macro of the system catalog that the statement `sql` creates as `name`; `None` if it is not one.
+pub(crate) fn parse_macro(name: &str, sql: &str) -> Option<Arc<MacroCatalogEntry>> {
+    let statements = pintaildb_parser::parse_ast(sql).ok()?;
     let [pintaildb_parser::ast::Statement::Create(info)] = statements.as_slice() else {
         return None;
     };

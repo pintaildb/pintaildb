@@ -418,19 +418,35 @@ impl Binder<'_> {
         }
     }
 
+    /// The user type of a schema or database that `name` is qualified by.
+    fn type_in_schema(&self, name: &ast::QualifiedName) -> Result<Option<LogicalType>> {
+        self.check_ambiguous(name)?;
+        if let Some((catalog, schema, _)) = self.other_database_of(name) {
+            return catalog.get_type(Some(&schema), None, &name.name);
+        }
+        let found = match self.schema_of(name)? {
+            Some(schema) => self.catalog.get_type(Some(&schema), None, &name.name)?,
+            None => self
+                .find_in_own_database(|schema| schema.get_type(&name.name))
+                .map(|found| found.entry),
+        };
+        if found.is_some() {
+            self.note_used_type(&name.name);
+        }
+        Ok(found)
+    }
+
     fn bind_type_located(&self, target: &CastType) -> Result<LogicalType> {
-        let (original, children): (&str, &[Expr]) =
-            match target {
-                CastType::Resolved(ty) if ty.contains_unbound() => return self.bind_named_type(ty),
-                CastType::Resolved(ty) => return Ok(ty.clone()),
-                CastType::Builtin(name) => (&**name, &[]),
-                CastType::Parsed(expr) => match &expr.kind {
-                    ExprKind::Type(TypeExpr { name, children }) => {
-                        if !name.qualification.is_empty() {
-                            let schema = self.schema_of(name)?;
-                            // `Catalog::LookupEntry`: a missing schema is a missing type, except that a nested
-                            // schema path is named
-                            let found = self.catalog.get_type(schema.as_deref(), None, &name.name).or_else(|error| {
+        let (original, children): (&str, &[Expr]) = match target {
+            CastType::Resolved(ty) if ty.contains_unbound() => return self.bind_named_type(ty),
+            CastType::Resolved(ty) => return Ok(ty.clone()),
+            CastType::Builtin(name) => (&**name, &[]),
+            CastType::Parsed(expr) => match &expr.kind {
+                ExprKind::Type(TypeExpr { name, children }) => {
+                    if !name.qualification.is_empty() {
+                        // `Catalog::LookupEntry`: a missing schema is a missing type, except that a nested
+                        // schema path is named
+                        let found = self.type_in_schema(name).or_else(|error| {
                             if error.kind != ErrorKind::Catalog || !error.message.starts_with("Schema with name") {
                                 return Err(error);
                             }
@@ -447,70 +463,59 @@ impl Binder<'_> {
                             }
                             Ok(None)
                         })?;
-                            if let Some(ty) = found {
-                                self.note_used_type(&name.name);
+                        if let Some(ty) = found {
+                            return Ok(ty);
+                        }
+                        // `catalog.type`: a name that is no schema can be a database
+                        if let [catalog] = name.qualification.as_slice() {
+                            // without a session (a stored definition) the database is this one
+                            let attached = if catalog.eq_ignore_ascii_case(&self.catalog.name)
+                                || self
+                                    .database()
+                                    .is_none_or(|database| database.eq_ignore_ascii_case(catalog))
+                            {
+                                self.catalog.get_type(Some("main"), None, &name.name)?
+                            } else {
+                                self.session
+                                    .as_ref()
+                                    .and_then(|session| (session.attached_catalog)(catalog))
+                                    .map(|attached| attached.get_type(Some("main"), None, &name.name))
+                                    .transpose()?
+                                    .flatten()
+                            };
+                            if let Some(ty) = attached {
                                 return Ok(ty);
                             }
-                            // `catalog.type`: a name that is no schema can be a database
-                            if let [catalog] = name.qualification.as_slice() {
-                                // without a session (a stored definition) the database is this one
-                                let attached = if catalog.eq_ignore_ascii_case(&self.catalog.name)
-                                    || self
-                                        .session
-                                        .as_ref()
-                                        .is_none_or(|s| s.database.eq_ignore_ascii_case(catalog))
-                                {
-                                    self.catalog.get_type(Some("main"), None, &name.name)?
-                                } else {
-                                    self.session
-                                        .as_ref()
-                                        .and_then(|session| (session.attached_catalog)(catalog))
-                                        .map(|attached| attached.get_type(Some("main"), None, &name.name))
-                                        .transpose()?
-                                        .flatten()
-                                };
-                                if let Some(ty) = attached {
-                                    return Ok(ty);
-                                }
-                            }
-                            // the built-in types are found in `main` too
-                            let in_main = name
-                                .qualification
-                                .iter()
-                                .rev()
-                                .find(|q| !q.is_empty())
-                                .is_some_and(|q| q.eq_ignore_ascii_case("main"));
-                            if !in_main || builtin_type(&name.name.to_lowercase()).is_none() {
-                                return Err(Error::new(
-                                    ErrorKind::Catalog,
-                                    format!("Type with name {} does not exist!", name.name),
-                                ));
-                            }
                         }
-                        (name.name.as_str(), children.as_slice())
-                    }
-                    _ => return Err(crate::unported(format!("type expression {expr}"))),
-                },
-            };
-        let name = original.to_lowercase();
-        // and else along the search path, which for a statement routed to another database has the default one
-        let found = match self.catalog.get_type(None, self.search_schema.as_deref(), &name)? {
-            Some(ty) => {
-                self.note_used_type(&name);
-                Some(ty)
-            }
-            None => match &self.session {
-                Some(session) if !session.default_database.eq_ignore_ascii_case(&session.database) => {
-                    match (session.attached_catalog)(&session.default_database) {
-                        Some(default) if !std::ptr::eq(Arc::as_ptr(&default), self.catalog) => {
-                            default.get_type(None, None, &name)?
+                        // the built-in types are found in `main` too
+                        let in_main = name
+                            .qualification
+                            .iter()
+                            .rev()
+                            .find(|q| !q.is_empty())
+                            .is_some_and(|q| q.eq_ignore_ascii_case("main"));
+                        let built_in = |name: &str| builtin_type(name).is_some() || name == "json";
+                        // (or by a database alone, as the views of the system catalog)
+                        let in_system = in_main || self.system_qualification(name).is_empty();
+                        if !in_system || !built_in(&name.name.to_lowercase()) {
+                            return Err(Error::new(
+                                ErrorKind::Catalog,
+                                format!("Type with name {} does not exist!", name.name),
+                            ));
                         }
-                        _ => None,
                     }
+                    (name.name.as_str(), children.as_slice())
                 }
-                _ => None,
+                _ => return Err(crate::unported(format!("type expression {expr}"))),
             },
         };
+        let name = original.to_lowercase();
+        let found = self.find_on_path(|schema| schema.get_type(&name)).map(|found| {
+            if found.other.is_none() {
+                self.note_used_type(&name);
+            }
+            found.entry
+        });
         // the types a client registered are in the system catalog, at the end of the search path
         let found = found.or_else(|| self.user_type(&name));
         if let Some(ty) = found {
@@ -757,8 +762,8 @@ impl Binder<'_> {
         }
     }
 
-    /// Whether an aggregate over `function`'s arguments belongs to a query around this one: its
-    /// arguments name columns, and all of them are that query's.
+    /// Whether an aggregate of `arguments` belongs to a query around this one: they name columns, or fields of one, and
+    /// all of them are that query's.
     fn aggregate_of_outer_query(&self, arguments: &[Expr]) -> bool {
         let (mut own, mut outer) = (false, false);
         for argument in arguments {
@@ -781,11 +786,12 @@ impl Binder<'_> {
                     **lhs = Expr::from(ExprKind::Default);
                 }
                 if let ExprKind::ColumnRef(names) = &e.kind {
-                    // a USING column reads as ambiguous, and is still that scope's
+                    // a USING column reads as ambiguous, and is still that scope's; so is a field of a column
                     let has = |context: &super::BindContext| {
-                        context
-                            .bind_column_ref(names)
-                            .map_or_else(|error| error.message.starts_with("Ambiguous"), |_| true)
+                        context.struct_field_start(names).is_some()
+                            || context
+                                .bind_column_ref(names)
+                                .map_or_else(|error| error.message.starts_with("Ambiguous"), |_| true)
                     };
                     if has(&self.bind_context) {
                         own = true;
@@ -860,6 +866,105 @@ impl Binder<'_> {
         Ok(None)
     }
 
+    /// `BaseSelectBinder::TryBindGroup` at depth > 0: a group of a query around this one that `expr` matches. As
+    /// `ExpressionBinder::BindCorrelatedColumns` goes outward, a name is the nearest query's that has it: `expr` is
+    /// compared with the groups of the first query that has any of its columns, and no group if that is this one.
+    fn try_bind_outer_group(&mut self, expr: &Expr) -> Result<Option<BoundExpr>> {
+        if self.outer_contexts.iter().all(|context| context.groups.is_empty())
+            || matches!(expr.kind, ExprKind::Constant(_))
+        {
+            return Ok(None);
+        }
+        let Some(columns) = self.column_names_in(expr) else {
+            return Ok(None);
+        };
+        if columns.iter().any(|names| self.is_own_name(names)) {
+            return Ok(None);
+        }
+        let nearest = self
+            .outer_contexts
+            .iter()
+            .rposition(|context| columns.iter().any(|names| context.has_column(names)));
+        let Some(at) = nearest.filter(|at| !self.outer_contexts[*at].groups.is_empty()) else {
+            return Ok(None);
+        };
+        // the groups are qualified with the tables of their query, so `expr` is too
+        let mut key = without_aliases(expr);
+        std::mem::swap(&mut self.bind_context, &mut self.outer_contexts[at]);
+        self.qualify_column_names(&mut key);
+        std::mem::swap(&mut self.bind_context, &mut self.outer_contexts[at]);
+        // a column that is a group is read as any other column
+        if matches!(key.kind, ExprKind::ColumnRef(_)) {
+            return Ok(None);
+        }
+        let Some((_, name)) = self.outer_contexts[at].groups.iter().find(|(group, _)| *group == key) else {
+            return Ok(None);
+        };
+        let group = Expr::column(vec![name.clone()]);
+        let name = super::statements::expression_name(expr);
+        Ok(Some(self.bind_expression(&group)?.with_alias(name)))
+    }
+
+    /// The names of the columns in `expr`, those in its subqueries too, without the parameters of its lambdas. `None`
+    /// if it reads something that only this query has: a position, or a parameter of a lambda around `expr`.
+    fn column_names_in(&self, expr: &Expr) -> Option<Vec<Vec<String>>> {
+        let mut parameters: Vec<String> = Vec::new();
+        let mut columns: Vec<Vec<String>> = Vec::new();
+        let mut own = false;
+        let mut visit = |e: &mut Expr| match &e.kind {
+            // the parameters come before the body in this walk
+            ExprKind::Lambda { lhs, .. } => visit_expr_mut(&mut (**lhs).clone(), &mut |p| {
+                if let ExprKind::ColumnRef(names) = &p.kind {
+                    parameters.push(names[0].to_lowercase());
+                }
+            }),
+            ExprKind::ColumnRef(names) if parameters.contains(&names[0].to_lowercase()) => {}
+            ExprKind::ColumnRef(names) => {
+                own |= self.is_lambda_parameter(names);
+                columns.push(names.clone());
+            }
+            ExprKind::Positional(_) => own = true,
+            // `t.d.month()` is `month(t.d)`
+            ExprKind::Function(function) => {
+                let names = &function.name.qualification;
+                let names: Vec<String> = names.iter().filter(|name| !name.is_empty()).cloned().collect();
+                if !names.is_empty() && !parameters.contains(&names[0].to_lowercase()) {
+                    own |= self.is_lambda_parameter(&names);
+                    columns.push(names);
+                }
+            }
+            _ => {}
+        };
+        visit_expr_mut(&mut expr.clone(), &mut |e| {
+            visit(e);
+            if let ExprKind::Subquery { subquery, .. } = &mut e.kind {
+                visit_query_and_subqueries(&mut subquery.node, &mut visit);
+            }
+        });
+        (!own).then_some(columns)
+    }
+
+    /// Whether `names` is something of this query, before the columns of the queries around it: a column or a field of
+    /// one, a table, or an alias of the select list.
+    fn is_own_name(&self, names: &[String]) -> bool {
+        let is_alias = |name: &String| self.alias_fallback.iter().any(|(a, _)| a.eq_ignore_ascii_case(name));
+        // `m.a` of a column `m` of a query around this one is a field of an alias `m` here
+        let is_alias_field = || names.len() > 1 && self.struct_field_start(names) == Some(1);
+        self.bind_context.has_column(names)
+            || self.is_own_table(names)
+            || (is_alias(&names[0]) && (names.len() == 1 || is_alias_field()))
+    }
+
+    /// Whether `names` is a table of this query's FROM clause, as `[schema.]table`.
+    fn is_own_table(&self, names: &[String]) -> bool {
+        let Some((table, qualification)) = names.split_last() else {
+            return false;
+        };
+        let schema =
+            (!qualification.is_empty()).then(|| qualification.join(&crate::catalog::SCHEMA_PATH_SEPARATOR.to_string()));
+        self.bind_context.bindings_of(schema.as_deref(), table).is_ok()
+    }
+
     /// A name a subquery could not find may be a correlated column, which is a missing feature
     /// and not a mistake in the query.
     fn correlated_error(&self, error: Error) -> Error {
@@ -894,52 +999,23 @@ impl Binder<'_> {
         // `BaseSelectBinder::TryBindGroup` at depth > 0: an expression of the subquery that is a
         // group of this query stands for the group
         let group_expressions = std::mem::take(&mut self.subquery_group_expressions);
+        let mut groups: Vec<(Expr, String)> = Vec::new();
         if group_expressions && let Some(state) = self.aggregates.as_ref() {
             let keys: Vec<Expr> = state.group_map.iter().map(|(key, _)| key.clone()).collect();
-            let mut found: Vec<Expr> = Vec::new();
-            // the subqueries in the subquery too: a group stands for itself at any depth
-            visit_query_and_subqueries(&mut rewritten.node, &mut |e| {
-                // an alias of this query's select list that is a group (`k IN (SELECT ... + k)`)
-                let aliased = match &e.kind {
-                    ExprKind::ColumnRef(names)
-                        if names.len() == 1 && self.bind_context.bind_column_ref(names).is_err() =>
-                    {
-                        self.alias_fallback
-                            .iter()
-                            .find(|(alias, _)| alias.eq_ignore_ascii_case(&names[0]))
-                            .map(|(_, aliased)| aliased.clone())
-                            // a USING column of a FULL join, which is the COALESCE it groups by
-                            .or_else(|| self.bind_context.using_expression(&names[0]).ok().flatten())
-                    }
-                    _ => None,
-                };
-                if aliased.is_none() && matches!(e.kind, ExprKind::ColumnRef(_) | ExprKind::Constant(_)) {
-                    return;
-                }
-                let mut qualified = aliased.unwrap_or_else(|| e.clone());
-                self.qualify_column_names(&mut qualified);
-                let qualified = without_aliases(&qualified);
-                if let Some(key) = keys.iter().find(|key| **key == qualified) {
-                    let at = match found.iter().position(|f| f == key) {
-                        Some(at) => at,
-                        None => {
-                            found.push(key.clone());
-                            found.len() - 1
-                        }
-                    };
-                    let alias = std::mem::take(&mut e.alias);
-                    *e = Expr::column(vec![format!("__outer_aggregate_group_{at}")]);
-                    e.alias = alias;
-                }
-            });
-            for (at, key) in found.into_iter().enumerate() {
+            // names of their own: the queries around this one may have groups that stand in the subquery too
+            let scope = self.generate_table_index();
+            for (at, key) in keys.into_iter().enumerate() {
+                let name = format!("__outer_aggregate_group_{scope}_{at}");
                 let ty = self.bind_expression(&key)?.return_type;
-                outer_aggregates.push((format!("__outer_aggregate_group_{at}"), key, ty));
+                outer_aggregates.push((name.clone(), key.clone(), ty));
+                groups.push((key, name));
             }
         }
+        let groups: Arc<[(Expr, String)]> = groups.into();
         let bound_columns = self.aggregates.as_ref().map(|state| state.bound_columns.len());
         let (binder, bound) = loop {
             let mut context = self.bind_context.clone();
+            context.groups = groups.clone();
             if !outer_aggregates.is_empty() {
                 let table_index = self.generate_table_index();
                 context.add_binding(super::Binding {
@@ -1844,6 +1920,9 @@ impl Binder<'_> {
         if let Some(group) = self.try_bind_group(expr) {
             return Ok(group);
         }
+        if let Some(group) = self.try_bind_outer_group(expr)? {
+            return Ok(group);
+        }
         // `ParameterNotResolvedException`: what an untyped macro parameter goes into can't be
         // bound before the macro is called, and binding the macro waits for it
         if !self.macro_arguments.is_empty() {
@@ -1967,8 +2046,21 @@ impl Binder<'_> {
             }
             ExprKind::ColumnRef(names) if self.struct_field_start(names).is_some() => {
                 let start = self.struct_field_start(names).expect("checked by the guard");
-                let column = ast::Expr::from(ExprKind::ColumnRef(names[..start].to_vec()));
-                let mut bound = self.bind_expression(&column)?;
+                // `BaseSelectBinder::TryBindGroup` of each struct_extract, the outermost first: `m.b.c` is a field of
+                // the group `m.b`, or else of the group `m`
+                let group = (start..names.len()).rev().find_map(|end| {
+                    // (without its last fields a name can mean something else, see `qualify_column_names`)
+                    if end > start && self.struct_field_start(&names[..end]) != Some(start) {
+                        return None;
+                    }
+                    let mut column = Expr::column(names[..end].to_vec());
+                    self.qualify_column_names(&mut column);
+                    Some((self.try_bind_group(&column)?, end))
+                });
+                let (mut bound, start) = match group {
+                    Some(group) => group,
+                    None => (self.bind_expression(&Expr::column(names[..start].to_vec()))?, start),
+                };
                 for field in &names[start..] {
                     // `STRUCT_EXTRACT` of a MAP is `map_extract_value`
                     if bound.return_type.id() == LogicalTypeId::Map {
@@ -2086,7 +2178,8 @@ impl Binder<'_> {
                 if self.bind_context.bind_column_ref(names).is_ok()
                     && let Some(generated) = self.bind_context.generated_expression(names)
                 {
-                    return self.bind_expression(&generated);
+                    // (checked when the column was made, maybe by an older version)
+                    return crate::function::binder::as_bound_before(|| self.bind_expression(&generated));
                 }
                 let (binding, ty, name) = match names.as_slice() {
                     [column] => match self.bind_context.bind_column(column) {
@@ -2262,25 +2355,33 @@ impl Binder<'_> {
                     && crate::function::json::is_json_type(&bound[0].return_type)
                 {
                     let mut bound = bound;
+                    let is_text = |ty: &LogicalType| {
+                        ty.id() == LogicalTypeId::Varchar && !crate::function::json::is_json_type(ty)
+                    };
+                    let mut name = "json_extract";
                     if let BoundExprKind::Constant(value) = &bound[1].kind
                         && !value.is_null()
                     {
-                        let path = match crate::function::cast::cast_value(value, &LogicalType::UINTEGER) {
-                            Ok(index) => Some(format!("$[{}]", index.as_i128().unwrap_or(0))),
-                            Err(_) if value.logical_type().id() == LogicalTypeId::Varchar => {
-                                Some(format!("$.\"{}\"", value.try_to_string()?))
+                        let index = crate::function::cast::cast_value(value, &LogicalType::UINTEGER);
+                        let path = match index {
+                            _ if value.logical_type().id() == LogicalTypeId::Varchar => {
+                                let key = value.try_to_string()?;
+                                // a text that reads as a number is a field of an object and an element of an array
+                                let plain = index.is_err() && !key.is_empty() && !key.contains(['"', '\\']);
+                                plain.then(|| format!("$.\"{key}\""))
                             }
+                            Ok(index) => Some(format!("$[{}]", index.as_i128().unwrap_or(0))),
                             Err(_) => None,
                         };
-                        if let Some(path) = path {
-                            bound[1] = BoundExpr::constant(Value::varchar(path));
+                        match path {
+                            Some(path) => bound[1] = BoundExpr::constant(Value::varchar(path)),
+                            None if is_text(&bound[1].return_type) => name = "__json_subscript",
+                            None => {}
                         }
+                    } else if is_text(&bound[1].return_type) {
+                        name = "__json_subscript";
                     }
-                    let key = bound.pop().expect("two children");
-                    let child = bound.pop().expect("two children");
-                    return crate::function::json::bind_function("json_extract", vec![child, key], &|_| {
-                        Ok(LogicalType::VARCHAR)
-                    });
+                    return crate::function::json::bind_function(name, bound, &|_| Ok(LogicalType::VARCHAR));
                 }
                 let name = if *op == OperatorType::StructExtract && !variant {
                     "struct_extract"
@@ -2408,9 +2509,8 @@ impl Binder<'_> {
                             [catalog, schema]
                                 if (catalog.eq_ignore_ascii_case(DEFAULT_CATALOG)
                                     || self
-                                        .session
-                                        .as_ref()
-                                        .is_some_and(|s| catalog.eq_ignore_ascii_case(&s.database)))
+                                        .database()
+                                        .is_some_and(|database| catalog.eq_ignore_ascii_case(database)))
                                     && self.catalog.get_schema(schema).is_some() =>
                             {
                                 Some(schema.as_str())
@@ -3445,21 +3545,11 @@ impl Binder<'_> {
                 .is_some_and(|version| version < pintaildb_common::serializer::StorageVersion::V2_0_0)
         };
         let session = self.session.as_ref();
-        // `BindSchemaOrCatalog`: a lone qualifier that names both a schema here and another database is ambiguous
-        if let (Some(session), [first]) = (session, name.qualification.as_slice())
-            && self.catalog.get_schema(first).is_some()
-            && !first.eq_ignore_ascii_case(&session.database)
-            && (session.attached_catalog)(first).is_some_and(|other| !std::ptr::eq(Arc::as_ptr(&other), self.catalog))
-        {
-            return Err(binder_error(format!(
-                "Ambiguous reference to catalog or schema \"{first}\" - use a fully qualified path like '{}.{}'",
-                pintaildb_parser::ast::sql_identifier(&session.database),
-                pintaildb_parser::ast::sql_identifier(first),
-            )));
-        }
-        if let Some((catalog, schema)) = self.other_database_of(name) {
-            let sequence = catalog.get_sequence(schema.as_deref(), None, &name.name)?;
-            return Ok((sequence, name.qualification.first().cloned(), prior_to_v2(&catalog)));
+        let own_database = self.database().map(str::to_string);
+        self.check_ambiguous(name)?;
+        if let Some((catalog, schema, database)) = self.other_database_of(name) {
+            let sequence = catalog.get_sequence(Some(&schema), None, &name.name)?;
+            return Ok((sequence, Some(database), prior_to_v2(&catalog)));
         }
         let mut schema = self.schema_of(name)?;
         // a stored DEFAULT bound as the file loads, before it has the name it is attached by: what
@@ -3479,29 +3569,28 @@ impl Binder<'_> {
                 .and_then(|temp| temp.get_sequence(&sequence.name))
                 .is_some_and(|temp| Arc::ptr_eq(&temp, sequence))
         };
-        match self
-            .catalog
-            .get_sequence(schema.as_deref(), self.search_schema.as_deref(), &name.name)
-        {
-            Ok(sequence) => {
-                // a temporary sequence is stored nowhere
-                let stored = !temporary(&sequence);
-                let database = stored.then(|| session.map(|s| s.database.clone())).flatten();
-                Ok((sequence, database, stored && prior_to_v2(self.catalog)))
+        let (sequence, other) = if name.qualification.is_empty() {
+            match self.find_on_path(|schema| schema.get_sequence(&name.name)) {
+                Some(found) => (found.entry, found.other),
+                None => return Err(crate::catalog::missing_entry("Sequence", &name.name)),
             }
-            Err(error) => {
-                // past the search path of this database comes that of the connection's default one
-                let fallback = session
-                    .filter(|_| name.qualification.is_empty())
-                    .filter(|s| !s.default_database.eq_ignore_ascii_case(&s.database))
-                    .and_then(|s| Some(((s.attached_catalog)(&s.default_database)?, s.default_database.clone())))
-                    .and_then(|(catalog, database)| {
-                        let sequence = catalog.get_sequence(None, None, &name.name).ok()?;
-                        Some((sequence, Some(database), prior_to_v2(&catalog)))
-                    });
-                fallback.ok_or(error)
-            }
+        } else {
+            let sequence = match schema.as_deref() {
+                Some(schema) => self.catalog.get_sequence(Some(schema), None, &name.name)?,
+                None => self
+                    .find_in_own_database(|schema| schema.get_sequence(&name.name))
+                    .map(|found| found.entry)
+                    .ok_or_else(|| crate::catalog::missing_entry("Sequence", &name.name))?,
+            };
+            (sequence, None)
+        };
+        if let Some((catalog, database)) = other {
+            return Ok((sequence, Some(database), prior_to_v2(&catalog)));
         }
+        // a temporary sequence is stored nowhere
+        let stored = !temporary(&sequence);
+        let database = own_database.filter(|_| stored);
+        Ok((sequence, database, stored && prior_to_v2(self.catalog)))
     }
 
     /// `BaseSelectBinder::TryBindGroup`: a reference to the group `expr` matches.
@@ -3730,7 +3819,7 @@ impl Binder<'_> {
             );
         }
         let (default_database, set_paths) = match &self.session {
-            Some(session) => (session.database.clone(), session.search_entries.clone()),
+            Some(session) => (session.default_database.clone(), session.search_entries.clone()),
             None => (self.catalog.name.clone(), Vec::new()),
         };
         let set_paths = if set_paths.is_empty() {
@@ -3813,7 +3902,7 @@ impl Binder<'_> {
             let database = self
                 .session
                 .as_ref()
-                .map_or_else(|| self.catalog.name.clone(), |s| s.database.clone());
+                .map_or_else(|| self.catalog.name.clone(), |s| s.default_database.clone());
             return Ok(Some(BoundExpr::constant(Value::varchar(database))));
         }
         if name == "current_schema" && function.args.is_empty() {
@@ -3955,7 +4044,11 @@ impl Binder<'_> {
     }
 
     fn bind_aggregate_call(&mut self, function: &FunctionExpr) -> Result<BoundExpr> {
-        if self.aggregate_of_outer_query(&function.args.iter().map(|a| a.expr.clone()).collect::<Vec<_>>()) {
+        // the columns of its FILTER and ORDER BY count too: with one of this query, the aggregate is this query's
+        let mut parts: Vec<Expr> = function.args.iter().map(|a| a.expr.clone()).collect();
+        parts.extend(function.filter.iter().map(|filter| (**filter).clone()));
+        parts.extend(function.order_by.iter().map(|order| order.expr.clone()));
+        if self.aggregate_of_outer_query(&parts) {
             self.pending_outer_aggregate = Some(Expr::from(ExprKind::Function(function.clone())));
             return Err(crate::unported(OUTER_AGGREGATE));
         }

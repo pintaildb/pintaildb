@@ -1,0 +1,35 @@
+//! Machine learning in SQL for PintailDB (`docs/ML_DESIGN.md`).
+//!
+//! It is compiled in, as fts is: `pintaildb-main` registers it on every new database with the `ml` feature. What it
+//! registers:
+//!
+//! - `linear_regression(y, x)` and `ridge_regression(y, x, alpha)`, aggregates that give a model of `y` by the inputs `x`,
+//! - `linear_predict(model, x)`, the value a model gives for inputs,
+//! - `fit_scaler(x)` and `scale(scaler, x)`, which bring inputs to the same size,
+//! - `r2_score` and `roc_auc`, aggregates that judge predictions,
+//! - the other metrics, `ml_split` and `one_hot`, macros over the functions of the system ([`macros`]).
+//!
+//! A model is a STRUCT, saved and read as any other value. A fit gives the same digits whatever the order of the rows and
+//! the number of threads: it needs only sums ([`moments`]), which are exact, and solves them in one way ([`solve`]).
+
+#![forbid(unsafe_code)]
+
+mod linear;
+mod macros;
+mod metrics;
+mod moments;
+mod rows;
+mod scaler;
+mod solve;
+mod wide;
+
+use pintaildb_common::Result;
+use pintaildb_core::function::udf::UserFunctions;
+
+/// The functions of the crate, in `functions`.
+pub fn register(functions: &UserFunctions) -> Result<()> {
+    linear::register(functions)?;
+    metrics::register(functions)?;
+    scaler::register(functions)?;
+    macros::register(functions)
+}

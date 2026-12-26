@@ -422,8 +422,12 @@ Built in phase 406, in a simpler form than a "sink blocked, reschedule later" re
 parallel worker to stop at the end of its morsel (`pause_local`); the worker's local state is kept, and the
 workers resume once `wait_resume` says the exchange has room. No pool thread waits. Serial sinks block their
 own driver thread, which is safe because fragments run on threads of their own (`run_fragments`), never on the
-worker pool. Exchange sources wait for frames the same way. Still planned: true rescheduling, so that a
-fragment waiting for input holds no thread, which many fragments per node will need, and pausing within a
+worker pool. Exchange sources wait for frames on that thread too, and the pool's threads share the frames
+(`execution/arrivals.rs`): the fragment's thread gives a frame that no pool thread took to one more of them, up to the
+query's threads. That one goes on with the frames that are there, and is free again once there are none. The number of
+a frame is its batch, so sinks that keep the order of a scan keep that of an exchange. Before, the fragment's thread
+did all the work behind an exchange alone. Still planned: true rescheduling, so that a
+fragment waiting for input holds no thread at all, which many fragments per node will need, and pausing within a
 morsel, since a buffer can overshoot its cap by up to one morsel per thread today.
 
 ### 5.3 Transport
@@ -1264,6 +1268,10 @@ workers that read from it on several machines.
 
 - Queries 17, 20 and 21 of TPC-H, where a delim join is below an exchange: the gathers in it go to workers, the cut around
   it does not.
+- The adaptive pre-aggregation of §4.2: skip the first grouping step where rows don't combine. With 60 million groups on
+  two workers of 8 threads each, sharing the frames of an exchange ([#132](https://github.com/pintaildb/pintaildb/pull/132))
+  takes 11% less time for 1.8 to 1.9 times the CPU time: 8% more instructions, but 92% more cycles and 24% more cache
+  misses, so the threads that build large tables at once probably wait for memory. Compare the CPU time again then.
 - Send workers the version of each file, so that one replaced after the query was planned is an error (§7).
 - Tables of a shared file, files in a folder that several machines share, and SAS URLs for Azure.
 

@@ -626,29 +626,86 @@ impl ClientContext {
             ..Default::default()
         };
         let select = Statement::Select(pintaildb_parser::ast::SelectStatement { node: select.into() });
-        trigger_scope::with_scope(Some(Arc::new(scope)), || self.run_statement(&select))
+        // (the expressions were checked when the columns were made, maybe by an older version)
+        trigger_scope::with_scope(Some(Arc::new(scope)), || {
+            pintaildb_core::function::binder::as_bound_before(|| self.run_statement(&select))
+        })
     }
 
     /// Runs the body of `trigger` with what it sees.
     fn run_body(&mut self, trigger: &TriggerCatalogEntry, scope: Option<TriggerScope>) -> Result<()> {
-        let statement = body_statement(&trigger.action)?;
+        let mut statement = body_statement(&trigger.action)?;
         let scope = Arc::new(scope.unwrap_or_default());
-        trigger_scope::with_scope(Some(scope), || self.run_statement(&statement)).map(drop)
+        self.in_body(&mut statement, trigger.temporary, |this, statement| {
+            trigger_scope::with_scope(Some(scope), || this.run_statement(statement)).map(drop)
+        })
     }
 
-    /// The database a trigger's table is named in, and the rest of the qualification.
-    fn trigger_database(&self, qualification: &[String]) -> (Option<Arc<DatabaseInstance>>, Vec<String>) {
-        match qualification {
+    /// Runs `run` with `statement`, the body of a trigger, whose names are those of the trigger's database: neither the
+    /// search path nor the temporary tables of the connection that fires it change them.
+    fn in_body<T>(
+        &mut self,
+        statement: &mut Statement,
+        temporary: bool,
+        run: impl FnOnce(&mut Self, &Statement) -> Result<T>,
+    ) -> Result<T> {
+        let database = self.db.clone();
+        let mut target = None;
+        for_each_table_name(statement, &mut |name| {
+            target.get_or_insert_with(|| name.clone());
+        });
+        let names_schema = target.is_some_and(
+            |target| matches!(target.qualification.as_slice(), [one] if self.catalog().get_schema(one).is_some()),
+        );
+        if self.routed_from.is_some() && !names_schema {
+            // it runs here without being sent here, as the statement that fires it was
+            self.name_target_by_schema(statement, &database);
+        }
+        if !temporary {
+            let mut is_first = true;
+            for_each_table_name(statement, &mut |name| {
+                if !std::mem::take(&mut is_first) || !name.qualification.is_empty() {
+                    return;
+                }
+                let is_temporary = |temp: Arc<SchemaCatalogEntry>| temp.get_entry(&name.name).is_some();
+                let hidden = || self.catalog().get_schema(TEMP_SCHEMA).is_some_and(is_temporary);
+                let schema = self.schema_with_entry(&database, &name.name);
+                if let Some(schema) = schema.or_else(|| hidden().then(|| DEFAULT_SCHEMA.to_string())) {
+                    if self.routed_from.is_none() {
+                        name.qualification.push(database.name.clone());
+                    }
+                    name.qualification.push(schema);
+                }
+            });
+        }
+        let was_in_body = std::mem::replace(&mut self.in_trigger_body, !temporary);
+        let result = run(self, statement);
+        self.in_trigger_body = was_in_body;
+        result
+    }
+
+    /// The database a trigger's table is named in, and the rest of the qualification: a schema, if the table is there, as
+    /// a temporary one of that name would come first without.
+    fn trigger_database(
+        &self,
+        name: &pintaildb_parser::ast::QualifiedName,
+    ) -> Result<(Option<Arc<DatabaseInstance>>, Vec<String>)> {
+        self.check_ambiguous(name)?;
+        let qualification = name.qualification.as_slice();
+        Ok(match qualification {
             [database, rest @ ..] if !rest.is_empty() => match self.find_database(database) {
                 Some(db) => (Some(db), rest.to_vec()),
                 None => (None, qualification.to_vec()),
             },
             [one] if self.catalog().get_schema(one).is_none() => match self.find_database(one) {
-                Some(db) => (Some(db), Vec::new()),
+                Some(db) => {
+                    let schema = self.schema_with_entry(&db, &name.name);
+                    (Some(db), schema.into_iter().collect())
+                }
                 None => (None, qualification.to_vec()),
             },
             _ => (None, qualification.to_vec()),
-        }
+        })
     }
 
     /// Runs `body` in the database of the trigger's table, with the table's name in it.
@@ -662,7 +719,7 @@ impl ClientContext {
                 "CREATE TRIGGER requires a base table, not a view or subquery",
             ));
         };
-        let (database, rest) = self.trigger_database(&name.qualification);
+        let (database, rest) = self.trigger_database(name)?;
         let local = pintaildb_parser::ast::QualifiedName {
             qualification: rest,
             name: name.name.clone(),
@@ -682,7 +739,9 @@ impl ClientContext {
     fn bind_body(&mut self, statement: &Statement) -> Result<()> {
         if let Some((database, routed)) = self.route_to_database(statement)? {
             let previous = std::mem::replace(&mut self.db, database);
+            let was_routed = self.routed_from.replace(previous.name.clone());
             let result = self.bind_body(&routed);
+            self.routed_from = was_routed;
             self.db = previous;
             return result;
         }
@@ -868,8 +927,14 @@ impl ClientContext {
             });
         }
         let mut statement = body_statement(action)?;
+        // (a trigger that is there already means the schema)
+        for name in referenced_names(&mut statement) {
+            self.check_ambiguous(&name)?;
+        }
         let scope = Arc::new(scope);
-        trigger_scope::with_scope(Some(scope.clone()), || self.bind_body(&statement))?;
+        self.in_body(&mut statement.clone(), temporary, |this, body| {
+            trigger_scope::with_scope(Some(scope.clone()), || this.bind_body(body))
+        })?;
         if let Some(row) = &scope.row {
             if !row.used.load(AtomicOrdering2::Relaxed) {
                 return Err(binder_error(format!(

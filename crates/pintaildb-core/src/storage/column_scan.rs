@@ -6,8 +6,11 @@
 //! decodes only the rows of each vector. So a scan holds a vector of each column, not the row group.
 //!
 //! Bit-packed, uncompressed, constant and RLE numbers, ALP and ALPRD floats, and DICT_FSST strings, are read this way,
-//! which is what files of the default compression have. Other columns (other compressions, nested types, VARIANT, spatial
-//! GEOMETRY) are decoded whole the first time, as before, and handed out a vector at a time.
+//! which is what files of the default compression have, and so are LISTs (MAPs), ARRAYs and STRUCTs (UNIONs) of them and
+//! of each other: of their elements and fields, those of the rows that are read. Elements and fields of other
+//! compressions, and those that are BOOLEANs or INTERVALs, are decoded whole the first time and copied from there. Other
+//! columns (other compressions, VARIANT and spatial GEOMETRY and nested columns with them) are decoded whole the first
+//! time, as before, and handed out a vector at a time.
 
 use super::buffer_manager::BufferManager;
 use super::compression::{
@@ -21,8 +24,9 @@ use super::table_data::{
     scan_validity_column, segment,
 };
 use crate::catalog::{ColumnVectors, GroupVectors};
+use pintaildb_common::types::ListEntry;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
-use pintaildb_common::vector::{DataChunk, DictionaryHashes, SelectionVector, Vector, VectorCache};
+use pintaildb_common::vector::{DataChunk, DictionaryHashes, SelectionVector, StringCopy, Vector, VectorCache};
 use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
 use std::ops::Range;
 use std::sync::Arc;
@@ -71,8 +75,118 @@ enum Data {
         at: SegmentAt,
         current: Option<AlpSegment>,
     },
+    /// ARRAYs of `size` elements
+    Array { size: usize, elements: Box<Elements> },
+    /// LISTs, by where each one ends in the column of their elements
+    List {
+        ends: Box<ListEnds>,
+        elements: Box<Elements>,
+    },
+    /// STRUCTs, by their fields
+    Struct(Vec<Elements>),
+    /// elements or fields that are decoded at once, the first time some of them are read: all `rows` of them
+    WholeChild { rows: usize, values: Option<Vector> },
     /// the column decoded at once, the first time it is read
     Whole(Option<Vector>),
+}
+
+/// Where the LISTs of a column end in the column of their elements: what the file has of each row.
+struct ListEnds {
+    /// what reads them, as numbers
+    data: Data,
+    /// the rows whose ends `ends` has: those of the window read last, and the row before it
+    rows: Range<usize>,
+    ends: Vec<u64>,
+    /// what the ends are read into
+    scratch: Vector,
+    /// how many elements the lists of the row group have
+    elements: usize,
+}
+
+impl ListEnds {
+    /// Has the ends of rows `rows`, and of the row before them, at hand. The rows come after those of the call before, or
+    /// are among them.
+    fn read(&mut self, buffer: &BufferManager, column: &PersistentColumn, rows: Range<usize>) -> Result<()> {
+        // (row 0 has none before it: its list starts at element 0)
+        let from = rows.start.saturating_sub(1);
+        if self.rows.start <= from && rows.end <= self.rows.end {
+            return Ok(());
+        }
+        if rows.start < self.rows.end {
+            return Err(corrupt("a column read backwards"));
+        }
+        let before = match self.ends.last() {
+            Some(&end) if self.rows.end == rows.start => Some(end),
+            _ => None,
+        };
+        let skipped = self.check_skipped(buffer, column, from)?;
+        // the row before is read again only where it was not the last one read
+        let first = if before.is_some() { rows.start } else { from };
+        let count = rows.end - first;
+        if self.scratch.capacity() < count {
+            self.scratch = Vector::new(LogicalType::UBIGINT, count.next_power_of_two());
+        }
+        self.data
+            .fill_numbers(buffer, column, first, count, &mut self.scratch, 0)?;
+        self.ends.clear();
+        self.ends.extend(before);
+        self.ends.extend_from_slice(&self.scratch.data::<u64>()[..count]);
+        self.rows = from..rows.end;
+        // checked here, before any memory is made for the elements they promise
+        if !self.ends.is_sorted() || self.ends.first().is_some_and(|&end| rows.start > 0 && end < skipped) {
+            return Err(corrupted(
+                "Corrupted LIST column: later offset is smaller than the preceding offset",
+            ));
+        }
+        if self.ends.last().is_some_and(|&end| end > self.elements as u64) {
+            return Err(corrupted(
+                "Corrupted LIST column: offset exceeds the child column count",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the lists skipped on the way to row `to` end in order, by the last one of each vector: a damaged column is
+    /// reported as it is where all of it is read (`ListColumnData::Skip`). Returns where the last list looked at ends.
+    fn check_skipped(&mut self, buffer: &BufferManager, column: &PersistentColumn, to: usize) -> Result<u64> {
+        let mut last = self.ends.last().copied().unwrap_or(0);
+        for vector in self.rows.end / STANDARD_VECTOR_SIZE..to / STANDARD_VECTOR_SIZE {
+            if self.scratch.capacity() == 0 {
+                self.scratch = Vector::new(LogicalType::UBIGINT, STANDARD_VECTOR_SIZE);
+            }
+            let row = (vector + 1) * STANDARD_VECTOR_SIZE - 1;
+            self.data.fill_numbers(buffer, column, row, 1, &mut self.scratch, 0)?;
+            let end = self.scratch.data::<u64>()[0];
+            if end < last {
+                return Err(corrupted(
+                    "Corrupted LIST column: later offset is smaller than the preceding offset",
+                ));
+            }
+            last = end;
+        }
+        Ok(last)
+    }
+
+    /// Where the list of row `row` starts, of the rows [`Self::read`] last.
+    fn start_of(&self, row: usize) -> usize {
+        match row {
+            0 => 0,
+            _ => self.ends[row - 1 - self.rows.start] as usize,
+        }
+    }
+
+    /// The elements of the lists of rows `rows`, which are among those [`Self::read`] last.
+    fn elements_of(&self, rows: Range<usize>) -> Range<usize> {
+        self.start_of(rows.start)..self.start_of(rows.end)
+    }
+}
+
+/// What a reader of nested values keeps of the column of their elements, or of a field (`child_states` of the
+/// `ColumnScanState`).
+struct Elements {
+    /// per element of the row group whether it has a value; `None` when the statistics say no element is NULL
+    validity: Option<Vec<bool>>,
+    data: Data,
 }
 
 /// An ALP or ALPRD segment being read (`AlpScanState`, `AlpRDScanState`): where its vectors are, and the last one
@@ -220,7 +334,12 @@ impl FixedSegment {
 
 /// Makes the rows of a vector of numbers NULL whose place in `valid` is false, from its first row on.
 fn set_nulls(vector: &mut Vector, valid: &[bool]) {
-    set_nulls_by(vector, valid.len(), |at| {
+    set_nulls_from(vector, 0, valid);
+}
+
+/// [`set_nulls`] of the rows from `first` on.
+fn set_nulls_from(vector: &mut Vector, first: usize, valid: &[bool]) {
+    set_nulls_by(vector, first, valid.len(), |at| {
         let valid = &valid[at];
         valid
             .try_into()
@@ -230,7 +349,7 @@ fn set_nulls(vector: &mut Vector, valid: &[bool]) {
 
 /// [`set_nulls`] of rows `rows` (ascending) of `valid`, each moved by `row_of`, which keeps rows in a row in a row.
 fn set_nulls_of_rows(vector: &mut Vector, rows: &[u32], valid: &[bool], row_of: impl Fn(u32) -> usize) {
-    set_nulls_by(vector, rows.len(), |at| {
+    set_nulls_by(vector, 0, rows.len(), |at| {
         let rows = &rows[at];
         // most often a filter left all of them, and their marks are beside each other
         if rows.len() == 8 && rows[7] - rows[0] == 7 {
@@ -241,9 +360,9 @@ fn set_nulls_of_rows(vector: &mut Vector, rows: &[u32], valid: &[bool], row_of: 
     });
 }
 
-/// Makes the rows `0..rows` of a vector of numbers NULL whose bit `valid` leaves out: it gives those of the 8 rows (or
-/// fewer at the end) it is asked for, the first lowest.
-fn set_nulls_by(vector: &mut Vector, rows: usize, valid: impl Fn(Range<usize>) -> u64) {
+/// Makes those of the `rows` rows from `first` on of a vector of numbers NULL whose bit `valid` leaves out: it gives
+/// those of the 8 rows (or fewer at the end) it is asked for, counted from `first`, the first lowest.
+fn set_nulls_by(vector: &mut Vector, first: usize, rows: usize, valid: impl Fn(Range<usize>) -> u64) {
     for start in (0..rows).step_by(64) {
         let end = (start + 64).min(rows);
         let mut nulls = 0u64;
@@ -254,7 +373,13 @@ fn set_nulls_by(vector: &mut Vector, rows: usize, valid: impl Fn(Range<usize>) -
         }
         // (a vector without NULLs gets no mask, which its readers look at first)
         if nulls != 0 {
-            vector.validity_mut().entries_mut()[start / 64] &= !nulls;
+            let (word, shift) = ((first + start) / 64, (first + start) % 64);
+            let entries = vector.validity_mut().entries_mut();
+            entries[word] &= !(nulls << shift);
+            // those that go into the word after
+            if shift > 0 && nulls >> (64 - shift) != 0 {
+                entries[word + 1] &= !(nulls >> (64 - shift));
+            }
         }
     }
 }
@@ -295,6 +420,427 @@ impl SegmentAt {
     }
 }
 
+impl Data {
+    /// What to read a column of `rows` rows with, before its first row, and which of the rows have a value; `None` for
+    /// one that is read whole.
+    fn open(
+        buffer: &BufferManager,
+        column: &PersistentColumn,
+        reading: Reading,
+        rows: usize,
+    ) -> Result<Option<(Option<Vec<bool>>, Self)>> {
+        let data = match reading {
+            Reading::Whole => return Ok(None),
+            Reading::Fixed(width) => Self::Fixed {
+                width,
+                at: SegmentAt::default(),
+                current: None,
+                scratch: Vec::new(),
+                decoded: 0..0,
+            },
+            Reading::Alp(width) => Self::Alp {
+                width,
+                at: SegmentAt::default(),
+                current: None,
+            },
+            Reading::Dictionary => Self::Dictionary {
+                at: SegmentAt::default(),
+                current: None,
+                entries: None,
+            },
+            Reading::Array(size, elements) => {
+                let element_rows = rows.checked_mul(size).ok_or_else(|| corrupt("an array is too large"))?;
+                let Some((validity, data)) = Self::open(buffer, &column.children[0], *elements, element_rows)? else {
+                    return Ok(None);
+                };
+                Self::Array {
+                    size,
+                    elements: Box::new(Elements { validity, data }),
+                }
+            }
+            Reading::List(elements) => {
+                let ends = || Self::Fixed {
+                    width: 8,
+                    at: SegmentAt::default(),
+                    current: None,
+                    scratch: Vec::new(),
+                    decoded: 0..0,
+                };
+                check_rows(column, rows)?;
+                // the last list ends where the elements of the row group do
+                let mut last = Vector::new(LogicalType::UBIGINT, 1);
+                if rows > 0 {
+                    ends().fill_numbers(buffer, column, rows - 1, 1, &mut last, 0)?;
+                }
+                let element_rows =
+                    usize::try_from(last.data::<u64>()[0]).map_err(|_| corrupt("a list has too many elements"))?;
+                let Some((validity, data)) = Self::open(buffer, &column.children[0], *elements, element_rows)? else {
+                    return Ok(None);
+                };
+                Self::List {
+                    ends: Box::new(ListEnds {
+                        data: ends(),
+                        rows: 0..0,
+                        ends: Vec::new(),
+                        scratch: Vector::new(LogicalType::UBIGINT, 0),
+                        elements: element_rows,
+                    }),
+                    elements: Box::new(Elements { validity, data }),
+                }
+            }
+            Reading::Struct(fields) => {
+                let mut children = Vec::with_capacity(fields.len());
+                for (field, child) in fields.into_iter().zip(&column.children) {
+                    let Some((validity, data)) = Self::open(buffer, child, field, rows)? else {
+                        return Ok(None);
+                    };
+                    children.push(Elements { validity, data });
+                }
+                Self::Struct(children)
+            }
+            // (its NULLs come with its values)
+            Reading::WholeChild => return Ok(Some((None, Self::WholeChild { rows, values: None }))),
+        };
+        // (an ARRAY and a STRUCT have no segments of their own)
+        if !matches!(data, Self::Array { .. } | Self::Struct(_)) {
+            check_rows(column, rows)?;
+        }
+        let validity_column = column
+            .validity
+            .as_ref()
+            .ok_or_else(|| corrupt("a column has no validity"))?;
+        // the statistics of the validity segments say whether there are NULLs to read
+        let validity = if validity_column.pointers.iter().all(|p| !p.statistics.has_null) {
+            check_rows(validity_column, rows)?;
+            None
+        } else {
+            Some(scan_validity_column(buffer, validity_column, rows)?)
+        };
+        Ok(Some((validity, data)))
+    }
+
+    /// Rows `first..first + count` of `column` into the rows of `vector` from `at` on, which are valid before; the
+    /// elements of LISTs go after those its child has. The rows come after those read before. `validity` says which rows
+    /// of `column` have a value.
+    #[allow(clippy::too_many_arguments, reason = "a column, its rows and where they go")]
+    fn fill(
+        &mut self,
+        buffer: &BufferManager,
+        column: &PersistentColumn,
+        validity: Option<&[bool]>,
+        first: usize,
+        count: usize,
+        vector: &mut Vector,
+        at: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let valid = validity.map(|validity| &validity[first..first + count]);
+        match self {
+            Self::Array { size, elements } => {
+                let size = *size;
+                elements.fill(
+                    buffer,
+                    &column.children[0],
+                    first * size..(first + count) * size,
+                    vector.array_child_mut(),
+                    at * size,
+                )?;
+            }
+            Self::Struct(fields) => {
+                let children = vector.struct_children_mut();
+                for ((field, column), child) in fields.iter_mut().zip(&column.children).zip(children) {
+                    field.fill(buffer, column, first..first + count, child, at)?;
+                }
+            }
+            Self::List { ends, elements } => {
+                ends.read(buffer, column, first..first + count)?;
+                let from = ends.elements_of(first..first + count);
+                let filled = vector.list_size();
+                // each list starts where the one before it ends
+                let mut start = from.start;
+                let entries = &mut vector.data_mut::<ListEntry>()[at..at + count];
+                for (row, entry) in (first..).zip(entries) {
+                    let end = ends.start_of(row + 1);
+                    *entry = ListEntry {
+                        offset: (filled + start - from.start) as u64,
+                        length: (end - start) as u64,
+                    };
+                    start = end;
+                }
+                vector.set_list_size(filled + from.len());
+                elements.fill(buffer, &column.children[0], from, vector.list_child_mut(), filled)?;
+                if let Some(valid) = valid {
+                    set_nulls_from(vector, at, valid);
+                }
+                return Ok(());
+            }
+            Self::Dictionary {
+                at: segment,
+                current,
+                entries,
+            } => {
+                *entries = None;
+                let ty = vector.logical_type().clone();
+                let rows = dictionary_rows((buffer, column, &ty), validity, (segment, current), first, count, None)?;
+                // the strings themselves stay where they were decoded, which the vector keeps alive
+                vector.copy_range_from(&rows, 0, count, at, StringCopy::Reference);
+                return Ok(());
+            }
+            Self::WholeChild { rows, values } => {
+                let values = match values {
+                    Some(values) => values,
+                    None => values.insert(scan_table_column(buffer, column, vector.logical_type(), *rows)?),
+                };
+                vector.copy_range_from(values, first, count, at, StringCopy::Reference);
+                return Ok(());
+            }
+            Self::Fixed { .. } | Self::Alp { .. } => {
+                self.fill_numbers(buffer, column, first, count, vector, at)?;
+                if let Some(valid) = valid {
+                    set_nulls_from(vector, at, valid);
+                }
+                return Ok(());
+            }
+            Self::Whole(_) => unreachable!("a column read whole"),
+        }
+        // the elements of a NULL ARRAY and the fields of a NULL STRUCT are NULL too
+        for (row, _) in valid.into_iter().flatten().enumerate().filter(|(_, valid)| !**valid) {
+            vector.set_null(at + row, true);
+        }
+        Ok(())
+    }
+
+    /// How many values rows `rows` of `column` have, those of nested ones counted in their innermost elements, and of a
+    /// STRUCT as many as a field of it has on average. The rows come after those read before.
+    fn value_count(&mut self, buffer: &BufferManager, column: &PersistentColumn, rows: Range<usize>) -> Result<usize> {
+        match self {
+            _ if rows.is_empty() => Ok(0),
+            Self::Array { size, elements } => {
+                let elements_of = rows.start * *size..rows.end * *size;
+                elements.data.value_count(buffer, &column.children[0], elements_of)
+            }
+            Self::List { ends, elements } => {
+                ends.read(buffer, column, rows.clone())?;
+                let elements_of = ends.elements_of(rows);
+                elements.data.value_count(buffer, &column.children[0], elements_of)
+            }
+            Self::Struct(fields) => {
+                let mut total = 0;
+                for (field, column) in fields.iter_mut().zip(&column.children) {
+                    total += field.data.value_count(buffer, column, rows.clone())?;
+                }
+                Ok(total / fields.len().max(1))
+            }
+            _ => Ok(rows.len()),
+        }
+    }
+
+    /// The values of rows `first..first + count` of `column`, of numbers, into the rows of `vector` from `at` on.
+    /// Whether they are all of one RLE run.
+    fn fill_numbers(
+        &mut self,
+        buffer: &BufferManager,
+        column: &PersistentColumn,
+        first: usize,
+        count: usize,
+        vector: &mut Vector,
+        at: usize,
+    ) -> Result<bool> {
+        let mut one_run = false;
+        let mut filled = 0;
+        match self {
+            Self::Fixed {
+                width,
+                at: segment_at,
+                current,
+                scratch,
+                decoded,
+            } => {
+                let width = *width;
+                let target = &mut vector.number_bytes_mut()[at * width..(at + count) * width];
+                while filled < count {
+                    let row = first + filled;
+                    if segment_at.seek(column, row)? {
+                        *current = None;
+                        *decoded = 0..0;
+                    }
+                    let pointer = &column.pointers[segment_at.segment];
+                    let n = (count - filled).min(segment_at.left(column, row));
+                    let local = row - segment_at.start;
+                    let out = &mut target[filled * width..(filled + n) * width];
+                    let segment_now = match current {
+                        Some(segment_now) => segment_now,
+                        None => current.insert(FixedSegment::open(buffer, pointer, width)?),
+                    };
+                    match segment_now {
+                        FixedSegment::Constant(value) => {
+                            for slot in out.chunks_exact_mut(width) {
+                                slot.copy_from_slice(&value[..width]);
+                            }
+                        }
+                        FixedSegment::Uncompressed(block, offset) => {
+                            let bytes = block
+                                .get(*offset + local * width..*offset + (local + n) * width)
+                                .ok_or_else(|| {
+                                    corrupted(
+                                        "Corrupted fixed-size segment: array count extends past the end of the segment",
+                                    )
+                                })?;
+                            out.copy_from_slice(bytes);
+                        }
+                        FixedSegment::Rle(rle) => {
+                            rle.scan(local..local + n, out)?;
+                            one_run = n == count && rle.one_run(&(local..local + n));
+                        }
+                        FixedSegment::BitPacked(block, offset) => scan_bitpacking_rows(
+                            &block[*offset..],
+                            pointer.tuple_count,
+                            width,
+                            local..local + n,
+                            scratch,
+                            decoded,
+                            out,
+                        )?,
+                    }
+                    filled += n;
+                }
+            }
+            Self::Alp {
+                width,
+                at: segment_at,
+                current,
+            } => {
+                let width = *width;
+                while filled < count {
+                    let row = first + filled;
+                    if segment_at.seek(column, row)? {
+                        *current = None;
+                    }
+                    let n = (count - filled).min(segment_at.left(column, row));
+                    let local = row - segment_at.start;
+                    let segment_now = match current {
+                        Some(segment_now) => segment_now,
+                        None => {
+                            let pointer = &column.pointers[segment_at.segment];
+                            current.insert(match width {
+                                8 => AlpSegment::open::<f64>(buffer, pointer)?,
+                                _ => AlpSegment::open::<f32>(buffer, pointer)?,
+                            })
+                        }
+                    };
+                    let target = at + filled..at + filled + n;
+                    match width {
+                        8 => segment_now.fill(local..local + n, &mut vector.data_mut::<f64>()[target])?,
+                        _ => segment_now.fill(local..local + n, &mut vector.data_mut::<f32>()[target])?,
+                    }
+                    filled += n;
+                }
+            }
+            _ => unreachable!("a column of numbers"),
+        }
+        Ok(one_run)
+    }
+}
+
+impl Elements {
+    /// [`Data::fill`] of rows `rows` of `column`.
+    fn fill(
+        &mut self,
+        buffer: &BufferManager,
+        column: &PersistentColumn,
+        rows: Range<usize>,
+        vector: &mut Vector,
+        at: usize,
+    ) -> Result<()> {
+        let validity = self.validity.as_deref();
+        self.data
+            .fill(buffer, column, validity, rows.start, rows.len(), vector, at)
+    }
+}
+
+/// Rows `first..first + count` of a column of DICT_FSST strings, or with `keep` only those of them (ascending offsets):
+/// a dictionary vector of its own, with the strings these rows have. `at` is where the reader is, with its segment.
+fn dictionary_rows(
+    (buffer, column, ty): (&BufferManager, &PersistentColumn, &LogicalType),
+    validity: Option<&[bool]>,
+    (at, current): (&mut SegmentAt, &mut Option<Box<DictFsstSegment>>),
+    first: usize,
+    count: usize,
+    keep: Option<&[u32]>,
+) -> Result<Vector> {
+    let kept = keep.map_or(count, <[u32]>::len);
+    // the room for the text is made once the first segment is open, below
+    let mut entries = StringRows::with_capacities(kept + 1, 0);
+    // entry 0 is the NULL
+    entries.push_empty(1);
+    let mut selection: Vec<u32> = Vec::with_capacity(kept);
+    let mut piece: Vec<u32> = Vec::new();
+    let mut kept_at = 0;
+    let mut filled = 0;
+    while filled < count {
+        let row = first + filled;
+        if at.seek(column, row)? {
+            *current = None;
+        }
+        let n = (count - filled).min(at.left(column, row));
+        let local = row - at.start;
+        let reader = match current {
+            Some(reader) => reader,
+            None => {
+                let pointer = &column.pointers[at.segment];
+                current.insert(Box::new(DictFsstSegment::open(
+                    segment(buffer, pointer)?,
+                    pointer.offset,
+                    pointer.tuple_count,
+                )?))
+            }
+        };
+        if filled == 0 {
+            entries.reserve_bytes_total(reader.text_estimate(kept));
+        }
+        match keep {
+            Some(keep) => {
+                piece.clear();
+                while kept_at < keep.len() && (keep[kept_at] as usize) < filled + n {
+                    piece.push(keep[kept_at] - filled as u32);
+                    kept_at += 1;
+                }
+                if !piece.is_empty() {
+                    reader.rows_onto(local..local + n, Some(&piece), &mut entries, &mut selection)?;
+                }
+            }
+            None => reader.rows_onto(local..local + n, None, &mut entries, &mut selection)?,
+        }
+        filled += n;
+        // room for the text of all the rows at once, as the first segment's codes promise it and then
+        // as long per row as that of those so far, rather than the buffer reallocated and copied as it
+        // grows (TPC-H Q13 reads o_comment 16 vectors at a time: a few segments, 1.6 MB of text)
+        let (done, all) = match keep {
+            Some(_) => (kept_at, kept),
+            None => (filled, count),
+        };
+        if done > 0 && done < all {
+            entries.reserve_bytes_total(entries.byte_len() / done * all * 9 / 8);
+        }
+    }
+    if let Some(validity) = validity {
+        for (position, slot) in selection.iter_mut().enumerate() {
+            let row = first + keep.map_or(position, |keep| keep[position] as usize);
+            if !validity[row] {
+                *slot = 0;
+            }
+        }
+    }
+    let mut dictionary = Vector::new(ty.clone(), entries.len());
+    let (bytes, ends) = entries.into_parts();
+    dictionary.set_strs_owned(bytes, &ends);
+    dictionary.set_null(0, true);
+    dictionary.slice(&SelectionVector::from_vec(selection), kept);
+    Ok(dictionary)
+}
+
 /// How a [`ColumnReader`] reads a column.
 enum Reading {
     /// numbers of this width, from the file's bytes
@@ -302,6 +848,14 @@ enum Reading {
     Dictionary,
     /// floats of this width
     Alp(usize),
+    /// ARRAYs of this size, whose elements are read as given
+    Array(usize, Box<Reading>),
+    /// LISTs whose elements are read as given
+    List(Box<Reading>),
+    /// STRUCTs whose fields are read as given
+    Struct(Vec<Reading>),
+    /// elements or fields decoded at once, of a column that is not
+    WholeChild,
     Whole,
 }
 
@@ -311,19 +865,37 @@ impl Reading {
         if column.spatial || ty.id() == LogicalTypeId::Variant {
             return Self::Whole;
         }
+        let child = |place: usize, ty: Option<&LogicalType>| match (column.children.get(place), ty) {
+            (Some(child), Some(ty)) => Self::of_child(child, ty),
+            _ => None,
+        };
+        match physical {
+            PhysicalType::Array => {
+                return match (child(0, ty.child_type()), ty.array_size()) {
+                    (Some(elements), Some(size)) => Self::Array(size as usize, Box::new(elements)),
+                    _ => Self::Whole,
+                };
+            }
+            PhysicalType::List => {
+                let ends = column.pointers.iter().all(|p| fixed_compression(p.compression));
+                return match child(0, ty.child_type()) {
+                    Some(elements) if ends => Self::List(Box::new(elements)),
+                    _ => Self::Whole,
+                };
+            }
+            PhysicalType::Struct => {
+                let types = ty.struct_children();
+                let fields = types.iter().enumerate().map(|(place, (_, ty))| child(place, Some(ty)));
+                return match fields.collect::<Option<Vec<_>>>() {
+                    Some(fields) if column.children.len() == fields.len() => Self::Struct(fields),
+                    _ => Self::Whole,
+                };
+            }
+            _ => {}
+        }
         let compressed_as = |wanted: fn(u8) -> bool| column.pointers.iter().all(|p| wanted(p.compression));
         match fixed_width(physical) {
-            Some(width)
-                if numbers_as_in_file(physical)
-                    && compressed_as(|compression| {
-                        matches!(
-                            compression,
-                            COMPRESSION_BITPACKING | COMPRESSION_UNCOMPRESSED | COMPRESSION_CONSTANT | COMPRESSION_RLE
-                        )
-                    }) =>
-            {
-                Self::Fixed(width)
-            }
+            Some(width) if numbers_as_in_file(physical) && compressed_as(fixed_compression) => Self::Fixed(width),
             Some(width)
                 if matches!(physical, PhysicalType::Float | PhysicalType::Double)
                     && !column.pointers.is_empty()
@@ -335,6 +907,37 @@ impl Reading {
             _ => Self::Whole,
         }
     }
+
+    /// How elements or a field of type `ty` are read, which can be decoded whole where the column around them is not;
+    /// `None` where that has to be read whole too.
+    fn of_child(column: &PersistentColumn, ty: &LogicalType) -> Option<Self> {
+        match Self::of(column, ty) {
+            Self::Whole => {
+                let physical = ty.physical_type();
+                let value = fixed_width(physical).is_some() || physical == PhysicalType::Varchar;
+                (value && !column.spatial && ty.id() != LogicalTypeId::Variant).then_some(Self::WholeChild)
+            }
+            reading => Some(reading),
+        }
+    }
+
+    /// Whether the column, or some of the elements or fields in it, are decoded at once.
+    fn decodes_whole(&self) -> bool {
+        match self {
+            Self::Whole | Self::WholeChild => true,
+            Self::Array(_, elements) | Self::List(elements) => elements.decodes_whole(),
+            Self::Struct(fields) => fields.iter().any(Self::decodes_whole),
+            Self::Fixed(_) | Self::Dictionary | Self::Alp(_) => false,
+        }
+    }
+}
+
+/// Whether numbers compressed so are read as [`Reading::Fixed`].
+fn fixed_compression(compression: u8) -> bool {
+    matches!(
+        compression,
+        COMPRESSION_BITPACKING | COMPRESSION_UNCOMPRESSED | COMPRESSION_CONSTANT | COMPRESSION_RLE
+    )
 }
 
 /// [`crate::catalog::TableSource::part_starts`] of a group of `rows` rows with these columns. Where the column of
@@ -350,7 +953,8 @@ pub(super) fn part_starts(
     let mut strings: Option<&PersistentColumn> = None;
     for (column, ty) in columns {
         match Reading::of(column, ty) {
-            Reading::Whole => return None,
+            // (each part would decode it)
+            reading if reading.decodes_whole() => return None,
             Reading::Dictionary if strings.is_none_or(|most| most.pointers.len() < column.pointers.len()) => {
                 strings = Some(column);
             }
@@ -387,49 +991,9 @@ impl ColumnReader {
         ty: &LogicalType,
         rows: usize,
     ) -> Result<Self> {
-        let data = match Reading::of(&column, ty) {
-            Reading::Whole => {
-                return Ok(Self {
-                    buffer,
-                    column,
-                    ty: ty.clone(),
-                    rows,
-                    part: 0..rows,
-                    next: 0,
-                    validity: None,
-                    data: Data::Whole(None),
-                    cache: VectorCache::default(),
-                });
-            }
-            Reading::Fixed(width) => Data::Fixed {
-                width,
-                at: SegmentAt::default(),
-                current: None,
-                scratch: Vec::new(),
-                decoded: 0..0,
-            },
-            Reading::Alp(width) => Data::Alp {
-                width,
-                at: SegmentAt::default(),
-                current: None,
-            },
-            Reading::Dictionary => Data::Dictionary {
-                at: SegmentAt::default(),
-                current: None,
-                entries: None,
-            },
-        };
-        check_rows(&column, rows)?;
-        let validity_column = column
-            .validity
-            .as_ref()
-            .ok_or_else(|| corrupt("a column has no validity"))?;
-        // the statistics of the validity segments say whether there are NULLs to read
-        let validity = if validity_column.pointers.iter().all(|p| !p.statistics.has_null) {
-            check_rows(validity_column, rows)?;
-            None
-        } else {
-            Some(scan_validity_column(&buffer, validity_column, rows)?)
+        let (validity, data) = match Data::open(&buffer, &column, Reading::of(&column, ty), rows)? {
+            Some(opened) => opened,
+            None => (None, Data::Whole(None)),
         };
         Ok(Self {
             buffer,
@@ -462,6 +1026,7 @@ impl ColumnReader {
             return Ok(vector);
         }
         let mut vector = match &mut self.data {
+            Data::WholeChild { .. } => unreachable!("a column of its own is read whole as one"),
             Data::Whole(whole) => {
                 let whole = match whole {
                     Some(whole) => whole,
@@ -481,65 +1046,13 @@ impl ColumnReader {
                 self.next += count;
                 return Ok(vector);
             }
-            Data::Fixed {
-                width,
-                at,
-                current,
-                scratch,
-                decoded,
-            } => {
-                let width = *width;
+            Data::Fixed { .. } | Data::Alp { .. } => {
                 let mut vector = self.cache.take(&self.ty, count.max(STANDARD_VECTOR_SIZE));
-                let target = vector.number_bytes_mut();
-                let mut filled = 0;
+                let one_run = self
+                    .data
+                    .fill_numbers(&self.buffer, &self.column, first, count, &mut vector, 0)?;
                 // `CanEmitConstantVector`: a whole vector of one RLE run is a constant
-                let mut constant = false;
-                while filled < count {
-                    let row = first + filled;
-                    if at.seek(&self.column, row)? {
-                        *current = None;
-                        *decoded = 0..0;
-                    }
-                    let pointer = &self.column.pointers[at.segment];
-                    let n = (count - filled).min(at.left(&self.column, row));
-                    let local = row - at.start;
-                    let out = &mut target[filled * width..(filled + n) * width];
-                    let segment_now = match current {
-                        Some(segment_now) => segment_now,
-                        None => current.insert(FixedSegment::open(&self.buffer, pointer, width)?),
-                    };
-                    match segment_now {
-                        FixedSegment::Constant(value) => {
-                            for slot in out.chunks_exact_mut(width) {
-                                slot.copy_from_slice(&value[..width]);
-                            }
-                        }
-                        FixedSegment::Uncompressed(block, offset) => {
-                            let bytes = block
-                                .get(*offset + local * width..*offset + (local + n) * width)
-                                .ok_or_else(|| {
-                                    corrupted(
-                                        "Corrupted fixed-size segment: array count extends past the end of the segment",
-                                    )
-                                })?;
-                            out.copy_from_slice(bytes);
-                        }
-                        FixedSegment::Rle(rle) => {
-                            rle.scan(local..local + n, out)?;
-                            constant = count == STANDARD_VECTOR_SIZE && n == count && rle.one_run(&(local..local + n));
-                        }
-                        FixedSegment::BitPacked(block, offset) => scan_bitpacking_rows(
-                            &block[*offset..],
-                            pointer.tuple_count,
-                            width,
-                            local..local + n,
-                            scratch,
-                            decoded,
-                            out,
-                        )?,
-                    }
-                    filled += n;
-                }
+                let constant = one_run && count == STANDARD_VECTOR_SIZE;
                 let all_valid = self
                     .validity
                     .as_ref()
@@ -552,34 +1065,50 @@ impl ColumnReader {
                 }
                 vector
             }
-            Data::Alp { width, at, current } => {
-                let width = *width;
-                let mut vector = self.cache.take(&self.ty, count.max(STANDARD_VECTOR_SIZE));
-                let mut filled = 0;
-                while filled < count {
-                    let row = first + filled;
-                    if at.seek(&self.column, row)? {
-                        *current = None;
+            Data::Array { .. } | Data::List { .. } | Data::Struct(_) => {
+                // `ArrayColumnData::Select`: the runs of rows beside each other are read one by one, and the elements
+                // between them skipped, if they are few for the elements that all rows have; else all rows are read
+                let few = match keep {
+                    Some(_) => {
+                        let values = self
+                            .data
+                            .value_count(&self.buffer, &self.column, first..first + count)?;
+                        (values / VALUES_PER_RUN).max(count.div_ceil(STANDARD_VECTOR_SIZE))
                     }
-                    let n = (count - filled).min(at.left(&self.column, row));
-                    let local = row - at.start;
-                    let segment_now = match current {
-                        Some(segment_now) => segment_now,
-                        None => {
-                            let pointer = &self.column.pointers[at.segment];
-                            current.insert(match width {
-                                8 => AlpSegment::open::<f64>(&self.buffer, pointer)?,
-                                _ => AlpSegment::open::<f32>(&self.buffer, pointer)?,
-                            })
+                    None => 0,
+                };
+                let runs = |keep: &[u32]| keep.chunk_by(|row, next| row + 1 == *next).take(few + 1).count();
+                let by_runs = keep.filter(|keep| runs(keep) <= few);
+                let filled = by_runs.map_or(count, <[u32]>::len);
+                let mut vector = Vector::new(self.ty.clone(), filled.max(1));
+                let (column, validity) = (&self.column, self.validity.as_deref());
+                let mut fill = |rows: Range<usize>, at: usize| {
+                    self.data
+                        .fill(&self.buffer, column, validity, rows.start, rows.len(), &mut vector, at)
+                };
+                match by_runs {
+                    Some(keep) => {
+                        let mut at = 0;
+                        for run in keep.chunk_by(|row, next| row + 1 == *next) {
+                            let start = first + run[0] as usize;
+                            fill(start..start + run.len(), at)?;
+                            at += run.len();
                         }
-                    };
-                    match width {
-                        8 => segment_now.fill(local..local + n, &mut vector.data_mut::<f64>()[filled..filled + n])?,
-                        _ => segment_now.fill(local..local + n, &mut vector.data_mut::<f32>()[filled..filled + n])?,
                     }
-                    filled += n;
+                    None => {
+                        fill(first..first + count, 0)?;
+                        if let Some(keep) = kept_rows {
+                            let kept = keep.len();
+                            vector.slice(&SelectionVector::from_vec(keep), kept);
+                            // of few rows kept a vector of their own, as of numbers below
+                            if kept * 2 < count {
+                                vector.flatten(kept);
+                            }
+                        }
+                    }
                 }
-                vector
+                self.next += count;
+                return Ok(vector);
             }
             Data::Dictionary {
                 at,
@@ -644,76 +1173,14 @@ impl ColumnReader {
                         return Ok(vector);
                     }
                 }
-                // the room for the text is made once the first segment is open, below
-                let mut entries = StringRows::with_capacities(kept + 1, 0);
-                // entry 0 is the NULL
-                entries.push_empty(1);
-                let mut selection: Vec<u32> = Vec::with_capacity(kept);
-                let mut piece: Vec<u32> = Vec::new();
-                let mut kept_at = 0;
-                let mut filled = 0;
-                while filled < count {
-                    let row = first + filled;
-                    if at.seek(&self.column, row)? {
-                        *current = None;
-                        *whole = None;
-                    }
-                    let n = (count - filled).min(at.left(&self.column, row));
-                    let local = row - at.start;
-                    let reader = match current {
-                        Some(reader) => reader,
-                        None => {
-                            let pointer = &self.column.pointers[at.segment];
-                            current.insert(Box::new(DictFsstSegment::open(
-                                segment(&self.buffer, pointer)?,
-                                pointer.offset,
-                                pointer.tuple_count,
-                            )?))
-                        }
-                    };
-                    if filled == 0 {
-                        entries.reserve_bytes_total(reader.text_estimate(kept));
-                    }
-                    match keep {
-                        Some(keep) => {
-                            piece.clear();
-                            while kept_at < keep.len() && (keep[kept_at] as usize) < filled + n {
-                                piece.push(keep[kept_at] - filled as u32);
-                                kept_at += 1;
-                            }
-                            if !piece.is_empty() {
-                                reader.rows_onto(local..local + n, Some(&piece), &mut entries, &mut selection)?;
-                            }
-                        }
-                        None => reader.rows_onto(local..local + n, None, &mut entries, &mut selection)?,
-                    }
-                    filled += n;
-                    // room for the text of all the rows at once, as the first segment's codes promise it and then
-                    // as long per row as that of those so far, rather than the buffer reallocated and copied as it
-                    // grows (TPC-H Q13 reads o_comment 16 vectors at a time: a few segments, 1.6 MB of text)
-                    let (done, all) = match keep {
-                        Some(_) => (kept_at, kept),
-                        None => (filled, count),
-                    };
-                    if done > 0 && done < all {
-                        entries.reserve_bytes_total(entries.byte_len() / done * all * 9 / 8);
-                    }
+                let columns = (&*self.buffer, &*self.column, &self.ty);
+                let vector = dictionary_rows(columns, self.validity.as_deref(), (at, current), first, count, keep)?;
+                // (the strings of the segment the rows started in)
+                if at.start > first {
+                    *whole = None;
                 }
-                if let Some(validity) = &self.validity {
-                    for (position, slot) in selection.iter_mut().enumerate() {
-                        let row = first + keep.map_or(position, |keep| keep[position] as usize);
-                        if !validity[row] {
-                            *slot = 0;
-                        }
-                    }
-                }
-                let mut dictionary = Vector::new(self.ty.clone(), entries.len());
-                let (bytes, ends) = entries.into_parts();
-                dictionary.set_strs_owned(bytes, &ends);
-                dictionary.set_null(0, true);
-                dictionary.slice(&SelectionVector::from_vec(selection), kept);
                 self.next += count;
-                return Ok(dictionary);
+                return Ok(vector);
             }
         };
         // numbers with NULLs of which only some are kept: those laid out, and only their marks read
@@ -742,6 +1209,10 @@ impl ColumnReader {
         Ok(vector)
     }
 }
+
+/// Of a nested column, how many values a window has to have for each run of rows a filter keeps, for the runs to be read
+/// one by one rather than all of the window.
+const VALUES_PER_RUN: usize = 4096;
 
 /// The entries of a DICT_FSST dictionary up to which a scan reads its rows as a slice of the whole dictionary however
 /// few of them it keeps: decoding a dictionary of few strings once for the segment costs less than mapping each row
@@ -908,5 +1379,127 @@ mod tests {
         let mut vector = Vector::new(LogicalType::INTEGER, 100);
         set_nulls(&mut vector, &[true; 100]);
         assert!(vector.validity().all_valid());
+    }
+
+    #[test]
+    fn marks_become_the_nulls_of_rows_further_on() {
+        let marks: Vec<bool> = (0..200usize).map(|row| row % 3 != 1 && row / 70 != 1).collect();
+        for first in [0, 1, 63, 64, 100, 127] {
+            for count in [0, 1, 7, 64, 65, 200] {
+                let mut vector = Vector::new(LogicalType::INTEGER, 400);
+                set_nulls_from(&mut vector, first, &marks[..count]);
+                for row in 0..400 {
+                    let valid = row < first || row >= first + count || marks[row - first];
+                    assert_eq!(
+                        vector.validity().is_valid(row),
+                        valid,
+                        "row {row} of {count} from {first}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The ends of lists as a file has them: read in windows, also ones that skip rows, and refused where they are
+    /// damaged, before there is a vector for the elements they promise.
+    #[test]
+    fn ends_of_lists_are_read_and_checked() {
+        let directory = std::env::temp_dir().join(format!("pintail-list-ends-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let blocks = Arc::new(
+            super::super::block_manager::SingleFileBlockManager::create(
+                &directory.join("b.db"),
+                16384,
+                pintaildb_common::serializer::StorageVersion::DEFAULT,
+                None,
+            )
+            .unwrap(),
+        );
+        let size = blocks.block_size();
+        // the list of row i has i % 3 elements
+        let ends: Vec<u64> = (0..100u64)
+            .scan(0, |end, row| {
+                *end += row % 3;
+                Some(*end)
+            })
+            .collect();
+        let elements = ends[99] as usize;
+        let changed = |row: usize, end: u64| {
+            let mut ends = ends.clone();
+            ends[row] = end;
+            ends
+        };
+        let written = [
+            ends.clone(),
+            changed(50, 3),
+            changed(99, 1 << 40),
+            changed(99, u64::MAX),
+        ];
+        for (id, ends) in written.iter().enumerate() {
+            let mut bytes: Vec<u8> = ends.iter().flat_map(|end| end.to_le_bytes()).collect();
+            bytes.resize(size, 0);
+            blocks.write_block(id as u64, &bytes).unwrap();
+        }
+        let buffer = BufferManager::new(blocks, super::super::buffer_pool::BufferPool::new(1 << 20));
+        // two segments, of 60 rows and of 40
+        let column = |block: usize| PersistentColumn {
+            pointers: [(60, 0), (40, 60 * 8)]
+                .into_iter()
+                .map(|(tuple_count, offset)| super::super::table_data::DataPointer {
+                    tuple_count,
+                    block_id: block as i64,
+                    offset,
+                    compression: COMPRESSION_UNCOMPRESSED,
+                    statistics: Default::default(),
+                    overflow_blocks: Vec::new(),
+                })
+                .collect(),
+            validity: None,
+            children: Vec::new(),
+            shredded_type: None,
+            spatial: false,
+            list_lengths: None,
+        };
+        let reader = || ListEnds {
+            data: Data::Fixed {
+                width: 8,
+                at: SegmentAt::default(),
+                current: None,
+                scratch: Vec::new(),
+                decoded: 0..0,
+            },
+            rows: 0..0,
+            ends: Vec::new(),
+            scratch: Vector::new(LogicalType::UBIGINT, 0),
+            elements,
+        };
+        let start = |row: usize| row.checked_sub(1).map_or(0, |before| ends[before] as usize);
+        for windows in [
+            vec![0..50, 50..100],
+            vec![0..1, 1..2, 2..60, 60..100],
+            vec![0..61, 61..62, 90..100],
+            vec![1..3, 5..7, 60..61, 62..100],
+            // rows among those of the window before
+            vec![10..70, 10..11, 40..70, 70..80],
+        ] {
+            let mut reader = reader();
+            for rows in windows {
+                reader.read(&buffer, &column(0), rows.clone()).unwrap();
+                for row in rows.clone() {
+                    assert_eq!(reader.elements_of(row..row + 1), start(row)..start(row + 1));
+                }
+                assert_eq!(reader.elements_of(rows.clone()), start(rows.start)..start(rows.end));
+            }
+        }
+        for (block, error) in [
+            (1, "later offset is smaller"),
+            (2, "exceeds the child column count"),
+            (3, "exceeds the child column count"),
+        ] {
+            let message = reader().read(&buffer, &column(block), 0..100).unwrap_err().to_string();
+            assert!(message.contains(error), "{message}");
+        }
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

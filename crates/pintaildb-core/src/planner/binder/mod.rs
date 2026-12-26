@@ -50,6 +50,8 @@ mod parquet;
 mod pivot;
 pub use pivot::has_subquery;
 pub mod read_pintaildb;
+mod search_path;
+pub use search_path::ambiguous_reference;
 mod show;
 pub use show::{extension_suggestions, human_readable_bytes};
 mod star;
@@ -321,6 +323,8 @@ impl UsingColumnSet {
 pub struct BindContext {
     pub bindings: Vec<Binding>,
     pub using_columns: Vec<UsingColumnSet>,
+    /// For a subquery: the groups of this query, each with the name of the column that stands for it there.
+    groups: Arc<[(ast::Expr, String)]>,
 }
 
 fn binder_error(message: impl Into<String>) -> Error {
@@ -593,6 +597,14 @@ impl BindContext {
                 .all(|(a, b)| a.eq_ignore_ascii_case(b))
     }
 
+    /// Whether `names` is a column of this scope, a field of one, or a name that several of its tables have.
+    fn has_column(&self, names: &[String]) -> bool {
+        self.struct_field_start(names).is_some()
+            || self
+                .bind_column_ref(names)
+                .map_or_else(|error| error.message.starts_with("Ambiguous"), |_| true)
+    }
+
     /// `Binder::QualifyColumnName`: where the struct fields of a dotted name start, if it has
     /// any. What comes before is the column.
     pub(super) fn struct_field_start(&self, names: &[String]) -> Option<usize> {
@@ -828,6 +840,10 @@ pub struct SessionValues {
     pub remote_block_cache: Option<RemoteBlockCacheRows>,
     /// `CatalogSearchPath::GetSetPaths`: the schemas of the search path that was set
     pub search_path: Vec<String>,
+    /// the search path that was set, as (database, schema)
+    pub search_databases: Vec<(String, String)>,
+    /// whether the statement is the body of a trigger, whose names are those of the trigger's database
+    pub trigger_body: bool,
     /// `CatalogSearchPath::GetSetPaths` as (catalog, schema), the catalog empty where it is not given
     pub search_entries: Vec<(String, String)>,
     /// `current_query()`
@@ -1230,6 +1246,8 @@ pub struct Binder<'a> {
     pub(super) null_extended: std::collections::HashSet<usize>,
     /// binding the argument of a TRY or HAS_ERROR, where aggregates and windows are refused
     pub(super) inside_try: bool,
+    /// Binding an entry of a file that is being opened ([`Self::or_unresolved`]).
+    loading: bool,
     /// binding the correlated columns of a subquery (`depth > 0` in C++'s binders)
     pub(super) binding_correlated: bool,
     /// rebinding a subquery whose expressions of this query's groups stand for the groups
@@ -1239,6 +1257,18 @@ pub struct Binder<'a> {
     /// The schema unqualified tables are looked up in before the default one: the schema of the
     /// view being bound (`GetSearchPath`).
     search_schema: Option<String>,
+    /// The database `catalog` is, where that is not the one the statement runs in: that of a view being bound.
+    view_database: Option<String>,
+    /// The attached database of the macro whose body is being bound, which names that nothing else has are looked up
+    /// in last.
+    macro_database: Option<String>,
+    /// Whether what is bound was defined before, as a view or the body of a macro: a name in it that a database attached
+    /// since makes ambiguous goes on meaning what it did.
+    in_definition: bool,
+    /// The next table to be bound is the one the statement writes, which is in this database.
+    binding_write_target: bool,
+    /// The next table to be bound is one the statement writes, whose name was checked as it was written.
+    binding_checked_name: bool,
     /// the database files `read_pintaildb` opened, by the names its query gives them
     foreign_databases: Vec<read_pintaildb::ForeignDatabase>,
     /// the tables and views (schema and name) that what is bound reads, for the dependencies of a view
@@ -1382,10 +1412,16 @@ impl<'a> Binder<'a> {
             left_of_join: Vec::new(),
             null_extended: std::collections::HashSet::new(),
             inside_try: false,
+            loading: false,
             binding_correlated: false,
             subquery_group_expressions: false,
             bound_views: Vec::new(),
             search_schema: None,
+            view_database: None,
+            macro_database: None,
+            in_definition: false,
+            binding_write_target: false,
+            binding_checked_name: false,
             foreign_databases: Vec::new(),
             read_entries: Arc::default(),
             used_types: Arc::default(),
@@ -1499,7 +1535,15 @@ impl<'a> Binder<'a> {
     /// `Binder::CreateBinder` for a query inside of this one: it numbers tables on from here and
     /// knows what is being bound around it, but none of the columns.
     fn child_binder(&self) -> Binder<'a> {
-        let mut binder = Binder::with_options(self.catalog, self.options.clone());
+        self.child_binder_in(self.catalog)
+    }
+
+    /// [`Self::child_binder`] for what is defined in another catalog.
+    fn child_binder_in<'b>(&self, catalog: &'b Catalog) -> Binder<'b> {
+        let mut binder = Binder::with_options(catalog, self.options.clone());
+        binder.view_database = self.view_database.clone();
+        binder.macro_database = self.macro_database.clone();
+        binder.in_definition = self.in_definition;
         binder.next_table_index = self.next_table_index;
         binder.query_depth = self.query_depth;
         binder.levels = self.levels;

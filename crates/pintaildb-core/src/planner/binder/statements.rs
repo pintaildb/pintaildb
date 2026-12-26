@@ -317,10 +317,7 @@ impl Binder<'_> {
     /// `schema_of` in this binder's catalog, which a qualification can name by its own name, as
     /// the body of a view of an attached database does.
     pub(super) fn schema_of(&self, name: &QualifiedName) -> Result<Option<String>> {
-        let database = self
-            .session
-            .as_ref()
-            .map_or(self.catalog.name.as_str(), |s| s.database.as_str());
+        let database = self.database().unwrap_or(&self.catalog.name);
         if name.qualification.len() >= 2
             && name.qualification[0].eq_ignore_ascii_case(database)
             && !name.qualification[0].eq_ignore_ascii_case(DEFAULT_CATALOG)
@@ -340,48 +337,75 @@ impl Binder<'_> {
         schema_of(name)
     }
 
-    /// A table or view of the connection's default database, when this binder binds in another one, in the
-    /// schema (a nested one too) a name is qualified with.
-    fn default_database_entry_in(&self, schema: Option<&str>, name: &str) -> Option<crate::catalog::TableOrView> {
+    /// A table or view of a schema (a nested one too) of the connection's default database, when this binder binds in
+    /// another one.
+    fn default_database_entry(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+    ) -> Option<(TableOrView, Arc<crate::catalog::Catalog>, String)> {
         let session = self.session.as_ref()?;
-        if session.default_database.eq_ignore_ascii_case(&session.database) {
+        let schema = schema?;
+        if self.database()?.eq_ignore_ascii_case(&session.default_database) {
             return None;
         }
         let catalog = (session.attached_catalog)(&session.default_database)?;
-        if std::ptr::eq(Arc::as_ptr(&catalog), self.catalog) {
-            return None;
-        }
-        catalog.get_entry(schema, None, name).ok()
+        let entry = catalog.get_entry(Some(schema), None, name).ok()?;
+        Some((entry, catalog, session.default_database.clone()))
     }
 
-    /// The catalog of an attached database other than this binder's that `name` is qualified by, and
-    /// the schema in it (`None` for its default one). The first part of `a.b` is a schema if this
-    /// catalog has one, as in C++.
+    /// The catalog of an attached database other than this binder's that `name` is qualified by, the schema in it
+    /// and the name of that database. The first part of `a.b` is a schema if one on the
+    /// search path has that name, as in C++.
     pub(super) fn other_database_of(
         &self,
         name: &QualifiedName,
-    ) -> Option<(Arc<crate::catalog::Catalog>, Option<String>)> {
+    ) -> Option<(Arc<crate::catalog::Catalog>, String, String)> {
         let first = name.qualification.first()?;
         let session = self.session.as_ref()?;
-        if first.eq_ignore_ascii_case(&session.database)
+        if let Some(database) = self.definition_database_of(name) {
+            if self.database().is_some_and(|own| own.eq_ignore_ascii_case(database)) {
+                return None;
+            }
+            return Some((
+                (session.attached_catalog)(database)?,
+                first.clone(),
+                database.to_string(),
+            ));
+        }
+        if self
+            .database()
+            .is_some_and(|database| first.eq_ignore_ascii_case(database))
+            || first.is_empty()
             || first.eq_ignore_ascii_case(TEMP_SCHEMA)
             || first.eq_ignore_ascii_case("system")
         {
             return None;
         }
-        if name.qualification.len() == 1 && self.catalog.get_schema(first).is_some() {
+        let attached = (session.attached_catalog)(first);
+        if name.qualification.len() == 1 || attached.is_none() {
+            let schema = crate::catalog::schema_key(&name.qualification);
+            match self.database_of_schema(&schema, attached.is_some()) {
+                Some((Some(catalog), database)) => return Some((catalog, schema, database)),
+                Some((None, _)) => return None,
+                None => {}
+            }
+        }
+        // (a statement sent here from another database does not mean a schema of this one)
+        let own_schemas_first = self.search_schema.is_some() || !self.is_routed();
+        if own_schemas_first && name.qualification.len() == 1 && self.catalog.get_schema(first).is_some() {
             return None;
         }
-        let catalog = (session.attached_catalog)(first)?;
+        let catalog = attached?;
         if std::ptr::eq(Arc::as_ptr(&catalog), self.catalog) {
             return None;
         }
         let schema = match &name.qualification[1..] {
-            [] => None,
-            [schema] => Some(schema.clone()),
-            path => Some(crate::catalog::schema_key(path)),
+            [] => Self::default_schema_of(session, first),
+            [schema] => schema.clone(),
+            path => crate::catalog::schema_key(path),
         };
-        Some((catalog, schema))
+        Some((catalog, schema, first.clone()))
     }
 
     /// `Binder::Bind(SelectStatement)`.
@@ -2072,6 +2096,30 @@ impl Binder<'_> {
             {
                 return;
             }
+            // `ColumnQualifier::CreateStructExtract`: of the field of a struct, the column is qualified
+            if let ExprKind::ColumnRef(names) = &mut e.kind
+                && let Some(start) = self.bind_context.struct_field_start(names)
+            {
+                let mut column = Expr::column(names[..start].to_vec());
+                self.qualify_column_names(&mut column);
+                // (a USING column of a FULL join is an expression, which has no name to put before the field's)
+                if let ExprKind::ColumnRef(column) = column.kind {
+                    let mut qualified = column.clone();
+                    qualified.extend_from_slice(&names[start..]);
+                    // with a schema, table, column and field of one name, `t.t.t.t` would become `t.t.t`, the column:
+                    // both names are bound, and one that would mean something else stays as it is written
+                    let bind = |column: &[String]| self.bind_context.bind_column_ref(column).ok().map(|bound| bound.0);
+                    let written = (bind(&column), &names[start..]);
+                    let fields = self
+                        .bind_context
+                        .struct_field_start(&qualified)
+                        .unwrap_or(qualified.len());
+                    if written.0.is_some() && written == (bind(&qualified[..fields]), &qualified[fields..]) {
+                        *names = qualified;
+                    }
+                }
+                return;
+            }
             let using = match &e.kind {
                 ExprKind::ColumnRef(names) => match names.as_slice() {
                     [name] if !aliases.iter().any(|a| a.eq_ignore_ascii_case(name)) => {
@@ -3081,7 +3129,7 @@ impl Binder<'_> {
             return Err(binder_error(message));
         }
         let mut binder = Binder::with_options(self.catalog, self.options.clone());
-        binder.session = self.session.clone();
+        self.share_lookup(&mut binder);
         binder.parameters = self.parameters.clone();
         let bound = binder.bind_expression(&at.expr)?;
         evaluate_scalar(&bound)
@@ -3271,46 +3319,56 @@ impl Binder<'_> {
                 });
                 // `Catalog::GetEntry` of another attached database: a statement that writes one database
                 // reads the others by their names
+                let is_target = std::mem::take(&mut self.binding_write_target);
+                if !std::mem::take(&mut self.binding_checked_name) && foreign.is_none() && !is_target {
+                    self.check_ambiguous(name)?;
+                }
                 let other = match &foreign {
                     Some(_) => None,
+                    None if is_target => None,
                     None => self.other_database_of(name),
                 };
+                // the attached database it is found in, if not this one: that it is qualified by, or one on the
+                // search path
+                let mut found_in = other
+                    .as_ref()
+                    .map(|(catalog, _, database)| (catalog.clone(), database.clone()));
                 let entry = match (&foreign, &other) {
                     (Some(foreign), _) => {
                         foreign
                             .catalog
                             .get_entry(name.qualification.get(1).map(String::as_str), None, &name.name)
                     }
-                    (None, Some((catalog, schema))) => catalog.get_entry(schema.as_deref(), None, &name.name),
-                    (None, None) => self.catalog.get_entry(
-                        self.schema_of(name)?.as_deref(),
-                        self.search_schema.as_deref(),
-                        &name.name,
-                    ),
-                };
-                // `CatalogEntryRetriever::GetEntry`: past the search path of the statement's (or view's)
-                // database comes that of the connection, in its default database
-                let mut entry_catalog = self.catalog.name.clone();
-                let entry = match entry {
-                    Err(error) if foreign.is_none() && other.is_none() => {
-                        // a schema path is looked for in the default database too
-                        let schema = if name.qualification.is_empty() {
-                            None
-                        } else {
-                            self.schema_of(name).ok().flatten()
+                    (None, Some((catalog, schema, _))) => catalog.get_entry(Some(schema), None, &name.name),
+                    (None, None) if name.qualification.is_empty() => self.table_on_path(&name.name).map(|found| {
+                        found_in = found.other;
+                        found.entry
+                    }),
+                    (None, None) => {
+                        let schema = self.schema_of(name)?;
+                        let entry = match &schema {
+                            Some(schema) => self.catalog.get_entry(Some(schema), None, &name.name),
+                            None => self
+                                .find_in_own_database(|schema| schema.get_entry(&name.name))
+                                .map(|found| found.entry)
+                                .ok_or_else(|| self.catalog.missing_table(None, None, &name.name)),
                         };
-                        match self.default_database_entry_in(schema.as_deref(), &name.name) {
-                            Some(found) => {
-                                if let Some(session) = &self.session {
-                                    entry_catalog.clone_from(&session.default_database);
+                        match entry {
+                            // a schema path is looked for in the default database too
+                            Err(error) => match self.default_database_entry(schema.as_deref(), &name.name) {
+                                Some((entry, catalog, database)) => {
+                                    found_in = Some((catalog, database));
+                                    Ok(entry)
                                 }
-                                Ok(found)
-                            }
-                            None => Err(error),
+                                None => Err(error),
+                            },
+                            entry => entry,
                         }
                     }
-                    entry => entry,
                 };
+                let entry_catalog = found_in
+                    .as_ref()
+                    .map_or_else(|| self.catalog.name.clone(), |(_, database)| database.clone());
                 // `BindingMode::EXTRACT_NAMES`: a table, or a name the catalog lacks, is only noted
                 if let Some(dummy) = self.extract_base_table(table_ref, name, &entry) {
                     return Ok(dummy);
@@ -3401,9 +3459,9 @@ impl Binder<'_> {
                 // a bare name of a system table function binds the function, unless a view of the system
                 // catalog has that name (`pintaildb_databases` hides the internal databases)
                 if entry.is_err()
-                    && name.qualification.is_empty()
                     && Self::is_system_table(&name.name)
                     && crate::catalog::defaults::default_view(None, &name.name).is_none()
+                    && self.system_qualification(name).is_empty()
                 {
                     return self
                         .bind_system_table(table_ref, &name.name)
@@ -3434,18 +3492,20 @@ impl Binder<'_> {
                     )));
                 }
                 // the `pintaildb_logs` view of `default_views.cpp`
-                if entry.is_err() && name.qualification.is_empty() && name.name.eq_ignore_ascii_case("pintaildb_logs") {
+                if entry.is_err()
+                    && name.name.eq_ignore_ascii_case("pintaildb_logs")
+                    && self.system_qualification(name).is_empty()
+                {
                     return self
                         .bind_log_table("pintaildb_logs", true, table_ref)
                         .map(|op| table_function_rows(op, "pintaildb_logs"));
                 }
                 // the other views of the system catalog (`DefaultViewGenerator`), by their query
                 if entry.is_err() {
-                    let parts: Vec<&String> = name.qualification.iter().filter(|q| !q.is_empty()).collect();
-                    let schema = match parts.as_slice() {
+                    let schema = match self.system_qualification(name).as_slice() {
                         [] => Some(None),
-                        [schema] => Some(Some(schema.as_str())),
-                        [catalog, schema] if catalog.eq_ignore_ascii_case("system") => Some(Some(schema.as_str())),
+                        [schema] => Some(Some(*schema)),
+                        [catalog, schema] if catalog.eq_ignore_ascii_case("system") => Some(Some(*schema)),
                         _ => None,
                     };
                     if let Some(schema) = schema
@@ -3474,7 +3534,7 @@ impl Binder<'_> {
                         self.note_read(&table.schema, &table.name);
                         table
                     }
-                    TableOrView::View(view) => return self.bind_view(table_ref, view),
+                    TableOrView::View(view) => return self.bind_view(table_ref, view, found_in),
                 };
                 let alias = if table_ref.alias.is_empty() {
                     table.name.clone()
@@ -3485,11 +3545,15 @@ impl Binder<'_> {
                 let names = Self::alias_columns(table_ref, &alias, names)?;
                 let table_index = self.generate_table_index();
                 let mut binding = table_binding(&table, alias, table_index, names);
+                match &found_in {
+                    Some((catalog, database)) => self.name_own_entries(&mut binding, &table, catalog, database),
+                    None => self.name_entries_of_this_database(&mut binding, &table),
+                }
                 binding.schema = table_ref.alias.is_empty().then(|| table.schema.clone());
                 if table_ref.alias.is_empty() && foreign.is_none() {
-                    binding.catalog = match &other {
-                        Some(_) => name.qualification.first().cloned(),
-                        None => self.session.as_ref().map(|session| session.database.clone()),
+                    binding.catalog = match found_in {
+                        Some((_, database)) => Some(database),
+                        None => self.database().map(str::to_string),
                     };
                 }
                 self.bind_context.add_binding(binding);
@@ -3792,7 +3856,13 @@ impl Binder<'_> {
         bound
     }
 
-    fn bind_view(&mut self, table_ref: &TableRef, view: Arc<ViewCatalogEntry>) -> Result<LogicalOperator> {
+    /// `found_in` is the attached database the view is in, if not this binder's.
+    fn bind_view(
+        &mut self,
+        table_ref: &TableRef,
+        view: Arc<ViewCatalogEntry>,
+        found_in: Option<(Arc<crate::catalog::Catalog>, String)>,
+    ) -> Result<LogicalOperator> {
         self.note_read(&view.schema, &view.name);
         if self.bound_views.iter().any(|bound| Arc::ptr_eq(bound, &view)) {
             return Err(binder_error(format!(
@@ -3808,11 +3878,21 @@ impl Binder<'_> {
                 None => column_aliases.push(alias.clone()),
             }
         }
-        let mut binder = self.child_binder();
+        let mut binder = match &found_in {
+            Some((catalog, database)) => {
+                let mut binder = self.child_binder_in(catalog);
+                binder.view_database = Some(database.clone());
+                binder
+            }
+            None => self.child_binder(),
+        };
+        binder.macro_database = None;
+        binder.in_definition = true;
         binder.ctes.clear();
         binder.outer_contexts.clear();
         binder.bound_views.push(view.clone());
-        binder.search_schema = Some(view.schema.clone());
+        // (a temporary view is in no database: its names are those of the connection)
+        binder.search_schema = (view.schema != TEMP_SCHEMA).then(|| view.schema.clone());
         let mut bound = stack::with_text(view.text_length(), self.options.parser.max_expression_depth, || {
             binder.bind_select_statement(&view.query)
         })?;
@@ -4243,7 +4323,12 @@ impl Binder<'_> {
         if !matches!(table_ref.kind, TableRefKind::BaseTable { .. }) {
             return Err(binder_error(error));
         }
-        let plan = self.bind_table_ref(table_ref)?;
+        self.binding_write_target = self.is_routed();
+        self.binding_checked_name = true;
+        let plan = self.bind_table_ref(table_ref);
+        self.binding_write_target = false;
+        self.binding_checked_name = false;
+        let plan = plan?;
         let LogicalOperatorKind::Get { table, table_index, .. } = &plan.kind else {
             return Err(binder_error(error));
         };
@@ -4268,6 +4353,7 @@ impl Binder<'_> {
         if logical {
             let names = table.logical_columns().iter().map(|c| c.name.to_string()).collect();
             let mut binding = super::generated::table_binding(table, alias, table_index, names);
+            self.name_entries_of_this_database(&mut binding, table);
             binding.schema = Some(table.schema.clone());
             // past the logical columns, and moved after the stored ones below
             binding.row_id =
@@ -4833,7 +4919,31 @@ impl Binder<'_> {
     /// are looked up, as C++ binds them in the schema of the table.
     pub fn bind_stored_table(&mut self, info: &CreateTableInfo, search_schema: &str) -> Result<LogicalOperator> {
         self.search_schema = Some(search_schema.to_string());
+        self.loading = true;
         self.bind_create_table(info).map(|bound| bound.plan)
+    }
+
+    /// What a table of a file being opened says as `expression`, which was bound to `bound`. Where that failed, as what
+    /// it names is gone or was only found along the search path of who made the table, the C++ baseline opens the file
+    /// all the same, as it binds the expression only when a statement needs it. So this is an expression that fails when
+    /// it is evaluated; a checkpoint writes what was parsed.
+    pub(super) fn or_unresolved(
+        &self,
+        bound: Result<BoundExpr>,
+        expression: &Expr,
+        ty: &LogicalType,
+    ) -> Result<BoundExpr> {
+        let error = match bound {
+            Err(error) if self.loading => error,
+            bound => return bound,
+        };
+        let functions = crate::function::BuiltinFunctions::get();
+        let set = functions.scalar("error").expect("a function of its own");
+        let message = format!("Cannot evaluate \"{expression}\", which the table has: {error}");
+        let message = vec![BoundExpr::constant(Value::varchar(message))];
+        let mut unresolved = crate::function::binder::bind_scalar_function(set, message, false, &|_| None)?;
+        unresolved.return_type = ty.clone();
+        Ok(unresolved)
     }
 
     pub(super) fn bind_create_table(&mut self, info: &CreateTableInfo) -> Result<BoundStatement> {
@@ -4882,6 +4992,10 @@ impl Binder<'_> {
         if let Some(query) = &info.query {
             return self.bind_create_table_as(info, query, schema, on_conflict);
         }
+        // the types, defaults and constraints are the table's, which finds them in its database when it is read back
+        if self.is_routed() && self.search_schema.is_none() {
+            self.search_schema = Some(schema.ident());
+        }
         let mut columns = Vec::with_capacity(info.columns.len());
         let mut type_dependencies = Vec::new();
         self.take_used_types();
@@ -4928,7 +5042,8 @@ impl Binder<'_> {
                 binder.search_schema = self.search_schema.clone();
                 // the sequences of `nextval` are those of the statement's databases
                 binder.session = self.session.clone();
-                definition.default_value = Some(checked_cast(binder.bind_expression(default)?, &definition.ty)?);
+                let bound = (binder.bind_expression(default)).and_then(|bound| checked_cast(bound, &definition.ty));
+                definition.default_value = Some(self.or_unresolved(bound, default, &definition.ty)?);
                 definition.default_text = Some(default.to_string());
             }
             columns.push(definition);

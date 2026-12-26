@@ -16,6 +16,7 @@ use super::held_rows::HeldRows;
 use super::join_filter::{mask_of, select_blocks};
 use super::ordered_rows::OrderedRows;
 use super::result_collection::{Ends, Gatherer, ResultCollection};
+use super::special_joins::GatheredSide;
 use super::temporary::OperatorMemory;
 use super::upsert::upsert;
 use super::zone_map::groups_to_scan;
@@ -117,6 +118,11 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     /// A source that threads can read at once: what they share, and how many morsels it has.
     /// Morsels can be claimed in any order, so only an order-independent sink may read it.
     fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
+        None
+    }
+    /// The source as one whose rows arrive from elsewhere (an exchange), which threads can read at once without waiting
+    /// for them.
+    fn arriving_source(&self) -> Option<&dyn super::arrivals::ArrivingSource> {
         None
     }
     /// How many of the `threads` of a query may read [`Self::parallel_source`] at once, for a source whose morsels take
@@ -5004,6 +5010,9 @@ pub struct PhysicalAggregate {
     /// whether the state of a thread went into `state` (one that spilled), so that `state` has more
     /// than what pipelines on one thread sank
     merged_locals: AtomicBool,
+    /// of an aggregate that goes by the order of its rows ([`Self::merges_in_order`]), the states of the morsels that
+    /// are done
+    morsels: Mutex<super::morsel_order::MorselRuns<AggregateSinkState>>,
     output: Mutex<Vec<DataChunk>>,
     /// where rows go past the memory limit, for an aggregate that can spill
     spill: Option<AggregateSpill>,
@@ -5331,6 +5340,11 @@ struct AggregateSinkState {
     folding: FoldingRows,
     /// what of `bytes` is for states that keep a row per value ([`PhysicalAggregate::recount_condensed`])
     condensed: CondensedRows,
+    /// whether an aggregate is user-defined, whose states may say what they take: looked up once, not for each chunk
+    user_defined: bool,
+    /// what a new state of the user-defined aggregates that say what theirs take was seen to take at most
+    /// ([`PhysicalAggregate::rows_at_once`]); `None` before their first rows
+    user_state_bytes: Option<usize>,
     /// roughly what the groups and states hold, and what of that the memory limit gave them
     bytes: usize,
     reserved: usize,
@@ -5571,6 +5585,8 @@ impl AggregateSinkState {
             ordered: aggregates.iter().map(|_| HeldRows::new(grouped)).collect(),
             folding: FoldingRows::default(),
             condensed: CondensedRows::default(),
+            user_defined: aggregates.iter().any(|a| a.function.user.is_some()),
+            user_state_bytes: None,
             bytes: 0,
             reserved: 0,
             full: false,
@@ -5977,6 +5993,7 @@ impl PhysicalAggregate {
             state: Mutex::new(state),
             locals: Mutex::default(),
             merged_locals: AtomicBool::new(false),
+            morsels: Mutex::default(),
             output: Mutex::default(),
         }
         .with_spill()
@@ -6016,9 +6033,10 @@ impl PhysicalAggregate {
             .iter()
             .zip(&state.states)
             .map(|(aggregate, states)| {
-                states
-                    .listed_bytes()
-                    .unwrap_or_else(|| groups * self.state_bytes_of(aggregate))
+                states.listed_bytes().unwrap_or_else(|| {
+                    groups * self.state_bytes_of(aggregate)
+                        + crate::function::aggregates::AggregateFunction::user_bytes(states)
+                })
             })
             .sum()
     }
@@ -6175,9 +6193,50 @@ impl PhysicalAggregate {
         }
     }
 
+    /// How many rows of a chunk go into `state` before what its states take is counted against the memory limit. All of
+    /// them, but where each may be the first of a group whose user-defined aggregate has large states: a chunk of those
+    /// can take more than the limit. A state that is full gets no new groups.
+    fn rows_at_once(&self, state: &AggregateSinkState) -> usize {
+        const FIRST_ROWS: usize = 64;
+        const BYTES_AT_ONCE: usize = 4 << 20;
+        if !state.user_defined || state.full || self.groups.is_empty() {
+            return usize::MAX;
+        }
+        match state.user_state_bytes {
+            None => FIRST_ROWS,
+            Some(0) => usize::MAX,
+            Some(bytes) => (BYTES_AT_ONCE / bytes).max(1),
+        }
+    }
+
+    /// Sinks `chunk` into `states`, in parts where its states may be large ([`Self::rows_at_once`]).
+    fn sink_chunk(
+        &self,
+        chunk: &DataChunk,
+        states: &mut [AggregateSinkState],
+        target: Option<&SpillTarget>,
+    ) -> Result<()> {
+        let mut from = 0;
+        while from < chunk.len() {
+            let rows = self.rows_at_once(&states[0]).min(chunk.len() - from);
+            if rows == chunk.len() {
+                break;
+            }
+            let mut part = chunk.clone();
+            let selected = (from..from + rows).map(|row| row as u32).collect();
+            part.slice(&SelectionVector::from_vec(selected), rows);
+            self.sink_part(&part, states, target)?;
+            from += rows;
+        }
+        match from {
+            0 => self.sink_part(chunk, states, target),
+            _ => Ok(()),
+        }
+    }
+
     /// Sinks `chunk` into `states`. Past the memory limit, the rows of groups the state does not
     /// have go to `target` instead.
-    fn sink_chunk(
+    fn sink_part(
         &self,
         chunk: &DataChunk,
         states: &mut [AggregateSinkState],
@@ -6263,12 +6322,15 @@ impl PhysicalAggregate {
             }
         }
         let inputs = self.sink_inputs(&known)?;
+        let before = states[0].bytes;
         self.sink_into(&known, &inputs, states)?;
         let state = &mut states[0];
+        // (those of a user-defined aggregate that says what they take)
+        let states_grew = state.user_defined && state.bytes > before;
         state.bytes += self.bytes_of(&inputs.1, known.len()) + self.folding_bytes(state, &inputs.1, known.len());
         if !state.full {
             self.charge_states(state, true)?;
-        } else if self.keeps_values() {
+        } else if self.keeps_values() || states_grew {
             // the rows of the groups it has take memory still, which the limit gives or not
             self.charge_states(state, false)?;
         }
@@ -6460,13 +6522,13 @@ impl PhysicalAggregate {
             state.bytes = state.bytes.saturating_sub(rows.key_bytes());
             let mut states = std::mem::replace(&mut state.states[i], StateList::new(aggregate.function.kind));
             let charged = Mutex::new(&mut *state);
-            rows.update(&aggregate.function, &mut states, threads, |input, count| {
-                let Some(input) = input else {
+            rows.update(&aggregate.function, &mut states, threads, |input, count, grown| {
+                if input.is_none() && grown == 0 {
                     return Ok(());
-                };
-                let bytes = aggregate.function.kept_bytes(input, None, count);
+                }
+                let bytes = input.map_or(0, |input| aggregate.function.kept_bytes(input, None, count));
                 let mut state = charged.lock();
-                state.bytes += bytes;
+                state.bytes = (state.bytes + bytes).saturating_add_signed(grown);
                 self.charge_states(&mut state, false)
             })?;
             state.states[i] = states;
@@ -7901,6 +7963,10 @@ impl PhysicalAggregate {
                         &aggregate.return_type,
                         input,
                         &mut column,
+                        &|parts, task| {
+                            let threads = super::temporary::current().threads();
+                            super::workers::parts(threads, parts, task).map(|_| ())
+                        },
                     )?;
                     Ok(column)
                 })
@@ -7964,7 +8030,8 @@ impl PhysicalAggregate {
 impl PhysicalOperator for PhysicalAggregate {
     /// `PhysicalHashAggregate`, `PhysicalPerfectHashAggregate` and `PhysicalUngroupedAggregate`
     fn external_input(&self) -> ExternalInput {
-        if self.partitioned {
+        // (rows pushed from the threads of a CTE or of the branches of a UNION come in no order)
+        if self.partitioned || self.merges_in_order() {
             ExternalInput::Unsupported
         } else {
             ExternalInput::Pipelined
@@ -7995,6 +8062,8 @@ impl PhysicalOperator for PhysicalAggregate {
         self.sink_chunk(chunk, &mut states, self.spill.as_ref().map(|s| &s.target))
     }
     fn parallel_sink(&self) -> bool {
+        use crate::function::aggregates::AggregateKind::{AnyValue, First, Last};
+        let in_order = self.merges_in_order();
         self.grouping_sets.len() == 1
             && self.groups.iter().all(parallel_expression)
             && self.aggregates.iter().all(|a| {
@@ -8003,12 +8072,13 @@ impl PhysicalOperator for PhysicalAggregate {
                     // `combine_aggr` keeps its states and combines them at the end, which threads can each keep
                     // a part of: the states it is planned for combine in any order (`CanCombineAggregateState`)
                     && (a.function.kind.is_order_independent()
+                        || a.function.is_order_independent_user()
                         || (self.has_few_groups()
                             && a.children.first().is_some_and(|input| a.function.splits_exactly(&input.return_type)))
                         // `arg_min` and `arg_max` of groups: a thread's best row of a group, the better of them kept,
-                        // as C++'s threads combine `ArgMinMaxState`s. Without groups they see their rows in order, as
-                        // C++'s ungrouped aggregate does an aggregate that depends on it (`SinkOrderDependent`)
-                        || (a.function.kind.keeps_best_row() && !self.groups.is_empty())
+                        // as C++'s threads combine `ArgMinMaxState`s
+                        || (a.function.kind.keeps_best_row() && (in_order || !self.groups.is_empty()))
+                        || (in_order && matches!(a.function.kind, First | Last | AnyValue))
                         || a.function.kind
                             == crate::function::aggregates::AggregateKind::Holistic(
                                 crate::function::holistic::Holistic::CombineAggr,
@@ -8032,15 +8102,25 @@ impl PhysicalOperator for PhysicalAggregate {
         if let Some(spill) = &self.spill {
             spill.threads.store(true, Ordering::Relaxed);
         }
+        if self.merges_in_order() {
+            self.morsels.lock().start_thread();
+        }
         Box::new(states)
     }
     fn sink_local(&self, local: &mut LocalSinkState, _batch: usize, chunk: &DataChunk) -> Result<()> {
         let states: &mut Vec<AggregateSinkState> = local.downcast_mut().expect("aggregate local state");
         self.sink_chunk(chunk, states, self.spill.as_ref().map(|s| &s.target))
     }
-    fn batch_done_local(&self, local: &mut LocalSinkState, _batch: usize) -> Result<()> {
+    fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
         // the groups of the next morsel are not known to go on from those of this one
         let states: &mut Vec<AggregateSinkState> = local.downcast_mut().expect("aggregate local state");
+        if self.merges_in_order() {
+            let morsel = std::mem::replace(&mut states[0], AggregateSinkState::new(Vec::new(), &self.aggregates));
+            return self
+                .morsels
+                .lock()
+                .done(batch, morsel, |state, next| self.merge_groups(state, next));
+        }
         for table in states.iter_mut().filter_map(|state| state.table.as_mut()) {
             table.cut();
         }
@@ -8050,6 +8130,11 @@ impl PhysicalOperator for PhysicalAggregate {
         let mut local = *local
             .downcast::<Vec<AggregateSinkState>>()
             .expect("aggregate local state");
+        if self.merges_in_order() {
+            // each of its morsels is done and went to the others
+            let morsels = self.morsels.lock().end_thread();
+            return self.merge_morsels(morsels);
+        }
         for state in &mut local {
             self.flush_entries(state)?;
         }
@@ -8408,6 +8493,35 @@ fn slots_of_one(ranges: &[PerfectHashGroup], column: &Vector, count: usize, rows
 }
 
 impl PhysicalAggregate {
+    /// Whether threads keep a state per morsel, and the states of the morsels are combined in the order of the input: an
+    /// aggregate without groups whose result can depend on which row came first (`first`, `last`, `any_value`, and
+    /// `arg_min` and `arg_max` where keys are equal), so that it gives what one thread would. C++ gives such an
+    /// aggregate its rows on one thread (`SinkOrderDependent`).
+    fn merges_in_order(&self) -> bool {
+        use crate::function::aggregates::AggregateKind::{AnyValue, First, Last};
+        self.groups.is_empty()
+            && self.grouping_sets.len() == 1
+            && self
+                .aggregates
+                .iter()
+                .any(|a| a.function.kind.keeps_best_row() || matches!(a.function.kind, First | Last | AnyValue))
+            // states of a value per row would be as many as before, and may have to go to files
+            && !self.keeps_values()
+    }
+
+    /// Combines the states of morsels, which come in the order of the input, into the aggregate's.
+    fn merge_morsels(&self, morsels: Vec<AggregateSinkState>) -> Result<()> {
+        if morsels.is_empty() {
+            return Ok(());
+        }
+        self.merged_locals.store(true, Ordering::Relaxed);
+        let mut states = self.state.lock();
+        for morsel in morsels {
+            self.merge_groups(&mut states[0], morsel)?;
+        }
+        Ok(())
+    }
+
     /// Whether there are surely few groups: none are asked for, or the bounds of their values allow no more than some
     /// thousands (`perfect_ht_threshold` by default). Only then do threads each keep states with the values of their
     /// rows: with many groups of few rows, most groups would have a state in every thread, which takes more memory and
@@ -9508,7 +9622,11 @@ impl PhysicalAggregate {
                     pieces_bytes[partition] += piece.value_bytes()
                         + piece.id_bytes()
                         + states.iter().filter_map(StateList::listed_bytes).sum::<usize>()
-                        + piece.hashes.len() * self.unlisted_bytes_per_group(&states);
+                        + piece.hashes.len() * self.unlisted_bytes_per_group(&states)
+                        + states
+                            .iter()
+                            .map(crate::function::aggregates::AggregateFunction::user_bytes)
+                            .sum::<usize>();
                     piece.states = states.into_iter().map(PieceStates::Own).collect();
                     pieces[partition].push(piece);
                 }
@@ -10179,6 +10297,16 @@ impl PhysicalAggregate {
     ) -> Result<()> {
         // the totals of rows by group that a Parquet scan worked out for a row group, a row of the chunk each
         let totals = crate::function::aggregates::GroupTotals::of(chunk);
+        // what the states grew by that say what they take: those of all grouping sets are counted with the first
+        let mut grown = 0;
+        let user_defined = states.first().is_some_and(|state| state.user_defined);
+        let groups_of = |states: &[AggregateSinkState]| -> usize {
+            states
+                .iter()
+                .map(|state| state.states.first().map_or(0, StateList::len))
+                .sum()
+        };
+        let groups_before = if user_defined { groups_of(states) } else { 0 };
         for (set, state) in self.grouping_sets.iter().zip(states.iter_mut()) {
             if totals.is_none() && self.sink_entries(set, vectors, inputs, chunk.len(), state)? {
                 continue;
@@ -10294,9 +10422,12 @@ impl PhysicalAggregate {
                         continue;
                     }
                     let rows = all_rows.get_or_insert_with(|| found.ids().iter().copied().enumerate().collect());
-                    aggregate
-                        .function
-                        .update_list(input.input.as_ref(), chunk.len(), rows, &mut state.states[i])?;
+                    grown += aggregate.function.update_list_counted(
+                        input.input.as_ref(),
+                        chunk.len(),
+                        rows,
+                        &mut state.states[i],
+                    )?;
                     continue;
                 }
                 let ids = found.ids();
@@ -10312,9 +10443,24 @@ impl PhysicalAggregate {
                     state.ordered[i].append(&rows, |row| &keys[row], input.input.as_ref());
                     continue;
                 }
-                aggregate
-                    .function
-                    .update_list(input.input.as_ref(), chunk.len(), &rows, &mut state.states[i])?;
+                grown += aggregate.function.update_list_counted(
+                    input.input.as_ref(),
+                    chunk.len(),
+                    &rows,
+                    &mut state.states[i],
+                )?;
+            }
+        }
+        if user_defined {
+            let groups = groups_of(states);
+            let state = &mut states[0];
+            state.bytes = state.bytes.saturating_add_signed(grown);
+            // from the first rows, and later ones many of which are the first of their group: with few, what they add to
+            // the states there were would count as the new ones'
+            let new = groups.saturating_sub(groups_before);
+            if state.user_state_bytes.is_none() || new * 8 >= chunk.len() {
+                let each = usize::try_from(grown).unwrap_or(0) / new.max(1);
+                state.user_state_bytes = Some(state.user_state_bytes.unwrap_or(0).max(each));
             }
         }
         Ok(())
@@ -11005,12 +11151,18 @@ pub struct PhysicalInsert {
     pub first_new_row: Mutex<Option<usize>>,
     pub returning: bool,
     pub on_conflict: Option<OnConflict>,
+    /// Where the query reads the table in a part that runs while its rows come, they wait here for its end, so that it
+    /// doesn't find them in the table: in memory as far as `memory_limit` lets them, and then in a temporary file.
+    pub aside: Option<GatheredSide>,
     /// With `on_conflict`, the rows wait here for the statement's end.
     pub pending: Mutex<ColumnDataCollection>,
     /// With `returning`, the rows to return.
     pub output: Mutex<ColumnDataCollection>,
     /// The morsels of a parallel input, until they are appended in their order.
     pub batches: InsertBatches,
+    /// Whether threads sink the rows (`PhysicalBatchInsert`): their query doesn't read or write this table, which would
+    /// change under it, or it is a scan of files.
+    pub on_threads: bool,
 }
 
 /// `PhysicalBatchInsert`: of a parallel input, the morsels that threads sank and that wait for the ones before them
@@ -11027,9 +11179,28 @@ pub struct InsertBatches {
     /// (`append_alone`). Set before the threads start, as `memory_limit` can change while they run, and what the rows
     /// take is known better once there are some.
     readers: AtomicUsize,
+    /// The threads of the pipeline that runs which haven't combined their states yet.
+    active: AtomicUsize,
 }
 
 impl InsertBatches {
+    /// A thread starts to read, before it takes its first morsel.
+    fn local_state(&self) -> LocalSinkState {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        Box::new(MorselRows::default())
+    }
+
+    /// A thread has read all, and others may still have row groups of `table` to encode. After the last of them, every
+    /// morsel of the pipeline is appended; those of the next one (the rows of a RIGHT or FULL join that nothing
+    /// matched) count from 0 again.
+    fn combine(&self, table: &TableCatalogEntry) -> Result<()> {
+        table.wait_for_room(0)?;
+        if self.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.start_over()?;
+        }
+        Ok(())
+    }
+
     /// The morsels of the next pipeline count from 0. All of the one before are appended.
     fn start_over(&self) -> Result<()> {
         self.check_all_appended()?;
@@ -11218,8 +11389,8 @@ type Waiting = (usize, std::collections::BTreeMap<usize, Vec<DataChunk>>);
 const WAITING_BATCHES: usize = 8;
 
 /// Whether `op` streams the rows of a CSV or Parquet scan: of morsels numbered from 0 in the files' order, which
-/// `PhysicalBatchInsert` appends in that order. (Not a table scan, which may be of the table inserted into.)
-fn reads_file(mut op: &dyn PhysicalOperator) -> bool {
+/// `PhysicalBatchInsert` appends in that order.
+pub(super) fn reads_file(mut op: &dyn PhysicalOperator) -> bool {
     while !op.is_source() {
         match op.children().first() {
             Some(child) if !op.is_sink() => op = child.as_ref(),
@@ -11291,21 +11462,29 @@ impl PhysicalInsert {
             self.pending.lock().append(&row);
             return Ok(());
         }
-        constraints::verify_not_null(&self.table, &row)?;
+        if let Some(aside) = &self.aside {
+            return aside.append_serial(&row);
+        }
+        self.append_row(&row, write_ahead)
+    }
+
+    /// `row`, a chunk of the table's columns, checked and appended to the table.
+    fn append_row(&self, row: &DataChunk, write_ahead: bool) -> Result<()> {
+        constraints::verify_not_null(&self.table, row)?;
         let mut storage = self.table.append_storage()?;
         let first_new_row = *self.first_new_row.lock().get_or_insert(storage.len());
-        constraints::verify_append(&self.table, &storage, &row, first_new_row)?;
+        constraints::verify_append(&self.table, &storage, row, first_new_row)?;
         // the chunk is the insert's own, written to by nobody after: kept as it is where it is mostly full
-        storage.append_dense(&row);
+        storage.append_dense(row);
         drop(storage);
         // `LocalStorage::Append`: full row groups go to blocks, and out of memory
         if write_ahead {
             self.table.write_ahead_when_full(written_at_once(&self.table))?;
         }
         check_buffered_rows(&self.table.types(), self.table.rows_in_memory())?;
-        *self.inserted.lock() += chunk.len() as u64;
+        *self.inserted.lock() += row.len() as u64;
         if self.returning {
-            self.output.lock().append(&row);
+            self.output.lock().append(row);
         }
         Ok(())
     }
@@ -11328,7 +11507,7 @@ impl PhysicalOperator for PhysicalInsert {
         self.append(chunk, true)
     }
     fn parallel_sink(&self) -> bool {
-        reads_file(self.children[0].as_ref())
+        self.on_threads
     }
     fn sink_threads(&self, threads: usize) -> usize {
         if self.table.written_to_file() {
@@ -11337,7 +11516,7 @@ impl PhysicalOperator for PhysicalInsert {
         threads
     }
     fn local_sink_state(&self) -> LocalSinkState {
-        Box::new(MorselRows::default())
+        self.batches.local_state()
     }
     fn sink_local(&self, local: &mut LocalSinkState, _batch: usize, chunk: &DataChunk) -> Result<()> {
         let local: &mut MorselRows = local.downcast_mut().expect("insert local state");
@@ -11352,8 +11531,7 @@ impl PhysicalOperator for PhysicalInsert {
             .save(&self.table, batch, local.take(), &|chunk| self.append(chunk, false))
     }
     fn combine_local(&self, _local: LocalSinkState) -> Result<()> {
-        // it has read all, and others may still have row groups to encode
-        self.table.wait_for_room(0)
+        self.batches.combine(&self.table)
     }
     fn finalize(&self) -> Result<()> {
         self.batches
@@ -11362,6 +11540,12 @@ impl PhysicalOperator for PhysicalInsert {
         write_claimed(&self.table, temporary::current().threads())?;
         self.table.end_claims();
         self.batches.count_no_more();
+        if let Some(aside) = &self.aside {
+            // the query has read all it reads
+            for row in aside.finish()?.chunks() {
+                self.append_row(&*row?, true)?;
+            }
+        }
         if let Some(action) = &self.on_conflict {
             let (count, rows) = upsert(&self.table, action, &self.pending.lock(), self.returning)?;
             *self.inserted.lock() = count;
@@ -11606,8 +11790,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
     }
     fn local_sink_state(&self) -> LocalSinkState {
         if self.in_file() {
-            self.ordered.lock().active += 1;
-            return Box::new(MorselRows::default());
+            return self.batches.local_state();
         }
         let mut ordered = self.ordered.lock();
         if ordered.active == 0 {
@@ -11664,16 +11847,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
     }
     fn combine_local(&self, mut local: LocalSinkState) -> Result<()> {
         if local.is::<MorselRows>() {
-            // it has read all, and others may still have row groups to encode
-            self.unlisted().wait_for_room(0)?;
-            let mut ordered = self.ordered.lock();
-            ordered.active -= 1;
-            if ordered.active == 0 {
-                // every morsel of the pipeline is appended; those of the next one (the rows of a RIGHT or FULL join
-                // that nothing matched) count from 0 again
-                self.batches.start_over()?;
-            }
-            return Ok(());
+            return self.batches.combine(self.unlisted());
         }
         self.batch_done_local(&mut local, 0)?;
         let mut ordered = self.ordered.lock();

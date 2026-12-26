@@ -12,6 +12,7 @@
 
 pub use super::aggregates::{AggregateFunction, AggregateFunctionSet};
 use super::aggregates::{AggregateKind, AggregateState};
+use crate::catalog::MacroCatalogEntry;
 use crate::planner::expression::BoundExpr;
 use parking_lot::{Mutex, RwLock};
 use pintaildb_common::types::LogicalType;
@@ -118,6 +119,19 @@ pub trait AggregateUdf: Send + Sync {
     fn combine(&self, sources: &mut [&mut UdfState], targets: &mut [&mut UdfState]) -> Result<()>;
     /// `finalize`: the result of `states[i]` into row `i` of `result`, a flat vector with room for every state.
     fn finalize(&self, states: &mut [&mut UdfState], result: &mut Vector) -> Result<()>;
+    /// Whether the result is the very same in whatever order the rows come and however they are split between states that
+    /// are then combined, in any order: then several threads take the rows, each into states of its own.
+    /// Nothing checks it: an aggregate that says so wrongly, such as one that adds up DOUBLEs, gives other results from one
+    /// run to the next. DISTINCT or ORDER BY in the call still takes the rows on one thread.
+    fn order_independent(&self) -> bool {
+        false
+    }
+    /// The bytes `state` takes on the heap, which count towards `memory_limit`. Asked after each chunk of rows for the
+    /// states that got some, and when two are combined, so it should not have to walk through the state. Window functions
+    /// don't count it.
+    fn state_bytes(&self, _state: &UdfState) -> usize {
+        0
+    }
 }
 
 /// [`AggregateFunction::user`]: the callbacks of a user-defined aggregate.
@@ -135,7 +149,20 @@ impl fmt::Debug for UserAggregate {
 #[derive(Clone)]
 pub struct UserAggregateState {
     function: UserAggregate,
-    state: Arc<Mutex<UdfState>>,
+    state: Arc<Mutex<CountedUdfState>>,
+}
+
+/// A state, and what it took when it was last counted ([`AggregateUdf::state_bytes`]).
+struct CountedUdfState {
+    state: UdfState,
+    bytes: usize,
+}
+
+impl UserAggregateState {
+    /// What the state took on the heap when it was last counted.
+    pub(crate) fn bytes(&self) -> usize {
+        self.state.lock().bytes
+    }
 }
 
 impl fmt::Debug for UserAggregateState {
@@ -148,7 +175,10 @@ impl UserAggregate {
     fn new_state(&self) -> Result<UserAggregateState> {
         Ok(UserAggregateState {
             function: self.clone(),
-            state: Arc::new(Mutex::new(self.0.new_state()?)),
+            state: Arc::new(Mutex::new(CountedUdfState {
+                state: self.0.new_state()?,
+                bytes: 0,
+            })),
         })
     }
 
@@ -164,7 +194,7 @@ impl UserAggregate {
 
     /// `CAPIAggregateUpdate`: the rows `rows` (row of `input`, group) into the states of their groups. The
     /// arguments of a function that takes several are the fields of a STRUCT `input`
-    /// ([`AggregateFunction::arguments`]).
+    /// ([`AggregateFunction::arguments`]). By how many bytes the states grew ([`AggregateUdf::state_bytes`]).
     pub(crate) fn update(
         &self,
         function: &AggregateFunction,
@@ -172,9 +202,9 @@ impl UserAggregate {
         count: usize,
         rows: &[(usize, usize)],
         states: &mut [AggregateState],
-    ) -> Result<()> {
+    ) -> Result<isize> {
         if rows.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let selected = rows.len();
         let columns = match input {
@@ -212,8 +242,15 @@ impl UserAggregate {
             .map(|&group| self.state_of(&mut states[group]))
             .collect::<Result<Vec<_>>>()?;
         let mut guards: Vec<_> = handles.iter().map(|h| h.state.lock()).collect();
-        let mut targets: Vec<&mut UdfState> = guards.iter_mut().map(|g| &mut **g).collect();
-        self.0.update(&chunk, &mut targets, &positions)
+        let mut targets: Vec<&mut UdfState> = guards.iter_mut().map(|g| &mut g.state).collect();
+        self.0.update(&chunk, &mut targets, &positions)?;
+        let mut grown = 0;
+        for counted in &mut guards {
+            let bytes = self.0.state_bytes(&counted.state);
+            grown += bytes as isize - counted.bytes as isize;
+            counted.bytes = bytes;
+        }
+        Ok(grown)
     }
 
     /// `CAPIAggregateFinalize`: the results of `states`, from row 0 of `result` on.
@@ -226,7 +263,7 @@ impl UserAggregate {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut guards: Vec<_> = handles.iter().map(|h| h.state.lock()).collect();
-        let mut targets: Vec<&mut UdfState> = guards.iter_mut().map(|g| &mut **g).collect();
+        let mut targets: Vec<&mut UdfState> = guards.iter_mut().map(|g| &mut g.state).collect();
         self.0.finalize(&mut targets, result)
     }
 
@@ -251,7 +288,9 @@ pub(crate) fn combine_user_states(left: AggregateState, right: AggregateState) -
                 target
                     .function
                     .0
-                    .combine(&mut [&mut *source_guard], &mut [&mut *target_guard])?;
+                    .combine(&mut [&mut source_guard.state], &mut [&mut target_guard.state])?;
+                target_guard.bytes = target.function.0.state_bytes(&target_guard.state);
+                source_guard.bytes = target.function.0.state_bytes(&source_guard.state);
             }
             Ok(AggregateState::User(Some(target)))
         }
@@ -624,6 +663,7 @@ pub struct UserFunctions {
     casts: RwLock<Vec<UserCast>>,
     copy: RwLock<HashMap<String, Arc<UserCopyFunction>>>,
     pragma: RwLock<HashMap<String, Arc<UserPragma>>>,
+    macros: RwLock<HashMap<String, Arc<MacroCatalogEntry>>>,
     /// by lower-case name: the name as registered, and the type (with that name as its alias)
     types: RwLock<HashMap<String, (String, LogicalType)>>,
 }
@@ -637,6 +677,7 @@ impl fmt::Debug for UserFunctions {
             .field("casts", &*self.casts.read())
             .field("copy", &self.copy.read().keys().collect::<Vec<_>>())
             .field("pragma", &self.pragma.read().keys().collect::<Vec<_>>())
+            .field("macros", &self.macros.read().keys().collect::<Vec<_>>())
             .field("types", &self.types.read().keys().collect::<Vec<_>>())
             .finish()
     }
@@ -745,6 +786,28 @@ impl UserFunctions {
         };
         table.insert(key, Arc::new(merged));
         Ok(())
+    }
+
+    /// Adds the scalar macro `name`, for functions that SQL can say: `definition` is what follows the name in `CREATE
+    /// MACRO`, such as `(a, b := 1) AS a + b`. Its body calls the functions of the system, whatever macros a user has of
+    /// their names. A macro or function of the user's that has the name `name` itself is found before it.
+    pub fn register_macro(&self, name: &str, definition: &str) -> Result<()> {
+        let key = name.to_ascii_lowercase();
+        let entry = crate::catalog::defaults::parse_macro(&key, &format!("CREATE MACRO \"{key}\"{definition}"))
+            .filter(|entry| !entry.table_macro)
+            .ok_or_else(|| Error::new(ErrorKind::Internal, format!("not a scalar macro: {name}{definition}")))?;
+        let mut macros = self.macros.write();
+        if macros.contains_key(&key) {
+            return Err(exists("Macro Function", name));
+        }
+        macros.insert(key, entry);
+        Ok(())
+    }
+
+    /// The macro `name` of [`Self::register_macro`], unless a function was registered with that name.
+    pub fn scalar_macro(&self, name: &str) -> Option<Arc<MacroCatalogEntry>> {
+        let entry = self.macros.read().get(&name.to_ascii_lowercase()).cloned()?;
+        (self.scalar(name).is_none() && self.aggregate(name).is_none()).then_some(entry)
     }
 
     pub fn scalar(&self, name: &str) -> Option<Arc<ScalarUdfSet>> {

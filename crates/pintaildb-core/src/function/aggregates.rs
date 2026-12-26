@@ -295,6 +295,24 @@ fn holistic_functions() -> Vec<AggregateFunctionSet> {
     let unary_double = |h| vec![(vec![d.clone()], d.clone(), kind(h))];
     let binary_double = |h| vec![(vec![d.clone(), d.clone()], d.clone(), kind(h))];
     let same = |h| vec![(vec![any()], any(), kind(h))];
+    // `BitAndFun::GetFunctions` and its kin: the integers (`LogicalType::Integral`) and BIT
+    let bits = |h| {
+        [
+            L::TINYINT,
+            L::SMALLINT,
+            L::INTEGER,
+            L::BIGINT,
+            L::HUGEINT,
+            L::UTINYINT,
+            L::USMALLINT,
+            L::UINTEGER,
+            L::UBIGINT,
+            L::UHUGEINT,
+            L::new(LogicalTypeId::Bit),
+        ]
+        .map(|ty| (vec![ty.clone()], ty, kind(h)))
+        .to_vec()
+    };
     let quantile = |h| vec![(vec![any()], any(), kind(h)), (vec![any(), any()], any(), kind(h))];
     let groups = vec![
         of(
@@ -306,9 +324,9 @@ fn holistic_functions() -> Vec<AggregateFunctionSet> {
         ),
         of(&["bool_and"], vec![(vec![b.clone()], b.clone(), kind(BoolAnd))]),
         of(&["bool_or"], vec![(vec![b.clone()], b.clone(), kind(BoolOr))]),
-        of(&["bit_and"], same(BitAnd)),
-        of(&["bit_or"], same(BitOr)),
-        of(&["bit_xor"], same(BitXor)),
+        of(&["bit_and"], bits(BitAnd)),
+        of(&["bit_or"], bits(BitOr)),
+        of(&["bit_xor"], bits(BitXor)),
         of(&["product"], unary_double(Product)),
         of(&["mode"], same(Mode)),
         of(&["median"], same(Median)),
@@ -552,11 +570,10 @@ pub enum StateList {
     /// those of floating point numbers, booleans, intervals and texts, as the values themselves, as a key would not
     /// say which of those that compare equal it is of
     Values(ValueList, ExtremeOf),
-    /// the rows of an `arg_min` or `arg_max` whose arguments are both of such types, as the order keys of their
-    /// values ([`BestRow`]): C++'s `ArgMinMaxState<A, B>`, rather than an [`AggregateState::Best`] behind a pointer
-    /// with a sort key of bytes
-    /// (and of a VARCHAR, BLOB or STRUCT first argument, kept as bytes, or a BLOB second argument, the sort key of an
-    /// ORDER BY of several)
+    /// the rows of an `arg_min` or `arg_max` whose second argument is of a type of `Extremes`, as its order key, and
+    /// whose first is of a fixed width, as its bits ([`BestRow`]): C++'s `ArgMinMaxState<A, B>`, rather than an
+    /// [`AggregateState::Best`] behind a pointer with a sort key of bytes (and of a VARCHAR, BLOB or STRUCT first
+    /// argument, kept as bytes, or a BLOB second argument, the sort key of an ORDER BY of several)
     Bests(BestList, BestOf),
     States(Vec<AggregateState>),
 }
@@ -614,9 +631,9 @@ impl<A: BestArg, K: BestKey> BestRow<A, K> {
     }
 }
 
-/// How a [`BestRow`] keeps its first argument: as the order key of a value of a type [`ordered_as_stored`]
-/// (`u128`), or as bytes (`Box<[u8]>`): those of a VARCHAR or BLOB, or a STRUCT of fixed-width values and strings
-/// packed ([`pack_row`]).
+/// How a [`BestRow`] keeps its first argument: as the bits of a value of a type that [`fits_in_bits`] (`u128`), or as
+/// bytes (`Box<[u8]>`): those of a VARCHAR or BLOB, or a STRUCT of fixed-width values and strings packed
+/// ([`pack_row`]).
 pub trait BestArg: Clone + Default + std::fmt::Debug + PartialEq {
     /// Whether a copy costs enough that a chunk takes only each group's last winner.
     const COSTLY: bool;
@@ -1238,28 +1255,75 @@ fn keys_vector(ty: &LogicalType, keys: &[Option<u128>]) -> Vector {
 
 /// The [`ExtremeKey`]s of the first `count` rows of `input`, a vector of a type [`ordered_as_stored`]; `None` NULL.
 fn vector_keys(input: &Vector, count: usize) -> Vec<Option<u128>> {
+    by_extreme_type!(input.physical_type(), T => each_as(input, count, T::key), unreachable!("a type with extreme keys"))
+}
+
+/// `number` of each of the first `count` rows of `input`, a vector of `T`s; `None` NULL.
+fn each_as<T: NativeType>(input: &Vector, count: usize, number: impl Fn(T) -> u128) -> Vec<Option<u128>> {
     let u = input.to_unified(count);
-    by_extreme_type!(input.physical_type(), T => {
-        let data = u.data::<T>();
-        (0..count)
-            .map(|row| {
-                let index = u.sel.get(row);
-                u.validity.is_valid(index).then(|| data[index].key())
-            })
-            .collect()
-    }, unreachable!("a type with extreme keys"))
+    let data = u.data::<T>();
+    (0..count)
+        .map(|row| {
+            let index = u.sel.get(row);
+            u.validity.is_valid(index).then(|| number(data[index]))
+        })
+        .collect()
+}
+
+/// Whether the values of `ty` fit in the bits of a number ([`vector_bits`]): those of a fixed width.
+fn fits_in_bits(ty: &LogicalType) -> bool {
+    use PhysicalType::*;
+    let physical = ty.physical_type();
+    matches!(physical, Bool | Float | Double | Interval)
+        || by_extreme_type!(physical, T => {
+        let _ = std::mem::size_of::<T>();
+        true
+    }, false)
+}
+
+/// The bits of the first `count` rows of `input`, a vector of a type that [`fits_in_bits`]; `None` NULL. They say which
+/// value it is, not how it orders.
+fn vector_bits(input: &Vector, count: usize) -> Vec<Option<u128>> {
+    match input.physical_type() {
+        PhysicalType::Bool => each_as(input, count, |value: bool| u128::from(value)),
+        PhysicalType::Float => each_as(input, count, |value: f32| u128::from(value.to_bits())),
+        PhysicalType::Double => each_as(input, count, |value: f64| u128::from(value.to_bits())),
+        PhysicalType::Interval => each_as(input, count, |value: Interval| {
+            u128::from(value.months as u32)
+                | u128::from(value.days as u32) << 32
+                | u128::from(value.micros as u64) << 64
+        }),
+        _ => vector_keys(input, count),
+    }
+}
+
+/// Writes the values whose [`vector_bits`] `args` are into rows `0..` of `column`.
+fn write_bits(column: &mut Vector, args: &[Option<&u128>]) {
+    match column.physical_type() {
+        PhysicalType::Bool => write_as(column, args, |bits| bits != 0),
+        PhysicalType::Float => write_as(column, args, |bits| f32::from_bits(bits as u32)),
+        PhysicalType::Double => write_as(column, args, |bits| f64::from_bits(bits as u64)),
+        PhysicalType::Interval => write_as(column, args, |bits| Interval {
+            months: bits as u32 as i32,
+            days: (bits >> 32) as u32 as i32,
+            micros: (bits >> 64) as u64 as i64,
+        }),
+        _ => write_keys(column, args),
+    }
 }
 
 /// Writes `args` (order keys of values of the column's type, [`ExtremeKey`]) into rows `0..` of `column`.
 fn write_keys(column: &mut Vector, args: &[Option<&u128>]) {
-    by_extreme_type!(column.physical_type(), T => {
-        let data = column.data_mut::<T>();
-        for (slot, arg) in data.iter_mut().zip(args) {
-            if let Some(arg) = arg {
-                *slot = T::of_key(**arg);
-            }
+    by_extreme_type!(column.physical_type(), T => write_as(column, args, T::of_key), unreachable!("a type with extreme keys"));
+}
+
+/// Writes `value` of each of `args` into rows `0..` of `column`, a vector of `T`s, NULL where `None`.
+fn write_as<T: NativeType>(column: &mut Vector, args: &[Option<&u128>], value: impl Fn(u128) -> T) {
+    for (slot, arg) in column.data_mut::<T>().iter_mut().zip(args) {
+        if let Some(arg) = arg {
+            *slot = value(**arg);
         }
-    }, unreachable!("a type with extreme keys"));
+    }
     let validity = column.validity_mut();
     for (row, arg) in args.iter().enumerate() {
         if arg.is_none() {
@@ -1286,7 +1350,7 @@ impl BestArg for u128 {
     const COSTLY: bool = false;
     type Chunk = Vec<Option<u128>>;
     fn chunk(input: &Vector, count: usize) -> Self::Chunk {
-        vector_keys(input, count)
+        vector_bits(input, count)
     }
     fn valid(chunk: &Self::Chunk, row: usize) -> bool {
         chunk[row].is_some()
@@ -1295,7 +1359,7 @@ impl BestArg for u128 {
         chunk[row].unwrap_or_default()
     }
     fn write(column: &mut Vector, args: &[Option<&Self>]) {
-        write_keys(column, args);
+        write_bits(column, args);
     }
 }
 
@@ -1602,7 +1666,7 @@ impl BestOf {
             && arg.physical_type() == PhysicalType::Varchar
             || arg.id() == LogicalTypeId::Struct && arg.struct_children().iter().all(|(_, field)| packs(field));
         let list = match (
-            ordered_as_stored(arg),
+            fits_in_bits(arg),
             bytes,
             ordered_as_stored(by),
             by.id() == LogicalTypeId::Blob,
@@ -3987,6 +4051,8 @@ pub fn combine_states(kind: AggregateKind, left: AggregateState, right: Aggregat
         (S::Value(None), other) | (other, S::Value(None)) => other,
         (S::Value(Some(a)), S::Value(Some(b))) => match kind {
             AggregateKind::Last => S::Value(Some(b)),
+            // any_value skips NULLs, which a state has only until there is another value
+            AggregateKind::AnyValue if a.is_null() => S::Value(Some(b)),
             AggregateKind::SumBignum => {
                 return Err(crate::unported("combining states of the sum of BIGNUMs"));
             }
@@ -4099,7 +4165,8 @@ pub fn resolve_state(ty: &LogicalType) -> Result<(Arc<AggregateFunction>, Logica
             None => BoundExpr::constant(Value::null(argument.clone())),
         })
         .collect();
-    let bound = super::binder::bind_aggregate_function(set, placeholders, None, false)?;
+    let bound =
+        super::binder::as_bound_before(|| super::binder::bind_aggregate_function(set, placeholders, None, false))?;
     let mut result = bound.return_type;
     // the state of a list is its result; with ORDER BY it is the list of its rows
     if bound.function.kind == AggregateKind::List {
@@ -4294,7 +4361,8 @@ fn finalize_sorted(value: &Value, ty: &LogicalType) -> Result<Value> {
             None => BoundExpr::constant(Value::null(argument.clone())),
         })
         .collect();
-    let bound = super::binder::bind_aggregate_function(set, placeholders, None, false)?;
+    let bound =
+        super::binder::as_bound_before(|| super::binder::bind_aggregate_function(set, placeholders, None, false))?;
     // an empty buffer (NULL) is the aggregate of no rows: count's is 0
     let empty = Vec::new();
     let items = match value.data() {
@@ -5698,7 +5766,41 @@ impl GroupedRows for [(usize, usize)] {
         <[(usize, usize)]>::len(self)
     }
     fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.iter().copied()
+        Pairs(self.iter())
+    }
+}
+
+/// The pairs of a slice. An iterator of its own, as [`Groups`] is: the compiler left the `next` of `copied()` a function that
+/// was called for every row, and a GROUP BY took 8% longer where that function lay across two cache lines.
+struct Pairs<'a>(std::slice::Iter<'a, (usize, usize)>);
+
+impl Iterator for Pairs<'_> {
+    type Item = (usize, usize);
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        let pair = self.0.next()?;
+        Some(*pair)
+    }
+}
+
+/// The rows from 0 on with the group of each.
+struct Groups<'a> {
+    row: usize,
+    groups: &'a [usize],
+}
+
+impl Iterator for Groups<'_> {
+    type Item = (usize, usize);
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.row >= self.groups.len() {
+            return None;
+        }
+        let pair = (self.row, self.groups[self.row]);
+        self.row += 1;
+        Some(pair)
     }
 }
 
@@ -5710,7 +5812,7 @@ impl GroupedRows for EachRow<'_> {
         self.0.len()
     }
     fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.0.iter().copied().enumerate()
+        Groups { row: 0, groups: self.0 }
     }
 }
 
@@ -6417,6 +6519,23 @@ impl AggregateFunction {
         self.kind == AggregateKind::Holistic(super::holistic::Holistic::ApproxTopK) && self.export.is_none()
     }
 
+    /// What the states in `states` of a user-defined aggregate took on the heap when they were last counted; 0 for those
+    /// of others.
+    pub fn user_bytes(states: &StateList) -> usize {
+        let StateList::States(states) = states else {
+            return 0;
+        };
+        // (the states of a list are all of one aggregate)
+        if !matches!(states.first(), Some(AggregateState::User(_))) {
+            return 0;
+        }
+        let bytes = states.iter().map(|state| match state {
+            AggregateState::User(Some(state)) => state.bytes(),
+            _ => 0,
+        });
+        bytes.sum()
+    }
+
     /// About what the values in `states` take.
     pub fn condensed_bytes(states: &StateList) -> usize {
         let StateList::States(states) = states else {
@@ -6616,6 +6735,7 @@ impl AggregateFunction {
         return_type: &LogicalType,
         input: Option<&LogicalType>,
         column: &mut Vector,
+        run: super::ranks::Run,
     ) -> Result<()> {
         if self.export.is_none()
             && let StateList::States(states) = &mut *states
@@ -6646,10 +6766,10 @@ impl AggregateFunction {
                         column.set_null(row, true);
                         continue;
                     };
-                    match kept.double(kind, return_type)? {
+                    match kept.double(kind, return_type, run)? {
                         Some(Some(result)) => column.data_mut::<f64>()[row] = result,
                         Some(None) => column.set_null(row, true),
-                        None => column.set_value(row, &kept.finish(kind, return_type)?)?,
+                        None => column.set_value(row, &kept.finish(kind, return_type, run)?)?,
                     }
                 }
                 return Ok(());
@@ -7063,6 +7183,28 @@ impl AggregateFunction {
             return Ok(());
         }
         self.update(input, count, rows, states.states_mut())
+    }
+
+    /// [`Self::update_list`], and by how many bytes the states grew that say what they take: those of a user-defined
+    /// aggregate ([`super::udf::AggregateUdf::state_bytes`]).
+    pub fn update_list_counted(
+        &self,
+        input: Option<&Vector>,
+        count: usize,
+        rows: &[(usize, usize)],
+        states: &mut StateList,
+    ) -> Result<isize> {
+        match &self.user {
+            Some(user) if self.kind == AggregateKind::User => {
+                user.update(self, input, count, rows, states.states_mut())
+            }
+            _ => self.update_list(input, count, rows, states).map(|()| 0),
+        }
+    }
+
+    /// Whether it is a user-defined aggregate that gives the same however its rows are split between threads.
+    pub fn is_order_independent_user(&self) -> bool {
+        self.user.as_ref().is_some_and(|user| user.0.order_independent())
     }
 
     /// [`Self::update_list`] of every row of a chunk in turn, `groups[row]` the group of each, where the list keeps
@@ -8000,7 +8142,7 @@ impl AggregateFunction {
         use AggregateKind::*;
         if self.kind == User && input.is_none() {
             let user = self.user.as_ref().expect("a user-defined aggregate has its callbacks");
-            return user.update(self, None, count, rows, states);
+            return user.update(self, None, count, rows, states).map(|_| ());
         }
         let Some(input) = input else {
             // count_star counts rows, whatever they hold: for few groups, counted apart and then added to the states
@@ -8032,7 +8174,7 @@ impl AggregateFunction {
         match self.kind {
             User => {
                 let user = self.user.as_ref().expect("a user-defined aggregate has its callbacks");
-                return user.update(self, Some(input), count, rows, states);
+                return user.update(self, Some(input), count, rows, states).map(|_| ());
             }
             Holistic(holistic) if is_deviation(holistic) && input.physical_type() == PhysicalType::Double => {
                 let u = input.to_unified(count);
@@ -8379,13 +8521,14 @@ impl AggregateFunction {
                 }
             }
             First | Last | AnyValue => {
-                for &(row, group) in rows {
+                for (at, &(row, group)) in rows.iter().enumerate() {
                     let AggregateState::Value(current) = &mut states[group] else {
                         unreachable!("a value state");
                     };
                     let take = match self.kind {
                         First => current.is_none(),
-                        Last => true,
+                        // of rows of a group that follow each other, such as all rows without GROUP BY, only the last
+                        Last => rows.get(at + 1).is_none_or(|&(_, next)| next != group),
                         // any_value skips NULLs
                         _ => current.as_ref().is_none_or(|value| value.is_null()),
                     };
@@ -8706,7 +8849,9 @@ impl AggregateFunction {
                 super::holistic::bits_value(*bits as u128, return_type)?
             }
             (Holistic(kind), AggregateState::Deviation(dev)) => dev.result(kind).map_or_else(null, Value::double),
-            (Holistic(kind), AggregateState::Quantile(kept)) => kept.clone().finish(kind, return_type)?,
+            (Holistic(kind), AggregateState::Quantile(kept)) => {
+                kept.clone().finish(kind, return_type, &super::ranks::alone)?
+            }
             (Holistic(_), AggregateState::Joined(joined)) => {
                 Value::varchar(String::from_utf8_lossy(joined.text()).into_owned())
             }
@@ -9336,6 +9481,11 @@ mod tests {
             (row.clone(), LogicalType::BIGINT),
             (LogicalType::BIGINT, LogicalType::BLOB),
             (LogicalType::VARCHAR, LogicalType::BLOB),
+            // values that a key is not made of, kept as their bits
+            (LogicalType::DOUBLE, LogicalType::BLOB),
+            (LogicalType::DOUBLE, LogicalType::INTEGER),
+            (LogicalType::BOOLEAN, LogicalType::BLOB),
+            (LogicalType::INTERVAL, LogicalType::BIGINT),
             (row, LogicalType::BLOB),
         ];
         let kinds = [
