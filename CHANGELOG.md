@@ -57,7 +57,8 @@
 - `nextval` and `setval` of a sequence stored in a database that is open read-only are an error, as in DuckDB; `nextval` gave
   a number that was not saved, so the next session got it again. This holds in queries, views, macros and prepared
   statements, and for databases attached with `READ_ONLY`. To advance the sequence, open the database without read-only;
-  `currval` and temporary sequences work as before.
+  `currval` and temporary sequences work as before
+  ([#196](https://github.com/pintaildb/pintaildb/pull/196)).
 
 ### New features
 
@@ -99,7 +100,8 @@
 ### Fixes
 
 - `CREATE VIEW`, `ALTER TABLE … SET DEFAULT` and `PREPARE` can name a sequence of another attached database: only running them
-  writes it. The error of a write to a database attached read-only names it as it is attached, not after its file.
+  writes it. The error of a write to a database attached read-only names it as it is attached, not after its file
+  ([#196](https://github.com/pintaildb/pintaildb/pull/196)).
 - With a database open read-only, temporary tables, views, macros, types, sequences and indexes can be changed and dropped, as in
   DuckDB. Before, every `DROP`, `INSERT`, `UPDATE`, `DELETE`, `ALTER` and `COMMENT` was refused there, also for temporary ones.
   `DROP INDEX`, and `COMMENT ON` a macro, type, sequence or index, now also find a temporary one without `temp.` before its name
