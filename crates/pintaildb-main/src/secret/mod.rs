@@ -1152,7 +1152,11 @@ impl LocalFileStorage {
             return Ok(storage);
         }
         if let Some(access) = &settings.file_access {
-            access.check(&storage.directory, true)?;
+            access.check(&storage.directory, true).map_err(|mut error| {
+                error.message += ". The secrets stored there are loaded before a secret is used or a remote file is read. \
+                                  If none of them is needed, run 'SET allow_persistent_secrets=false'";
+                error
+            })?;
         }
         let Ok(listing) = std::fs::read_dir(&storage.directory) else {
             return Ok(storage);

@@ -101,7 +101,7 @@
   .tag { border: 1px solid var(--line); border-radius: 6px; padding: 0 7px; }
   .hint { font-size: 12px; }
   .shown { padding: 12px 18px; outline: none; cursor: text; max-width: 75ch; }
-  .shown:focus-visible { box-shadow: inset 0 0 0 2px var(--kw); }
+  .shown:focus-visible { box-shadow: inset 0 0 0 2px var(--acc); }
   .shown :global(h1), .shown :global(h2), .shown :global(h3) { font-family: 'Space Grotesk', Inter, system-ui, sans-serif; letter-spacing: -0.02em; line-height: 1.15; margin: 0.4em 0 0.3em; }
   .shown :global(h1) { font-size: 26px; }
   .shown :global(h2) { font-size: 21px; }
@@ -110,7 +110,7 @@
   .shown :global(code) { background: var(--active); padding: 1px 5px; border-radius: 4px; }
   .shown :global(pre) { background: var(--active); padding: 10px 12px; border-radius: 8px; overflow-x: auto; }
   .shown :global(pre code) { background: none; padding: 0; }
-  .shown :global(a) { color: var(--kw); }
+  .shown :global(a) { color: var(--acc); }
   .shown :global(table) { border-collapse: collapse; }
   .shown :global(th), .shown :global(td) { border: 1px solid var(--line); padding: 4px 8px; }
   .shown :global(img) { max-width: 100%; }
