@@ -1,8 +1,8 @@
 # Machine learning in SQL: design
 
 Status, 2026-12-25: agreed. Each step of §8 is a pull request of its own. This covers the first functions: metrics, data preparation, linear
-and ridge regression with prediction, naive Bayes, principal components, and logistic
-regression. §10 says what comes after.
+and ridge regression with prediction, naive Bayes, principal components, logistic
+regression, and k-means. §10 says what comes after.
 
 ## 1. Goal
 
@@ -212,6 +212,32 @@ STRUCT(intercept DOUBLE, weights DOUBLE[], n BIGINT, iterations INTEGER, converg
   as `FALSE`. It is not an error, as one such group should not end a query over many.
 - With labels of one kind only, or no rows, the model is NULL. Rows follow §3.1.
 
+### 3.7 Clusters: k-means
+
+| Function | Kind | Result |
+|---|---|---|
+| `kmeans(x, k)`, `kmeans(x, k, seed)` | aggregate | model |
+| `kmeans_predict(model, x)` | scalar | `BIGINT`: the place of the nearest center in `centers`, from 1 on |
+
+The model:
+
+```sql
+STRUCT(centers DOUBLE[][], n BIGINT[], inertia DOUBLE, iterations INTEGER, converged BOOLEAN)
+```
+
+`centers` is sorted, `n` has the rows of each, and `inertia` is the sum of the squared distances of the rows to their centers.
+
+- **Lloyd's algorithm:** each row goes to the nearest center, and each center to the mean of its rows, which comes from an `ExactSum`. As in
+  scikit-learn, it ends when the squares of the centers' moves add up to less than 1e-4 of the average variance of an input, or after 300
+  passes with `converged` as `FALSE`. A last pass counts `n` and `inertia` for the centers that are given.
+- **The first centers** come from greedy k-means++, on a sample of 32,768 rows (fewer with more than 128 inputs): those with the lowest hashes
+  of their values and the seed. So the start doesn't depend on the order of the rows either. A cluster with only a few of very many rows may
+  be missing in the sample.
+- **A center without rows** is replaced by the row farthest from its center. Where there are fewer different rows than `k`, there are fewer
+  centers.
+- **One start.** Another seed gives another one; the model with the smallest `inertia` is the best.
+- `k` is from 1 to 10,000. Inputs are not scaled, as for `pca`.
+
 ## 4. How the fit works
 
 ### 4.1 One pass
@@ -285,7 +311,7 @@ states against `memory_limit` belongs in the first version.
 
 ### 4.6 Reading the rows many times
 
-Logistic regression reads its rows again for each step. Its state keeps the rows (`KeptRows` in
+Logistic regression and k-means read their rows again for each step. Their states keep the rows (`KeptRows` in
 `pintaildb-core/src/execution/kept_rows.rs`):
 
 - **A fit uses its rows up.** A window whose frame grows from row to row finishes the same state after each row, so there it is an error
@@ -343,6 +369,7 @@ src/eigen.rs       eigenvalues and eigenvectors of a symmetric matrix
 src/pca.rs         pca, pca_transform
 src/bayes.rs       naive_bayes, naive_bayes_predict, naive_bayes_proba
 src/logistic.rs    logistic_regression, logistic_predict, logistic_proba
+src/kmeans.rs      kmeans, kmeans_predict
 src/metrics.rs     r2_score, roc_auc
 ```
 
@@ -374,8 +401,9 @@ Each is a pull request that is useful alone.
 | 4 | `feat(sql): naive Bayes` | §3.4, checked against scikit-learn |
 | 5 | `feat(sql): principal components` | §3.5, checked against scikit-learn; the time for 1000 inputs measured |
 | 6 | `feat(sql): logistic regression` | §3.6 and §4.6, checked against scikit-learn; rows that don't fit in memory |
+| 7 | `feat(sql): k-means` | §3.7, checked against scikit-learn |
 
-2 needs 1, for its threads and memory. 3 needs the crate of 2, and 4 the sums of `fit_scaler` in 3. 5 needs the sums of 2.
+2 needs 1, for its threads and memory. 3 needs the crate of 2, and 4 the sums of `fit_scaler` in 3. 5 needs the sums of 2. 7 needs the kept rows of 6.
 
 ## 9. Decisions needed
 
@@ -394,8 +422,7 @@ Each is a pull request that is useful alone.
 ## 10. After this
 
 1. **From the same sums:** linear discriminant analysis, with the eigenvectors of `pca`.
-2. **k-means**, on the kept rows of §4.6.
-3. **More than two classes** in one logistic regression.
-4. **Trees:** decision tree, random forest, gradient boosting, on the kept rows of §4.6.
-5. **Models from elsewhere:** ONNX, XGBoost and LightGBM files, with a general `predict`. The name is kept free for it.
-6. **A vector index** (HNSW) for nearest neighbours.
+2. **More than two classes** in one logistic regression.
+3. **Trees:** decision tree, random forest, gradient boosting, on the kept rows of §4.6.
+4. **Models from elsewhere:** ONNX, XGBoost and LightGBM files, with a general `predict`. The name is kept free for it.
+5. **A vector index** (HNSW) for nearest neighbours.

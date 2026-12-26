@@ -83,6 +83,8 @@
 - **Logistic regression in SQL:** `logistic_regression(label, [a, b])` learns how likely a label is `TRUE`; `logistic_proba(model, [a, b])`
   gives the probability and `logistic_predict` the answer. The rows of a model can be more than fit in memory
   ([#177](https://github.com/pintaildb/pintaildb/pull/177)).
+- **Clusters in SQL:** `kmeans([a, b], 3)` finds three groups of rows that are close to each other, and `kmeans_predict(model, [a, b])` gives
+  the group of a row ([#188](https://github.com/pintaildb/pintaildb/pull/188)).
 - **Principal components in SQL:** `pca([a, b, c], 2)` finds the two directions in which the rows vary most, and
   `pca_transform(model, [a, b, c])` gives a row's place along them, to turn many inputs into a few
   ([#170](https://github.com/pintaildb/pintaildb/pull/170)).
