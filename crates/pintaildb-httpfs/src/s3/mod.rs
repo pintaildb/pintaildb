@@ -144,6 +144,7 @@ fn status_error(params: &AuthParams, response: &Response, operation: Operation, 
             status_message(response.status)
         ),
     )
+    .with_status(response.status)
 }
 
 /// The error of a request that got no response.
