@@ -44,7 +44,8 @@ group never leave the decoder. The setting `parquet_aggregate_in_scan` (default 
 - **When** (`aggregate_in_scan` in `execution/mod.rs`, as the physical plan is made): an aggregate of one grouping
   set, grouped by VARCHAR columns of the scan, of `count(*)`, `count`, `sum` and `avg` of integer or decimal
   columns of the scan stored in at most 64 bits (or such a column cast to a wider integer), with no DISTINCT,
-  FILTER or ORDER BY. Between the aggregate and the scan only projections of columns. The scan has no filters, no
+  FILTER or ORDER BY; the first step of a distributed aggregate too, which exports its states. Between the aggregate and
+  the scan only projections of columns, and the split of a scan for workers. The scan has no filters, no
   columns it computes, and the native decoder on. The planner gives the scan a `ScanAggregate`: the group columns,
   the columns added up, and the column each aggregate reads.
 - **The scan** (`NativeReader`, `Totals`): a row group whose group columns all come out as dictionary vectors is

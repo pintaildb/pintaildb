@@ -286,6 +286,33 @@ fn worker_processes_run_the_fragments_of_scans_of_files() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+/// The Parquet scans of workers add up the groups of their row groups. (How many rows they then give, the `pintaildb` test
+/// `copies_group_in_the_scan_of_a_parquet_file` checks: workers don't send back what their operators did.)
+#[test]
+fn workers_group_in_the_scans_of_files() {
+    let (cluster, _processes) = cluster(2);
+    let mut connection = connection(&cluster);
+    let file = std::env::temp_dir().join(format!("pintaildb-cluster-groups-{}.parquet", std::process::id()));
+    let at = file.display();
+    connection
+        .query(&format!(
+            "COPY (SELECT 'flag ' || (i % 3) AS a, 'status ' || (i % 2) AS b, (i % 50)::DECIMAL(15, 2) AS q \
+             FROM range(102400) r(i)) TO '{at}' (ROW_GROUP_SIZE 4096)"
+        ))
+        .unwrap();
+    let sql = format!("SELECT a, b, count(*), sum(q), avg(q) FROM '{at}' GROUP BY a, b");
+    connection.query("SET parquet_aggregate_in_scan = false").unwrap();
+    let expected = run(&mut connection, &sql).unwrap();
+    connection.query("SET parquet_aggregate_in_scan = true").unwrap();
+    for copies in [2, 3, 5] {
+        let sent = cluster.fragments_sent();
+        let read = with_forced_partitions(Some(copies), || run(&mut connection, &sql)).unwrap();
+        assert_eq!(read, expected, "{copies} copies");
+        assert!(cluster.fragments_sent() > sent);
+    }
+    std::fs::remove_file(&file).ok();
+}
+
 #[test]
 fn an_error_of_a_worker_is_the_error_of_the_query() {
     let (cluster, _processes) = cluster(2);
