@@ -148,6 +148,8 @@ fn groups_in_files() {
         sums("hash(i + 1) % 5000", "list(i) AS a, string_agg(s, ',') AS b"),
         // of about ten rows each
         sums("(hash(i + 1) % 300000)::VARCHAR", "list(s) AS a, sum(i) AS b"),
+        // states that are not combined, as that would not give the very same corr
+        sums("hash(i + 1) % 5000", "list(i) AS a, corr(i, length(s)) AS b"),
         // the rows that ORDER BY holds back
         sums("hash(i + 1) % 5000", "list(i ORDER BY s) AS a, count(*) AS b"),
     ];

@@ -5508,6 +5508,10 @@ struct AggregateSinkState {
     collected: Vec<super::ordered_digests::Collected>,
 }
 
+/// From how many bytes per group on the states of [`OrderedGroups`] are written each time there is no more room, rather
+/// than once with the rows after them.
+const REWRITTEN_STATE_BYTES: usize = 1024;
+
 /// The groups of a partition whose states take their rows in order ([`PhysicalAggregate::takes_rows_in_order`]).
 #[derive(Debug, Default)]
 struct OrderedGroups {
@@ -5516,6 +5520,9 @@ struct OrderedGroups {
     /// whether the states went to a file, for good: the rows from then on go to files as they are, to be added to them
     /// when they are read. States that began anew would have to be combined, which is not the same for a digest.
     spilled: bool,
+    /// whether states of its groups are in a file that those of `state` are to be combined with, behind them
+    /// ([`PhysicalAggregate::combines_exactly`])
+    written: bool,
 }
 
 /// The states of the rows a thread read so far with one stored dictionary, which go to the groups once it reads another.
@@ -8761,13 +8768,41 @@ impl PhysicalAggregate {
     fn add_ordered(&self, groups: &mut OrderedGroups, chunk: &DataChunk, target: Option<&SpillTarget>) -> Result<()> {
         let state = groups.state.get_or_insert_with(|| Box::new(self.new_state()));
         self.sink_uncharged(&self.widen(chunk), state)?;
+        // states of many values are written again and again, as their rows would take more to write and to add later
+        let again = state.bytes / state.groups().max(1) >= REWRITTEN_STATE_BYTES && self.combines_exactly();
         if self.charge_or_spill_states(state, target)? {
             *groups = OrderedGroups {
                 state: None,
-                spilled: true,
+                spilled: !again,
+                written: again,
             };
         }
         Ok(())
+    }
+
+    /// Writes what is in memory of `groups` to `target`, if other states of them are there.
+    fn write_rest(&self, groups: &mut OrderedGroups, target: &SpillTarget) -> Result<()> {
+        if groups.written
+            && let Some(mut state) = groups.state.take()
+        {
+            self.spill_states(&mut state, target)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the states of a group from parts of its rows, combined in the order of the parts, give the very same
+    /// result as one state of all rows.
+    fn combines_exactly(&self) -> bool {
+        use crate::function::aggregates::AggregateKind::{AnyValue, First, Last};
+        self.aggregates.iter().all(|a| {
+            let input = a.children.first().map(|child| &child.return_type);
+            !a.order_by.is_empty()
+                || a.function.joins_rows()
+                || a.function.kind.is_order_independent()
+                || a.function.kind.keeps_best_row()
+                || matches!(a.function.kind, First | Last | AnyValue)
+                || input.is_some_and(|input| a.function.splits_exactly(input))
+        })
     }
 
     /// Sinks `chunk` into `state` and counts what it grows by, which is not taken from the memory limit yet.
@@ -8825,7 +8860,10 @@ impl PhysicalAggregate {
                         part.table_bytes = part.table.as_ref().map_or(0, GroupTable::size_in_bytes);
                         Box::new(part)
                     });
-                    OrderedGroups { state, spilled: false }
+                    OrderedGroups {
+                        state,
+                        ..OrderedGroups::default()
+                    }
                 })
                 .collect();
             // what rounding left
@@ -8843,7 +8881,9 @@ impl PhysicalAggregate {
         let Some(spill) = &self.spill else {
             return Err(Error::new(ErrorKind::Internal, "ordered groups that can't spill"));
         };
-        let parts = ordered.finish(&InOrder(self))?;
+        let mut parts = ordered.finish(&InOrder(self))?;
+        let write = |part| move || self.write_rest(part, &spill.target);
+        super::workers::each(parts.iter_mut().filter(|part| part.written).map(write).collect())?;
         let pending = Self::spilled_partitions(&spill.target)?;
         let outputs = super::workers::each(
             parts
@@ -8859,11 +8899,12 @@ impl PhysicalAggregate {
                 })
                 .collect(),
         )?;
-        // the partitions of few groups together
+        // the partitions of few groups together, unless that copies the values of their lists
+        let nested = self.types.iter().any(LogicalType::is_nested);
         let mut output: Vec<DataChunk> = Vec::new();
         let mut small = ColumnDataCollection::new(self.types.clone());
         for chunk in outputs.into_iter().flatten() {
-            match chunk.len() < STANDARD_VECTOR_SIZE / 2 {
+            match chunk.len() < STANDARD_VECTOR_SIZE / 2 && !nested {
                 true => small.append_shared(&chunk),
                 false => output.push(chunk),
             }
@@ -8916,7 +8957,7 @@ impl PhysicalAggregate {
         drop(reader);
         let mut groups = OrderedGroups {
             state: Some(state),
-            spilled: false,
+            ..OrderedGroups::default()
         };
         if let Some(target) = target.as_ref().filter(|target| target.has_states())
             && let Some(mut state) = groups.state.take()
@@ -8934,6 +8975,7 @@ impl PhysicalAggregate {
             }
         }
         if let Some(target) = &target {
+            self.write_rest(&mut groups, target)?;
             pending.extend(Self::spilled_partitions(target)?);
         }
         let Some(mut state) = groups.state else {
