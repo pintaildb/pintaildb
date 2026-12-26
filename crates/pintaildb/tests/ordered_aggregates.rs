@@ -135,6 +135,37 @@ fn groups_on_disk_keep_their_order() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
+/// Beside an aggregate that depends on the order of the input, the groups move to partitions once the limit is reached:
+/// with the rows that ORDER BY holds back until then.
+#[test]
+fn rows_held_back_move_with_their_groups() {
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    let directory = std::env::temp_dir().join(format!("pintail-ordered-moved-{}", std::process::id()));
+    c.query(&format!("SET temp_directory = '{}'", directory.display()))
+        .unwrap();
+    c.query("CREATE TABLE t AS SELECT i, (hash(i) % 1000003)::VARCHAR AS s FROM range(1200000) r(i)")
+        .unwrap();
+    // groups in a table, and by their keys
+    for group in ["i % 4000", "'group ' || (i % 4000)", "[i % 4000]"] {
+        let sql = format!(
+            "SELECT count(*), sum(len(a)), bit_xor(hash(g, a, b, c, d)) FROM (SELECT {group} AS g, \
+             list(i ORDER BY s, i) AS a, string_agg(s, ',' ORDER BY i DESC) AS b, count(i ORDER BY s) AS c, \
+             approx_quantile(i, 0.5) AS d FROM t GROUP BY g)"
+        );
+        c.query("RESET memory_limit").unwrap();
+        c.query("SET threads = 1").unwrap();
+        let one = rows(&mut c, &sql);
+        assert_eq!(one[0][..2], ["4000", "1200000"]);
+        for (threads, limit) in [(1, "150MB"), (1, "50MB"), (8, "150MB")] {
+            c.query(&format!("SET threads = {threads}")).unwrap();
+            c.query(&format!("SET memory_limit = '{limit}'")).unwrap();
+            assert_eq!(rows(&mut c, &sql), one, "{threads} threads, {limit}: {sql}");
+        }
+    }
+    drop(c);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
 #[test]
 fn a_failing_aggregate_ends_the_query() {
     let mut c = connection(200_000);
