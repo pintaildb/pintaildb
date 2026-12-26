@@ -451,12 +451,19 @@ fn hex_pair(byte: u8, ten: u8) -> [u8; 2] {
     [digit(byte >> 4), digit(byte & 15)]
 }
 
-/// The digits of a digest of `N` bytes, in lower case; `M` is twice `N`.
+/// The digits of a digest of `N` bytes, in lower case; `M` is twice `N`. Those of MD5 and SHA-1 are too short for vectors
+/// of bytes to pay off: looking their digits up is faster.
 pub(super) fn hex_digest<const N: usize, const M: usize>(digest: [u8; N]) -> [u8; M] {
     const { assert!(M == 2 * N) };
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut text = [0; M];
     for i in 0..N {
-        [text[2 * i], text[2 * i + 1]] = hex_pair(digest[i], b'a');
+        let byte = digest[i];
+        [text[2 * i], text[2 * i + 1]] = if N < 32 {
+            [DIGITS[usize::from(byte >> 4)], DIGITS[usize::from(byte & 15)]]
+        } else {
+            hex_pair(byte, b'a')
+        };
     }
     text
 }
