@@ -2454,6 +2454,44 @@ mod tests {
         assert_eq!(groups(&packed), groups(&slots));
     }
 
+    /// A table whose groups are one after another takes those of another table, and single keys, as any does.
+    #[test]
+    fn packed_groups_take_others() {
+        let table = || KeyTable {
+            rows: SlotRows {
+                words: vec![0; 2 * BLOCK * 2],
+                stride: 2,
+                cells: cells(vec![CellKind::Count], 2),
+                values: Vec::new(),
+            },
+            shape: KeyShape::new(&[LogicalType::BIGINT]).unwrap(),
+            groups: 0,
+            bytes: Vec::new(),
+            ids: Vec::new(),
+            spare: Vec::new(),
+            index: None,
+        };
+        let block = |at: u64| RowBlock {
+            words: (at * 256..(at + 1) * 256).collect(),
+            nulls: false,
+            bytes: Vec::new(),
+        };
+        let blocks: Vec<RowBlock> = (0..200).map(block).collect();
+        let (mut packed, mut other) = (table(), table());
+        packed.add_many(&blocks);
+        assert!(packed.is_packed());
+        // half of its groups are there already
+        other.add_all(&(100..300).map(block).collect::<Vec<_>>());
+        packed.merge(&other);
+        assert_eq!(packed.groups, 300 * 256);
+        let mut groups: Vec<(u64, u64)> = packed.rows.words.chunks_exact(2).map(|row| (row[1], row[0])).collect();
+        groups.sort_unstable();
+        let expected: Vec<(u64, u64)> = (0..300 * 256)
+            .map(|key| (key, if (100 * 256..200 * 256).contains(&key) { 2 } else { 1 }))
+            .collect();
+        assert!(groups == expected);
+    }
+
     /// Rows with sums that leave 64 bits and the values zero stands for, added by two threads of which one had looked
     /// its groups up before and only one had NULLs, give the states the rows give one by one.
     #[test]
