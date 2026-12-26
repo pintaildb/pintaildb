@@ -46,6 +46,14 @@ pub fn set_list(lists: &mut Vector, row: usize, values: &[f64]) {
     lists.data_mut::<ListEntry>()[row] = ListEntry::new(from as u64, values.len() as u64);
 }
 
+/// Makes the list of `row`, not set before, one of `count` values, which are still to be set. Gives the place of the first.
+pub fn add_list(lists: &mut Vector, row: usize, count: usize) -> usize {
+    let from = lists.list_size();
+    lists.set_list_size(from + count);
+    lists.data_mut::<ListEntry>()[row] = ListEntry::new(from as u64, count as u64);
+    from
+}
+
 /// The error of a value that is NaN or infinite: of an input, or of y.
 pub fn not_finite(function: &str, input: Option<usize>, value: f64) -> Error {
     let what = input.map_or("y".to_string(), |input| format!("input {}", input + 1));
