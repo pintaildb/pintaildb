@@ -104,7 +104,8 @@
   `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before
   ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
 - The notebook has a new look: one sidebar with Files and Data tabs, cells without boxes, a teal accent, a status bar that shows
-  the database and whether a transaction is open, and on phones a bar with Run all.
+  the database and whether a transaction is open, and on phones a bar with Run all
+  ([#184](https://github.com/pintaildb/pintaildb/pull/184)).
 
 ### Fixes
 
