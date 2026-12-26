@@ -77,6 +77,99 @@ fn cmp_mean(a: &Centroid, b: &Centroid) -> Ordering {
     }
 }
 
+/// How many values of weight 1 a digest of compression 100, as `approx_quantile` has it, processes at once: with one
+/// more than `maxUnprocessed`, it is dirty.
+pub const DIGEST_BLOCK: usize = 801;
+
+/// The end of the centroids a digest is compressed to.
+struct Compression<'a> {
+    digest: &'a TDigest,
+    /// the centroid that values still go into
+    last: Centroid,
+    /// the weight up to here, and up to where `last` goes
+    weight: f64,
+    limit: f64,
+    total: f64,
+}
+
+impl Compression<'_> {
+    /// Takes the next centroid.
+    #[inline(always)]
+    fn take(&mut self, centroid: Centroid, processed: &mut Vec<Centroid>) {
+        let weight = self.weight + centroid.weight;
+        if weight <= self.limit {
+            self.last.add(&centroid);
+        } else {
+            processed.push(self.last);
+            self.limit = self.digest.limit_after(self.weight, self.total);
+            self.last = centroid;
+        }
+        self.weight = weight;
+    }
+
+    /// Takes centroids that follow each other. Many go into the last one, each of which waits for the one before, so
+    /// they do that in a loop without a call: a call would have the numbers leave the registers.
+    #[inline]
+    fn take_all<T: Weighted>(&mut self, centroids: &[T], processed: &mut Vec<Centroid>) {
+        let mut rest = centroids.iter().map(T::centroid);
+        loop {
+            let (mut last, mut weight, limit) = (self.last, self.weight, self.limit);
+            let next = rest.find(|centroid| {
+                let more = weight + centroid.weight;
+                let fits = more <= limit;
+                if fits {
+                    last.add(centroid);
+                    weight = more;
+                }
+                !fits
+            });
+            (self.last, self.weight) = (last, weight);
+            let Some(next) = next else {
+                return;
+            };
+            self.take(next, processed);
+        }
+    }
+}
+
+/// What a digest is compressed with: a centroid, or a value of weight 1.
+trait Weighted {
+    fn centroid(&self) -> Centroid;
+}
+
+impl Weighted for Centroid {
+    #[inline]
+    fn centroid(&self) -> Centroid {
+        *self
+    }
+}
+
+impl Weighted for f64 {
+    #[inline]
+    fn centroid(&self) -> Centroid {
+        Centroid::new(*self, 1.0)
+    }
+}
+
+/// Sorts values that are not NaN as a stable sort does. Values that compare equal are the same but for `-0.0` and `0.0`,
+/// which stay in the order they came in.
+pub fn sort_block(values: &mut [f64]) {
+    if values.is_sorted() {
+        return;
+    }
+    let is_negative_zero = |v: &f64| v.to_bits() == (-0.0_f64).to_bits();
+    let zeros: Vec<f64> = if values.iter().any(is_negative_zero) {
+        values.iter().copied().filter(|&v| v == 0.0).collect()
+    } else {
+        Vec::new()
+    };
+    values.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    if !zeros.is_empty() {
+        let first = values.partition_point(|&v| v < 0.0);
+        values[first..first + zeros.len()].copy_from_slice(&zeros);
+    }
+}
+
 /// Emulation of `std::priority_queue` (`std::push_heap` / `std::pop_heap`) as implemented by
 /// libc++ (LLVM >= 15, the Apple toolchain): sift-up on push, Floyd sift-down on pop that prefers
 /// the left child on ties. The order in which equal-priority elements leave the queue is what
@@ -256,12 +349,9 @@ impl TDigest {
         td
     }
 
-    /// The digest as bytes, for [`Self::from_bytes`]. One that waits to process many centroids does so first, which
-    /// leaves far fewer.
-    pub fn write_bytes(&mut self) -> Vec<u8> {
-        if self.unprocessed.len() > self.max_processed {
-            self.process();
-        }
+    /// The digest as bytes, for [`Self::from_bytes`]: as it is, with the values it has yet to process, so that the one
+    /// read takes more values as this one would.
+    pub fn write_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(24 + 16 * self.total_size());
         bytes.extend_from_slice(&(self.processed.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&self.min.to_le_bytes());
@@ -685,50 +775,96 @@ impl TDigest {
         if self.unprocessed.is_empty() && self.processed.is_empty() {
             return;
         }
-        self.unprocessed.sort_by(cmp_mean);
-        // std::inplace_merge(sorted unprocessed, processed): take from the processed run only when
-        // it is strictly less.
-        let mut merged = Vec::with_capacity(self.unprocessed.len() + self.processed.len());
-        {
-            let (a, b) = (&self.unprocessed, &self.processed);
-            let (mut i, mut j) = (0usize, 0usize);
-            while i < a.len() && j < b.len() {
-                if b[j].mean < a[i].mean {
-                    merged.push(b[j]);
-                    j += 1;
-                } else {
-                    merged.push(a[i]);
-                    i += 1;
-                }
-            }
-            merged.extend_from_slice(&a[i..]);
-            merged.extend_from_slice(&b[j..]);
-        }
-
         self.processed_weight += self.unprocessed_weight;
         self.unprocessed_weight = 0.0;
-        self.processed.clear();
-
-        self.processed.push(merged[0]);
-        let mut w_so_far = merged[0].weight;
-        let mut w_limit = self.processed_weight * self.integrated_q(1.0);
-
-        for centroid in &merged[1..] {
-            let projected_w = w_so_far + centroid.weight;
-            if projected_w <= w_limit {
-                w_so_far = projected_w;
-                self.processed.last_mut().expect("non-empty").add(centroid);
-            } else {
-                let k1 = self.integrated_location(w_so_far / self.processed_weight);
-                w_limit = self.processed_weight * self.integrated_q(k1 + 1.0);
-                w_so_far += centroid.weight;
-                self.processed.push(*centroid);
-            }
+        let mut unprocessed = std::mem::take(&mut self.unprocessed);
+        if unprocessed.is_sorted_by(|a, b| a.mean <= b.mean) {
+            self.compress_with(&unprocessed);
+        } else if unprocessed.iter().all(|c| c.weight == 1.0) {
+            let mut values: Vec<f64> = unprocessed.iter().map(|c| c.mean).collect();
+            sort_block(&mut values);
+            self.compress_with(&values);
+        } else {
+            unprocessed.sort_by(cmp_mean);
+            self.compress_with(&unprocessed);
         }
-        self.unprocessed.clear();
-        self.min = std_min(self.min, self.processed[0].mean);
-        self.max = std_max(self.max, self.processed[self.processed.len() - 1].mean);
+        unprocessed.clear();
+        self.unprocessed = unprocessed;
+    }
+
+    /// What adding the [`DIGEST_BLOCK`] values of `block` one by one does, which [`sort_block`] sorted, to a digest of
+    /// compression 100 without unprocessed values: the last of them has it process them all.
+    ///
+    /// (The processed centroids alone never do. Any two that follow each other span more than one of the 100 steps of
+    /// the scale [`Self::integrated_location`], or they would be one, and so there are fewer than 200.)
+    pub fn fold_block(&mut self, block: &[f64]) {
+        debug_assert!(self.unprocessed.is_empty() && self.processed.len() <= self.max_processed);
+        debug_assert_eq!(block.len(), self.max_unprocessed + 1);
+        self.processed_weight += block.len() as f64;
+        self.compress_with(block);
+    }
+
+    /// Takes out the unprocessed values, in the order they came, if they are values of weight 1.
+    pub fn take_values(&mut self) -> Option<Vec<f64>> {
+        if self.unprocessed.iter().any(|c| c.weight != 1.0) {
+            return None;
+        }
+        self.unprocessed_weight = 0.0;
+        Some(self.unprocessed.drain(..).map(|c| c.mean).collect())
+    }
+
+    /// `std::inplace_merge` of `sorted` and the processed centroids, taking one of these only when it is strictly less,
+    /// and what `process` makes of them: `processed_weight` counts both already.
+    fn compress_with<T: Weighted>(&mut self, sorted: &[T]) {
+        let own = std::mem::take(&mut self.processed);
+        let mut processed = Vec::with_capacity(self.max_processed);
+        let total = self.processed_weight;
+        let (mut at, mut from) = (0, 0);
+        let first = match (sorted.first(), own.first()) {
+            (Some(new), Some(old)) if old.mean < new.centroid().mean => {
+                from = 1;
+                *old
+            }
+            (Some(new), _) => {
+                at = 1;
+                new.centroid()
+            }
+            (None, Some(old)) => {
+                from = 1;
+                *old
+            }
+            (None, None) => return,
+        };
+        let mut end = Compression {
+            digest: self,
+            last: first,
+            weight: first.weight,
+            limit: total * self.integrated_q(1.0),
+            total,
+        };
+        for old in &own[from..] {
+            while let Some(new) = sorted.get(at).map(T::centroid)
+                && old.mean >= new.mean
+            {
+                end.take(new, &mut processed);
+                at += 1;
+            }
+            end.take(*old, &mut processed);
+        }
+        end.take_all(&sorted[at..], &mut processed);
+        let last = end.last;
+        processed.push(last);
+        self.min = std_min(self.min, processed[0].mean);
+        self.max = std_max(self.max, last.mean);
+        self.processed = processed;
         self.update_cumulative();
+    }
+
+    /// Up to which weight the centroid goes that starts after `weight` of `total`.
+    #[inline(never)]
+    fn limit_after(&self, weight: f64, total: f64) -> f64 {
+        let k1 = self.integrated_location(weight / total);
+        total * self.integrated_q(k1 + 1.0)
     }
 
     /// `TDigest::integratedLocation`: maps a quantile to the centroid scale k.
@@ -770,6 +906,129 @@ mod tests {
             .iter()
             .map(|c| (c.mean().to_bits(), c.weight().to_bits()))
             .collect()
+    }
+
+    /// `TDigest::process` as it reads in C++, which the digest did before it folded sorted values.
+    fn process_plainly(td: &mut TDigest) {
+        td.unprocessed.sort_by(cmp_mean);
+        let (mut i, mut j) = (0, 0);
+        let mut merged = Vec::new();
+        while i < td.unprocessed.len() || j < td.processed.len() {
+            let old = td.processed.get(j);
+            if old.is_some_and(|old| td.unprocessed.get(i).is_none_or(|new| old.mean < new.mean)) {
+                merged.push(td.processed[j]);
+                j += 1;
+            } else {
+                merged.push(td.unprocessed[i]);
+                i += 1;
+            }
+        }
+        td.processed_weight += td.unprocessed_weight;
+        td.unprocessed_weight = 0.0;
+        td.unprocessed.clear();
+        td.processed = vec![merged[0]];
+        let mut w_so_far = merged[0].weight;
+        let mut w_limit = td.processed_weight * td.integrated_q(1.0);
+        for centroid in &merged[1..] {
+            let projected_w = w_so_far + centroid.weight;
+            if projected_w <= w_limit {
+                w_so_far = projected_w;
+                td.processed.last_mut().unwrap().add(centroid);
+            } else {
+                let k1 = td.integrated_location(w_so_far / td.processed_weight);
+                w_limit = td.processed_weight * td.integrated_q(k1 + 1.0);
+                w_so_far += centroid.weight;
+                td.processed.push(*centroid);
+            }
+        }
+        td.min = std_min(td.min, td.processed[0].mean);
+        td.max = std_max(td.max, td.processed[td.processed.len() - 1].mean);
+        td.update_cumulative();
+    }
+
+    /// A digest read back from its bytes takes more values as the one that was written, wherever that was.
+    #[test]
+    fn a_digest_goes_on_from_its_bytes() {
+        let value = |at: usize| ((at * 7919) % 100_003) as f64 / 7.0;
+        for written in [0, 1, 150, 201, 800, 801, 802, 5000] {
+            let mut one = TDigest::new(100.0);
+            (0..written).for_each(|at| one.add_value(value(at)));
+            let mut read = TDigest::from_bytes(100.0, &one.write_bytes()).unwrap();
+            for at in written..written + 3000 {
+                one.add_value(value(at));
+                read.add_value(value(at));
+            }
+            assert_eq!(one.write_bytes(), read.write_bytes(), "{written} values");
+        }
+    }
+
+    #[test]
+    fn blocks_give_what_single_values_give() {
+        let mut state = 7_u64;
+        let mut random = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 33
+        };
+        let mut most = 0;
+        for shape in 0..7 {
+            let count = 60 * DIGEST_BLOCK + 300;
+            let values: Vec<f64> = (0..count)
+                .map(|at| match shape {
+                    0 => random() as f64 / 1e3,
+                    1 => at as f64,
+                    2 => -(at as f64),
+                    // few values, both zeros among them
+                    3 => [-0.0, 0.0, 1.5, -1.5][random() as usize % 4],
+                    4 => 7.0,
+                    // far apart
+                    5 => f64::from_bits(random() << 31).clamp(-1e300, 1e300),
+                    _ => (random() as f64 / 1e6).exp().min(1e300) * if random() % 2 == 0 { -1.0 } else { 1.0 },
+                })
+                .map(|v| if v.is_nan() { 0.0 } else { v })
+                .collect();
+            let (mut plain, mut single, mut blocks) = (TDigest::new(100.0), TDigest::new(100.0), TDigest::new(100.0));
+            for &value in &values {
+                plain.unprocessed.push(Centroid::new(value, 1.0));
+                plain.unprocessed_weight += 1.0;
+                if plain.is_dirty() {
+                    process_plainly(&mut plain);
+                }
+                single.add_value(value);
+            }
+            let mut whole = values.chunks_exact(DIGEST_BLOCK);
+            for block in whole.by_ref() {
+                let mut block = block.to_vec();
+                sort_block(&mut block);
+                blocks.fold_block(&block);
+                most = most.max(blocks.processed.len());
+            }
+            whole.remainder().iter().for_each(|&value| blocks.add_value(value));
+            process_plainly(&mut plain);
+            for td in [&mut single, &mut blocks] {
+                td.compress();
+                assert_eq!(bits(td), bits(&plain), "shape {shape}");
+                assert_eq!(
+                    (td.min.to_bits(), td.max.to_bits()),
+                    (plain.min.to_bits(), plain.max.to_bits())
+                );
+                assert_eq!(td.processed_weight, count as f64);
+                assert_eq!(td.quantile(0.3).to_bits(), plain.quantile_processed(0.3).to_bits());
+            }
+        }
+        // the processed centroids alone never have a digest process
+        assert!(most < 200, "{most}");
+    }
+
+    #[test]
+    fn values_of_a_digest_come_out_in_order() {
+        let mut td = TDigest::new(100.0);
+        (0..DIGEST_BLOCK + 3).rev().for_each(|v| td.add_value(v as f64));
+        assert_eq!(td.take_values(), Some(vec![2.0, 1.0, 0.0]));
+        assert_eq!((td.unprocessed_weight, td.processed_weight), (0.0, DIGEST_BLOCK as f64));
+        td.add(1.0, 2.0);
+        assert_eq!(td.take_values(), None);
     }
 
     /// The `max` of states that older versions saved of no value above zero, on their own and merged.

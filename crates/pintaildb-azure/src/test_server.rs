@@ -28,6 +28,8 @@ pub struct State {
     /// appended, not yet flushed, by `container/path`
     pub appended: HashMap<String, Vec<u8>>,
     pub public: BTreeSet<String>,
+    /// what every request for a file gets, status and error code, by `container/path`
+    pub refused: BTreeMap<String, (&'static str, &'static str)>,
     /// the account's key in base64, where it is no longer [`KEY`]
     pub key: Option<String>,
     /// tokens the endpoints gave
@@ -354,6 +356,9 @@ impl TestServer {
             .push((request.method.clone(), request.target.clone(), scheme));
         let key = format!("{container}/{name}");
         let mut state = self.state.lock().unwrap();
+        if let Some((status, code)) = state.refused.get(&key) {
+            return blob_error(status, code, head);
+        }
         match (
             request.method.as_str(),
             request.query("comp"),

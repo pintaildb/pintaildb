@@ -8,7 +8,7 @@ description = "Fast analytical SQL database that runs inside Python, written in 
 requires-python = ">=3.9"
 license = "MIT"
 license-files = ["LICENSE"]
-# the page on PyPI; README.md is for people working on the crate
+# the page on PyPI; README.md is the crate's page on GitHub
 readme = "PYPI.md"
 keywords = ["database", "sql", "olap", "analytics", "arrow"]
 dynamic = ["version"]

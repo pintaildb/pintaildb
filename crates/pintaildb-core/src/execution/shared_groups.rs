@@ -559,6 +559,30 @@ pub(super) struct FinishedPartition {
 }
 
 impl FinishedPartition {
+    /// How many groups it has at most: as if no row that waits were of a group there is.
+    pub fn most_groups(&self) -> usize {
+        self.table.len()
+            + self
+                .waiting
+                .iter()
+                .map(|block| self.table.rows_of(block))
+                .sum::<usize>()
+    }
+
+    /// What its table and the rows that wait take now.
+    pub fn held_bytes(&self) -> usize {
+        self.table.bytes() + self.waiting.iter().map(RowBlock::held_bytes).sum::<usize>()
+    }
+
+    /// About what reading its groups out takes at most besides that ([`PhysicalAggregate::split_shared`]): the table of
+    /// them all, their values and states in vectors and in pieces, and their texts again.
+    ///
+    /// [`PhysicalAggregate::split_shared`]: super::physical::PhysicalAggregate
+    pub fn bytes_to_read(&self) -> usize {
+        let texts: usize = self.waiting.iter().map(|block| block.bytes.capacity()).sum();
+        self.most_groups() * (3 * self.table.group_bytes() + 24) + 2 * texts
+    }
+
     /// The table, with where its memory goes once it was read, if others can use it.
     pub fn into_table(self) -> (KeyTable, Option<Arc<SpareWords>>) {
         let mut table = self.table;

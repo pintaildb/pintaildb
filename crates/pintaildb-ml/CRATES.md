@@ -1,6 +1,7 @@
 # pintaildb-ml
 
-Fits models in SQL: linear and logistic regression, naive Bayes, decision trees, random forests and k-means as aggregates, and predictions from the models they give. It is part of
+Fits models in SQL: linear, ridge and logistic regression, naive Bayes, decision trees, random forests, k-means and principal
+components as aggregates, with functions that use the models they give. It is part of
 [PintailDB](https://crates.io/crates/pintaildb), an analytical SQL database that runs inside your program. PintailDB
 is a Rust port of [DuckDB](https://duckdb.org).
 

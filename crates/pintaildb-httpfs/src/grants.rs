@@ -85,7 +85,7 @@ fn file_info(path: &str, urls: &Urls, params: &HttpParams) -> Result<FileInfo> {
         if info.size > 0 {
             return Ok(info);
         }
-    } else if head.status == 404 {
+    } else if head.status == 404 || crate::retry::is_throttled(&head) {
         return Err(refused(path, Method::Head, &head));
     }
     let range = match head.status {
@@ -362,6 +362,43 @@ mod tests {
             head: url,
             seen: None,
         }
+    }
+
+    /// As for a file that is read without a grant.
+    #[test]
+    fn a_throttled_head_is_the_answer() {
+        let server = crate::test_server::TestServer::start();
+        server.put("f", b"i\n1\n".to_vec());
+        let b = &server.behaviour;
+        let url = server.url("f");
+        let urls = Urls {
+            get: url.clone(),
+            head: url,
+        };
+        let params = HttpParams {
+            retries: 1,
+            retry_wait_ms: 1,
+            retry_backoff: 1.0,
+            ..HttpParams::default()
+        };
+        let info = |status: &'static str, left: usize| {
+            *b.refuse_heads.lock().unwrap() = Some((status, "", left));
+            b.heads.store(0, Ordering::SeqCst);
+            b.gets.store(0, Ordering::SeqCst);
+            let info = file_info("s3://bucket/f", &urls, &params);
+            let size = info.map(|info| info.size).map_err(|e| e.to_string());
+            (size, b.heads.load(Ordering::SeqCst), b.gets.load(Ordering::SeqCst))
+        };
+        // the first try, one retry and five more
+        let (size, heads, gets) = info("429 Too Many Requests", usize::MAX);
+        let error = size.unwrap_err();
+        assert!(
+            error.contains("(HTTP 429 ") && error.contains("asked for fewer requests: "),
+            "{error}"
+        );
+        assert_eq!((heads, gets), (7, 0));
+        assert_eq!(info("429 Too Many Requests", 3), (Ok(4), 4, 0));
+        assert_eq!(info("405 Method Not Allowed", usize::MAX), (Ok(4), 1, 1));
     }
 
     /// Reads a file whose URL (`/old`) the store refuses, after the right was renewed (`/new`) if `renewed`: what the

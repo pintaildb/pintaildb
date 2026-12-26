@@ -555,7 +555,7 @@ struct ClaimState {
 }
 
 /// Where the [`AheadWriter`] of a database is, which its schemas and tables share, and the copies that a transaction has
-/// of these tables; empty in memory and for the tables that a transaction makes.
+/// of them, with the tables it makes; empty in memory.
 pub type AheadSlot = Arc<RwLock<Option<Arc<dyn AheadWriter>>>>;
 
 /// A row of `pragma_storage_info`.
@@ -826,7 +826,8 @@ pub struct TableCatalogEntry {
     /// that of its database, set where the schema it is in has one
     ahead: RwLock<Option<AheadSlot>>,
     /// the blocks an append is filling, open until its commit (`PartialBlockManager` of `APPEND_TO_TABLE`)
-    pub append_blocks: Mutex<crate::storage::writer::AppendBlocks>,
+    /// and shared with the entries that ALTERs make of this one until then
+    pub append_blocks: Arc<Mutex<crate::storage::writer::AppendBlocks>>,
     /// the row groups that threads of an append write ahead at once
     ahead_claims: AheadClaims,
     /// what a row of the append under way takes in memory, or 0 until that is known ([`Self::measure_rows`])
@@ -864,8 +865,17 @@ pub struct TableStatistics {
     pub covered: usize,
     /// Rows that changed in place since, which it doesn't cover, in no particular order.
     pub updated: Vec<usize>,
+    /// The columns whose values changed in them.
+    pub updated_columns: std::collections::BTreeSet<usize>,
+    /// The LIST, ARRAY, MAP and STRUCT columns of which `columns` says nothing yet: they are read when a query asks
+    /// about them.
+    pub nested_left: Vec<usize>,
+    /// Held by the query that reads a column of `nested_left`, for others that want to know the same to wait.
+    pub nested_work: Arc<parking_lot::Mutex<()>>,
     /// Rows were written, and nobody said which yet. If nobody does that was all of them.
     pub unreported: bool,
+    /// How often [`Self::forget`] was called: rows can go back to what they were without a new `version`.
+    forgotten: u64,
 }
 
 impl TableStatistics {
@@ -874,11 +884,19 @@ impl TableStatistics {
         self.version - self.moved - self.undone
     }
 
+    /// What was read of the rows belongs here only if this is still what it was before.
+    pub(crate) fn state(&self) -> (u64, u64) {
+        (self.version, self.forgotten)
+    }
+
     /// Nothing that was known holds any more.
     pub fn forget(&mut self) {
         self.columns = None;
         self.covered = 0;
         self.updated.clear();
+        self.updated_columns.clear();
+        self.nested_left.clear();
+        self.forgotten += 1;
         self.zones.clear();
         self.vector_zones.clear();
         self.unreported = false;
@@ -1151,6 +1169,8 @@ pub struct IndexCatalogEntry {
     /// `ART::storage_version` of an index a file had: `Some(None)` where the file says none
     /// (`StorageVersion::INVALID`, of before v1.5.0). `None` for a new index, which has the version of its file.
     pub storage_version: Option<Option<u64>>,
+    /// Why its key can't be evaluated: what it names was not found as the file was opened. Its database can only be read.
+    pub unresolved: Option<String>,
 }
 
 /// The tree of a key, for scans.
@@ -1307,7 +1327,7 @@ impl TableCatalogEntry {
             comment: Mutex::new(None),
             alters: Mutex::default(),
             ahead: RwLock::default(),
-            append_blocks: Mutex::default(),
+            append_blocks: Arc::default(),
             ahead_claims: AheadClaims::default(),
             measured_row_bytes: Default::default(),
         }
@@ -1346,9 +1366,21 @@ impl TableCatalogEntry {
     /// which are the last part of the source this gives.
     pub fn source(&self) -> Option<Arc<dyn TableSource>> {
         let (source, storage) = self.parts();
-        let source = source?;
+        Some(self.with_appended(source?, &storage))
+    }
+
+    /// The rows: [`Self::source`], or those in memory if none are in a file. Both from one moment: asked for one after
+    /// the other, the rows could go from memory to a file in between, and be in neither.
+    pub(crate) fn source_or_rows(&self) -> std::result::Result<Arc<dyn TableSource>, ColumnDataCollection> {
+        match self.parts() {
+            (Some(source), storage) => Ok(self.with_appended(source, &storage)),
+            (None, storage) => Err(storage.clone()),
+        }
+    }
+
+    fn with_appended(&self, source: Arc<dyn TableSource>, storage: &ColumnDataCollection) -> Arc<dyn TableSource> {
         if storage.is_empty() {
-            return Some(source);
+            return source;
         }
         let mut parts = crate::storage::appended::AppendedTable::parts_of(&source);
         parts.push(crate::storage::appended::AppendedPart::Memory(Arc::new(
@@ -1357,7 +1389,7 @@ impl TableCatalogEntry {
         let ids = self.row_ids(source.row_count() + storage.len());
         let ids = (*ids).clone();
         let appended = crate::storage::appended::AppendedTable::new(parts, ids, self.types(), self.row_group_size());
-        Some(Arc::new(appended))
+        Arc::new(appended)
     }
 
     /// The `DistinctStatistics` of each column, as C++ keeps them while rows are appended: those of the file and
@@ -1516,19 +1548,32 @@ impl TableCatalogEntry {
     }
 
     /// One column of each chunk in turn, of rows in memory or in a file, which stay there.
-    pub fn for_each_chunk(&self, column: usize, mut body: impl FnMut(usize, &Vector, usize)) -> Result<()> {
+    pub fn for_each_chunk(&self, column: usize, body: impl FnMut(usize, &Vector, usize)) -> Result<()> {
+        self.for_each_chunk_of(column, |_| true, body)
+    }
+
+    /// [`Self::for_each_chunk`] of the chunks that are `wanted`, by number: of a file, row groups without one aren't
+    /// read where they are those of the table.
+    pub fn for_each_chunk_of(
+        &self,
+        column: usize,
+        wanted: impl Fn(usize) -> bool,
+        mut body: impl FnMut(usize, &Vector, usize),
+    ) -> Result<()> {
         if let Some(source) = self.source() {
             let ty = self.columns[column].ty.clone();
             let chunks = self.row_count().div_ceil(STANDARD_VECTOR_SIZE);
             let mut cursor = TableCursor::new(source, vec![column], vec![ty], self.row_group_size());
-            for index in 0..chunks {
+            for index in (0..chunks).filter(|&index| wanted(index)) {
                 let chunk = cursor.chunk(index)?;
                 body(index, chunk.column(0), chunk.len());
             }
             return Ok(());
         }
         for (index, chunk) in self.storage.read().chunks().enumerate() {
-            body(index, chunk.column(column), chunk.len());
+            if wanted(index) {
+                body(index, chunk.column(column), chunk.len());
+            }
         }
         Ok(())
     }
@@ -1819,7 +1864,9 @@ impl TableCatalogEntry {
         let Some(writer) = slot.and_then(|slot| slot.read().clone()) else {
             return Ok(());
         };
-        if self.origin.is_none() || !self.appends_after_source() {
+        // (of a table it made, there are no other rows for an index to check its rows against)
+        let made = self.is_made_in_transaction();
+        if !made && (self.origin.is_none() || !self.appends_after_source()) {
             return Ok(());
         }
         let total = self.row_count();
@@ -1847,6 +1894,25 @@ impl TableCatalogEntry {
         writer.write(self, &ColumnDataCollection::new(self.types()), 0, MAX_ROW_ID, true)?;
         *storage = ColumnDataCollection::new(self.types());
         *current = Some(Arc::new(source));
+        Ok(())
+    }
+
+    /// Whether a transaction that is still open made it: all of its rows are that transaction's.
+    pub(crate) fn is_made_in_transaction(&self) -> bool {
+        self.origin.is_none() && self.rows_from.is_none() && self.row_ids(self.row_count()).next() >= MAX_ROW_ID
+    }
+
+    /// Before the commit of the transaction that made or altered it: its rows can take the ids that they get then.
+    pub(crate) fn ready_to_commit(&self) -> Result<()> {
+        if !self.is_made_in_transaction() {
+            // the ids of its rows change one by one
+            return self.uncommitted_in_memory();
+        }
+        let mut current = self.source.write();
+        if let Some(source) = current.as_ref() {
+            let source = crate::storage::appended::ready_to_commit(source)?;
+            *current = Some(source);
+        }
         Ok(())
     }
 
@@ -2158,8 +2224,8 @@ impl TableCatalogEntry {
     }
 
     /// Whoever calls `write_storage` says what became of the rows, for what is known of them to
-    /// stay: the rows at these positions changed, and only their values.
-    pub fn rows_updated_in_place(&self, positions: impl IntoIterator<Item = usize>) {
+    /// stay: the rows at these positions changed, and only their values in `columns`, whatever their types.
+    pub fn rows_updated_in_place(&self, positions: impl IntoIterator<Item = usize>, columns: &[usize]) {
         let mut statistics = self.statistics.lock();
         statistics.unreported = false;
         let positions: Vec<usize> = positions.into_iter().collect();
@@ -2169,6 +2235,7 @@ impl TableCatalogEntry {
         // without any statistics they'd only pile up
         if statistics.columns.is_some() {
             statistics.updated.extend(positions);
+            statistics.updated_columns.extend(columns);
         }
     }
 
@@ -2660,6 +2727,8 @@ pub struct SchemaCatalogEntry {
     /// the rows of a row group of the tables of its database (`ROW_GROUP_SIZE`), shared with the catalog
     row_group_rows: Arc<std::sync::atomic::AtomicUsize>,
     ahead: AheadSlot,
+    /// of the copy of a catalog that a transaction has: the rows of tables made here are its own until its commit
+    forked: bool,
 }
 
 /// A type of CREATE TYPE, and its comment.
@@ -2720,6 +2789,7 @@ impl SchemaCatalogEntry {
         Self {
             row_group_rows,
             ahead,
+            forked: false,
             catalog: catalog.to_string(),
             name: path.last().cloned().unwrap_or_default(),
             path,
@@ -2766,7 +2836,15 @@ impl SchemaCatalogEntry {
             .row_group_rows
             .store(self.row_group_size(), std::sync::atomic::Ordering::Relaxed);
         *table.ahead.write() = Some(self.ahead.clone());
+        self.number_rows(&table);
         table
+    }
+
+    /// The rows of a table made in a transaction have the ids of rows that only it has (`LocalStorage`).
+    fn number_rows(&self, table: &TableCatalogEntry) {
+        if self.forked {
+            table.set_row_ids(RowIds::starting_at(MAX_ROW_ID));
+        }
     }
 
     /// The rows of a row group of its tables.
@@ -2774,19 +2852,19 @@ impl SchemaCatalogEntry {
         self.row_group_rows.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// An empty schema at the same place.
+    /// An empty schema at the same place, whose tables write ahead as those here do.
     pub(crate) fn empty_like(&self) -> Self {
         Self::at_path_in(
             self.path.clone(),
             self.row_group_rows.clone(),
-            AheadSlot::default(),
+            self.ahead.clone(),
             &self.catalog,
         )
     }
 
-    /// Its tables write ahead as those of `catalog` do.
-    pub(crate) fn with_ahead(mut self, catalog: &Catalog) -> Self {
-        self.ahead = catalog.ahead.clone();
+    /// The schema as one of the copy of the catalog that a transaction has, or not (`forked`).
+    pub(crate) fn in_transaction(mut self, forked: bool) -> Self {
+        self.forked = forked;
         self
     }
 
@@ -2944,8 +3022,11 @@ impl SchemaCatalogEntry {
 
     /// `AlterEntry`: `table` takes the place of the entry called `old_name`.
     pub fn replace_table(&self, old_name: &str, table: Arc<TableCatalogEntry>) {
-        // (an ALTER makes it anew, and large inserts into it go to blocks as before)
-        table.set_ahead(self);
+        // (an ALTER makes it anew, and large inserts into it go to blocks as before, but for one of the database that a
+        // transaction alters: at the commit, its rows get their ids one by one)
+        if table.rows_from.is_none() {
+            table.set_ahead(self);
+        }
         let mut tables = self.tables.write();
         tables.remove(&key(old_name));
         Self::register_foreign_keys(&tables, &table);
@@ -3077,6 +3158,7 @@ impl SchemaCatalogEntry {
             std::sync::atomic::Ordering::Relaxed,
         );
         *table.ahead.write() = Some(self.ahead.clone());
+        self.number_rows(&table);
         let table = Arc::new(table);
         Self::register_foreign_keys(&tables, &table);
         tables.insert(key(name), TableOrView::Table(table.clone()));
@@ -4050,12 +4132,15 @@ impl Catalog {
         }
         schemas.insert(
             schema_key,
-            Arc::new(SchemaCatalogEntry::at_path_in(
-                path.to_vec(),
-                self.row_group_rows.clone(),
-                self.ahead.clone(),
-                &self.name,
-            )),
+            Arc::new(
+                SchemaCatalogEntry::at_path_in(
+                    path.to_vec(),
+                    self.row_group_rows.clone(),
+                    self.ahead.clone(),
+                    &self.name,
+                )
+                .in_transaction(self.forked),
+            ),
         );
         Ok(())
     }

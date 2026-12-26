@@ -47,6 +47,10 @@ const REMEMBERED: u32 = 6;
 /// gets before it can turn out to be stuck as well.
 const AHEAD: u64 = 256 << 10;
 
+/// How many times as much as the other one of two requests has to get for that one to be dropped before it is [`AHEAD`].
+/// Which of two that crawl alike is a few bytes ahead is chance, and either may be the one that recovers.
+const FASTER: u64 = 2;
+
 /// What is known of the servers requests go to.
 static SERVERS: Mutex<BTreeMap<String, Server>> = Mutex::new(BTreeMap::new());
 
@@ -545,12 +549,14 @@ impl<'a> Watched<'a> {
             while timer.as_mut().poll(cx).is_ready() {
                 let now = Instant::now();
                 timer.as_mut().reset(now + limit);
-                if new > has {
+                let since = got(&stuck, before);
+                if new > has && got(&again, 0) > since * FASTER {
                     return Poll::Ready(First::Again(None));
                 }
                 // while neither moves, the server may be slow to answer; and the new one may be catching up
                 let late = |flight: &Flight<'_>| flight.progress.0.lock().since(now - limit);
-                if late(&stuck) > late(&again) {
+                // two that get about as much are both waited for, but not to load a large file twice
+                if late(&stuck) > late(&again) * FASTER || since >= AHEAD {
                     return Poll::Ready(First::Stuck(None));
                 }
             }
@@ -1201,19 +1207,48 @@ mod tests {
     #[test]
     fn a_slow_start_is_no_reason_to_ask_again() {
         // all of them start slowly
-        let slow_start = |after: u128| if after < 900 { NEXT_TO_NOTHING } else { FAST };
-        let server = Paced::start(400_000, move |_, _, after| slow_start(after));
+        let slow_start = |after: u128, then| if after < 900 { NEXT_TO_NOTHING } else { then };
+        // not `FAST`: one that starts a few milliseconds after the others would look starved beside them
+        let server = Paced::start(400_000, move |_, _, after| slow_start(after, STEADY));
         server.read(400_000, &SIX);
         assert_eq!(server.asked.lock().len(), SIX.len());
         // one does, and is asked for once more at most; the first goes on meanwhile
         let server = Paced::start(400_000, move |path, n, after| match (path, n) {
-            ("a", 0) => slow_start(after),
+            ("a", 0) => slow_start(after, FAST),
             ("a", _) => NEXT_TO_NOTHING,
             _ => FAST,
         });
         let took = server.read(400_000, &SIX);
-        assert!(took[0] < Duration::from_secs(4), "{took:?}");
-        assert!(server.ranges("a").len() <= 2);
+        assert!(took[0] < Duration::from_secs(6), "{took:?}");
+        assert!(server.ranges("a").len() <= 2, "{:?}", server.ranges("a"));
+    }
+
+    #[test]
+    fn of_two_that_crawl_alike_none_is_dropped() {
+        // the repeat gets a little less than the first, or a little more; it is the first that recovers
+        for repeat in [800, 1200] {
+            let server = Paced::start(400_000, move |path, n, after| match (path, n) {
+                ("a", 0) if after < 1500 => NEXT_TO_NOTHING,
+                ("a", 1..) => (repeat, 50),
+                _ => FAST,
+            });
+            let took = server.read(400_000, &SIX);
+            // the repeat alone would take more than 16 seconds
+            assert!(took[0] < Duration::from_secs(6), "{repeat}: {took:?}");
+            assert_eq!(server.ranges("a").len(), 2, "{repeat}: {:?}", server.ranges("a"));
+        }
+    }
+
+    #[test]
+    fn a_repeat_that_is_no_faster_does_not_load_all_again() {
+        // each gets 400 kB a second, a small part of what the others do
+        let server = Paced::start(
+            1_600_000,
+            |path, _, _| if path == "a" { (10_000, 25) } else { (400_000, 5) },
+        );
+        server.read(1_600_000, &SIX);
+        // the first repeat was dropped on the way, or there would be no second
+        assert!(server.ranges("a").len() > 2, "{:?}", server.ranges("a"));
     }
 
     #[test]

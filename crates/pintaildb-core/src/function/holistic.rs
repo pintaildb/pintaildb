@@ -461,6 +461,23 @@ impl Quantile {
         if self.descending { count - 1 - at } else { at }
     }
 
+    /// The places [`Self::value`] asks for, from the least value on, in order and each once.
+    pub(crate) fn places(&self, count: usize) -> Vec<usize> {
+        let of = |&q: &f64| {
+            if self.continuous {
+                let rank = (count as f64 - 1.0) * q;
+                [rank.floor() as usize, rank.ceil() as usize]
+            } else {
+                [discrete_index(count, q).min(count - 1); 2]
+            }
+        };
+        let mut places: Vec<usize> = self.fractions.iter().flat_map(of).collect();
+        places.iter_mut().for_each(|at| *at = self.ascending(count, *at));
+        places.sort_unstable();
+        places.dedup();
+        places
+    }
+
     /// Whether the result is one of the values, whose place [`Self::place`] gives.
     pub(crate) fn is_discrete(&self) -> bool {
         !self.continuous && !self.is_list

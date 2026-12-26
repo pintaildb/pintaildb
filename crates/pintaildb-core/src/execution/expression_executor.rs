@@ -17,7 +17,7 @@ use crate::planner::expression::{
 use crate::stack;
 use pintaildb_common::comparison::{ComparisonType, DuckOrd};
 use pintaildb_common::executor;
-use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
+use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, SortKeys, create_sort_keys};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::VectorCache;
@@ -169,7 +169,7 @@ fn compare_joined_strings(
     if child.logical_type().id() != LogicalTypeId::Varchar
         || constant.logical_type().id() != LogicalTypeId::Varchar
         || !value.is_valid(0)
-        || !(cache.get().is_some() || cache.worth_filling(count))
+        || !cache.worth_deriving(count)
     {
         return Ok(false);
     }
@@ -224,7 +224,7 @@ fn function_of_joined_rows(
         || function.null_on_zero
         || function.error_on_zero
         || nested
-        || !(cache.get().is_some() || cache.worth_filling(count))
+        || !cache.worth_deriving(count)
         || expr.is_volatile()
         || crate::optimizer::rewriter::can_throw(expr)
     {
@@ -702,12 +702,16 @@ fn execute_case(
 fn subquery_result(subquery: &BoundSubquery, key: &[u8], values: &[Value]) -> Arc<Result<SubqueryResult>> {
     if values.is_empty() {
         // an uncorrelated subquery runs once, while the threads of a parallel pipeline that ask for
-        // it at the same time wait
+        // it at the same time wait. While it runs, this thread must take no other task, which could ask for
+        // the same lock (`workers::on_own_threads`)
         let mut results = subquery.results.lock();
         if let Some(result) = results.get(key) {
             return result.clone();
         }
-        let result = Arc::new(run_subquery(subquery, values));
+        let threads = crate::execution::temporary::current().threads();
+        let result = Arc::new(crate::execution::workers::on_own_threads(threads, || {
+            run_subquery(subquery, values)
+        }));
         results.insert(key.to_vec(), result.clone());
         return result;
     }
@@ -747,6 +751,7 @@ fn run_subquery_inner(subquery: &BoundSubquery, values: &[Value]) -> Result<Subq
         rows: collection.len() as u64,
         first: None,
         keys: HashSet::new(),
+        bounds: None,
         has_null: false,
         rows_values: Vec::new(),
     };
@@ -778,6 +783,7 @@ fn run_subquery_inner(subquery: &BoundSubquery, values: &[Value]) -> Result<Subq
             }
         }
     }
+    result.bounds = result.keys.iter().min().cloned().zip(result.keys.iter().max().cloned());
     Ok(result)
 }
 
@@ -818,14 +824,15 @@ fn any_row_matches(result: &SubqueryResult, op: ComparisonOp, child: &Value) -> 
 
 /// `x op ANY (...)` for a value with sort key `key`: `None` for NULL.
 fn any_matches(result: &SubqueryResult, op: ComparisonOp, key: &[u8]) -> Option<bool> {
-    let found = match op {
+    let found = result.bounds.as_ref().is_some_and(|(least, greatest)| match op {
         ComparisonOp::Equal => result.keys.contains(key),
-        ComparisonOp::NotEqual => result.keys.iter().any(|k| k != key),
-        ComparisonOp::LessThan => result.keys.iter().any(|k| key < k.as_slice()),
-        ComparisonOp::LessThanOrEqual => result.keys.iter().any(|k| key <= k.as_slice()),
-        ComparisonOp::GreaterThan => result.keys.iter().any(|k| key > k.as_slice()),
-        _ => result.keys.iter().any(|k| key >= k.as_slice()),
-    };
+        // one of two different values differs from any
+        ComparisonOp::NotEqual => least != greatest || least != key,
+        ComparisonOp::LessThan => key < greatest.as_slice(),
+        ComparisonOp::LessThanOrEqual => key <= greatest.as_slice(),
+        ComparisonOp::GreaterThan => key > least.as_slice(),
+        _ => key >= least.as_slice(),
+    });
     if found {
         Some(true)
     } else if result.has_null {
@@ -882,16 +889,15 @@ fn execute_subquery(
         let result = result.as_ref().as_ref().map_err(Clone::clone)?;
         return Ok(Vector::constant(&subquery_value(subquery, result, None, return_type)?));
     }
+    if let (true, Some(child), SubqueryKind::Any(op)) = (correlated.is_empty(), child, subquery.kind) {
+        return execute_any(subquery, op, child, input);
+    }
     let columns = correlated
         .iter()
         .map(|c| execute(c, input))
         .collect::<Result<Vec<_>>>()?;
     let keyed: Vec<_> = columns.iter().map(|c| (c, modifiers)).collect();
-    let row_keys = if keyed.is_empty() {
-        vec![Vec::new(); count]
-    } else {
-        create_sort_keys(&keyed, count)?
-    };
+    let row_keys = create_sort_keys(&keyed, count)?;
     let child_values = child.map(|c| execute(c, input)).transpose()?;
     let child_keys = child_values
         .as_ref()
@@ -920,6 +926,61 @@ fn execute_subquery(
             _ => subquery_value(subquery, result, child_key, return_type)?,
         };
         output.set_value(row, &value)?;
+    }
+    Ok(output)
+}
+
+/// `child op ANY (...)` of a subquery that runs once for all rows: its result is taken once for the chunk, not for each
+/// row, as the threads of the query wait for each other there.
+fn execute_any(subquery: &BoundSubquery, op: ComparisonOp, child: &BoundExpr, input: &DataChunk) -> Result<Vector> {
+    let count = input.len();
+    let values = execute(child, input)?;
+    let mut output = Vector::new(LogicalType::BOOLEAN, count.max(1));
+    if count == 0 {
+        return Ok(output);
+    }
+    let result = subquery_result(subquery, &[], &[]);
+    let result = result.as_ref().as_ref().map_err(Clone::clone)?;
+    // ANY over nothing is false, even for NULL
+    if result.rows == 0 {
+        return Ok(Vector::constant(&Value::boolean(false)));
+    }
+    let mut unknown = Vec::new();
+    let answers = output.data_mut::<bool>();
+    let mut answer = |row: usize, answer: Option<bool>| match answer {
+        Some(answer) => answers[row] = answer,
+        None => unknown.push(row),
+    };
+    if subquery.row && matches!(op, ComparisonOp::Equal | ComparisonOp::NotEqual) {
+        for row in 0..count {
+            answer(row, any_row_matches(result, op, &values.get_value(row)));
+        }
+    } else {
+        let format = values.to_unified(count);
+        let modifiers = OrderModifiers {
+            order: OrderType::Ascending,
+            nulls: NullOrder::NullsLast,
+        };
+        // of two different values, one differs from any
+        let all_differ = op == ComparisonOp::NotEqual && result.keys.len() > 1;
+        let mut keys = SortKeys::default();
+        if !all_differ {
+            keys.append(&[(&values, modifiers)], count)?;
+        }
+        for row in 0..count {
+            let valid = format.validity.is_valid(format.sel.get(row));
+            answer(
+                row,
+                match valid {
+                    true if all_differ => Some(true),
+                    true => any_matches(result, op, &keys[row]),
+                    false => None,
+                },
+            );
+        }
+    }
+    for row in unknown {
+        output.set_null(row, true);
     }
     Ok(output)
 }

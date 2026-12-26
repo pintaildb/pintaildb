@@ -1467,6 +1467,21 @@ impl KeyTable {
         self.rows.words.len() * std::mem::size_of::<u64>() + self.bytes.capacity()
     }
 
+    /// How many groups it has.
+    pub fn len(&self) -> usize {
+        self.groups
+    }
+
+    /// What the slot of a group takes.
+    pub fn group_bytes(&self) -> usize {
+        self.rows.stride * std::mem::size_of::<u64>()
+    }
+
+    /// How many rows `block` has.
+    pub fn rows_of(&self, block: &RowBlock) -> usize {
+        block.words.len() / self.row_width(block)
+    }
+
     pub fn takes(&self, lists: &[StateList]) -> bool {
         self.rows.takes(lists)
     }
