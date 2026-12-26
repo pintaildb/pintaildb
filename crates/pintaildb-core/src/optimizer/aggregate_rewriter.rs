@@ -660,8 +660,7 @@ pub(super) fn is_not_null(op: &LogicalOperator, expr: &BoundExpr, root: &Logical
                 return false;
             }
             // unknown statistics are no proof
-            super::statistics::table_statistics(table)
-                .and_then(|all| all.get(column).cloned())
+            super::statistics::column_statistics(table, column)
                 .is_some_and(|stats| stats.can_be_valid && !stats.can_be_null)
         }
         K::CteRef {

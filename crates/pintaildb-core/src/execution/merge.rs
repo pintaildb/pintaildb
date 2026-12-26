@@ -264,15 +264,15 @@ impl PhysicalMergeInto {
             .filter_map(|position| Some(position - removed.binary_search(position).err()?))
             .collect();
         let left = count - removed.len();
+        let columns: Vec<usize> = updates
+            .values()
+            .flat_map(|update| update.iter().map(|(c, _)| *c))
+            .collect();
         if !has_keys {
-            table.rows_updated_in_place(updated.iter().copied());
+            table.rows_updated_in_place(updated.iter().copied(), &columns);
         }
         drop(storage);
         if !has_keys {
-            let columns: Vec<usize> = updates
-                .values()
-                .flat_map(|update| update.iter().map(|(c, _)| *c))
-                .collect();
             table.rows_updated(updated, &columns, left);
         }
 

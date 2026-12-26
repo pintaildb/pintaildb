@@ -11082,7 +11082,7 @@ impl PhysicalOperator for PhysicalUpdate {
         // C++ keeps statistics as rows are written, and an update only widens them: what is known
         // of the rows before has to be there for the updated values to add to
         if !moves_rows {
-            crate::optimizer::statistics::warm_statistics(&self.table);
+            crate::optimizer::statistics::warm_statistics(&self.table, &self.columns);
         }
         self.table.claim_rows(updates.keys().copied(), count, !moves_rows)?;
         if updates.is_empty() {
@@ -11092,7 +11092,7 @@ impl PhysicalOperator for PhysicalUpdate {
             return Ok(());
         }
         if !moves_rows && self.update_in_file(&updates)? {
-            self.table.rows_updated_in_place(updates.keys().copied());
+            self.table.rows_updated_in_place(updates.keys().copied(), &self.columns);
             self.table.rows_updated(updates.keys().copied(), &self.columns, count);
             let changed = ColumnDataCollection::new(self.table.types());
             *self.output.lock() = changed_rows_output(&self.types, changed, updates.len() as u64, false);
@@ -11188,7 +11188,7 @@ impl PhysicalOperator for PhysicalUpdate {
             removed.sort_unstable();
             self.table.rows_moved(&removed, count);
         } else {
-            self.table.rows_updated_in_place(updates.keys().copied());
+            self.table.rows_updated_in_place(updates.keys().copied(), &self.columns);
             drop(storage);
             self.table.rows_updated(updates.keys().copied(), &self.columns, count);
         }
