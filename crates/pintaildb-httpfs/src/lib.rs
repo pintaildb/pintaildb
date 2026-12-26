@@ -430,6 +430,7 @@ fn status_error(response: &Response, method: Method, url: &str) -> Error {
     let details = if response.status == 416 {
         " This could mean the file was changed. Try disabling the pintaildb http metadata cache if enabled, and confirm \
          the server supports range requests."
+            .to_string()
     } else {
         retry::throttled_hint(response)
     };
@@ -442,6 +443,7 @@ fn status_error(response: &Response, method: Method, url: &str) -> Error {
             status_message(response.status)
         ),
     )
+    .with_status(response.status)
 }
 
 /// `HTTPFileInfoParser::TryParseContentRange`: the size of the whole file in `bytes a-b/size`.
@@ -889,7 +891,8 @@ fn file_info(url: &str, params: &HttpParams) -> Result<Option<FileInfo>> {
     if head.status == 404 {
         return Ok(None);
     }
-    if head.status == 301 {
+    // one that asks for fewer requests was asked often enough by now, and a GET would be as many again
+    if head.status == 301 || retry::is_throttled(&head) {
         return Err(status_error(&head, Method::Head, url));
     }
     // a server that refuses HEAD: the first two bytes, whose Content-Range has the size
@@ -1987,6 +1990,57 @@ mod tests {
         assert_eq!((stats.size, stats.is_directory), (100_000, false));
     }
 
+    /// A server that asks for fewer requests gets no GETs after the HEADs, which would double the wait for the error;
+    /// one that refuses HEAD itself does.
+    #[test]
+    fn a_throttled_head_is_the_answer() {
+        let server = TestServer::start();
+        server.put("f.bin", data());
+        let b = &server.behaviour;
+        let quick = Settings(vec![("http_retry_wait_ms", "1"), ("http_retry_backoff", "1")]);
+        // what opening gives with `left` HEADs answered so, and how many HEADs and GETs that took
+        let open = |status: &'static str, headers: &'static str, left: usize| {
+            *b.refuse_heads.lock().unwrap() = Some((status, headers, left));
+            b.heads.store(0, Ordering::SeqCst);
+            b.gets.store(0, Ordering::SeqCst);
+            let opened = HttpFileSystem.open(&server.url("f.bin"), OpenFlags::READ, &quick);
+            let opened = opened.map(|file| file.size().unwrap()).map_err(|e| e.to_string());
+            *b.refuse_heads.lock().unwrap() = None;
+            (opened, b.heads.load(Ordering::SeqCst), b.gets.load(Ordering::SeqCst))
+        };
+        for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+            // for ever: the first try, three retries and five more
+            let (opened, heads, gets) = open(status, "", usize::MAX);
+            let error = opened.unwrap_err();
+            let url = server.url("f.bin");
+            assert!(
+                error.contains(&format!(
+                    "HTTP HEAD error on '{url}' (HTTP {status}) The server asked for fewer requests: "
+                )),
+                "{error}"
+            );
+            assert_eq!((heads, gets), (9, 0), "{status}");
+            // a few times
+            assert_eq!(open(status, "", 3), (Ok(100_000), 4, 0), "{status}");
+        }
+        let none = Settings(vec![("http_retries", "0")]);
+        *b.refuse_heads.lock().unwrap() = Some(("429 Too Many Requests", "Retry-After: 20\r\n", 1));
+        let error = HttpFileSystem
+            .open(&server.url("f.bin"), OpenFlags::READ, &none)
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains(" asked for fewer requests, and to wait 20 s: "),
+            "{error}"
+        );
+        for status in ["403 Forbidden", "405 Method Not Allowed", "501 Not Implemented"] {
+            let (opened, _, gets) = open(status, "", usize::MAX);
+            assert_eq!((opened, gets), (Ok(100_000), 1), "{status}");
+        }
+    }
+
     #[test]
     fn a_server_that_ignores_ranges_sends_the_file_once() {
         let server = TestServer::start();
@@ -2017,9 +2071,8 @@ mod tests {
             .open(&server.url("f.bin"), OpenFlags::READ, &quick)
             .unwrap();
         assert_eq!(file.size().unwrap(), 100_000);
-        // HEAD fails nine times (the first try, three retries and five more, as a 503 asks for fewer requests), then the
-        // ranged GET it falls back to, as often
-        server.behaviour.fail_next.store(18, Ordering::SeqCst);
+        // HEAD fails nine times: the first try, three retries and five more, as a 503 asks for fewer requests
+        server.behaviour.fail_next.store(9, Ordering::SeqCst);
         let error = HttpFileSystem
             .open(&server.url("f.bin"), OpenFlags::READ, &quick)
             .err()
@@ -2027,14 +2080,14 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "HTTP Error: HTTP GET error on '{}' (HTTP 503 Service Unavailable) The server asked for fewer requests: \
+                "HTTP Error: HTTP HEAD error on '{}' (HTTP 503 Service Unavailable) The server asked for fewer requests: \
                  the setting http_retries says how often they are sent again.",
                 server.url("f.bin")
             )
         );
         let none = Settings(vec![("http_retries", "0")]);
-        // without retries, one failure of each request is enough
-        server.behaviour.fail_next.store(2, Ordering::SeqCst);
+        // without retries, one failure is enough
+        server.behaviour.fail_next.store(1, Ordering::SeqCst);
         assert!(
             HttpFileSystem
                 .open(&server.url("f.bin"), OpenFlags::READ, &none)

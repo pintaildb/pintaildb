@@ -2,15 +2,16 @@
 
 use std::sync::Arc;
 
-use pintaildb_common::types::{ListEntry, LogicalType};
-use pintaildb_common::vector::{DataChunk, UnifiedFormat, Vector};
+use pintaildb_common::types::LogicalType;
+use pintaildb_common::vector::{DataChunk, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_core::function::udf::{
     AggregateUdf, ScalarUdf, ScalarUdfBindInput, ScalarUdfExecutor, ScalarUdfOverload, ScalarUdfSet, UdfState,
     UserFunctions, user_aggregate_function, user_aggregate_set,
 };
 
-use crate::moments::{Buffers, MAX_INPUTS, Moments};
+use crate::moments::{Buffers, Moments};
+use crate::rows::{Lists, Taken, by_state, double, inputs_type, invalid, not_finite, set_list, state_mut};
 use crate::solve::fit;
 
 /// What the regressions give: the model.
@@ -22,10 +23,6 @@ fn model_type() -> LogicalType {
         ("rank".to_string(), LogicalType::INTEGER),
         ("r2".to_string(), LogicalType::DOUBLE),
     ])
-}
-
-fn inputs_type() -> LogicalType {
-    LogicalType::list(LogicalType::DOUBLE)
 }
 
 pub(crate) fn register(functions: &UserFunctions) -> Result<()> {
@@ -50,52 +47,6 @@ pub(crate) fn register(functions: &UserFunctions) -> Result<()> {
             function: Arc::new(Predict),
         }],
     })
-}
-
-fn invalid(message: String) -> Error {
-    Error::new(ErrorKind::InvalidInput, message)
-}
-
-/// The lists of DOUBLEs of a vector, by row.
-struct Lists {
-    entries: UnifiedFormat,
-    values: UnifiedFormat,
-    /// whether no value of any list is NULL
-    all_valid: bool,
-}
-
-impl Lists {
-    fn new(vector: &Vector, count: usize) -> Self {
-        let mut vector = vector.clone();
-        vector.flatten(count);
-        let size = vector.list_size();
-        let values = vector.list_child().to_unified(size);
-        let all_valid = (0..size).all(|at| values.is_valid(at));
-        Self {
-            entries: vector.to_unified(count),
-            values,
-            all_valid,
-        }
-    }
-
-    /// Where the values of the list of `row` are; `None` where it is NULL or has a NULL.
-    fn range(&self, row: usize) -> Option<std::ops::Range<usize>> {
-        if !self.entries.is_valid(row) {
-            return None;
-        }
-        let entry = self.entries.data::<ListEntry>()[self.entries.sel.get(row)];
-        let range = entry.offset as usize..(entry.offset + entry.length) as usize;
-        (self.all_valid || range.clone().all(|at| self.values.is_valid(at))).then_some(range)
-    }
-
-    fn value(&self, at: usize) -> f64 {
-        self.values.data::<f64>()[self.values.sel.get(at)]
-    }
-}
-
-/// The DOUBLE of `row`, `None` where it is NULL.
-fn double(values: &UnifiedFormat, row: usize) -> Option<f64> {
-    values.is_valid(row).then(|| values.data::<f64>()[values.sel.get(row)])
 }
 
 /// `linear_regression(y, x)`, and with `ridge` `ridge_regression(y, x, alpha)`.
@@ -128,12 +79,6 @@ impl RegressionState {
     }
 }
 
-fn state(state: &mut UdfState) -> Result<&mut RegressionState> {
-    state
-        .downcast_mut()
-        .ok_or_else(|| Error::new(ErrorKind::Internal, "a state of another aggregate"))
-}
-
 impl Regression {
     fn name(&self) -> &'static str {
         if self.ridge {
@@ -141,26 +86,6 @@ impl Regression {
         } else {
             "linear_regression"
         }
-    }
-
-    /// An error unless a model can have `inputs` inputs.
-    fn check_inputs(&self, inputs: usize) -> Result<()> {
-        match inputs {
-            0 => Err(invalid(format!("{}: the list of inputs is empty", self.name()))),
-            1..=MAX_INPUTS => Ok(()),
-            _ => Err(invalid(format!(
-                "{}: a model can have {MAX_INPUTS} inputs at most, got {inputs}",
-                self.name()
-            ))),
-        }
-    }
-
-    fn not_finite(&self, input: Option<usize>, value: f64) -> Error {
-        let what = input.map_or("y".to_string(), |input| format!("input {}", input + 1));
-        invalid(format!(
-            "{}: {what} is {value}; leave such rows out, for example with FILTER (WHERE isfinite(...))",
-            self.name()
-        ))
     }
 }
 
@@ -174,8 +99,7 @@ impl AggregateUdf for Regression {
         let y = input.column(0).to_unified(count);
         let x = Lists::new(input.column(1), count);
         let alpha = self.ridge.then(|| input.column(2).to_unified(count));
-        // the rows that count, of each state together: (state, row, first value)
-        let mut taken: Vec<(usize, usize, std::ops::Range<usize>)> = Vec::with_capacity(count);
+        let mut taken = Vec::with_capacity(count);
         for (row, &of) in rows.iter().enumerate().take(count) {
             let Some(values) = x.range(row).filter(|_| y.is_valid(row)) else {
                 continue;
@@ -184,43 +108,23 @@ impl AggregateUdf for Regression {
                 let Some(alpha) = double(alpha, row) else {
                     continue;
                 };
-                state(states[of])?.set_alpha(alpha)?;
+                state_mut::<RegressionState>(states[of])?.set_alpha(alpha)?;
             }
-            taken.push((of, row, values));
-        }
-        if !taken.is_sorted_by_key(|&(of, ..)| of) {
-            taken.sort_by_key(|&(of, ..)| of);
+            taken.push(Taken { of, row, values });
         }
         let mut buffers = Buffers::default();
         let mut values = Vec::new();
-        for group in taken.chunk_by(|a, b| a.0 == b.0) {
-            let inputs = group[0].2.len();
-            self.check_inputs(inputs)?;
+        for group in by_state(&mut taken) {
             // by column, y as the last
-            values.clear();
-            values.resize((inputs + 1) * group.len(), 0.0);
-            for (at, (_, row, range)) in group.iter().enumerate() {
-                if range.len() != inputs {
-                    return Err(invalid(format!(
-                        "{}: the lists of inputs of a model must all have the same length, got {inputs} and {}",
-                        self.name(),
-                        range.len()
-                    )));
-                }
-                for (input, from) in range.clone().enumerate() {
-                    let value = x.value(from);
-                    if !value.is_finite() {
-                        return Err(self.not_finite(Some(input), value));
-                    }
-                    values[input * group.len() + at] = value;
-                }
-                let value = y.data::<f64>()[y.sel.get(*row)];
+            let inputs = x.columns(self.name(), group, &mut values)?;
+            for taken in group {
+                let value = y.data::<f64>()[y.sel.get(taken.row)];
                 if !value.is_finite() {
-                    return Err(self.not_finite(None, value));
+                    return Err(not_finite(self.name(), None, value));
                 }
-                values[inputs * group.len() + at] = value;
+                values.push(value);
             }
-            state(states[group[0].0])?
+            state_mut::<RegressionState>(states[group[0].of])?
                 .moments
                 .add(inputs + 1, &values, &mut buffers)?;
         }
@@ -229,7 +133,10 @@ impl AggregateUdf for Regression {
 
     fn combine(&self, sources: &mut [&mut UdfState], targets: &mut [&mut UdfState]) -> Result<()> {
         for (source, target) in sources.iter_mut().zip(targets.iter_mut()) {
-            let (source, target) = (state(source)?, state(target)?);
+            let (source, target) = (
+                state_mut::<RegressionState>(source)?,
+                state_mut::<RegressionState>(target)?,
+            );
             if let Some(alpha) = source.alpha {
                 target.set_alpha(alpha)?;
             }
@@ -240,7 +147,7 @@ impl AggregateUdf for Regression {
 
     fn finalize(&self, states: &mut [&mut UdfState], result: &mut Vector) -> Result<()> {
         for (row, of) in states.iter_mut().enumerate() {
-            let of = state(of)?;
+            let of = state_mut::<RegressionState>(of)?;
             let Some(model) = fit(&of.moments, of.alpha.unwrap_or(0.0))? else {
                 result.set_null(row, true);
                 continue;
@@ -249,11 +156,7 @@ impl AggregateUdf for Regression {
                 return Err(Error::new(ErrorKind::Internal, "a model has five fields"));
             };
             intercept.data_mut::<f64>()[row] = model.intercept;
-            let from = weights.list_size();
-            weights.set_list_size(from + model.weights.len());
-            weights.list_child_mut().data_mut::<f64>()[from..from + model.weights.len()]
-                .copy_from_slice(&model.weights);
-            weights.data_mut::<ListEntry>()[row] = ListEntry::new(from as u64, model.weights.len() as u64);
+            set_list(weights, row, &model.weights);
             n.data_mut::<i64>()[row] = model.rows as i64;
             rank.data_mut::<i32>()[row] = model.rank as i32;
             r2.data_mut::<f64>()[row] = model.r2.unwrap_or(0.0);

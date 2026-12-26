@@ -16,7 +16,9 @@ published on GitHub Pages first (`https://pintaildb.github.io/pintaildb/`) and l
 | `README.md` | first visit on GitHub | the front door; links to the site |
 | `docs/ARCHITECTURE.md`, `QUERY_OPTIMIZER.md`, `PORTING_GUIDE.md`, `*_DESIGN.md`, `REMAINING_WORK.md`, `STATUS*.md`, `UPSTREAM_SYNC.md`, `CPP_COMPARISON.md` | contributors | developer docs; linked from an "Internals" section, not rewritten |
 | `docs/PYTHON.md`, `docs/NOTEBOOK.md` | users | moved into the manual (the old paths become one-line pointers) |
-| `crates/*/README.md` | crate users on crates.io | stay as they are (purpose + files table) |
+| `crates/*/README.md` | who uses a crate, on GitHub | what the crate is and how to use it, with examples |
+| `crates/*/CRATES.md` | who uses a crate, on crates.io | the same, for the crate's page there |
+| `crates/*/DESIGN.md` | contributors | how the crate works inside, where to add things, a table of its files |
 | `CHANGELOG.md` | users | included in the manual as the release notes page |
 
 There is no SQL reference and no function reference. `pintaildb_functions()` has `description`,
