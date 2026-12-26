@@ -64,6 +64,38 @@ fn spilled_joins_keep_their_strings() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+/// A build side of more than a million rows that spills gives freed memory back to the system before the probe starts:
+/// the rows that stayed in memory, their strings and keys are as before.
+#[test]
+fn large_spilled_build_keeps_its_rows() {
+    let directory = std::env::temp_dir().join(format!("pintail-join-spill-large-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let mut c = db.connect().unwrap();
+    run(&mut c, &format!("SET temp_directory = '{}'", directory.display()));
+    run(&mut c, "SET threads = 4");
+    // the larger table is the build side, as written
+    run(&mut c, "SET disabled_optimizers = 'join_order,build_side_probe_side'");
+    run(
+        &mut c,
+        "CREATE TABLE build AS SELECT i AS k, 'the tag of the build row numbered ' || i AS t FROM range(1100000) r(i)",
+    );
+    run(
+        &mut c,
+        "CREATE TABLE probe AS SELECT i * 5 AS k FROM range(300000) r(i)",
+    );
+    let query = "SELECT count(*), count(t), sum(strlen(t)), sum(hash(p.k, b.k, t)::HUGEINT) \
+                 FROM probe p LEFT JOIN build b ON p.k = b.k";
+    let unlimited = one(&mut c, query);
+    assert_eq!(unlimited[..2], ["300000".to_string(), "220000".into()]);
+    run(&mut c, "SET memory_limit = '64MiB'");
+    assert_eq!(one(&mut c, query), unlimited);
+    drop(c);
+    drop(db);
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
 #[test]
 fn byte_lengths_of_selected_strings() {
     let db = Database::open_in_memory().unwrap();

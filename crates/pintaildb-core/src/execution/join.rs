@@ -444,6 +444,10 @@ const UNMATCHED_MORSEL_ROWS: usize = 4 * STANDARD_VECTOR_SIZE;
 /// How many build rows it takes to put them together and look up their keys on more than one thread.
 const MIN_PARALLEL_BUILD_ROWS: usize = 16_384;
 
+/// From how many build rows a join that spilled gives freed memory back to the system once its tables are made
+/// ([`pintaildb_common::alloc::give_back_freed`]). With fewer it frees too little for the time that takes.
+const GIVE_BACK_ROWS: usize = 1_000_000;
+
 /// A key of a hash join. A single integer key column (not `IS NOT DISTINCT FROM`, so never NULL) is its value as
 /// a word, which hashes and compares at once, and two such columns are a pair of words; a single VARCHAR key column is the bytes of its string; other keys are
 /// the bytes of [`create_row_keys`]. All keys of a join are of one kind, the one [`key_kind`] picks from the
@@ -4233,6 +4237,12 @@ impl PhysicalOperator for PhysicalJoin {
             );
         }
         let mut finished = Self::finish_build(&mut build, threads, total_count, has_null_key);
+        // the rows were copied to columns and to files, and what they took before lies free between blocks that stay; the
+        // probe and the partitions read back take new memory on top of it. A build that is all in memory reads nothing
+        // back, and its peak stays as it is.
+        if !complete && total_count >= GIVE_BACK_ROWS {
+            pintaildb_common::alloc::give_back_freed();
+        }
         if !self.range.is_empty() {
             finished.range = Some(self.range_index(&finished.data, finished.count)?);
         }
