@@ -1988,6 +1988,12 @@ test('cells and tables copy where the browser offers no clipboard', async ({ pag
   await expect(editor).toHaveText('two');
 });
 
+test('the status bar shows the page’s own version', async ({ page }) => {
+  await open(page);
+  const { version } = JSON.parse(readFileSync('package.json', 'utf8'));
+  await expect(page.locator('footer')).toContainText(`Notebook ${version}`);
+});
+
 test('the data moves into the sidebar and back, and the choice stays', async ({ page }) => {
   await open(page);
   const panel = page.locator('aside.data');

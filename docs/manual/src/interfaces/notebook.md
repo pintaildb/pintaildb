@@ -942,6 +942,8 @@ named cells, in order. Click one to go to its cell. As you scroll, the one at th
 
 ## Appearance
 
+The status bar shows PintailDB's version and the notebook page's own.
+
 The **⋯** menu in the header has the theme (System, Light or Dark) and the colour: **Teal** (the default), **Indigo**,
 **Amber** (paper and brown ink) or **Contrast** (black and white), each with a light and a dark side. The browser
 remembers both, and charts follow light or dark.

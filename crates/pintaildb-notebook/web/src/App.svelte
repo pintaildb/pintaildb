@@ -2118,7 +2118,7 @@
         <span>{transaction ? (transaction.aborted ? 'The transaction failed' : 'A transaction is open') : 'No open transaction'}</span>
       {/if}
       <span class="sp"></span>
-      <span>PintailDB {conn.info.version}</span><span>{Object.keys(shown).length} {Object.keys(shown).length === 1 ? 'cell' : 'cells'}</span>
+      <span>PintailDB {conn.info.version}</span><span>Notebook {__NOTEBOOK_VERSION__}</span><span>{Object.keys(shown).length} {Object.keys(shown).length === 1 ? 'cell' : 'cells'}</span>
       {#if conn.info.shared}
         <span class="who">
           {conn.info.shared.user}
