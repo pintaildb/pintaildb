@@ -99,7 +99,7 @@
 ### Fixes
 
 - A `GROUP BY` over tens of millions of rows with millions of groups could run forever where one group has many of the later
-  rows ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+  rows ([#201](https://github.com/pintaildb/pintaildb/pull/201)).
 - With a database open read-only, temporary tables, views, macros, types, sequences and indexes can be changed and dropped, as in
   DuckDB. Before, every `DROP`, `INSERT`, `UPDATE`, `DELETE`, `ALTER` and `COMMENT` was refused there, also for temporary ones.
   `DROP INDEX`, and `COMMENT ON` a macro, type, sequence or index, now also find a temporary one without `temp.` before its name
