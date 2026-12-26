@@ -1,5 +1,5 @@
 //! What a query means: repeated terms of GROUP BY, fields of grouped structs, WITH in parentheses, prefix operators,
-//! simple CASE.
+//! simple CASE, parameters of lambdas named like columns.
 
 mod common;
 
@@ -805,5 +805,77 @@ fn fields_in_subqueries_that_are_no_group() {
                 "{sql}: {error}"
             );
         }
+    });
+}
+
+/// `m.a` in `lambda m: m.a` is a field of the parameter in every clause, also where a column or a table is called `m`.
+/// The C++ baseline differs here on purpose; the design notes of `pintaildb-core` say why.
+#[test]
+fn a_field_of_a_lambda_parameter_named_like_a_column_or_table() {
+    each_way(|conn| {
+        run(conn, "CREATE TABLE s AS SELECT {'a': unnest([2, 3, 4])} AS m");
+        run(
+            conn,
+            "CREATE TABLE t AS SELECT {'a': {'b': 7}} AS m, 7 AS x, NULL::INTEGER[] AS r",
+        );
+        check(
+            conn,
+            &[
+                // a column
+                ("SELECT list_transform([{'a': 1}], lambda m: m.a) FROM s", "[1] [1] [1]"),
+                ("SELECT [m.a for m in [{'a': 1}]] FROM s", "[1] [1] [1]"),
+                (
+                    "SELECT list_transform([{'a': {'b': 1}}], lambda m: m.a.b) FROM t",
+                    "[1]",
+                ),
+                (
+                    "SELECT list_transform([[{'a': 1}]], lambda x: list_transform(x, lambda m: m.a)) FROM t",
+                    "[[1]]",
+                ),
+                // a table
+                ("SELECT list_transform([{'x': 1}], lambda t: t.x) FROM t", "[1]"),
+                (
+                    "SELECT count(*) FROM t WHERE list_transform([{'x': 1}], lambda t: t.x) = [1]",
+                    "1",
+                ),
+                // the column, as the parameter has another name
+                (
+                    "SELECT list_transform([1], lambda a: m.a + a) FROM s ORDER BY m",
+                    "[3] [4] [5]",
+                ),
+                // other clauses
+                (
+                    "SELECT count(*) FROM s WHERE list_transform([{'a': 1}], lambda m: m.a) = [1]",
+                    "3",
+                ),
+                (
+                    "SELECT count(*) FROM s JOIN t ON list_transform([{'a': 1}], lambda m: m.a) = [1]",
+                    "3",
+                ),
+                (
+                    "SELECT count(*) FROM s GROUP BY list_transform([{'a': 1}], lambda m: m.a)",
+                    "3",
+                ),
+                (
+                    "SELECT count(*) FROM s HAVING list_transform([{'a': 1}], lambda m: m.a) = [1]",
+                    "3",
+                ),
+                // in an aggregate and in subqueries, whose aggregates are their own
+                (
+                    "SELECT sum(list_sum(list_transform([{'a': 1}], lambda m: m.a))) FROM s",
+                    "3",
+                ),
+                (
+                    "SELECT (SELECT list_transform([{'a': 1}], lambda m: m.a)) FROM s",
+                    "[1] [1] [1]",
+                ),
+                (
+                    "SELECT (SELECT sum(list_sum(list_transform([{'a': 1}], lambda m: m.a)))) FROM s",
+                    "1 1 1",
+                ),
+            ],
+        );
+        run(conn, "UPDATE t SET r = list_transform([{'a': 1}], lambda m: m.a)");
+        check(conn, &[("SELECT r FROM t", "[1]")]);
     });
 }
