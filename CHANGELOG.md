@@ -243,6 +243,9 @@
 - A filter on a SYSTEM sample of a table in a file, as in `FROM t TABLESAMPLE 10% (system) WHERE x > 5`, takes only from the
   rows of the sample. It gave the matching rows of the whole table
   ([#179](https://github.com/pintaildb/pintaildb/pull/179)).
+- `COPY ... TO` Parquet files with `PARTITION_BY` writes the same files on every run. With more partitions than
+  `partitioned_write_max_open_files`, the number of files of a partition and the rows in each could differ from run to run
+  ([#203](https://github.com/pintaildb/pintaildb/pull/203)).
 
 ### Performance
 
