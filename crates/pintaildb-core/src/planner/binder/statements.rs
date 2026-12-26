@@ -4542,6 +4542,7 @@ impl Binder<'_> {
     pub(super) fn bind_update(&mut self, update: &UpdateStatement) -> Result<BoundStatement> {
         self.with_ctes(&update.cte_map, |binder| {
             let (mut plan, table, row_id) = binder.bind_write_target(&update.table, "Can only update base table")?;
+            binder.note_default_sequences(&table)?;
             // the defaults of a table of a nested schema are bound in that schema
             if table.schema.contains(crate::catalog::SCHEMA_PATH_SEPARATOR) && binder.search_schema.is_none() {
                 binder.search_schema = Some(table.schema.clone());
@@ -4647,6 +4648,7 @@ impl Binder<'_> {
         let table = self
             .catalog
             .get_table(self.schema_of(&insert.table)?.as_deref(), &insert.table.name)?;
+        self.note_default_sequences(&table)?;
         // the defaults of a table of a nested schema are bound in that schema
         if table.schema.contains(crate::catalog::SCHEMA_PATH_SEPARATOR) && self.search_schema.is_none() {
             self.search_schema = Some(table.schema.clone());
