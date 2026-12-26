@@ -1,14 +1,15 @@
 name: Docs
 
-# Builds the documentation site in docs/site (SvelteKit, from the Markdown pages in docs/manual/src), with its
-# Pagefind search index. It publishes it to GitHub Pages (https://pintaildb.github.io/pintaildb/) only for a release:
-# when a v* tag is pushed, or when run by hand. A push to main publishes nothing; pull requests only check that it
+# Builds the documentation site in docs/site (SvelteKit, from the Markdown pages in docs/manual/src and the posts in
+# docs/blog), with its Pagefind search index. It publishes it to GitHub Pages (https://pintaildb.github.io/pintaildb/)
+# on every push to main, so each merge goes live, and when a v* tag is pushed. Pull requests only check that it
 # builds. The build fails on a link to a page or heading that doesn't exist.
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   pull_request:
-    paths: ["CHANGELOG.md", "docs/manual/**", "docs/site/**", ".github/workflows/docs.yml"]
+    paths: ["CHANGELOG.md", "docs/manual/**", "docs/blog/**", "docs/site/**", ".github/workflows/docs.yml"]
   workflow_dispatch:
 
 permissions:

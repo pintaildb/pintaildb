@@ -30,7 +30,8 @@
 		}
 	}
 
-	const inDocs = $derived(page.url.pathname !== base + '/' && page.url.pathname !== base);
+	const inBlog = $derived(page.url.pathname.startsWith(base + '/blog'));
+	const inDocs = $derived(page.url.pathname !== base + '/' && page.url.pathname !== base && !inBlog);
 </script>
 
 <svelte:window {onkeydown} />
@@ -52,6 +53,7 @@
 			<a href="{base}/manual/" class:active={inDocs}>Docs</a>
 			<a href="{base}/getting-started/install/">Install</a>
 			<a href="{base}/sql/">SQL</a>
+				<a href="{base}/blog/" class:active={inBlog}>Blog</a>
 			<a href="{base}/functions/">Functions</a>
 		</nav>
 		<div class="spacer"></div>
