@@ -421,6 +421,8 @@
   their texts are decoded ([#173](https://github.com/pintaildb/pintaildb/pull/173)).
 - Reading some fields of a STRUCT column in a database file no longer reads the others: one of 20 fields is read 3 to 8 times as
   fast ([#182](https://github.com/pintaildb/pintaildb/pull/182)).
+- Reading lists, arrays and structs of a database file with a filter that keeps about one row in ten or fewer is up to 3 times
+  as fast on 8 threads, and takes less memory ([#185](https://github.com/pintaildb/pintaildb/pull/185)).
 - `x <> ANY (SELECT …)` and other comparisons with a subquery that the query can't turn into a join are 14 to 38 times as
   fast on one thread, and 60 times or more on eight. For every row, each thread asked for the subquery's result, one thread
   after another, so that more threads could make them slower
