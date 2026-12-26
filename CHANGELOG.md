@@ -290,6 +290,9 @@
   faster over different ASCII texts and numbers: `max(upper(s))` over 5 million rows takes 0.14 instead of 0.64 s on one thread. Over
   other texts, `upper`, `lower` and `reverse` take about 0.6 of the time
   ([#159](https://github.com/pintaildb/pintaildb/pull/159)).
+- GROUP BY on workers with about as many groups as rows no longer groups the rows twice: each worker finds out from its first
+  rows whether grouping them before it sends them is worth it. 60 million rows of as many groups on two workers take 3.9
+  instead of 5.0 s and 30% less memory ([#171](https://github.com/pintaildb/pintaildb/pull/171)).
 - `median`, `quantile_cont` and `quantile_disc` of many numbers, dates and times find their values on all threads, and no
   longer copy them all into one list first
   ([#148](https://github.com/pintaildb/pintaildb/pull/148)).
