@@ -383,6 +383,23 @@ impl std::fmt::Debug for dyn GroupVectors {
     }
 }
 
+/// What a scan reads of a column of a table: all of it, or only a field of a STRUCT column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanColumn {
+    pub column: usize,
+    /// the place of the field in the STRUCT, then of the field in that one, and so on; empty for the whole column
+    pub field: Vec<usize>,
+}
+
+impl From<usize> for ScanColumn {
+    fn from(column: usize) -> Self {
+        Self {
+            column,
+            field: Vec::new(),
+        }
+    }
+}
+
 pub trait TableSource: std::fmt::Debug + Send + Sync {
     /// The source as what it is, for the checkpoint that wrote it.
     fn as_any(&self) -> &dyn std::any::Any;
@@ -396,19 +413,20 @@ pub trait TableSource: std::fmt::Debug + Send + Sync {
     /// The rows of a group, with `columns` of the table in that order.
     fn read_group(&self, group: usize, columns: &[usize]) -> Result<DataChunk>;
     /// The rows of a group with `columns` of the table in that order, a vector at a time, where the source can read
-    /// them so; `None` where it reads the group with [`Self::read_group`].
-    fn group_vectors(&self, _group: usize, _columns: &[usize]) -> Result<Option<Box<dyn GroupVectors>>> {
+    /// them so; `None` where it reads the group with [`Self::read_group`], which gives whole columns. A field of a NULL
+    /// STRUCT is NULL.
+    fn group_vectors(&self, _group: usize, _columns: &[ScanColumn]) -> Result<Option<Box<dyn GroupVectors>>> {
         Ok(None)
     }
     /// Where each of `parts` parts of a group starts, and the group's end, when threads can each read a part of it on
     /// their own with [`Self::group_vectors`] or [`Self::column_vectors`] of `columns`, reading hardly anything
     /// twice; `None` where they would, or where a column is only read whole. The starts are of whole vectors.
-    fn part_starts(&self, _group: usize, _columns: &[usize], _parts: usize) -> Result<Option<Vec<usize>>> {
+    fn part_starts(&self, _group: usize, _columns: &[ScanColumn], _parts: usize) -> Result<Option<Vec<usize>>> {
         Ok(None)
     }
     /// A reader of `column` of a group a vector at a time, where the source can read it so; `None` where it reads
-    /// rows with [`Self::fetch_rows`].
-    fn column_vectors(&self, _group: usize, _column: usize) -> Result<Option<Box<dyn ColumnVectors>>> {
+    /// rows with [`Self::fetch_rows`], of whole columns.
+    fn column_vectors(&self, _group: usize, _column: &ScanColumn) -> Result<Option<Box<dyn ColumnVectors>>> {
         Ok(None)
     }
     /// Rows `rows` (ascending) of `column` of a group (`ColumnData::Select`): what a scan reads once a
@@ -601,7 +619,7 @@ pub struct DatabaseListing {
 }
 
 /// `TypeVisitor`: `visit` for a type and all types in it.
-fn each_type(ty: &LogicalType, visit: &mut dyn FnMut(&LogicalType)) {
+pub(crate) fn each_type(ty: &LogicalType, visit: &mut dyn FnMut(&LogicalType)) {
     visit(ty);
     match ty.id() {
         LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::Union => {
@@ -630,7 +648,8 @@ pub trait DatabaseList: Send + Sync + std::fmt::Debug {
 #[derive(Debug)]
 pub struct TableCursor {
     source: Arc<dyn TableSource>,
-    columns: Vec<usize>,
+    columns: Vec<ScanColumn>,
+    /// the types of the whole columns
     types: Vec<LogicalType>,
     next_group: usize,
     /// Whether groups and chunks line up, which lets a scan skip the groups it needn't read.
@@ -647,6 +666,22 @@ pub struct TableCursor {
 
 impl TableCursor {
     pub fn new(source: Arc<dyn TableSource>, columns: Vec<usize>, types: Vec<LogicalType>, group_rows: usize) -> Self {
+        Self::of_fields(
+            source,
+            columns.into_iter().map(ScanColumn::from).collect(),
+            types,
+            group_rows,
+        )
+    }
+
+    /// A cursor that reads only the fields that `columns` ask for, where the source can
+    /// ([`Self::gave_fields`]). `types` are those of the whole columns.
+    pub fn of_fields(
+        source: Arc<dyn TableSource>,
+        columns: Vec<ScanColumn>,
+        types: Vec<LogicalType>,
+        group_rows: usize,
+    ) -> Self {
         let aligned = Self::is_aligned(&*source, group_rows);
         let buffer = ColumnDataCollection::new(types.clone());
         Self {
@@ -669,6 +704,11 @@ impl TableCursor {
             let rows = source.group_rows(g);
             rows == group_rows || (g + 1 == groups && rows <= group_rows)
         })
+    }
+
+    /// Whether the chunk read last has the fields that the columns ask for, not the whole columns.
+    pub fn gave_fields(&self) -> bool {
+        self.vectors.is_some()
     }
 
     /// Chunk `index`, of chunks asked for in order.
@@ -725,7 +765,8 @@ impl TableCursor {
                 kept.append_shared(chunk);
             }
             self.first_chunk += skipped;
-            kept.append_shared(&self.source.read_group(self.next_group, &self.columns)?);
+            let columns: Vec<usize> = self.columns.iter().map(|column| column.column).collect();
+            kept.append_shared(&self.source.read_group(self.next_group, &columns)?);
             self.buffer = kept;
             self.next_group += 1;
         }
