@@ -430,6 +430,35 @@ fn shared_string_bytes_outlive_their_first_owner() {
     assert_eq!(values, ["short", "this string is longer than twelve bytes", "", "x"]);
 }
 
+/// Strings of every length around the inlined ones, up to the end of their bytes: an inlined one has none of the bytes
+/// after it, by which it would differ from the same string made alone.
+#[test]
+fn strings_of_adopted_bytes_have_only_their_own() {
+    for last in 0..=20 {
+        let lengths: Vec<usize> = (0..=20).chain([last]).collect();
+        let total: usize = lengths.iter().sum();
+        let bytes: Vec<u8> = (0..total).map(|i| b'a' + (i % 23) as u8).collect();
+        let ends: Vec<usize> = lengths
+            .iter()
+            .scan(0, |end, length| {
+                *end += length;
+                Some(*end)
+            })
+            .collect();
+        let mut vector = Vector::new(LogicalType::VARCHAR, ends.len());
+        vector.set_strs_owned(bytes.clone(), &ends);
+        let format = vector.to_unified(ends.len());
+        for (row, (&end, &length)) in ends.iter().zip(&lengths).enumerate() {
+            let expected = &bytes[end - length..end];
+            assert_eq!(format.str_at(row), expected);
+            if length <= StringT::INLINE_LENGTH {
+                let found = format.data::<StringT>()[row].inlined_words();
+                assert_eq!(found, StringT::inlined(expected).inlined_words());
+            }
+        }
+    }
+}
+
 #[test]
 fn rows_that_repeat_a_string_share_its_copy() {
     let long = "a string too long to be inlined ".repeat(40);

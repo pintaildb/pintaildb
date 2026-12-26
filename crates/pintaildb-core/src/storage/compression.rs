@@ -3463,16 +3463,20 @@ fn decode_alp_vector_runs<F: AlpFloat>(
         unpack_runs(after, bit_width, frame, None, 8, &mut encoded[..direct * 8]);
     }
     let (rest, rest_rows) = (&packed[direct * bit_width / 8..], rows - direct);
-    let mut slots = encoded[direct * 8..].as_chunks_mut::<8>().0.iter_mut();
+    let slots = encoded[direct * 8..].as_chunks_mut::<8>().0;
     if bit_width <= 57 {
+        // the slots of a group at a time: one iterator over all of them would be kept in memory from value to value
+        let mut slots = slots.chunks_mut(ALGORITHM_GROUP_SIZE);
         unpack_groups(rest, rest_rows, bit_width, |group| {
-            // the group first: a `zip` takes from its first iterator before it finds its second at an end
-            for (&value, slot) in group.iter().zip(slots.by_ref()) {
+            for (&value, slot) in group.iter().zip(slots.next().unwrap_or_default()) {
                 *slot = value.wrapping_add(frame).to_le_bytes();
             }
         });
     } else {
-        for (slot, value) in slots.zip(unpack(rest, rest_rows, bit_width, "an ALP vector")?) {
+        for (slot, value) in slots
+            .iter_mut()
+            .zip(unpack(rest, rest_rows, bit_width, "an ALP vector")?)
+        {
             *slot = (value as u64).wrapping_add(frame).to_le_bytes();
         }
     }
@@ -3599,7 +3603,7 @@ pub(crate) fn decode_alprd_vector<F: AlpFloat>(mut vector: &[u8], header: &Alprd
     let mut lefts = [0u64; ALP_VECTOR_SIZE];
     let mut slots = lefts[..rows].chunks_mut(ALGORITHM_GROUP_SIZE);
     unpack_groups(left, rows, left_width, |group| {
-        for (slot, &index) in slots.next().into_iter().flatten().zip(group) {
+        for (slot, &index) in slots.next().unwrap_or_default().iter_mut().zip(group) {
             *slot = dictionary[index as usize % ALPRD_MAX_DICTIONARY_SIZE];
         }
     });

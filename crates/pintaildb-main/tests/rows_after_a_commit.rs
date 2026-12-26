@@ -397,3 +397,230 @@ fn whatever_the_transaction_does() {
     println!("{} refused:\n{}", refused.len(), refused.join("\n"));
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
+
+/// A database with 5,000 rows in the file, and 30 in the log if `in_log`, and one in memory with the same.
+fn with_and_without_a_file(name: &str, in_log: bool) -> (PathBuf, Arc<DatabaseInstance>, Arc<DatabaseInstance>) {
+    let path = file(name);
+    let db = DatabaseInstance::open_file(&path, false).unwrap();
+    let memory = DatabaseInstance::new();
+    for db in [&db, &memory] {
+        run(
+            db,
+            "SET checkpoint_threshold='1TB'; PRAGMA disable_checkpoint_on_shutdown; CREATE TABLE t AS SELECT \
+             range::INTEGER AS i, (range % 50)::INTEGER AS v, 'k' || range AS s, 1 AS x FROM range(5000); CHECKPOINT",
+        );
+        if in_log {
+            run(db, "INSERT INTO t SELECT 5000 + range, 5, 'x', 1 FROM range(30)");
+        }
+    }
+    (path, db, memory)
+}
+
+/// All values of the rows, and how many have an id that another has too.
+fn all_rows(db: &Arc<DatabaseInstance>) -> String {
+    text(
+        db,
+        "SELECT count(*) || ' rows, ' || sum(hash(i, v, s)::HUGEINT) || ', new: ' || count(*) FILTER (i < 0) || \
+         ', same ids: ' || count(*) - count(DISTINCT rowid) FROM t",
+    )
+}
+
+/// What the file has when it is opened after a crash, and after a checkpoint and another opening.
+fn after_a_crash(path: &Path, steps: &str, expected: &str, wrong: &mut Vec<String>) {
+    for when in ["from the log", "from the file"] {
+        match DatabaseInstance::open_file(path, false) {
+            Ok(db) => {
+                let found = all_rows(&db);
+                if found != expected {
+                    wrong.push(format!("{steps}: {found} {when}, not {expected}"));
+                }
+                run(&db, "CHECKPOINT");
+            }
+            Err(error) => wrong.push(format!("{steps}: not opened {when}: {error}")),
+        }
+    }
+}
+
+/// The last rows go and others come, in the transaction that altered the table or after it: no row gets the id of one
+/// that is gone, by which the log would take it for that one.
+#[test]
+fn new_rows_after_the_last_ones_went() {
+    let alters = [
+        "ALTER TABLE t ADD COLUMN e INTEGER DEFAULT 3",
+        "ALTER TABLE t DROP COLUMN x",
+        "ALTER TABLE t ALTER v TYPE BIGINT",
+        "ALTER TABLE t ALTER v SET DEFAULT 5",
+        "ALTER TABLE t RENAME x TO y",
+        "ALTER TABLE t RENAME TO u; ALTER TABLE u RENAME TO t",
+        "COMMENT ON TABLE t IS 'c'",
+        "CREATE INDEX at_v ON t(v)",
+        "",
+    ];
+    let ends = [
+        "DELETE FROM t WHERE i >= 4990",
+        "DELETE FROM t WHERE i >= 5010",
+        "TRUNCATE t",
+    ];
+    let mut wrong = Vec::new();
+    for alter in alters {
+        for end in ends {
+            for (count, in_log) in [(3, true), (3, false), (60, true), (60, false)] {
+                let new =
+                    format!("INSERT INTO t BY NAME SELECT -1 - range AS i, 77 AS v, 'new' AS s FROM range({count})");
+                for steps in [
+                    format!("BEGIN; {alter}; {end}; {new}; COMMIT"),
+                    format!("BEGIN; {end}; {alter}; {new}; COMMIT"),
+                    format!("BEGIN; {end}; {new}; {alter}; COMMIT"),
+                    format!("BEGIN; {alter}; {end}; COMMIT; {new}; UPDATE t SET v = 78 WHERE i = -2"),
+                    format!("BEGIN; {alter}; {new}; {end}; COMMIT; {new}; DELETE FROM t WHERE i = -2"),
+                ] {
+                    let (path, db, memory) = with_and_without_a_file("ends", in_log);
+                    let mut refused = None;
+                    for db in [&db, &memory] {
+                        let mut connection = ClientContext::new(db.clone());
+                        for sql in steps.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                            if let Err(error) = connection.query(sql) {
+                                refused = Some(format!("{sql}: {error}"));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(refused) = refused {
+                        println!("refused: {steps}: {refused}");
+                        continue;
+                    }
+                    let expected = all_rows(&memory);
+                    let found = all_rows(&db);
+                    if found != expected {
+                        wrong.push(format!("{steps}: {found} after the commit, not {expected}"));
+                    }
+                    drop(db);
+                    after_a_crash(
+                        &path,
+                        &format!("rows in the log {in_log}: {steps}"),
+                        &expected,
+                        &mut wrong,
+                    );
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A transaction that altered the table is refused at its commit, as another changed the rows, and then done again.
+#[test]
+fn a_transaction_done_again_after_a_conflict() {
+    let others = [
+        "INSERT INTO t BY NAME SELECT -100 AS i, 1 AS v, 'other' AS s",
+        "UPDATE t SET v = 12 WHERE i = 9",
+        "DELETE FROM t WHERE i >= 5020",
+    ];
+    let works = [
+        "ALTER TABLE t ADD COLUMN e INTEGER DEFAULT 3; UPDATE t SET v = 6 WHERE i = 7",
+        "ALTER TABLE t DROP COLUMN x; DELETE FROM t WHERE i >= 4990",
+        "UPDATE t SET v = 6 WHERE i = 7; ALTER TABLE t ALTER v TYPE BIGINT",
+        "ALTER TABLE t RENAME x TO y; DELETE FROM t WHERE i = 7",
+    ];
+    let new = "INSERT INTO t BY NAME SELECT -1 - range AS i, 77 AS v, 'new' AS s FROM range(30)";
+    let (mut wrong, mut conflicts) = (Vec::new(), 0);
+    for other in others {
+        for work in works {
+            let steps = format!("{other} | {work}");
+            let (path, db, memory) = with_and_without_a_file("conflict", true);
+            let mut one = ClientContext::new(db.clone());
+            let other_done = std::cell::Cell::new(false);
+            // (another connection commits between the first two changes of the transaction)
+            let mut attempt = |beside: Option<&str>| -> Result<(), String> {
+                let done = (|| {
+                    one.query("BEGIN")?;
+                    one.query("SELECT count(*) FROM t")?;
+                    let (first, rest) = work.split_once("; ").unwrap();
+                    one.query(first)?;
+                    beside.into_iter().for_each(|sql| {
+                        other_done.set(ClientContext::new(db.clone()).query(sql).is_ok());
+                    });
+                    one.query(rest)?;
+                    one.query(new)?;
+                    one.query("COMMIT").map(|_| ())
+                })();
+                if done.is_err() {
+                    let _ = one.query("ROLLBACK");
+                }
+                done.map_err(|error| error.to_string())
+            };
+            if attempt(Some(other)).is_err() {
+                conflicts += 1;
+                if let Err(error) = attempt(None) {
+                    wrong.push(format!("{steps}: refused again: {error}"));
+                    continue;
+                }
+            }
+            drop(one);
+            // (the other one is refused where the table is altered already)
+            if other_done.get() {
+                run(&memory, other);
+            }
+            run(&memory, &format!("{work}; {new}"));
+            for db in [&db, &memory] {
+                run(db, "UPDATE t SET v = 9999 WHERE v = 77 AND i > -20");
+            }
+            let (found, expected) = (all_rows(&db), all_rows(&memory));
+            if found != expected {
+                wrong.push(format!("{steps}: {found} after the commit, not {expected}"));
+            }
+            drop(db);
+            after_a_crash(&path, &steps, &expected, &mut wrong);
+        }
+    }
+    assert!(conflicts > 0);
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Another transaction that is open while the table is altered reads what was there when it began, and what the other
+/// one did is all in the file.
+#[test]
+fn a_transaction_open_beside_an_alter() {
+    let works = [
+        "ALTER TABLE t ADD COLUMN e INTEGER DEFAULT 3; DELETE FROM t WHERE i >= 4990",
+        "UPDATE t SET v = 6 WHERE i = 7; ALTER TABLE t ALTER v TYPE BIGINT",
+        "ALTER TABLE t DROP COLUMN x; UPDATE t SET v = 6 WHERE i = 7",
+        "ALTER TABLE t RENAME x TO y; DELETE FROM t WHERE i = 7",
+    ];
+    let new = "INSERT INTO t BY NAME SELECT -1 - range AS i, 77 AS v, 'new' AS s FROM range(30)";
+    let last = "DELETE FROM t WHERE i BETWEEN -5 AND -1; UPDATE t SET v = 9999 WHERE v = 77";
+    let mut wrong = Vec::new();
+    for work in works {
+        for its_end in ["COMMIT", "ROLLBACK"] {
+            let steps = format!("{work}, beside one that ends with {its_end}");
+            let (path, db, memory) = with_and_without_a_file("open", true);
+            let mut beside = ClientContext::new(db.clone());
+            beside.query("BEGIN").unwrap();
+            let sum = "SELECT count(*) || ' ' || sum(hash(i, v, s)::HUGEINT) FROM t";
+            let mut read = || beside.query(sum).unwrap().value(0, 0).try_to_string().unwrap();
+            let before = read();
+            for db in [&db, &memory] {
+                run(db, &format!("BEGIN; {work}; {new}; COMMIT; {last}"));
+            }
+            let after = read();
+            if after != before {
+                wrong.push(format!("{steps}: the open one read {before}, then {after}"));
+            }
+            beside.query(its_end).unwrap();
+            drop(beside);
+            for db in [&db, &memory] {
+                run(
+                    db,
+                    "INSERT INTO t BY NAME SELECT -200 AS i, 8 AS v, 'late' AS s; DELETE FROM t WHERE i = -30",
+                );
+            }
+            let (found, expected) = (all_rows(&db), all_rows(&memory));
+            if found != expected {
+                wrong.push(format!("{steps}: {found} after the commit, not {expected}"));
+            }
+            drop(db);
+            after_a_crash(&path, &steps, &expected, &mut wrong);
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}

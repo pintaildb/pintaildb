@@ -1,12 +1,11 @@
 //! `naive_bayes`, `naive_bayes_predict` and `naive_bayes_proba`: Gaussian naive Bayes, which takes each input to follow a
 //! normal distribution of its own in each class.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use pintaildb_common::types::{ListEntry, LogicalType, LogicalTypeId};
+use pintaildb_common::types::{ListEntry, LogicalType};
 use pintaildb_common::vector::{DataChunk, UnifiedFormat, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_core::function::udf::{
@@ -15,6 +14,7 @@ use pintaildb_core::function::udf::{
 };
 
 use crate::columns::Columns;
+use crate::label::{Label, write_maps};
 use crate::moments::Buffers;
 use crate::rows::{Lists, Taken, add_list, by_state, different_lengths, inputs_type, invalid, set_list, state_mut};
 
@@ -64,49 +64,6 @@ pub(crate) fn register(functions: &UserFunctions) -> Result<()> {
         })?;
     }
     Ok(())
-}
-
-/// The label of a row, or a class. In the order of `ORDER BY`.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Label<'a> {
-    Boolean(bool),
-    Number(i64),
-    Text(Cow<'a, [u8]>),
-}
-
-impl<'a> Label<'a> {
-    /// The label of `row`, which is not NULL.
-    fn read(labels: &'a UnifiedFormat, ty: &LogicalType, row: usize) -> Self {
-        let at = labels.sel.get(row);
-        match ty.id() {
-            LogicalTypeId::Boolean => Self::Boolean(labels.data::<bool>()[at]),
-            LogicalTypeId::BigInt => Self::Number(labels.data::<i64>()[at]),
-            _ => Self::Text(Cow::Borrowed(labels.str_at(row))),
-        }
-    }
-
-    fn write(&self, labels: &mut Vector, row: usize) {
-        match self {
-            Self::Boolean(value) => labels.data_mut::<bool>()[row] = *value,
-            Self::Number(value) => labels.data_mut::<i64>()[row] = *value,
-            Self::Text(value) => labels.set_str(row, value),
-        }
-    }
-
-    fn into_owned(self) -> Label<'static> {
-        match self {
-            Self::Boolean(value) => Label::Boolean(value),
-            Self::Number(value) => Label::Number(value),
-            Self::Text(value) => Label::Text(Cow::Owned(value.into_owned())),
-        }
-    }
-
-    fn bytes(&self) -> usize {
-        match self {
-            Self::Text(value) => value.len(),
-            _ => 0,
-        }
-    }
 }
 
 /// `naive_bayes(label, x)`. As the regressions do, it leaves out rows with a NULL.
@@ -462,16 +419,7 @@ impl ScalarUdfExecutor for Classify {
             );
         }
         if self.probabilities {
-            result.set_list_size(values.len());
-            let [labels, probabilities] = result.list_child_mut().struct_children_mut() else {
-                return Err(Error::new(ErrorKind::Internal, "a map has keys and values"));
-            };
-            for (at, (label, _)) in values.iter().enumerate() {
-                Label::read(&models.labels, &models.ty, *label).write(labels, at);
-            }
-            for (slot, (_, probability)) in probabilities.data_mut::<f64>().iter_mut().zip(&values) {
-                *slot = *probability;
-            }
+            write_maps(result, &models.labels, &models.ty, &values)?;
         }
         Ok(())
     }
