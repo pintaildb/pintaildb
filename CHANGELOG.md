@@ -27,7 +27,24 @@
   then move the log, `a.db.wal`, away: the database opens as it was at its last checkpoint, without everything that came
   after it.
 
-  **Until you can update:** put `BEGIN` and `COMMIT` around every `MERGE` that deletes rows. Splitting it in two doesn't help.
+  **Until you can update:** put `BEGIN` and `COMMIT` around every `MERGE` that deletes rows, and run `CHECKPOINT` right after it,
+  because of the next fault. Splitting the `MERGE` in two doesn't help.
+
+- **Committed changes could be lost, in all versions up to 0.2.4,** without an error. It affects tables in a database file, and it
+  takes these steps, in one session or several, while the database is open:
+  - a transaction (`BEGIN` ... `COMMIT`) updates or deletes rows that were in the table before it;
+  - a later `UPDATE`, `DELETE` or `MERGE` changes the table again;
+  - new rows are inserted;
+  - another transaction updates or deletes some of these new rows. This last change is lost: updated rows keep their old values,
+    and deleted rows are still there.
+
+  A `CHECKPOINT` could then take forever, also the one at closing. If a program doesn't end for that reason, you can stop it:
+  the file isn't damaged, and everything but the lost changes is there when you open it again.
+
+  **What to check:** rows that were changed or deleted in a transaction after they had been added in the same session, before the
+  database was closed or a checkpoint ran. Lost changes are not in the file, so run them again.
+
+  **Until you can update:** run `CHECKPOINT` right after each transaction that updates or deletes rows.
 
 - **Reports with `GROUP BY` and a subquery could show wrong numbers or wrong groups, in all versions up to 0.2.4,** without an
   error, if three things come together:
@@ -85,6 +102,8 @@
 
 - A `MERGE` that deletes rows of a table without constraints no longer loses its updates and the rows inserted later when the file is
   opened again, and checkpoints after it work ([#163](https://github.com/pintaildb/pintaildb/pull/163)).
+- After a transaction that changed rows of a table, later transactions no longer lose their changes to rows added since, and a
+  checkpoint comes to an end ([#166](https://github.com/pintaildb/pintaildb/pull/166)).
 - In a correlated subquery of a query with `GROUP BY`, an expression over a column of the subquery's own is no longer taken for
   the same expression in the outer `GROUP BY`. This also holds for a table of the subquery that has the name of an outer one, for
   the parameter of a lambda, and for subqueries in subqueries ([#143](https://github.com/pintaildb/pintaildb/pull/143)).
