@@ -295,7 +295,9 @@ If not given, `rounds` is 100, `learning_rate` 0.1, `max_depth` 3 and `min_rows`
   number less the prediction so far, or for a class 1 or 0 less its probability. The predictions then move by `learning_rate` times the tree's.
   `value` has this product already, so a score is `start` plus the values of the leaves.
 - **Classes:** two classes have one score, the logarithm of the odds of the second. More have one each, a tree for each in every round, and
-  the probabilities are their softmax. A leaf's value is one step of Newton's method.
+  the probabilities are their softmax. A leaf's value is one step of Newton's method, for `k` classes times `(k - 1) / k` as in
+  scikit-learn's `GradientBoostingClassifier`. Its `HistGradientBoostingClassifier` leaves that out, so the same `learning_rate` learns faster
+  there.
 - **The same results as scikit-learn**, except for ties and inputs with more than 256 different values (§3.8). A fit ends early
   when no tree of a round has a split, as no later one would.
 - **The same model on every run:** the splits use whole numbers as in §3.8, the leaves come from an `ExactSum`, and what is left of a row

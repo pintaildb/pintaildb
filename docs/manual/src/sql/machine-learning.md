@@ -295,7 +295,8 @@ The settings follow `x` in the order `rounds, learning_rate, max_depth, min_rows
 | `max_depth` | 3 | the most questions of a tree one after another |
 | `min_rows` | 1 | the fewest rows that an answer of a tree comes from |
 
-Too many rounds learn the rows by heart. Compare a few settings on rows that the model has not seen, as above.
+Too many rounds learn the rows by heart. Compare a few settings on rows that the model has not seen, as above. With more than two
+classes each correction is a smaller one (two thirds of it for three classes), so try a larger `learning_rate` or more rounds there.
 
 A model has the fields of a forest and one more, `start`: the score of a row before the first tree, one for a number or for two
 classes, otherwise one for each class. `value` is what a tree adds to the score.
