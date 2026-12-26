@@ -160,6 +160,8 @@ fn views_and_macros() {
         ] {
             assert_eq!(one(&mut c, &sql), "n", "{sql}");
         }
+        run(&mut c, &format!("PRAGMA table_info('{view}')"));
+        refused(&mut c, "SELECT", &format!("DESCRIBE {view}"));
         let sql = format!("SELECT column_count FROM pintaildb_views() WHERE view_name = '{view}'");
         assert_eq!(one(&mut c, &sql), "1", "{sql}");
     }

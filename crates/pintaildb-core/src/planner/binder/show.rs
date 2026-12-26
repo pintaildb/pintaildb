@@ -592,16 +592,21 @@ impl Binder<'_> {
             .as_ref()
             .map_or_else(|| self.catalog.name.clone(), |session| session.database.clone());
         let other = !listed.database.eq_ignore_ascii_case(&current) && !listed.database.eq_ignore_ascii_case("temp");
+        self.only_listing(|binder| binder.view_columns_in(other.then_some(listed.database.as_str()), view))
+    }
+
+    /// Runs `bind`, which only gives the columns of a view: a sequence that the view calls does not advance.
+    fn only_listing<R>(&mut self, bind: impl FnOnce(&mut Self) -> R) -> R {
+        use std::sync::atomic::Ordering::Relaxed;
         let session = self.session.clone();
-        let lists = |lists: bool| {
-            session
-                .as_ref()
-                .is_some_and(|session| session.lists_columns.swap(lists, std::sync::atomic::Ordering::Relaxed))
-        };
-        let listed_before = lists(true);
-        let columns = self.view_columns_in(other.then_some(listed.database.as_str()), view);
-        lists(listed_before);
-        columns
+        let before = session
+            .as_ref()
+            .map(|session| session.lists_columns.swap(true, Relaxed));
+        let result = bind(self);
+        if let (Some(session), Some(before)) = (session, before) {
+            session.lists_columns.store(before, Relaxed);
+        }
+        result
     }
 
     fn view_columns_in(
@@ -974,7 +979,8 @@ impl Binder<'_> {
         let native_table = !(name.qualification.is_empty()
             && self.ctes.iter().any(|(n, ..)| n.eq_ignore_ascii_case(&name.name)))
             && matches!(self.entry_in_catalog(name)?, Ok(TableOrView::Table(_)));
-        let described = self.describe_entry(name)?;
+        // (DESCRIBE of such a view is refused, as in C++)
+        let described = self.only_listing(|binder| binder.describe_entry(name))?;
         let mark = |mut op: LogicalOperator| {
             if let LogicalOperatorKind::ExpressionGet { volatile, .. } = &mut op.kind {
                 *volatile = !native_table;
