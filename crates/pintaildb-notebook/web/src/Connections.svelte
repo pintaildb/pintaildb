@@ -284,14 +284,14 @@
   .small { font: 500 12.5px Inter, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 2px 8px; cursor: pointer; }
   .small:hover { border-color: var(--ink); }
   .small.danger { background: var(--err); border-color: var(--err); color: #fff; }
-  .small:focus-visible, .x:focus-visible { outline: 2px solid var(--kw); }
+  .small:focus-visible, .x:focus-visible { outline: 2px solid var(--acc); }
 
   dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--bg); color: var(--ink); padding: 20px 22px; width: min(520px, calc(100vw - 32px)); max-height: calc(100vh - 32px); box-shadow: 0 12px 40px rgb(0 0 0 / 0.25); }
   dialog::backdrop { background: rgb(0 0 0 / 0.35); }
   h2 { font: 600 17px Inter, system-ui, sans-serif; margin: 0 0 12px; }
   label { display: block; font-size: 13px; font-weight: 500; margin: 10px 0 4px; }
   input:not([type='checkbox']), select { width: 100%; box-sizing: border-box; font: 13px var(--mono); padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); }
-  input:focus-visible, select:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  input:focus-visible, select:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   .two { display: flex; gap: 10px; }
   .two > span { flex: 1; }
   .hint { color: var(--mute); font-size: 12px; margin: 3px 0 0; }
@@ -302,7 +302,7 @@
   .btn:hover:not(:disabled) { border-color: var(--ink); }
   .btn:disabled { opacity: 0.5; }
   .btn.pri { background: var(--cell-on-bar); color: var(--on-accent); border-color: var(--cell-on-bar); }
-  .btn:focus-visible { outline: 2px solid var(--kw); outline-offset: 2px; }
+  .btn:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
   .check { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 4px; }
   .check .row { gap: 8px; align-items: center; }
   .checked { font-size: 13px; margin-top: 8px; }

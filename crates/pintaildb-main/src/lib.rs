@@ -1958,37 +1958,47 @@ impl DatabaseInstance {
 
     /// Fails if this database takes no writes.
     fn check_writable(&self, statement: &Statement) -> Result<()> {
-        match &self.file_access {
-            None => {
-                if self.file.is_some() {
-                    self.changed.store(true, AtomicOrdering::SeqCst);
-                }
-                Ok(())
-            }
-            Some(FileAccess::ReadOnly(name)) => Err(Error::new(
+        if let Some(refusal) = self.write_refusal(statement_type_name(statement)) {
+            return Err(refusal);
+        }
+        self.mark_changed();
+        Ok(())
+    }
+
+    /// The next checkpoint has something to write.
+    fn mark_changed(&self) {
+        if self.file.is_some() && self.file_access.is_none() {
+            self.changed.store(true, AtomicOrdering::SeqCst);
+        }
+    }
+
+    /// Why a statement of type `statement_type` can't write this database, if it can't.
+    fn write_refusal(&self, statement_type: &str) -> Option<Error> {
+        Some(match self.file_access.as_ref()? {
+            FileAccess::ReadOnly(name) => Error::new(
                 ErrorKind::InvalidInput,
                 format!(
-                    "Cannot execute statement of type \"{}\" on database \"{name}\" which is attached in read-only mode!",
-                    statement_type_name(statement)
+                    "Cannot execute statement of type \"{statement_type}\" on database \"{name}\" which is attached in \
+                     read-only mode!"
                 ),
-            )),
-            Some(FileAccess::NotWritten(reason)) => Err(Error::new(
+            ),
+            FileAccess::NotWritten(reason) => Error::new(
                 ErrorKind::Io,
                 format!(
                     "This database can only be read: it could not be written as it was opened, and the changes in its \
                      write-ahead log stay there. If the disk is full, make room, then open it again.\nOriginal error: \
                      \"{reason}\""
                 ),
-            )),
-            Some(FileAccess::UnresolvedIndex(reason)) => Err(Error::new(
+            ),
+            FileAccess::UnresolvedIndex(reason) => Error::new(
                 ErrorKind::Catalog,
                 format!("This database can only be read, as the key of an index can't be evaluated.\n{reason}"),
-            )),
-            Some(FileAccess::WritesNotPorted) => Err(Error::not_implemented(
+            ),
+            FileAccess::WritesNotPorted => Error::not_implemented(
                 "writing to this database file is not yet ported to pintaildb: it is from a version before \
                  v2.0.0, or it has an index of an extension",
-            )),
-        }
+            ),
+        })
     }
 }
 
@@ -2713,6 +2723,8 @@ pub struct ClientContext {
     in_trigger_body: bool,
     /// the database the statement being run writes, if it writes one that is not temporary
     statement_writes: Option<String>,
+    /// the type of the statement being run, if it writes a temporary entry or creates a temporary table
+    temporary_write: Option<&'static str>,
     /// the database the sequences of the statement being run write (`SessionValues::sequence_writes`)
     sequence_writes: Arc<std::sync::Mutex<Option<String>>>,
     /// identifies the connection among the database's connections
@@ -2949,6 +2961,48 @@ fn written_name(statement: &Statement) -> Option<&QualifiedName> {
     }
 }
 
+/// Where the entry is that a statement writes: the database that `StatementProperties::RegisterDBModify` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteTarget {
+    /// among the temporary entries, which are the connection's own
+    Temporary,
+    /// in the database the statement runs in
+    Stored,
+    /// there is no such entry: the statement does nothing (`IF EXISTS`) or fails, and writes no database
+    Missing,
+}
+
+/// The schema that has the entry of type `entry_type` (as `DROP` and `COMMENT ON` name it) which `name` names: without a
+/// schema the first on the search path, which the temporary one comes ahead of.
+fn entry_schema(catalog: &Catalog, entry_type: &str, name: &QualifiedName) -> Option<Arc<SchemaCatalogEntry>> {
+    let has_entry = |schema: &Arc<SchemaCatalogEntry>| match entry_type {
+        "SEQUENCE" => schema.get_sequence(&name.name).is_some(),
+        "TYPE" => schema.get_type(&name.name).is_some(),
+        "INDEX" => schema.get_index(&name.name).is_some(),
+        "MACRO" => schema.get_macro(&name.name, false).is_some(),
+        "MACRO TABLE" => schema.get_macro(&name.name, true).is_some(),
+        _ => schema.get_entry(&name.name).is_some(),
+    };
+    let find = |schema: &str| catalog.get_schema(schema).filter(has_entry);
+    match schema_of(name).ok()? {
+        Some(schema) => find(&schema),
+        None => find(TEMP_SCHEMA).or_else(|| {
+            pintaildb_core::catalog::search_schemas()
+                .iter()
+                .find_map(|schema| find(schema))
+        }),
+    }
+}
+
+/// The schema of the entry that a DROP drops: `DROP MACRO` takes a table macro if there is no scalar one.
+fn dropped_entry_schema(catalog: &Catalog, info: &DropInfo) -> Option<Arc<SchemaCatalogEntry>> {
+    entry_schema(catalog, info.entry_type, &info.name).or_else(|| {
+        (info.entry_type == "MACRO")
+            .then(|| entry_schema(catalog, "MACRO TABLE", &info.name))
+            .flatten()
+    })
+}
+
 /// `StatementTypeToString`, of a statement that `is_write`.
 fn statement_type_name(statement: &Statement) -> &'static str {
     match statement {
@@ -3059,6 +3113,7 @@ impl ClientContext {
             routed_from: None,
             in_trigger_body: false,
             statement_writes: None,
+            temporary_write: None,
             sequence_writes: Arc::default(),
             db,
             id,
@@ -3716,6 +3771,7 @@ impl ClientContext {
                 .map(|database| database.name.clone())
                 .or_else(|| self.statement_writes.clone()),
             sequence_writes: self.sequence_writes.clone(),
+            sequence_refusals: self.sequence_refusals(),
             log_manager: self.home.log_manager.clone(),
             log_target: self.log_target_id,
             connection_id: self.id,
@@ -5693,31 +5749,102 @@ impl ClientContext {
         Err(Error::new(ErrorKind::Transaction, message))
     }
 
-    /// Whether the table that `statement` writes to is one that is private to the connection.
-    fn writes_temporary_table(&self, statement: &Statement) -> bool {
-        let table_of = |table: &pintaildb_parser::ast::TableRef| match &table.kind {
-            pintaildb_parser::ast::TableRefKind::BaseTable { name, .. } => Some(name.clone()),
-            _ => None,
-        };
-        let name = match statement {
-            Statement::Insert(insert) => Some(insert.table.clone()),
-            Statement::Update(update) => table_of(&update.table),
-            Statement::Delete(delete) => table_of(&delete.table),
-            Statement::Alter(info) => Some(info.name.clone()),
-            Statement::Create(info) => match &info.kind {
-                CreateKind::Index { table, .. } => Some(pintaildb_parser::ast::QualifiedName {
-                    qualification: info.name.qualification.clone(),
-                    name: table.clone(),
-                }),
+    /// Where the entry is that `statement`, which `is_write`, writes.
+    fn write_target(&self, statement: &Statement) -> WriteTarget {
+        fn table_of(table: &pintaildb_parser::ast::TableRef) -> Option<&QualifiedName> {
+            match &table.kind {
+                pintaildb_parser::ast::TableRefKind::BaseTable { name, .. } => Some(name),
                 _ => None,
+            }
+        }
+        let is_qualified = |name: &QualifiedName| !name.qualification.is_empty();
+        let catalog = self.catalog();
+        let (qualified, found) = match statement {
+            Statement::Drop(info) if info.entry_type == "TRIGGER" => {
+                // its table can be in another database, which only running it finds
+                let table = info.trigger_table.as_deref().and_then(table_of);
+                return Self::trigger_target_of(&catalog, table);
+            }
+            Statement::Create(info) => match &info.kind {
+                CreateKind::Trigger { table, .. } => return Self::trigger_target_of(&catalog, table_of(table)),
+                CreateKind::Index { table, .. } => {
+                    let table = QualifiedName {
+                        qualification: info.name.qualification.clone(),
+                        name: table.clone(),
+                    };
+                    (is_qualified(&table), entry_schema(&catalog, "TABLE", &table))
+                }
+                _ => return WriteTarget::Stored,
             },
-            _ => None,
+            // there are no temporary schemas
+            Statement::Drop(info) if info.entry_type == "SCHEMA" => return WriteTarget::Stored,
+            Statement::Drop(info) => (is_qualified(&info.name), dropped_entry_schema(&catalog, info)),
+            Statement::Alter(info) => {
+                let entry_type = match &info.kind {
+                    AlterKind::SetSchemaOptions(_)
+                    | AlterKind::ResetSchemaOptions(_)
+                    | AlterKind::RenameDatabase(_)
+                    | AlterKind::SetComment {
+                        entry_type: "SCHEMA" | "DATABASE",
+                        ..
+                    } => return WriteTarget::Stored,
+                    AlterKind::SetComment { entry_type, .. } => *entry_type,
+                    AlterKind::ChangeOwnership { .. } => "SEQUENCE",
+                    _ => "TABLE",
+                };
+                (is_qualified(&info.name), entry_schema(&catalog, entry_type, &info.name))
+            }
+            _ => {
+                let table = match statement {
+                    Statement::Insert(insert) => Some(&insert.table),
+                    Statement::Update(update) => table_of(&update.table),
+                    Statement::Delete(delete) => table_of(&delete.table),
+                    Statement::Merge(merge) => table_of(&merge.target),
+                    Statement::Copy(copy) => Some(&copy.table),
+                    _ => None,
+                };
+                let Some(table) = table else {
+                    return WriteTarget::Stored;
+                };
+                (is_qualified(table), entry_schema(&catalog, "TABLE", table))
+            }
         };
-        name.is_some_and(|name| {
-            self.catalog()
-                .get_table(schema_of(&name).ok().flatten().as_deref(), &name.name)
-                .is_ok_and(|table| table.schema.eq_ignore_ascii_case(TEMP_SCHEMA))
-        })
+        match found {
+            Some(schema) if schema.key() == TEMP_SCHEMA => WriteTarget::Temporary,
+            Some(_) => WriteTarget::Stored,
+            // it may be in another database of the search path
+            None if !qualified
+                && self
+                    .search_path
+                    .iter()
+                    .any(|entry| !entry.database.eq_ignore_ascii_case(&self.db.name)) =>
+            {
+                WriteTarget::Stored
+            }
+            None => WriteTarget::Missing,
+        }
+    }
+
+    /// [`Self::write_target`] of a trigger on `table`: it is where its table is.
+    fn trigger_target_of(catalog: &Catalog, table: Option<&QualifiedName>) -> WriteTarget {
+        match table.and_then(|table| entry_schema(catalog, "TABLE", table)) {
+            Some(schema) if schema.key() == TEMP_SCHEMA => WriteTarget::Temporary,
+            _ => WriteTarget::Stored,
+        }
+    }
+
+    /// The databases whose sequences the statement being run can't advance, each with the error of it: a statement that
+    /// writes a temporary entry runs where the database can't be written, but not if it writes that one too.
+    fn sequence_refusals(&self) -> Vec<(String, Error)> {
+        let Some(statement_type) = self.temporary_write else {
+            return Vec::new();
+        };
+        let attached = self.home.attached.read();
+        [&self.home, &self.db]
+            .into_iter()
+            .chain(attached.values())
+            .filter_map(|database| Some((database.name.clone(), database.write_refusal(statement_type)?)))
+            .collect()
     }
 
     /// `MetaTransaction::GetTransaction`: a transaction starts on a database when it first uses it.
@@ -5992,19 +6119,22 @@ impl ClientContext {
             return Ok(result);
         }
         let write = is_write(statement);
-        if write {
-            self.db.check_writable(statement)?;
-        }
+        // (the transaction's fork of the database has its temporary entries)
         self.start_on_database();
+        let target = write.then(|| self.write_target(statement));
+        let writes_database = target == Some(WriteTarget::Stored);
+        if writes_database {
+            self.db.check_writable(statement)?;
+        } else if write {
+            self.db.mark_changed();
+        }
         if write {
             self.check_table_conflict(statement)?;
         }
-        let writes_temporary_table = self.writes_temporary_table(statement);
+        // (a view or macro that is made advances no sequence)
+        let creates_temporary = matches!(statement, Statement::CreateTable(info) if info.temporary);
         // `MetaTransaction::ModifyDatabase`: a transaction writes to one database (and the temporary one)
-        if write
-            && !writes_temporary_table
-            && let Some(transaction) = &mut self.transaction
-        {
+        if writes_database && let Some(transaction) = &mut self.transaction {
             match &transaction.modified {
                 None => transaction.modified = Some(self.db.clone()),
                 Some(modified) if !Arc::ptr_eq(modified, &self.db) => {
@@ -6030,7 +6160,7 @@ impl ClientContext {
         };
         if write {
             match &mut self.transaction {
-                Some(transaction) if transaction.read_only && !writes_temporary_table => {
+                Some(transaction) if transaction.read_only && writes_database => {
                     return Err(Error::new(
                         ErrorKind::Transaction,
                         format!(
@@ -6070,7 +6200,11 @@ impl ClientContext {
         // what a sequence of another database it uses is refused for (`NextValModifiedDatabases`)
         let previous_writes = std::mem::replace(
             &mut self.statement_writes,
-            (write && !writes_temporary_table).then(|| self.db.name.clone()),
+            writes_database.then(|| self.db.name.clone()),
+        );
+        let previous_temporary_write = std::mem::replace(
+            &mut self.temporary_write,
+            (creates_temporary || target == Some(WriteTarget::Temporary)).then(|| statement_type_name(statement)),
         );
         let previous_sequence_writes = self.sequence_writes.lock().expect("not poisoned").take();
         let db = self.db.clone();
@@ -6146,6 +6280,7 @@ impl ClientContext {
                 .for_each(pintaildb_core::catalog::TablesBefore::restore);
         }
         self.statement_writes = previous_writes;
+        self.temporary_write = previous_temporary_write;
         // `MetaTransaction::ModifyDatabase` of the database whose sequence the statement advanced
         let sequence_writes = std::mem::replace(
             &mut *self.sequence_writes.lock().expect("not poisoned"),
@@ -7454,8 +7589,11 @@ impl ClientContext {
             unreachable!("checked by the caller");
         };
         let catalog = self.catalog();
-        let schema = catalog.schema_for(schema_of(&info.name)?.as_deref())?;
-        let Some((table, index)) = schema.get_index(&info.name.name) else {
+        let Some((table, index)) =
+            entry_schema(&catalog, "INDEX", &info.name).and_then(|schema| schema.get_index(&info.name.name))
+        else {
+            // (or its schema is missing)
+            catalog.schema_for(schema_of(&info.name)?.as_deref())?;
             return Err(missing_entry("Index", &info.name.name));
         };
         let comment = (!matches!(value.kind, LiteralKind::Null)).then(|| value.text.clone());
@@ -7530,6 +7668,10 @@ impl ClientContext {
             }
             AlterKind::SetComment { entry_type, value } => {
                 let comment = text(value);
+                let holder = || match entry_schema(&catalog, entry_type, &info.name) {
+                    Some(schema) => Ok(schema),
+                    None => catalog.schema_for(schema_name.as_deref()),
+                };
                 match *entry_type {
                     "VIEW" => {
                         let view = match catalog.get_entry(schema_name.as_deref(), None, name) {
@@ -7545,20 +7687,20 @@ impl ClientContext {
                         schema.set_view_comments(&view.name, comment, view.column_comments.clone());
                     }
                     "SEQUENCE" => {
-                        let schema = catalog.schema_for(schema_name.as_deref())?;
+                        let schema = holder()?;
                         if !schema.set_sequence_comment(name, comment) {
                             return Err(missing_entry("Sequence", name));
                         }
                     }
                     "TYPE" => {
-                        let schema = catalog.schema_for(schema_name.as_deref())?;
+                        let schema = holder()?;
                         if !schema.set_type_comment(name, comment) {
                             return Err(missing_entry("Type", name));
                         }
                     }
                     _ => {
                         let table_macro = *entry_type == "MACRO TABLE";
-                        let schema = catalog.schema_for(schema_name.as_deref())?;
+                        let schema = holder()?;
                         if !schema.set_macro_comment(name, table_macro, comment) {
                             let builtin = pintaildb_core::function::BuiltinFunctions::get();
                             if builtin.scalar(name).is_some()
@@ -8768,7 +8910,10 @@ impl ClientContext {
                     unreachable!("matched above")
                 };
                 let catalog = self.catalog();
-                let schema = catalog.schema_for(schema_of(&info.name)?.as_deref())?;
+                let schema = match entry_schema(&catalog, "SEQUENCE", &info.name) {
+                    Some(schema) => schema,
+                    None => catalog.schema_for(schema_of(&info.name)?.as_deref())?,
+                };
                 if schema.get_sequence(&info.name.name).is_none() {
                     if info.if_exists {
                         return Ok(Self::success());
@@ -9935,18 +10080,8 @@ impl ClientContext {
             )
         };
         let catalog = self.catalog();
-        let temporary = catalog.schema_for(Some(TEMP_SCHEMA))?;
         let in_temp = info.name.qualification.is_empty()
-            && match info.entry_type {
-                "TABLE" | "VIEW" => temporary.get_entry(&info.name.name).is_some(),
-                "SEQUENCE" => temporary.get_sequence(&info.name.name).is_some(),
-                "MACRO" | "MACRO TABLE" => {
-                    temporary.get_macro(&info.name.name, false).is_some()
-                        || temporary.get_macro(&info.name.name, true).is_some()
-                }
-                "TYPE" => temporary.get_type(&info.name.name).is_some(),
-                _ => false,
-            };
+            && dropped_entry_schema(&catalog, info).is_some_and(|schema| schema.key() == TEMP_SCHEMA);
         let qualified;
         let info = if in_temp {
             qualified = DropInfo {
