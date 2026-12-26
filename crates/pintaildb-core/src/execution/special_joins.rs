@@ -794,6 +794,8 @@ impl PhysicalOperator for PhysicalDelimJoin {
             }
         }
         drop(left);
+        // the probe is over: its state would keep the build side, which the join lets go of now
+        source.state = self.join.operator_state();
         // the left rows whose partitions the join spilled come after the others, as a pipeline reads them
         if !self.join.has_unmatched_source() {
             return Ok(None);
