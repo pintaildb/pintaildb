@@ -182,6 +182,14 @@ export function routes() {
 	return [...files.keys()];
 }
 
+/** A Markdown text rendered as the manual's pages are, with its table of contents. `fromFile` is where the text lives in
+ * the repository, so its relative links resolve as they do on the manual's pages. */
+export function renderMarkdown(text, fromFile) {
+	const toc = [];
+	const html = markdown(fromFile, toc).render(text);
+	return { html, toc };
+}
+
 /** Highlighted HTML of a piece of code, as on the pages. */
 export function highlight(code, lang) {
 	return highlighter.codeToHtml(code, { lang, themes: { light: 'github-light', dark: 'github-dark' }, defaultColor: false });
