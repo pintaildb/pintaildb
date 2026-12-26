@@ -5080,6 +5080,8 @@ pub struct PhysicalAggregate {
     /// of an aggregate that goes by the order of its rows ([`Self::merges_in_order`]), the states of the morsels that
     /// are done
     morsels: Mutex<super::morsel_order::MorselRuns<AggregateSinkState>>,
+    /// per aggregate, the digest that threads make of its values together ([`Self::makes_digest`])
+    digests: Vec<Option<super::ordered_digests::OrderedDigest>>,
     output: Mutex<Vec<DataChunk>>,
     /// where rows go past the memory limit, for an aggregate that can spill
     spill: Option<AggregateSpill>,
@@ -5395,6 +5397,26 @@ impl GroupingSet {
     }
 }
 
+/// What the results of states get that take many values: the query's threads, and room within its memory limit.
+struct FinishHelp;
+
+impl crate::function::ranks::Help for FinishHelp {
+    fn run(&self, parts: usize, task: &crate::function::ranks::Task) -> Result<()> {
+        let threads = super::temporary::current().threads();
+        super::workers::parts(threads, parts, task).map(|_| ())
+    }
+
+    fn room(&self, bytes: usize) -> Result<crate::function::ranks::Room> {
+        let mut held = super::temporary::current().held(MemoryTag::HashTable);
+        held.set(bytes, || super::temporary::block_error(bytes))?;
+        Ok(Box::new(held))
+    }
+
+    fn threads(&self) -> usize {
+        super::temporary::current().threads()
+    }
+}
+
 /// The groups of a grouping set so far and their aggregate states.
 #[derive(Debug)]
 struct AggregateSinkState {
@@ -5473,6 +5495,8 @@ struct AggregateSinkState {
     entries_off: bool,
     /// how many times it was asked if its groups go to the shared tables before its own is full ([`SHARED_SURE`])
     asked_early: usize,
+    /// of a thread, what the values of the morsel take that it collects for each digest ([`PhysicalAggregate::digests`])
+    collected: Vec<super::ordered_digests::Collected>,
 }
 
 /// The states of the rows a thread read so far with one stored dictionary, which go to the groups once it reads another.
@@ -5683,6 +5707,7 @@ impl AggregateSinkState {
             entries: None,
             entries_off: false,
             asked_early: 0,
+            collected: Vec::new(),
         }
     }
 
@@ -6132,9 +6157,22 @@ impl PhysicalAggregate {
             locals: Mutex::default(),
             merged_locals: AtomicBool::new(false),
             morsels: Mutex::default(),
+            digests: Vec::new(),
             output: Mutex::default(),
         }
         .with_spill()
+        .with_digests()
+    }
+
+    fn with_digests(mut self) -> Self {
+        // (values wait within one limit for all of them)
+        let waiting = Arc::default();
+        let digest = |a| {
+            self.makes_digest(a)
+                .then(|| super::ordered_digests::OrderedDigest::new(Arc::clone(&waiting)))
+        };
+        self.digests = self.aggregates.iter().map(digest).collect();
+        self
     }
 
     /// Spilling needs one grouping set with groups, groups that are the same when computed again,
@@ -6221,12 +6259,12 @@ impl PhysicalAggregate {
 
     /// Whether an aggregate keeps values of its rows or holds them back, other than those DISTINCT has seen.
     fn keeps_values(&self) -> bool {
-        self.aggregates.iter().any(|a| {
-            !a.order_by.is_empty()
-                || a.children
-                    .first()
-                    .is_some_and(|child| a.function.keeps_values(&child.return_type))
-        })
+        self.aggregates.iter().any(Self::keeps_values_of)
+    }
+
+    fn keeps_values_of(aggregate: &BoundAggregate) -> bool {
+        let input = aggregate.children.first();
+        !aggregate.order_by.is_empty() || input.is_some_and(|child| aggregate.function.keeps_values(&child.return_type))
     }
 
     /// Roughly what the states hold for each input row, besides the groups: rows that an
@@ -8105,10 +8143,7 @@ impl PhysicalAggregate {
                         &aggregate.return_type,
                         input,
                         &mut column,
-                        &|parts, task| {
-                            let threads = super::temporary::current().threads();
-                            super::workers::parts(threads, parts, task).map(|_| ())
-                        },
+                        &FinishHelp,
                     )?;
                     Ok(column)
                 })
@@ -8173,7 +8208,7 @@ impl PhysicalOperator for PhysicalAggregate {
     /// `PhysicalHashAggregate`, `PhysicalPerfectHashAggregate` and `PhysicalUngroupedAggregate`
     fn external_input(&self) -> ExternalInput {
         // (rows pushed from the threads of a CTE or of the branches of a UNION come in no order)
-        if self.partitioned || self.merges_in_order() {
+        if self.partitioned || self.merges_in_order() || self.makes_digests() {
             ExternalInput::Unsupported
         } else {
             ExternalInput::Pipelined
@@ -8221,6 +8256,7 @@ impl PhysicalOperator for PhysicalAggregate {
                         // as C++'s threads combine `ArgMinMaxState`s
                         || (a.function.kind.keeps_best_row() && (in_order || !self.groups.is_empty()))
                         || (in_order && matches!(a.function.kind, First | Last | AnyValue))
+                        || self.makes_digest(a)
                         || a.function.kind
                             == crate::function::aggregates::AggregateKind::Holistic(
                                 crate::function::holistic::Holistic::CombineAggr,
@@ -8230,7 +8266,7 @@ impl PhysicalOperator for PhysicalAggregate {
             })
     }
     fn local_sink_state(&self) -> LocalSinkState {
-        let states: Vec<AggregateSinkState> = self
+        let mut states: Vec<AggregateSinkState> = self
             .grouping_sets
             .iter()
             .map(|set| {
@@ -8247,22 +8283,44 @@ impl PhysicalOperator for PhysicalAggregate {
         if self.merges_in_order() {
             self.morsels.lock().start_thread();
         }
+        for (i, digest) in self.digests() {
+            // it goes on from the rows of an earlier pipeline, if there was one
+            digest.start_thread(|| {
+                let mut states = self.state.lock();
+                let state = states[0].states[i].states_mut().first_mut()?;
+                match std::mem::replace(state, self.aggregates[i].function.kind.initial_state()) {
+                    AggregateState::Folding(folding) => Some(*folding),
+                    before => {
+                        *state = before;
+                        None
+                    }
+                }
+            });
+        }
+        self.collect_for_digests(&mut states[0]);
         Box::new(states)
     }
     fn sink_local(&self, local: &mut LocalSinkState, _batch: usize, chunk: &DataChunk) -> Result<()> {
         let states: &mut Vec<AggregateSinkState> = local.downcast_mut().expect("aggregate local state");
-        self.sink_chunk(chunk, states, self.spill.as_ref().map(|s| &s.target))
+        self.sink_chunk(chunk, states, self.spill.as_ref().map(|s| &s.target))?;
+        self.count_collected(&mut states[0])
+    }
+    fn pause_local(&self, _local: &mut LocalSinkState) -> bool {
+        self.digests().any(|(_, digest)| digest.is_behind())
     }
     fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
         // the groups of the next morsel are not known to go on from those of this one
         let states: &mut Vec<AggregateSinkState> = local.downcast_mut().expect("aggregate local state");
+        self.give_collected(&mut states[0], batch)?;
         if self.merges_in_order() {
             let morsel = std::mem::replace(&mut states[0], AggregateSinkState::new(Vec::new(), &self.aggregates));
+            self.collect_for_digests(&mut states[0]);
             return self
                 .morsels
                 .lock()
                 .done(batch, morsel, |state, next| self.merge_groups(state, next));
         }
+        self.collect_for_digests(&mut states[0]);
         for table in states.iter_mut().filter_map(|state| state.table.as_mut()) {
             table.cut();
         }
@@ -8272,6 +8330,13 @@ impl PhysicalOperator for PhysicalAggregate {
         let mut local = *local
             .downcast::<Vec<AggregateSinkState>>()
             .expect("aggregate local state");
+        for (i, digest) in self.digests() {
+            // the values of each of its morsels went to the digest
+            local[0].states[i] = StateList::States(vec![self.aggregates[i].function.kind.initial_state()]);
+            if let Some(folding) = digest.end_thread()? {
+                self.state.lock()[0].states[i] = StateList::States(vec![AggregateState::Folding(Box::new(folding))]);
+            }
+        }
         if self.merges_in_order() {
             // each of its morsels is done and went to the others
             let morsels = self.morsels.lock().end_thread();
@@ -8509,7 +8574,60 @@ impl PhysicalAggregate {
                 .iter()
                 .any(|a| a.function.kind.keeps_best_row() || matches!(a.function.kind, First | Last | AnyValue))
             // states of a value per row would be as many as before, and may have to go to files
-            && !self.keeps_values()
+            && !self.aggregates.iter().any(|a| Self::keeps_values_of(a) && !self.makes_digest(a))
+    }
+
+    /// Whether threads make the digest of `aggregate`, an `approx_quantile` without groups, together: with the values in
+    /// the order of the input, as one thread takes them ([`super::ordered_digests`]).
+    fn makes_digest(&self, aggregate: &BoundAggregate) -> bool {
+        self.groups.is_empty()
+            && self.grouping_sets.len() == 1
+            && !aggregate.distinct
+            && aggregate.order_by.is_empty()
+            && aggregate.function.collects_values()
+    }
+
+    fn makes_digests(&self) -> bool {
+        self.digests.iter().any(Option::is_some)
+    }
+
+    /// The digests that threads make, each with the place of its aggregate.
+    fn digests(&self) -> impl Iterator<Item = (usize, &super::ordered_digests::OrderedDigest)> {
+        self.digests
+            .iter()
+            .enumerate()
+            .filter_map(|(i, digest)| Some((i, digest.as_ref()?)))
+    }
+
+    /// Has a thread's state collect the values of the next morsel for the digests.
+    fn collect_for_digests(&self, state: &mut AggregateSinkState) {
+        state.collected.clear();
+        for (i, digest) in self.digests() {
+            state.states[i] = StateList::States(vec![AggregateState::Collecting(Box::default())]);
+            state.collected.push(digest.collect());
+        }
+    }
+
+    /// Counts what the values take that a thread's state has collected so far.
+    fn count_collected(&self, state: &mut AggregateSinkState) -> Result<()> {
+        for ((i, _), collected) in self.digests().zip(&mut state.collected) {
+            if let Some(AggregateState::Collecting(input)) = state.states[i].states_mut().first_mut() {
+                collected.count(input)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives the digests what a thread's state collected of the morsel `batch`. The state is as before its first row then.
+    fn give_collected(&self, state: &mut AggregateSinkState, batch: usize) -> Result<()> {
+        for ((i, digest), collected) in self.digests().zip(std::mem::take(&mut state.collected)) {
+            let initial = vec![self.aggregates[i].function.kind.initial_state()];
+            let mut states = std::mem::replace(&mut state.states[i], StateList::States(initial));
+            if let Some(AggregateState::Collecting(input)) = states.states_mut().pop() {
+                digest.done(batch, *input, collected)?;
+            }
+        }
+        Ok(())
     }
 
     /// Combines the states of morsels, which come in the order of the input, into the aggregate's.

@@ -461,8 +461,16 @@ fn queries_at_once_after_a_change() {
                 running.into_iter().map(|thread| thread.join().unwrap()).collect()
             });
             let expected = ask(&mut ClientContext::new(db.clone()));
-            assert_eq!(expected[2], value.to_string());
-            assert!(expected[0] != "0" && expected[0] == expected[1]);
+            // (what the rows say, whatever is known of them)
+            let read = || {
+                let sql = format!("SELECT count(*) FILTER (v + 0 = {value}) || ', max ' || max(v + 0) FROM t");
+                texts(&db, &sql)
+            };
+            assert!(
+                expected[2] == value.to_string() && expected[0] != "0" && expected[0] == expected[1],
+                "{name}, round {round}: {expected:?} of {value} after {found:?}, the rows: {:?}",
+                read()
+            );
             for found in &found {
                 assert_eq!(found, &expected, "{name}, round {round}");
             }
