@@ -204,7 +204,7 @@ an open transaction. A cell may hold several statements; it shows the result of 
 | Enter on a Markdown cell | edit it |
 | ? | list these keys |
 
-`?` in the header lists them too.
+**Keyboard shortcuts** in the **⋯** menu lists them too.
 
 ### Running
 
@@ -397,8 +397,8 @@ The **Table** tab shows the rows, ten at a time to start. Drag the handle under 
 it and use the arrow keys); double-click the handle to fit the rows. The cell keeps that height when it runs again.
 When columns are out of view, a shadow marks that edge and the line above says "(scroll →)".
 
-On the Table tab, one bar sits over the table: the tabs, then **Filter rows**, then **Columns**, **Copy** and
-**Export** on the right. On the Chart and Plan tabs, the tabs and **Export** have a row of their own.
+On the Table tab, one bar sits over the table: the tabs, then **Filter rows**, then the icons of **Columns**, **Copy**
+and **Export** on the right. On the Chart and Plan tabs, the tabs and **Export** have a row of their own.
 
 Each column shows its type, and NULL is shown in italics. DOUBLE and REAL columns show the same number of decimals on
 every row (as many as the values need, rounded to 12 significant digits), with thousands grouped (`3,151,307.81`);
@@ -504,7 +504,7 @@ to read a file where it is, write its path in a cell.
 ### Connections
 
 Files in cloud storage and behind web servers are read by their URL, as `SELECT * FROM 's3://sales/2026/*.parquet'`,
-`FROM 'az://lake/orders.csv'` or `FROM iceberg_scan('s3://lake/orders')`. The **Connections** section of the sidebar
+`FROM 'az://lake/orders.csv'` or `FROM iceberg_scan('s3://lake/orders')`. The **Connections** section of the panel on the right
 keeps the credentials they need:
 
 | Kind | URLs | Credentials |
@@ -534,9 +534,11 @@ credentials: use the Connections section for anything you will share or commit.
 ## Tables and completion
 
 **Tables**, the second tab of the panel on the right (the first is [Inputs](#the-inputs-panel)), lists the tables
-and views with their columns. The table-grid button in the header (or **Show the tables** in Commands) shows and
-hides the panel, and the browser remembers which, and which tab. In a window narrower
-than 1100 pixels it is a drawer over the cells; Escape or a click beside it closes it. Type in **Find a table or
+and views with their columns. The button beside **⋯** (or **Show the tables** in Commands) shows the panel and **✕** hides
+it; the browser remembers that, and which tab. In a window narrower than 1100 pixels the panel is a drawer over the
+cells, closed with Escape or a click beside it. To have the inputs, tables and connections in the sidebar, choose
+**Layout: Data in the sidebar** in the **⋯** menu: **Data** at the top of the sidebar then shows them, and **Files** the
+notebooks. Type in **Find a table or
 column** to filter by name.
 
 - A table shows its row count as the catalog keeps it (`1.2K rows`; hover for the exact count) and, opened, its
@@ -561,7 +563,7 @@ column** to filter by name.
 - The list is read again after each run, or with **Refresh**. A table made in a
   [transaction that is still open](#an-open-transaction) shows once it is committed.
 
-Each section of the sidebar (Notebooks, Outline) folds by its heading; the browser remembers which are folded.
+Each section of the sidebar (Notebooks, Outline, Connections) folds by its heading; the browser remembers which are folded.
 
 As you type, the editor offers table names, column names (after `t.`, the columns of `t`), SQL keywords (in
 capitals), and every function `pintaildb_functions()` lists: scalar, aggregate and window functions, macros, table
@@ -940,13 +942,16 @@ named cells, in order. Click one to go to its cell. As you scroll, the one at th
 
 ## Appearance
 
-The header's theme button (◐ / ☀ / ☾) opens a menu: System, Light or Dark. The browser remembers the choice, and charts
-follow it.
+The status bar shows PintailDB's version and the notebook page's own.
 
-A cell is gray on a near-white page, or charcoal on a darker page at night, and looks the same before and after it
+The **⋯** menu in the header has the theme (System, Light or Dark) and the colour: **Teal** (the default), **Indigo**,
+**Amber** (paper and brown ink) or **Contrast** (black and white), each with a light and a dark side. The browser
+remembers both, and charts follow light or dark.
+
+A cell has no box: its run button stands in the left margin with a line under it, and looks the same before and after it
 runs. Each query sits in a box of its own, a step off the cell, and its result opens below on white (near-black at
-night). One blue marks what is picked, run or followed: the run buttons, Run all, the selected cell,
-keywords, links and a chart's first series. Amber marks what needs a look (a result out of date, a link to renew) and
+night). One accent, teal unless another colour is chosen, marks what is picked or run: the run buttons, Run all, the selected cell's
+line. Blue is for SQL keywords and a chart's first series. Amber marks what needs a look (a result out of date, a link to renew) and
 red what failed. Every text colour has a contrast of at least 4.5:1 with its background.
 
 ## Security

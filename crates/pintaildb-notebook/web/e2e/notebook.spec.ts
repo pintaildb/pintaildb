@@ -1,7 +1,7 @@
 // The notebook from the browser: run, scroll, stop, save, explore, chart, export.
 import { expect, test, type Locator } from '@playwright/test';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { cell, meta, open, runIn, write } from './helpers';
+import { cell, dataInSidebar, meta, open, runIn, write } from './helpers';
 
 /** A notebook file as saved, each cell's source (a list of its lines in the file) as one string. */
 function readNotebook(path: string) {
@@ -278,26 +278,27 @@ test('the keyboard reaches the result tabs, and the theme switches', async ({ pa
 
   const html = page.locator('html');
   // a menu of the three, the current one ticked
-  await page.getByRole('button', { name: 'Theme: System' }).click();
-  await expect(page.getByRole('menuitemradio', { name: 'System' })).toHaveAttribute('aria-checked', 'true');
-  await page.getByRole('menuitemradio', { name: 'Light' }).click();
+  const menu = page.getByRole('button', { name: 'Notebook menu' });
+  await menu.click();
+  await expect(page.getByRole('menuitemradio', { name: 'Theme: System' })).toHaveAttribute('aria-checked', 'true');
+  await page.getByRole('menuitemradio', { name: 'Theme: Light' }).click();
   await expect(html).toHaveCSS('color-scheme', 'light');
-  // a result has a background of its own, in both
-  await expect(first.locator('.result')).toHaveCSS('background-color', 'rgb(255, 255, 255)');
-  await page.getByRole('button', { name: 'Theme: Light' }).click();
-  await page.getByRole('menuitemradio', { name: 'Dark' }).click();
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+  await menu.click();
+  await page.getByRole('menuitemradio', { name: 'Theme: Dark' }).click();
   await expect(html).toHaveCSS('color-scheme', 'dark');
-  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(26, 29, 35)');
-  await expect(first.locator('.result')).toHaveCSS('background-color', 'rgb(13, 13, 13)');
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(15, 21, 22)');
   // the choice stays over a reload
   await page.reload();
-  await expect(page.getByRole('button', { name: 'Theme: Dark' })).toBeVisible();
+  await expect(html).toHaveCSS('color-scheme', 'dark');
 
   // one set of colours: the menu offers the side only, and the SQL sits in a box of its own
-  await page.getByRole('button', { name: 'Theme: Dark' }).click();
-  await expect(page.getByRole('menuitemradio')).toHaveCount(3);
+  await menu.click();
+  await expect(page.getByRole('menuitemradio', { name: 'Theme: Dark' })).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByRole('menuitemradio', { name: /^Theme:/ })).toHaveCount(3);
+  await expect(page.getByRole('menuitemradio', { name: /^Colour:/ })).toHaveCount(4);
   await page.keyboard.press('Escape');
-  await expect(page.locator('.query').first()).toHaveCSS('background-color', 'rgb(20, 23, 28)');
+  await expect(page.locator('.query').first()).toHaveCSS('background-color', 'rgb(21, 30, 31)');
 });
 
 test('a Markdown cell is edited and shown, and its HTML never runs', async ({ page }) => {
@@ -315,17 +316,17 @@ test('a Markdown cell is edited and shown, and its HTML never runs', async ({ pa
   await expect(shown.locator('strong')).toHaveText('bold');
   await expect(shown).toContainText('<img src=x');
   expect(await page.evaluate(() => (window as unknown as { __ran?: number }).__ran)).toBeUndefined();
-  // shown, it reads as part of the page: no border, until it is the cell picked
+  // shown, it reads as part of the page: no line in the margin, until it is the cell picked
   await cell(page, 0).locator('.cm-content').click();
-  await expect(md).toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
+  await expect(md).not.toHaveClass(/(^| )on( |$)/);
   await shown.click();
-  await expect(md).not.toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
+  await expect(md).toHaveClass(/(^| )on( |$)/);
   await shown.press('Enter');
   await expect(md.locator('.cm-content')).toBeFocused();
-  await expect(md).not.toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
+  await expect(md).toHaveClass(/(^| )on( |$)/);
   await md.locator('.cm-content').press('Escape');
   await cell(page, 0).locator('.cm-content').click();
-  await expect(md).toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
+  await expect(md).not.toHaveClass(/(^| )on( |$)/);
   await md.getByRole('article').press('Enter');
   await expect(md.locator('.cm-content')).toBeFocused();
 });
@@ -1683,23 +1684,18 @@ test('text picked with Shift and an arrow shows, and the cursor line has no band
   await expect(cell(page, 0).locator('.cm-activeLine')).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
 });
 
-test('a cell keeps its background when it runs, and its result has another, light and dark', async ({ page }) => {
-  for (const [scheme, own, result] of [
-    ['light', 'rgb(232, 236, 241)', 'rgb(255, 255, 255)'],
-    ['dark', 'rgb(26, 29, 35)', 'rgb(13, 13, 13)'],
-  ] as const) {
+test('a cell has no box, before and after it runs, light and dark', async ({ page }) => {
+  for (const scheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme: scheme });
     await open(page);
     await page.locator('.add.end').getByRole('button', { name: '+ SQL' }).click();
-    // the first cell is not the one picked now
     const first = page.locator('section.cell').first();
     await expect(first).not.toHaveClass(/(^| )on( |$)/);
-    await expect(first).toHaveCSS('background-color', own);
     await runIn(cell(page, 0), 'SELECT 42 AS answer');
     await expect(meta(cell(page, 0))).toContainText('1 row');
     await page.locator('section.cell').last().locator('.cm-content').click();
-    await expect(first).toHaveCSS('background-color', own);
-    await expect(first.locator('.result')).toHaveCSS('background-color', result);
+    await expect(first).toHaveCSS('border-top-width', '0px');
+    await expect(first).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
   }
 });
 
@@ -1990,4 +1986,26 @@ test('cells and tables copy where the browser offers no clipboard', async ({ pag
   await editor.press('ControlOrMeta+a');
   await editor.press('ControlOrMeta+v');
   await expect(editor).toHaveText('two');
+});
+
+test('the status bar shows the page’s own version', async ({ page }) => {
+  await open(page);
+  const { version } = JSON.parse(readFileSync('package.json', 'utf8'));
+  await expect(page.locator('footer')).toContainText(`Notebook ${version}`);
+});
+
+test('the data moves into the sidebar and back, and the choice stays', async ({ page }) => {
+  await open(page);
+  const panel = page.locator('aside.data');
+  await dataInSidebar(page);
+  await expect(page.locator('.left aside.data')).toBeVisible();
+  await expect(panel).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Show or hide the inputs and tables' })).toHaveCount(0);
+  await page.reload();
+  await expect(page.locator('.left aside.data')).toBeVisible();
+  await page.getByRole('button', { name: 'Notebook menu' }).click();
+  await page.getByRole('menuitemradio', { name: 'Layout: Data on the right' }).click();
+  await expect(page.locator('.switch')).toHaveCount(0);
+  await expect(panel).toBeVisible();
+  expect((await panel.boundingBox())!.x).toBeGreaterThan((await page.locator('main.cells').boundingBox())!.x);
 });

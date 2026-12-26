@@ -358,8 +358,8 @@
   .small { font: 500 13px Inter, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 4px 10px; cursor: pointer; white-space: nowrap; }
   .small:hover:not(:disabled) { border-color: var(--ink); }
   .small:disabled { opacity: 0.6; cursor: default; }
-  .small.primary { background: var(--kw); border-color: var(--kw); color: var(--on-accent); }
-  .form { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--kw); border-radius: 10px; background: var(--panel); }
+  .small.primary { background: var(--acc); border-color: var(--acc); color: var(--on-accent); }
+  .form { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--acc); border-radius: 10px; background: var(--panel); }
   .field { display: flex; flex-direction: column; gap: 4px; border: 0; margin: 0; padding: 0; min-width: 0; }
   .field > label, legend { color: var(--mute); font-size: 12px; padding: 0; }
   .opt { color: var(--mute); font-weight: 400; }
@@ -369,16 +369,16 @@
   textarea { resize: vertical; }
   .dollar-box { display: flex; align-items: center; gap: 2px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); padding-left: 8px; font: 13px var(--mono); color: var(--type); }
   .form .dollar-box input { border: 0; background: none; flex: 1; font: 13px var(--mono); padding-left: 0; outline: none; }
-  .dollar-box:focus-within { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .dollar-box:focus-within { outline: 2px solid var(--acc); outline-offset: 1px; }
   .kinds { display: flex; flex-wrap: wrap; gap: 6px; }
   .kind { font: 12.5px Inter, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 4px 9px; cursor: pointer; }
-  .kind[aria-pressed='true'] { border-color: var(--kw); background: var(--kw); color: var(--on-accent); }
+  .kind[aria-pressed='true'] { border-color: var(--acc); background: var(--acc); color: var(--on-accent); }
   .row { display: flex; gap: 10px; flex-wrap: wrap; }
   .grow { flex: 1 1 110px; }
   .range { display: flex; align-items: center; gap: 4px; color: var(--mute); }
   .range input { width: 100%; }
   .check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
-  .check input { accent-color: var(--kw); margin: 0; }
+  .check input { accent-color: var(--acc); margin: 0; }
   .note { margin: 0; color: var(--mute); font-size: 12px; }
   .problem { margin: 0; color: var(--err); font-size: 12px; }
   .buttons { display: flex; justify-content: flex-end; gap: 8px; }
@@ -386,7 +386,7 @@
   .empty strong { color: var(--ink); }
   .cards { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
   .card { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
-  .card:hover, .card:focus-within { border-color: var(--kw); }
+  .card:hover, .card:focus-within { border-color: var(--acc); }
   .card.editing { opacity: 0.6; }
   .card-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .label { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }

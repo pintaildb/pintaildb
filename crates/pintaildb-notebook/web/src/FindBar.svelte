@@ -140,5 +140,5 @@
   .btn { font: 500 13px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
   .btn:hover:not(:disabled) { border-color: var(--ink); }
   .btn:disabled { opacity: 0.5; cursor: default; }
-  input:focus-visible, button:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  input:focus-visible, button:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
 </style>

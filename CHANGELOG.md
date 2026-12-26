@@ -91,6 +91,10 @@
 - **Aggregates written in Rust** (`pintaildb::udf`) can run on all threads and count towards `memory_limit`: implement
   `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before
   ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
+- The notebook has a new look: the inputs and tables on the right or, if you choose, in the sidebar, cells without boxes,
+  a choice of four colours, a status bar that shows the database and whether a transaction is open, and on phones a bar
+  with Run all. The page has a version of its own, shown in the status bar
+  ([#184](https://github.com/pintaildb/pintaildb/pull/184)).
 
 ### Fixes
 

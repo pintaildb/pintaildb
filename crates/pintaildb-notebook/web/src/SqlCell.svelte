@@ -907,8 +907,8 @@
         {#snippet exportButton()}
           {#if query}
             <details class="export" bind:this={exportMenu}>
-              <summary class="tool"
-                ><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 2.5v8M4.5 7 8 10.5 11.5 7M3 13.5h10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></svg>{exporting ? `Exporting ${exporting.toUpperCase()}…` : 'Export'}<svg class="caret" viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg></summary>
+              <summary class="tool" title="Export"
+                ><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 2.5v8M4.5 7 8 10.5 11.5 7M3 13.5h10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></svg>{#if exporting}Exporting {exporting.toUpperCase()}…{:else}<span class="sr-only">Export</span>{/if}<svg class="caret" viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg></summary>
               <div class="menu">
                 {#each [['csv', 'CSV'], ['parquet', 'Parquet'], ['json', 'JSON lines']] as [format, label] (format)}
                   <button type="button" disabled={!!exporting} onclick={() => download(format as ExportFormat)}>{label}</button>
@@ -993,9 +993,9 @@
 </div>
 
 <style>
-  .chead { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 13px; color: var(--mute); }
+  .chead { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 150px 6px 0; flex-wrap: wrap; font-size: 13px; color: var(--mute); }
   /* the query area: the SQL in a box of its own, a step off the cell */
-  .query, .folded { margin: 0 10px 10px; width: auto; background: var(--code); border: 1px solid var(--code-line); border-radius: 8px; }
+  .query, .folded { margin: 0 0 8px; width: auto; background: var(--code); border: 1px solid var(--code-line); border-radius: 10px; }
   .query[hidden] { display: none; }
   .name { border: 1px dashed var(--line); background: none; color: var(--mute); font: 12px var(--mono); padding: 1px 8px; border-radius: 999px; cursor: pointer; }
   .name:hover { color: var(--ink); border-color: var(--mute); }
@@ -1008,18 +1008,18 @@
   .expecting .problem { color: var(--err); font-size: 12px; }
   .checked { margin: 6px 12px 0; font-size: 13px; font-weight: 600; color: var(--ok, #1f7a4d); }
   .checked.fail { color: var(--err); }
-  .name:focus-visible, .naming input:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .name:focus-visible, .naming input:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   .naming { display: inline-flex; align-items: center; gap: 6px; }
   .naming input { font: 12px var(--mono); width: 14ch; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--ink); }
   .naming input.bad { border-color: var(--err); }
   .naming .problem { color: var(--err); font-size: 12px; }
-  .readers { border: 0; background: none; color: var(--kw); font: 12px Inter, system-ui, sans-serif; padding: 1px 4px; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
-  .readers:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; border-radius: 4px; }
+  .readers { border: 0; background: none; color: var(--acc); font: 12px Inter, system-ui, sans-serif; padding: 1px 4px; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+  .readers:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; border-radius: 4px; }
   .notrun { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 0; font-size: 13px; color: var(--ink); }
   .notrun code { font: 12.5px var(--mono); background: var(--panel); padding: 1px 6px; border-radius: 4px; }
   .formatted { color: var(--err); font-size: 12px; }
   .count { font-variant-numeric: tabular-nums; font-size: 12px; }
-  .result { --line: var(--result-line); border-top: 1px solid var(--cell-line); border-radius: 0 0 9px 9px; padding: 8px 10px 10px; background: var(--result); }
+  .result { --line: var(--result-line); padding: 2px 0 10px; }
   /* a result older than what it reads: dimmed under its line, which says why */
   .result.dated > :not(.meta) { opacity: 0.55; transition: opacity 0.15s; }
   .result.dated:hover > :not(.meta), .result.dated:focus-within > :not(.meta) { opacity: 0.85; }
@@ -1027,7 +1027,7 @@
   .outdated svg { flex: none; }
   .rerun { border: 1px solid var(--line); background: var(--bg); color: var(--ink); font: 500 12px Inter, system-ui, sans-serif; padding: 1px 8px; border-radius: 999px; cursor: pointer; }
   .rerun:hover { border-color: var(--warn); }
-  .rerun:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .rerun:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   /* scrolled to after a run with a few rows of the result under it */
   .meta { scroll-margin-bottom: 160px; scroll-margin-top: 64px; font-size: 13px; color: var(--mute); padding: 0 2px 8px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .spin { width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--ink); border-radius: 50%; animation: spin 0.8s linear infinite; }
@@ -1037,7 +1037,7 @@
   [role='tablist'], .export { flex: none; }
   summary { white-space: nowrap; }
   .exported { margin: -2px 2px 8px; font-size: 13px; overflow-wrap: anywhere; }
-  .fold:focus-visible, .folded:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .fold:focus-visible, .folded:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   .fold { border: 0; background: none; color: var(--mute); font: 12px Inter, system-ui, sans-serif; padding: 2px 6px; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 3px; }
   .fold:hover { color: var(--ink); background: var(--panel); }
   .chev { flex: none; transition: transform 0.12s; }
@@ -1054,7 +1054,7 @@
   [role='tab'] { border: 0; background: none; color: var(--mute); font: 500 13px Inter, system-ui, sans-serif; padding: 3px 12px; border-radius: 6px; cursor: pointer; }
   [role='tab'].on { background: var(--panel); color: var(--ink); box-shadow: 0 0 0 1px var(--line); }
   [role='tab']:not(.on):hover { color: var(--ink); background: var(--panel); }
-  [role='tab']:focus-visible, .menu button:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  [role='tab']:focus-visible, .menu button:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   .sp { flex: 1; }
   .exported { color: var(--mute); }
   .exported.bad { color: var(--err); }
@@ -1068,7 +1068,7 @@
   .btn { font: 500 13px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
   .btn:hover:not(:disabled) { border-color: var(--ink); }
   .hint { color: var(--mute); font-size: 12.5px; }
-  .tree:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .tree:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   .tree { margin: 0; font: 12px/1.15 var(--mono); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow: auto; max-height: 520px; }
   .err { margin: 0; background: var(--errbg); color: var(--err); border-radius: 8px; padding: 10px 12px; font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
