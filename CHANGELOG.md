@@ -227,6 +227,9 @@
   `SELECT (SELECT sum(x) + (SELECT sum(x) FROM u)) FROM t`, the inner `sum(x)` was that of `t`, not of `u`. Aggregates of the outer
   query also work in derived tables and CTEs of a subquery, and with a subquery in their FILTER; both were errors
   ([#167](https://github.com/pintaildb/pintaildb/pull/167)).
+- A filter on a SYSTEM sample of a table in a file, as in `FROM t TABLESAMPLE 10% (system) WHERE x > 5`, takes only from the
+  rows of the sample. It gave the matching rows of the whole table
+  ([#179](https://github.com/pintaildb/pintaildb/pull/179)).
 
 ### Performance
 

@@ -2355,10 +2355,11 @@ impl PhysicalOperator for PhysicalTableScan {
             }
         });
         let ids = self.table.row_ids(remaining);
-        // a filter on a table in its file is applied while its row groups are read
+        // a filter on a table in its file is applied while its row groups are read, but after a sample, which goes by
+        // the vectors of the table and so is taken where those are read one after another
         let filtered = source
             .as_ref()
-            .filter(|_| self.filter.is_some() && self.index_rows.is_none())
+            .filter(|_| self.filter.is_some() && self.index_rows.is_none() && self.sample.is_none())
             .map(|source| (0, group_starts(&**source), std::collections::VecDeque::new()));
         let source_zones = match (&source, &filtered) {
             (Some(source), Some((_, starts, _))) if !group_aligned => {
