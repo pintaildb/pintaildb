@@ -364,7 +364,13 @@ fn a_torn_log_keeps_what_was_committed() {
         log.truncate(log.len() - 3);
         log
     });
-    let db = Database::open(&path, true).unwrap();
+    {
+        let db = Database::open(&path, true).unwrap();
+        let mut connection = db.connect().unwrap();
+        assert_eq!(column(&mut connection, "SELECT count(*) FROM bulk"), ["299995"]);
+    }
+    // a sequence only advances in a database that can be written, which the torn log does not stop
+    let db = Database::open(&path, false).unwrap();
     let mut connection = db.connect().unwrap();
     assert_eq!(column(&mut connection, "SELECT count(*) FROM bulk"), ["299995"]);
     assert_eq!(

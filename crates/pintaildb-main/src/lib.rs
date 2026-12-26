@@ -412,8 +412,8 @@ struct DatabaseFile {
 /// Why a database that came from a file takes no writes.
 #[derive(Debug)]
 enum FileAccess {
-    /// It was opened read-only: this is its name.
-    ReadOnly(String),
+    /// It was opened read-only.
+    ReadOnly,
     /// Storing changes is not ported, and they must not get lost silently.
     WritesNotPorted,
     /// What its log has could not be written to it as it was opened, with why.
@@ -1343,7 +1343,7 @@ impl DatabaseInstance {
             ));
         }
         db.file_access = if read_only {
-            Some(FileAccess::ReadOnly(name.clone()))
+            Some(FileAccess::ReadOnly)
         } else if !storage::takes_checkpoints(&buffer) || db.has_foreign_indexes() {
             Some(FileAccess::WritesNotPorted)
         } else {
@@ -1975,11 +1975,12 @@ impl DatabaseInstance {
     /// Why a statement of type `statement_type` can't write this database, if it can't.
     fn write_refusal(&self, statement_type: &str) -> Option<Error> {
         Some(match self.file_access.as_ref()? {
-            FileAccess::ReadOnly(name) => Error::new(
+            FileAccess::ReadOnly => Error::new(
                 ErrorKind::InvalidInput,
                 format!(
-                    "Cannot execute statement of type \"{statement_type}\" on database \"{name}\" which is attached in \
-                     read-only mode!"
+                    "Cannot execute statement of type \"{statement_type}\" on database \"{}\" which is attached in \
+                     read-only mode!",
+                    self.name
                 ),
             ),
             FileAccess::NotWritten(reason) => Error::new(
@@ -2723,8 +2724,8 @@ pub struct ClientContext {
     in_trigger_body: bool,
     /// the database the statement being run writes, if it writes one that is not temporary
     statement_writes: Option<String>,
-    /// the type of the statement being run, if it writes a temporary entry or creates a temporary table
-    temporary_write: Option<&'static str>,
+    /// the type of the statement being run, if it advances the sequences it calls (`advances_sequences`)
+    sequence_statement: Option<&'static str>,
     /// the database the sequences of the statement being run write (`SessionValues::sequence_writes`)
     sequence_writes: Arc<std::sync::Mutex<Option<String>>>,
     /// identifies the connection among the database's connections
@@ -3003,7 +3004,22 @@ fn dropped_entry_schema(catalog: &Catalog, info: &DropInfo) -> Option<Arc<Schema
     })
 }
 
-/// `StatementTypeToString`, of a statement that `is_write`.
+/// Whether running `statement` advances the sequences that it calls with `nextval` or `setval`
+/// (`StatementProperties::modified_databases`). A view that is made, a default that is set and a comment only name them.
+fn advances_sequences(statement: &Statement) -> bool {
+    use pintaildb_parser::ast::CreateKind;
+    match statement {
+        Statement::Explain { statement, .. } => advances_sequences(statement),
+        Statement::Create(info) => !matches!(info.kind, CreateKind::View { .. }),
+        Statement::Alter(info) => !matches!(
+            info.kind,
+            AlterKind::SetDefault { .. } | AlterKind::SetComment { .. } | AlterKind::SetColumnComment { .. }
+        ),
+        _ => true,
+    }
+}
+
+/// `StatementTypeToString`, of a statement that `is_write` or that can call a sequence.
 fn statement_type_name(statement: &Statement) -> &'static str {
     match statement {
         Statement::Insert(_) => "INSERT",
@@ -3014,6 +3030,11 @@ fn statement_type_name(statement: &Statement) -> &'static str {
         Statement::Drop(_) => "DROP",
         Statement::Alter(_) => "ALTER",
         Statement::Copy(_) => "COPY",
+        Statement::Select(_) => "SELECT",
+        Statement::Explain { .. } => "EXPLAIN",
+        Statement::SetVariable { .. } => "SET",
+        Statement::Pragma(_) => "PRAGMA",
+        Statement::Attach(_) => "ATTACH",
         _ => "CREATE",
     }
 }
@@ -3113,7 +3134,7 @@ impl ClientContext {
             routed_from: None,
             in_trigger_body: false,
             statement_writes: None,
-            temporary_write: None,
+            sequence_statement: None,
             sequence_writes: Arc::default(),
             db,
             id,
@@ -3772,6 +3793,7 @@ impl ClientContext {
                 .or_else(|| self.statement_writes.clone()),
             sequence_writes: self.sequence_writes.clone(),
             sequence_refusals: self.sequence_refusals(),
+            names_sequences: AtomicBool::new(self.sequence_statement.is_none()),
             log_manager: self.home.log_manager.clone(),
             log_target: self.log_target_id,
             connection_id: self.id,
@@ -3824,7 +3846,7 @@ impl ClientContext {
             // `dbgen(...)` / `dsdgen(...)` in a FROM clause generate through the engine's scan
             tpc_generator: Some(Arc::new(pintaildb_core::planner::binder::tpc::TpcGenerator {
                 read_only: match &self.db.file_access {
-                    Some(FileAccess::ReadOnly(name)) => Some(name.clone()),
+                    Some(FileAccess::ReadOnly) => Some(self.db.name.clone()),
                     _ => None,
                 },
                 reading_only: self.reading_only.clone(),
@@ -5833,10 +5855,10 @@ impl ClientContext {
         }
     }
 
-    /// The databases whose sequences the statement being run can't advance, each with the error of it: a statement that
-    /// writes a temporary entry runs where the database can't be written, but not if it writes that one too.
+    /// The databases whose sequences the statement being run can't advance, each with the error of it: a query, or a
+    /// statement that writes a temporary entry, runs where a database can't be written, but not if it writes that one too.
     fn sequence_refusals(&self) -> Vec<(String, Error)> {
-        let Some(statement_type) = self.temporary_write else {
+        let Some(statement_type) = self.sequence_statement else {
             return Vec::new();
         };
         let attached = self.home.attached.read();
@@ -6089,7 +6111,13 @@ impl ClientContext {
                 return self.connect(info).map(|()| Self::success());
             }
             // EXECUTE comes back here with the statement it runs
-            Statement::Prepare { .. } | Statement::Execute { .. } | Statement::Deallocate(_) => {
+            Statement::Execute { .. } => {
+                let previous = self.sequence_statement.replace("EXECUTE");
+                let result = self.execute_statement(statement);
+                self.sequence_statement = previous;
+                return result;
+            }
+            Statement::Prepare { .. } | Statement::Deallocate(_) => {
                 return self.execute_statement(statement);
             }
             Statement::Select(_)
@@ -6131,8 +6159,6 @@ impl ClientContext {
         if write {
             self.check_table_conflict(statement)?;
         }
-        // (a view or macro that is made advances no sequence)
-        let creates_temporary = matches!(statement, Statement::CreateTable(info) if info.temporary);
         // `MetaTransaction::ModifyDatabase`: a transaction writes to one database (and the temporary one)
         if writes_database && let Some(transaction) = &mut self.transaction {
             match &transaction.modified {
@@ -6202,10 +6228,12 @@ impl ClientContext {
             &mut self.statement_writes,
             writes_database.then(|| self.db.name.clone()),
         );
-        let previous_temporary_write = std::mem::replace(
-            &mut self.temporary_write,
-            (creates_temporary || target == Some(WriteTarget::Temporary)).then(|| statement_type_name(statement)),
-        );
+        // (what EXECUTE runs is refused as an EXECUTE)
+        let sequence_statement = advances_sequences(statement).then(|| match self.sequence_statement {
+            Some("EXECUTE") => "EXECUTE",
+            _ => statement_type_name(statement),
+        });
+        let previous_sequence_statement = std::mem::replace(&mut self.sequence_statement, sequence_statement);
         let previous_sequence_writes = self.sequence_writes.lock().expect("not poisoned").take();
         let db = self.db.clone();
         // the lock of a statement that writes, until its changes are in the log
@@ -6280,7 +6308,7 @@ impl ClientContext {
                 .for_each(pintaildb_core::catalog::TablesBefore::restore);
         }
         self.statement_writes = previous_writes;
-        self.temporary_write = previous_temporary_write;
+        self.sequence_statement = previous_sequence_statement;
         // `MetaTransaction::ModifyDatabase` of the database whose sequence the statement advanced
         let sequence_writes = std::mem::replace(
             &mut *self.sequence_writes.lock().expect("not poisoned"),
@@ -7199,7 +7227,7 @@ impl ClientContext {
         }
         if let Some(existing) = self.find_database(&name) {
             // `DatabaseManager::AttachDatabase`: an attachment of the other access mode is not this one
-            let existing_read_only = matches!(existing.file_access, Some(FileAccess::ReadOnly(_)));
+            let existing_read_only = matches!(existing.file_access, Some(FileAccess::ReadOnly));
             if info.on_conflict != Conflict::Error && mode_given && existing_read_only != options.read_only {
                 let mode = |read_only: bool| if read_only { "READ_ONLY" } else { "READ_WRITE" };
                 return Err(Error::new(
