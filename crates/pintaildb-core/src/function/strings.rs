@@ -956,41 +956,73 @@ fn decode_with(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/// The two digits of each 12 bits: half as many lookups as one digit at a time.
+static BASE64_PAIRS: [[u8; 2]; 1 << 12] = {
+    let mut pairs = [[0; 2]; 1 << 12];
+    let mut bits = 0;
+    while bits < pairs.len() {
+        pairs[bits] = [BASE64[bits >> 6], BASE64[bits & 63]];
+        bits += 1;
+    }
+    pairs
+};
+
+/// The digits of three bytes.
+#[inline(always)]
+fn base64_group([a, b, c]: [u8; 3]) -> [u8; 4] {
+    let bits = u32::from_be_bytes([0, a, b, c]) as usize;
+    let ([w, x], [y, z]) = (BASE64_PAIRS[bits >> 12], BASE64_PAIRS[bits & 0xfff]);
+    [w, x, y, z]
+}
+
+/// Writes the Base64 text of `input` to `out`, which has its length.
+fn write_base64(input: &[u8], out: &mut [u8]) {
+    let (doubles, rest) = input.as_chunks::<6>();
+    let (texts, out) = out.split_at_mut(8 * doubles.len());
+    for (text, &[a, b, c, d, e, f]) in texts.as_chunks_mut::<8>().0.iter_mut().zip(doubles) {
+        let bits = u64::from_be_bytes([0, 0, a, b, c, d, e, f]);
+        let pair = |shift: usize| BASE64_PAIRS[(bits >> shift & 0xfff) as usize];
+        let ([s, t], [u, v], [w, x], [y, z]) = (pair(36), pair(24), pair(12), pair(0));
+        *text = [s, t, u, v, w, x, y, z];
+    }
+    let (groups, rest) = rest.as_chunks::<3>();
+    let (texts, _) = out.as_chunks_mut::<4>();
+    for (text, &group) in texts.iter_mut().zip(groups) {
+        *text = base64_group(group);
+    }
+    let last = match *rest {
+        [a] => {
+            let [w, x, ..] = base64_group([a, 0, 0]);
+            [w, x, b'=', b'=']
+        }
+        [a, b] => {
+            let [w, x, y, _] = base64_group([a, b, 0]);
+            [w, x, y, b'=']
+        }
+        _ => return,
+    };
+    texts[groups.len()] = last;
+}
+
+/// The Base64 text of the `count` low bytes of `bytes`, at most 9, whose others are zero.
+fn short_base64(bytes: u128, count: usize) -> u128 {
+    let mut text = 0;
+    for group in 0..count.div_ceil(3) {
+        let [a, b, c, ..] = (bytes >> (24 * group)).to_le_bytes();
+        text |= u128::from(u32::from_le_bytes(base64_group([a, b, c]))) << (32 * group);
+    }
+    let padding = count.next_multiple_of(3) - count;
+    if padding > 0 {
+        let end = 8 * (count.div_ceil(3) * 4 - padding);
+        let signs = u128::from(u16::from_le_bytes(*b"==")) & ((1 << (8 * padding)) - 1);
+        text = text & ((1 << end) - 1) | signs << end;
+    }
+    text
+}
+
 fn to_base64(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    let digits = |group: [u8; 3]| {
-        let bits = u32::from_be_bytes([0, group[0], group[1], group[2]]);
-        [18, 12, 6, 0].map(|shift| BASE64[(bits >> shift & 63) as usize])
-    };
     let length = |bytes: usize| bytes.div_ceil(3) * 4;
-    // at most 9 bytes, which give up to three groups
-    let short = |bytes: u128, count: usize| {
-        let mut text = 0;
-        for group in 0..count.div_ceil(3) {
-            let [a, b, c, ..] = (bytes >> (24 * group)).to_le_bytes();
-            text |= u128::from(u32::from_le_bytes(digits([a, b, c]))) << (32 * group);
-        }
-        let padding = count.next_multiple_of(3) - count;
-        if padding > 0 {
-            let end = 8 * (count.div_ceil(3) * 4 - padding);
-            let signs = u128::from(u16::from_le_bytes(*b"==")) & ((1 << (8 * padding)) - 1);
-            text = text & ((1 << end) - 1) | signs << end;
-        }
-        text
-    };
-    executor::unary_str_to_sized_str(args.column(0), result, args.len(), length, short, |input, out| {
-        let (groups, rest) = input.as_chunks::<3>();
-        let (texts, _) = out.as_chunks_mut::<4>();
-        for (text, &group) in texts.iter_mut().zip(groups) {
-            *text = digits(group);
-        }
-        if !rest.is_empty() {
-            let mut group = [0; 3];
-            group[..rest.len()].copy_from_slice(rest);
-            let mut last = digits(group);
-            last[rest.len() + 1..].fill(b'=');
-            texts[groups.len()] = last;
-        }
-    });
+    executor::unary_str_to_sized_str(args.column(0), result, args.len(), length, short_base64, write_base64);
     Ok(())
 }
 
