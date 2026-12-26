@@ -701,6 +701,32 @@ pub(crate) fn vector_zones_of(
     zones
 }
 
+/// The places of the fields of a STRUCT that `expr`, `struct_extract`s of `Reference(0)`, leads through, from the
+/// outermost; `None` if it is anything else.
+pub(crate) fn struct_path(mut expr: &crate::planner::expression::BoundExpr) -> Option<Vec<usize>> {
+    let mut path = Vec::new();
+    while let BoundExprKind::Function { function, children, .. } = &expr.kind {
+        if function.name != "struct_extract" || children.len() != 2 {
+            return None;
+        }
+        let BoundExprKind::Constant(key) = &children[1].kind else {
+            return None;
+        };
+        let fields = children[0].return_type.struct_children();
+        let field = match key.as_i128() {
+            Some(index) => usize::try_from(index).ok(),
+            None => key
+                .try_to_string()
+                .ok()
+                .and_then(|name| fields.iter().position(|(n, _)| n.eq_ignore_ascii_case(&name))),
+        };
+        path.push(field.filter(|&f| f < fields.len())?);
+        expr = &children[0];
+    }
+    path.reverse();
+    matches!(expr.kind, BoundExprKind::Reference(0)).then_some(path)
+}
+
 /// [`vector_zones_of`] of a table in a file: the zones of the segments over each vector, joined.
 fn file_vector_zones(
     table: &TableCatalogEntry,
@@ -716,36 +742,13 @@ fn file_vector_zones(
         }
         cached.version
     };
-    // the fields of a STRUCT the extracts lead to, by position
-    let mut path = Vec::new();
-    if let Some(extract) = extract {
-        let mut expr = &extract.expression;
-        while let BoundExprKind::Function { function, children, .. } = &expr.kind {
-            if function.name != "struct_extract" || children.len() != 2 {
-                return Arc::default();
-            }
-            let BoundExprKind::Constant(key) = &children[1].kind else {
-                return Arc::default();
-            };
-            let fields = children[0].return_type.struct_children();
-            let field = match key.as_i128() {
-                Some(index) => usize::try_from(index).ok(),
-                None => key
-                    .try_to_string()
-                    .ok()
-                    .and_then(|name| fields.iter().position(|(n, _)| n.eq_ignore_ascii_case(&name))),
-            };
-            let Some(field) = field.filter(|&f| f < fields.len()) else {
-                return Arc::default();
-            };
-            path.push(field);
-            expr = &children[0];
-        }
-        if !matches!(expr.kind, BoundExprKind::Reference(0)) {
-            return Arc::default();
-        }
-        path.reverse();
-    }
+    let path = match extract {
+        Some(extract) => match struct_path(&extract.expression) {
+            Some(path) => path,
+            None => return Arc::default(),
+        },
+        None => Vec::new(),
+    };
     let Ok(segments) = source.segment_zones(column, &path) else {
         return Arc::default();
     };

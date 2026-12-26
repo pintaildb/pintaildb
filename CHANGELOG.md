@@ -232,6 +232,9 @@
   `SELECT (SELECT sum(x) + (SELECT sum(x) FROM u)) FROM t`, the inner `sum(x)` was that of `t`, not of `u`. Aggregates of the outer
   query also work in derived tables and CTEs of a subquery, and with a subquery in their FILTER; both were errors
   ([#167](https://github.com/pintaildb/pintaildb/pull/167)).
+- A filter on a SYSTEM sample of a table in a file, as in `FROM t TABLESAMPLE 10% (system) WHERE x > 5`, takes only from the
+  rows of the sample. It gave the matching rows of the whole table
+  ([#179](https://github.com/pintaildb/pintaildb/pull/179)).
 
 ### Performance
 
@@ -371,6 +374,10 @@
   smaller as their tables are saved again ([#145](https://github.com/pintaildb/pintaildb/pull/145)).
 - Reading texts inside lists and structs in a database file is faster, above all with a filter that keeps few rows: only
   their texts are decoded ([#173](https://github.com/pintaildb/pintaildb/pull/173)).
+- Reading some fields of a STRUCT column in a database file no longer reads the others: one of 20 fields is read 3 to 8 times as
+  fast ([#182](https://github.com/pintaildb/pintaildb/pull/182)).
+- Reading lists, arrays and structs of a database file with a filter that keeps about one row in ten or fewer is up to 3 times
+  as fast on 8 threads, and takes less memory ([#185](https://github.com/pintaildb/pintaildb/pull/185)).
 - `x <> ANY (SELECT …)` and other comparisons with a subquery that the query can't turn into a join are 14 to 38 times as
   fast on one thread, and 60 times or more on eight. For every row, each thread asked for the subquery's result, one thread
   after another, so that more threads could make them slower

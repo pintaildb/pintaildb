@@ -6,10 +6,11 @@
 use super::block_manager::{corrupt, corrupted};
 use super::buffer_manager::BufferManager;
 use super::checkpoint::StoredTable;
+use super::column_scan::StoredColumn;
 use super::compression::*;
 use super::metadata::{MetaBlockPointer, MetadataChains, take};
 use super::statistics::{BaseStatistics, read_statistics};
-use crate::catalog::{ColumnStatistics, ColumnZone, RowIds, SegmentInfo, TableSource};
+use crate::catalog::{ColumnStatistics, ColumnZone, RowIds, ScanColumn, SegmentInfo, TableSource};
 use crate::optimizer::statistics::{compare_values, has_ordered_statistics};
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::serializer::{BinaryDeserializer, Deserialize};
@@ -1057,10 +1058,44 @@ impl DiskTable {
     }
 
     /// `RowGroup::LoadColumn`: what the file has of a column of a group, which loads it.
-    fn column_reader(&self, group: usize, column: usize) -> Result<super::column_scan::ColumnReader> {
+    fn column_reader(&self, group: usize, column: &ScanColumn) -> Result<super::column_scan::ColumnReader> {
         let rows = self.table.row_groups[group].tuple_count as usize;
-        let stored = self.persistent_column(group, column)?;
-        super::column_scan::ColumnReader::new(self.buffer.clone(), stored, &self.table.columns[column].ty, rows)
+        let (stored, ty) = self.stored_column(group, column)?;
+        super::column_scan::ColumnReader::new(self.buffer.clone(), stored, ty, rows)
+    }
+
+    /// What `column` reads of a group, and its type.
+    fn stored_column(&self, group: usize, column: &ScanColumn) -> Result<(StoredColumn, &LogicalType)> {
+        let mut ty = &self.table.columns[column.column].ty;
+        for &field in &column.field {
+            ty = &ty
+                .struct_children()
+                .get(field)
+                .ok_or_else(|| corrupt("a STRUCT has no such field"))?
+                .1;
+        }
+        let whole = self.persistent_column(group, column.column)?;
+        Ok((StoredColumn::new(whole, column.field.clone())?, ty))
+    }
+
+    /// [`Self::prefetch`] of what `columns` read.
+    fn prefetch_fields(&self, group: usize, columns: &[ScanColumn]) -> Result<()> {
+        if !self.buffer.prefetch_enabled() {
+            return Ok(());
+        }
+        let mut blocks = Vec::new();
+        for column in columns {
+            let (stored, _) = self.stored_column(group, column)?;
+            for around in stored.around() {
+                around
+                    .validity
+                    .iter()
+                    .for_each(|validity| column_blocks(validity, &mut blocks));
+            }
+            column_blocks(&stored, &mut blocks);
+        }
+        self.buffer.prefetch(&mut blocks);
+        Ok(())
     }
 
     /// `RowGroup::RegisterScanIO` and `Prefetch`: the blocks of `columns` in `group` read in runs before the scan
@@ -1563,15 +1598,19 @@ impl TableSource for DiskTable {
         )
     }
 
-    fn group_vectors(&self, group: usize, columns: &[usize]) -> Result<Option<Box<dyn crate::catalog::GroupVectors>>> {
+    fn group_vectors(
+        &self,
+        group: usize,
+        columns: &[ScanColumn],
+    ) -> Result<Option<Box<dyn crate::catalog::GroupVectors>>> {
         if self.alive[group].is_some() {
             return Ok(None);
         }
-        self.prefetch(group, columns)?;
+        self.prefetch_fields(group, columns)?;
         let rows = self.table.row_groups[group].tuple_count as usize;
         let readers = columns
             .iter()
-            .map(|&column| self.column_reader(group, column))
+            .map(|column| self.column_reader(group, column))
             .collect::<Result<Vec<_>>>()?;
         Ok(Some(Box::new(super::column_scan::GroupReader {
             readers,
@@ -1580,24 +1619,28 @@ impl TableSource for DiskTable {
         })))
     }
 
-    fn part_starts(&self, group: usize, columns: &[usize], parts: usize) -> Result<Option<Vec<usize>>> {
+    fn part_starts(&self, group: usize, columns: &[ScanColumn], parts: usize) -> Result<Option<Vec<usize>>> {
         // (each part would ask for the blocks of the whole group)
         if self.alive[group].is_some() || columns.is_empty() || self.buffer.prefetch_enabled() {
             return Ok(None);
         }
         let columns = columns
             .iter()
-            .map(|&column| Ok((self.persistent_column(group, column)?, &self.table.columns[column].ty)))
+            .map(|column| self.stored_column(group, column))
             .collect::<Result<Vec<_>>>()?;
         let rows = self.table.row_groups[group].tuple_count as usize;
         Ok(super::column_scan::part_starts(&columns, rows, parts))
     }
 
-    fn column_vectors(&self, group: usize, column: usize) -> Result<Option<Box<dyn crate::catalog::ColumnVectors>>> {
+    fn column_vectors(
+        &self,
+        group: usize,
+        column: &ScanColumn,
+    ) -> Result<Option<Box<dyn crate::catalog::ColumnVectors>>> {
         if self.alive[group].is_some() {
             return Ok(None);
         }
-        self.prefetch(group, &[column])?;
+        self.prefetch_fields(group, std::slice::from_ref(column))?;
         Ok(Some(Box::new(self.column_reader(group, column)?)))
     }
 
