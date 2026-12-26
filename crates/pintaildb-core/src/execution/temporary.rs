@@ -1481,6 +1481,12 @@ impl PartitionedSpill {
         }
     }
 
+    /// Whether any rows went to `partition`, which then has a file once they are taken ([`Self::take`]).
+    pub fn has_rows(&self, partition: usize) -> bool {
+        let writer = self.partitions[partition].lock();
+        writer.file.is_some() || writer.rows.is_some()
+    }
+
     /// The files that rows went to, by partition.
     pub fn take(&self) -> Result<Vec<Option<SpillFile>>> {
         self.partitions

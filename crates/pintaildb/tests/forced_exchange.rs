@@ -7,6 +7,7 @@
 
 use pintaildb::{Connection, Database};
 use pintaildb_core::execution::exchange::forced::{JoinStrategy, with_forced_join_strategy, with_forced_partitions};
+use pintaildb_core::execution::exchange::skip::{SkipRule, with_skip_rule};
 use std::collections::BTreeSet;
 
 fn rows(connection: &mut Connection, sql: &str) -> Vec<Vec<String>> {
@@ -755,4 +756,172 @@ fn forced_spilling_gives_the_same_rows() {
         .to_string();
     assert!(error.contains("max_temp_directory_size"), "{error}");
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Aggregates in two steps of every kind of state, with NULLs, empty groups' states and filters, by keys of every kind.
+const TWO_STEPS: &[&str] = &[
+    "SELECT id, count(*), count(brand), sum(size), avg(size), min(brand), max(brand) FROM t GROUP BY id",
+    "SELECT brand, size, count(*), sum(supplier), min(id), max(id::DOUBLE), min(size::DECIMAL(9, 2)) FROM t GROUP BY ALL",
+    "SELECT id % 1000 AS g, sum(id::DECIMAL(18, 3)), avg(id::DECIMAL(18, 3)), sum(id::HUGEINT), \
+       bit_xor(size), bit_and(size), bit_or(size) FROM t GROUP BY g",
+    "SELECT supplier, count(*) FILTER (WHERE size < 5), sum(id) FILTER (WHERE brand IS NULL), \
+       bool_or(size = 3), bool_and(brand IS NULL), sum(CASE WHEN size > 7 THEN id END) FROM t GROUP BY supplier",
+    "SELECT [size, supplier] AS g, {'a': brand} AS h, max(DATE '2020-01-01' + size), min(INTERVAL (size) DAY), \
+       min(brand::BLOB) FROM t GROUP BY g, h",
+    "SELECT DISTINCT brand, supplier FROM t",
+    "SELECT size, approx_count_distinct(id), count(*) FROM t GROUP BY size",
+];
+
+#[test]
+fn rows_that_skip_the_first_step_of_an_aggregate_give_the_same() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query(FILL).unwrap();
+    for threads in [1, 4] {
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        for sql in TWO_STEPS {
+            let expected = sorted(with_forced_partitions(None, || rows(&mut connection, sql)));
+            for rule in [SkipRule::EveryOther, SkipRule::Measured(5_000)] {
+                let actual = with_skip_rule(rule, || with_forced_partitions(Some(3), || rows(&mut connection, sql)));
+                assert_eq!(sorted(actual), expected, "{sql} on {threads} threads, {rule:?}");
+            }
+        }
+    }
+    for &(sql, ordered) in QUERIES {
+        let expected = with_forced_partitions(None, || rows(&mut connection, sql));
+        let actual = with_skip_rule(SkipRule::EveryOther, || {
+            with_forced_partitions(Some(3), || rows(&mut connection, sql))
+        });
+        match ordered {
+            true => assert_eq!(actual, expected, "{sql}"),
+            false => assert_eq!(sorted(actual), sorted(expected), "{sql}"),
+        }
+    }
+
+    // measured: a group for each row skips the step, few groups don't
+    let analyzed = |connection: &mut Connection, sql: &str| -> String {
+        with_skip_rule(SkipRule::Measured(5_000), || {
+            with_forced_partitions(Some(2), || rows(connection, &format!("EXPLAIN ANALYZE {sql}")))
+        })
+        .concat()
+        .join("\n")
+    };
+    let skipped = analyzed(&mut connection, "SELECT id, sum(size) FROM t GROUP BY id");
+    assert!(skipped.contains("Sent Ungrouped: "), "{skipped}");
+    for sql in [
+        "SELECT brand, sum(size) FROM t GROUP BY brand",
+        "SELECT size, sum(id) FROM t GROUP BY size",
+    ] {
+        let grouped = analyzed(&mut connection, sql);
+        assert!(!grouped.contains("Sent Ungrouped: "), "{sql}:\n{grouped}");
+    }
+
+    // a group that is an expression with an effect is computed once for each row
+    connection.query("CREATE SEQUENCE numbers").unwrap();
+    with_skip_rule(SkipRule::EveryOther, || {
+        with_forced_partitions(Some(3), || {
+            rows(
+                &mut connection,
+                "SELECT nextval('numbers') AS n, count(*) FROM t WHERE id < 5000 GROUP BY n",
+            )
+        })
+    });
+    assert_eq!(
+        rows(&mut connection, "SELECT currval('numbers')"),
+        vec![vec!["5000".to_string()]]
+    );
+
+    // an error in the rows ends the query
+    let error = with_skip_rule(SkipRule::EveryOther, || {
+        with_forced_partitions(Some(3), || {
+            connection
+                .query("SELECT id, sum((brand || 'x')::INTEGER) FROM t GROUP BY id")
+                .unwrap_err()
+        })
+    });
+    assert!(error.to_string().contains("Could not convert"), "{error}");
+}
+
+/// Whether this process has forced exchanges on all of its threads, also where one of the engine's threads plans a
+/// subquery. If not, runs the test `name` in a process that has, and fails when that fails or hangs.
+fn forced_in_this_process(name: &str) -> bool {
+    const VARIABLE: &str = "PINTAILDB_FORCE_EXCHANGE";
+    if std::env::var_os(VARIABLE).is_some() {
+        return true;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .env(VARIABLE, "3")
+        .spawn()
+        .unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "{name}: {status}");
+            return false;
+        }
+        if std::time::Instant::now() > end {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("{name} hangs");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// A subquery that runs once while every thread of the engine waits for its result: its fragments must not need one of
+/// them. There are more morsels than threads, so each thread has one that asks for the result.
+#[test]
+fn a_subquery_with_exchanges_needs_none_of_the_threads_that_wait_for_it() {
+    if !forced_in_this_process("a_subquery_with_exchanges_needs_none_of_the_threads_that_wait_for_it") {
+        return;
+    }
+    // this one stays an expression, where a scalar one becomes a join; it is true for every row
+    let holds = "i <> ANY (SELECT k FROM (SELECT i % 5 AS k, count(*) FROM range(60000) s(i) GROUP BY k) g)";
+    let many = "range(400000) r(i)";
+    let queries = [
+        format!("SELECT count(*) FROM {many} WHERE {holds}"),
+        format!("SELECT sum(CASE WHEN {holds} THEN 1 ELSE 0 END) FROM {many}"),
+        format!("SELECT count(*) FROM {many} JOIN range(400000) b(j) ON i = j AND {holds}"),
+        format!(
+            "WITH c AS MATERIALIZED (SELECT i FROM {many} WHERE {holds}) \
+               SELECT count(*) FROM (SELECT i FROM c UNION SELECT i FROM c)"
+        ),
+        format!(
+            "WITH RECURSIVE c(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM c, \
+               (SELECT count(*) AS x FROM {many} WHERE {holds}) WHERE n < 3 AND x > 0) SELECT count(*) * 100000 FROM c"
+        ),
+        format!(
+            "SELECT sum(x) FROM (VALUES (0), (1)) v(a), \
+               LATERAL (SELECT count(*) AS x FROM {many} WHERE {holds} AND i % 2 = a)"
+        ),
+    ];
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    connection.query("SET threads = 64").unwrap();
+    for query in &queries {
+        println!("{query}");
+        for _ in 0..2 {
+            assert_eq!(rows(&mut connection, query), [["400000"]], "{query}");
+        }
+    }
+}
+
+/// An interrupted query ends while its threads wait for the result of a subquery with exchanges.
+#[test]
+fn an_interrupt_ends_a_subquery_that_threads_wait_for() {
+    if !forced_in_this_process("an_interrupt_ends_a_subquery_that_threads_wait_for") {
+        return;
+    }
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    connection.query("SET threads = 64").unwrap();
+    let handle = connection.interrupt_handle();
+    let interrupt = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        handle.interrupt();
+    });
+    let slow = "SELECT count(*) FROM range(400000) r(i) WHERE i <> ANY (SELECT k FROM \
+        (SELECT a % 7 AS k, count(*) FROM range(10000000) s(a), range(1000000) u(b) GROUP BY k) g)";
+    let error = connection.query(slow).expect_err("interrupted").to_string();
+    interrupt.join().unwrap();
+    assert!(error.contains("nterrupt"), "{error}");
 }

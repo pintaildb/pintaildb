@@ -295,6 +295,24 @@ fn holistic_functions() -> Vec<AggregateFunctionSet> {
     let unary_double = |h| vec![(vec![d.clone()], d.clone(), kind(h))];
     let binary_double = |h| vec![(vec![d.clone(), d.clone()], d.clone(), kind(h))];
     let same = |h| vec![(vec![any()], any(), kind(h))];
+    // `BitAndFun::GetFunctions` and its kin: the integers (`LogicalType::Integral`) and BIT
+    let bits = |h| {
+        [
+            L::TINYINT,
+            L::SMALLINT,
+            L::INTEGER,
+            L::BIGINT,
+            L::HUGEINT,
+            L::UTINYINT,
+            L::USMALLINT,
+            L::UINTEGER,
+            L::UBIGINT,
+            L::UHUGEINT,
+            L::new(LogicalTypeId::Bit),
+        ]
+        .map(|ty| (vec![ty.clone()], ty, kind(h)))
+        .to_vec()
+    };
     let quantile = |h| vec![(vec![any()], any(), kind(h)), (vec![any(), any()], any(), kind(h))];
     let groups = vec![
         of(
@@ -306,9 +324,9 @@ fn holistic_functions() -> Vec<AggregateFunctionSet> {
         ),
         of(&["bool_and"], vec![(vec![b.clone()], b.clone(), kind(BoolAnd))]),
         of(&["bool_or"], vec![(vec![b.clone()], b.clone(), kind(BoolOr))]),
-        of(&["bit_and"], same(BitAnd)),
-        of(&["bit_or"], same(BitOr)),
-        of(&["bit_xor"], same(BitXor)),
+        of(&["bit_and"], bits(BitAnd)),
+        of(&["bit_or"], bits(BitOr)),
+        of(&["bit_xor"], bits(BitXor)),
         of(&["product"], unary_double(Product)),
         of(&["mode"], same(Mode)),
         of(&["median"], same(Median)),
@@ -501,6 +519,9 @@ pub enum AggregateState {
     Counted(Box<CountedValues>),
     /// of an aggregate that folds its rows into a state of a fixed size, once it had many ([`Self::Rows`] until then)
     Folding(Box<super::holistic_states::Folding>),
+    /// of an `approx_quantile` on many threads: the values a thread collects of a morsel
+    /// ([`AggregateFunction::collects_values`]), which the sink takes out at its end
+    Collecting(Box<super::holistic_states::DigestInput>),
     /// the state of a [`Holistic`] aggregate as C++ keeps it, read from an `AGGREGATE_STATE`
     /// ([`super::holistic_states`]), as a value of its layout
     Exported(Box<Value>),
@@ -3214,7 +3235,14 @@ fn state_to_value_of(
         },
         S::Exported(value) => Value::clone(value),
         // (states to export keep their rows)
-        S::Quantile(_) | S::Listed(_) | S::Nested(_) | S::Points(_) | S::Joined(_) | S::Counted(_) | S::User(_) => {
+        S::Quantile(_)
+        | S::Listed(_)
+        | S::Nested(_)
+        | S::Points(_)
+        | S::Joined(_)
+        | S::Counted(_)
+        | S::Collecting(_)
+        | S::User(_) => {
             return Err(state_failure());
         }
     };
@@ -3921,6 +3949,7 @@ fn encode_state(state: &AggregateState) -> Result<Vec<u8>> {
         | AggregateState::Joined(_)
         | AggregateState::Counted(_)
         | AggregateState::Folding(_)
+        | AggregateState::Collecting(_)
         | AggregateState::Exported(_)
         | AggregateState::User(_) => {
             return Err(state_failure());
@@ -4147,7 +4176,8 @@ pub fn resolve_state(ty: &LogicalType) -> Result<(Arc<AggregateFunction>, Logica
             None => BoundExpr::constant(Value::null(argument.clone())),
         })
         .collect();
-    let bound = super::binder::bind_aggregate_function(set, placeholders, None, false)?;
+    let bound =
+        super::binder::as_bound_before(|| super::binder::bind_aggregate_function(set, placeholders, None, false))?;
     let mut result = bound.return_type;
     // the state of a list is its result; with ORDER BY it is the list of its rows
     if bound.function.kind == AggregateKind::List {
@@ -4342,7 +4372,8 @@ fn finalize_sorted(value: &Value, ty: &LogicalType) -> Result<Value> {
             None => BoundExpr::constant(Value::null(argument.clone())),
         })
         .collect();
-    let bound = super::binder::bind_aggregate_function(set, placeholders, None, false)?;
+    let bound =
+        super::binder::as_bound_before(|| super::binder::bind_aggregate_function(set, placeholders, None, false))?;
     // an empty buffer (NULL) is the aggregate of no rows: count's is 0
     let empty = Vec::new();
     let items = match value.data() {
@@ -6516,6 +6547,54 @@ impl AggregateFunction {
         bytes.sum()
     }
 
+    /// Whether threads can collect its values in [`AggregateState::Collecting`], for a digest that takes them in order.
+    pub fn collects_values(&self) -> bool {
+        self.kind == AggregateKind::Holistic(super::holistic::Holistic::ApproxQuantile)
+            && self.export.is_none()
+            && self.user.is_none()
+    }
+
+    /// Adds the values of `rows`, or of all rows, of an `approx_quantile` that are finite as doubles.
+    fn collect_values(
+        &self,
+        input: &Vector,
+        count: usize,
+        rows: Option<&[(usize, usize)]>,
+        collected: &mut super::holistic_states::DigestInput,
+    ) -> Result<()> {
+        let arguments = packed_arguments(input, count);
+        let [values, fractions] = arguments.as_slice() else {
+            return Err(state_failure());
+        };
+        let mut values = values.clone();
+        values.flatten(count);
+        let numbers = super::holistic_states::quantile_inputs(&values, count);
+        let valid = values.to_unified(count);
+        if collected.fractions.is_none() {
+            // (the fractions are bound to a constant)
+            let first = match rows {
+                Some(rows) => rows.iter().map(|&(row, _)| row).find(|&row| valid.is_valid(row)),
+                None => (0..count).find(|&row| valid.is_valid(row)),
+            };
+            collected.fractions = first.map(|row| fractions.get_value(row));
+        }
+        let all_valid = valid.validity.all_valid();
+        let taken = |&row: &usize| (all_valid || valid.is_valid(row)) && numbers[row].is_finite();
+        if rows.is_none() && all_valid && numbers.iter().all(|number| number.is_finite()) {
+            collected.extend_from_slice(&numbers);
+            return Ok(());
+        }
+        let numbers: Vec<f64> = match rows {
+            None => (0..count).filter(taken).map(|row| numbers[row]).collect(),
+            Some(rows) => {
+                let rows = rows.iter().map(|&(row, _)| row);
+                rows.filter(taken).map(|row| numbers[row]).collect()
+            }
+        };
+        collected.extend_from_slice(&numbers);
+        Ok(())
+    }
+
     /// About what the values in `states` take.
     pub fn condensed_bytes(states: &StateList) -> usize {
         let StateList::States(states) = states else {
@@ -6708,13 +6787,14 @@ impl AggregateFunction {
 
     /// [`Self::finalize_list_into`] of states that are not needed afterwards: the values they keep change places, and
     /// texts and values go into the column without a copy of all of them.
-    pub fn finish_list_into(
+    pub(crate) fn finish_list_into(
         &self,
         states: &mut StateList,
         range: std::ops::Range<usize>,
         return_type: &LogicalType,
         input: Option<&LogicalType>,
         column: &mut Vector,
+        run: super::ranks::Run,
     ) -> Result<()> {
         if self.export.is_none()
             && let StateList::States(states) = &mut *states
@@ -6745,10 +6825,10 @@ impl AggregateFunction {
                         column.set_null(row, true);
                         continue;
                     };
-                    match kept.double(kind, return_type)? {
+                    match kept.double(kind, return_type, run)? {
                         Some(Some(result)) => column.data_mut::<f64>()[row] = result,
                         Some(None) => column.set_null(row, true),
-                        None => column.set_value(row, &kept.finish(kind, return_type)?)?,
+                        None => column.set_value(row, &kept.finish(kind, return_type, run)?)?,
                     }
                 }
                 return Ok(());
@@ -7684,6 +7764,10 @@ impl AggregateFunction {
             return Ok(false);
         }
         match (self.kind, input, state) {
+            (_, Some(input), AggregateState::Collecting(collected)) => {
+                self.collect_values(input, count, None, collected)?;
+                Ok(true)
+            }
             (CountStar, None, AggregateState::Count(n)) => {
                 *n += count as i64;
                 Ok(true)
@@ -8176,6 +8260,11 @@ impl AggregateFunction {
             Holistic(_) | List if self.keep_rows(input, count, rows, states)? => {}
             Holistic(super::holistic::Holistic::CombineAggr) if self.add_states(input, count, rows, states)? => {}
             Holistic(_) if self.update_best_rows(input, count, rows, states)? => {}
+            Holistic(super::holistic::Holistic::ApproxQuantile)
+                if let [AggregateState::Collecting(collected)] = &mut *states =>
+            {
+                self.collect_values(input, count, Some(rows), collected)?;
+            }
             Holistic(super::holistic::Holistic::ApproxQuantile) if self.export.is_none() => {
                 let arguments = packed_arguments(input, count);
                 let [values, fractions] = arguments.as_slice() else {
@@ -8828,7 +8917,9 @@ impl AggregateFunction {
                 super::holistic::bits_value(*bits as u128, return_type)?
             }
             (Holistic(kind), AggregateState::Deviation(dev)) => dev.result(kind).map_or_else(null, Value::double),
-            (Holistic(kind), AggregateState::Quantile(kept)) => kept.clone().finish(kind, return_type)?,
+            (Holistic(kind), AggregateState::Quantile(kept)) => {
+                kept.clone().finish(kind, return_type, &super::ranks::alone)?
+            }
             (Holistic(_), AggregateState::Joined(joined)) => {
                 Value::varchar(String::from_utf8_lossy(joined.text()).into_owned())
             }

@@ -11,14 +11,16 @@
 //! each copy reading its share of the scan ([`PhysicalScanSplit`]).
 
 use super::forced::{FORCED_BYTE_CAP, forced_encoding};
+use super::skip::fragment_sink;
 use super::workers::{Ran, Work, WorkFragment, Workers, partitioning_of, run_here};
 use super::{
     ExchangeId, ExchangeLocation, ExchangeSpec, ExchangeTransport, Fragment, FragmentContext, InMemoryTransport,
-    PhysicalExchangeSink, PhysicalExchangeSource, run_fragments,
+    PhysicalExchangeSource, run_fragments,
 };
 use crate::execution::execute_plan_with;
 use crate::execution::file_system::with_file_system;
 use crate::execution::physical::{PhysicalOperator, SharedSourceState, SourceState};
+use crate::execution::workers;
 use crate::logging::with_file_logger;
 use crate::planner::envelope::{Cut, CutPlan, ForWorkers, FragmentEnvelope};
 use crate::planner::logical::{ExchangePartitioning, LogicalOperator, LogicalOperatorKind};
@@ -158,8 +160,9 @@ pub(crate) fn create_exchange(
             .collect();
         crate::planner::envelope::bind_placeholders(&mut plan, &location);
         let partitioning = partitioning_of(output.partitioning);
-        let sink: Box<dyn PhysicalOperator> = Box::new(PhysicalExchangeSink::new(
-            crate::planner::fragment::without_verification(|| create(plan)),
+        let sink: Box<dyn PhysicalOperator> = Box::new(fragment_sink(
+            plan,
+            |plan| crate::planner::fragment::without_verification(|| create(plan)),
             Arc::clone(&transport),
             id(output.exchange),
             partitioning,
@@ -650,37 +653,43 @@ impl PhysicalFragmentGather {
         let (transport, fragments) = (Arc::clone(&run.transport), Arc::clone(&self.fragments));
         let reads = Arc::clone(&self.reads);
         let interrupt = pintaildb_common::interrupt::state();
+        let own = workers::for_fragments();
         let handle = std::thread::Builder::new()
             .name("pintaildb-fragments".into())
             .spawn(move || {
-                if let Some((workers, work)) = remote {
-                    // workers in this process read files as the statement does, and log that where it does
-                    return with_file_system(context.file_system.clone(), || {
-                        with_file_logger(context.file_logger.clone(), || {
-                            match workers.run(&work, interrupt.clone())? {
-                                Ran::OnWorkers => Ok(()),
-                                Ran::Nowhere => run_here(&work, &transport, Arc::clone(&context.memory), &interrupt),
-                            }
-                        })
-                    });
-                }
-                context.enter(|| {
-                    let fragments: Vec<Fragment<'_>> = fragments
-                        .iter()
-                        .zip(reads.iter())
-                        .map(|(fragment, reads)| {
-                            let transport = &transport;
-                            Box::new(move || {
-                                let ran = execute_plan_with(fragment.as_ref(), threads);
-                                for &(id, partition) in reads {
-                                    transport.leave(id, partition);
+                let run = || {
+                    if let Some((workers, work)) = remote {
+                        // workers in this process read files as the statement does, and log that where it does
+                        return with_file_system(context.file_system.clone(), || {
+                            with_file_logger(context.file_logger.clone(), || {
+                                match workers.run(&work, interrupt.clone())? {
+                                    Ran::OnWorkers => Ok(()),
+                                    Ran::Nowhere => {
+                                        run_here(&work, &transport, Arc::clone(&context.memory), &interrupt)
+                                    }
                                 }
-                                ran
-                            }) as Fragment<'_>
-                        })
-                        .collect();
-                    run_fragments(transport.as_ref(), &exchanges, fragments)
-                })
+                            })
+                        });
+                    }
+                    context.enter(|| {
+                        let fragments: Vec<Fragment<'_>> = fragments
+                            .iter()
+                            .zip(reads.iter())
+                            .map(|(fragment, reads)| {
+                                let transport = &transport;
+                                Box::new(move || {
+                                    let ran = execute_plan_with(fragment.as_ref(), threads);
+                                    for &(id, partition) in reads {
+                                        transport.leave(id, partition);
+                                    }
+                                    ran
+                                }) as Fragment<'_>
+                            })
+                            .collect();
+                        run_fragments(transport.as_ref(), &exchanges, fragments)
+                    })
+                };
+                workers::with_threads(own, run)
             })
             .map_err(|e| {
                 pintaildb_common::Error::new(
@@ -733,7 +742,7 @@ impl PhysicalOperator for PhysicalFragmentGather {
                 state.run = Some(run);
             }
             let reader = state.run.as_ref().and_then(|run| run.reader.as_ref());
-            let read = reader.unwrap_or(&self.reader).get_data(&mut state.reader);
+            let read = reader.unwrap_or(&self.reader).read(&mut state.reader);
             if let Ok(Some(chunk)) = read {
                 state.given |= !chunk.is_empty();
                 return Ok(Some(chunk));

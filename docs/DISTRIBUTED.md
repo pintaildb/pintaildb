@@ -344,6 +344,30 @@ uses), the local aggregate is skipped and rows go straight to the shuffle; re-pr
 coordination needed. Universal practice (DataFusion, Impala, Firebolt), but no paper measures it, so the
 threshold is a guess to tune.
 
+Built (`execution/exchange/skip.rs`), for the first step of an aggregate in two steps whose states are small (not the
+sketches of `approx_count_distinct`): an operator around the aggregate, which itself stays as it is. The threads of a
+fragment share one sample, not one each: the rows whose group hash ends in some zero bits, so that a group is in it with
+all its rows or not at all, also where its rows are far apart. It is looked at after half a million rows and then each
+time there are twice as many. The step is left out when at least 0.6 of the rows would be left at the end of the fragment,
+as the sample and the estimated rows tell: with a million groups the first half million rows hardly combine, but 30
+million do. A row that skips the step goes into the exchange as a group of its own, with the state the aggregate would
+give for that one row, placed by the hash the sample took. The rows are still counted; once they combine, the threads
+group for the rest of the fragment, and count no more. `PINTAILDB_FORCE_SKIP_GROUPING=1` has every other chunk skip
+the step, for tests with forced exchanges. `EXPLAIN ANALYZE` shows the rows that did as `Sent Ungrouped`.
+
+Measured with 60 million rows on two workers of 8 threads each on one machine, always leaving the step out against never:
+
+| Groups | Part of the rows left on each worker, about | Always, s | Never, s |
+|---|---|---|---|
+| 15 million | 0.43 | 3.45 | 2.87 |
+| 26 million | 0.63 | 3.65 | 4.54 |
+| 38 million | 0.79 | 3.98 | 4.64 |
+| 47 million | 0.88 | 3.99 | 4.42 |
+
+So the limit is 0.6. Where a few groups have many rows and the others one or two (34 million different texts, or nearly
+half the rows in one group), the sample expects less to be left than there is, and the step stays, although leaving it out would take
+10 to 16% less time. Over a slow link a row that is sent costs more, which the limit does not take into account.
+
 ### 4.3 Join strategy and plan robustness
 
 - The broadcast cap (100 MB default for the static plan, as Trino) is **checked again at runtime against
@@ -419,8 +443,12 @@ Built in phase 406, in a simpler form than a "sink blocked, reschedule later" re
 parallel worker to stop at the end of its morsel (`pause_local`); the worker's local state is kept, and the
 workers resume once `wait_resume` says the exchange has room. No pool thread waits. Serial sinks block their
 own driver thread, which is safe because fragments run on threads of their own (`run_fragments`), never on the
-worker pool. Exchange sources wait for frames the same way. Still planned: true rescheduling, so that a
-fragment waiting for input holds no thread, which many fragments per node will need, and pausing within a
+worker pool. Exchange sources wait for frames on that thread too, and the pool's threads share the frames
+(`execution/arrivals.rs`): the fragment's thread gives a frame that no pool thread took to one more of them, up to the
+query's threads. That one goes on with the frames that are there, and is free again once there are none. The number of
+a frame is its batch, so sinks that keep the order of a scan keep that of an exchange. Before, the fragment's thread
+did all the work behind an exchange alone. Still planned: true rescheduling, so that a
+fragment waiting for input holds no thread at all, which many fragments per node will need, and pausing within a
 morsel, since a buffer can overshoot its cap by up to one morsel per thread today.
 
 ### 5.3 Transport
@@ -909,7 +937,7 @@ Settled by measuring, or by building it:
 Still open, to be measured by us (no paper settles them):
 
 - Round-robin send scheduling on cloud TCP.
-- The adaptive pre-aggregation threshold (0.8 is a guess).
+- The adaptive pre-aggregation threshold on slow links: 0.6 was measured with both workers on one machine (§4.2).
 - Default broadcast cap and the distribute-or-not threshold: tune on TPC-H and TPC-DS in phases 3–5.
 - Whether persisted shuffle should ever target object storage rather than local NVMe.
 - Default instance family, and whether to require local NVMe.
@@ -1261,7 +1289,6 @@ workers that read from it on several machines.
 
 - Queries 17, 20 and 21 of TPC-H, where a delim join is below an exchange: the gathers in it go to workers, the cut around
   it does not.
-- Send workers the version of each file, so that one replaced after the query was planned is an error (§7).
 - Tables of a shared file, files in a folder that several machines share, and SAS URLs for Azure.
 
 **Learned on the way.**

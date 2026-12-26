@@ -116,7 +116,7 @@ impl PackedStates {
         self.len
     }
 
-    fn bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         let counts = match &self.counts {
             Counts::Same(_) => 0,
             Counts::Each(counts) => counts.capacity() * std::mem::size_of::<u32>(),

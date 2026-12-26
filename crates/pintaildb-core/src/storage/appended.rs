@@ -8,7 +8,7 @@
 
 use super::layered::LayeredTable;
 use super::writer::WrittenGroup;
-use crate::catalog::{ColumnStatistics, ColumnZone, MAX_ROW_ID, RowIds, SegmentInfo, TableSource};
+use crate::catalog::{ColumnStatistics, ColumnZone, MAX_ROW_ID, RowIds, ScanColumn, SegmentInfo, TableSource};
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
@@ -127,7 +127,11 @@ pub fn ready_to_commit(source: &Arc<dyn TableSource>) -> Result<Arc<dyn TableSou
 }
 
 /// `source`, which is [`ready_to_commit`], with ids `ids` for its rows, that those of the transaction have from now on.
+/// What changes the table later takes the ids of its source, also the one that the next row gets.
 pub fn with_committed_ids(source: &Arc<dyn TableSource>, ids: RowIds) -> Arc<dyn TableSource> {
+    if let Some(layered) = source.as_any().downcast_ref::<LayeredTable>() {
+        return Arc::new(layered.clone().with_ids(ids));
+    }
     let Some(appended) = source.as_any().downcast_ref::<AppendedTable>() else {
         return source.clone();
     };
@@ -137,6 +141,12 @@ pub fn with_committed_ids(source: &Arc<dyn TableSource>, ids: RowIds) -> Arc<dyn
         parts.push(match part {
             AppendedPart::Written(group) if group.row_start >= MAX_ROW_ID => {
                 AppendedPart::Written(Arc::new(group.numbered_from(ids.id(position))))
+            }
+            AppendedPart::Source(source) if position == 0 && source.as_any().is::<LayeredTable>() => {
+                let mut first = ids.clone();
+                first.truncate(source.row_count());
+                let first = first.with_stored_groups(source.row_ids().stored_groups().to_vec());
+                AppendedPart::Source(with_committed_ids(source, first))
             }
             part => part.clone(),
         });
@@ -360,6 +370,8 @@ impl Rewriting<'_> {
             let count = layered.group_rows(group);
             if layered.is_unchanged(group)
                 && let Some(written) = written_group(layered.base(), group)
+                // (it has a column more where an ALTER dropped the last one)
+                && written.types() == self.types
             {
                 self.keep(AppendedPart::Written(written))?;
                 continue;
@@ -506,7 +518,11 @@ impl TableSource for AppendedTable {
         self.groups[group].2
     }
 
-    fn group_vectors(&self, group: usize, columns: &[usize]) -> Result<Option<Box<dyn crate::catalog::GroupVectors>>> {
+    fn group_vectors(
+        &self,
+        group: usize,
+        columns: &[ScanColumn],
+    ) -> Result<Option<Box<dyn crate::catalog::GroupVectors>>> {
         let (part, inner, _) = self.groups[group];
         match &self.parts[part] {
             AppendedPart::Source(source) => source.group_vectors(inner, columns),
@@ -527,7 +543,7 @@ impl TableSource for AppendedTable {
         }
     }
 
-    fn part_starts(&self, group: usize, columns: &[usize], parts: usize) -> Result<Option<Vec<usize>>> {
+    fn part_starts(&self, group: usize, columns: &[ScanColumn], parts: usize) -> Result<Option<Vec<usize>>> {
         let (part, inner, _) = self.groups[group];
         match &self.parts[part] {
             AppendedPart::Source(source) => source.part_starts(inner, columns, parts),
@@ -551,7 +567,11 @@ impl TableSource for AppendedTable {
         }
     }
 
-    fn column_vectors(&self, group: usize, column: usize) -> Result<Option<Box<dyn crate::catalog::ColumnVectors>>> {
+    fn column_vectors(
+        &self,
+        group: usize,
+        column: &ScanColumn,
+    ) -> Result<Option<Box<dyn crate::catalog::ColumnVectors>>> {
         let (part, inner, _) = self.groups[group];
         match &self.parts[part] {
             AppendedPart::Source(source) => source.column_vectors(inner, column),

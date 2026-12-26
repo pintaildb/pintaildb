@@ -7,7 +7,7 @@
 //! wrote is in memory, and a DELETE only says which rows of the source are left (its version info). Here the rows stay where the source has them, a group at a time, so that a
 //! column changed in memory is a vector per group of the rows the group has.
 
-use crate::catalog::{ColumnStatistics, ColumnZone, RowIds, SegmentInfo, TableSource};
+use crate::catalog::{ColumnStatistics, ColumnZone, RowIds, ScanColumn, SegmentInfo, TableSource};
 use pintaildb_common::Result;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::types::LogicalType;
@@ -106,6 +106,13 @@ impl LayeredTable {
         self
     }
 
+    /// The same rows with ids `ids`.
+    pub fn with_ids(mut self, ids: RowIds) -> Self {
+        debug_assert_eq!(self.ids.len(), ids.len());
+        self.ids = ids;
+        self
+    }
+
     pub fn layers(&self) -> &[Layer] {
         &self.columns
     }
@@ -142,6 +149,14 @@ impl LayeredTable {
             Layer::Base(base) => Some(*base),
             Layer::Memory { groups, from } => groups[group].is_none().then_some(*from).flatten(),
         }
+    }
+
+    /// [`Self::in_base`] of what a scan reads of a column.
+    fn scan_in_base(&self, column: &ScanColumn, group: usize) -> Option<ScanColumn> {
+        self.in_base(column.column, group).map(|base| ScanColumn {
+            column: base,
+            field: column.field.clone(),
+        })
     }
 
     /// Of the row at a position, its group, and where in the group's rows that are left it is.
@@ -222,31 +237,39 @@ impl TableSource for LayeredTable {
             .map_or_else(|| self.base.group_rows(group), <[u32]>::len)
     }
 
-    fn group_vectors(&self, group: usize, columns: &[usize]) -> Result<Option<Box<dyn crate::catalog::GroupVectors>>> {
+    fn group_vectors(
+        &self,
+        group: usize,
+        columns: &[ScanColumn],
+    ) -> Result<Option<Box<dyn crate::catalog::GroupVectors>>> {
         if self.alive_rows(group).is_some() {
             return Ok(None);
         }
-        let wanted: Option<Vec<usize>> = columns.iter().map(|column| self.in_base(*column, group)).collect();
+        let wanted: Option<Vec<ScanColumn>> = columns.iter().map(|column| self.scan_in_base(column, group)).collect();
         match wanted {
             Some(wanted) => self.base.group_vectors(group, &wanted),
             None => Ok(None),
         }
     }
 
-    fn part_starts(&self, group: usize, columns: &[usize], parts: usize) -> Result<Option<Vec<usize>>> {
+    fn part_starts(&self, group: usize, columns: &[ScanColumn], parts: usize) -> Result<Option<Vec<usize>>> {
         if self.alive_rows(group).is_some() {
             return Ok(None);
         }
-        let wanted: Option<Vec<usize>> = columns.iter().map(|column| self.in_base(*column, group)).collect();
+        let wanted: Option<Vec<ScanColumn>> = columns.iter().map(|column| self.scan_in_base(column, group)).collect();
         match wanted {
             Some(wanted) => self.base.part_starts(group, &wanted, parts),
             None => Ok(None),
         }
     }
 
-    fn column_vectors(&self, group: usize, column: usize) -> Result<Option<Box<dyn crate::catalog::ColumnVectors>>> {
-        match (self.alive_rows(group), self.in_base(column, group)) {
-            (None, Some(base)) => self.base.column_vectors(group, base),
+    fn column_vectors(
+        &self,
+        group: usize,
+        column: &ScanColumn,
+    ) -> Result<Option<Box<dyn crate::catalog::ColumnVectors>>> {
+        match (self.alive_rows(group), self.scan_in_base(column, group)) {
+            (None, Some(base)) => self.base.column_vectors(group, &base),
             _ => Ok(None),
         }
     }

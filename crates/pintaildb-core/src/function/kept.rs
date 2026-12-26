@@ -2,6 +2,7 @@
 //! to end, rather than a [`Value`] per row, which takes many times that.
 
 use super::holistic::{Holistic, Quantile};
+use super::ranks::{Ranks, Run};
 use pintaildb_common::types::{Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector};
@@ -9,7 +10,8 @@ use pintaildb_common::{Error, ErrorKind, Result};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-/// A quantile of more fractions than this puts its values in order once, rather than looking for each place.
+/// A quantile of more fractions than this puts its values in order once, rather than looking for each place, unless they
+/// are so many that threads look for all places at once ([`Ranks::look_for`]).
 const SELECTED_FRACTIONS: usize = 2;
 
 /// A type of fixed width whose values are kept as they are.
@@ -18,6 +20,10 @@ pub trait KeptNumber: NativeType + Copy + Default {
     /// Whether values that compare as equal are the same value, so that it does not matter which of them is taken.
     const EXACT: bool = true;
 
+    /// What orders as the values do, and is quick to compare.
+    type Key: Copy + Ord + Send + Sync;
+
+    fn key(self) -> Self::Key;
     fn order(&self, other: &Self) -> Ordering;
     fn data(self) -> ValueData;
     fn put(self, out: &mut Vec<u8>);
@@ -26,9 +32,16 @@ pub trait KeptNumber: NativeType + Copy + Default {
 }
 
 macro_rules! kept_number {
-    ($t:ty, $variant:ident, $order:expr) => {
+    ($t:ty, $variant:ident, $order:expr, $key:ty, $to_key:expr) => {
         impl KeptNumber for $t {
             const BYTES: usize = std::mem::size_of::<$t>();
+            type Key = $key;
+
+            #[inline]
+            fn key(self) -> $key {
+                let key: fn($t) -> $key = $to_key;
+                key(self)
+            }
 
             fn order(&self, other: &Self) -> Ordering {
                 let order: fn(&$t, &$t) -> Ordering = $order;
@@ -47,35 +60,67 @@ macro_rules! kept_number {
     };
 }
 
-kept_number!(i8, Int8, Ord::cmp);
-kept_number!(i16, Int16, Ord::cmp);
-kept_number!(i32, Int32, Ord::cmp);
-kept_number!(i64, Int64, Ord::cmp);
-kept_number!(i128, Int128, Ord::cmp);
-kept_number!(u8, UInt8, Ord::cmp);
-kept_number!(u16, UInt16, Ord::cmp);
-kept_number!(u32, UInt32, Ord::cmp);
-kept_number!(u64, UInt64, Ord::cmp);
-kept_number!(u128, UInt128, Ord::cmp);
-// as their sort keys order, with NaN the greatest; of the zeros, which are equal, -0.0 comes first, so that which of them
-// a quantile gives follows from the values and not from the order they came in
-kept_number!(f32, Float, |a, b| a
-    .partial_cmp(b)
-    .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
-    .then_with(|| match *a == 0.0 {
-        true => b.is_sign_negative().cmp(&a.is_sign_negative()),
-        false => Ordering::Equal,
-    }));
-kept_number!(f64, Double, |a, b| a
-    .partial_cmp(b)
-    .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
-    .then_with(|| match *a == 0.0 {
-        true => b.is_sign_negative().cmp(&a.is_sign_negative()),
-        false => Ordering::Equal,
-    }));
+kept_number!(i8, Int8, Ord::cmp, i8, |v| v);
+kept_number!(i16, Int16, Ord::cmp, i16, |v| v);
+kept_number!(i32, Int32, Ord::cmp, i32, |v| v);
+kept_number!(i64, Int64, Ord::cmp, i64, |v| v);
+kept_number!(i128, Int128, Ord::cmp, i128, |v| v);
+kept_number!(u8, UInt8, Ord::cmp, u8, |v| v);
+kept_number!(u16, UInt16, Ord::cmp, u16, |v| v);
+kept_number!(u32, UInt32, Ord::cmp, u32, |v| v);
+kept_number!(u64, UInt64, Ord::cmp, u64, |v| v);
+kept_number!(u128, UInt128, Ord::cmp, u128, |v| v);
+// as their sort keys order, with NaN the greatest; of the zeros, which are equal, -0.0 comes first, so that which of
+// them a quantile gives follows from the values and not from the order they came in
+// (the bits of numbers of one sign order as the numbers or against them, as `f64::total_cmp` has it)
+kept_number!(
+    f32,
+    Float,
+    |a, b| a
+        .partial_cmp(b)
+        .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+        .then_with(|| match *a == 0.0 {
+            true => b.is_sign_negative().cmp(&a.is_sign_negative()),
+            false => Ordering::Equal,
+        }),
+    i32,
+    |v| {
+        let bits = v.to_bits() as i32;
+        if v.is_nan() {
+            i32::MAX
+        } else {
+            bits ^ (((bits >> 31) as u32) >> 1) as i32
+        }
+    }
+);
+kept_number!(
+    f64,
+    Double,
+    |a, b| a
+        .partial_cmp(b)
+        .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+        .then_with(|| match *a == 0.0 {
+            true => b.is_sign_negative().cmp(&a.is_sign_negative()),
+            false => Ordering::Equal,
+        }),
+    i64,
+    |v| {
+        let bits = v.to_bits() as i64;
+        if v.is_nan() {
+            i64::MAX
+        } else {
+            bits ^ (((bits >> 63) as u64) >> 1) as i64
+        }
+    }
+);
 
 impl KeptNumber for bool {
     const BYTES: usize = 1;
+    type Key = bool;
+
+    fn key(self) -> bool {
+        self
+    }
 
     fn order(&self, other: &Self) -> Ordering {
         self.cmp(other)
@@ -95,6 +140,11 @@ impl KeptNumber for Interval {
     const BYTES: usize = 16;
     // a month and 30 days are equal, and not the same
     const EXACT: bool = false;
+    type Key = Self;
+
+    fn key(self) -> Self {
+        self
+    }
 
     fn order(&self, other: &Self) -> Ordering {
         self.cmp(other)
@@ -228,6 +278,11 @@ impl KeptData {
         each_kept!(self, values => values.len(), texts => texts.ends.len())
     }
 
+    /// Whether these are numbers of which those that order as equal are the same ([`KeptNumber::EXACT`]).
+    fn exact_numbers(&self) -> bool {
+        !matches!(self, Self::Interval(_) | Self::Text(_))
+    }
+
     fn append(&mut self, other: Self) -> Result<()> {
         macro_rules! both {
             ($($variant:ident)*) => {
@@ -263,6 +318,14 @@ impl KeptData {
             ValueData::Bytes(texts.get(nth).to_vec())
         });
         Value::new(ty.clone(), data)
+    }
+
+    /// What [`Self::sort`] takes for numbers beside them: room for half of them, or for all if they are few.
+    fn sort_bytes(&self) -> usize {
+        fn half<T>(values: &[T]) -> usize {
+            size_of_val(values).min((size_of_val(values) / 2).max(8_000_000))
+        }
+        each_kept!(self, values => half(values), texts => texts.bytes.len())
     }
 
     /// Puts all values in order.
@@ -454,10 +517,17 @@ impl QuantileArguments {
     }
 }
 
+/// How many values of another state stay in a list of their own rather than be copied.
+const APART_VALUES: usize = 1 << 15;
+/// From how many values on a quantile looks for them in a pass over all ([`super::ranks`]) rather than move them about.
+const RANKED_VALUES: usize = 1 << 17;
+
 /// The state of `median`, `quantile_cont`, `quantile_disc` and `mad`: the values that are not NULL.
 #[derive(Debug, Clone)]
 pub struct KeptQuantile {
     data: KeptData,
+    /// The values of other states, where they are so many that they stay as they are ([`super::ranks`]).
+    apart: Vec<KeptData>,
     arguments: Arc<QuantileArguments>,
 }
 
@@ -483,12 +553,13 @@ impl KeptQuantile {
     pub fn new(arguments: Arc<QuantileArguments>) -> Result<Self> {
         Ok(Self {
             data: KeptData::new(arguments.ty.physical_type()).ok_or_else(failure)?,
+            apart: Vec::new(),
             arguments,
         })
     }
 
     pub fn len(&self) -> usize {
-        self.data.len()
+        self.data.len() + self.apart.iter().map(KeptData::len).sum::<usize>()
     }
 
     pub fn arguments(&self) -> &Arc<QuantileArguments> {
@@ -496,13 +567,36 @@ impl KeptQuantile {
     }
 
     pub fn append(&mut self, other: Self) -> Result<()> {
-        self.data.append(other.data)
+        for data in std::iter::once(other.data).chain(other.apart) {
+            if data.len() >= APART_VALUES && data.exact_numbers() {
+                self.apart.push(data);
+            } else {
+                self.data.append(data)?;
+            }
+        }
+        Ok(())
     }
 
-    pub fn put(&self, out: &mut Vec<u8>, from: usize) -> usize {
-        let count = self.data.piece(from);
-        self.data.put(from..from + count, out);
+    /// Writes a piece of the values from `from` on, and says how many it has.
+    pub fn put(&self, out: &mut Vec<u8>, mut from: usize) -> usize {
+        let mut data = &self.data;
+        for next in &self.apart {
+            if from < data.len() {
+                break;
+            }
+            from -= data.len();
+            data = next;
+        }
+        let count = data.piece(from);
+        data.put(from..from + count, out);
         count
+    }
+
+    /// Puts all values into one list.
+    fn join(&mut self) -> Result<()> {
+        std::mem::take(&mut self.apart)
+            .into_iter()
+            .try_for_each(|data| self.data.append(data))
     }
 
     pub fn take(&mut self, bytes: &mut &[u8]) -> Result<()> {
@@ -510,12 +604,13 @@ impl KeptQuantile {
     }
 
     /// The result where it is a DOUBLE of numbers, without a [`Value`] in between: `Some(None)` is NULL.
-    pub fn double(&mut self, kind: Holistic, ty: &LogicalType) -> Result<Option<Option<f64>>> {
+    pub(crate) fn double(&mut self, kind: Holistic, ty: &LogicalType, run: Run) -> Result<Option<Option<f64>>> {
         if *ty != LogicalType::DOUBLE {
             return Ok(None);
         }
-        let count = self.data.len();
+        let count = self.len();
         if kind == Holistic::Mad {
+            self.join()?;
             let KeptData::Double(values) = &mut self.data else {
                 return Err(failure());
             };
@@ -531,7 +626,26 @@ impl KeptQuantile {
             return Ok(Some(None));
         }
         macro_rules! doubles {
-            ($values:expr, $number:expr) => {{
+            ($variant:ident, $values:expr, $number:expr) => {{
+                if count >= RANKED_VALUES {
+                    let mut lists = vec![$values.as_slice()];
+                    for data in &self.apart {
+                        let KeptData::$variant(values) = data else {
+                            return Err(failure());
+                        };
+                        lists.push(values);
+                    }
+                    let ranks = std::cell::RefCell::new(Ranks::new(lists, run));
+                    let failed = std::cell::RefCell::new(None);
+                    let result = quantile.double(count, |at| match ranks.borrow_mut().value(at) {
+                        Ok(value) => $number(value),
+                        Err(error) => {
+                            *failed.borrow_mut() = Some(error);
+                            0.0
+                        }
+                    });
+                    return failed.into_inner().map_or(Ok(Some(Some(result))), Err);
+                }
                 let values = std::cell::RefCell::new($values);
                 quantile.double(count, |at| {
                     $number(
@@ -543,35 +657,55 @@ impl KeptQuantile {
                 })
             }};
         }
+        if count < RANKED_VALUES {
+            self.join()?;
+        }
         Ok(Some(Some(match &mut self.data {
-            KeptData::Double(values) => doubles!(values, |v: f64| v),
-            KeptData::Int8(values) => doubles!(values, f64::from),
-            KeptData::Int16(values) => doubles!(values, f64::from),
-            KeptData::Int32(values) => doubles!(values, f64::from),
-            KeptData::Int64(values) => doubles!(values, |v: i64| v as f64),
-            KeptData::UInt8(values) => doubles!(values, f64::from),
-            KeptData::UInt16(values) => doubles!(values, f64::from),
-            KeptData::UInt32(values) => doubles!(values, f64::from),
+            KeptData::Double(values) => doubles!(Double, values, |v: f64| v),
+            KeptData::Int8(values) => doubles!(Int8, values, f64::from),
+            KeptData::Int16(values) => doubles!(Int16, values, f64::from),
+            KeptData::Int32(values) => doubles!(Int32, values, f64::from),
+            KeptData::Int64(values) => doubles!(Int64, values, |v: i64| v as f64),
+            KeptData::UInt8(values) => doubles!(UInt8, values, f64::from),
+            KeptData::UInt16(values) => doubles!(UInt16, values, f64::from),
+            KeptData::UInt32(values) => doubles!(UInt32, values, f64::from),
             // (the others by the cast of their values)
             _ => return Ok(None),
         })))
     }
 
     /// The result, of type `ty`. The values change places.
-    pub fn finish(&mut self, kind: Holistic, ty: &LogicalType) -> Result<Value> {
-        if let Some(result) = self.double(kind, ty)? {
+    pub(crate) fn finish(&mut self, kind: Holistic, ty: &LogicalType, run: Run) -> Result<Value> {
+        if let Some(result) = self.double(kind, ty, run)? {
             return Ok(result.map_or_else(|| Value::null(ty.clone()), Value::double));
         }
-        let count = self.data.len();
+        let count = self.len();
         if count == 0 {
             return Ok(Value::null(ty.clone()));
         }
         let Some(quantile) = Quantile::new(kind, self.arguments.row.clone(), ty)? else {
             return Err(failure());
         };
-        let sorted = quantile.fraction_count() > SELECTED_FRACTIONS;
-        if sorted {
+        let mut sorted = quantile.fraction_count() > SELECTED_FRACTIONS;
+        if count >= RANKED_VALUES && self.data.exact_numbers() {
+            let places = quantile.places(count);
+            // one thread with places all over puts its values in order, if there is room for that
+            let alone = run.threads() == 1 && self.apart.is_empty() && super::ranks::are_all_over(&places, count);
+            let room = if alone {
+                run.room(self.data.sort_bytes()).ok()
+            } else {
+                None
+            };
+            if room.is_none() {
+                return self.ranked(&quantile, &places, ty, run);
+            }
             self.data.sort();
+            sorted = true;
+        } else {
+            self.join()?;
+            if sorted {
+                self.data.sort();
+            }
         }
         let mut failed = None;
         let (data, of) = (&mut self.data, &self.arguments.ty);
@@ -587,6 +721,42 @@ impl KeptQuantile {
             })
         });
         failed.map_or(result, Err)
+    }
+
+    /// [`Self::finish`] of many numbers.
+    fn ranked(&self, quantile: &Quantile, places: &[usize], ty: &LogicalType, run: Run) -> Result<Value> {
+        let count = self.len();
+        macro_rules! ranked {
+            ($($variant:ident)*) => {
+                match &self.data {
+                    $(KeptData::$variant(values) => {
+                        let mut lists = vec![values.as_slice()];
+                        for data in &self.apart {
+                            let KeptData::$variant(values) = data else {
+                                return Err(failure());
+                            };
+                            lists.push(values);
+                        }
+                        let mut ranks = Ranks::new(lists, run);
+                        if quantile.fraction_count() > 1 {
+                            ranks.look_for(places)?;
+                        }
+                        let mut failed = None;
+                        let result = quantile.value(count, ty, |at| {
+                            let of = &self.arguments.ty;
+                            let value = ranks.value(at).and_then(|value| Value::new(of.clone(), value.data()));
+                            value.unwrap_or_else(|error| {
+                                failed = Some(error);
+                                Value::null(of.clone())
+                            })
+                        });
+                        failed.map_or(result, Err)
+                    })*
+                    KeptData::Interval(_) | KeptData::Text(_) => Err(failure()),
+                }
+            };
+        }
+        ranked!(Bool Int8 Int16 Int32 Int64 Int128 UInt8 UInt16 UInt32 UInt64 UInt128 Float Double)
     }
 }
 
@@ -940,7 +1110,11 @@ mod tests {
                 }
                 let expected = finish(kind, &rows, &result).unwrap().try_to_string().unwrap();
                 for state in [&mut state, &mut read] {
-                    let result = state.finish(kind, &result).unwrap().try_to_string().unwrap();
+                    let result = state
+                        .finish(kind, &result, &crate::function::ranks::alone)
+                        .unwrap()
+                        .try_to_string()
+                        .unwrap();
                     assert_eq!(result, expected, "{kind:?} {fractions:?} of {values:?}");
                 }
             }

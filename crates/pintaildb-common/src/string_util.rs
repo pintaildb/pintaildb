@@ -3,6 +3,8 @@
 //
 //! String helpers for error messages: ranking the names a misspelled one may have meant.
 
+use std::sync::OnceLock;
+
 /// The Jaro similarity of two strings, in [0, 1].
 fn jaro_similarity(a: &[u8], b: &[u8]) -> f64 {
     if a.is_empty() && b.is_empty() {
@@ -43,7 +45,7 @@ pub fn lower(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
     }
-    text.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect()
+    text.chars().map(lower_char).collect()
 }
 
 /// The text in upper case, one character for each as in the C++ baseline.
@@ -52,6 +54,152 @@ pub fn upper(text: &str) -> String {
         return text.to_ascii_uppercase();
     }
     text.chars().map(upper_char).collect()
+}
+
+/// Appends [`lower`] of the text in `bytes` to `out`.
+pub fn append_lower(bytes: &[u8], out: &mut Vec<u8>) {
+    if bytes.is_ascii() {
+        let start = out.len();
+        out.extend_from_slice(bytes);
+        out[start..].make_ascii_lowercase();
+    } else {
+        static TABLE: CaseTable = CaseTable::new(lower_char);
+        append_with_table::<b'A'>(bytes, out, &TABLE);
+    }
+}
+
+/// Appends [`upper`] of the text in `bytes` to `out`.
+pub fn append_upper(bytes: &[u8], out: &mut Vec<u8>) {
+    if bytes.is_ascii() {
+        let start = out.len();
+        out.extend_from_slice(bytes);
+        out[start..].make_ascii_uppercase();
+    } else {
+        static TABLE: CaseTable = CaseTable::new(upper_char);
+        append_with_table::<b'a'>(bytes, out, &TABLE);
+    }
+}
+
+/// Appends `map` of each character; bytes that aren't UTF-8 become U+FFFD.
+fn append_mapped(bytes: &[u8], out: &mut Vec<u8>, map: impl Fn(char) -> char) {
+    for c in String::from_utf8_lossy(bytes).chars() {
+        out.extend_from_slice(map(c).encode_utf8(&mut [0; 4]).as_bytes());
+    }
+}
+
+/// The UTF-8 of the other case of the 64 characters that differ only in their last byte, with its length in the fourth
+/// byte.
+type CaseBlock = [[u8; 4]; 64];
+
+/// The other case of every character of two or three bytes in UTF-8. A block is filled in when a text first needs it, and
+/// is `None` if the other case of all its characters is the character itself.
+struct CaseTable {
+    map: fn(char) -> char,
+    blocks: [OnceLock<Option<Box<CaseBlock>>>; 1024],
+}
+
+impl CaseTable {
+    const fn new(map: fn(char) -> char) -> Self {
+        CaseTable {
+            map,
+            blocks: [const { OnceLock::new() }; 1024],
+        }
+    }
+
+    fn block(&self, block: usize) -> Option<&CaseBlock> {
+        self.blocks[block].get_or_init(|| self.fill(block)).as_deref()
+    }
+
+    #[cold]
+    fn fill(&self, block: usize) -> Option<Box<CaseBlock>> {
+        // No surrogates: a text that has them isn't UTF-8, and doesn't get here.
+        let chars: [char; 64] = std::array::from_fn(|i| char::from_u32((block << 6 | i) as u32).unwrap_or_default());
+        if chars.iter().all(|&c| (self.map)(c) == c) {
+            return None;
+        }
+        Some(Box::new(chars.map(|c| {
+            let mut entry = [0; 4];
+            let len = (self.map)(c).encode_utf8(&mut entry).len();
+            assert!(len < 4, "the other case of {c:?} has four bytes");
+            entry[3] = len as u8;
+            entry
+        })))
+    }
+}
+
+/// Appends the text with each character mapped as `table` says, and the 26 ASCII letters from `FIRST` on in the other case.
+fn append_with_table<const FIRST: u8>(bytes: &[u8], out: &mut Vec<u8>, table: &CaseTable) {
+    const WORD: usize = 8;
+    let mut pos = out.len();
+    // Two bytes can become three, nothing grows by more. Whole words are written, so the last one needs some room.
+    out.resize(pos + bytes.len() + bytes.len() / 2 + WORD, 0);
+    let mut rest = bytes;
+    while let Some(&first) = rest.first() {
+        if first < 0x80 {
+            if let Some(word) = rest.first_chunk::<WORD>() {
+                let word = u64::from_le_bytes(*word);
+                // Bytes after the first that isn't ASCII are written too, and then written over.
+                out[pos..pos + WORD].copy_from_slice(&swap_ascii_case::<FIRST>(word).to_le_bytes());
+                let ascii = ((word & HIGH_BITS).trailing_zeros() / 8) as usize;
+                pos += ascii;
+                rest = &rest[ascii..];
+            } else {
+                out[pos] = if first.wrapping_sub(FIRST) < 26 {
+                    first ^ 0x20
+                } else {
+                    first
+                };
+                pos += 1;
+                rest = &rest[1..];
+            }
+            continue;
+        }
+        // The character as in a `CaseBlock`, and the number of its block
+        let (block, same) = match *rest {
+            [a @ 0xc2..=0xdf, b @ 0x80..=0xbf, ..] => (usize::from(a & 0x1f), [a, b, 0, 2]),
+            [a @ 0xe0..=0xef, b @ 0x80..=0xbf, c @ 0x80..=0xbf, ..] => {
+                (usize::from(a & 0xf) << 6 | usize::from(b & 0x3f), [a, b, c, 3])
+            }
+            _ => (0, [0; 4]),
+        };
+        let len = usize::from(same[3]);
+        // Three bytes for what fits in two, and surrogates, aren't UTF-8.
+        if len == 0 || len == 3 && (block < 0x20 || (0x360..0x380).contains(&block)) {
+            let four = rest.first_chunk::<4>().and_then(|four| std::str::from_utf8(four).ok());
+            // A valid character of two or three bytes was handled above, so this is one of four.
+            let Some(c) = four.and_then(|four| four.chars().next()) else {
+                out.truncate(pos);
+                return append_mapped(rest, out, table.map);
+            };
+            pos += (table.map)(c).encode_utf8(&mut out[pos..]).len();
+            rest = &rest[4..];
+            continue;
+        }
+        let entry = table
+            .block(block)
+            .map_or(same, |mapped| mapped[usize::from(same[len - 1] & 0x3f)]);
+        out[pos..pos + 4].copy_from_slice(&entry);
+        pos += usize::from(entry[3]);
+        rest = &rest[len..];
+    }
+    out.truncate(pos);
+}
+
+const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// The eight bytes with the 26 ASCII letters from `FIRST` on in the other case, all others as they are.
+fn swap_ascii_case<const FIRST: u8>(word: u64) -> u64 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let low = word & !HIGH_BITS;
+    // The high bit of each byte says whether it is at least the first letter, and whether it is past the last one.
+    let from_first = low + ONES * u64::from(0x80 - FIRST);
+    let past_last = low + ONES * u64::from(0x80 - FIRST - 26);
+    word ^ ((from_first & !past_last & !word & HIGH_BITS) >> 2)
+}
+
+/// Unicode's simple lower case of `c`.
+fn lower_char(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
 }
 
 /// Unicode's simple upper case of `c`. The standard library has the full one, of up to three characters; where that has
@@ -276,6 +424,69 @@ pub fn parse_formatted_bytes(text: &str) -> std::result::Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `append_upper` and `append_lower` give, and what mapping one character at a time gives.
+    fn check_case(bytes: &[u8]) {
+        for (append, map) in [
+            (append_upper as fn(&[u8], &mut Vec<u8>), upper_char as fn(char) -> char),
+            (append_lower, lower_char),
+        ] {
+            let (mut got, mut expected) = (b"before".to_vec(), b"before".to_vec());
+            append(bytes, &mut got);
+            append_mapped(bytes, &mut expected, map);
+            assert_eq!(got, expected, "{bytes:x?}");
+        }
+    }
+
+    #[test]
+    fn case_of_every_character() {
+        let all: Vec<char> = ('\0'..=char::MAX).collect();
+        // Miri takes too long for all of them.
+        for chars in all.chunks(64).step_by(if cfg!(miri) { 499 } else { 1 }) {
+            // One after another, and with ASCII letters between them
+            check_case(chars.iter().collect::<String>().as_bytes());
+            check_case(
+                chars
+                    .iter()
+                    .flat_map(|&c| [c, 'a', 'Z', '@', '[', '`', '{', 'z', 'A', 'b'])
+                    .collect::<String>()
+                    .as_bytes(),
+            );
+        }
+    }
+
+    #[test]
+    fn case_of_mixed_texts() {
+        for text in [
+            "Größe 1234567 éÀ",
+            "ßßßßßßßßßßßßßßßß",
+            "aé",
+            "ÀÉ日本語 ⱥⱥ İı ſ K Å ǆ ᾳ 😀𐐨𐐀 zZ",
+            "Привет, Мир",
+            "ệẾ",
+        ] {
+            for (start, _) in text.char_indices() {
+                check_case(&text.as_bytes()[start..]);
+                check_case(&text.as_bytes()[..start]);
+            }
+            check_case(text.repeat(9).as_bytes());
+        }
+    }
+
+    #[test]
+    fn case_of_bytes_that_are_not_utf8() {
+        // Every first byte with second bytes around the limits of UTF-8, whole and cut off, and followed by more
+        for a in 0x80..=0xffu8 {
+            for b in [
+                0, b'a', 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc3, 0xe1, 0xf0, 0xff,
+            ] {
+                for tail in [&b""[..], b"\x80", b"\xbf\x80", b"\x80\x80\x80", b"aB", "éa".as_bytes()] {
+                    check_case(&[&[a, b], tail].concat());
+                    check_case(&[b"abcdefgH\xc3\xa9", &[a, b][..], tail].concat());
+                }
+            }
+        }
+    }
 
     #[test]
     fn case_goes_character_by_character() {

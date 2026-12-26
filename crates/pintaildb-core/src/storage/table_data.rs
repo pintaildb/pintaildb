@@ -6,10 +6,11 @@
 use super::block_manager::{corrupt, corrupted};
 use super::buffer_manager::BufferManager;
 use super::checkpoint::StoredTable;
+use super::column_scan::StoredColumn;
 use super::compression::*;
 use super::metadata::{MetaBlockPointer, MetadataChains, take};
 use super::statistics::{BaseStatistics, read_statistics};
-use crate::catalog::{ColumnStatistics, ColumnZone, RowIds, SegmentInfo, TableSource};
+use crate::catalog::{ColumnStatistics, ColumnZone, RowIds, ScanColumn, SegmentInfo, TableSource};
 use crate::optimizer::statistics::{compare_values, has_ordered_statistics};
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::serializer::{BinaryDeserializer, Deserialize};
@@ -1057,10 +1058,44 @@ impl DiskTable {
     }
 
     /// `RowGroup::LoadColumn`: what the file has of a column of a group, which loads it.
-    fn column_reader(&self, group: usize, column: usize) -> Result<super::column_scan::ColumnReader> {
+    fn column_reader(&self, group: usize, column: &ScanColumn) -> Result<super::column_scan::ColumnReader> {
         let rows = self.table.row_groups[group].tuple_count as usize;
-        let stored = self.persistent_column(group, column)?;
-        super::column_scan::ColumnReader::new(self.buffer.clone(), stored, &self.table.columns[column].ty, rows)
+        let (stored, ty) = self.stored_column(group, column)?;
+        super::column_scan::ColumnReader::new(self.buffer.clone(), stored, ty, rows)
+    }
+
+    /// What `column` reads of a group, and its type.
+    fn stored_column(&self, group: usize, column: &ScanColumn) -> Result<(StoredColumn, &LogicalType)> {
+        let mut ty = &self.table.columns[column.column].ty;
+        for &field in &column.field {
+            ty = &ty
+                .struct_children()
+                .get(field)
+                .ok_or_else(|| corrupt("a STRUCT has no such field"))?
+                .1;
+        }
+        let whole = self.persistent_column(group, column.column)?;
+        Ok((StoredColumn::new(whole, column.field.clone())?, ty))
+    }
+
+    /// [`Self::prefetch`] of what `columns` read.
+    fn prefetch_fields(&self, group: usize, columns: &[ScanColumn]) -> Result<()> {
+        if !self.buffer.prefetch_enabled() {
+            return Ok(());
+        }
+        let mut blocks = Vec::new();
+        for column in columns {
+            let (stored, _) = self.stored_column(group, column)?;
+            for around in stored.around() {
+                around
+                    .validity
+                    .iter()
+                    .for_each(|validity| column_blocks(validity, &mut blocks));
+            }
+            column_blocks(&stored, &mut blocks);
+        }
+        self.buffer.prefetch(&mut blocks);
+        Ok(())
     }
 
     /// `RowGroup::RegisterScanIO` and `Prefetch`: the blocks of `columns` in `group` read in runs before the scan
@@ -1353,6 +1388,14 @@ impl DiskTable {
     }
 }
 
+/// The ids of the rows `alive` (ascending) of a row group whose first row has the id `first`: a range for each run of rows
+/// with none deleted between them.
+fn id_ranges(first: u64, alive: &[u32]) -> impl Iterator<Item = (u64, usize)> + '_ {
+    alive
+        .chunk_by(|row, next| row + 1 == *next)
+        .map(move |run| (first + u64::from(run[0]), run.len()))
+}
+
 impl TableSource for DiskTable {
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -1467,7 +1510,7 @@ impl TableSource for DiskTable {
         for (row_group, alive) in self.table.row_groups.iter().zip(&self.alive) {
             let first = row_group.row_start;
             match alive {
-                Some(alive) => ranges.extend(alive.iter().map(|&row| (first + u64::from(row), 1))),
+                Some(alive) => ranges.extend(id_ranges(first, alive)),
                 None => ranges.push((first, row_group.tuple_count as usize)),
             }
         }
@@ -1555,15 +1598,19 @@ impl TableSource for DiskTable {
         )
     }
 
-    fn group_vectors(&self, group: usize, columns: &[usize]) -> Result<Option<Box<dyn crate::catalog::GroupVectors>>> {
+    fn group_vectors(
+        &self,
+        group: usize,
+        columns: &[ScanColumn],
+    ) -> Result<Option<Box<dyn crate::catalog::GroupVectors>>> {
         if self.alive[group].is_some() {
             return Ok(None);
         }
-        self.prefetch(group, columns)?;
+        self.prefetch_fields(group, columns)?;
         let rows = self.table.row_groups[group].tuple_count as usize;
         let readers = columns
             .iter()
-            .map(|&column| self.column_reader(group, column))
+            .map(|column| self.column_reader(group, column))
             .collect::<Result<Vec<_>>>()?;
         Ok(Some(Box::new(super::column_scan::GroupReader {
             readers,
@@ -1572,24 +1619,28 @@ impl TableSource for DiskTable {
         })))
     }
 
-    fn part_starts(&self, group: usize, columns: &[usize], parts: usize) -> Result<Option<Vec<usize>>> {
+    fn part_starts(&self, group: usize, columns: &[ScanColumn], parts: usize) -> Result<Option<Vec<usize>>> {
         // (each part would ask for the blocks of the whole group)
         if self.alive[group].is_some() || columns.is_empty() || self.buffer.prefetch_enabled() {
             return Ok(None);
         }
         let columns = columns
             .iter()
-            .map(|&column| Ok((self.persistent_column(group, column)?, &self.table.columns[column].ty)))
+            .map(|column| self.stored_column(group, column))
             .collect::<Result<Vec<_>>>()?;
         let rows = self.table.row_groups[group].tuple_count as usize;
         Ok(super::column_scan::part_starts(&columns, rows, parts))
     }
 
-    fn column_vectors(&self, group: usize, column: usize) -> Result<Option<Box<dyn crate::catalog::ColumnVectors>>> {
+    fn column_vectors(
+        &self,
+        group: usize,
+        column: &ScanColumn,
+    ) -> Result<Option<Box<dyn crate::catalog::ColumnVectors>>> {
         if self.alive[group].is_some() {
             return Ok(None);
         }
-        self.prefetch(group, &[column])?;
+        self.prefetch_fields(group, std::slice::from_ref(column))?;
         Ok(Some(Box::new(self.column_reader(group, column)?)))
     }
 
@@ -1779,6 +1830,11 @@ pub(super) fn column_zone(stored: &PersistentColumn, ty: &LogicalType) -> Result
         has_null,
         ..ColumnZone::default()
     };
+    if matches!(ty.id(), LogicalTypeId::List | LogicalTypeId::Array | LogicalTypeId::Map) {
+        zone.elements = elements_zone(stored, ty, has_null)?.map(Box::new);
+        zone.unknown = zone.elements.is_none();
+        return Ok(zone);
+    }
     // only NULLs: there are no bounds to know
     if !has_valid {
         return Ok(zone);
@@ -1833,6 +1889,41 @@ pub(super) fn column_zone(stored: &PersistentColumn, ty: &LogicalType) -> Result
     }
     zone.unknown |= zone.min.is_none();
     Ok(zone)
+}
+
+/// What the statistics of a stored LIST or ARRAY column say of its elements in a row group, and of a MAP of its values;
+/// `None` where they don't tell. The elements of NULL lists aren't stored, but those of NULL arrays are.
+fn elements_zone(stored: &PersistentColumn, ty: &LogicalType, has_null: bool) -> Result<Option<ColumnZone>> {
+    let (Some(child), Some(child_type)) = (stored.children.first(), ty.child_type()) else {
+        return Ok(None);
+    };
+    if ty.id() == LogicalTypeId::Array && has_null {
+        return Ok(None);
+    }
+    let (child, child_type) = if ty.id() == LogicalTypeId::Map {
+        let has_null = |column: &PersistentColumn| {
+            (column.validity.as_ref()).is_none_or(|v| v.pointers.iter().any(|p| p.statistics.has_null))
+        };
+        let (Some(values), Some((_, value_type))) = (child.children.get(1), child_type.struct_children().get(1)) else {
+            return Ok(None);
+        };
+        if has_null(child) {
+            return Ok(None);
+        }
+        (values, value_type)
+    } else {
+        (child, child_type)
+    };
+    // only elements with bounds of their own
+    if child_type.child_type().is_some() || !child_type.struct_children().is_empty() {
+        return Ok(None);
+    }
+    let zone = column_zone(child, child_type)?;
+    Ok((!zone.unknown).then_some(ColumnZone {
+        lengths: None,
+        has_unicode: false,
+        ..zone
+    }))
 }
 
 /// Whether a bound of the strings of a segment may be a prefix of the string (`TRUNCATED_STATS`).
@@ -1932,4 +2023,54 @@ pub(super) fn scan_row_group(buffer: &BufferManager, row_group: &PersistentRowGr
         .map(|(ty, column)| scan_column(buffer, column, ty, rows))
         .collect::<Result<Vec<_>>>()?;
     Ok(DataChunk::from_columns(columns, rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// The ids by `id_ranges`, against a range for each row.
+    fn same_ids(groups: &[Vec<u32>], next: u64) -> bool {
+        let rows = u64::from(u16::MAX);
+        let first = |group: usize| group as u64 * rows;
+        let by_run = groups
+            .iter()
+            .enumerate()
+            .flat_map(|(g, alive)| id_ranges(first(g), alive));
+        let by_row = groups
+            .iter()
+            .enumerate()
+            .flat_map(|(g, alive)| alive.iter().map(move |&row| (first(g) + u64::from(row), 1)));
+        format!("{:?}", RowIds::of_ranges(by_run, next)) == format!("{:?}", RowIds::of_ranges(by_row, next))
+    }
+
+    #[test]
+    fn id_ranges_are_the_runs_of_rows() {
+        let ranges = |alive: &[u32]| id_ranges(100, alive).collect::<Vec<_>>();
+        assert_eq!(ranges(&[]), []);
+        assert_eq!(ranges(&[0, 1, 2]), [(100, 3)]);
+        // the first and the last of six rows deleted, and one between
+        assert_eq!(ranges(&[1, 2, 4]), [(101, 2), (104, 1)]);
+        assert_eq!(ranges(&[5]), [(105, 1)]);
+        assert_eq!(ranges(&[0, 2, 4]), [(100, 1), (102, 1), (104, 1)]);
+    }
+
+    proptest! {
+        #[test]
+        fn id_ranges_give_the_ids_of_each_row(
+            groups in proptest::collection::vec(proptest::collection::vec(any::<bool>(), 0..200), 0..6),
+            whole in any::<bool>(),
+        ) {
+            let mut groups: Vec<Vec<u32>> = groups
+                .iter()
+                .map(|alive| (0..alive.len() as u32).filter(|&row| alive[row as usize]).collect())
+                .collect();
+            // a group whose last row is next to the first of the one after it
+            if whole {
+                groups.insert(0, (0..u32::from(u16::MAX)).collect());
+            }
+            prop_assert!(same_ids(&groups, 7 * u64::from(u16::MAX)));
+        }
+    }
 }

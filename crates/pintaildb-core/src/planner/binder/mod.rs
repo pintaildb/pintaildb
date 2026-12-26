@@ -323,6 +323,12 @@ impl UsingColumnSet {
 pub struct BindContext {
     pub bindings: Vec<Binding>,
     pub using_columns: Vec<UsingColumnSet>,
+    /// For a subquery: the groups of this query, each with the name of the column that stands for it there.
+    groups: Arc<[(ast::Expr, String)]>,
+    /// For a subquery: the aggregates in it that are this query's, each with the name of the column that stands for it.
+    aggregates: Arc<[(ast::Expr, String)]>,
+    /// The left side of a join, for the right side: no query that an aggregate could belong to.
+    left_of_lateral: bool,
 }
 
 fn binder_error(message: impl Into<String>) -> Error {
@@ -595,6 +601,14 @@ impl BindContext {
                 .all(|(a, b)| a.eq_ignore_ascii_case(b))
     }
 
+    /// Whether `names` is a column of this scope, a field of one, or a name that several of its tables have.
+    fn has_column(&self, names: &[String]) -> bool {
+        self.struct_field_start(names).is_some()
+            || self
+                .bind_column_ref(names)
+                .map_or_else(|error| error.message.starts_with("Ambiguous"), |_| true)
+    }
+
     /// `Binder::QualifyColumnName`: where the struct fields of a dotted name start, if it has
     /// any. What comes before is the column.
     pub(super) fn struct_field_start(&self, names: &[String]) -> Option<usize> {
@@ -801,6 +815,8 @@ pub struct SessionValues {
     /// the database the sequences that `nextval` and `setval` bound so far write, which the connection
     /// counts as written by the statement's transaction
     pub sequence_writes: Arc<std::sync::Mutex<Option<String>>>,
+    /// the databases whose sequences the statement can't write, each with the error of it
+    pub sequence_refusals: Vec<(String, Error)>,
     pub variables: HashMap<String, Value>,
     pub setting: SettingLookup,
     /// `pintaildb_logs()`, and the connection's logger for `write_log`
@@ -1236,6 +1252,8 @@ pub struct Binder<'a> {
     pub(super) null_extended: std::collections::HashSet<usize>,
     /// binding the argument of a TRY or HAS_ERROR, where aggregates and windows are refused
     pub(super) inside_try: bool,
+    /// Binding an entry of a file that is being opened ([`Self::or_unresolved`]).
+    loading: bool,
     /// binding the correlated columns of a subquery (`depth > 0` in C++'s binders)
     pub(super) binding_correlated: bool,
     /// rebinding a subquery whose expressions of this query's groups stand for the groups
@@ -1321,8 +1339,8 @@ pub struct Binder<'a> {
     merge_action_column: bool,
     /// DELETE ... RETURNING: the statement gives the `rowid` of each row after its columns
     returning_row_id: bool,
-    /// the aggregate of an outer query's columns that stopped this binder
-    pending_outer_aggregate: Option<ast::Expr>,
+    /// The aggregate of an outer query's columns that stopped the binding of this subquery. Shared as `correlated` is.
+    pending_outer_aggregate: Arc<Mutex<Option<ast::Expr>>>,
 }
 
 /// What a recursive CTE is inside of its recursive part.
@@ -1400,6 +1418,7 @@ impl<'a> Binder<'a> {
             left_of_join: Vec::new(),
             null_extended: std::collections::HashSet::new(),
             inside_try: false,
+            loading: false,
             binding_correlated: false,
             subquery_group_expressions: false,
             bound_views: Vec::new(),
@@ -1436,7 +1455,7 @@ impl<'a> Binder<'a> {
             where_hint: None,
             merge_action_column: false,
             returning_row_id: false,
-            pending_outer_aggregate: None,
+            pending_outer_aggregate: Arc::default(),
         };
         // the transition tables of the trigger whose body this binds
         if let Some(scope) = crate::planner::trigger_scope::current() {
@@ -1555,6 +1574,7 @@ impl<'a> Binder<'a> {
         binder.refused_aliases = self.refused_aliases.clone();
         binder.session = self.session.clone();
         binder.correlated = self.correlated.clone();
+        binder.pending_outer_aggregate = self.pending_outer_aggregate.clone();
         binder.working_tables = self.working_tables.clone();
         binder.replacement_scope = self.replacement_scope.clone();
         binder.replacement_depth = self.replacement_depth;
