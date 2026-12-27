@@ -576,7 +576,13 @@ impl SingleFileBlockManager {
                 .write(!read_only)
                 .open(path)
                 .map_err(|e| io_error(path, e))?;
-            let reader = Source::Local(file.try_clone().map_err(|e| io_error(path, e))?);
+            // WASI cannot give out a file twice, so there it is opened again
+            let copy = if cfg!(target_family = "wasm") {
+                std::fs::File::open(path)
+            } else {
+                file.try_clone()
+            };
+            let reader = Source::Local(copy.map_err(|e| io_error(path, e))?);
             (Some(Mutex::new(file)), reader, Some(lock))
         };
         let size = reader.len().map_err(|e| io_error(path, e))?;

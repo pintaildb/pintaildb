@@ -30,7 +30,8 @@ const cases = [
     ['random', ['SELECT length(uuid()::VARCHAR), random() < 1'], '36 | true'],
     ['transaction', ['CREATE TABLE a(x INT)', 'BEGIN', 'INSERT INTO a VALUES (1)', 'ROLLBACK', 'SELECT count(*) FROM a'], '0'],
     ['threads', ['SET threads = 4', rows, 'SELECT count(DISTINCT k) FROM t'], '100000'],
-    ['deep', [`SELECT ${'('.repeat(200)}1${')'.repeat(200)}`], '1'],
+    ['deep', [`SELECT ${'('.repeat(45)}1${')'.repeat(45)}`], '1'],
+    ['too deep', [`SELECT ${'('.repeat(200)}1${')'.repeat(200)}`], 'Parser Error: Brackets nest deeper than the 50 levels this build has stack for'],
     ['csv', ["COPY (SELECT range AS a, 'x' || range AS b FROM range(1000)) TO '/data/a.csv'", "SELECT count(*), sum(a), max(b) FROM '/data/a.csv'"], '1000 | 499500 | x999'],
     ['parquet', ["COPY (SELECT range AS a, 'x' || range AS b FROM range(100000)) TO '/data/a.parquet'", "SELECT count(*), sum(a), max(b) FROM '/data/a.parquet'"], '100000 | 4999950000 | x99999'],
     ['parquet zstd', ["COPY (SELECT range AS a FROM range(100000)) TO '/data/z.parquet' (COMPRESSION zstd)", "SELECT sum(a) FROM '/data/z.parquet'"], '4999950000'],
@@ -52,7 +53,8 @@ for (const [name, statements, wanted] of cases.filter(([name]) => name.includes(
     // run.mjs's own line is the last
     const time = lines.at(-1).startsWith('compiled in') ? lines.pop() : 'did not end';
     const last = (lines.at(-1) ?? '').trim();
-    const ok = status === 0 && last === wanted;
+    // a statement that should fail does so with an error, and leaves the module running
+    const ok = status === (wanted.includes('Error: ') ? 1 : 0) && last === wanted;
     failed += ok ? 0 : 1;
     console.log(`${ok ? 'ok    ' : 'FAILED'} ${name} (${time})${ok ? '' : `: ${last}, not ${wanted}`}`);
     if (!ok) console.log(`    ${signal ?? status}\n    ${stderr.trimEnd().split('\n').slice(0, 25).join('\n    ')}`);
