@@ -94,7 +94,7 @@ impl Session {
         connection.query(&format!("SET GLOBAL memory_limit = '{MEMORY_LIMIT}'"))?;
         // temporary files would be in the same memory
         connection.query("SET GLOBAL temp_directory = ''")?;
-        let version = connection.query("SELECT version()")?.value(0, 0).to_string();
+        let version = connection.query("SELECT version()")?.value(0, 0).try_to_string()?;
         self.database = Some(database);
         Ok(json!({ "version": version }).to_string().into_bytes())
     }

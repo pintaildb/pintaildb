@@ -142,6 +142,7 @@ pub struct SecretSettings {
     /// `disabled_filesystems` has `LocalFileSystem`
     pub local_file_system_disabled: bool,
     /// the settings of [`PROVIDER_SETTINGS`] the connection has, which providers and storages read
+    #[cfg_attr(not(feature = "aws"), allow(dead_code, reason = "only the aws secrets read it"))]
     pub values: Vec<(String, Value)>,
     /// the connection's logger, for the warnings a provider logs (`DUCKDB_LOG_WARNING(context)`)
     pub log: Option<Arc<pintaildb_core::logging::LogTarget>>,
