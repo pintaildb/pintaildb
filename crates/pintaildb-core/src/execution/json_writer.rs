@@ -219,7 +219,13 @@ impl<'a> Column<'a> {
             }
             Kind::RealDecimal(physical, power) => append_real(out, decimal_at(data, *physical, index) as f64 / power),
             Kind::Decimal(physical, width, scale) => {
+                let start = out.len();
                 append_decimal(out, decimal_at(data, *physical, index), *width, *scale);
+                // a DECIMAL of only fractional digits leaves out the integer part, which JSON needs
+                if width == scale {
+                    let start = start + usize::from(out[start] == b'-');
+                    out.insert(start, b'0');
+                }
             }
             Kind::Text => append_text(out, data.str_at(row)),
             Kind::Json => {

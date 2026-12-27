@@ -375,15 +375,7 @@ fn variant_node_to_json_at(node: &pintaildb_common::variant::VariantNode, depth:
         // `Decimal::ToString` raw
         VariantNode::Scalar(value) => match (value.logical_type().id(), value.data()) {
             (LogicalTypeId::Float, ValueData::Float(x)) => Json::Real(f64::from(*x)),
-            (LogicalTypeId::Decimal, _) if !value.is_null() => {
-                // JSON numbers need an integer part, which `Decimal::ToString` leaves out when all
-                // digits are fractional
-                let mut text = value.try_to_string()?;
-                if let Some(at) = text.find('.').filter(|&at| at == usize::from(text.starts_with('-'))) {
-                    text.insert(at, '0');
-                }
-                Json::Raw(text)
-            }
+            (LogicalTypeId::Decimal, _) if !value.is_null() => Json::Raw(decimal_text(value)?),
             _ => value_to_json(value)?,
         },
         VariantNode::Array(items) => Json::Array(
@@ -399,6 +391,17 @@ fn variant_node_to_json_at(node: &pintaildb_common::variant::VariantNode, depth:
                 .collect::<Result<_>>()?,
         ),
     })
+}
+
+/// The digits of a DECIMAL as a JSON number, which needs the integer part that the text of a DECIMAL leaves out when all
+/// its digits are fractional.
+fn decimal_text(value: &Value) -> Result<String> {
+    let mut text = value.try_to_string()?;
+    let start = usize::from(text.starts_with('-'));
+    if text[start..].starts_with('.') {
+        text.insert(start, '0');
+    }
+    Ok(text)
 }
 
 pub fn value_to_json(value: &Value) -> Result<Json> {
@@ -448,7 +451,7 @@ where
         }),
         (LogicalTypeId::Double, ValueData::Double(x)) => Json::Real(*x),
         (LogicalTypeId::Decimal, _) if ty.decimal_properties().is_some_and(|(width, _)| width > 15) => {
-            Json::Raw(value.try_to_string()?)
+            Json::Raw(decimal_text(value)?)
         }
         (LogicalTypeId::Decimal, _) => {
             let (_, scale) = ty.decimal_properties().unwrap_or((18, 0));
