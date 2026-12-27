@@ -469,7 +469,7 @@ impl AggregateUdf for Fit {
 }
 
 /// Makes `values` the list of `row`, a row of `lists` not set before.
-fn set_integers(lists: &mut Vector, row: usize, values: &[i32]) {
+pub fn set_integers(lists: &mut Vector, row: usize, values: &[i32]) {
     let from = add_list(lists, row, values.len());
     lists.list_child_mut().data_mut::<i32>()[from..from + values.len()].copy_from_slice(values);
 }
@@ -490,9 +490,9 @@ impl ScalarUdf for Predict {
 }
 
 /// The lists of whole numbers or DOUBLEs of a field of the trees.
-struct Field {
+pub struct Field {
     entries: UnifiedFormat,
-    values: UnifiedFormat,
+    pub values: UnifiedFormat,
 }
 
 impl Field {
@@ -503,8 +503,17 @@ impl Field {
         }
     }
 
+    /// The field `lists` of `count` trees, with its numbers one after another, to be read as a slice.
+    pub fn flat(lists: &Vector, count: usize) -> Self {
+        let mut lists = lists.clone();
+        lists.flatten(count);
+        let size = lists.list_size();
+        lists.list_child_mut().flatten(size);
+        Self::new(&lists, count)
+    }
+
     /// Where the list of `tree` is.
-    fn range(&self, tree: usize) -> Option<Range<usize>> {
+    pub fn range(&self, tree: usize) -> Option<Range<usize>> {
         let entry = self
             .entries
             .is_valid(tree)
@@ -525,22 +534,14 @@ impl Trees {
     fn new(trees: &Vector, count: usize) -> Option<Self> {
         let mut trees = trees.clone();
         trees.flatten(count);
-        let flat = |field: &Vector| {
-            let mut field = field.clone();
-            field.flatten(count);
-            // (the numbers one after another, to be read as a slice)
-            let size = field.list_size();
-            field.list_child_mut().flatten(size);
-            Field::new(&field, count)
-        };
         let [input, threshold, above, value] = trees.struct_children() else {
             return None;
         };
         Some(Self {
-            input: flat(input),
-            threshold: flat(threshold),
-            above: flat(above),
-            value: flat(value),
+            input: Field::flat(input, count),
+            threshold: Field::flat(threshold, count),
+            above: Field::flat(above, count),
+            value: Field::flat(value, count),
         })
     }
 
