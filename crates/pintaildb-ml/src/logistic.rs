@@ -1,9 +1,12 @@
-//! `logistic_regression`, `logistic_predict` and `logistic_proba`: how likely a label is TRUE, by the inputs.
+//! `logistic_regression`, `logistic_predict` and `logistic_proba`: how likely a label is TRUE, or each of several classes, by
+//! the inputs.
 
+use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
-use pintaildb_common::types::LogicalType;
-use pintaildb_common::vector::{DataChunk, Vector};
+use pintaildb_common::types::{ListEntry, LogicalType};
+use pintaildb_common::vector::{DataChunk, UnifiedFormat, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_core::execution::kept_rows::{KeptRows, KeptRowsReader, RowsBlock};
 use pintaildb_core::execution::temporary::current;
@@ -13,15 +16,18 @@ use pintaildb_core::function::udf::{
     UserFunctions, user_aggregate_function, user_aggregate_set,
 };
 
+use crate::label::{Classes, Label, write_maps};
 use crate::linear::each_value;
 use crate::moments::{Buffers, Column, add_to};
 use crate::rows::{
-    Lists, Taken, by_state, different_lengths, double, inputs_type, invalid, set_list, state_mut, take_rows,
+    Lists, Taken, add_list, by_state, different_lengths, double, inputs_type, invalid, set_list, state_mut, take_rows,
     working_memory,
 };
 use crate::solve::solve;
 
 const FIT: &str = "logistic_regression";
+const PREDICT: &str = "logistic_predict";
+const PROBA: &str = "logistic_proba";
 
 /// The penalty where none is given: that of scikit-learn (`C = 1`).
 const ALPHA: f64 = 1.0;
@@ -34,6 +40,9 @@ const DEPENDENT: f64 = 1e-9;
 /// Without a penalty, where the probabilities of all rows together can change by less than this, the inputs tell the labels
 /// apart without an error. Then larger weights are always better, and none are the best.
 const SEPARATED: f64 = 1e-6;
+/// The most weights that a step can solve for, with the intercepts and without those of one class: a pass over the rows takes
+/// time by the square of this, and the step by its cube.
+const MOST_WEIGHTS: usize = 2000;
 
 fn model_type() -> LogicalType {
     LogicalType::struct_type(vec![
@@ -45,50 +54,84 @@ fn model_type() -> LogicalType {
     ])
 }
 
+/// The model of labels that are texts: `intercept` and `weights` have a place for each class.
+fn classes_type() -> LogicalType {
+    LogicalType::struct_type(vec![
+        ("classes".to_string(), LogicalType::list(LogicalType::VARCHAR)),
+        ("intercept".to_string(), inputs_type()),
+        ("weights".to_string(), LogicalType::list(inputs_type())),
+        ("n".to_string(), LogicalType::BIGINT),
+        ("iterations".to_string(), LogicalType::INTEGER),
+        ("converged".to_string(), LogicalType::BOOLEAN),
+    ])
+}
+
 pub(crate) fn register(functions: &UserFunctions) -> Result<()> {
     let mut fits = Vec::new();
     // (numbers of all types become DOUBLEs without a cast in the query)
-    for label in [LogicalType::BOOLEAN, LogicalType::DOUBLE] {
-        let numbers = label == LogicalType::DOUBLE;
+    for (label, labels, model) in [
+        (LogicalType::BOOLEAN, Labels::Booleans, model_type()),
+        (LogicalType::DOUBLE, Labels::Numbers, model_type()),
+        (LogicalType::VARCHAR, Labels::Texts, classes_type()),
+    ] {
         for penalty in [false, true] {
             let mut arguments = vec![label.clone(), inputs_type()];
             arguments.extend(penalty.then_some(LogicalType::DOUBLE));
-            let fit = Arc::new(LogisticRegression { numbers, penalty });
-            fits.push(user_aggregate_function(FIT, arguments, model_type(), fit));
+            let fit = Arc::new(LogisticRegression { labels, penalty });
+            fits.push(user_aggregate_function(FIT, arguments, model.clone(), fit));
         }
     }
     functions.register_aggregate(user_aggregate_set(FIT, fits))?;
-    for (name, probability) in [("logistic_predict", false), ("logistic_proba", true)] {
+    for (name, probability) in [(PREDICT, false), (PROBA, true)] {
+        let overload = |model, return_type, function| ScalarUdfOverload {
+            name: name.to_string(),
+            arguments: vec![model, inputs_type()],
+            varargs: None,
+            return_type,
+            special_handling: false,
+            volatile: false,
+            function,
+        };
+        let (yes, class) = match probability {
+            true => (
+                LogicalType::DOUBLE,
+                LogicalType::map(LogicalType::VARCHAR, LogicalType::DOUBLE),
+            ),
+            false => (LogicalType::BOOLEAN, LogicalType::VARCHAR),
+        };
         functions.register_scalar(ScalarUdfSet {
             name: name.to_string(),
-            functions: vec![ScalarUdfOverload {
-                name: name.to_string(),
-                arguments: vec![model_type(), inputs_type()],
-                varargs: None,
-                return_type: match probability {
-                    true => LogicalType::DOUBLE,
-                    false => LogicalType::BOOLEAN,
-                },
-                special_handling: false,
-                volatile: false,
-                function: Arc::new(Predict { name, probability }),
-            }],
+            functions: vec![
+                overload(model_type(), yes, Arc::new(Predict { name, probability })),
+                overload(classes_type(), class, Arc::new(Classify { name, probability })),
+            ],
         })?;
     }
     Ok(())
 }
 
+/// What the labels of a fit are.
+#[derive(Clone, Copy, PartialEq)]
+enum Labels {
+    Booleans,
+    /// 0 for FALSE and 1 for TRUE
+    Numbers,
+    /// classes, of which there can be more than two
+    Texts,
+}
+
 /// `logistic_regression(label, x)`, and with `penalty` `logistic_regression(label, x, alpha)`.
 struct LogisticRegression {
-    /// whether the labels are numbers: 0 for FALSE and 1 for TRUE
-    numbers: bool,
+    labels: Labels,
     penalty: bool,
 }
 
 #[derive(Default)]
 struct LogisticState {
-    /// the inputs, and the label as 0 or 1
+    /// the inputs, and the label as 0 or 1, or the number that stands for it in `classes`
     rows: KeptRows,
+    /// of labels that are texts
+    classes: Classes,
     /// whether a fit took the rows
     used: bool,
     alpha: Option<f64>,
@@ -128,42 +171,43 @@ impl AggregateUdf for LogisticRegression {
 
     fn update(&self, input: &DataChunk, states: &mut [&mut UdfState], rows: &[usize]) -> Result<()> {
         let count = input.len();
-        let labels = input.column(0).to_unified(count);
+        let (labels, ty) = (input.column(0).to_unified(count), input.column(0).logical_type());
         let x = Lists::new(input.column(1), count);
         let alpha = self.penalty.then(|| input.column(2).to_unified(count));
         let mut taken = Vec::with_capacity(count);
+        let mut numbers = vec![0.0; count];
         for (row, &of) in rows.iter().enumerate().take(count) {
             let Some(values) = x.range(row).filter(|_| labels.is_valid(row)) else {
                 continue;
             };
-            // (another number most often stands for one of several classes, which would all be TRUE)
-            if self.numbers
-                && let Some(label) = double(&labels, row).filter(|label| *label != 0.0 && *label != 1.0)
-            {
-                return Err(invalid(format!(
-                    "{FIT}: a label that is a number must be 0 or 1, got {label}; to learn how likely one of several values is, \
-                     compare the label with it"
-                )));
-            }
+            let state = state_mut::<LogisticState>(states[of])?;
             if let Some(alpha) = &alpha {
                 let Some(alpha) = double(alpha, row) else {
                     continue;
                 };
-                state_mut::<LogisticState>(states[of])?.set_alpha(alpha)?;
+                state.set_alpha(alpha)?;
             }
+            numbers[row] = match self.labels {
+                Labels::Booleans => f64::from(u8::from(labels.data::<bool>()[labels.sel.get(row)])),
+                // (others would be taken for a class each, and most often are)
+                Labels::Numbers => match labels.data::<f64>()[labels.sel.get(row)] {
+                    0.0 => 0.0,
+                    1.0 => 1.0,
+                    label => {
+                        return Err(invalid(format!(
+                            "{FIT}: a label that is a number must be 0 or 1, got {label}; for other classes, cast the label to \
+                             VARCHAR"
+                        )));
+                    }
+                },
+                Labels::Texts => state.classes.add(FIT, Label::read(&labels, ty, row))?,
+            };
             taken.push(Taken { of, row, values });
         }
         let mut values = Vec::new();
         for group in by_state(&mut taken) {
             let inputs = x.columns(FIT, group, &mut values)?;
-            values.extend(group.iter().map(|taken| {
-                let at = labels.sel.get(taken.row);
-                let label = match self.numbers {
-                    true => labels.data::<f64>()[at] != 0.0,
-                    false => labels.data::<bool>()[at],
-                };
-                f64::from(u8::from(label))
-            }));
+            values.extend(group.iter().map(|taken| numbers[taken.row]));
             let state = state_mut::<LogisticState>(states[group[0].of])?;
             state.check(inputs)?;
             state.rows.add(inputs + 1, &values)?;
@@ -181,6 +225,7 @@ impl AggregateUdf for LogisticRegression {
             if let Some(alpha) = source.alpha {
                 target.set_alpha(alpha)?;
             }
+            target.classes.combine(FIT, &source.classes)?;
             target.rows.append(&mut source.rows)?;
         }
         Ok(())
@@ -190,19 +235,42 @@ impl AggregateUdf for LogisticRegression {
         for (row, state) in states.iter_mut().enumerate() {
             let state = state_mut::<LogisticState>(state)?;
             let alpha = state.alpha.unwrap_or(ALPHA);
-            let model = match take_rows(FIT, &mut state.rows, &mut state.used)? {
-                Some(rows) => fit(rows, alpha)?,
-                None => None,
+            let texts = self.labels == Labels::Texts;
+            let classes = state.classes.sorted();
+            let codes: Vec<f64> = match texts {
+                true => classes.iter().map(|(_, code)| *code).collect(),
+                false => vec![0.0, 1.0],
             };
-            let Some(model) = model else {
+            let model = match take_rows(FIT, &mut state.rows, &mut state.used)? {
+                Some(rows) if codes.len() > 1 => fit(rows, &codes, alpha)?,
+                _ => None,
+            };
+            let Some(mut model) = model else {
                 result.set_null(row, true);
                 continue;
             };
-            let [intercept, weights, n, iterations, converged] = result.struct_children_mut() else {
-                return Err(Error::new(ErrorKind::Internal, "a model has five fields"));
+            let mut fields = result.struct_children_mut();
+            if texts {
+                let Some((names, others)) = fields.split_first_mut() else {
+                    return Err(Error::new(ErrorKind::Internal, "a model has six fields"));
+                };
+                state.classes.write(names, row);
+                fields = others;
+            }
+            let [intercept, weights, n, iterations, converged] = fields else {
+                return Err(Error::new(ErrorKind::Internal, "a model has five more fields"));
             };
-            intercept.data_mut::<f64>()[row] = model.intercept;
-            set_list(weights, row, &model.weights);
+            if texts {
+                model.center();
+                set_list(intercept, row, &model.intercepts);
+                let from = add_list(weights, row, classes.len());
+                for (at, of) in model.weights.iter().enumerate() {
+                    set_list(weights.list_child_mut(), from + at, of);
+                }
+            } else {
+                intercept.data_mut::<f64>()[row] = model.intercepts[1];
+                set_list(weights, row, &model.weights[1]);
+            }
             n.data_mut::<i64>()[row] = model.rows as i64;
             iterations.data_mut::<i32>()[row] = model.steps as i32;
             converged.data_mut::<bool>()[row] = model.converged;
@@ -216,16 +284,32 @@ impl AggregateUdf for LogisticRegression {
 
     fn state_bytes(&self, state: &UdfState) -> usize {
         let of = state.downcast_ref::<LogisticState>();
-        of.map_or(0, |of| size_of::<LogisticState>() + of.rows.uncounted_bytes())
+        of.map_or(0, |of| {
+            size_of::<LogisticState>() + of.rows.uncounted_bytes() + of.classes.bytes()
+        })
     }
 }
 
 struct LogisticModel {
-    intercept: f64,
-    weights: Vec<f64>,
+    /// of each class
+    intercepts: Vec<f64>,
+    weights: Vec<Vec<f64>>,
     rows: u64,
     steps: usize,
     converged: bool,
+}
+
+impl LogisticModel {
+    /// Adds the same to the numbers of all classes, which changes no probability, so that they add up to 0.
+    fn center(&mut self) {
+        let classes = self.weights.len() as f64;
+        let mean = self.intercepts.iter().sum::<f64>() / classes;
+        self.intercepts.iter_mut().for_each(|intercept| *intercept -= mean);
+        for input in 0..self.weights[0].len() {
+            let mean = self.weights.iter().map(|weights| weights[input]).sum::<f64>() / classes;
+            self.weights.iter_mut().for_each(|weights| weights[input] -= mean);
+        }
+    }
 }
 
 /// An input as the fit uses it: with a mean of 0 and a standard deviation of 1, so that inputs of all sizes keep their digits.
@@ -236,23 +320,44 @@ struct Input {
     std: f64,
 }
 
-/// The model with the least `sum(log loss) + alpha / 2 * sum(weights^2)`; `None` without rows of both labels.
-fn fit(rows: KeptRows, alpha: f64) -> Result<Option<LogisticModel>> {
+/// The model with the least `sum(log loss) + alpha / 2 * sum(weights^2)`; `None` without rows of two classes. `codes` are the
+/// numbers that stand for the classes in the rows.
+///
+/// Adding the same to the weights of all classes changes no probability. So of two classes, the first has the weights 0. Of
+/// more, those of an input add up to 0, where the penalty is least, and in each step those of one class stand still.
+fn fit(rows: KeptRows, codes: &[f64], alpha: f64) -> Result<Option<LogisticModel>> {
     let reader = rows.into_reader()?;
     let (count, label) = (reader.rows(), reader.columns() - 1);
-    let Some((mut inputs, largest)) = measure(&reader)? else {
+    let Some((mut inputs, largest)) = measure(&reader, codes[0])? else {
         return Ok(None);
     };
     // (an input of numbers so small that its penalty is too large for a DOUBLE gets the weight 0, which its own rounds to)
     inputs.retain(|input| (alpha / input.std / input.std).is_finite());
+    let (classes, width) = (codes.len(), inputs.len() + 1);
+    if classes > 2 && (classes - 1) * width > MOST_WEIGHTS {
+        return Err(invalid(format!(
+            "{FIT}: {classes} classes with {} inputs are too many for one model: classes - 1 times inputs + 1 can be \
+             {MOST_WEIGHTS} at most. Use fewer inputs, for example with pca, or fit a model for each class, with \
+             label = 'a class' as its label",
+            inputs.len()
+        )));
+    }
+    let mut codes: Vec<(f64, usize)> = codes.iter().copied().zip(0..).collect();
+    codes.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+    let problem = Problem {
+        inputs,
+        codes,
+        largest,
+        alpha,
+    };
     // Newton's method: each step goes to where the parabola that touches the sum at the weights is lowest
-    let mut weights = vec![0.0; inputs.len() + 1];
+    let mut weights = vec![0.0; classes * width];
     let mut before: Option<(Vec<f64>, Sums, Vec<f64>)> = None;
     let (mut steps, mut converged) = (0, false);
-    let mut first_rank = 0;
+    let (mut first_rank, mut still) = (0, 0);
     while steps < MOST_STEPS && !converged {
         steps += 1;
-        let sums = sums_at(&reader, &inputs, &weights, largest, alpha)?;
+        let sums = problem.sums_at(&reader, &weights, still)?;
         if let Some((from, sums_before, step)) = &mut before {
             // The sum is convex, so along a step its slope only grows. Where it is clearly up at the end, the step went
             // past the lowest point: half of it is tried then.
@@ -265,9 +370,10 @@ fn fit(rows: KeptRows, alpha: f64) -> Result<Option<LogisticModel>> {
                 continue;
             }
         }
-        let (step, rank) = sums.step();
+        let (step, rank) = sums.step(classes, still);
         // (an input that says nothing any more, though it did at first, separates some of the rows)
-        if rank < first_rank || (alpha == 0.0 && sums.curvature[0] < SEPARATED) {
+        let least = sums.changes.iter().copied().fold(f64::INFINITY, f64::min);
+        if rank < first_rank || (alpha == 0.0 && least < SEPARATED) {
             break;
         }
         if first_rank == 0 {
@@ -279,22 +385,42 @@ fn fit(rows: KeptRows, alpha: f64) -> Result<Option<LogisticModel>> {
         }
         let size = |values: &[f64]| values.iter().fold(0.0f64, |size, value| size.max(value.abs()));
         converged = size(&step) <= LAST_STEP * size(&weights).max(1.0);
+        if classes > 2 {
+            // Beside a class that is told apart almost without an error, the others look as if they depended on each other:
+            // it must not be the one that stands still
+            still = (0..classes).fold(0, |best, class| {
+                if sums.changes[class] > sums.changes[best] {
+                    class
+                } else {
+                    best
+                }
+            });
+        }
         before = Some((from, sums, step));
     }
 
     let mut model = LogisticModel {
-        intercept: weights[0],
-        weights: vec![0.0; label],
+        intercepts: Vec::with_capacity(classes),
+        weights: vec![vec![0.0; label]; classes],
         rows: count,
         steps,
         converged,
     };
-    for (input, weight) in inputs.iter().zip(&weights[1..]) {
-        let weight = weight / input.std;
-        model.weights[input.column] = weight;
-        model.intercept -= weight * input.mean;
+    for (of, weights) in model.weights.iter_mut().zip(weights.chunks_exact(width)) {
+        let mut intercept = weights[0];
+        for (input, weight) in problem.inputs.iter().zip(&weights[1..]) {
+            let weight = weight / input.std;
+            of[input.column] = weight;
+            intercept -= weight * input.mean;
+        }
+        model.intercepts.push(intercept);
     }
-    if !model.intercept.is_finite() || model.weights.iter().any(|weight| !weight.is_finite()) {
+    if !model
+        .intercepts
+        .iter()
+        .chain(model.weights.iter().flatten())
+        .all(|weight| weight.is_finite())
+    {
         return Err(Error::new(
             ErrorKind::OutOfRange,
             "The weights of a model are too large for a DOUBLE: scale its values first",
@@ -303,8 +429,9 @@ fn fit(rows: KeptRows, alpha: f64) -> Result<Option<LogisticModel>> {
     Ok(Some(model))
 }
 
-/// The inputs that vary, and a bound for the size of their values as [`Input`]s; `None` where all labels are the same.
-fn measure(reader: &KeptRowsReader) -> Result<Option<(Vec<Input>, f64)>> {
+/// The inputs that vary, and a bound for the size of their values as [`Input`]s; `None` where all labels are the
+/// same. `first` stands for one of the classes.
+fn measure(reader: &KeptRowsReader, first: f64) -> Result<Option<(Vec<Input>, f64)>> {
     let label = reader.columns() - 1;
     struct Measured {
         columns: Vec<Column>,
@@ -326,7 +453,7 @@ fn measure(reader: &KeptRowsReader) -> Result<Option<(Vec<Input>, f64)>> {
                 .iter()
                 .fold(*ends, |(low, high), value| (low.min(*value), high.max(*value)));
         }
-        own.labelled += block.column(label).iter().filter(|label| **label != 0.0).count() as u64;
+        own.labelled += block.column(label).iter().filter(|label| **label != first).count() as u64;
         Ok(())
     })?;
     let mut all = start();
@@ -359,134 +486,322 @@ fn measure(reader: &KeptRowsReader) -> Result<Option<(Vec<Input>, f64)>> {
 
 /// Of the sum that the fit makes small, at some weights: how it changes with each weight, and how that changes.
 struct Sums {
+    /// class by class, the intercept first
     slope: Vec<f64>,
-    /// the lower half, by row
+    /// of the weights of the classes that move: the lower half, by row
     curvature: Vec<f64>,
+    /// how much the probabilities of each class can change, in all rows together; one number for two classes, as both change
+    /// by the same
+    changes: Vec<f64>,
+}
+
+/// Where a row begins in the lower half of a matrix.
+fn row_at(row: usize) -> usize {
+    row * (row + 1) / 2
+}
+
+/// The classes but the one that stands still.
+fn moving(classes: usize, still: usize) -> impl Iterator<Item = usize> + Clone {
+    (0..classes).filter(move |class| *class != still)
 }
 
 impl Sums {
     /// The step to the lowest point of the parabola with this slope and curvature, and how many weights have a say in it.
-    fn step(&self) -> (Vec<f64>, usize) {
+    fn step(&self, classes: usize, still: usize) -> (Vec<f64>, usize) {
+        let width = self.slope.len() / classes;
+        let slope = moving(classes, still).flat_map(|class| &self.slope[class * width..][..width]);
         // the diagonal brought to 1
-        let row = |j: usize| j * (j + 1) / 2;
-        let scales: Vec<f64> = (0..self.slope.len())
-            .map(|j| self.curvature[row(j) + j].sqrt())
+        let scales: Vec<f64> = (0..(classes - 1) * width)
+            .map(|j| self.curvature[row_at(j) + j].sqrt())
             .map(|root| if root > 0.0 { 1.0 / root } else { 0.0 })
             .collect();
         let mut matrix = self.curvature.clone();
         for (j, scale) in scales.iter().enumerate() {
-            for (value, other) in matrix[row(j)..=row(j) + j].iter_mut().zip(&scales) {
+            for (value, other) in matrix[row_at(j)..=row_at(j) + j].iter_mut().zip(&scales) {
                 *value *= scale * other;
             }
         }
-        let target: Vec<f64> = self
-            .slope
-            .iter()
-            .zip(&scales)
-            .map(|(slope, scale)| -slope * scale)
-            .collect();
-        let (step, rank) = solve(&matrix, &target, DEPENDENT);
-        let step = step.iter().zip(&scales).map(|(step, scale)| step * scale).collect();
+        let target: Vec<f64> = slope.zip(&scales).map(|(slope, scale)| -slope * scale).collect();
+        let (solved, rank) = solve(&matrix, &target, DEPENDENT);
+        let mut step = vec![0.0; classes * width];
+        let places = moving(classes, still).flat_map(|class| class * width..(class + 1) * width);
+        for (at, (part, scale)) in places.zip(solved.iter().zip(&scales)) {
+            step[at] = part * scale;
+        }
+        if classes > 2 {
+            for j in 0..width {
+                let mean = (0..classes).map(|class| step[class * width + j]).sum::<f64>() / classes as f64;
+                (0..classes).for_each(|class| step[class * width + j] -= mean);
+            }
+        }
         (step, rank)
     }
 }
 
-/// The sums at `weights`, the intercept first. `largest` is a bound for the size of the inputs.
-fn sums_at(reader: &KeptRowsReader, inputs: &[Input], weights: &[f64], largest: f64, alpha: f64) -> Result<Sums> {
-    let size = weights.len();
-    let start = || Pass {
-        slope: vec![ExactSum::default(); size],
-        curvature: vec![ExactSum::default(); size * (size + 1) / 2],
-        columns: Vec::new(),
-        likely: Vec::new(),
-        errors: Vec::new(),
-        changes: Vec::new(),
-        products: Vec::new(),
-    };
-    // products are a quarter of this at most
-    let grid = Grid::for_values(largest * largest);
-    let threads = current().threads();
-    let _held = working_memory(threads.saturating_add(1) * (size + size * (size + 1) / 2) * size_of::<ExactSum>())?;
-    let label = reader.columns() - 1;
-    let parts = reader.read(start, |own, block| {
-        own.add(block, inputs, weights, label, &grid);
-        Ok(())
-    })?;
-    let mut all = start();
-    for part in &parts {
-        for (sum, other) in all.slope.iter_mut().zip(&part.slope) {
-            sum.combine(other);
+/// What a fit makes small.
+struct Problem {
+    inputs: Vec<Input>,
+    /// the numbers that stand for the classes in the rows, in order, each with its class
+    codes: Vec<(f64, usize)>,
+    /// a bound for the size of the inputs
+    largest: f64,
+    alpha: f64,
+}
+
+impl Problem {
+    /// The sums at `weights`, class by class, the intercept first. The curvature is without that of the class `still`.
+    fn sums_at(&self, reader: &KeptRowsReader, weights: &[f64], still: usize) -> Result<Sums> {
+        let (classes, width) = (self.codes.len(), self.inputs.len() + 1);
+        let (moves, pairs) = ((classes - 1) * width, row_at(classes - 1));
+        // (of two classes, the first has the weights 0, and what its probabilities change by is in the curvature)
+        let (first, changing) = if classes == 2 { (1, 0) } else { (0, classes) };
+        let start = || Pass {
+            slope: vec![ExactSum::default(); (classes - first) * width],
+            curvature: vec![ExactSum::default(); pairs * row_at(width)],
+            changed: vec![ExactSum::default(); changing],
+            ..Pass::default()
+        };
+        // products are a quarter of this at most
+        let grid = Grid::for_values(self.largest * self.largest);
+        let threads = current().threads();
+        let sums = classes * (width + 1) + pairs * row_at(width);
+        // (the curvature is there three times while a step is solved, and once more from the step before)
+        let matrices = if classes > 2 {
+            4 * row_at(moves) * size_of::<f64>()
+        } else {
+            0
+        };
+        let _held = working_memory(threads.saturating_add(1) * sums * size_of::<ExactSum>() + matrices)?;
+        let parts = reader.read(start, |own, block| {
+            own.add(block, self, weights, still, &grid);
+            Ok(())
+        })?;
+        let mut all = start();
+        for part in &parts {
+            for (sums, others) in [
+                (&mut all.slope, &part.slope),
+                (&mut all.curvature, &part.curvature),
+                (&mut all.changed, &part.changed),
+            ] {
+                sums.iter_mut().zip(others).for_each(|(sum, other)| sum.combine(other));
+            }
         }
-        for (sum, other) in all.curvature.iter_mut().zip(&part.curvature) {
-            sum.combine(other);
+        let mut slope = vec![0.0; first * width];
+        slope.extend(all.slope.iter().map(ExactSum::value));
+        let mut changes: Vec<f64> = all.changed.iter().map(ExactSum::value).collect();
+        if classes == 2 {
+            changes.push(all.curvature[0].value());
         }
+        // from the lower half for each pair of classes to that of the whole
+        let mut curvature = vec![0.0; row_at(moves)];
+        for class in 0..classes - 1 {
+            for other in 0..=class {
+                let from = &all.curvature[(row_at(class) + other) * row_at(width)..][..row_at(width)];
+                for j in 0..width {
+                    let to = &mut curvature[row_at(class * width + j) + other * width..];
+                    let columns = if class == other { j + 1 } else { width };
+                    for (i, to) in to[..columns].iter_mut().enumerate() {
+                        *to = from[row_at(i.max(j)) + i.min(j)].value();
+                    }
+                }
+            }
+        }
+        // The penalty is on the weights of the inputs as they came. Of more than two classes, it is on how far they are from
+        // their mean
+        let share = if classes > 2 { 1.0 / classes as f64 } else { 0.0 };
+        for (j, input) in self.inputs.iter().enumerate().map(|(j, input)| (j + 1, input)) {
+            let penalty = self.alpha / input.std / input.std;
+            let mean = share * (0..classes).map(|class| weights[class * width + j]).sum::<f64>();
+            for class in 0..classes {
+                slope[class * width + j] += penalty * (weights[class * width + j] - mean);
+            }
+            for class in 0..classes - 1 {
+                let row = &mut curvature[row_at(class * width + j)..];
+                row[class * width + j] += penalty * (1.0 - share);
+                (0..class).for_each(|other| row[other * width + j] -= penalty * share);
+            }
+        }
+        Ok(Sums {
+            slope,
+            curvature,
+            changes,
+        })
     }
-    let mut slope: Vec<f64> = all.slope.iter().map(ExactSum::value).collect();
-    let mut curvature: Vec<f64> = all.curvature.iter().map(ExactSum::value).collect();
-    // the penalty is on the weights of the inputs as they came
-    for (j, input) in inputs.iter().enumerate().map(|(j, input)| (j + 1, input)) {
-        let penalty = alpha / input.std / input.std;
-        slope[j] += penalty * weights[j];
-        curvature[j * (j + 1) / 2 + j] += penalty;
-    }
-    Ok(Sums { slope, curvature })
 }
 
 /// What a thread adds up, and its buffers.
+#[derive(Default)]
 struct Pass {
+    /// class by class; with two classes, only of the second
     slope: Vec<ExactSum>,
+    /// for each pair of the classes that move, a class with itself and those before it, the lower half by row
     curvature: Vec<ExactSum>,
+    changed: Vec<ExactSum>,
     /// the inputs of a block
     columns: Vec<f64>,
+    /// class by class, as `errors` and `changes`; with two classes, only of the second
     likely: Vec<f64>,
     errors: Vec<f64>,
     changes: Vec<f64>,
     products: Vec<f64>,
+    /// of each row, the class, the most likely one, and the sum of the others in parts of it
+    labels: Vec<usize>,
+    best: Vec<usize>,
+    highest: Vec<f64>,
+    rest: Vec<f64>,
 }
 
 impl Pass {
-    fn add(&mut self, block: RowsBlock<'_>, inputs: &[Input], weights: &[f64], label: usize, grid: &Grid) {
+    fn add(&mut self, block: RowsBlock<'_>, problem: &Problem, weights: &[f64], still: usize, grid: &Grid) {
         let rows = block.rows;
+        let inputs = &problem.inputs;
+        let (classes, width) = (problem.codes.len(), inputs.len() + 1);
+        // (of two classes, the first has the weights 0)
+        let first = usize::from(classes == 2);
         self.columns.clear();
-        self.likely.clear();
-        self.likely.resize(rows, weights[0]);
-        for (input, weight) in inputs.iter().zip(&weights[1..]) {
-            let from = self.columns.len();
+        for input in inputs {
             let values = block.column(input.column).iter();
             self.columns
                 .extend(values.map(|value| (value - input.mean) / input.std));
-            for (likely, value) in self.likely.iter_mut().zip(&self.columns[from..]) {
-                *likely += weight * value;
+        }
+        self.likely.clear();
+        for weights in weights.chunks_exact(width).skip(first) {
+            let from = self.likely.len();
+            self.likely.resize(from + rows, weights[0]);
+            for (weight, column) in weights[1..].iter().zip(self.columns.chunks_exact(rows)) {
+                for (likely, value) in self.likely[from..].iter_mut().zip(column) {
+                    *likely += weight * value;
+                }
             }
         }
-        // of each row, by how much the probability is wrong, and how much it changes
+        // of each row and class, by how much the probability is wrong, and how much it changes
         self.errors.clear();
         self.changes.clear();
-        for (likely, label) in self.likely.iter().zip(block.column(label)) {
+        let labels = block.column(label_column(&block));
+        if classes == 2 {
+            let yes = problem
+                .codes
+                .iter()
+                .find(|(_, class)| *class == 1)
+                .map_or(1.0, |(code, _)| *code);
+            self.two(labels, yes);
+        } else {
+            self.several(labels, &problem.codes);
+        }
+        for (slope, errors) in self.slope.chunks_exact_mut(width).zip(self.errors.chunks_exact(rows)) {
+            add_to(&mut slope[0], errors);
+            for (sum, column) in slope[1..].iter_mut().zip(self.columns.chunks_exact(rows)) {
+                self.products.clear();
+                self.products.extend(errors.iter().zip(column).map(|(a, b)| a * b));
+                add_to(sum, &self.products);
+            }
+        }
+        if classes == 2 {
+            curve(
+                &mut self.curvature,
+                &self.changes,
+                &self.columns,
+                &mut self.products,
+                grid,
+            );
+            return;
+        }
+        let of = |class: usize| class * rows..(class + 1) * rows;
+        for class in 0..classes {
+            self.changed[class].add(grid.sum(self.changes[of(class)].iter().copied()));
+        }
+        let mut sums = self.curvature.chunks_exact_mut(row_at(width));
+        for class in moving(classes, still) {
+            for other in moving(classes, still).take_while(|other| *other <= class) {
+                let Some(sums) = sums.next() else { return };
+                if other == class {
+                    curve(sums, &self.changes[of(class)], &self.columns, &mut self.products, grid);
+                    continue;
+                }
+                // (`likely` has the probabilities now)
+                self.highest.clear();
+                let both = self.likely[of(class)].iter().zip(&self.likely[of(other)]);
+                self.highest.extend(both.map(|(a, b)| -(a * b)));
+                curve(sums, &self.highest, &self.columns, &mut self.products, grid);
+            }
+        }
+    }
+
+    /// The errors and changes of two classes, for the second, for which `yes` stands.
+    fn two(&mut self, labels: &[f64], yes_label: f64) {
+        for (likely, label) in self.likely.iter().zip(labels) {
             let odds = exp_of_negative(-likely.abs());
             let (less, more) = (odds / (1.0 + odds), 1.0 / (1.0 + odds));
             let (yes, no) = if *likely < 0.0 { (less, more) } else { (more, less) };
             // (1 - yes has lost digits where yes is close to 1, and no has them)
-            self.errors.push(if *label != 0.0 { -no } else { yes });
+            self.errors.push(if *label == yes_label { -no } else { yes });
             self.changes.push(yes * no);
         }
-        add_to(&mut self.slope[0], &self.errors);
-        self.curvature[0].add(grid.sum(self.changes.iter().copied()));
-        let mut at = 1;
-        for j in 0..inputs.len() {
-            let column = &self.columns[j * rows..][..rows];
-            self.products.clear();
-            self.products.extend(self.errors.iter().zip(column).map(|(a, b)| a * b));
-            add_to(&mut self.slope[j + 1], &self.products);
-            self.products.clear();
-            self.products
-                .extend(self.changes.iter().zip(column).map(|(a, b)| a * b));
-            self.curvature[at].add(grid.sum(self.products.iter().copied()));
-            at += 1;
-            for other in self.columns.chunks_exact(rows).take(j + 1) {
-                self.curvature[at].add(grid.sum(self.products.iter().zip(other).map(|(a, b)| a * b)));
-                at += 1;
+    }
+
+    /// The errors and changes of each of several classes, and their probabilities in place of `likely`.
+    fn several(&mut self, labels: &[f64], codes: &[(f64, usize)]) {
+        let rows = labels.len();
+        self.labels.clear();
+        self.labels.extend(labels.iter().map(|label| {
+            let at = codes.partition_point(|(code, _)| code < label);
+            codes.get(at).map_or(0, |(_, class)| *class)
+        }));
+        self.best.clear();
+        self.best.resize(rows, 0);
+        self.highest.clear();
+        self.highest.extend_from_slice(&self.likely[..rows]);
+        for (class, likely) in self.likely.chunks_exact(rows).enumerate().skip(1) {
+            for ((highest, best), likely) in self.highest.iter_mut().zip(&mut self.best).zip(likely) {
+                if *likely > *highest {
+                    (*highest, *best) = (*likely, class);
+                }
             }
+        }
+        self.rest.clear();
+        self.rest.resize(rows, 0.0);
+        for (class, likely) in self.likely.chunks_exact_mut(rows).enumerate() {
+            for (likely, highest) in likely.iter_mut().zip(&self.highest) {
+                *likely = exp_of_negative(*likely - highest);
+            }
+            for ((rest, best), likely) in self.rest.iter_mut().zip(&self.best).zip(&*likely) {
+                *rest += if *best == class { 0.0 } else { *likely };
+            }
+        }
+        for (class, likely) in self.likely.chunks_exact_mut(rows).enumerate() {
+            let of_rows = self.rest.iter().zip(&self.best).zip(&self.labels);
+            for (likely, ((rest, best), label)) in likely.iter_mut().zip(of_rows) {
+                let total = 1.0 + rest;
+                // (1 - yes has lost digits where yes is close to 1, and this has them)
+                let no = if *best == class { *rest } else { 1.0 + (rest - *likely) } / total;
+                let yes = *likely / total;
+                self.errors.push(if *label == class { -no } else { yes });
+                self.changes.push(yes * no);
+                *likely = yes;
+            }
+        }
+    }
+}
+
+/// Which column of a block has the labels: the last.
+fn label_column(block: &RowsBlock<'_>) -> usize {
+    block.values.len() / block.rows - 1
+}
+
+/// Adds the products of each two inputs, and of each alone, times `by`, to `sums`: the lower half of a matrix, by row, of which
+/// the first is the sum of `by`.
+fn curve(sums: &mut [ExactSum], by: &[f64], columns: &[f64], products: &mut Vec<f64>, grid: &Grid) {
+    let rows = by.len();
+    sums[0].add(grid.sum(by.iter().copied()));
+    let mut at = 1;
+    for (j, column) in columns.chunks_exact(rows).enumerate() {
+        products.clear();
+        products.extend(by.iter().zip(column).map(|(a, b)| a * b));
+        sums[at].add(grid.sum(products.iter().copied()));
+        at += 1;
+        for other in columns.chunks_exact(rows).take(j + 1) {
+            sums[at].add(grid.sum(products.iter().zip(other).map(|(a, b)| a * b)));
+            at += 1;
         }
     }
 }
@@ -583,6 +898,178 @@ impl ScalarUdfExecutor for Predict {
             }
             Ok(())
         })
+    }
+}
+
+/// `logistic_predict` and `logistic_proba` for a model of texts: the most likely class, and with `probability` a map from each
+/// class to how likely it is.
+struct Classify {
+    name: &'static str,
+    probability: bool,
+}
+
+impl ScalarUdf for Classify {
+    fn bind(&self, _: &ScalarUdfBindInput<'_>) -> Result<Arc<dyn ScalarUdfExecutor>> {
+        Ok(Arc::new(Self { ..*self }))
+    }
+}
+
+/// A model of texts made ready to be used on many rows.
+struct Prepared {
+    /// where its labels are
+    classes: Range<usize>,
+    /// for each class, the intercept and the weights
+    weights: Vec<f64>,
+    width: usize,
+}
+
+/// The models of a chunk.
+struct Models {
+    labels: UnifiedFormat,
+    classes: UnifiedFormat,
+    intercepts: Lists,
+    /// the lists of a model, each of a list of weights
+    weights: UnifiedFormat,
+    weight_lists: Lists,
+}
+
+/// Where the lists of a model are: rows with the same have the same model.
+type Place = [(u64, u64); 3];
+
+impl Models {
+    fn new(models: &Vector, count: usize) -> Result<Self> {
+        let [classes, intercepts, weights, ..] = models.struct_children() else {
+            return Err(Error::new(ErrorKind::Internal, "a model has six fields"));
+        };
+        let flat = |vector: &Vector| {
+            let mut vector = vector.clone();
+            vector.flatten(count);
+            vector
+        };
+        let [classes, weights] = [flat(classes), flat(weights)];
+        Ok(Self {
+            labels: classes.list_child().to_unified(classes.list_size()),
+            classes: classes.to_unified(count),
+            intercepts: Lists::new(intercepts, count),
+            weight_lists: Lists::new(weights.list_child(), weights.list_size()),
+            weights: weights.to_unified(count),
+        })
+    }
+
+    /// `None` where a field of the model is NULL.
+    fn place(&self, row: usize) -> Option<Place> {
+        let entry = |lists: &UnifiedFormat| {
+            let entry = lists
+                .is_valid(row)
+                .then(|| lists.data::<ListEntry>()[lists.sel.get(row)])?;
+            Some((entry.offset, entry.length))
+        };
+        let intercepts = self.intercepts.entry(row)?;
+        let intercepts = (intercepts.start as u64, intercepts.len() as u64);
+        Some([entry(&self.classes)?, intercepts, entry(&self.weights)?])
+    }
+
+    /// The model at `place`; `None` if it is not one that `logistic_regression` can give.
+    fn prepare(&self, place: Place) -> Option<Prepared> {
+        let [classes, intercepts, lists] = place.map(|(offset, length)| offset as usize..(offset + length) as usize);
+        let all = !classes.is_empty() && classes.clone().all(|at| self.labels.is_valid(at));
+        if !all || intercepts.len() != classes.len() || lists.len() != classes.len() {
+            return None;
+        }
+        let width = self.weight_lists.range(lists.start)?.len() + 1;
+        let mut weights = Vec::with_capacity(classes.len() * width);
+        for (intercept, list) in intercepts.zip(lists) {
+            let list = self.weight_lists.range(list).filter(|list| list.len() + 1 == width)?;
+            weights.push(self.intercepts.double(intercept)?);
+            weights.extend(list.map(|at| self.weight_lists.value(at)));
+        }
+        Some(Prepared {
+            classes,
+            weights,
+            width,
+        })
+    }
+}
+
+impl ScalarUdfExecutor for Classify {
+    fn execute(&self, arguments: &DataChunk, result: &mut Vector) -> Result<()> {
+        let count = arguments.len();
+        let mut structs = arguments.column(0).clone();
+        structs.flatten(count);
+        let models = Models::new(&structs, count)?;
+        let x = Lists::new(arguments.column(1), count);
+
+        *result = Vector::new(result.logical_type().clone(), count.max(1));
+        let mut prepared: Vec<Prepared> = Vec::new();
+        let mut places: HashMap<Place, usize> = HashMap::new();
+        let mut last: Option<(Place, usize)> = None;
+        let mut scores = Vec::new();
+        // of the maps: for each value, where its label is, and the probability
+        let mut values: Vec<(usize, f64)> = Vec::new();
+        for row in 0..count {
+            let place = models.place(row).filter(|_| structs.validity().is_valid(row));
+            let (Some(place), Some(range)) = (place, x.range(row)) else {
+                result.set_null(row, true);
+                continue;
+            };
+            let at = match last {
+                Some((have, at)) if have == place => at,
+                _ => match places.get(&place) {
+                    Some(&at) => at,
+                    None => {
+                        let model = models.prepare(place);
+                        prepared.push(
+                            model.ok_or_else(|| invalid(format!("{}: this is not a model of {FIT}", self.name)))?,
+                        );
+                        places.insert(place, prepared.len() - 1);
+                        prepared.len() - 1
+                    }
+                },
+            };
+            last = Some((place, at));
+            let model = &prepared[at];
+            if range.len() + 1 != model.width {
+                return Err(invalid(format!(
+                    "{}: the model has {} inputs, got {}",
+                    self.name,
+                    model.width - 1,
+                    range.len()
+                )));
+            }
+            scores.clear();
+            scores.extend(model.weights.chunks_exact(model.width).map(|weights| {
+                let products = weights[1..].iter().zip(range.clone()).map(|(w, at)| w * x.value(at));
+                weights[0] + products.sum::<f64>()
+            }));
+            if scores.iter().any(|score| !score.is_finite()) {
+                let mut inputs = range.map(|at| x.value(at)).enumerate();
+                return Err(invalid(match inputs.find(|(_, input)| !input.is_finite()) {
+                    Some((at, input)) => format!("{}: input {} is {input}", self.name, at + 1),
+                    None => format!("{}: the inputs are too large for the model", self.name),
+                }));
+            }
+            let best = scores.iter().enumerate().fold(
+                0,
+                |best, (class, score)| if *score > scores[best] { class } else { best },
+            );
+            if !self.probability {
+                Label::read(&models.labels, &LogicalType::VARCHAR, model.classes.start + best).write(result, row);
+                continue;
+            }
+            // parts of the most likely one first, which can't be too large
+            let highest = scores[best];
+            scores
+                .iter_mut()
+                .for_each(|score| *score = exp_of_negative(*score - highest));
+            let total: f64 = scores.iter().sum();
+            result.data_mut::<ListEntry>()[row] = ListEntry::new(values.len() as u64, scores.len() as u64);
+            let labels = model.classes.clone();
+            values.extend(labels.zip(&scores).map(|(label, score)| (label, score / total)));
+        }
+        if self.probability {
+            write_maps(result, &models.labels, &LogicalType::VARCHAR, &values)?;
+        }
+        Ok(())
     }
 }
 
