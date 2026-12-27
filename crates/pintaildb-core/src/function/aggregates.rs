@@ -3012,22 +3012,174 @@ pub(crate) fn exact_state_of(left: &LogicalType, right: &LogicalType) -> Option<
         .then(|| exact.clone())
 }
 
+/// Of two types of states of one aggregate, one made with an untyped NULL as an argument and one with a value there, the
+/// latter: it says what the states are finalized as, and the states of NULLs cast to it. `None` for all others.
+pub(crate) fn state_beside_null(left: &LogicalType, right: &LogicalType) -> Option<LogicalType> {
+    if is_state_of_null(left, right) {
+        Some(right.clone())
+    } else {
+        is_state_of_null(right, left).then(|| left.clone())
+    }
+}
+
+/// Whether `null` is the state of an aggregate with an untyped NULL as an argument (or in it), and `other` one of the same
+/// aggregate that its states can be cast to.
+pub(crate) fn is_state_of_null(null: &LogicalType, other: &LogicalType) -> bool {
+    /// The same type, but for what has no type (it holds NULLs) and the widths of integers.
+    fn fits(null: &LogicalType, other: &LogicalType) -> bool {
+        use LogicalTypeId::{List, SqlNull, Struct};
+        match (null.id(), other.id()) {
+            (SqlNull, _) => true,
+            (List, List) => match (null.child_type(), other.child_type()) {
+                (Some(null), Some(other)) => fits(null, other),
+                _ => false,
+            },
+            (Struct, Struct) => same_fields(null, other, fits),
+            _ => same_with_collation(null, other) || (null.is_integral() && other.is_integral()),
+        }
+    }
+    fn has_untyped(ty: &LogicalType) -> bool {
+        match ty.id() {
+            LogicalTypeId::SqlNull => true,
+            LogicalTypeId::List => ty.child_type().is_some_and(has_untyped),
+            LogicalTypeId::Struct => ty.struct_children().iter().any(|(_, child)| has_untyped(child)),
+            _ => false,
+        }
+    }
+    let (Some((name, _, nulls, _)), Some((of, _, others, _))) =
+        (null.aggregate_state_info(), other.aggregate_state_info())
+    else {
+        return false;
+    };
+    null.is_aggregate_state()
+        && other.is_aggregate_state()
+        && name == of
+        && null.aggregate_state_orders() == other.aggregate_state_orders()
+        && nulls.iter().any(has_untyped)
+        && nulls.len() == others.len()
+        && std::iter::zip(nulls, others).all(|(null, other)| fits(null, other))
+        && fits(&null.state_layout(), &other.state_layout())
+}
+
+/// Whether two STRUCTs have the same fields in the same order, of types that `same` takes for the same.
+fn same_fields(left: &LogicalType, right: &LogicalType, same: fn(&LogicalType, &LogicalType) -> bool) -> bool {
+    let (left, right) = (left.struct_children(), right.struct_children());
+    left.len() == right.len()
+        && std::iter::zip(left, right)
+            .all(|((name, left), (of, right))| name.eq_ignore_ascii_case(of) && same(left, right))
+}
+
+/// Whether the types are equal, also in the collations that equal types can differ in.
+fn same_with_collation(left: &LogicalType, right: &LogicalType) -> bool {
+    let children = |ty: &LogicalType| ty.child_type().cloned();
+    left == right
+        && left.collation() == right.collation()
+        && std::iter::zip(left.struct_children(), right.struct_children())
+            .all(|((_, left), (_, right))| same_with_collation(left, right))
+        && std::iter::zip(children(left), children(right)).all(|(left, right)| same_with_collation(&left, &right))
+}
+
+/// Whether two states are of the same aggregate, called with arguments of the same types and the same ORDER BY
+/// (`TryCombineStateTypes`), so that either can be cast to the other's type. Integers may have different widths.
+pub(crate) fn same_states(left: &LogicalType, right: &LogicalType) -> bool {
+    fn alike(left: &LogicalType, right: &LogicalType) -> bool {
+        let is_struct = |ty: &LogicalType| ty.id() == LogicalTypeId::Struct;
+        same_with_collation(left, right)
+            || (left.is_integral() && right.is_integral())
+            || (is_struct(left) && is_struct(right) && same_fields(left, right, alike_fields))
+    }
+    // a STRUCT beside a number: NULLs cast from one to the other, so that an empty state goes with any, and the cast of
+    // a value is an error
+    fn alike_fields(left: &LogicalType, right: &LogicalType) -> bool {
+        let is_struct = |ty: &LogicalType| ty.id() == LogicalTypeId::Struct;
+        alike(left, right) || (is_struct(left) && right.is_numeric()) || (left.is_numeric() && is_struct(right))
+    }
+    let (Some((name, _, arguments, _)), Some((of, _, others, _))) =
+        (left.aggregate_state_info(), right.aggregate_state_info())
+    else {
+        return false;
+    };
+    name == of
+        && left.aggregate_state_orders() == right.aggregate_state_orders()
+        && arguments.len() == others.len()
+        && std::iter::zip(arguments, others).all(|(left, right)| alike(left, right))
+}
+
+/// Whether a value of type `left` and one of type `right`, or what they hold in the same place, are states that no type
+/// is for: those of different aggregates.
+pub(crate) fn states_conflict(left: &LogicalType, right: &LogicalType) -> bool {
+    any_pair_of_states(left, right, &|left, right| {
+        !same_states(left, right) && state_beside_null(left, right).is_none()
+    })
+}
+
+/// Whether `check` is true for two states that are, or are in the same place of, the values of two types.
+fn any_pair_of_states(
+    left: &LogicalType,
+    right: &LogicalType,
+    check: &dyn Fn(&LogicalType, &LogicalType) -> bool,
+) -> bool {
+    use LogicalTypeId::{Array, List, Map, Struct, Tuple, Union};
+    if left.aggregate_state_info().is_some() || right.aggregate_state_info().is_some() {
+        return left.aggregate_state_info().is_some() && right.aggregate_state_info().is_some() && check(left, right);
+    }
+    match (left.id(), right.id()) {
+        (List | Array, List | Array) | (Map, Map) => match (left.child_type(), right.child_type()) {
+            (Some(left), Some(right)) => any_pair_of_states(left, right, check),
+            _ => false,
+        },
+        (Struct | Tuple, Struct | Tuple) | (Union, Union) => {
+            let (fields, others) = (left.struct_children(), right.struct_children());
+            // the fields go together by name, or by position where one side has none
+            let unnamed = |fields: &[(String, LogicalType)]| fields.iter().all(|(name, _)| name.is_empty());
+            let by_position = unnamed(fields) || unnamed(others);
+            fields.iter().enumerate().any(|(at, (name, field))| {
+                let other = if by_position {
+                    others.get(at)
+                } else {
+                    others.iter().find(|(other, _)| other.eq_ignore_ascii_case(name))
+                };
+                other.is_some_and(|(_, other)| any_pair_of_states(field, other, check))
+            })
+        }
+        _ => false,
+    }
+}
+
 /// Whether [`cast_sum_state`] casts `source` to `target`.
 pub(crate) fn is_sum_state_cast(source: &LogicalType, target: &LogicalType) -> bool {
     let is_sum = |ty: &LogicalType| is_exact_state(ty) && matches!(ty.aggregate_state_info(), Some(("sum", ..)));
     (is_sum(source) && target.is_numeric()) || (is_sum(target) && exact_state_of(source, target).is_some())
 }
 
-/// Fails for a state with the key its values compare by that is to become one without: earlier versions saved those of
-/// `min` and `max` over types with a collation and over VARIANT, and of `arg_min` and `arg_max` by a VARIANT and the
-/// like. A cast would store the text of the STRUCT as the least or greatest value, or a key among values.
+/// Whether the states that values of type `source` are or hold can be cast to those of `target`: to a state of another
+/// aggregate, their numbers would be read as something else.
+pub(crate) fn is_state_cast(source: &LogicalType, target: &LogicalType) -> bool {
+    !any_pair_of_states(source, target, &|from, to| {
+        !same_states(from, to) && !is_state_of_null(from, to)
+    })
+}
+
+/// The error of a cast of a state to that of another aggregate.
+pub(crate) fn other_aggregate() -> Error {
+    Error::new(
+        ErrorKind::MismatchType,
+        "Cannot cast an aggregate state to the state of a different aggregate",
+    )
+}
+
+/// Fails for the state of another aggregate than the target's, and for a state with the key its values compare by that is
+/// to become one without: earlier versions saved those of `min` and `max` over types with a collation and over VARIANT,
+/// and of `arg_min` and `arg_max` by a VARIANT and the like. A cast would store the text of the STRUCT as the least or
+/// greatest value, or a key among values.
 pub(crate) fn check_state_cast(source: &LogicalType, target: &LogicalType) -> Result<()> {
-    if !source.is_aggregate_state() || !target.is_aggregate_state() {
-        return Ok(());
-    }
     let (Some((from, _, from_types, _)), Some((to, _, to_types, _))) =
         (source.aggregate_state_info(), target.aggregate_state_info())
     else {
+        // (states in lists and the like)
+        if (source.is_nested() || target.is_nested()) && !is_state_cast(source, target) {
+            return Err(other_aggregate());
+        }
         return Ok(());
     };
     let without_key = match (from, to) {
@@ -3035,7 +3187,11 @@ pub(crate) fn check_state_cast(source: &LogicalType, target: &LogicalType) -> Re
         _ => from == to && from_types != to_types && collated_signature(to, to_types.to_vec())? == from_types,
     };
     if !without_key {
-        return Ok(());
+        return if is_state_cast(source, target) {
+            Ok(())
+        } else {
+            Err(other_aggregate())
+        };
     }
     Err(Error::new(
         ErrorKind::Conversion,

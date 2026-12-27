@@ -319,7 +319,7 @@ fn union_by_name_columns(
         for child in children {
             if let Some(i) = position(child, name) {
                 ty = Some(match ty {
-                    Some(ty) => force_max_logical_type(&ty, &child.types[i]),
+                    Some(ty) => set_operation_type(&ty, &child.types[i])?,
                     None => child.types[i].clone(),
                 });
             }
@@ -796,6 +796,11 @@ impl Binder<'_> {
                 "Set operations can only apply to expressions with the same number of result columns",
             ));
         }
+        for (from, to) in recursive.types.iter().zip(&types) {
+            if !crate::function::aggregates::is_state_cast(from, to) {
+                return Err(states_error(from, to));
+            }
+        }
         let columns = (0..types.len()).map(Some).collect();
         let recursive = self.cast_plan(recursive, &types, columns);
         let mut key = key;
@@ -1156,11 +1161,13 @@ impl Binder<'_> {
             }
             let types = (0..columns)
                 .map(|i| {
-                    children[1..].iter().fold(children[0].types[i].clone(), |ty, child| {
-                        force_max_logical_type(&ty, &child.types[i])
-                    })
+                    children[1..]
+                        .iter()
+                        .try_fold(children[0].types[i].clone(), |ty, child| {
+                            set_operation_type(&ty, &child.types[i])
+                        })
                 })
-                .collect::<Vec<_>>();
+                .collect::<Result<Vec<_>>>()?;
             let sources = children.iter().map(|_| (0..columns).map(Some).collect()).collect();
             (children[0].names.clone(), types, sources)
         };
@@ -5339,7 +5346,40 @@ fn bind_sample(options: &ast::SampleOptions, plan: LogicalOperator) -> Result<Lo
     ))
 }
 
+/// The type of a column of a set operation whose children give it `left` and `right`.
+fn set_operation_type(left: &LogicalType, right: &LogicalType) -> Result<LogicalType> {
+    if crate::function::aggregates::states_conflict(left, right) {
+        return Err(states_error(left, right));
+    }
+    Ok(force_max_logical_type(left, right))
+}
+
+/// The error of `TryCombineStateTypes` for states that don't go together.
+fn states_error(left: &LogicalType, right: &LogicalType) -> pintaildb_common::Error {
+    use pintaildb_common::{Error, ErrorKind};
+    if let (Some((name, _, arguments, _)), Some((of, _, others, _))) =
+        (left.aggregate_state_info(), right.aggregate_state_info())
+        && name == of
+        && left.aggregate_state_orders() == right.aggregate_state_orders()
+        // (types that differ in their collations are equal)
+        && arguments == others
+    {
+        return Error::new(
+            ErrorKind::MismatchType,
+            "Cannot cast an aggregate state to a state of the same aggregate that was created with different collations",
+        );
+    }
+    crate::function::aggregates::other_aggregate()
+}
+
 fn check_cast(from: &LogicalType, to: &LogicalType) -> Result<()> {
+    if !crate::function::aggregates::is_state_cast(from, to) {
+        // (states that earlier versions saved have an error of their own)
+        return Err(match crate::function::aggregates::check_state_cast(from, to) {
+            Err(error) if error.kind == pintaildb_common::ErrorKind::Conversion => error,
+            _ => states_error(from, to),
+        });
+    }
     if crate::function::cast::has_cast(from, to) {
         Ok(())
     } else {

@@ -4581,6 +4581,9 @@ pub(super) fn checked_cast(expr: BoundExpr, target: &LogicalType) -> Result<Boun
 
 /// `BoundComparisonExpression::TryBindComparison`: the type two values compare in.
 fn try_comparison_type(left: &LogicalType, right: &LogicalType, is_equality: bool) -> Option<LogicalType> {
+    if crate::function::aggregates::states_conflict(left, right) {
+        return None;
+    }
     let mut input_type = if is_equality {
         force_max_logical_type(left, right)
     } else {

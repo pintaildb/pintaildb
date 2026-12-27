@@ -534,6 +534,7 @@ fn window_arguments(
                 bigint(&mut arguments, 1)?;
             }
             if arguments.len() > 2 {
+                crate::function::aggregates::check_state_cast(&arguments[2].return_type, &ty)?;
                 arguments[2] = arguments[2].clone().cast_to(&ty, false);
             }
             (ty, arguments)

@@ -979,7 +979,10 @@ fn bind_search(
     // a VARCHAR next to a type that is not a string deduces no `T`, nor does a nested type next to one that is not
     let varchar = |t: &LogicalType| t.id() == LogicalTypeId::Varchar;
     let nested = |t: &LogicalType| t.is_nested();
-    let incompatible = varchar(&element) || varchar(&needle_type) || nested(&element) != nested(&needle_type);
+    let incompatible = varchar(&element)
+        || varchar(&needle_type)
+        || nested(&element) != nested(&needle_type)
+        || super::aggregates::states_conflict(&element, &needle_type);
     if incompatible
         && needle_type.id() != LogicalTypeId::SqlNull
         && element.id() != LogicalTypeId::SqlNull
@@ -1090,7 +1093,7 @@ pub fn bind_list_function(name: &str, children: Vec<BoundExpr>) -> Result<BoundE
             // `T` of `(LIST(T), LIST(T))`: nested elements with nothing in common deduce no type
             let nested = |t: &LogicalType| t.is_nested();
             let deduced = super::nested::deduce_template(&a, &b);
-            if deduced.is_none() && (nested(&a) || nested(&b)) {
+            if deduced.is_none() && (nested(&a) || nested(&b) || super::aggregates::states_conflict(&a, &b)) {
                 let error = no_match(&lower, &children);
                 return Err(Error::new(
                     ErrorKind::Binder,
@@ -1155,6 +1158,7 @@ pub fn bind_list_function(name: &str, children: Vec<BoundExpr>) -> Result<BoundE
             }
             let mut args = vec![list.clone(), children[1].clone().cast_to(&LogicalType::UBIGINT, false)];
             if let Some(fill) = children.get(2) {
+                super::aggregates::check_state_cast(&fill.return_type, &element)?;
                 args.push(fill.clone().cast_to(&element, false));
             }
             Ok(bound_function("list_resize", args, list.return_type, list_resize))

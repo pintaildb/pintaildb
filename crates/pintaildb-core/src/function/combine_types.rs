@@ -148,6 +148,10 @@ fn combine_rules(force: bool, left: &LogicalType, right: &LogicalType) -> Option
     use LogicalTypeId::*;
     let (l, r) = (left.id(), right.id());
     let either = |id: LogicalTypeId| l == id || r == id;
+    // states of different aggregates have no type in common
+    if left.aggregate_state_info().is_some() && super::aggregates::states_conflict(left, right) {
+        return Some(None);
+    }
     if left.alias().is_some() || right.alias().is_some() {
         // a plain value cannot implicitly become an aggregate state
         if left.is_aggregate_state() != right.is_aggregate_state() {
@@ -156,6 +160,10 @@ fn combine_rules(force: bool, left: &LogicalType, right: &LogicalType) -> Option
         // states of rounded sums, which older versions saved, among exact ones
         if let Some(exact) = super::aggregates::exact_state_of(left, right) {
             return Some(Some(exact));
+        }
+        // the state of an untyped NULL does not say what the other states are of
+        if let Some(typed) = super::aggregates::state_beside_null(left, right) {
+            return Some(Some(typed));
         }
         // we always prefer aliased types
         return Some(Some(if left.alias().is_some() { left } else { right }.clone()));
@@ -332,8 +340,9 @@ pub fn try_max_logical_type_unchecked(left: &LogicalType, right: &LogicalType) -
 }
 
 pub fn try_max_logical_type(left: &LogicalType, right: &LogicalType) -> Option<LogicalType> {
-    // `LogicalType::TryGetMaxLogicalType`: with `old_implicit_casting` any two types combine
-    if super::cast_rules::old_implicit_casting() {
+    // `LogicalType::TryGetMaxLogicalType`: with `old_implicit_casting` any two types combine (but not states of
+    // different aggregates)
+    if super::cast_rules::old_implicit_casting() && !super::aggregates::states_conflict(left, right) {
         return Some(force_max_logical_type(left, right));
     }
     try_max_internal(false, left, right)
