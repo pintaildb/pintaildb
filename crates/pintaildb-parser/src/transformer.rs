@@ -3741,10 +3741,29 @@ fn visit_all_table_ref_exprs_mut(table_ref: &mut TableRef, f: &mut impl FnMut(&m
         TableRefKind::Join(join) => {
             visit_all_table_ref_exprs_mut(&mut join.left, f);
             visit_all_table_ref_exprs_mut(&mut join.right, f);
-            if let Some(condition) = &mut join.condition {
-                visit_expr_mut(condition, f);
+            for expr in [&mut join.condition, &mut join.ranking_expression]
+                .into_iter()
+                .flatten()
+            {
+                visit_expr_mut(expr, f);
             }
         }
+        TableRefKind::MatchRecognize(recognize) => {
+            visit_all_table_ref_exprs_mut(&mut recognize.input, f);
+            let orders = recognize.orders.iter_mut().map(|order| &mut order.expr);
+            (recognize.partitions.iter_mut().chain(orders))
+                .chain(&mut recognize.measures)
+                .chain(&mut recognize.defines)
+                .for_each(|e| visit_expr_mut(e, f));
+        }
+        TableRefKind::Show(show) => {
+            if let Some(query) = &mut show.query {
+                visit_all_query_node_exprs_mut(query, f);
+            }
+        }
+        TableRefKind::BaseTable {
+            at_clause: Some(at), ..
+        } => visit_expr_mut(&mut at.expr, f),
         TableRefKind::Subquery(select) => visit_all_query_node_exprs_mut(&mut select.node, f),
         TableRefKind::TableFunction { function, .. } => visit_expr_mut(function, f),
         TableRefKind::ExpressionList(rows) => rows.iter_mut().flatten().for_each(|e| visit_expr_mut(e, f)),
@@ -3772,10 +3791,29 @@ fn visit_table_ref_exprs_mut(table_ref: &mut TableRef, f: &mut impl FnMut(&mut E
         TableRefKind::Join(join) => {
             visit_table_ref_exprs_mut(&mut join.left, f);
             visit_table_ref_exprs_mut(&mut join.right, f);
-            if let Some(condition) = &mut join.condition {
-                visit_expr_mut(condition, f);
+            for expr in [&mut join.condition, &mut join.ranking_expression]
+                .into_iter()
+                .flatten()
+            {
+                visit_expr_mut(expr, f);
             }
         }
+        TableRefKind::MatchRecognize(recognize) => {
+            visit_table_ref_exprs_mut(&mut recognize.input, f);
+            let orders = recognize.orders.iter_mut().map(|order| &mut order.expr);
+            (recognize.partitions.iter_mut().chain(orders))
+                .chain(&mut recognize.measures)
+                .chain(&mut recognize.defines)
+                .for_each(|e| visit_expr_mut(e, f));
+        }
+        TableRefKind::Show(show) => {
+            if let Some(query) = &mut show.query {
+                visit_query_node_exprs_mut(query, f);
+            }
+        }
+        TableRefKind::BaseTable {
+            at_clause: Some(at), ..
+        } => visit_expr_mut(&mut at.expr, f),
         TableRefKind::Subquery(select) => visit_query_node_exprs_mut(&mut select.node, f),
         TableRefKind::TableFunction { function, .. } => visit_expr_mut(function, f),
         TableRefKind::ExpressionList(rows) => rows.iter_mut().flatten().for_each(|e| visit_expr_mut(e, f)),

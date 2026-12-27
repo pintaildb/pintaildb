@@ -97,7 +97,10 @@ pub fn has_window(expr: &Expr) -> bool {
 fn handle_columns(expr: &Expr, handled: &mut HashSet<String>) -> Result<()> {
     let mut qualified = false;
     visit_expr_mut(&mut expr.clone(), &mut |e| {
-        if let ExprKind::ColumnRef(names) = &e.kind {
+        // (a parameter of a macro being created is no column)
+        if let ExprKind::ColumnRef(names) = &e.kind
+            && names[0] != super::macros::CREATE_PARAMETER_MARK
+        {
             qualified |= names.len() > 1;
             handled.insert(names.last().expect("a name").to_lowercase());
         }
