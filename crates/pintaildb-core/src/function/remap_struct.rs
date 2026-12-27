@@ -37,6 +37,8 @@ fn is_unnamed(ty: &LogicalType) -> bool {
 struct ColumnInfo {
     index: Option<usize>,
     default_index: Option<usize>,
+    /// whether it is made of `children` and not taken as it is: a struct without fields is made of none
+    nested: bool,
     children: Vec<ColumnInfo>,
 }
 
@@ -196,6 +198,13 @@ fn handle_default(
             )));
         }
         if entry_mut(result, target).is_none() {
+            if !is_struct(target_type) {
+                // the defaults of a LIST or MAP fill the entries of the source, and there are none
+                return Err(binder_error(format!(
+                    "Default value for {target} is a struct, but the target type '{target_type}' is not mapped to a \
+                     source - map it to a source or provide a default of the target type"
+                )));
+            }
             result.push((
                 target.to_string(),
                 Entry {
@@ -253,11 +262,13 @@ fn construct_map(ty: &LogicalType, entries: &[(String, Entry)]) -> Result<Vec<Co
         let mut info = ColumnInfo {
             index: entry.index,
             default_index: entry.default_index,
+            nested: false,
             children: Vec::new(),
         };
         if remappable(&child)
             && let Some(children) = &entry.children
         {
+            info.nested = true;
             info.children = construct_map(&child, children)?;
         }
         result.push(info);
@@ -453,7 +464,7 @@ fn remap_child(
 ) -> Result<Value> {
     let default = column.default_index.and_then(|at| defaults_fields.get(at));
     if let Some(index) = column.index
-        && !column.children.is_empty()
+        && column.nested
     {
         return remap(&inputs[index], default.unwrap_or(defaults), ty, &column.children);
     }
