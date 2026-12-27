@@ -18,15 +18,15 @@
 
 ### Fixes
 
+- Joins, `IN` and `EXISTS` over UNION values no longer match two values whose member is NULL ([#235](https://github.com/pintaildb/pintaildb/pull/235)).
+- INSERT, UPDATE, DELETE and COPY inside `WITH` beside a `MERGE` are no longer dropped without an error: their changes were lost. They also
+  work beside `CREATE TABLE ... AS` now ([#233](https://github.com/pintaildb/pintaildb/pull/233)).
 - Deeply nested CTEs, subqueries and parenthesized joins no longer take exponential time to parse ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
 - INSERT, UPDATE and DELETE in a WITH clause can read the CTEs before them ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
 - `to_json` and JSON files write a DECIMAL such as `0.5::DECIMAL(18,18)` with its leading zero ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
 - `read_csv` accepts a JSON array for `names` ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
 - `json_execute_serialized_sql` refuses ORDER BY, PIVOT and UNPIVOT clauses with missing parts instead of failing with an internal error ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
 - `max_execution_time` and interrupts end a MATCH_RECOGNIZE that searches for long ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
-- Joins, `IN` and `EXISTS` over UNION values no longer match two values whose member is NULL ([#235](https://github.com/pintaildb/pintaildb/pull/235)).
-- INSERT, UPDATE, DELETE and COPY inside `WITH` beside a `MERGE` are no longer dropped without an error: their changes were lost. They also
-  work beside `CREATE TABLE ... AS` now ([#233](https://github.com/pintaildb/pintaildb/pull/233)).
 - A filter or join over `ORDER BY ... LIMIT` or `DISTINCT ON` in a subquery no longer fails with "value is out of range for the destination type" ([#234](https://github.com/pintaildb/pintaildb/pull/234)).
 - In the notebook, Explain analyze, export, and a chart or filter of the whole result no longer run a statement again
   when it writes after `WITH`, such as `WITH c AS (...) INSERT ...`: each repeated the write ([#225](https://github.com/pintaildb/pintaildb/pull/225)).
