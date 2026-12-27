@@ -505,6 +505,7 @@ fn open_builder_on(input: &PrefetchFile, path: &str) -> Result<ParquetRecordBatc
         mark_footer_checked(path);
     }
     let builder = without_small_dictionary_offsets(input, path, builder?)?;
+    let builder = with_rows_of_groups(input, path, builder)?;
     check_schema_depth(builder.parquet_schema().root_schema(), path)?;
     check_variant_groups(builder.parquet_schema().root_schema(), path)?;
     Ok(builder)
@@ -554,6 +555,39 @@ fn without_small_dictionary_offsets(
         .map_err(|e| read_error(path, "Invalid Parquet file", e))?;
     let options = ArrowReaderOptions::new().with_schema(Arc::clone(builder.schema()));
     let metadata = ArrowReaderMetadata::try_new(Arc::new(fixed.set_row_groups(groups).build()), options)
+        .map_err(|e| read_error(path, "Invalid Parquet file", e))?;
+    Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
+        input.clone(),
+        metadata,
+    ))
+}
+
+/// The crate makes batches of no more rows than the footer says the file has. Where that is less than its row groups have
+/// ([`footer_rows`]), it is told theirs.
+fn with_rows_of_groups(
+    input: &PrefetchFile,
+    path: &str,
+    builder: ParquetRecordBatchReaderBuilder<PrefetchFile>,
+) -> Result<ParquetRecordBatchReaderBuilder<PrefetchFile>> {
+    use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+    use parquet::file::metadata::FileMetaData;
+    let metadata = builder.metadata();
+    let file = metadata.file_metadata();
+    let rows = footer_rows(metadata) as i64;
+    if file.num_rows() >= rows {
+        return Ok(builder);
+    }
+    let file = FileMetaData::new(
+        file.version(),
+        rows,
+        file.created_by().map(str::to_string),
+        file.key_value_metadata().cloned(),
+        file.schema_descr_ptr(),
+        file.column_orders().cloned(),
+    );
+    let fixed = ParquetMetaData::new(file, metadata.row_groups().to_vec());
+    let options = ArrowReaderOptions::new().with_schema(Arc::clone(builder.schema()));
+    let metadata = ArrowReaderMetadata::try_new(Arc::new(fixed), options)
         .map_err(|e| read_error(path, "Invalid Parquet file", e))?;
     Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
         input.clone(),
@@ -6574,7 +6608,7 @@ pub fn scan_max_cardinality(scan: &ParquetScanData) -> Option<u64> {
 
 /// The rows of a file as its footer says. Some writers say that the file has none, but give the rows of its row groups.
 fn footer_rows(metadata: &ParquetMetaData) -> u64 {
-    let of_groups: i64 = metadata.row_groups().iter().map(|group| group.num_rows().max(0)).sum();
+    let of_groups = (metadata.row_groups().iter()).fold(0i64, |sum, group| sum.saturating_add(group.num_rows().max(0)));
     metadata.file_metadata().num_rows().max(of_groups) as u64
 }
 

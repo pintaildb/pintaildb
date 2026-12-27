@@ -138,4 +138,10 @@ fn a_file_has_the_rows_of_its_row_groups() {
     let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rows_only_in_row_groups.parquet");
     let sql = format!("SELECT id FROM '{}' ORDER BY id", file.display());
     assert_eq!(rows(&mut connection(), &sql), "1 2 3 4 5 6");
+    // a column of structs is read another way
+    let sql = format!(
+        "SELECT id, len(phoneNumbers.phone) FROM '{}' WHERE phoneNumbers IS NOT NULL ORDER BY id",
+        file.display()
+    );
+    assert_eq!(rows(&mut connection(), &sql), "3|0 4|1 5|1 6|3");
 }
