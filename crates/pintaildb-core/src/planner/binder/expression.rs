@@ -94,7 +94,7 @@ fn number_to_value(text: &str) -> Result<Value> {
                 format!("Could not convert string \"{text}\" to a decimal value"),
             ));
         }
-        let scale = width - position + integer_underscores;
+        let scale = width + integer_underscores - position;
         if bytes[0] == b'-' {
             width -= 1;
         }
