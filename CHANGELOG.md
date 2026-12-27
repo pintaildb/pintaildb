@@ -11,7 +11,7 @@
 ### Performance
 
 - Casts from a list to an array, such as `[a, b]::BIGINT[2]`, and between arrays of different element types work on whole
-  columns and are many times as fast ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+  columns and are mostly 10 to 40 times as fast on one thread ([#222](https://github.com/pintaildb/pintaildb/pull/222)).
 - Slices such as `x[1:3]`, `list_slice` and `array_slice` no longer copy every element of the list: over lists of ten numbers
   they are about 10 times as fast, over longer lists more. Slices of texts are 8 to 10 times as fast
   ([#217](https://github.com/pintaildb/pintaildb/pull/217)).
