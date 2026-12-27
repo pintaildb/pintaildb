@@ -9,7 +9,7 @@
 ### New features
 
 - **Models from XGBoost:** `import_model(content)` turns a file that XGBoost saved (JSON or UBJSON) into a model, and `predict`,
-  `predict_class` and `predict_proba` use it, with no Python needed ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
+  `predict_class` and `predict_proba` use it, with no Python needed ([#](https://github.com/pintaildb/pintaildb/pull/)).
 - **Linear discriminant analysis:** `lda(label, [a, b])` learns to tell classes apart whose inputs move together; `lda_predict` and
   `lda_proba` use the model, and `lda_transform` places a row along the directions that separate the classes ([#227](https://github.com/pintaildb/pintaildb/pull/227)).
 - **Logistic regression with several classes:** with texts as labels, `logistic_regression(kind, [a, b])` learns how likely each of them
