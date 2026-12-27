@@ -647,16 +647,17 @@ fn scatter_nested(source: &Vector, rows: &[u32], result: &mut Vector) -> Result<
     // the rows of `base` that are not NULL, and where in `result` they go
     let validity = base.validity();
     let (mut from, mut to) = (Vec::with_capacity(rows.len()), Vec::with_capacity(rows.len()));
+    let mut nulls = Vec::new();
     for (i, &row) in rows.iter().enumerate() {
         let at = sel.get(i);
         if validity.is_valid(at) {
             from.push(at as u32);
             to.push(row);
         } else {
-            // the fields of a NULL are NULL too
-            result.set_null(row as usize, true);
+            nulls.push(row);
         }
     }
+    set_nulls(result, &nulls);
     if to.is_empty() {
         return Ok(());
     }
@@ -671,18 +672,42 @@ fn scatter_nested(source: &Vector, rows: &[u32], result: &mut Vector) -> Result<
         }
         PhysicalType::Array => {
             let size = base.logical_type().array_size().expect("ARRAY has a size");
-            let elements = |rows: &[u32]| -> Vec<u32> {
-                let rows = rows.iter();
-                rows.flat_map(|&row| row * size..(row + 1) * size).collect()
-            };
-            let to = elements(&to);
+            let to = array_elements(&to, size);
             let mut child = base.array_child().clone();
-            child.slice(&SelectionVector::from_vec(elements(&from)), to.len());
+            child.slice(&SelectionVector::from_vec(array_elements(&from, size)), to.len());
             scatter(&child, &to, result.array_child_mut())?;
         }
         _ => scatter_lists(base, &from, &to, result),
     }
     Ok(())
+}
+
+/// The places of the elements of the ARRAYs `rows`, `size` for each.
+fn array_elements(rows: &[u32], size: u32) -> Vec<u32> {
+    let rows = rows.iter();
+    rows.flat_map(|&row| row * size..(row + 1) * size).collect()
+}
+
+/// Makes `rows` of a flat vector NULL, and with them their fields and the elements of an ARRAY ([`Vector::set_null`]).
+fn set_nulls(result: &mut Vector, rows: &[u32]) {
+    if rows.is_empty() {
+        return;
+    }
+    let valid = result.validity_mut().entries_mut();
+    for &row in rows {
+        valid[row as usize / 64] &= !(1 << (row % 64));
+    }
+    match result.physical_type() {
+        PhysicalType::Struct => {
+            let fields = result.struct_children_mut().iter_mut();
+            fields.for_each(|field| set_nulls(field, rows));
+        }
+        PhysicalType::Array => {
+            let size = result.logical_type().array_size().expect("ARRAY has a size");
+            set_nulls(result.array_child_mut(), &array_elements(rows, size));
+        }
+        _ => {}
+    }
 }
 
 /// Writes the lists `from[i]` of `base`, none of them NULL, to `result[to[i]]`, their elements after those `result` has.
