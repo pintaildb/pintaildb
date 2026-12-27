@@ -498,10 +498,38 @@ impl FilterPushdown {
     /// keeps the right side from running for rows the filter throws away.
     fn pushdown_lateral_join(self, mut op: LogicalOperator) -> LogicalOperator {
         let left_tables = plan_tables(&op.children[0]);
-        let (left, rest): (Vec<_>, Vec<_>) = self
+        let (mut left, rest): (Vec<_>, Vec<_>) = self
             .filters
             .into_iter()
             .partition(|f| !f.tables.is_empty() && f.tables.is_subset(&left_tables));
+        // so can such a condition of an INNER join, which saves the right side from what it can not compute
+        if let LogicalOperatorKind::LateralJoin {
+            join_type: JoinType::Inner,
+            predicate,
+            ..
+        } = &mut op.kind
+            && predicate.as_ref().is_some_and(|predicate| !predicate.is_volatile())
+            && let Some(condition) = predicate.take()
+        {
+            let mut conditions = Vec::new();
+            split_conjuncts(condition, &mut conditions);
+            let (of_left, mut of_both): (Vec<_>, Vec<_>) = conditions
+                .into_iter()
+                .map(Filter::new)
+                .partition(|f| !f.tables.is_empty() && f.tables.is_subset(&left_tables) && !can_throw(&f.filter));
+            left.extend(of_left);
+            *predicate = match of_both.len() {
+                0 => None,
+                1 => of_both.pop().map(|f| f.filter),
+                _ => Some(BoundExpr::new(
+                    BoundExprKind::Conjunction {
+                        and: true,
+                        children: of_both.into_iter().map(|f| f.filter).collect(),
+                    },
+                    LogicalType::BOOLEAN,
+                )),
+            };
+        }
         let left_child = op.children.pop().expect("a lateral join has a left side");
         op.children.push(FilterPushdown { filters: left }.rewrite(left_child));
         if let LogicalOperatorKind::LateralJoin { right, .. } = &mut op.kind {

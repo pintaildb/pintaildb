@@ -418,6 +418,21 @@ fn reading_expressions(op: &mut LogicalOperator) -> Vec<&mut BoundExpr> {
     result
 }
 
+/// Whether an operator between `op` and its scans does not pass on every row of them.
+fn leaves_out_rows(op: &LogicalOperator) -> bool {
+    let own = !matches!(
+        op.kind,
+        K::Get { .. }
+            | K::ParquetScan { .. }
+            | K::Projection { .. }
+            | K::Order { .. }
+            | K::Window { .. }
+            | K::SecureView { .. }
+            | K::ColumnSelect { .. }
+    );
+    own || op.children.iter().any(leaves_out_rows)
+}
+
 fn gather_plan(
     op: &mut LogicalOperator,
     candidates: &HashMap<ColumnBinding, LogicalType>,
@@ -429,11 +444,13 @@ fn gather_plan(
         K::Projection { table_index, .. } => Some(*table_index),
         _ => None,
     };
+    // a scan that casts does so before the operators above it leave out rows, on which the cast may fail
+    let narrowed = op.children.iter().any(leaves_out_rows);
     for (at, expr) in reading_expressions(op).into_iter().enumerate() {
         if passing.is_some_and(|table_index| aliases.contains_key(&ColumnBinding::new(table_index, at))) {
             continue;
         }
-        gather(expr, candidates, uses, false);
+        gather(expr, candidates, uses, false, narrowed);
     }
     for child in &mut op.children {
         gather_plan(child, candidates, aliases, uses);
@@ -471,18 +488,20 @@ fn extract_path(expr: &BoundExpr) -> Option<(ColumnBinding, Vec<Step>)> {
 }
 
 /// `BaseColumnPruner::VisitExpression`: the paths that `expr` reads columns through, and the columns it
-/// reads as a whole.
+/// reads as a whole. `narrowed` says not every row
+/// gets to it, and leaves a cast that can fail where it is.
 fn gather(
     expr: &BoundExpr,
     candidates: &HashMap<ColumnBinding, LogicalType>,
     uses: &mut HashMap<ColumnBinding, Uses>,
     inside_try: bool,
+    narrowed: bool,
 ) {
     if let BoundExprKind::Operator { op, children } = &expr.kind
         && matches!(op, BoundOperator::Try | BoundOperator::HasError)
     {
         for child in children {
-            gather(child, candidates, uses, true);
+            gather(child, candidates, uses, true, narrowed);
         }
         return;
     }
@@ -492,6 +511,9 @@ fn gather(
         child, try_cast: false, ..
     } = &expr.kind
         && !inside_try
+        && !(narrowed
+            && child.return_type.id() != LogicalTypeId::Variant
+            && super::rewriter::cast_can_throw_of(&child.return_type, &expr.return_type, false))
         && let Some((binding, steps)) = extract_path(child)
         && let Some(column_type) = candidates.get(&binding)
     {
@@ -517,7 +539,7 @@ fn gather(
         uses.entry(*binding).or_default().whole = true;
     }
     for child in expr.children() {
-        gather(child, candidates, uses, inside_try);
+        gather(child, candidates, uses, inside_try, narrowed);
     }
 }
 

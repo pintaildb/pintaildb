@@ -1555,6 +1555,41 @@ pub fn simplify_filters(plan: &mut LogicalOperator, side_effects: bool) -> bool 
     propagator.filter_bindings_changed
 }
 
+/// Whether what is known of the values that `plan` gives proves that `exprs`, of its columns, cannot fail for its rows.
+pub(super) fn cannot_fail_over(plan: &LogicalOperator, exprs: &[&BoundExpr]) -> bool {
+    if !has_unique_tables(plan, &mut HashSet::new()) {
+        return false;
+    }
+    let mut plan = plan.clone();
+    let mut propagator = StatisticsPropagator {
+        filter_simplification: true,
+        side_effects: true,
+        ..Default::default()
+    };
+    propagator.visit(&mut plan);
+    exprs.iter().all(|expr| {
+        let mut expr = (*expr).clone();
+        propagator.expression(&mut expr, false);
+        // `x / 2.0` cannot fail either: only a division by zero does
+        expr.walk_mut(&mut |e| {
+            while let BoundExprKind::Function { function, children, .. } = &e.kind
+                && function.name == "/"
+                && matches!(e.return_type.id(), LogicalTypeId::Float | LogicalTypeId::Double)
+                && let [_, divisor] = children.as_slice()
+                && let BoundExprKind::Constant(value) = &divisor.kind
+                && match value.data() {
+                    pintaildb_common::value::ValueData::Double(value) => *value != 0.0,
+                    pintaildb_common::value::ValueData::Float(value) => *value != 0.0,
+                    _ => false,
+                }
+            {
+                *e = children[0].clone();
+            }
+        });
+        !super::rewriter::can_throw(&expr)
+    })
+}
+
 /// The statistics of the columns of a plan after `propagate_statistics` (`statistics_map`).
 pub struct StatisticsMap(StatisticsPropagator);
 
