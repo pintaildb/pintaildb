@@ -10,6 +10,8 @@
 
 ### Performance
 
+- `CASE`, `if` and `coalesce` that give structs, lists, arrays or maps no longer copy them one value at a time, and are many times
+  as fast ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
 - Casts from one struct type to another, such as `STRUCT(a INTEGER)` to `STRUCT(a BIGINT)`, also inside lists and arrays, work
   on whole columns and are mostly 30 to 60 times as fast on one thread ([#223](https://github.com/pintaildb/pintaildb/pull/223)).
 - Casts from a list to an array, such as `[a, b]::BIGINT[2]`, and between arrays of different element types work on whole
