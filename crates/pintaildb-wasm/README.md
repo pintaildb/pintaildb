@@ -60,8 +60,11 @@ way for large results. `db.close()` ends the database, and `db.terminate()` stop
 
 - One thread, and `memory_limit` is 2 GB; there are no temporary files.
 - No remote files and none of the other built-in extensions. Fetch a file in the page and register it.
-- How deep a query can nest depends on the stack the browser gives a worker; one that nests deeper gives an error.
+- How deep a query can nest depends on the stack the browser gives a worker: about 30 function calls or brackets in one
+  another, 150 `WITH` queries that each read the one before, or 300 joins in Chromium. Deeper ones give an error.
   `max_expression_depth` is 250.
+- Values that nest several hundred levels, such as `json_structure` of JSON 2,000 levels deep, can still end the module;
+  the database then has to be opened again.
 - Files are in memory: they are gone when the page is closed.
 
 ## Build and test

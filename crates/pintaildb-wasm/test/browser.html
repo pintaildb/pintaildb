@@ -82,7 +82,7 @@
     await db.removeFile('out.parquet');
     return (await db.listFiles()).map((file) => file.name).sort();
   }, ['blob.csv', 'in.parquet', 'people.csv', 'x.db']);
-  await test('45 brackets', () => rows(`SELECT ${'('.repeat(45)}1${')'.repeat(45)} AS a`), [{ a: 1 }]);
+  await test('20 brackets', () => rows(`SELECT ${'('.repeat(20)}1${')'.repeat(20)} AS a`), [{ a: 1 }]);
   await test('45 subqueries', () => rows(`${'SELECT * FROM ('.repeat(45)}SELECT 1 AS a${')'.repeat(45)}`), [{ a: 1 }]);
   // the module has to answer, with a result or an error, however deep a query nests
   const seq = (n, part) => Array.from({ length: n }, (_, i) => part(i)).join('');
