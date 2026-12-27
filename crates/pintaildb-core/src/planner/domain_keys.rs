@@ -6,10 +6,12 @@ use super::logical::{LogicalOperator, LogicalOperatorKind as K};
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 
 /// Whether equal values of a type are the same value. Of floats and intervals, they can differ (`0e0` and `-0e0` by
-/// `signbit`, `1 day` and `24 hours` by `datepart`).
+/// `signbit`, `1 day` and `24 hours` by `datepart`), of VARIANTs (`1` and `1.0` by `variant_typeof`), and of texts with a
+/// collation.
 pub(crate) fn equal_values_are_identical(ty: &LogicalType) -> bool {
     match ty.id() {
-        LogicalTypeId::Float | LogicalTypeId::Double | LogicalTypeId::Interval => false,
+        LogicalTypeId::Float | LogicalTypeId::Double | LogicalTypeId::Interval | LogicalTypeId::Variant => false,
+        LogicalTypeId::Varchar => ty.collation().is_none(),
         _ => {
             ty.struct_children()
                 .iter()

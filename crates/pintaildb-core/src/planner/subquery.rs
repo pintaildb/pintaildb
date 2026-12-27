@@ -14,6 +14,7 @@
 //! out, and operators that `push` has no rule for.
 
 use super::column_binding_resolver::resolve_column_bindings;
+use super::domain_keys::equal_values_are_identical;
 use super::expression::{BoundExpr, BoundExprKind, BoundOperator, BoundSubquery, BoundWindow, ColumnBinding};
 use super::expression::{SubqueryKind, WindowFunction};
 use super::logical::{JoinCondition, LogicalOperator, LogicalOperatorKind as K};
@@ -23,7 +24,8 @@ use crate::function::binder::bind_aggregate_function;
 use crate::optimizer::conjunction_of;
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
-use pintaildb_common::types::LogicalType;
+use pintaildb_common::sort_key::OrderModifiers;
+use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::Value;
 use pintaildb_parser::ast::{ComparisonOp, JoinType, WindowBoundary, WindowExclude};
 use std::sync::Arc;
@@ -52,6 +54,56 @@ fn contains_unnest(op: &LogicalOperator) -> bool {
     matches!(op.kind, K::Unnest { .. }) || op.children.iter().any(contains_unnest)
 }
 
+/// `PerformDelimOnType`: whether equal values of a type can differ so much that each row needs a result of its own.
+/// Floats keep one result for `0.0` and `-0.0`.
+fn needs_own_result(ty: &LogicalType) -> bool {
+    match ty.id() {
+        LogicalTypeId::Variant => true,
+        LogicalTypeId::List | LogicalTypeId::Map => !equal_values_are_identical(ty),
+        _ => ty.struct_children().iter().any(|(_, child)| needs_own_result(child)),
+    }
+}
+
+fn row_number_window(partitions: Vec<BoundExpr>, orders: Vec<(BoundExpr, OrderModifiers)>) -> BoundWindow {
+    BoundWindow {
+        function: WindowFunction::RowNumber,
+        aggregate: None,
+        return_type: LogicalType::BIGINT,
+        children: Vec::new(),
+        filter: None,
+        distinct: false,
+        ignore_nulls: false,
+        partitions,
+        orders,
+        arg_orders: Vec::new(),
+        start: WindowBoundary::UnboundedPreceding,
+        end: WindowBoundary::CurrentRowRows,
+        start_expr: None,
+        end_expr: None,
+        exclude: WindowExclude::NoOther,
+    }
+}
+
+/// Where a correlated value [`needs_own_result`], a row number of the left side joins the correlated values, so that no two
+/// rows share one result. Gives the window that computes it.
+fn number_rows(
+    bindings: &mut Vec<ColumnBinding>,
+    correlated: &mut Vec<BoundExpr>,
+    next_table_index: &mut usize,
+) -> Option<K> {
+    if !correlated.iter().any(|value| needs_own_result(&value.return_type)) {
+        return None;
+    }
+    let table_index = take_index(next_table_index);
+    let binding = ColumnBinding::new(table_index, 0);
+    bindings.push(binding);
+    correlated.push(BoundExpr::column_ref(binding, LogicalType::BIGINT, "delim_index"));
+    Some(K::Window {
+        table_index,
+        windows: vec![row_number_window(Vec::new(), Vec::new())],
+    })
+}
+
 /// `PlanLateralJoin` and `FlattenDependentJoins` of a LATERAL join: the right side runs once for
 /// all distinct correlated values of the left side, as a duplicate eliminated join on them, instead
 /// of once per combination. The join's output gets the domain columns of the right side at the end.
@@ -76,9 +128,11 @@ fn flatten_lateral(op: &mut LogicalOperator, next_table_index: &mut usize) {
         return;
     }
     let mut flattened = right.as_ref().clone();
+    let (mut bindings, mut correlated) = (bindings.clone(), correlated.clone());
+    let row_number = number_rows(&mut bindings, &mut correlated, next_table_index);
     let domain: Vec<(ColumnBinding, LogicalType)> = bindings
         .iter()
-        .zip(correlated)
+        .zip(&correlated)
         .map(|(binding, value)| (*binding, value.return_type.clone()))
         .collect();
     let types = domain.iter().map(|(_, ty)| ty.clone()).collect::<Vec<_>>();
@@ -122,7 +176,10 @@ fn flatten_lateral(op: &mut LogicalOperator, next_table_index: &mut usize) {
         mark_index: None,
         error_on_multiple_rows: false,
     };
-    let left = op.children.remove(0);
+    let mut left = op.children.remove(0);
+    if let Some(window) = row_number {
+        left = LogicalOperator::new(window, vec![left]);
+    }
     *op = LogicalOperator::new(kind, vec![left, flattened]);
 }
 
@@ -287,7 +344,7 @@ fn flatten_scalar(
     }
     let ty = expr.return_type.clone();
     let mut output = BoundExpr::column_ref(right_bindings[0], ty.clone(), "");
-    if ty.id() == pintaildb_common::types::LogicalTypeId::SqlNull || !returns_exactly_one_row(raw) {
+    if ty.id() == LogicalTypeId::SqlNull || !returns_exactly_one_row(raw) {
         let functions = BuiltinFunctions::get();
         let first = functions.aggregate("first").ok_or(Unsupported)?;
         let mut aggregates = vec![bind_aggregate_function(first, vec![output], None, false).map_err(|_| Unsupported)?];
@@ -644,10 +701,7 @@ fn split_row(child: &BoundExpr, right: &BoundExpr) -> Option<Vec<(BoundExpr, Bou
         return None;
     };
     let width = right.return_type.struct_children().len();
-    if function.name != "row"
-        || right.return_type.id() != pintaildb_common::types::LogicalTypeId::Tuple
-        || width < 2
-        || children.len() != width
+    if function.name != "row" || right.return_type.id() != LogicalTypeId::Tuple || width < 2 || children.len() != width
     {
         return None;
     }
@@ -724,9 +778,11 @@ fn flatten_subquery(expr: &BoundExpr, left: &mut LogicalOperator, next_table_ind
     let mut right = raw.clone();
     let output = right.column_bindings()[0];
     let output_type = right.types()[0].clone();
+    let (mut bindings, mut correlated) = (bindings.clone(), correlated.clone());
+    let row_number = number_rows(&mut bindings, &mut correlated, next_table_index);
     let domain: Vec<(ColumnBinding, LogicalType)> = bindings
         .iter()
-        .zip(correlated)
+        .zip(&correlated)
         .map(|(binding, value)| (*binding, value.return_type.clone()))
         .collect();
     let types = domain.iter().map(|(_, ty)| ty.clone()).collect::<Vec<_>>();
@@ -787,7 +843,10 @@ fn flatten_subquery(expr: &BoundExpr, left: &mut LogicalOperator, next_table_ind
         Some(index) => BoundExpr::column_ref(ColumnBinding::new(index, 0), LogicalType::BOOLEAN, ""),
         None => result_value,
     };
-    let outer = std::mem::replace(left, LogicalOperator::new(K::CrossProduct, Vec::new()));
+    let mut outer = std::mem::replace(left, LogicalOperator::new(K::CrossProduct, Vec::new()));
+    if let Some(window) = row_number {
+        outer = LogicalOperator::new(window, vec![outer]);
+    }
     *left = LogicalOperator::new(
         K::DelimJoin {
             join_type,
@@ -829,7 +888,7 @@ fn becomes_null(expr: &BoundExpr, columns: &[ColumnBinding]) -> bool {
     match &expr.kind {
         BoundExprKind::ColumnRef { binding, depth: 0 } => columns.contains(binding),
         // a UNION made of a NULL has a member, which is NULL, but is not NULL itself
-        BoundExprKind::Cast { .. } if expr.return_type.id() == pintaildb_common::types::LogicalTypeId::Union => false,
+        BoundExprKind::Cast { .. } if expr.return_type.id() == LogicalTypeId::Union => false,
         BoundExprKind::Cast { child, .. } => becomes_null(child, columns),
         BoundExprKind::Function {
             function,
@@ -1115,23 +1174,8 @@ impl Flatten<'_> {
         self.rewrite(&mut sort, &state);
         let K::Order { orders } = sort.kind else { unreachable!() };
         let window_index = take_index(self.next_table_index);
-        let window = BoundWindow {
-            function: WindowFunction::RowNumber,
-            aggregate: None,
-            return_type: LogicalType::BIGINT,
-            children: Vec::new(),
-            filter: None,
-            distinct: false,
-            ignore_nulls: false,
-            partitions: self.state_refs(&state),
-            orders: orders.into_iter().map(|o| (o.expr, o.modifiers)).collect(),
-            arg_orders: Vec::new(),
-            start: WindowBoundary::UnboundedPreceding,
-            end: WindowBoundary::CurrentRowRows,
-            start_expr: None,
-            end_expr: None,
-            exclude: WindowExclude::NoOther,
-        };
+        let orders = orders.into_iter().map(|o| (o.expr, o.modifiers)).collect();
+        let window = row_number_window(self.state_refs(&state), orders);
         let row_number = BoundExpr::column_ref(ColumnBinding::new(window_index, 0), LogicalType::BIGINT, "");
         let compare = |op: ComparisonOp, bound: u64| {
             let bound = i64::try_from(bound).unwrap_or(i64::MAX);
