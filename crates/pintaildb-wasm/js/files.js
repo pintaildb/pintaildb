@@ -21,8 +21,8 @@ class Folder {
 // The module asks whether that is near by looking for a file (`stack::is_full` in pintaildb-parser). A call with many
 // arguments needs its room on the stack at once, 8 bytes for each, so whether it works tells how much is left.
 const ASK_STACK = '.pintaildb/stack-is-full';
-// what the module gets to finish with before it asks again, or to give its error: 160 KiB
-const RESERVE = new Array(20_480).fill(0);
+// what the module gets to finish with before it asks again, or to give its error: 96 KiB
+const RESERVE = new Array(12_288).fill(0);
 const nothing = () => {};
 
 function stackIsFull() {
