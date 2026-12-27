@@ -293,6 +293,61 @@ fn push_volatile_conditions(op: &mut LogicalOperator) {
     *predicate = (!conjuncts.is_empty()).then(|| conjunction_of(conjuncts));
 }
 
+/// The operator below `op` that gives the columns of a table.
+fn owner_of(op: &LogicalOperator, table: usize) -> Option<&LogicalOperator> {
+    match &op.kind {
+        LogicalOperatorKind::Get { table_index, .. } | LogicalOperatorKind::Projection { table_index, .. }
+            if *table_index == table =>
+        {
+            Some(op)
+        }
+        _ => op.children.iter().find_map(|child| owner_of(child, table)),
+    }
+}
+
+/// Whether an expression over the output of `op` can fail for a row of the stored table that it reads, among them the rows
+/// that a join or filter in `op` removes. What the statistics of the table prove to be safe may run in the scan.
+fn can_fail_in_scan(op: &LogicalOperator, expr: &BoundExpr) -> bool {
+    if !can_throw(expr) {
+        return false;
+    }
+    let mut expr = expr.clone();
+    loop {
+        let mut tables = BTreeSet::new();
+        expression_tables(&expr, &mut tables);
+        let [table] = tables.into_iter().collect::<Vec<_>>()[..] else {
+            return true;
+        };
+        let Some(owner) = owner_of(op, table) else {
+            return true;
+        };
+        match &owner.kind {
+            LogicalOperatorKind::Projection { expressions, .. } => {
+                let mut found = true;
+                replace_columns(&mut expr, &mut |e| {
+                    if let BoundExprKind::ColumnRef { binding, .. } = e.kind {
+                        match expressions.get(binding.column_index) {
+                            Some(below) => *e = below.clone(),
+                            None => found = false,
+                        }
+                    }
+                });
+                if !found || expr.is_volatile() || contains_subquery(&expr) {
+                    return true;
+                }
+            }
+            _ => {
+                // filters of the scan narrow the statistics, but may run after this expression
+                let mut scan = owner.clone();
+                if let LogicalOperatorKind::Get { filters, .. } = &mut scan.kind {
+                    filters.clear();
+                }
+                return !super::statistics::cannot_fail_over(&scan, &[&expr]);
+            }
+        }
+    }
+}
+
 /// Whether only filters remove rows below a projection: what it computes stays behind them wherever it runs.
 fn only_filters_remove_rows(op: &LogicalOperator) -> bool {
     match &op.kind {
@@ -799,7 +854,7 @@ impl FilterPushdown {
             .iter()
             .any(|c| c.comparison == ComparisonOp::Equal && !(is_column(&c.left) && is_column(&c.right)))
         {
-            let (fallible, rest) = self.filters.into_iter().partition(|f| can_throw(&f.filter));
+            let (fallible, rest) = self.filters.into_iter().partition(|f| can_fail_in_scan(&op, &f.filter));
             self.filters = rest;
             deferred = fallible.into_iter().map(|f: Filter| f.filter).collect();
         }
@@ -1030,7 +1085,8 @@ impl FilterPushdown {
             if !on_top
                 && columns.iter().any(|b| {
                     projected.get(b.column_index).is_some_and(|e| {
-                        (preserve && !matches!(e.kind, BoundExprKind::ColumnRef { .. })) || (!no_join && can_throw(e))
+                        (preserve && !matches!(e.kind, BoundExprKind::ColumnRef { .. }))
+                            || (!no_join && can_fail_in_scan(&op.children[0], e))
                     })
                 })
             {

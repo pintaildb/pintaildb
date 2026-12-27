@@ -66,3 +66,28 @@ fn a_condition_on_the_table_beside_an_unnest_runs_before_it() {
     let sql = "SELECT id, v FROM lists JOIN UNNEST(CAST(s AS INTEGER[])) AS u(v) ON s LIKE '[%' ORDER BY ALL";
     assert_eq!(rows(&mut connection, sql), ["1|1", "1|2", "3|3"]);
 }
+
+#[test]
+fn a_filter_on_a_calculation_that_cannot_fail_runs_in_the_scan() {
+    let db = Database::open_in_memory().unwrap();
+    let mut connection = db.connect().unwrap();
+    for sql in [
+        "CREATE TABLE a AS SELECT i::INTEGER AS k, (i % 1000)::INTEGER AS x FROM range(100000) t(i)",
+        "CREATE TABLE b AS SELECT (i * 1000)::INTEGER AS k FROM range(100) t(i)",
+        "INSERT INTO b VALUES (5), (1005)",
+        "CREATE TABLE large AS SELECT 2147483647 AS x, -1 AS k UNION ALL SELECT 4, 5",
+    ] {
+        connection.query(sql).unwrap();
+    }
+    let over =
+        |from: &str| format!("SELECT y FROM (SELECT a.x + 1 AS y FROM {from} a JOIN b ON a.k = b.k) WHERE y = 6");
+    assert_eq!(rows(&mut connection, &over("a")), ["6", "6"]);
+    let mut plan = |from: &str| rows(&mut connection, &format!("EXPLAIN {}", over(from))).join("\n");
+    let above_the_join = |plan: &str| plan.find("= 6").unwrap() < plan.find("Join").unwrap();
+    assert!(!above_the_join(&plan("a")));
+    assert!(!above_the_join(&plan("(SELECT k, x FROM a)")));
+    // the largest INTEGER has no match in the join, which has to come first
+    assert!(above_the_join(&plan("large")));
+    let large = over("large").replace("y = 6", "y = 5");
+    assert_eq!(rows(&mut connection, &large), ["5"]);
+}
