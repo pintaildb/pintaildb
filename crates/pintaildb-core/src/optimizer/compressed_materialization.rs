@@ -42,6 +42,7 @@ pub fn compress(plan: &mut LogicalOperator, statistics: &mut StatisticsMap, perf
         statistics,
         next: &mut next,
         ranges: HashMap::new(),
+        narrowed_above: Vec::new(),
         perfect_ht_threshold,
     };
     pass.visit(plan);
@@ -168,6 +169,8 @@ struct Pass<'a> {
     next: &'a mut usize,
     /// the range of each compressed column a compressing projection outputs, where it is known
     ranges: HashMap<ColumnBinding, (i128, i128)>,
+    /// the columns that the operators above the one being compressed narrowed
+    narrowed_above: Vec<ColumnBinding>,
     /// `perfect_ht_threshold`
     perfect_ht_threshold: u64,
 }
@@ -251,9 +254,12 @@ impl Pass<'_> {
     /// above read from now on.
     fn visit(&mut self, op: &mut LogicalOperator) -> HashMap<ColumnBinding, ColumnBinding> {
         let mut changed = HashMap::new();
+        let above = self.narrowed_above.len();
+        self.narrow_below(&op.kind);
         for child in &mut op.children {
             changed.extend(self.visit(child));
         }
+        self.narrowed_above.truncate(above);
         if !changed.is_empty() {
             let typed = changed.iter().map(|(k, v)| (*k, (*v, LogicalType::SQLNULL))).collect();
             replace(&mut op.kind, &typed, false);
@@ -275,6 +281,40 @@ impl Pass<'_> {
         }
         changed.extend(new);
         changed
+    }
+
+    /// Notes the columns whose statistics `kind` narrows: what is below it still sees the values it leaves out. C++
+    /// compresses while the statistics go up the plan, so that they are never narrower than that.
+    fn narrow_below(&mut self, kind: &K) {
+        let mut columns = HashSet::new();
+        match kind {
+            K::Filter { expressions } => expressions.iter().for_each(|e| collect(e, &mut columns)),
+            K::Join {
+                conditions, predicate, ..
+            } => {
+                for condition in conditions {
+                    collect(&condition.left, &mut columns);
+                    collect(&condition.right, &mut columns);
+                }
+                // the filter a join puts below it for the range of a key holds from there on
+                columns.retain(|c| self.statistics.is_unfiltered(*c));
+                if let Some(predicate) = predicate {
+                    collect(predicate, &mut columns);
+                }
+            }
+            _ => return,
+        }
+        for column in columns {
+            self.narrowed_above.push(self.statistics.base_of(column));
+        }
+    }
+
+    /// What is known of the values of `binding` at the operator being compressed.
+    fn known(&mut self, binding: ColumnBinding) -> ColumnStatistics {
+        if self.statistics.is_unfiltered(binding) || self.narrowed_above.contains(&self.statistics.base_of(binding)) {
+            return self.statistics.before_narrowing(binding);
+        }
+        self.statistics.get(binding)
     }
 
     /// `CompressOrder`: every column passes through the sort, so every one it does not order by an
@@ -354,7 +394,7 @@ impl Pass<'_> {
                 let Some(binding) = variant_wrapper_column(group) else {
                     continue;
                 };
-                let stats = self.statistics.get(binding);
+                let stats = self.known(binding);
                 let BoundExprKind::Function { children, .. } = &group.kind else {
                     unreachable!("a wrapper")
                 };
@@ -476,7 +516,7 @@ impl Pass<'_> {
             return None;
         }
         let known = self.ranges.get(&binding).copied().or_else(|| {
-            let stats = self.statistics.get(binding);
+            let stats = self.known(binding);
             stats.min.as_ref()?.as_i128().zip(stats.max.as_ref()?.as_i128())
         });
         let (min, max) = match known {
@@ -522,12 +562,8 @@ impl Pass<'_> {
             let mut ranges = Vec::new();
             for (i, (&binding, ty)) in bindings.iter().zip(&types).enumerate() {
                 let input = BoundExpr::column_ref(binding, ty.clone(), "");
-                let stats = child_can[i].then(|| {
-                    overrides
-                        .get(&binding)
-                        .cloned()
-                        .unwrap_or_else(|| self.statistics.get(binding))
-                });
+                let stats =
+                    child_can[i].then(|| overrides.get(&binding).cloned().unwrap_or_else(|| self.known(binding)));
                 let compress = |s: &ColumnStatistics| {
                     integral_compress(input.clone(), s)
                         .or_else(|| string_compress(input.clone(), s))
@@ -683,15 +719,13 @@ impl Pass<'_> {
             )
         {
             let condition = &mut conditions[0];
-            let key = |expr: &BoundExpr, statistics: &mut StatisticsMap| {
+            let key = |expr: &BoundExpr, pass: &mut Self| {
                 let binding = variant_wrapper_column(expr)?;
-                let (shredded, _) = super::variant_statistics::compress_info(&statistics.get(binding))?;
+                let (shredded, _) = super::variant_statistics::compress_info(&pass.known(binding))?;
                 shredded.is_integral().then_some((binding, shredded))
             };
-            if let (Some((l, left)), Some((r, right))) = (
-                key(&condition.left, self.statistics),
-                key(&condition.right, self.statistics),
-            ) && let Some(target) = crate::function::combine_types::try_max_logical_type(&left, &right)
+            if let (Some((l, left)), Some((r, right))) = (key(&condition.left, self), key(&condition.right, self))
+                && let Some(target) = crate::function::combine_types::try_max_logical_type(&left, &right)
                 && target.is_integral()
             {
                 let cast = |expr: &BoundExpr, shredded: &LogicalType| {
@@ -745,7 +779,7 @@ impl Pass<'_> {
                 && !referenced.contains(r)
             {
                 // both by the same statistics, or the comparisons fail
-                let (left, right) = (self.statistics.get(*l), self.statistics.get(*r));
+                let (left, right) = (self.known(*l), self.known(*r));
                 let merged = merge(&left, &right);
                 let compresses = integral_compress(condition.left.clone(), &merged)
                     .or_else(|| string_compress(condition.left.clone(), &merged))

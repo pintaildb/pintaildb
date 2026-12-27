@@ -1564,10 +1564,33 @@ impl StatisticsMap {
         self.0.lookup(binding)
     }
 
+    /// What is known of the values of `binding` below the operators that narrowed it.
+    pub fn before_narrowing(&mut self, binding: ColumnBinding) -> ColumnStatistics {
+        let base = self.0.base_of(binding);
+        let mut stats = match self.0.widest.get(&base) {
+            Some(stats) => stats.clone(),
+            None => return self.0.lookup(binding),
+        };
+        // taken before more columns were found to be NULL, for an outer join say
+        stats.can_be_null |= self.0.is_nullable(binding);
+        stats
+    }
+
+    /// The column whose statistics `binding` has.
+    pub fn base_of(&self, binding: ColumnBinding) -> ColumnBinding {
+        self.0.base_of(binding)
+    }
+
+    /// Whether a join narrowed `binding` without a filter below it that leaves the other values out.
+    pub fn is_unfiltered(&self, binding: ColumnBinding) -> bool {
+        self.0.unfiltered.contains(&self.0.base_of(binding))
+    }
+
     /// `target` has the values of `expr`, of bindings this knows the statistics of.
     pub fn set_expression(&mut self, target: ColumnBinding, expr: &BoundExpr) {
         let stats = self.0.expression(&mut expr.clone(), false);
         self.0.aliases.remove(&target);
+        self.0.widest.remove(&target);
         self.0.stats.insert(target, stats);
     }
 
@@ -1598,6 +1621,7 @@ impl StatisticsMap {
         };
         let propagator = &mut self.0;
         moved(&mut propagator.stats, renumbering);
+        moved(&mut propagator.widest, renumbering);
         moved(&mut propagator.sources, renumbering);
         moved(&mut propagator.aliases, renumbering);
         for target in propagator.aliases.values_mut() {
@@ -1605,7 +1629,11 @@ impl StatisticsMap {
                 *target = *new;
             }
         }
-        for set in [&mut propagator.hidden, &mut propagator.nullable] {
+        for set in [
+            &mut propagator.hidden,
+            &mut propagator.nullable,
+            &mut propagator.unfiltered,
+        ] {
             let mut map = to_map(set);
             moved(&mut map, renumbering);
             set.extend(map.into_keys());
@@ -1630,6 +1658,12 @@ struct StatisticsPropagator {
     perfect_ht_threshold: u64,
     /// what is known by now
     stats: HashMap<ColumnBinding, Stats>,
+    /// what was known of the columns in `stats` before a filter or a join narrowed them: it still holds for the
+    /// operators below that one
+    widest: HashMap<ColumnBinding, Stats>,
+    /// the columns a join narrowed to the range of its other side with no filter made of it, so that the join itself
+    /// still sees all their values
+    unfiltered: HashSet<ColumnBinding>,
     /// the table columns a binding reads, whose statistics nobody asked for yet
     sources: HashMap<ColumnBinding, (Arc<TableCatalogEntry>, usize)>,
     /// bindings that are another binding under a new name
@@ -1704,7 +1738,12 @@ impl StatisticsPropagator {
                 current = next;
             }
         }
-        self.stats.insert(self.base_of(binding), stats);
+        let base = self.base_of(binding);
+        if !self.widest.contains_key(&base) {
+            let before = self.lookup(base);
+            self.widest.insert(base, before);
+        }
+        self.stats.insert(base, stats);
     }
 
     fn mark_nullable(&mut self, op: &LogicalOperator) {
@@ -3591,6 +3630,7 @@ impl StatisticsPropagator {
         let mut right_is_empty = false;
         // the filters the ranges of the keys after the join make for each side (`CreateFilterFromJoinStats`)
         let mut range_filters: [Vec<BoundExpr>; 2] = [Vec::new(), Vec::new()];
+        let mut narrowed: [Vec<ColumnBinding>; 2] = [Vec::new(), Vec::new()];
         // `SimplifyDistinctComparison` with `ComparisonContext::JOIN`: a join rejects the NULL pairs too,
         // so with one side without NULLs `IS NOT DISTINCT FROM` is `=`
         // a MARK join gives on what the comparison is, NULL too
@@ -3635,7 +3675,12 @@ impl StatisticsPropagator {
                 {
                     let binding = if side == 0 { a } else { b };
                     let after = self.lookup(binding);
-                    range_filters[side].extend(join_range_filters(expr, before, &after));
+                    let filters = join_range_filters(expr, before, &after);
+                    // no filter is made of a range that is not of integers, or of one where there was none before
+                    if !filters.is_empty() || !expr.return_type.is_integral() || before.min.is_none() {
+                        narrowed[side].push(self.base_of(binding));
+                    }
+                    range_filters[side].extend(filters);
                 }
             }
         }
@@ -3644,6 +3689,7 @@ impl StatisticsPropagator {
             // on the rows the range would have left out, as here it would not
             // `CreateFilterFromJoinStats` waits for the joins to be ordered
             if filters.is_empty() || no_rows || self.filter_simplification || has_failing_filter(&op.children[side]) {
+                self.unfiltered.extend(&narrowed[side]);
                 continue;
             }
             let child = std::mem::replace(

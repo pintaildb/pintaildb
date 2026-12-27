@@ -8,6 +8,8 @@
 
 ### New features
 
+- **Models from XGBoost:** `import_model(content)` turns a file that XGBoost saved (JSON or UBJSON) into a model, and `predict`,
+  `predict_class` and `predict_proba` use it, with no Python needed ([#232](https://github.com/pintaildb/pintaildb/pull/232)).
 - **Linear discriminant analysis:** `lda(label, [a, b])` learns to tell classes apart whose inputs move together; `lda_predict` and
   `lda_proba` use the model, and `lda_transform` places a row along the directions that separate the classes ([#227](https://github.com/pintaildb/pintaildb/pull/227)).
 - **Logistic regression with several classes:** with texts as labels, `logistic_regression(kind, [a, b])` learns how likely each of them
@@ -18,11 +20,14 @@
 
 - INSERT, UPDATE, DELETE and COPY inside `WITH` beside a `MERGE` are no longer dropped without an error: their changes were lost. They also
   work beside `CREATE TABLE ... AS` now ([#233](https://github.com/pintaildb/pintaildb/pull/233)).
+- A filter or join over `ORDER BY ... LIMIT` or `DISTINCT ON` in a subquery no longer fails with "value is out of range for the destination type" ([#234](https://github.com/pintaildb/pintaildb/pull/234)).
 - In the notebook, Explain analyze, export, and a chart or filter of the whole result no longer run a statement again
   when it writes after `WITH`, such as `WITH c AS (...) INSERT ...`: each repeated the write ([#225](https://github.com/pintaildb/pintaildb/pull/225)).
 
 ### Performance
 
+- `list` without `GROUP BY` runs on all threads and copies its values in blocks: up to 3 times as fast on one
+  thread and mostly 2 to 7 times on 8 ([#231](https://github.com/pintaildb/pintaildb/pull/231)).
 - `CASE`, `if` and `coalesce` that give texts no longer copy them, and are mostly 2 to 4 times as fast on one thread
   ([#226](https://github.com/pintaildb/pintaildb/pull/226)).
 - `CASE`, `if` and `coalesce` that give structs, lists, arrays or maps no longer copy them one value at a time, and are 3 to

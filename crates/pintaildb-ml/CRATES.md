@@ -19,6 +19,7 @@ cargo add pintaildb
 - `ridge_regression(y, x, alpha)`, the same with a penalty on large weights
 - `linear_predict(model, x)`, the value a model gives
 - `naive_bayes(label, x)`, a model that tells classes apart, with `naive_bayes_predict` and `naive_bayes_proba` to use it
+- `import_model(content)`, the model in a file of XGBoost, with `predict`, `predict_class` and `predict_proba` to use it
 - `lda(label, x)`, linear discriminant analysis, with `lda_predict`, `lda_proba` and `lda_transform` to use it
 - `logistic_regression(label, x)`, how likely a label is `TRUE`, or each of several texts, with `logistic_predict` and `logistic_proba` to use it
 - `decision_tree(label, x)` and `random_forest(label, x)`, one tree or many of them, for classes; with `_regression` for numbers, and with
