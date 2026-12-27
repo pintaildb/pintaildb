@@ -3,7 +3,8 @@ name: Release
 # Builds the shell `pintaildb` (with the notebook's web app in it) and the C library for Linux, macOS and Windows, and
 # the image of pintaildb-server (with the notebook) for linux/amd64 and linux/arm64. A tag like v0.1.0 attaches the
 # archives to a GitHub release of that tag, with the release notes of its section of CHANGELOG.md, and pushes the image
-# to Docker Hub as <image>:0.1.0 and <image>:latest, with its description there (dockerhub-page.yml). Run by hand
+# to Docker Hub as <image>:0.1.0 and <image>:latest, with its description there (dockerhub-page.yml). A fix for an older
+# release line (v0.2.6 after v0.3.0) becomes `latest` nowhere and leaves the description as it is. Run by hand
 # (workflow_dispatch), it only builds them, keeps the archives as artifacts of the run and smoke tests the images.
 #
 # Docker Hub needs the repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (an access token with the scope "Read,
@@ -137,8 +138,15 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
+    outputs:
+      latest: ${{ steps.latest.outputs.latest }}
     steps:
       - uses: actions/checkout@v4
+      - name: Is this the newest version?
+        id: latest
+        run: |
+          latest=$(git ls-remote --tags origin 'v*' | tools/is_latest_release.sh "$GITHUB_REF_NAME")
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -189,7 +197,8 @@ jobs:
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.xz dist/*.zip --title "PintailDB $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+          LATEST: ${{ steps.latest.outputs.latest }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.xz dist/*.zip --title "PintailDB $GITHUB_REF_NAME" --notes-file notes.md --verify-tag --latest="$LATEST"
 
   # The server's image, one platform per runner: emulating arm64 on an amd64 runner would take hours to compile. Each
   # image is smoke tested, then pushed by digest only; `docker-publish` names them together once the release is made.
@@ -272,19 +281,21 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Tag the image for both platforms
         working-directory: digests
+        env:
+          LATEST: ${{ needs.release.outputs.latest }}
         run: |
           version="${GITHUB_REF_NAME#v}"
           tags=(-t "docker.io/$IMAGE:$version")
-          # a pre-release (v0.2.0-rc1) doesn't become latest
-          case "$version" in *-*) ;; *) tags+=(-t "docker.io/$IMAGE:latest") ;; esac
+          # a pre-release (v0.2.0-rc1) and a fix for an older release line don't become latest
+          if [ "$LATEST" = true ]; then tags+=(-t "docker.io/$IMAGE:latest"); fi
           docker buildx imagetools create "${tags[@]}" $(printf "docker.io/$IMAGE@sha256:%s " *)
           docker buildx imagetools inspect "docker.io/$IMAGE:$version"
 
   # The image's description on Docker Hub, which tells users how to run it. A job of its own, so that it can be run again
-  # without the rest; a pre-release leaves the page as it is, like `latest`.
+  # without the rest; a pre-release and a fix for an older release line leave the page as it is, like `latest`.
   docker-page:
-    if: ${{ !contains(github.ref_name, '-') }}
-    needs: docker-publish
+    if: needs.release.outputs.latest == 'true'
+    needs: [docker-publish, release]
     permissions:
       contents: read
     uses: ./.github/workflows/dockerhub-page.yml
