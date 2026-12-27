@@ -12,7 +12,7 @@ use super::bit_functions::{bit_length, strict_rows};
 use super::cast::{CastMode, cast_vector};
 use super::combine_types::normalize_type;
 use super::dates::{bind_date_function, is_date_function};
-use super::lists::{bind_list_function, is_list_function};
+use super::lists::{bind_list_function, is_list_function, list_slice};
 use super::nested::{bind_nested_function, bound_function, row_wise};
 use super::printf::format_callback;
 use super::{ScalarCallback, ScalarFunction, ScalarFunctionSet};
@@ -84,15 +84,8 @@ fn clamp_index(index: i64, length: i64, is_min: bool) -> i64 {
     index.min(length)
 }
 
-/// The bound of a slice: `None` if it was left out.
-fn slice_bound(value: &Value) -> Option<i64> {
-    value
-        .as_i128()
-        .map(|v| v.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
-}
-
-/// The 0-based `[begin, end)` of a slice of `length`, or `None` if it is empty.
-fn clamp_slice(begin: Option<i64>, end: Option<i64>, length: i64) -> (i64, i64) {
+/// The 0-based `[begin, end)` of a slice of `length`, whose bounds are `None` where they were left out.
+pub(super) fn clamp_slice(begin: Option<i64>, end: Option<i64>, length: i64) -> (i64, i64) {
     let begin = begin.map_or(0, |b| if b > 0 { b - 1 } else { b });
     let (begin, end) = (
         clamp_index(begin, length, true),
@@ -101,54 +94,81 @@ fn clamp_slice(begin: Option<i64>, end: Option<i64>, length: i64) -> (i64, i64) 
     (begin, end.max(begin))
 }
 
-fn array_slice(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    let ty = result.logical_type().clone();
-    row_wise(args, result, |row| {
-        // a bound that was left out is an empty list, and a NULL bound makes the result NULL
-        if row.iter().any(Value::is_null) {
-            return Ok(Value::null(ty.clone()));
+/// A bound of the slices of a vector's rows.
+pub(super) enum SliceBound {
+    /// left out: an empty list stands for it
+    Missing,
+    /// BIGINTs
+    Given(UnifiedFormat),
+}
+
+impl SliceBound {
+    pub(super) fn new(column: &Vector, rows: usize) -> Self {
+        if is_list(column.logical_type()) {
+            Self::Missing
+        } else {
+            Self::Given(column.to_unified(rows))
         }
-        let step = row.get(3).and_then(|s| s.as_i128()).unwrap_or(1) as i64;
-        if step == 0 {
-            return Err(invalid_input("Slice step cannot be zero"));
-        }
-        if ty.id() == LogicalTypeId::List {
-            let items = items_of(&row[0]);
-            // a negative step walks from `begin` down to `end`
-            let (lower, upper) = (slice_bound(&row[1]), slice_bound(&row[2]));
-            let (lower, upper) = if step < 0 { (upper, lower) } else { (lower, upper) };
-            let (begin, end) = clamp_slice(lower, upper, items.len() as i64);
-            let (begin, end) = (begin as usize, end as usize);
-            let mut picked: Vec<Value> = items[begin..end].to_vec();
-            if step < 0 {
-                picked.reverse();
+    }
+
+    /// The bound of `row`, `None` if it was left out; or `None` for a NULL, which makes the slice NULL.
+    pub(super) fn at(&self, row: usize) -> Option<Option<i64>> {
+        match self {
+            Self::Missing => Some(None),
+            Self::Given(bounds) => {
+                let at = bounds.sel.get(row);
+                bounds.validity.is_valid(at).then(|| Some(bounds.data::<i64>()[at]))
             }
-            let picked = picked.into_iter().step_by(step.unsigned_abs() as usize).collect();
-            return Value::new(ty.clone(), ValueData::List(picked));
         }
-        if step != 1 {
-            return Err(Error::new(
-                ErrorKind::Internal,
-                "Slicing with steps is not supported for strings",
-            ));
+    }
+}
+
+/// `ArraySliceFunction`
+fn array_slice(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if result.physical_type() == PhysicalType::List {
+        return list_slice(args, result);
+    }
+    let (rows, constant) = rows_of(args);
+    let texts = args.column(0).to_unified(rows);
+    let (begins, ends) = (
+        SliceBound::new(args.column(1), rows),
+        SliceBound::new(args.column(2), rows),
+    );
+    // `BlobSliceOperations`: bytes, not characters
+    let is_blob = result.logical_type().id() == LogicalTypeId::Blob;
+    result.prepare_flat(rows.max(1));
+    result.write_strs(rows, |row, out| {
+        let (Some(begin), Some(end)) = (begins.at(row), ends.at(row)) else {
+            return false;
+        };
+        if !texts.is_valid(row) {
+            return false;
         }
-        if ty.id() == LogicalTypeId::Blob {
-            // `BlobSliceOperations`: bytes, not characters
-            let ValueData::Bytes(bytes) = row[0].data() else {
-                return Ok(Value::null(ty.clone()));
-            };
-            let (begin, end) = clamp_slice(slice_bound(&row[1]), slice_bound(&row[2]), bytes.len() as i64);
-            return Value::new(
-                ty.clone(),
-                ValueData::Bytes(bytes[begin as usize..end as usize].to_vec()),
-            );
+        let bytes = texts.str_at(row);
+        if is_blob || bytes.is_ascii() {
+            let (begin, end) = clamp_slice(begin, end, bytes.len() as i64);
+            out.extend_from_slice(&bytes[begin as usize..end as usize]);
+        } else {
+            let (begin, end) = clamp_slice(begin, end, characters(bytes) as i64);
+            out.extend_from_slice(character_range(bytes, begin as usize, end as usize));
         }
-        let characters: Vec<char> = text_of(&row[0]).chars().collect();
-        let (begin, end) = clamp_slice(slice_bound(&row[1]), slice_bound(&row[2]), characters.len() as i64);
-        Ok(Value::varchar(
-            characters[begin as usize..end as usize].iter().collect::<String>(),
-        ))
-    })
+        true
+    });
+    if constant {
+        result.set_constant();
+    }
+    Ok(())
+}
+
+/// The characters `begin..end` of `bytes`, which are UTF-8.
+fn character_range(bytes: &[u8], begin: usize, end: usize) -> &[u8] {
+    let mut starts = (0..bytes.len()).filter(|&at| bytes[at] & 0xC0 != 0x80);
+    let from = starts.nth(begin).unwrap_or(bytes.len());
+    let to = match end - begin {
+        0 => from,
+        length => starts.nth(length - 1).unwrap_or(bytes.len()),
+    };
+    &bytes[from..to]
 }
 
 fn bind_array_slice(children: Vec<BoundExpr>) -> Result<BoundExpr> {
@@ -2309,8 +2329,139 @@ mod like_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    fn slice_bound(value: &Value) -> Option<i64> {
+        value
+            .as_i128()
+            .map(|v| v.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+    }
+
+    /// [`array_slice`] a `Value` at a time.
+    pub(in crate::function) fn array_slice_by_value(args: &DataChunk, result: &mut Vector) -> Result<()> {
+        let ty = result.logical_type().clone();
+        row_wise(args, result, |row| {
+            // a bound that was left out is an empty list, and a NULL bound makes the result NULL
+            if row.iter().any(Value::is_null) {
+                return Ok(Value::null(ty.clone()));
+            }
+            let step = row.get(3).and_then(|s| s.as_i128()).unwrap_or(1) as i64;
+            if step == 0 {
+                return Err(invalid_input("Slice step cannot be zero"));
+            }
+            if ty.id() == LogicalTypeId::List {
+                let items = items_of(&row[0]);
+                // a negative step walks from `begin` down to `end`
+                let (lower, upper) = (slice_bound(&row[1]), slice_bound(&row[2]));
+                let (lower, upper) = if step < 0 { (upper, lower) } else { (lower, upper) };
+                let (begin, end) = clamp_slice(lower, upper, items.len() as i64);
+                let (begin, end) = (begin as usize, end as usize);
+                let mut picked: Vec<Value> = items[begin..end].to_vec();
+                if step < 0 {
+                    picked.reverse();
+                }
+                let picked = picked.into_iter().step_by(step.unsigned_abs() as usize).collect();
+                return Value::new(ty.clone(), ValueData::List(picked));
+            }
+            if step != 1 {
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    "Slicing with steps is not supported for strings",
+                ));
+            }
+            if ty.id() == LogicalTypeId::Blob {
+                // `BlobSliceOperations`: bytes, not characters
+                let ValueData::Bytes(bytes) = row[0].data() else {
+                    return Ok(Value::null(ty.clone()));
+                };
+                let (begin, end) = clamp_slice(slice_bound(&row[1]), slice_bound(&row[2]), bytes.len() as i64);
+                return Value::new(
+                    ty.clone(),
+                    ValueData::Bytes(bytes[begin as usize..end as usize].to_vec()),
+                );
+            }
+            let characters: Vec<char> = text_of(&row[0]).chars().collect();
+            let (begin, end) = clamp_slice(slice_bound(&row[1]), slice_bound(&row[2]), characters.len() as i64);
+            Ok(Value::varchar(
+                characters[begin as usize..end as usize].iter().collect::<String>(),
+            ))
+        })
+    }
+
+    /// Slices of texts and blobs are those of a `Value` at a time: characters of one to four bytes, short and long
+    /// texts, bounds before, in and past them, left out and NULL.
+    #[test]
+    fn text_slices_like_each_value() {
+        const ROWS: usize = 200;
+        let texts = [
+            "",
+            "a",
+            "PintailDB",
+            "a text of more than twelve bytes",
+            "héß€𝄞x",
+            "€€€€€€€€€€",
+            "𝄞",
+        ];
+        for ty in [LogicalType::VARCHAR, LogicalType::BLOB] {
+            let mut flat = Vector::new(ty.clone(), ROWS);
+            for row in 0..ROWS {
+                let text = texts[row % texts.len()].as_bytes().to_vec();
+                flat.set_value(row, &Value::new(ty.clone(), ValueData::Bytes(text)).unwrap())
+                    .unwrap();
+                if row % 13 == 4 {
+                    flat.set_null(row, true);
+                }
+            }
+            let mut dictionary = flat.clone();
+            let backwards = SelectionVector::from_vec((0..ROWS as u32).rev().collect());
+            dictionary.slice(&backwards, ROWS);
+            let inputs = [
+                flat.clone(),
+                dictionary,
+                Vector::constant(&flat.get_value(5)),
+                Vector::constant_null(ty.clone()),
+            ];
+            let bounds = slice_bounds(ROWS);
+            for (i, input) in inputs.iter().enumerate() {
+                for (b, begin) in bounds.iter().enumerate() {
+                    for (e, end) in bounds.iter().enumerate() {
+                        let args = DataChunk::from_columns(vec![input.clone(), begin.clone(), end.clone()], ROWS);
+                        let run = |slice: ScalarCallback| {
+                            let mut result = Vector::new(ty.clone(), 1);
+                            slice(&args, &mut result).unwrap();
+                            (0..ROWS).map(|row| result.get_value(row)).collect::<Vec<_>>()
+                        };
+                        assert_eq!(
+                            run(array_slice),
+                            run(array_slice_by_value),
+                            "{ty} {i}, bounds {b} and {e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Vectors of bounds of slices for `rows` rows: left out, constant, NULL, and another in each row.
+    pub(in crate::function) fn slice_bounds(rows: usize) -> Vec<Vector> {
+        let left_out = Value::new(LogicalType::list(LogicalType::INTEGER), ValueData::List(Vec::new())).unwrap();
+        let mut bounds = vec![Vector::constant(&left_out), Vector::constant_null(LogicalType::BIGINT)];
+        let some = [1, 2, 3, 0, -1, -2, -4, 5, 100, -100, i64::MAX, i64::MIN];
+        bounds.extend([0, 1, 2, 4, 5, 10, 11].map(|i| Vector::constant(&Value::bigint(some[i]))));
+        let mut each = Vector::new(LogicalType::BIGINT, rows);
+        for row in 0..rows {
+            each.set_value(row, &Value::bigint(some[row * 5 % 11 % some.len()]))
+                .unwrap();
+            if row % 17 == 3 {
+                each.set_null(row, true);
+            }
+        }
+        let mut backwards = each.clone();
+        backwards.slice(&SelectionVector::from_vec((0..rows as u32).rev().collect()), rows);
+        bounds.extend([each, backwards]);
+        bounds
+    }
 
     /// `contains` of a constant needle, searched in the words of inlined texts, is a search of their bytes: texts
     /// inlined and not, NULLs, needles of 1 to 12 bytes.
