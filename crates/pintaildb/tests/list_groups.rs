@@ -93,6 +93,45 @@ fn lists_are_in_the_order_of_the_input() {
     }
 }
 
+/// Values of nested types, with NULLs at each level.
+const NESTED: &str = "hash(list(CASE WHEN i % 4 > 0 THEN {'a': n, 's': s, 'w': [w, s, NULL]} END)), \
+     hash(list({'inner': {'n': n, 'b': b}, 'm': m})), hash(list(CASE WHEN i % 3 > 0 THEN [n, i, NULL][:i % 4] END)), \
+     hash(list([{'n': n}, NULL, {'n': i}])), hash(list(CASE WHEN i % 6 > 0 THEN [i, n]::BIGINT[2] END)), \
+     hash(list([{'s': s}, NULL]::STRUCT(s VARCHAR)[2])), hash(list(MAP {i: s, -i - 1: w})), \
+     hash(list(union_value(k := i)::UNION(k BIGINT, v VARCHAR))), hash(list({'i': i}::VARIANT)), \
+     hash(list({'i': i, 's': s}) FILTER (i % 3 = 1)), hash(list({'i': i, 's': s} ORDER BY m, i))";
+
+#[test]
+fn lists_of_nested_values() {
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    table(&mut c);
+    for group in ["two", "many", "skewed"] {
+        check(&mut c, &format!("SELECT {group}, {NESTED} FROM t GROUP BY {group}"));
+    }
+    check(&mut c, &format!("SELECT {NESTED} FROM t"));
+    check(
+        &mut c,
+        &format!("SELECT few, {NESTED} FROM t WHERE i % 13 = 2 GROUP BY few"),
+    );
+    // each value beside what it was made of
+    c.query("SET threads = 8").unwrap();
+    for group in ["two", "many", "skewed"] {
+        let sql = format!(
+            "SELECT count(*), count(*) FILTER (x.v.i = x.i AND x.v.s IS NOT DISTINCT FROM x.s AND x.v.l = [x.i, NULL, x.i + 1] \
+             AND (x.o IS NULL) = (x.i % 4 = 0) AND coalesce(x.o.i, x.i) = x.i AND x.p = [x.i, -x.i]::BIGINT[2]) \
+             FROM (SELECT unnest(list_zip(list({{'i': i, 's': s, 'l': [i, NULL, i + 1]}}), list(i), list(s), \
+             list(CASE WHEN i % 4 > 0 THEN {{'i': i}} END), list([i, -i]::BIGINT[2]))) AS z FROM t GROUP BY {group}) q, \
+             LATERAL (SELECT z[1] AS v, z[2] AS i, z[3] AS s, z[4] AS o, z[5] AS p) x"
+        );
+        assert_eq!(rows(&mut c, &sql), ["300000|300000"], "{group}");
+    }
+    // a window has its lists worked out row by row
+    let sql = "SELECT count(*) FROM (SELECT i, list({'i': i, 's': s}) OVER w AS a, list(i) OVER w AS b, list(s) OVER w AS c \
+         FROM t WHERE i < 20000 WINDOW w AS (ORDER BY i ROWS BETWEEN 3 PRECEDING AND 1 FOLLOWING)) \
+         WHERE list_transform(a, lambda x: x.i) = b AND list_transform(a, lambda x: x.s) IS NOT DISTINCT FROM c";
+    assert_eq!(rows(&mut c, sql), ["20000"]);
+}
+
 #[test]
 fn inputs_of_many_kinds() {
     let path = std::env::temp_dir().join(format!("list_groups_{}.parquet", std::process::id()));
@@ -112,7 +151,8 @@ fn inputs_of_many_kinds() {
         &format!("'{file}'"),
     ] {
         for group in ["few", "many"] {
-            let list = "hash(list(i)), hash(list(w)), hash(string_agg(s, ',')), sum(i)";
+            let list = "hash(list(i)), hash(list(w)), hash(string_agg(s, ',')), sum(i), \
+                 hash(list({'n': n, 'w': w})), hash(list([s, w]))";
             check(
                 &mut c,
                 &format!("SELECT {group}, {list} FROM {source} GROUP BY {group}"),
@@ -152,6 +192,11 @@ fn groups_in_files() {
         sums("hash(i + 1) % 5000", "list(i) AS a, corr(i, length(s)) AS b"),
         // the rows that ORDER BY holds back
         sums("hash(i + 1) % 5000", "list(i ORDER BY s) AS a, count(*) AS b"),
+        // values of nested types
+        sums(
+            "hash(i + 1) % 5000",
+            "list(CASE WHEN i % 9 > 0 THEN {'i': i, 's': s} END) AS a, list([i, NULL][:i % 3]) AS b",
+        ),
     ];
     for sql in all {
         c.query("RESET memory_limit").unwrap();
@@ -187,6 +232,9 @@ fn groups_that_come_late() {
         (300, "list(s) AS a, string_agg(s, ',') AS b"),
         // states that are not combined
         (300, "list(i) AS a, corr(i, length(s)) AS b"),
+        // values of nested types
+        (30, "list({'i': i, 's': s}) AS a, count(*) AS b"),
+        (300, "list([s, NULL]) AS a, list({'i': i}) AS b"),
         // the rows that ORDER BY holds back
         (30, "list(i ORDER BY s) AS a, count(*) AS b"),
         (

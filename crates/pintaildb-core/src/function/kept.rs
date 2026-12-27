@@ -3,9 +3,9 @@
 
 use super::holistic::{Holistic, Quantile};
 use super::ranks::{Ranks, Run};
-use pintaildb_common::types::{Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType};
+use pintaildb_common::types::{Interval, ListEntry, LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector};
+use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result};
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -399,30 +399,225 @@ pub const PIECE_BYTES: usize = 256 * 1024;
 /// What a list keeps: the values of its rows, NULLs included.
 #[derive(Debug, Clone)]
 pub struct KeptColumn {
-    data: KeptData,
+    data: ColumnData,
     /// the places of the NULLs, in order
     nulls: Vec<usize>,
 }
 
+/// The values of a list: those of nested types as columns of what is in them, as vectors have them.
+#[derive(Debug, Clone)]
+enum ColumnData {
+    Flat(KeptData),
+    /// a NULL has a NULL in each field
+    Struct {
+        len: usize,
+        fields: Vec<KeptColumn>,
+    },
+    /// the elements of all lists, and where those of each end
+    List {
+        ends: Vec<usize>,
+        elements: Box<KeptColumn>,
+    },
+    /// `size` elements for each array, NULLs for a NULL
+    Array {
+        len: usize,
+        size: usize,
+        elements: Box<KeptColumn>,
+    },
+}
+
+/// Values of nested types for [`KeptColumn`], and what is in them: a vector with its children, each to be read by row.
+pub struct KeptRows {
+    values: UnifiedFormat,
+    /// the fields of a struct, the elements of a list or an array
+    children: Vec<KeptRows>,
+    /// how many elements an array has
+    array_size: usize,
+}
+
+impl KeptRows {
+    /// Of the first `count` rows of `vector`.
+    pub fn new(vector: &Vector, count: usize) -> Self {
+        if !vector.logical_type().is_nested() {
+            return Self {
+                values: vector.to_unified(count),
+                children: Vec::new(),
+                array_size: 0,
+            };
+        }
+        let flat;
+        let vector = if vector.vector_type() == VectorType::Flat {
+            vector
+        } else {
+            let mut rows = vector.clone();
+            rows.flatten(count);
+            flat = rows;
+            &flat
+        };
+        let array_size = vector.logical_type().array_size().map_or(0, |size| size as usize);
+        let children = match vector.physical_type() {
+            PhysicalType::Struct => {
+                let fields = vector.struct_children().iter();
+                fields.map(|field| Self::new(field, count)).collect()
+            }
+            PhysicalType::List => vec![Self::new(vector.list_child(), vector.list_size())],
+            _ => vec![Self::new(vector.array_child(), count * array_size)],
+        };
+        Self {
+            values: vector.to_unified(count),
+            children,
+            array_size,
+        }
+    }
+
+    /// Whether [`Self::new`] of `vector` takes the same time whatever its rows.
+    pub fn lies_ready(vector: &Vector) -> bool {
+        vector.vector_type() == VectorType::Flat
+            && match vector.physical_type() {
+                PhysicalType::Struct => vector.struct_children().iter().all(Self::lies_ready),
+                PhysicalType::List => Self::lies_ready(vector.list_child()),
+                PhysicalType::Array => Self::lies_ready(vector.array_child()),
+                _ => true,
+            }
+    }
+
+    /// About what `rows` take in columns, room to grow included.
+    pub fn bytes(&self, rows: &[usize]) -> usize {
+        let width = |bytes: usize| rows.len() * (bytes + bytes / 2);
+        match self.values.physical_type() {
+            PhysicalType::Struct => self.children.iter().map(|field| field.bytes(rows)).sum(),
+            PhysicalType::List => {
+                let entries = self.values.data::<ListEntry>();
+                let valid = rows.iter().filter(|&&row| self.values.is_valid(row));
+                let ranges = valid.map(|&row| element_range(&entries[self.values.sel.get(row)]));
+                let elements: Vec<usize> = ranges.flatten().collect();
+                width(size_of::<usize>()) + self.children[0].bytes(&elements)
+            }
+            PhysicalType::Array => {
+                let size = self.array_size;
+                let elements: Vec<usize> = rows.iter().flat_map(|row| row * size..(row + 1) * size).collect();
+                self.children[0].bytes(&elements)
+            }
+            PhysicalType::Varchar => {
+                let valid = rows.iter().filter(|&&row| self.values.is_valid(row));
+                let texts: usize = valid.map(|&row| self.values.str_at(row).len()).sum();
+                width(size_of::<usize>()) + texts * 3 / 2
+            }
+            physical => width(physical.size().max(1)),
+        }
+    }
+}
+
+fn element_range(entry: &ListEntry) -> std::ops::Range<usize> {
+    entry.offset as usize..(entry.offset + entry.length) as usize
+}
+
 impl KeptColumn {
-    pub fn new(physical: PhysicalType) -> Option<Self> {
+    /// Of values of `ty`; `None` for a type whose values are not kept as columns.
+    pub fn new(ty: &LogicalType) -> Option<Self> {
+        let elements = || Some(Box::new(Self::new(ty.child_type()?)?));
+        let data = match ty.physical_type() {
+            PhysicalType::Struct => ColumnData::Struct {
+                len: 0,
+                fields: ty
+                    .struct_children()
+                    .iter()
+                    .map(|(_, field)| Self::new(field))
+                    .collect::<Option<_>>()?,
+            },
+            PhysicalType::List => ColumnData::List {
+                ends: Vec::new(),
+                elements: elements()?,
+            },
+            PhysicalType::Array => ColumnData::Array {
+                len: 0,
+                size: ty.array_size()? as usize,
+                elements: elements()?,
+            },
+            physical => ColumnData::Flat(KeptData::new(physical)?),
+        };
         Some(Self {
-            data: KeptData::new(physical)?,
+            data,
             nulls: Vec::new(),
         })
     }
 
+    /// Whether values of `ty` can be kept.
+    pub fn keeps(ty: &LogicalType) -> bool {
+        match ty.physical_type() {
+            PhysicalType::Struct => ty.struct_children().iter().all(|(_, field)| Self::keeps(field)),
+            PhysicalType::List | PhysicalType::Array => ty.child_type().is_some_and(Self::keeps),
+            physical => KeptData::keeps(physical),
+        }
+    }
+
+    /// What a column of the nested `ty` takes before the first value, with the columns of what is in it; 0 for other
+    /// types.
+    pub fn empty_bytes(ty: &LogicalType) -> usize {
+        fn columns(ty: &LogicalType) -> usize {
+            let children: usize = ty.struct_children().iter().map(|(_, field)| columns(field)).sum();
+            1 + children + ty.child_type().map_or(0, columns)
+        }
+        match ty.is_nested() {
+            // (and what the allocator adds for the values of each)
+            true => columns(ty) * (size_of::<Self>() + 16),
+            false => 0,
+        }
+    }
+
     pub fn len(&self) -> usize {
-        self.data.len()
+        match &self.data {
+            ColumnData::Flat(data) => data.len(),
+            ColumnData::Struct { len, .. } | ColumnData::Array { len, .. } => *len,
+            ColumnData::List { ends, .. } => ends.len(),
+        }
     }
 
     pub fn append(&mut self, other: Self) -> Result<()> {
         let start = self.len();
         self.nulls.extend(other.nulls.iter().map(|at| start + at));
-        self.data.append(other.data)
+        match (&mut self.data, other.data) {
+            (ColumnData::Flat(data), ColumnData::Flat(others)) => data.append(others),
+            (
+                ColumnData::Struct { len, fields },
+                ColumnData::Struct {
+                    len: more,
+                    fields: others,
+                },
+            ) => {
+                *len += more;
+                fields
+                    .iter_mut()
+                    .zip(others)
+                    .try_for_each(|(field, other)| field.append(other))
+            }
+            (
+                ColumnData::List { ends, elements },
+                ColumnData::List {
+                    ends: more,
+                    elements: others,
+                },
+            ) => {
+                let start = elements.len();
+                ends.extend(more.iter().map(|end| start + end));
+                elements.append(*others)
+            }
+            (
+                ColumnData::Array { len, elements, .. },
+                ColumnData::Array {
+                    len: more,
+                    elements: others,
+                    ..
+                },
+            ) => {
+                *len += more;
+                elements.append(*others)
+            }
+            _ => Err(failure()),
+        }
     }
 
-    /// The values `range` of `values`, NULLs included.
+    /// The values `range` of `values`, which are not nested, NULLs included.
     pub fn extend(&mut self, values: &UnifiedFormat, range: std::ops::Range<usize>) {
         fn numbers<T: KeptNumber>(kept: &mut Vec<T>, values: &UnifiedFormat, range: std::ops::Range<usize>) {
             let data = values.data::<T>();
@@ -432,12 +627,15 @@ impl KeptColumn {
             }
         }
         let start = self.len();
+        let ColumnData::Flat(data) = &mut self.data else {
+            unreachable!("values of a type that is not nested");
+        };
         let all_valid = values.validity.all_valid();
         if !all_valid {
             let nulls = range.clone().enumerate().filter(|&(_, at)| !values.is_valid(at));
             self.nulls.extend(nulls.map(|(place, _)| start + place));
         }
-        each_kept!(&mut self.data, kept => numbers(kept, values, range), texts => {
+        each_kept!(data, kept => numbers(kept, values, range), texts => {
             for at in range {
                 // (what a NULL row holds may point nowhere)
                 texts.push(if all_valid || values.is_valid(at) { values.str_at(at) } else { &[] });
@@ -445,38 +643,179 @@ impl KeptColumn {
         });
     }
 
+    /// Row `row` of `rows`.
+    fn push(&mut self, rows: &KeptRows, row: usize) {
+        let index = rows.values.sel.get(row);
+        if !rows.values.validity.is_valid(index) {
+            return self.push_null();
+        }
+        match &mut self.data {
+            ColumnData::Flat(data) => push(data, &rows.values, row, index),
+            ColumnData::Struct { len, fields } => {
+                *len += 1;
+                for (field, values) in fields.iter_mut().zip(&rows.children) {
+                    field.push(values, row);
+                }
+            }
+            ColumnData::List { ends, elements } => {
+                let range = element_range(&rows.values.data::<ListEntry>()[index]);
+                elements.push_range(&rows.children[0], range);
+                ends.push(elements.len());
+            }
+            ColumnData::Array { len, size, elements } => {
+                *len += 1;
+                elements.push_range(&rows.children[0], row * *size..(row + 1) * *size);
+            }
+        }
+    }
+
+    fn push_range(&mut self, rows: &KeptRows, range: std::ops::Range<usize>) {
+        match self.data {
+            ColumnData::Flat(_) => self.extend(&rows.values, range),
+            _ => range.for_each(|row| self.push(rows, row)),
+        }
+    }
+
+    fn push_null(&mut self) {
+        self.nulls.push(self.len());
+        match &mut self.data {
+            ColumnData::Flat(data) => {
+                each_kept!(data, values => values.push(Default::default()), texts => texts.push(&[]));
+            }
+            ColumnData::Struct { len, fields } => {
+                *len += 1;
+                fields.iter_mut().for_each(Self::push_null);
+            }
+            ColumnData::List { ends, elements } => ends.push(elements.len()),
+            ColumnData::Array { len, size, elements } => {
+                *len += 1;
+                (0..*size).for_each(|_| elements.push_null());
+            }
+        }
+    }
+
     /// The values into `child`, from its row `at` on, which has room for them.
     pub fn write(&self, child: &mut Vector, at: usize) {
         fn numbers<T: KeptNumber>(values: &[T], child: &mut Vector, at: usize) {
             child.data_mut::<T>()[at..at + values.len()].copy_from_slice(values);
         }
-        each_kept!(&self.data, values => numbers(values, child, at), texts => {
-            for text in 0..texts.ends.len() {
-                child.set_str(at + text, texts.get(text));
+        match &self.data {
+            ColumnData::Flat(data) => each_kept!(data, values => numbers(values, child, at), texts => {
+                for text in 0..texts.ends.len() {
+                    child.set_str(at + text, texts.get(text));
+                }
+            }),
+            ColumnData::Struct { fields, .. } => {
+                for (field, column) in fields.iter().zip(child.struct_children_mut()) {
+                    field.write(column, at);
+                }
             }
-        });
+            ColumnData::List { ends, elements } => {
+                let first = child.list_size();
+                child.set_list_size(first + elements.len());
+                elements.write(child.list_child_mut(), first);
+                let mut start = 0;
+                for (entry, &end) in child.data_mut::<ListEntry>()[at..].iter_mut().zip(ends) {
+                    *entry = ListEntry::new((first + start) as u64, (end - start) as u64);
+                    start = end;
+                }
+            }
+            ColumnData::Array { size, elements, .. } => elements.write(child.array_child_mut(), at * size),
+        }
         for &null in &self.nulls {
             child.set_null(at + null, true);
         }
     }
 
+    /// Writes a piece of the values, from `from` on, and says how many they are.
     pub fn put(&self, out: &mut Vec<u8>, from: usize) -> usize {
-        let count = self.data.piece(from);
-        self.data.put(from..from + count, out);
-        let first = self.nulls.partition_point(|&at| at < from);
-        let last = self.nulls.partition_point(|&at| at < from + count);
-        put_len(last - first, out);
-        self.nulls[first..last].iter().for_each(|at| put_len(at - from, out));
+        let count = self.piece(from);
+        self.put_range(from..from + count, out);
         count
     }
 
-    pub fn take(physical: PhysicalType, bytes: &mut &[u8]) -> Result<Self> {
-        let mut column = Self::new(physical).ok_or_else(failure)?;
-        column.data.take(bytes)?;
-        for _ in 0..next_len(bytes)? {
-            column.nulls.push(next_len(bytes)?);
+    /// [`KeptData::piece`]
+    fn piece(&self, from: usize) -> usize {
+        /// how many values without anything in them go together
+        const EMPTY: usize = PIECE_BYTES / 8;
+        let left = self.len() - from;
+        let count = match &self.data {
+            ColumnData::Flat(data) => return data.piece(from),
+            ColumnData::Struct { fields, .. } => {
+                let pieces = fields.iter().map(|field| field.piece(from));
+                pieces.min().unwrap_or(EMPTY) / fields.len().max(1)
+            }
+            ColumnData::List { ends, elements } => {
+                let start = if from == 0 { 0 } else { ends[from - 1] };
+                let last = match start < elements.len() {
+                    true => start + elements.piece(start),
+                    false => start,
+                };
+                ends[from..].partition_point(|&end| end <= last).min(EMPTY)
+            }
+            ColumnData::Array { size, elements, .. } if left > 0 => elements.piece(from * size) / size,
+            ColumnData::Array { .. } => 0,
+        };
+        count.max(1).min(left)
+    }
+
+    fn put_range(&self, range: std::ops::Range<usize>, out: &mut Vec<u8>) {
+        match &self.data {
+            ColumnData::Flat(data) => data.put(range.clone(), out),
+            ColumnData::Struct { fields, .. } => {
+                put_len(range.len(), out);
+                fields.iter().for_each(|field| field.put_range(range.clone(), out));
+            }
+            ColumnData::List { ends, elements } => {
+                put_len(range.len(), out);
+                let first = if range.start == 0 { 0 } else { ends[range.start - 1] };
+                let ends = &ends[range.clone()];
+                ends.iter().for_each(|end| put_len(end - first, out));
+                elements.put_range(first..ends.last().copied().unwrap_or(first), out);
+            }
+            ColumnData::Array { size, elements, .. } => {
+                put_len(range.len(), out);
+                elements.put_range(range.start * size..range.end * size, out);
+            }
         }
+        let first = self.nulls.partition_point(|&at| at < range.start);
+        let last = self.nulls.partition_point(|&at| at < range.end);
+        put_len(last - first, out);
+        self.nulls[first..last]
+            .iter()
+            .for_each(|at| put_len(at - range.start, out));
+    }
+
+    /// The values of `ty` that [`Self::put`] wrote.
+    pub fn take(ty: &LogicalType, bytes: &mut &[u8]) -> Result<Self> {
+        let mut column = Self::new(ty).ok_or_else(failure)?;
+        column.fill(bytes)?;
         Ok(column)
+    }
+
+    /// [`Self::take`] into a column without values.
+    fn fill(&mut self, bytes: &mut &[u8]) -> Result<()> {
+        match &mut self.data {
+            ColumnData::Flat(data) => data.take(bytes)?,
+            ColumnData::Struct { len, fields } => {
+                *len = next_len(bytes)?;
+                fields.iter_mut().try_for_each(|field| field.fill(bytes))?;
+            }
+            ColumnData::List { ends, elements } => {
+                for _ in 0..next_len(bytes)? {
+                    ends.push(next_len(bytes)?);
+                }
+                elements.fill(bytes)?;
+            }
+            ColumnData::Array { len, elements, .. } => {
+                *len = next_len(bytes)?;
+                elements.fill(bytes)?;
+            }
+        }
+        for _ in 0..next_len(bytes)? {
+            self.nulls.push(next_len(bytes)?);
+        }
+        Ok(())
     }
 }
 
@@ -795,7 +1134,7 @@ pub fn keep_values<S>(
     Ok(())
 }
 
-/// [`keep_values`] of lists, which keep NULLs too.
+/// [`keep_values`] of lists of values that are not nested, which keep NULLs too.
 pub fn keep_column<S>(
     values: &UnifiedFormat,
     rows: &[(usize, usize)],
@@ -805,12 +1144,24 @@ pub fn keep_column<S>(
     for &(row, group) in rows {
         let index = values.sel.get(row);
         let column = state(&mut states[group])?;
-        if values.validity.is_valid(index) {
-            push(&mut column.data, values, row, index);
-        } else {
-            column.nulls.push(column.data.len());
-            each_kept!(&mut column.data, values => values.push(Default::default()), texts => texts.push(&[]));
+        match &mut column.data {
+            ColumnData::Flat(data) if values.validity.is_valid(index) => push(data, values, row, index),
+            ColumnData::Flat(_) => column.push_null(),
+            _ => return Err(failure()),
         }
+    }
+    Ok(())
+}
+
+/// [`keep_column`] of values of nested types.
+pub fn keep_nested<S>(
+    values: &KeptRows,
+    rows: &[(usize, usize)],
+    states: &mut [S],
+    mut state: impl FnMut(&mut S) -> Result<&mut KeptColumn>,
+) -> Result<()> {
+    for &(row, group) in rows {
+        state(&mut states[group])?.push(values, row);
     }
     Ok(())
 }
@@ -1142,5 +1493,87 @@ mod tests {
         assert_eq!(read.text(), whole.text());
         assert!(whole.text().starts_with(b"a--, xx"));
         assert_eq!(read.clone().into_text(), whole.text());
+    }
+
+    /// Lists of nested values are those of their rows, also after they went through bytes in pieces and were combined.
+    #[test]
+    fn kept_columns_are_their_rows() {
+        let number = |v: i32| Value::integer(v);
+        let text = |v: i32| {
+            Value::varchar(format!("text {v} that is not inlined at times")[..5 + v as usize % 30].to_string())
+        };
+        let null = |ty: &LogicalType| Value::null(ty.clone());
+        let numbers = LogicalType::list(LogicalType::INTEGER);
+        let list = |v: i32| Value::list(LogicalType::INTEGER, (0..v % 40).map(number).collect()).unwrap();
+        let pair = LogicalType::struct_type(vec![
+            ("a".into(), LogicalType::INTEGER),
+            ("b".into(), LogicalType::VARCHAR),
+            ("c".into(), numbers.clone()),
+        ]);
+        let struct_of = |v: i32| {
+            let b = if v % 3 == 0 {
+                null(&LogicalType::VARCHAR)
+            } else {
+                text(v)
+            };
+            let c = if v % 5 == 0 { null(&numbers) } else { list(v) };
+            Value::struct_value(vec![("a".into(), number(v)), ("b".into(), b), ("c".into(), c)])
+        };
+        let structs = LogicalType::list(pair.clone());
+        let structs_of = |v: i32| {
+            let one = |at: i32| if at % 4 == 3 { null(&pair) } else { struct_of(v + at) };
+            Value::list(pair.clone(), (0..v % 5).map(one).collect()).unwrap()
+        };
+        let array = LogicalType::array(pair.clone(), 2);
+        let array_of = |v: i32| Value::new(array.clone(), ValueData::List(vec![struct_of(v), null(&pair)])).unwrap();
+        let cases: [(&LogicalType, &dyn Fn(i32) -> Value); 4] = [
+            (&numbers, &list),
+            (&pair, &struct_of),
+            (&structs, &structs_of),
+            (&array, &array_of),
+        ];
+        for (ty, value) in cases {
+            let count = if cfg!(miri) { 40 } else { 40_000 };
+            let values: Vec<Value> = (0..count)
+                .map(|v| if v % 7 == 6 { null(ty) } else { value(v) })
+                .collect();
+            let mut vector = Vector::new(ty.clone(), values.len());
+            for (at, value) in values.iter().enumerate() {
+                vector.set_value(at, value).unwrap();
+            }
+            // two states take turns; the rows come through a selection, as after a filter
+            let order: Vec<u32> = (0..count as u32).rev().collect();
+            vector.slice(&SelectionVector::from_vec(order), values.len());
+            let rows: Vec<(usize, usize)> = (0..values.len()).map(|row| (row, row % 2)).collect();
+            let mut states = [KeptColumn::new(ty).unwrap(), KeptColumn::new(ty).unwrap()];
+            assert!(KeptColumn::keeps(ty) && !KeptRows::lies_ready(&vector));
+            keep_nested(&KeptRows::new(&vector, values.len()), &rows, &mut states, |state| {
+                Ok(state)
+            })
+            .unwrap();
+            let mut read = KeptColumn::new(ty).unwrap();
+            let mut pieces = 0;
+            for state in &states {
+                let mut from = 0;
+                while from < state.len() {
+                    let mut bytes = Vec::new();
+                    from += state.put(&mut bytes, from);
+                    let mut left = bytes.as_slice();
+                    read.append(KeptColumn::take(ty, &mut left).unwrap()).unwrap();
+                    assert!(left.is_empty());
+                    pieces += 1;
+                }
+            }
+            assert!(cfg!(miri) || pieces > 2, "{ty}: {pieces}");
+            let expected: Vec<&Value> = [1, 0]
+                .iter()
+                .flat_map(|of| values.iter().rev().skip(1 - of).step_by(2))
+                .collect();
+            let mut whole = Vector::new(ty.clone(), values.len() + 3);
+            read.write(&mut whole, 3);
+            for (at, expected) in expected.into_iter().enumerate() {
+                assert_eq!(&whole.get_value(at + 3), expected, "{ty}, row {at}");
+            }
+        }
     }
 }
