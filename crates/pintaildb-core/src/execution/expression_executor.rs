@@ -18,7 +18,7 @@ use crate::stack;
 use pintaildb_common::comparison::{ComparisonType, DuckOrd};
 use pintaildb_common::executor;
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, SortKeys, create_sort_keys};
-use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
+use pintaildb_common::types::{Interval, ListEntry, LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::VectorCache;
 use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector, VectorType};
@@ -608,6 +608,10 @@ fn scatter(source: &Vector, rows: &[u32], result: &mut Vector) -> Result<()> {
             PhysicalType::UInt128 => typed!(u128),
             PhysicalType::Float => typed!(f32),
             PhysicalType::Double => typed!(f64),
+            PhysicalType::Interval => typed!(Interval),
+            PhysicalType::Struct | PhysicalType::Array | PhysicalType::List => {
+                return scatter_nested(source, rows, result);
+            }
             PhysicalType::Varchar => {
                 for (i, &row) in rows.iter().enumerate() {
                     match u.validity.is_valid(u.sel.get(i)) {
@@ -624,6 +628,131 @@ fn scatter(source: &Vector, rows: &[u32], result: &mut Vector) -> Result<()> {
         result.set_value(row as usize, &source.get_value(i))?;
     }
     Ok(())
+}
+
+/// [`scatter`] of STRUCTs, ARRAYs, LISTs and what is stored as they are (`ExpressionExecutor::FillSwitch`): the fields
+/// and elements of the rows that are not NULL are scattered or appended as vectors.
+fn scatter_nested(source: &Vector, rows: &[u32], result: &mut Vector) -> Result<()> {
+    let mut flat;
+    let (sel, base) = match (source.dictionary(), source.vector_type()) {
+        (Some((sel, base)), _) if base.vector_type() == VectorType::Flat => (sel, base),
+        (None, VectorType::Constant) => (&SelectionVector::Zero, source),
+        (None, VectorType::Flat) => (&SelectionVector::Identity, source),
+        _ => {
+            flat = source.clone();
+            flat.flatten(rows.len());
+            (&SelectionVector::Identity, &flat)
+        }
+    };
+    // the rows of `base` that are not NULL, and where in `result` they go
+    let validity = base.validity();
+    let (mut from, mut to) = (Vec::with_capacity(rows.len()), Vec::with_capacity(rows.len()));
+    let mut nulls = Vec::new();
+    for (i, &row) in rows.iter().enumerate() {
+        let at = sel.get(i);
+        if validity.is_valid(at) {
+            from.push(at as u32);
+            to.push(row);
+        } else {
+            nulls.push(row);
+        }
+    }
+    set_nulls(result, &nulls);
+    if to.is_empty() {
+        return Ok(());
+    }
+    match base.physical_type() {
+        PhysicalType::Struct => {
+            let sel = SelectionVector::from_vec(from);
+            for (field, target) in base.struct_children().iter().zip(result.struct_children_mut()) {
+                let mut field = field.clone();
+                field.slice(&sel, to.len());
+                scatter(&field, &to, target)?;
+            }
+        }
+        PhysicalType::Array => {
+            let size = base.logical_type().array_size().expect("ARRAY has a size");
+            let to = array_elements(&to, size);
+            let mut child = base.array_child().clone();
+            child.slice(&SelectionVector::from_vec(array_elements(&from, size)), to.len());
+            scatter(&child, &to, result.array_child_mut())?;
+        }
+        _ => scatter_lists(base, &from, &to, result),
+    }
+    Ok(())
+}
+
+/// The places of the elements of the ARRAYs `rows`, `size` for each.
+fn array_elements(rows: &[u32], size: u32) -> Vec<u32> {
+    let rows = rows.iter();
+    rows.flat_map(|&row| row * size..(row + 1) * size).collect()
+}
+
+/// Makes `rows` of a flat vector NULL, and with them their fields and the elements of an ARRAY ([`Vector::set_null`]).
+fn set_nulls(result: &mut Vector, rows: &[u32]) {
+    if rows.is_empty() {
+        return;
+    }
+    let valid = result.validity_mut().entries_mut();
+    for &row in rows {
+        valid[row as usize / 64] &= !(1 << (row % 64));
+    }
+    match result.physical_type() {
+        PhysicalType::Struct => {
+            let fields = result.struct_children_mut().iter_mut();
+            fields.for_each(|field| set_nulls(field, rows));
+        }
+        PhysicalType::Array => {
+            let size = result.logical_type().array_size().expect("ARRAY has a size");
+            set_nulls(result.array_child_mut(), &array_elements(rows, size));
+        }
+        _ => {}
+    }
+}
+
+/// Writes the lists `from[i]` of `base`, none of them NULL, to `result[to[i]]`, their elements after those `result` has.
+fn scatter_lists(base: &Vector, from: &[u32], to: &[u32], result: &mut Vector) {
+    let entries = base.data::<ListEntry>();
+    let (child, size) = (base.list_child(), base.list_size());
+    let used: u64 = from.iter().map(|&at| entries[at as usize].length).sum();
+    let start = result.list_size();
+    // most of the elements are used, or some of them many times: they are taken as they lie, all of them, and shared
+    // if they are the first. Otherwise only those in use are copied
+    let whole = used as usize >= size / 2;
+    if used == 0 {
+        // (an entry of no elements may be anywhere)
+    } else if whole && start == 0 && child.vector_type() == VectorType::Flat {
+        *result.list_child_mut() = child.clone();
+        result.set_list_size(size);
+    } else if whole {
+        result.set_list_size(start + size);
+        result
+            .list_child_mut()
+            .copy_range_from(child, 0, size, start, StringCopy::Reference);
+    } else {
+        let mut elements = Vec::with_capacity(used as usize);
+        for &at in from {
+            let entry = entries[at as usize];
+            elements.extend(entry.offset as u32..(entry.offset + entry.length) as u32);
+        }
+        let sel = SelectionVector::from_vec(elements);
+        result.set_list_size(start + used as usize);
+        let target = result.list_child_mut();
+        target.copy_from(child, &sel, used as usize, start, StringCopy::Reference);
+    }
+    let mut next = start as u64;
+    let out = result.data_mut::<ListEntry>();
+    for (&at, &row) in from.iter().zip(to) {
+        let entry = entries[at as usize];
+        out[row as usize] = if entry.length == 0 {
+            ListEntry::default()
+        } else if whole {
+            ListEntry::new(start as u64 + entry.offset, entry.length)
+        } else {
+            ListEntry::new(next, entry.length)
+        };
+        next += entry.length;
+    }
 }
 
 /// `ExecuteExpression(BoundCaseExpression)`: rows go to the first check that holds, and each
@@ -685,6 +814,9 @@ fn execute_case(
         }
         if !matched.is_empty() {
             let values = execute(then, &slice_rows(&rows, &positions))?;
+            if matched.len() == input.len() && values.logical_type() == return_type {
+                return Ok(values);
+            }
             scatter(&values, &matched, &mut result)?;
             // the rows chosen are at `positions` of `remaining`, in order
             let mut keep = vec![true; remaining.len()];
@@ -700,6 +832,9 @@ fn execute_case(
     }
     if !remaining.is_empty() {
         let values = execute(else_expr, &slice_rows(input, &remaining))?;
+        if remaining.len() == input.len() && values.logical_type() == return_type {
+            return Ok(values);
+        }
         scatter(&values, &remaining, &mut result)?;
     }
     Ok(result)
@@ -1829,4 +1964,133 @@ fn cast_error_has_parameters(source: &LogicalType, target: &LogicalType) -> bool
     let from_variant = source.id() == LogicalTypeId::Variant;
     let string_to_bit = source.id() == LogicalTypeId::Varchar && target.id() == LogicalTypeId::Bit;
     !(from_variant || string_to_bit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROWS: usize = 60;
+
+    /// A value of `ty`, a different one for each `i`; some are NULL, at every level.
+    fn value(ty: &LogicalType, i: usize) -> Value {
+        if i % 7 == 3 {
+            return Value::null(ty.clone());
+        }
+        let data = match ty.id() {
+            LogicalTypeId::List => {
+                let child = ty.child_type().unwrap();
+                ValueData::List((0..i % 4).map(|k| value(child, i + k)).collect())
+            }
+            LogicalTypeId::Array => {
+                let (child, size) = (ty.child_type().unwrap(), ty.array_size().unwrap() as usize);
+                ValueData::List((0..size).map(|k| value(child, i + k)).collect())
+            }
+            LogicalTypeId::Struct => {
+                let fields = ty.struct_children().iter().enumerate();
+                ValueData::Struct(fields.map(|(k, (_, field))| value(field, i + k)).collect())
+            }
+            LogicalTypeId::Interval => ValueData::Interval(Interval::new(i as i32, 2, 3)),
+            LogicalTypeId::Varchar => return Value::varchar(format!("text {}", "x".repeat(i % 20))),
+            _ => return Value::bigint(i as i64),
+        };
+        Value::new(ty.clone(), data).unwrap()
+    }
+
+    fn assert_same_rows(result: &Vector, expected: &[Value], what: &str) {
+        for (row, expected) in expected.iter().enumerate() {
+            assert_eq!(result.get_value(row), *expected, "{what}, row {row}");
+        }
+        // what reads the fields and elements by themselves finds those of a NULL row NULL
+        for row in (0..expected.len()).filter(|&row| expected[row].is_null()) {
+            match result.physical_type() {
+                PhysicalType::Struct => assert!(result.struct_children().iter().all(|field| !field.is_valid(row))),
+                PhysicalType::Array => assert!(!result.array_child().is_valid(row * 2 + 1)),
+                _ => assert_eq!(result.data::<ListEntry>()[row].length, 0),
+            }
+        }
+        if result.physical_type() == PhysicalType::List {
+            let size = result.list_size();
+            assert!(size <= result.list_child().capacity(), "{what}");
+            for entry in &result.data::<ListEntry>()[..expected.len()] {
+                assert!((entry.offset + entry.length) as usize <= size, "{what}");
+            }
+        }
+    }
+
+    /// Rows from two vectors, flat, constant and dictionaries of few and of many of their rows, written one after the
+    /// other as CASE does, are the values of those rows; the vectors they come from stay as they were.
+    #[test]
+    fn nested_values_are_scattered() {
+        use LogicalType as T;
+        let row_type = T::struct_type(vec![
+            ("a".to_string(), T::BIGINT),
+            ("b".to_string(), T::VARCHAR),
+            ("c".to_string(), T::list(T::VARCHAR)),
+            ("d".to_string(), T::INTERVAL),
+        ]);
+        let types = [
+            T::list(T::BIGINT),
+            T::list(T::VARCHAR),
+            T::list(T::INTERVAL),
+            T::list(T::list(T::BIGINT)),
+            T::list(row_type.clone()),
+            T::list(T::array(T::VARCHAR, 2)),
+            T::array(T::BIGINT, 2),
+            T::array(T::list(T::VARCHAR), 2),
+            T::array(row_type.clone(), 2),
+            T::struct_type(vec![
+                ("x".to_string(), row_type.clone()),
+                ("y".to_string(), T::array(T::BIGINT, 2)),
+            ]),
+            row_type,
+        ];
+        for ty in types {
+            let mut flat = Vector::new(ty.clone(), ROWS);
+            for row in 0..ROWS {
+                flat.set_value(row, &value(&ty, row)).unwrap();
+            }
+            let before: Vec<Value> = (0..ROWS).map(|row| flat.get_value(row)).collect();
+            let dictionary = |rows: &[usize]| {
+                let mut dictionary = flat.clone();
+                let sel = rows.iter().map(|&row| row as u32).collect();
+                dictionary.slice(&SelectionVector::from_vec(sel), rows.len());
+                dictionary
+            };
+            let half = ROWS / 2;
+            let sources = [
+                ("flat", flat.clone()),
+                (
+                    "few rows",
+                    dictionary(&(0..half).map(|i| 5 + i % 3 * 20).collect::<Vec<_>>()),
+                ),
+                ("one short row", dictionary(&vec![1; half])),
+                (
+                    "other order",
+                    dictionary(&(0..half).map(|i| (i * 7 + 2) % ROWS).collect::<Vec<_>>()),
+                ),
+                ("constant", Vector::constant(&value(&ty, 5))),
+                ("constant NULL", Vector::constant_null(ty.clone())),
+            ];
+            for (first, a) in &sources {
+                for (second, b) in &sources {
+                    let what = format!("{ty}, {first} and {second}");
+                    let mut result = Vector::new(ty.clone(), ROWS);
+                    let mut expected = vec![Value::null(ty.clone()); ROWS];
+                    // the even rows, and then the odd ones
+                    for (part, source) in [a, b].into_iter().enumerate() {
+                        let rows: Vec<u32> = (0..half).map(|i| (i * 2 + part) as u32).collect();
+                        scatter(source, &rows, &mut result).unwrap();
+                        for (i, &row) in rows.iter().enumerate() {
+                            expected[row as usize] = source.get_value(i);
+                        }
+                    }
+                    assert_same_rows(&result, &expected, &what);
+                }
+            }
+            for (row, before) in before.iter().enumerate() {
+                assert_eq!(flat.get_value(row), *before, "{ty}, the source");
+            }
+        }
+    }
 }
