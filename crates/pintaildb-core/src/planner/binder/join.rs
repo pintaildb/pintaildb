@@ -20,18 +20,18 @@ use pintaildb_parser::ast::{
 use std::collections::HashSet;
 
 /// `Binder::TryFindBinding`: the one binding of `context` with this column.
-fn try_find_binding(context: &BindContext, column: &str, side: &str) -> Result<Option<String>> {
+fn try_find_binding(context: &BindContext, column: &str, side: &str) -> Result<Option<usize>> {
     let bindings = context.matching_bindings(column);
     if bindings.len() > 1 {
         let candidates: String = bindings
             .iter()
-            .map(|b| format!("\n\t{}.{}", b.alias, context.actual_column_name(&b.alias, column)))
+            .map(|b| format!("\n\t{}.{}", b.alias, context.actual_column_name(b.table_index, column)))
             .collect();
         return Err(binder_error(format!(
             "Column name \"{column}\" is ambiguous: it exists more than once on {side} side of join.\nCandidates:{candidates}"
         )));
     }
-    Ok(bindings.first().map(|b| b.alias.clone()))
+    Ok(bindings.first().map(|b| b.table_index))
 }
 
 /// `Binder::RetrieveUsingBinding`: the binding a USING column reads on one side, or `None` for
@@ -41,9 +41,9 @@ pub(super) fn using_binding(
     set: Option<&UsingColumnSet>,
     column: &str,
     side: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<usize>> {
     match set {
-        Some(set) => Ok(set.primary.clone()),
+        Some(set) => Ok(set.primary),
         None => try_find_binding(context, column, side)?.map(Some).ok_or_else(|| {
             binder_error(format!(
                 "Column {} does not exist on {side} side of join!",
@@ -54,10 +54,10 @@ pub(super) fn using_binding(
 }
 
 /// `SetPrimaryBinding`: the side whose value a USING column always has. A FULL join has none.
-pub(super) fn primary_binding(join_type: JoinType, left: &Option<String>, right: &Option<String>) -> Option<String> {
+pub(super) fn primary_binding(join_type: JoinType, left: Option<usize>, right: Option<usize>) -> Option<usize> {
     match join_type {
-        JoinType::Left | JoinType::Inner | JoinType::Semi | JoinType::Anti => left.clone(),
-        JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => right.clone(),
+        JoinType::Left | JoinType::Inner | JoinType::Semi | JoinType::Anti => left,
+        JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => right,
         _ => None,
     }
 }
@@ -292,16 +292,16 @@ pub(super) fn conjunction_of(mut predicates: Vec<BoundExpr>) -> Option<BoundExpr
 }
 
 impl Binder<'_> {
-    /// Binds a reference to a USING column in `context`: `alias.column`, or the bare column when
+    /// Binds a reference to a USING column in `context`: that of `table`, or the bare column when
     /// it has no binding of its own (`AddCondition`'s `BindColumn`).
     pub(super) fn bind_using_side(
         &mut self,
         context: &mut BindContext,
-        alias: &Option<String>,
+        table: Option<usize>,
         column: &str,
     ) -> Result<BoundExpr> {
-        let names = match alias {
-            Some(alias) => vec![alias.clone(), column.to_string()],
+        let names = match table {
+            Some(table) => context.column_of(table, column),
             None => vec![column.to_string()],
         };
         std::mem::swap(&mut self.bind_context, context);
@@ -368,10 +368,10 @@ impl Binder<'_> {
         let mut predicates = Vec::new();
         let mut new_sets = Vec::with_capacity(using_columns.len());
         for (column, (left_set, right_set)) in using_columns.iter().zip(sets) {
-            let left_alias = using_binding(&left_context, left_set.as_ref(), column, "left")?;
-            let right_alias = using_binding(&right_context, right_set.as_ref(), column, "right")?;
-            let left_column = self.bind_using_side(&mut left_context, &left_alias, column)?;
-            let right_column = self.bind_using_side(&mut right_context, &right_alias, column)?;
+            let left_table = using_binding(&left_context, left_set.as_ref(), column, "left")?;
+            let right_table = using_binding(&right_context, right_set.as_ref(), column, "right")?;
+            let left_column = self.bind_using_side(&mut left_context, left_table, column)?;
+            let right_column = self.bind_using_side(&mut right_context, right_table, column)?;
             // the last column of ASOF JOIN ... USING is >=
             let last = using_columns.last().is_some_and(|c| c == column);
             let op = if join.ref_type == JoinRefType::Asof && last {
@@ -381,23 +381,23 @@ impl Binder<'_> {
             };
             predicates.push(self.create_bound_comparison(op, left_column, right_column)?);
             let mut bindings = Vec::new();
-            for (set, alias) in [(&left_set, &left_alias), (&right_set, &right_alias)] {
+            for (set, table) in [(&left_set, left_table), (&right_set, right_table)] {
                 match set {
-                    Some(set) => bindings.extend(set.bindings.iter().cloned()),
-                    None => bindings.extend(alias.iter().cloned()),
+                    Some(set) => bindings.extend(&set.bindings),
+                    None => bindings.extend(table),
                 }
             }
             new_sets.push(UsingColumnSet {
                 column: column.clone(),
-                primary: primary_binding(join.join_type, &left_alias, &right_alias),
+                primary: primary_binding(join.join_type, left_table, right_table),
                 bindings,
             });
             left_context.remove_using_binding(left_set.as_ref());
             right_context.remove_using_binding(right_set.as_ref());
         }
 
-        let left_aliases = left_context.aliases();
-        let right_aliases = right_context.aliases();
+        let left_tables = left_context.table_indexes();
+        let right_tables = right_context.table_indexes();
         let extends = |context: &BindContext, set: &mut std::collections::HashSet<usize>| {
             set.extend(context.bindings.iter().map(|b| b.table_index));
         };
@@ -457,7 +457,7 @@ impl Binder<'_> {
         }
         if join.join_type == JoinType::Mark {
             plan_mark_join(&predicates, &left, &right)?;
-            self.bind_context.remove_context(&right_aliases);
+            self.bind_context.remove_context(&right_tables);
             let table_index = self.generate_table_index();
             self.bind_context.add_binding(Binding {
                 name_index: Default::default(),
@@ -482,8 +482,8 @@ impl Binder<'_> {
         }
         // these joins do not output the other side
         match join.join_type {
-            JoinType::Semi | JoinType::Anti => self.bind_context.remove_context(&right_aliases),
-            JoinType::RightSemi | JoinType::RightAnti => self.bind_context.remove_context(&left_aliases),
+            JoinType::Semi | JoinType::Anti => self.bind_context.remove_context(&right_tables),
+            JoinType::RightSemi | JoinType::RightAnti => self.bind_context.remove_context(&left_tables),
             _ => {}
         }
         if join.ref_type == JoinRefType::Cross {

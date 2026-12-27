@@ -301,15 +301,15 @@ impl Binder<'_> {
         let mut new_sets = Vec::new();
         let mut using_predicates = Vec::new();
         for column in &merge.using_columns {
-            let left_alias = using_binding(&left_context, None, column, "left")?;
-            let right_alias = using_binding(&right_context, None, column, "right")?;
-            let left_column = self.bind_using_side(&mut left_context, &left_alias, column)?;
-            let right_column = self.bind_using_side(&mut right_context, &right_alias, column)?;
+            let left_table = using_binding(&left_context, None, column, "left")?;
+            let right_table = using_binding(&right_context, None, column, "right")?;
+            let left_column = self.bind_using_side(&mut left_context, left_table, column)?;
+            let right_column = self.bind_using_side(&mut right_context, right_table, column)?;
             using_predicates.push(self.create_bound_comparison(ComparisonOp::Equal, left_column, right_column)?);
-            let bindings = [&left_alias, &right_alias].into_iter().flatten().cloned().collect();
+            let bindings = [left_table, right_table].into_iter().flatten().collect();
             new_sets.push(UsingColumnSet {
                 column: column.clone(),
-                primary: primary_binding(join_type, &left_alias, &right_alias),
+                primary: primary_binding(join_type, left_table, right_table),
                 bindings,
             });
         }

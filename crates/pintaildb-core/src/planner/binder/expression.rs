@@ -850,13 +850,13 @@ impl Binder<'_> {
                         return Err(error);
                     };
                     match &set.primary {
-                        Some(alias) => match context.bind_column_ref(&[alias.clone(), names[0].clone()]) {
+                        Some(table) => match context.bind_column_ref(&context.column_of(*table, &names[0])) {
                             Ok(found) => found,
                             Err(_) => return Err(error),
                         },
                         // a FULL join's USING column is the COALESCE of its tables' columns
                         None => {
-                            let expr = set.expression(&names[0]);
+                            let expr = context.using_set_expression(&set, &names[0]);
                             return self.bind_expression(&expr).map(Some);
                         }
                     }
@@ -866,13 +866,10 @@ impl Binder<'_> {
             let Some(binding_of) = context.bindings.iter().find(|b| b.table_index == binding.table_index) else {
                 return Ok(None);
             };
-            let alias = binding_of.alias.clone();
+            let names = context.qualified_names(binding_of, &name);
             let mut correlated = self.correlated.lock();
             if !correlated.iter().any(|c| c.binding == binding) {
-                correlated.push(CorrelatedColumn {
-                    binding,
-                    names: vec![alias, name.clone()],
-                });
+                correlated.push(CorrelatedColumn { binding, names });
             }
             let mut expr = BoundExpr::column_ref(binding, ty, name);
             expr.kind = BoundExprKind::ColumnRef { binding, depth: 1 };

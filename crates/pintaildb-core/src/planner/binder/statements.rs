@@ -2852,7 +2852,7 @@ impl Binder<'_> {
                     continue;
                 }
                 let set = if star.relation_name.is_empty() {
-                    self.bind_context.using_binding_of(name, &binding.alias)
+                    self.bind_context.using_binding_of(name, binding.table_index)
                 } else {
                     None
                 };
@@ -2860,7 +2860,8 @@ impl Binder<'_> {
                     Some(set) if handled_using_columns.contains(&set) => continue,
                     Some(set) => {
                         handled_using_columns.push(set);
-                        self.bind_context.using_columns[set].expression(name)
+                        self.bind_context
+                            .using_set_expression(&self.bind_context.using_columns[set], name)
                     }
                     None => ExprKind::ColumnRef(self.bind_context.qualified_names(binding, name)).into(),
                 };
