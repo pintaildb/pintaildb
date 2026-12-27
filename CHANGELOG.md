@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Performance
+
+- `list` and `array_agg` of structs, lists, maps and unions are mostly 3 to 10 times faster, with and without GROUP BY, and of
+  arrays about 1.8 times ([#219](https://github.com/pintaildb/pintaildb/pull/219)).
+
 ## 0.3.0
 
 ### Breaking changes
@@ -288,8 +293,6 @@
 - `list`, `array_agg` and `string_agg` with GROUP BY use all threads, also with ORDER BY inside: mostly 2 to 4 times
   faster on 8 threads, more where they do not fit in `memory_limit`. The values stay in the order of the input. Groups may
   come out in another order than before unless the query has an ORDER BY ([#208](https://github.com/pintaildb/pintaildb/pull/208)).
-- `list` and `array_agg` of structs, lists, maps and unions are mostly 3 to 10 times faster, with and without GROUP BY, and of
-  arrays about 1.8 times ([#219](https://github.com/pintaildb/pintaildb/pull/219)).
 - The first query after a table in a file is filled no longer reads the LIST, ARRAY, MAP and STRUCT columns it doesn't use: beside
   a list of three numbers `sum` of a BIGINT column of 20 million rows takes 0.23 s instead of 1.2 s, as without the list
   ([#162](https://github.com/pintaildb/pintaildb/pull/162)).
