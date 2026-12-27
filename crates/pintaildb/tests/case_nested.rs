@@ -66,6 +66,6 @@ fn nested_results_are_those_of_the_branch() {
     let rows = one(&mut conn, "SELECT count(*) FROM t WHERE k = 0");
     let result = conn.query(sql).unwrap();
     for column in 0..3 {
-        assert_eq!(result.try_value(0, column).unwrap().try_to_string().unwrap(), rows);
+        assert_eq!(result.try_value(column, 0).unwrap().try_to_string().unwrap(), rows);
     }
 }
