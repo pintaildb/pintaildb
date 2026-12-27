@@ -297,25 +297,10 @@ impl Binding {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsingColumnSet {
     pub column: String,
-    /// the aliases of the bindings that have the column
-    pub bindings: Vec<String>,
+    /// the table indexes of the bindings that have the column: two tables of different schemas can have one alias
+    pub bindings: Vec<usize>,
     /// the binding that always has the value; without one, the column is their COALESCE
-    pub primary: Option<String>,
-}
-
-impl UsingColumnSet {
-    /// The column as an expression, spelled `column` where the query spelled it that way.
-    fn expression(&self, column: &str) -> ast::Expr {
-        let qualified =
-            |alias: &String| ast::Expr::from(ast::ExprKind::ColumnRef(vec![alias.clone(), column.to_string()]));
-        match &self.primary {
-            Some(primary) => qualified(primary),
-            None => ast::Expr::from(ast::ExprKind::Operator {
-                op: ast::OperatorType::Coalesce,
-                children: self.bindings.iter().map(qualified).collect(),
-            }),
-        }
-    }
+    pub primary: Option<usize>,
 }
 
 /// The bindings of the current query level (`BindContext`), in FROM clause order.
@@ -349,23 +334,43 @@ impl BindContext {
     }
 
     /// `BindContext::RemoveContext`: a USING column goes too when nothing refers to it anymore.
-    fn remove_context(&mut self, aliases: &[String]) {
-        for alias in aliases {
+    fn remove_context(&mut self, tables: &[usize]) {
+        for table in tables {
             let mut removed: Vec<String> = Vec::new();
             for set in &mut self.using_columns {
-                set.bindings.retain(|b| b != alias);
-                if set.bindings.is_empty() || set.primary.as_ref() == Some(alias) {
+                set.bindings.retain(|b| b != table);
+                if set.bindings.is_empty() || set.primary.as_ref() == Some(table) {
                     removed.push(set.column.clone());
                 }
             }
             self.using_columns
                 .retain(|s| !removed.iter().any(|c| c.eq_ignore_ascii_case(&s.column)));
-            self.bindings.retain(|b| b.alias != *alias);
+            self.bindings.retain(|b| b.table_index != *table);
         }
     }
 
-    fn aliases(&self) -> Vec<String> {
-        self.bindings.iter().map(|b| b.alias.clone()).collect()
+    fn table_indexes(&self) -> Vec<usize> {
+        self.bindings.iter().map(|b| b.table_index).collect()
+    }
+
+    /// `column` of the binding with this table index, as far qualified as it needs among the others.
+    fn column_of(&self, table_index: usize, column: &str) -> Vec<String> {
+        match self.bindings.iter().find(|b| b.table_index == table_index) {
+            Some(binding) => self.qualified_names(binding, column),
+            None => vec![column.to_string()],
+        }
+    }
+
+    /// A USING column as an expression, spelled `column` where the query spelled it that way.
+    fn using_set_expression(&self, set: &UsingColumnSet, column: &str) -> ast::Expr {
+        let qualified = |table: &usize| ast::Expr::column(self.column_of(*table, column));
+        match &set.primary {
+            Some(primary) => qualified(primary),
+            None => ast::Expr::from(ast::ExprKind::Operator {
+                op: ast::OperatorType::Coalesce,
+                children: set.bindings.iter().map(qualified).collect(),
+            }),
+        }
     }
 
     /// `BindContext::GetMatchingBindings`.
@@ -374,10 +379,10 @@ impl BindContext {
     }
 
     /// `BindContext::GetActualColumnName`: the column as its binding spells it.
-    fn actual_column_name(&self, alias: &str, column: &str) -> String {
+    fn actual_column_name(&self, table_index: usize, column: &str) -> String {
         self.bindings
             .iter()
-            .find(|b| b.alias == alias)
+            .find(|b| b.table_index == table_index)
             .and_then(|b| b.column_index(column).map(|i| b.names[i].clone()))
             .unwrap_or_else(|| column.to_string())
     }
@@ -416,7 +421,12 @@ impl BindContext {
                     let columns: Vec<String> = set
                         .bindings
                         .iter()
-                        .map(|alias| format!("{alias}.{}", self.actual_column_name(alias, column)))
+                        .map(|table| {
+                            let mut names = self.column_of(*table, column);
+                            names.pop();
+                            names.push(self.actual_column_name(*table, column));
+                            names.join(".")
+                        })
                         .collect();
                     format!("[{}]", columns.join(", "))
                 })
@@ -429,10 +439,10 @@ impl BindContext {
     }
 
     /// `BindContext::GetUsingBinding(column, binding)`: the USING set this binding's column is in.
-    fn using_binding_of(&self, column: &str, alias: &str) -> Option<usize> {
+    fn using_binding_of(&self, column: &str, table_index: usize) -> Option<usize> {
         self.using_columns
             .iter()
-            .position(|s| s.column.eq_ignore_ascii_case(column) && s.bindings.iter().any(|b| b == alias))
+            .position(|s| s.column.eq_ignore_ascii_case(column) && s.bindings.contains(&table_index))
     }
 
     fn remove_using_binding(&mut self, set: Option<&UsingColumnSet>) {
@@ -444,7 +454,9 @@ impl BindContext {
     /// `ColumnQualifier::QualifyColumnName` for USING columns: what an unqualified column means
     /// if it is one.
     fn using_expression(&self, column: &str) -> Result<Option<ast::Expr>> {
-        Ok(self.using_binding(column)?.map(|set| set.expression(column)))
+        Ok(self
+            .using_binding(column)?
+            .map(|set| self.using_set_expression(set, column)))
     }
 
     /// `BindContext::GetSimilarBindings`: the columns most like `name`, qualified when
@@ -1157,16 +1169,17 @@ impl ParameterValues {
 }
 
 /// How column references bind while a select list or HAVING clause is being bound.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ColumnMode {
     /// Columns bind to the FROM clause, and are noted: with a grouping they are an error.
+    #[default]
     SelectList,
     /// Columns that are not groups name aliases or are an error (`HavingBinder`).
     Having,
 }
 
 /// The grouping side of `BaseSelectBinder` and `BoundSelectNode`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct AggregateBindState {
     group_index: usize,
     aggregate_index: usize,
@@ -1224,6 +1237,8 @@ pub struct Binder<'a> {
     pub(super) defining: bool,
     /// Numbers the subqueries in FROM without an alias.
     unnamed_subquery_index: usize,
+    /// of the query this binder bound last
+    entry_columns: statements::EntryColumns,
     /// The grouping of the select node being bound; `None` where aggregates are not allowed.
     aggregates: Option<AggregateBindState>,
     /// The error for an aggregate where it is not allowed (`UnsupportedAggregateMessage`).
@@ -1406,6 +1421,7 @@ impl<'a> Binder<'a> {
             identifier_conversion_allowed: false,
             defining: false,
             unnamed_subquery_index: 1,
+            entry_columns: Default::default(),
             aggregates: None,
             aggregate_error: "Aggregate functions are not supported here",
             session: None,

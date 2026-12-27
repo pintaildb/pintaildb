@@ -850,13 +850,13 @@ impl Binder<'_> {
                         return Err(error);
                     };
                     match &set.primary {
-                        Some(alias) => match context.bind_column_ref(&[alias.clone(), names[0].clone()]) {
+                        Some(table) => match context.bind_column_ref(&context.column_of(*table, &names[0])) {
                             Ok(found) => found,
                             Err(_) => return Err(error),
                         },
                         // a FULL join's USING column is the COALESCE of its tables' columns
                         None => {
-                            let expr = set.expression(&names[0]);
+                            let expr = context.using_set_expression(&set, &names[0]);
                             return self.bind_expression(&expr).map(Some);
                         }
                     }
@@ -866,13 +866,10 @@ impl Binder<'_> {
             let Some(binding_of) = context.bindings.iter().find(|b| b.table_index == binding.table_index) else {
                 return Ok(None);
             };
-            let alias = binding_of.alias.clone();
+            let names = context.qualified_names(binding_of, &name);
             let mut correlated = self.correlated.lock();
             if !correlated.iter().any(|c| c.binding == binding) {
-                correlated.push(CorrelatedColumn {
-                    binding,
-                    names: vec![alias, name.clone()],
-                });
+                correlated.push(CorrelatedColumn { binding, names });
             }
             let mut expr = BoundExpr::column_ref(binding, ty, name);
             expr.kind = BoundExprKind::ColumnRef { binding, depth: 1 };
@@ -1025,6 +1022,17 @@ impl Binder<'_> {
                 let name = format!("__outer_aggregate_group_{scope}_{at}");
                 outer_aggregates.push((name.clone(), self.bind_expression(&key)?));
                 groups.push((key, name));
+            }
+        }
+        // so does the alias that a group of this query was written as
+        if let Some(state) = self.aggregates.as_ref().filter(|state| !state.inside_aggregate) {
+            for (alias, group) in &state.group_alias_map {
+                let known = outer_aggregates
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(alias));
+                if !known && !self.bind_context.has_column(std::slice::from_ref(alias)) {
+                    outer_aggregates.push((alias.clone(), self.bind_group(*group, alias.clone())));
+                }
             }
         }
         let groups: Arc<[(Expr, String)]> = groups.into();
@@ -1457,7 +1465,12 @@ impl Binder<'_> {
             _ => false,
         };
         let bound = match self.bind_expression_inner(expr) {
-            Err(error) if not_lambda_call && error.kind == ErrorKind::Binder => {
+            // (the aggregate of a macro being created is none)
+            Err(error)
+                if not_lambda_call
+                    && error.kind == ErrorKind::Binder
+                    && error.message != super::macros::MACRO_AGGREGATE =>
+            {
                 return Err(binder_error(format!(
                     "failed to bind function, either: This scalar function does not support lambdas!\n or: {}",
                     error.message
@@ -1951,6 +1964,20 @@ impl Binder<'_> {
                     ErrorKind::ParameterNotResolved,
                     "Could not determine the types of the macro parameters",
                 ));
+            }
+        }
+        // `x.f()` on the parameter of a lambda is `f(x)`, also where a schema or a database is called `x`
+        if let ExprKind::Function(function) = &expr.kind
+            && !self.lambda_scopes.is_empty()
+            && let [parameter] = function.name.qualification.as_slice()
+            && self.is_lambda_parameter(std::slice::from_ref(parameter))
+        {
+            let mut call = function.clone();
+            call.name.qualification.clear();
+            if is_system_function(&call.name.name) || self.find_macro(&call.name, false)?.is_some() {
+                let parameter = Expr::column(vec![parameter.clone()]);
+                call.args.insert(0, ast::FunctionArgument::positional(parameter));
+                return self.bind_expression(&ExprKind::Function(call).into());
             }
         }
         if let ExprKind::Function(function) = &expr.kind
