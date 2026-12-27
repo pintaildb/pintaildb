@@ -1273,6 +1273,8 @@ pub struct Binder<'a> {
     left_of_join: Vec<BindContext>,
     /// the table indexes of the relations an outer join NULL-extends (`Binding::IsNullExtended`)
     pub(super) null_extended: std::collections::HashSet<usize>,
+    /// whether the SELECT has a GROUP BY, so that a window reads its groups and not its rows
+    pub(super) grouped: bool,
     /// binding the argument of a TRY or HAS_ERROR, where aggregates and windows are refused
     pub(super) inside_try: bool,
     /// Binding an entry of a file that is being opened ([`Self::or_unresolved`]).
@@ -1441,6 +1443,7 @@ impl<'a> Binder<'a> {
             refused_aliases: Vec::new(),
             left_of_join: Vec::new(),
             null_extended: std::collections::HashSet::new(),
+            grouped: false,
             inside_try: false,
             loading: false,
             binding_correlated: false,

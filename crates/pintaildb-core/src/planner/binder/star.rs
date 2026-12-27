@@ -215,11 +215,12 @@ impl Binder<'_> {
         let ExprKind::Star(star) = &function.args[0].expr.kind else {
             return;
         };
-        let binding = self
-            .bind_context
-            .bindings
+        let bindings = &self.bind_context.bindings;
+        // `struct.*` counts the rows of the struct's relation
+        let binding = bindings
             .iter()
-            .find(|b| b.alias.eq_ignore_ascii_case(&star.relation_name));
+            .find(|b| b.alias.eq_ignore_ascii_case(&star.relation_name))
+            .or_else(|| bindings.iter().find(|b| b.column_index(&star.relation_name).is_some()));
         // `GetCountStarArgument`
         let argument = match binding {
             Some(binding) if !self.null_extended.contains(&binding.table_index) => None,
@@ -245,22 +246,8 @@ impl Binder<'_> {
                     simple: Default::default(),
                 }))
             }
-            // `struct.*` of a NULL-extended relation counts the struct
-            None => {
-                let column = self
-                    .bind_context
-                    .bindings
-                    .iter()
-                    .find(|b| b.column_index(&star.relation_name).is_some());
-                match column {
-                    Some(b) if self.null_extended.contains(&b.table_index) => {
-                        Some(Expr::column(vec![star.relation_name.clone()]))
-                    }
-                    Some(_) => None,
-                    // no relation of that name: the reference fails to bind
-                    None => Some(Expr::column(vec![star.relation_name.clone(), "rowid".to_string()])),
-                }
-            }
+            // no relation of that name: the reference fails to bind
+            None => Some(Expr::column(vec![star.relation_name.clone(), "rowid".to_string()])),
         };
         match argument {
             Some(argument) => function.args[0].expr = argument,
@@ -289,7 +276,22 @@ impl Binder<'_> {
         if !is_qualified_count_star(&call) {
             return false;
         }
-        self.rewrite_qualified_count_star(&mut call);
+        let ExprKind::Function(function) = &mut call.kind else {
+            unreachable!("a function");
+        };
+        let ExprKind::Star(star) = &function.args[0].expr.kind else {
+            unreachable!("a star");
+        };
+        let relation = star.relation_name.clone();
+        let bindings = &self.bind_context.bindings;
+        let is_struct = !bindings.iter().any(|b| b.alias.eq_ignore_ascii_case(&relation))
+            && bindings.iter().any(|b| b.column_index(&relation).is_some());
+        // of groups there is only the struct itself to count
+        if self.grouped && is_struct {
+            function.args[0].expr = Expr::column(vec![relation]);
+        } else {
+            self.rewrite_qualified_count_star(&mut call);
+        }
         let ExprKind::Function(function) = call.kind else {
             unreachable!("a function");
         };

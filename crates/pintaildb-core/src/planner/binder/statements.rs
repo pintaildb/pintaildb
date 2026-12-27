@@ -1673,6 +1673,7 @@ impl Binder<'_> {
         let plan = self.bind_table_ref(&node.from_table);
         self.where_hint = outer_hint;
         let mut plan = plan?;
+        self.grouped = !node.groups.grouping_sets.is_empty() || !node.groups.group_expressions.is_empty();
         let mut select_list = Vec::new();
         // the columns of a struct UNNEST, whose names are its fields' rather than aliases of the select list
         let mut unnested_fields = Vec::new();
