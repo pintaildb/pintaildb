@@ -30,7 +30,7 @@ pub fn ensure<R>(work: impl FnOnce() -> R) -> R {
 
 /// Runs `work`, which recurses over something that nests `levels` deep, with room for all of them.
 pub fn with_levels<R>(levels: usize, work: impl FnOnce() -> R) -> R {
-    with_room(levels.min(MAX_LEVELS) * PER_LEVEL, work)
+    with_room(levels.min(MAX_LEVELS).saturating_mul(PER_LEVEL), work)
 }
 
 /// Runs `work`, which recurses over the syntax tree of a statement of `length` characters, with room for it. The parser
@@ -38,14 +38,17 @@ pub fn with_levels<R>(levels: usize, work: impl FnOnce() -> R) -> R {
 pub fn with_text<R>(length: usize, max_expression_depth: usize, work: impl FnOnce() -> R) -> R {
     let characters = length.min(max_expression_depth.saturating_mul(4));
     with_room(
-        characters.saturating_mul(PER_CHARACTER).min(MAX_LEVELS * PER_LEVEL),
+        characters
+            .saturating_mul(PER_CHARACTER)
+            .min(MAX_LEVELS.saturating_mul(PER_LEVEL)),
         work,
     )
 }
 
 fn with_room<R>(room: usize, work: impl FnOnce() -> R) -> R {
     // the system gives the memory of a stack as it is used, so a large one costs little
-    grow(LEFT + room, LEFT + room + SEGMENT, work)
+    let left = room.saturating_add(LEFT);
+    grow(left, left.saturating_add(SEGMENT), work)
 }
 
 #[cfg(not(target_family = "wasm"))]
