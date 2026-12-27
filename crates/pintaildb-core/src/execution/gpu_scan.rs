@@ -83,6 +83,10 @@ const CODE_BITS: u32 = MAX_ENTRIES.ilog2() + 1;
 /// groups (§12.21).
 const AUTO_MIN_ROWS: usize = 4_000_000;
 const AUTO_MIN_SLOW_ROWS: usize = 1_000_000;
+/// The fewest where [`AUTO_MANY_THREADS`] or more do little a row, and the fewest rows that a filter leaves where the groups are
+/// many: below, starting the GPU takes longer than it saves (§12.32).
+const AUTO_MIN_CHEAP_ROWS: usize = 20_000_000;
+const AUTO_MIN_GROUPED_ROWS: usize = 150_000;
 /// With so many threads or fewer, the GPU is faster however many groups there are, and rows a filter leaves.
 const AUTO_FEW_THREADS: usize = 2;
 /// With more, where groups are too many for a threadgroup, the fewest of one column; where they go into a hash table, the
@@ -256,13 +260,6 @@ struct Start {
     shape: Shape,
     /// the share of the rows that the filter leaves, as far as it is known; otherwise all
     passing: f64,
-}
-
-/// What a few of the row groups tell of a scan.
-struct Sample {
-    start: Start,
-    /// where their blocks are
-    place: ColumnPlace,
 }
 
 /// Rows a filter was tried on.
@@ -1775,7 +1772,19 @@ impl Scan {
             return None;
         }
         // an error is the query's to find
-        let Sample { start, place } = self.sample(&*source, &groups).ok()??;
+        let start = self.sample(&*source, &groups).ok()??;
+        let passing_rows = (rows as f64 * start.passing) as usize;
+        let many_groups = start.shape.hashed.is_some() || start.shape.groups() >= AUTO_MIN_GROUPS;
+        if !few_threads && many_groups && passing_rows < AUTO_MIN_GROUPED_ROWS {
+            return None;
+        }
+        if rows < AUTO_MIN_CHEAP_ROWS
+            && temporary::current().threads() >= AUTO_MANY_THREADS
+            && !many_groups
+            && !self.takes_long(&start.shape)
+        {
+            return None;
+        }
         let faster = match start.shape.hashed {
             // the CPU has a hash table to fill too, and adds more to a group it found for less
             Some(_) => {
@@ -1788,9 +1797,7 @@ impl Scan {
             return None;
         }
         match Gpu::opened() {
-            Some(gpu) if gpu.scanner().is_compiled(&self.query, &start.shape).ok()? => {
-                (place == ColumnPlace::Memory).then_some((gpu, start))
-            }
+            Some(gpu) if gpu.scanner().is_compiled(&self.query, &start.shape).ok()? => Some((gpu, start)),
             _ => {
                 self.prepare(start.shape);
                 None
@@ -1805,23 +1812,34 @@ impl Scan {
     }
 
     /// Whether the GPU is expected to be faster with a [`GroupTable`] of `groups` groups, where the filter leaves `passing` of
-    /// the rows (§12.21). The CPU's threads do well with all rows by one integer column of few values, and about as well where
+    /// the rows (§12.21). The CPU's threads do well with all rows by columns of few values, and about as well where
     /// the table has few rows a group.
     fn shared_is_faster(&self, groups: usize, passing: f64) -> bool {
         let threads = temporary::current().threads();
-        let most = if threads >= AUTO_MANY_THREADS && groups < AUTO_CACHED_GROUPS {
+        let cached = threads >= AUTO_MANY_THREADS && groups < AUTO_CACHED_GROUPS;
+        let most = if cached {
             AUTO_MAX_PASSING_CACHED
         } else {
             AUTO_MAX_PASSING
         };
-        // which it has to compute where it is of a time
-        let computed = |key: &Program| key.0.iter().any(|op| matches!(op, Op::DivBy(_)) || of_calendar(op));
         (threads <= AUTO_FEW_THREADS
             || passing <= most
-            || self.keys.len() > 1
+            || (self.keys.len() > 1 && !cached)
             || groups >= AUTO_MIN_GROUPS
-            || self.query.keys.iter().any(computed))
+            || self.has_computed_key())
             && groups <= self.table.row_count() / 2
+    }
+
+    /// Whether the CPU has to compute a key, as that is of a time.
+    fn has_computed_key(&self) -> bool {
+        let computed = |key: &Program| key.0.iter().any(|op| matches!(op, Op::DivBy(_)) || of_calendar(op));
+        self.query.keys.iter().any(computed)
+    }
+
+    /// Whether the CPU's threads take long for a row, with few groups: for keys to compute, or for a table of groups that a
+    /// threadgroup has memory for. With none it only adds up, and a [`GroupTable`] costs the GPU more than such a row saves.
+    fn takes_long(&self, shape: &Shape) -> bool {
+        self.has_computed_key() || (!self.keys.is_empty() && !shape.shared)
     }
 
     /// Tells what the scan groups by: a table as long as it is, columns, and about how many of the rows. Two that are the same
@@ -1835,15 +1853,22 @@ impl Scan {
         hasher.finish()
     }
 
-    /// What a few of the row groups `groups`, spread over them, need, and where they are, if the GPU can read nearly
-    /// all their columns as they are.
-    fn sample(&self, source: &dyn TableSource, groups: &[usize]) -> Result<Option<Sample>> {
+    /// What a few of the row groups `groups`, spread over them, need, if they are in memory and the GPU can read nearly all their
+    /// columns as they are. Where they are not, the query has to read them first, and nothing is known of a next one: neither
+    /// this nor compiling a kernel would be of use to it.
+    fn sample(&self, source: &dyn TableSource, groups: &[usize]) -> Result<Option<Start>> {
         let mut start = self.start();
         let mut tried = Tried::default();
         let filter = self.query.filter.as_ref();
         let reads = |c: usize| filter.is_some_and(|f| f.0.contains(&Op::Column(c as u8)));
-        let mut place = ColumnPlace::Memory;
         let sampled = SAMPLE_GROUPS.min(groups.len());
+        for at in 0..sampled {
+            for input in &self.inputs {
+                if source.column_place(groups[at * groups.len() / sampled], input.column)? != ColumnPlace::Memory {
+                    return Ok(None);
+                }
+            }
+        }
         let mut unreadable = 0;
         for at in 0..sampled {
             let group = groups[at * groups.len() / sampled];
@@ -1852,10 +1877,6 @@ impl Scan {
             let rows = SAMPLE_ROWS.min(source.group_rows(group) - vector * STANDARD_VECTOR_SIZE);
             let mut columns: Vec<Option<Vec<i64>>> = vec![Some(Vec::new()); self.inputs.len()];
             for (c, input) in self.inputs.iter().enumerate() {
-                place = place.max(source.column_place(group, input.column)?);
-                if place == ColumnPlace::Remote {
-                    return Ok(None);
-                }
                 let column = if input.validity {
                     Some(validity(source, group, input.column)?)
                 } else {
@@ -1902,7 +1923,7 @@ impl Scan {
         }
         self.lay_out(&start.entries, &mut start.shape);
         start.passing = tried.passing().unwrap_or(1.0);
-        Ok(fits(&self.query, start.shape.groups(), self.table.row_count()).then_some(Sample { start, place }))
+        Ok(fits(&self.query, start.shape.groups(), self.table.row_count()).then_some(start))
     }
 
     /// Opens the GPU and compiles the kernel for batches of `shape` on a thread of its own, one at a time.

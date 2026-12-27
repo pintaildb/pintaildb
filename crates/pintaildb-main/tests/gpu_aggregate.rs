@@ -265,6 +265,12 @@ fn auto_picks_the_gpu_where_it_is_faster() {
     let planned = |context: &mut ClientContext, sql: &str| explain(context, sql).contains("Gpu Scan Aggregate");
     // `d` is stored as differences and `runs` as runs, which the GPU decodes itself, and `n` has a NULL
     let sql = "SELECT s, sum(v * 2), sum(d), sum(runs), sum(n), count(n), count(*) FROM big WHERE v < 4000 GROUP BY s";
+    // blocks that are only on disk are the CPU's to read, and no kernel is compiled meanwhile
+    gpu(&mut context, "auto");
+    for _ in 0..5 {
+        assert!(!planned(&mut context, sql));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     let cpu = {
         gpu(&mut context, "off");
         rows(&mut context, sql)
@@ -293,28 +299,30 @@ fn auto_picks_the_gpu_where_it_is_faster() {
     assert!(analyzed.contains("GPU Time"), "{analyzed}");
     // another constant is the same kernel
     assert!(planned(&mut context, &sql.replace("4000", "3999")));
-    // which a CPU of many threads is faster with depends on how many rows a filter leaves, and one of few threads is slower
-    for (sql, few_threads, many_threads) in [
-        ("SELECT v, sum(d) FROM big GROUP BY v", true, false),
-        ("SELECT v, sum(d) FROM big WHERE n < 270 GROUP BY v", true, true),
-        (
-            "SELECT v, sum(d) FROM big WHERE s <> 'a' AND n < 800 GROUP BY v",
-            true,
-            false,
-        ),
-        ("SELECT v, sum(d) FROM big WHERE s = 'a' GROUP BY v", true, true),
-        ("SELECT s, sum(v) FROM small GROUP BY s", true, false),
+    // a CPU of one thread is slower with all of these; with four it depends on how many rows a filter leaves, and with eight
+    // starting the GPU takes longer than they do
+    for (sql, four_threads) in [
+        ("SELECT v, sum(d) FROM big GROUP BY v", false),
+        ("SELECT v, sum(d) FROM big WHERE n < 270 GROUP BY v", true),
+        ("SELECT v, sum(d) FROM big WHERE s <> 'a' AND n < 800 GROUP BY v", true),
+        ("SELECT v, sum(d) FROM big WHERE s = 'a' GROUP BY v", true),
+        ("SELECT sum(v), max(d) FROM big WHERE n < 270", true),
+        ("SELECT s, sum(v) FROM small GROUP BY s", false),
     ] {
         context.query("SET threads = 1").unwrap();
+        // what is not in memory yet is the CPU's to read
+        rows(&mut context, sql);
         let mut tries = 0;
-        while planned(&mut context, sql) != few_threads {
+        while !planned(&mut context, sql) {
             tries += 1;
             assert!(tries < 1000, "the kernel is never ready: {sql}");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         // that kernel is the one for this too
         context.query("SET threads = 8").unwrap();
-        assert_eq!(planned(&mut context, sql), many_threads, "{sql}");
+        assert!(!planned(&mut context, sql), "{sql}");
+        context.query("SET threads = 4").unwrap();
+        assert_eq!(planned(&mut context, sql), four_threads, "{sql}");
         let auto = rows(&mut context, sql);
         gpu(&mut context, "off");
         assert_eq!(auto, rows(&mut context, sql), "{sql}");
@@ -334,6 +342,7 @@ fn auto_picks_the_gpu_where_it_is_faster() {
             false,
         ),
     ] {
+        rows(&mut context, many);
         let mut tries = 0;
         while !planned(&mut context, many) {
             tries += 1;
@@ -367,9 +376,10 @@ fn auto_picks_the_gpu_where_it_is_faster() {
         assert_eq!(rows(&mut context, &many), first);
         gpu(&mut context, "auto");
     }
-    // these stay on the CPU however often they run: few rows, few rows the zone maps leave, strings of too many
-    // values for their dictionary, and one integer column of few values
+    // these stay on the CPU however often they run: few rows, few rows the zone maps leave, few rows a filter leaves for many
+    // groups, strings of too many values for their dictionary, and one integer column of few values
     for sql in [
+        "SELECT wide, sum(d) FROM big WHERE n < 9 GROUP BY wide",
         "SELECT sum(v) FROM small",
         "SELECT sum(v) FROM big WHERE i < 1000000",
         "SELECT names, count(*) FROM big GROUP BY names",
