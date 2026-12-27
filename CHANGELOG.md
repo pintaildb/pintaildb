@@ -16,6 +16,8 @@
 
 ### Fixes
 
+- INSERT, UPDATE, DELETE and COPY inside `WITH` beside a `MERGE` are no longer dropped without an error: their changes were lost. They also
+  work beside `CREATE TABLE ... AS` now ([#233](https://github.com/pintaildb/pintaildb/pull/233)).
 - In the notebook, Explain analyze, export, and a chart or filter of the whole result no longer run a statement again
   when it writes after `WITH`, such as `WITH c AS (...) INSERT ...`: each repeated the write ([#225](https://github.com/pintaildb/pintaildb/pull/225)).
 
