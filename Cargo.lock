@@ -2267,6 +2267,7 @@ dependencies = [
  "arrow",
  "bytes",
  "criterion",
+ "flate2",
  "libc",
  "pintaildb-aws",
  "pintaildb-azure",

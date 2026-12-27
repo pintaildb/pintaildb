@@ -39,6 +39,14 @@ pub struct Value {
     data: ValueData,
 }
 
+/// A damaged file has a UNION whose tag is no member of its type (`UnionVector::TagOutOfRange`).
+pub fn union_tag_error(tag: i128, members: usize) -> Error {
+    Error::new(
+        crate::ErrorKind::DataCorruption,
+        format!("UNION tag {tag} is out of range for a UNION with {members} members"),
+    )
+}
+
 impl Value {
     /// Builds a value, checking that `data` fits the physical type of `ty`.
     pub fn new(ty: LogicalType, data: ValueData) -> Result<Self> {
@@ -322,9 +330,12 @@ impl Value {
     }
 
     /// The member a UNION's tag selects, if there is one.
-    fn union_member<'a>(&self, fields: &'a [Value]) -> Option<&'a Value> {
-        let tag = fields[0].as_i128()?;
-        fields.get(tag as usize + 1)
+    fn union_member<'a>(&self, fields: &'a [Value]) -> Result<Option<&'a Value>> {
+        let Some(tag) = fields[0].as_i128() else {
+            return Ok(None);
+        };
+        let member = usize::try_from(tag).ok().and_then(|tag| fields.get(tag + 1));
+        member.map(Some).ok_or_else(|| union_tag_error(tag, fields.len() - 1))
     }
 
     /// The value inside of a nested value's rendering: strings are escaped where they need it.
@@ -334,7 +345,7 @@ impl Value {
         }
         if let (LogicalTypeId::Union, ValueData::Struct(fields)) = (self.ty.id(), &self.data) {
             // `NestedToVarcharCast::WrapChildCast`: a UNION shows its member as a child would
-            return match self.union_member(fields) {
+            return match self.union_member(fields)? {
                 Some(member) => member.child_string(),
                 None => Ok("NULL".into()),
             };
@@ -456,7 +467,7 @@ impl Value {
                 let items = items.iter().map(Value::child_string).collect::<Result<Vec<_>>>()?;
                 format!("[{}]", items.join(", "))
             }
-            (ValueData::Struct(fields), LogicalTypeId::Union) => match self.union_member(fields) {
+            (ValueData::Struct(fields), LogicalTypeId::Union) => match self.union_member(fields)? {
                 Some(member) => member.try_to_string()?,
                 None => "NULL".into(),
             },

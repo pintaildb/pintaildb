@@ -7,6 +7,7 @@ pub mod bitpacking;
 pub mod block_manager;
 pub mod buffer_manager;
 pub mod buffer_pool;
+mod checked_values;
 pub mod checkpoint;
 pub mod checksum;
 mod column_scan;

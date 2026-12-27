@@ -832,19 +832,20 @@ impl SingleFileBlockManager {
         Ok(())
     }
 
-    /// `MarkBlockAsUsed`: a block a log says holds rows is no longer free, and the file has at least the blocks up
-    /// to it.
-    pub fn mark_used(&self, block: u64) {
+    /// `MarkBlockAsUsed`: a block a log says holds rows is no longer free. The file has it, as the blocks of a
+    /// log are synced before it names them.
+    pub fn mark_used(&self, block: i64) -> Result<()> {
         let mut state = self.state.lock();
-        while state.header.block_count < block {
-            let free = state.header.block_count;
-            state.free_list.insert(free);
-            state.header.block_count += 1;
+        match u64::try_from(block) {
+            Ok(block) if block < state.header.block_count => {
+                state.free_list.remove(&block);
+                Ok(())
+            }
+            _ => Err(corrupted(&format!(
+                "Corrupt WAL file: block id {block} of a row group is outside of the {} blocks of the database file",
+                state.header.block_count
+            ))),
         }
-        if state.header.block_count == block {
-            state.header.block_count += 1;
-        }
-        state.free_list.remove(&block);
     }
 
     /// `GetFreeBlockId`: the lowest free block, or one past the others, taken ahead of a commit.

@@ -77,6 +77,8 @@ pub(super) struct ColumnReader {
     buffer: Arc<BufferManager>,
     column: StoredColumn,
     ty: LogicalType,
+    /// whether it has ENUMs, whose numbers are checked
+    holds_enums: bool,
     rows: usize,
     /// the rows of the group that are read, all or those of a part of it
     part: Range<usize>,
@@ -1046,6 +1048,7 @@ impl ColumnReader {
             buffer,
             column,
             ty: ty.clone(),
+            holds_enums: super::checked_values::holds_enums(ty),
             rows,
             part: 0..rows,
             next: 0,
@@ -1057,7 +1060,16 @@ impl ColumnReader {
 
     /// `Scan`: the next `count` rows.
     pub(super) fn scan(&mut self, count: usize) -> Result<Vector> {
-        self.read(count, None)
+        let vector = self.read(count, None)?;
+        self.checked(vector, count)
+    }
+
+    /// `vector` of `count` rows, if its ENUMs have values of their types.
+    fn checked(&self, vector: Vector, count: usize) -> Result<Vector> {
+        if self.holds_enums {
+            super::checked_values::check_enums(&vector, count)?;
+        }
+        Ok(vector)
     }
 
     /// The next `count` rows, or with `keep` only those of them (ascending offsets), as a vector of only those.
@@ -1367,16 +1379,17 @@ impl ColumnVectors for ColumnReader {
         // `Skip`: the rows before the window aren't decoded
         self.next = window.start;
         if rows.len() == window.len() {
-            return self.read(window.len(), None);
+            return self.scan(window.len());
         }
         // numbers: those rows selected as they are decoded, given as rows of the group
         if matches!(self.data, Data::Fixed { .. }) {
             let vector = self.select_fixed(rows, 0)?;
             self.next = window.end;
-            return Ok(vector);
+            return self.checked(vector, rows.len());
         }
         let keep: Vec<u32> = rows.iter().map(|&row| row - window.start as u32).collect();
-        self.read(window.len(), Some(keep))
+        let vector = self.read(window.len(), Some(keep))?;
+        self.checked(vector, rows.len())
     }
 }
 
