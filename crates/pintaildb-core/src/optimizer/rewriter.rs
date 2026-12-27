@@ -543,7 +543,11 @@ fn list_comprehension_rewrite(expr: &mut BoundExpr) -> bool {
     result
         .clone()
         .walk_mut(&mut |e| reads_index |= matches!(e.kind, BoundExprKind::Reference(1)));
-    if reads_index || result.is_volatile() {
+    // a field that nothing reads goes, and with it what it does for each element
+    let unread_volatile = children
+        .iter()
+        .any(|child| child.is_volatile() && !std::ptr::eq(child, filter));
+    if reads_index || unread_volatile {
         return false;
     }
     let filter = filter.clone().cast_to(&LogicalType::BOOLEAN, false);
@@ -573,9 +577,10 @@ fn list_comprehension_rewrite(expr: &mut BoundExpr) -> bool {
     true
 }
 
-/// `GetSingleColumnBinding`: the one column a non-volatile expression reads.
+/// `GetSingleColumnBinding`: the one column an expression reads that may run for the rows of another alternative too: it
+/// is not volatile and cannot fail.
 fn single_column_binding(expr: &BoundExpr) -> Option<ColumnBinding> {
-    if expr.is_volatile() {
+    if expr.is_volatile() || can_throw(expr) {
         return None;
     }
     let mut found: Option<ColumnBinding> = None;
@@ -1274,6 +1279,8 @@ fn conjunction_simplification(expr: &mut BoundExpr, in_filter: bool) -> bool {
         match value {
             // FALSE and NULL have the same effect in filters
             None if and || !in_filter => index += 1,
+            // what comes before the constant runs for every row, and a volatile call among it still has to
+            Some(v) if v != and && children[..index].iter().any(BoundExpr::is_volatile) => index += 1,
             Some(v) if v != and => {
                 *expr = BoundExpr::constant(Value::boolean(v));
                 return true;

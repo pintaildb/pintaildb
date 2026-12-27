@@ -177,7 +177,7 @@ fn is_tree(op: &LogicalOperator) -> bool {
                 .any(|e| e.is_volatile() || super::rewriter::contains_barrier(e))
                 && is_tree(&op.children[0])
         }
-        _ => is_binary_tree(op) || is_movable_semi(op),
+        _ => !super::filter_pushdown::joins_on_volatile(op) && (is_binary_tree(op) || is_movable_semi(op)),
     }
 }
 

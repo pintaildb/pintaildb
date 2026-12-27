@@ -208,6 +208,66 @@ pub fn push_down(plan: LogicalOperator) -> LogicalOperator {
     result
 }
 
+/// Whether a join has a condition that is evaluated anew for each pair of rows.
+pub(super) fn joins_on_volatile(op: &LogicalOperator) -> bool {
+    let (conditions, predicate): (&[JoinCondition], _) = match &op.kind {
+        LogicalOperatorKind::Join {
+            conditions, predicate, ..
+        }
+        | LogicalOperatorKind::DelimJoin {
+            conditions, predicate, ..
+        }
+        | LogicalOperatorKind::MarkJoin {
+            conditions, predicate, ..
+        } => (conditions, predicate),
+        LogicalOperatorKind::LateralJoin { predicate, .. } => (&[], predicate),
+        _ => return false,
+    };
+    conditions.iter().any(|c| c.left.is_volatile() || c.right.is_volatile())
+        || predicate.as_ref().is_some_and(BoundExpr::is_volatile)
+}
+
+/// The conditions of an inner join that read one side only are filters of that side: a volatile one runs once for each
+/// row there, as the statement's ON has it (`LogicalComparisonJoin::ExtractJoinConditions`).
+fn push_volatile_conditions(op: &mut LogicalOperator) {
+    let LogicalOperatorKind::Join {
+        join_type: JoinType::Inner,
+        predicate,
+        ..
+    } = &mut op.kind
+    else {
+        return;
+    };
+    let sides = [plan_tables(&op.children[0]), plan_tables(&op.children[1])];
+    let mut conjuncts = Vec::new();
+    if let Some(expr) = predicate.take() {
+        split_conjuncts(expr, &mut conjuncts);
+    }
+    for (side, tables) in sides.iter().enumerate() {
+        let (own, rest): (Vec<_>, Vec<_>) = conjuncts.into_iter().partition(|expr| {
+            let read = Filter::new(expr.clone()).tables;
+            !read.is_empty() && read.is_subset(tables)
+        });
+        conjuncts = rest;
+        let child = std::mem::replace(
+            &mut op.children[side],
+            LogicalOperator::new(LogicalOperatorKind::CrossProduct, Vec::new()),
+        );
+        op.children[side] = add_filter_operator(child, own);
+    }
+    *predicate = (!conjuncts.is_empty()).then(|| conjunction_of(conjuncts));
+}
+
+/// Whether only filters remove rows below a projection: what it computes stays behind them wherever it runs.
+fn only_filters_remove_rows(op: &LogicalOperator) -> bool {
+    match &op.kind {
+        LogicalOperatorKind::Projection { .. }
+        | LogicalOperatorKind::Order { .. }
+        | LogicalOperatorKind::Filter { .. } => only_filters_remove_rows(&op.children[0]),
+        _ => op.children.is_empty(),
+    }
+}
+
 /// `CreateDummyRHS`: one row of NULLs with the columns of `op`, a projection on a dummy scan for
 /// each of its tables, side by side.
 fn dummy_rhs(op: &LogicalOperator) -> LogicalOperator {
@@ -324,6 +384,11 @@ impl FilterPushdown {
             self.filters = rest;
             let result = self.rewrite(op);
             return add_filter_operator(result, barred.into_iter().map(|f| f.filter).collect());
+        }
+        // filters must not change which rows a volatile join condition sees
+        if joins_on_volatile(&op) {
+            push_volatile_conditions(&mut op);
+            return self.finish_pushdown(op);
         }
         match &op.kind {
             LogicalOperatorKind::Aggregate { .. } => self.pushdown_aggregate(op),
@@ -610,7 +675,16 @@ impl FilterPushdown {
         let (mut left, mut right) = (FilterPushdown::default(), FilterPushdown::default());
         let mut join_expressions = Vec::new();
         let mut above = Vec::new();
+        let mut volatile = Vec::new();
         for f in self.filters {
+            // once for each row of the product, which neither side nor a join key would do
+            if f.filter.is_volatile() {
+                match join_side(&f.tables, &left_tables, &right_tables) {
+                    JoinSide::Both => volatile.push(f.filter),
+                    _ => above.push(f.filter),
+                }
+                continue;
+            }
             match join_side(&f.tables, &left_tables, &right_tables) {
                 JoinSide::Left => left.filters.push(f),
                 JoinSide::Right => right.filters.push(f),
@@ -628,10 +702,11 @@ impl FilterPushdown {
         let right_child = op.children.remove(1);
         let left_child = op.children.remove(0);
         let children = vec![left.rewrite(left_child), right.rewrite(right_child)];
-        let result = if join_expressions.is_empty() {
+        let result = if join_expressions.is_empty() && volatile.is_empty() {
             LogicalOperator::new(LogicalOperatorKind::CrossProduct, children)
         } else {
-            let (conditions, predicates) = extract_join_conditions(join_expressions, &left_tables, &right_tables);
+            let (conditions, mut predicates) = extract_join_conditions(join_expressions, &left_tables, &right_tables);
+            predicates.extend(volatile);
             let kind = LogicalOperatorKind::Join {
                 join_type: JoinType::Inner,
                 conditions,
@@ -654,6 +729,17 @@ impl FilterPushdown {
             unreachable!()
         };
         let (conditions, predicate) = (std::mem::take(conditions), predicate.take());
+        // a filter that can fail stays above a join on computed keys
+        let mut deferred = Vec::new();
+        let is_column = |e: &BoundExpr| matches!(e.kind, BoundExprKind::ColumnRef { .. });
+        if conditions
+            .iter()
+            .any(|c| c.comparison == ComparisonOp::Equal && !(is_column(&c.left) && is_column(&c.right)))
+        {
+            let (fallible, rest) = self.filters.into_iter().partition(|f| can_throw(&f.filter));
+            self.filters = rest;
+            deferred = fallible.into_iter().map(|f: Filter| f.filter).collect();
+        }
         let expressions = conditions.into_iter().map(condition_expression).chain(predicate);
         for expr in expressions {
             if !self.add_filter(expr) {
@@ -664,7 +750,8 @@ impl FilterPushdown {
         if !self.combine() {
             return empty_result(&op);
         }
-        self.pushdown_cross_product(LogicalOperator::new(LogicalOperatorKind::CrossProduct, op.children))
+        let result = self.pushdown_cross_product(LogicalOperator::new(LogicalOperatorKind::CrossProduct, op.children));
+        add_filter_operator(result, deferred)
     }
 
     /// `FilterPushdown::PushdownOuterJoin`: a filter `P(coalesce(l, r))` of the keys of a condition `l = r` holds of
@@ -849,6 +936,7 @@ impl FilterPushdown {
         };
         let table_index = *table_index;
         let projected = expressions.clone();
+        let no_join = only_filters_remove_rows(&op.children[0]);
         let mut below = FilterPushdown::default();
         let mut remaining = Vec::new();
         let mut split = Vec::new();
@@ -874,14 +962,13 @@ impl FilterPushdown {
                     b.table_index != table_index || entry.is_none_or(|e| e.is_volatile() || contains_subquery(e))
                 });
             // `splits_off`: what reads a computed column is evaluated once, below the filter, where
-            // the projection computes it as it did
+            // the projection computes it; so is what can fail, which further down would meet rows that a join removes
             let preserve = PRESERVE_COMPUTED.with(std::cell::Cell::get);
             if !on_top
-                && preserve
                 && columns.iter().any(|b| {
-                    projected
-                        .get(b.column_index)
-                        .is_some_and(|e| !matches!(e.kind, BoundExprKind::ColumnRef { .. }))
+                    projected.get(b.column_index).is_some_and(|e| {
+                        (preserve && !matches!(e.kind, BoundExprKind::ColumnRef { .. })) || (!no_join && can_throw(e))
+                    })
                 })
             {
                 split.push(f.filter);
@@ -1410,7 +1497,8 @@ fn mark_to_semi(op: &mut LogicalOperator, reads: &HashMap<ColumnBinding, usize>)
     let is_marker =
         |e: &BoundExpr| matches!(e.kind, BoundExprKind::ColumnRef { binding, depth: 0 } if binding == marker);
     let is_not_marker = |e: &BoundExpr| matches!(&e.kind, BoundExprKind::Operator { op: BoundOperator::Not, children } if is_marker(&children[0]));
-    if conditions.is_empty() || reads.get(&marker) != Some(&1) {
+    // a SEMI join drops rows that a volatile filter beside the marker is to see
+    if conditions.is_empty() || reads.get(&marker) != Some(&1) || expressions.iter().any(BoundExpr::is_volatile) {
         return;
     }
     let join_type = if expressions.iter().any(is_marker) {
