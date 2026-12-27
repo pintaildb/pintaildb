@@ -496,6 +496,7 @@ impl ClientContext {
             schema_only,
         })?;
         let previous = std::mem::replace(&mut self.db, source.clone());
+        self.start_on_database();
         let result = self.copy_database_from(&target, schema_only);
         self.db = previous;
         result
@@ -537,7 +538,7 @@ impl ClientContext {
                 // reads the original
                 let copied = self.catalog();
                 for schema in catalog.schemas() {
-                    let Ok(into) = copied.schema_for(Some(&schema.name)) else {
+                    let Ok(into) = copied.schema_for(Some(&schema.ident())) else {
                         continue;
                     };
                     for sequence in schema.sequence_entries() {
