@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Performance
+
+- Casts from one list type to another, such as `BIGINT[]` to `DOUBLE[]` or `VARCHAR[]` to `INTEGER[]`, are 13 to 140 times as
+  fast on one thread ([#220](https://github.com/pintaildb/pintaildb/pull/220)).
+
 ## 0.3.0
 
 ### Breaking changes
