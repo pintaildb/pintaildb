@@ -828,6 +828,8 @@ struct Flatten<'a> {
 fn becomes_null(expr: &BoundExpr, columns: &[ColumnBinding]) -> bool {
     match &expr.kind {
         BoundExprKind::ColumnRef { binding, depth: 0 } => columns.contains(binding),
+        // a UNION made of a NULL has a member, which is NULL, but is not NULL itself
+        BoundExprKind::Cast { .. } if expr.return_type.id() == pintaildb_common::types::LogicalTypeId::Union => false,
         BoundExprKind::Cast { child, .. } => becomes_null(child, columns),
         BoundExprKind::Function {
             function,
