@@ -8,6 +8,11 @@
   is; `logistic_predict(model, [a, b])` gives the most likely one and `logistic_proba` a map with the probability of each. Whole numbers
   need a cast: `logistic_regression(grade::VARCHAR, [a, b])` ([#212](https://github.com/pintaildb/pintaildb/pull/212)).
 
+### Fixes
+
+- In the notebook, Explain analyze, export, and a chart or filter of the whole result no longer run a statement again
+  when it writes after `WITH`, such as `WITH c AS (...) INSERT ...`: each repeated the write ([#225](https://github.com/pintaildb/pintaildb/pull/225)).
+
 ### Performance
 
 - `CASE`, `if` and `coalesce` that give structs, lists, arrays or maps no longer copy them one value at a time, and are 3 to
