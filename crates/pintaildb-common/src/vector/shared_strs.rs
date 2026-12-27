@@ -95,8 +95,8 @@ impl Vector {
     /// these rows, all of them valid. Long strings point into the bytes of their run, which the vector's string buffer
     /// takes as they are.
     ///
-    /// `each` is given how many tasks there are, one for each run, and what does the task of a number: it may do them on
-    /// threads. The strings of a task it leaves out are empty.
+    /// `each` is given how many tasks there are, one for each run, and what does the task of a number: it may do them
+    /// on threads. The strings of a task it leaves out are empty.
     pub fn write_text_runs<T>(
         &mut self,
         at: usize,
