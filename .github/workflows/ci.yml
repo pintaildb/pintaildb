@@ -152,6 +152,7 @@ jobs:
         run: |
           cargo build --release -p pintaildb-cli
           python3 tools/doccheck.py --pintail target/release/pintaildb
+          python3 tools/doccheck.py --pintail target/release/pintaildb --page machine-learning-tutorial docs/blog
       - uses: actions/upload-artifact@v4
         with:
           retention-days: 3

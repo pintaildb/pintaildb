@@ -4,7 +4,8 @@ PintailDB fits models, predicts with them and judges the predictions, all in SQL
 
 A model is fitted by an aggregate function, which takes the value to learn and a list of inputs: `linear_regression(y, x)`. The model is an
 ordinary value that a table can keep, and a second function predicts with it: `linear_predict(model, x)`. With `GROUP BY` there is a model
-for each group. [Linear regression](ml/linear-regression.md) walks through fitting, predicting and judging a model.
+for each group. [Linear regression](ml/linear-regression.md) walks through fitting, predicting and judging a model,
+and the [complete tutorial](../blog/machine-learning-tutorial.md) goes from a raw table to a list of customers to call.
 
 | To | Use |
 |---|---|
