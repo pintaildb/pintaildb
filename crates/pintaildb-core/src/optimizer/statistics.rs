@@ -1590,6 +1590,29 @@ pub(super) fn cannot_fail_over(plan: &LogicalOperator, exprs: &[&BoundExpr]) -> 
     })
 }
 
+/// `BitstringPropagateStats`: `bitstring_agg(x)` has a bit for each value from the least to the greatest of all of its
+/// input, not of a group's.
+fn set_bitstring_range(aggregate: &mut BoundAggregate, stats: &Stats) {
+    if aggregate.function.name != "bitstring_agg" || aggregate.function.export.is_some() {
+        return;
+    }
+    let (Some(min), Some(max)) = (&stats.min, &stats.max) else {
+        return;
+    };
+    let mut children = aggregate.children.clone();
+    let ty = children[0].return_type.clone();
+    if min.logical_type() != &ty || max.logical_type() != &ty {
+        return;
+    }
+    children.extend([BoundExpr::constant(min.clone()), BoundExpr::constant(max.clone())]);
+    if let Some(set) = BuiltinFunctions::get().aggregate(&aggregate.function.name)
+        && let Ok(bound) = bind_aggregate_function(set, children, None, false)
+    {
+        aggregate.function = bound.function;
+        aggregate.children = bound.children;
+    }
+}
+
 /// The statistics of the columns of a plan after `propagate_statistics` (`statistics_map`).
 pub struct StatisticsMap(StatisticsPropagator);
 
@@ -4085,8 +4108,13 @@ impl StatisticsPropagator {
                 }
                 // `PropagateStatistics(LogicalAggregate)`: the arguments of the aggregates are expressions too
                 for aggregate in aggregates.iter_mut() {
-                    for child in &mut aggregate.children {
-                        self.expression(child, false);
+                    let stats: Vec<Stats> = aggregate
+                        .children
+                        .iter_mut()
+                        .map(|child| self.expression(child, false))
+                        .collect();
+                    if let [stats] = stats.as_slice() {
+                        set_bitstring_range(aggregate, stats);
                     }
                 }
                 let (aggregate_index, aggregates) = (*aggregate_index, aggregates.clone());
