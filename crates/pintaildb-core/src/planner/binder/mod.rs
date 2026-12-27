@@ -1169,16 +1169,17 @@ impl ParameterValues {
 }
 
 /// How column references bind while a select list or HAVING clause is being bound.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ColumnMode {
     /// Columns bind to the FROM clause, and are noted: with a grouping they are an error.
+    #[default]
     SelectList,
     /// Columns that are not groups name aliases or are an error (`HavingBinder`).
     Having,
 }
 
 /// The grouping side of `BaseSelectBinder` and `BoundSelectNode`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct AggregateBindState {
     group_index: usize,
     aggregate_index: usize,

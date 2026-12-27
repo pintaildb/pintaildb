@@ -2614,6 +2614,16 @@ impl Binder<'_> {
         Ok(index)
     }
 
+    /// Binds a select list entry only for its type, before the groups are bound: aggregates and windows may be in it.
+    fn bind_for_type(&mut self, expr: &Expr) -> Result<BoundExpr> {
+        let aggregates = self.aggregates.replace(AggregateBindState::default());
+        let windows = self.windows.replace(WindowBindState::default());
+        let bound = self.bind_expression(expr);
+        self.aggregates = aggregates;
+        self.windows = windows;
+        bound
+    }
+
     /// The `BoundExpandedExpression` of `BindSelectNode`: an UNNEST of a STRUCT in the select list
     /// stands for a column per field of the struct.
     fn struct_unnest_fields(&mut self, expr: &Expr) -> Option<Vec<Expr>> {
@@ -2631,7 +2641,7 @@ impl Binder<'_> {
         let argument = &call.args[0].expr;
         // inside the UNNEST, where another is refused
         self.unnest_level += 1;
-        let bound = self.bind_expression(argument);
+        let bound = self.bind_for_type(argument);
         self.unnest_level -= 1;
         let bound = bound.ok()?;
         let (list_unnests, struct_unnests) = unnest_depths(&bound.return_type, max_depth);
@@ -2647,7 +2657,7 @@ impl Binder<'_> {
             base = Expr::from(ExprKind::Function(unnest));
         }
         let mut expressions: Vec<(Expr, LogicalType, bool)> = {
-            let ty = self.bind_expression(&base).ok()?.return_type;
+            let ty = self.bind_for_type(&base).ok()?.return_type;
             vec![(base, ty, false)]
         };
         for _ in 0..struct_unnests {
