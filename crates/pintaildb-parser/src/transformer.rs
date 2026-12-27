@@ -227,7 +227,14 @@ pub struct Transformer<'g> {
     /// Where the stack was when the statement's transform started; deep trees stop before
     /// using more than `DEFAULT_STACK_BUDGET` of it.
     stack_base: usize,
+    /// How many calls of [`Self::expr`] are in each other, a table reference counting as [`CALLS_STEP`], and up to how
+    /// many the stack is known to reach ([`crate::stack::is_full`]).
+    calls: usize,
+    known_calls: usize,
 }
+
+/// How many calls deeper the transformer goes before it looks again whether the stack is full.
+const CALLS_STEP: usize = 16;
 
 impl<'g> Transformer<'g> {
     pub fn new(grammar: &'g Grammar) -> Self {
@@ -248,6 +255,8 @@ impl<'g> Transformer<'g> {
             regex_full_match: false,
             expression_depth: 0,
             stack_base: crate::matcher::stack_position(),
+            calls: 0,
+            known_calls: 0,
         }
     }
 
@@ -429,7 +438,7 @@ impl<'g> Transformer<'g> {
             0
         };
         self.enter_expression(weight)?;
-        let result = self.expr_inner(node);
+        let result = self.deeper(1, |t| t.expr_inner(node));
         self.expression_depth -= weight;
         // `SetResultLocation`: the innermost rule that made the expression says where it is
         result.map(|mut expr| {
@@ -450,6 +459,22 @@ impl<'g> Transformer<'g> {
         }
         self.expression_depth += weight;
         Ok(())
+    }
+
+    /// Runs `work`, which recurses, unless the stack is nearly full: `calls` says how much of it that may take.
+    #[inline(always)]
+    fn deeper<R>(&mut self, calls: usize, work: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        self.calls += calls;
+        let result = if self.calls <= self.known_calls {
+            work(self)
+        } else if crate::stack::is_full() {
+            Err(Error::new(ErrorKind::Parser, crate::stack::TOO_DEEP))
+        } else {
+            self.known_calls = self.calls + CALLS_STEP;
+            work(self)
+        };
+        self.calls -= calls;
+        result
     }
 
     /// `StackCheck`: a single operator chain may not reach the limit either.
@@ -2778,7 +2803,8 @@ impl<'g> Transformer<'g> {
     }
 
     fn table_ref(&mut self, node: &ParseNode) -> Result<TableRef> {
-        let mut table = self.inner_table_ref(self.alt(self.req(node, "InnerTableRef")?)?)?;
+        let inner = self.alt(self.req(node, "InnerTableRef")?)?;
+        let mut table = self.deeper(CALLS_STEP, |t| t.inner_table_ref(inner))?;
         for join in self.subs(node, "JoinOrPivot") {
             let inner = self.alt(join)?;
             if self.name(inner) == "TableMatchRecognizeClause" {
