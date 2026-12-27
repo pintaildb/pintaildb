@@ -508,6 +508,9 @@ pub enum AggregateState {
     Quantile(Box<KeptQuantile>),
     /// the values of a list, from its first row on ([`Self::List`] until then)
     Listed(Box<KeptColumn>),
+    /// the values of a list without GROUP BY that threads made, in the parts they come in: put together only for the
+    /// result ([`AggregateFunction::lists_in_parts`])
+    Parts(Vec<KeptColumn>),
     /// of a `combine_aggr`: the values of nested types that the states of its rows list, from the first on
     /// ([`Self::Rows`] until then)
     Nested(Box<super::buffered_states::NestedValues>),
@@ -532,7 +535,18 @@ pub enum AggregateState {
 impl AggregateState {
     /// Whether it keeps the values of a list, to be written as they are.
     fn is_listed(&self) -> bool {
-        matches!(self, Self::Listed(_) | Self::Nested(_) | Self::Points(_))
+        matches!(
+            self,
+            Self::Listed(_) | Self::Parts(_) | Self::Nested(_) | Self::Points(_)
+        )
+    }
+
+    /// Makes the values of a list the first of its [`Self::Parts`].
+    pub fn start_parts(&mut self) {
+        match std::mem::replace(self, Self::List(None)) {
+            Self::Listed(column) => *self = Self::Parts(vec![*column]),
+            other => *self = other,
+        }
     }
 
     /// How many values its result is worked out from, each time it is asked for: of a state that keeps its values, all
@@ -542,6 +556,7 @@ impl AggregateState {
             Self::Rows(values) | Self::List(Some(values)) => Some(values.len()),
             Self::Quantile(kept) => Some(kept.len()),
             Self::Listed(column) => Some(column.len()),
+            Self::Parts(parts) => Some(parts.iter().map(KeptColumn::len).sum()),
             Self::Nested(values) => Some(values.len()),
             Self::Points(points) => Some(points.len()),
             Self::Joined(joined) => Some(joined.len() / 16 + 1),
@@ -3237,6 +3252,7 @@ fn state_to_value_of(
         // (states to export keep their rows)
         S::Quantile(_)
         | S::Listed(_)
+        | S::Parts(_)
         | S::Nested(_)
         | S::Points(_)
         | S::Joined(_)
@@ -3944,6 +3960,7 @@ fn encode_state(state: &AggregateState) -> Result<Vec<u8>> {
         AggregateState::Deviation(_)
         | AggregateState::Quantile(_)
         | AggregateState::Listed(_)
+        | AggregateState::Parts(_)
         | AggregateState::Nested(_)
         | AggregateState::Points(_)
         | AggregateState::Joined(_)
@@ -4104,6 +4121,15 @@ pub fn combine_states(kind: AggregateKind, left: AggregateState, right: Aggregat
             a.append(*b)?;
             S::Listed(a)
         }
+        (S::Parts(mut a), S::Parts(b)) => {
+            a.extend(b);
+            S::Parts(a)
+        }
+        (S::Parts(mut a), S::Listed(b)) => {
+            a.push(*b);
+            S::Parts(a)
+        }
+        (S::Listed(a), S::Parts(b)) => S::Parts(std::iter::once(*a).chain(b).collect()),
         (S::Nested(mut a), S::Nested(b)) => {
             a.append(&b);
             S::Nested(a)
@@ -4284,7 +4310,7 @@ impl<'a> StateFinalizer<'a> {
                 })
                 .collect();
             let mut column = Vector::new(result_type.clone(), count.max(1));
-            write_lists(&mut points, &mut column)?;
+            write_lists(&mut points, &mut column, &super::ranks::alone)?;
             *result = column;
             return Ok(true);
         }
@@ -6604,6 +6630,15 @@ impl AggregateFunction {
         Ok(())
     }
 
+    /// Whether its state is a list of the values of its rows as columns, NULLs included, so that threads can each make a
+    /// part of it ([`AggregateState::Parts`]).
+    pub fn lists_in_parts(&self, input: &LogicalType) -> bool {
+        self.kind == AggregateKind::List
+            && self.user.is_none()
+            && self.export.is_none()
+            && matches!(self.kept_form(input), Some(KeptForm::Listed))
+    }
+
     /// What a state of a list of nested values takes besides those values; 0 for other states.
     pub fn list_state_bytes(&self, input: &LogicalType) -> usize {
         match self.kept_form(input) {
@@ -6652,15 +6687,8 @@ impl AggregateFunction {
         match self.kept_form(ty) {
             None | Some(KeptForm::Folded) => 0,
             Some(KeptForm::Listed) if ty.is_nested() => {
-                let all: Vec<usize>;
-                let rows = match rows {
-                    Some(rows) => rows,
-                    None => {
-                        all = (0..count).collect();
-                        &all
-                    }
-                };
-                KeptRows::new(input, count).bytes(rows)
+                let values = KeptRows::new(input, count);
+                rows.map_or_else(|| values.bytes_of_range(0..count), |rows| values.bytes(rows))
             }
             Some(KeptForm::Listed) => taken * kept_width(ty) + text_bytes(input, rows, count) * 3 / 2,
             Some(KeptForm::Quantile) => {
@@ -6749,17 +6777,7 @@ impl AggregateFunction {
                 })?;
             }
             Some(KeptForm::Listed) => {
-                #[inline(always)]
-                fn column<'a>(state: &'a mut AggregateState, ty: &LogicalType) -> Result<&'a mut KeptColumn> {
-                    if let AggregateState::List(None) = state {
-                        let column = KeptColumn::new(ty).ok_or_else(state_failure)?;
-                        *state = AggregateState::Listed(Box::new(column));
-                    }
-                    match state {
-                        AggregateState::Listed(column) => Ok(column),
-                        _ => Err(state_failure()),
-                    }
-                }
+                let column = kept_list;
                 if ty.is_nested() {
                     super::kept::keep_nested(&KeptRows::new(input, count), rows, states, |state| column(state, ty))?;
                 } else {
@@ -6872,18 +6890,44 @@ impl AggregateFunction {
         if let StateList::States(states) = &mut *states
             && states[range.clone()].iter().any(AggregateState::is_listed)
         {
-            return write_lists(&mut states[range], column);
+            return write_lists(&mut states[range], column, run);
         }
         self.finalize_list_into(states, range, return_type, input, column)
     }
 }
 
-/// The lists `states` keep, which give them up, into `column`.
-fn write_lists(states: &mut [AggregateState], column: &mut Vector) -> Result<()> {
+/// Where the values of the list `state` go, of type `ty`.
+#[inline(always)]
+fn kept_list<'a>(state: &'a mut AggregateState, ty: &LogicalType) -> Result<&'a mut KeptColumn> {
+    if let AggregateState::List(None) = state {
+        let column = KeptColumn::new(ty).ok_or_else(state_failure)?;
+        *state = AggregateState::Listed(Box::new(column));
+    }
+    match state {
+        AggregateState::Listed(column) => Ok(column),
+        AggregateState::Parts(parts) => parts.last_mut().ok_or_else(state_failure),
+        _ => Err(state_failure()),
+    }
+}
+
+/// The lists `states` keep, which give them up, into `column`; those of many values with the threads of `run`.
+fn write_lists(states: &mut [AggregateState], column: &mut Vector, run: super::ranks::Run) -> Result<()> {
+    /// a list of fewer values goes into the column on this thread, its texts copied
+    const MANY_VALUES: usize = 1 << 14;
     let mut at = reserve_lists(states, column);
     for (row, state) in states.iter_mut().enumerate() {
-        let state = std::mem::replace(state, AggregateState::List(None));
-        at = write_list(&state, column, row, at);
+        let parts = match std::mem::replace(state, AggregateState::List(None)) {
+            AggregateState::Listed(kept) if kept.len() >= MANY_VALUES => vec![*kept],
+            AggregateState::Parts(parts) => parts,
+            state => {
+                at = write_list(&state, column, row, at);
+                continue;
+            }
+        };
+        let len: usize = parts.iter().map(KeptColumn::len).sum();
+        KeptColumn::write_parts(parts, column.list_child_mut(), at, run)?;
+        column.data_mut::<ListEntry>()[row] = ListEntry::new(at as u64, len as u64);
+        at += len;
     }
     Ok(())
 }
@@ -6900,6 +6944,7 @@ fn copy_lists(states: &[AggregateState], column: &mut Vector) {
 fn reserve_lists(states: &[AggregateState], column: &mut Vector) -> usize {
     let total = states.iter().map(|state| match state {
         AggregateState::Listed(kept) => kept.len(),
+        AggregateState::Parts(parts) => parts.iter().map(KeptColumn::len).sum(),
         AggregateState::Nested(values) => values.len(),
         AggregateState::Points(points) => points.picked(),
         _ => 0,
@@ -6915,6 +6960,14 @@ fn write_list(state: &AggregateState, column: &mut Vector, row: usize, at: usize
         AggregateState::Listed(kept) => {
             kept.write(column.list_child_mut(), at);
             kept.len()
+        }
+        AggregateState::Parts(parts) => {
+            let mut next = at;
+            for part in parts {
+                part.write(column.list_child_mut(), next);
+                next += part.len();
+            }
+            next - at
         }
         AggregateState::Nested(values) => {
             values.write(column.list_child_mut(), at);
@@ -7801,6 +7854,17 @@ impl AggregateFunction {
         match (self.kind, input, state) {
             (_, Some(input), AggregateState::Collecting(collected)) => {
                 self.collect_values(input, count, None, collected)?;
+                Ok(true)
+            }
+            // a list: the vector column by column
+            (List, Some(input), state) if self.lists_in_parts(input.logical_type()) => {
+                let ty = input.logical_type();
+                let column = kept_list(state, ty)?;
+                if ty.is_nested() {
+                    column.extend_rows(&KeptRows::new(input, count), 0..count);
+                } else {
+                    column.extend(&input.to_unified(count), 0..count);
+                }
                 Ok(true)
             }
             (CountStar, None, AggregateState::Count(n)) => {
