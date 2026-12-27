@@ -411,9 +411,9 @@ pub fn build_transform(column: &SchemaColumn, field: &Field, file_type: &Logical
         }
         (LogicalTypeId::List, LogicalTypeId::List) => {
             let child = &column.children[0];
-            // the element of a list is the child of its repeated group, by either name
             let found = match &child.key {
-                SchemaKey::Name(name) if matches!(name.as_str(), "list" | "element") => Some(0),
+                // a list has one element, whatever the key, the file and its repeated group call it
+                SchemaKey::Name(_) => Some(0),
                 // a mapped element is the child of the list whatever the file calls it (`list` → `element`)
                 _ if !child.mapped_names.is_empty() => {
                     find_column(&file_children, child).or_else(|| match file_children.first() {

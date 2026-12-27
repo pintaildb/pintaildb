@@ -3499,7 +3499,11 @@ fn page_encoder(leaf: &Leaf, state: &LeafState, info: &PageInfo) -> PageEncoder 
                 }
             }
             enc::DELTA_BINARY_PACKED => PageEncoder::Dbp {
-                encoder: DbpEncoder::new(values as u64),
+                encoder: if convert.physical() == physical::INT32 {
+                    DbpEncoder::narrow(values as u64)
+                } else {
+                    DbpEncoder::new(values as u64)
+                },
                 initialized: false,
             },
             enc::DELTA_LENGTH_BYTE_ARRAY => PageEncoder::Dlba {

@@ -6536,9 +6536,12 @@ fn file_partition_statistics(scan: &ParquetScanData, file: &str) -> Option<Vec<P
                     .filter(|z| !z.unknown)
                 })
                 .collect();
-            let exact = leaves.iter().all(|leaf| {
+            let exact = leaves.iter().zip(&scan.types).all(|(leaf, ty)| {
+                // (a max that is NaN only because the column may hold one is no value of it)
+                let open =
+                    scan.page_pruning.can_have_nan && matches!(ty.id(), LogicalTypeId::Float | LogicalTypeId::Double);
                 leaf.and_then(|leaf| group.column(leaf).statistics())
-                    .is_some_and(|s| s.min_is_exact() && s.max_is_exact())
+                    .is_some_and(|s| s.min_is_exact() && s.max_is_exact() && (!open || s.nan_count_opt().is_some()))
             });
             (group.num_rows().max(0) as u64, zones, exact)
         })
@@ -6565,6 +6568,12 @@ pub fn scan_max_cardinality(scan: &ParquetScanData) -> Option<u64> {
     })
 }
 
+/// The rows of a file as its footer says. Some writers say that the file has none, but give the rows of its row groups.
+fn footer_rows(metadata: &ParquetMetaData) -> u64 {
+    let of_groups: i64 = metadata.row_groups().iter().map(|group| group.num_rows().max(0)).sum();
+    metadata.file_metadata().num_rows().max(of_groups) as u64
+}
+
 /// `MultiFileCardinality`: the rows of the one file, or of all files when the bind opened them all; otherwise
 /// `ParquetMultiFileInfo::GetCardinality`, the rows of the first for each file, at least 1000 (there are no file
 /// sizes to tell more by).
@@ -6577,7 +6586,7 @@ pub fn scan_cardinality(scan: &ParquetScanData) -> Option<u64> {
         return Some(0);
     };
     let (metadata, _) = scan.footers.metadata(&first).ok()?;
-    let rows = metadata.file_metadata().num_rows().max(0) as u64;
+    let rows = footer_rows(&metadata);
     if matches!(scan.files.count(2), Ok((1, true))) {
         return Some(rows);
     }
@@ -6586,7 +6595,7 @@ pub fn scan_cardinality(scan: &ParquetScanData) -> Option<u64> {
         let mut total = 0u64;
         for file in &scan.files.all().ok()? {
             let (metadata, _) = scan.footers.metadata(file).ok()?;
-            total = total.checked_add(metadata.file_metadata().num_rows().max(0) as u64)?;
+            total = total.checked_add(footer_rows(&metadata))?;
         }
         return Some(total);
     }

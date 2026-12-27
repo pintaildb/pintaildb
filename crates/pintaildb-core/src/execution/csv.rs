@@ -188,7 +188,7 @@ pub fn hive_parts(path: &str) -> Vec<(String, Option<String>)> {
 }
 
 /// `HivePartitioning::Unescape`: `%XX` escapes decoded.
-fn hive_unescape(text: &str) -> String {
+pub fn hive_unescape(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut result = Vec::with_capacity(bytes.len());
     let mut i = 0;
