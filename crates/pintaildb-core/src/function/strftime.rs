@@ -488,7 +488,7 @@ impl Day {
     }
 
     fn of_year(&self) -> i32 {
-        self.days - first_of_year(self.year) + 1
+        self.days.wrapping_sub(first_of_year(self.year)) + 1
     }
 
     #[inline(always)]
@@ -868,7 +868,7 @@ mod tests {
         let (hour, minute, second) = (time / 3_600_000_000, time / 60_000_000 % 60, time / MICROS_PER_SEC % 60);
         let fraction = time % MICROS_PER_SEC;
         let hour12 = if hour % 12 == 0 { 12 } else { hour % 12 };
-        let day_of_year = days - first_of_year(year) + 1;
+        let day_of_year = days.wrapping_sub(first_of_year(year)) + 1;
         let (sunday, monday) = (weekday_from_sunday(days), weekday_from_monday(days));
         let (iso_year, iso) = iso_week(days);
         let again = |format: &str| expected(format, days, time, nanos, offset, zone);

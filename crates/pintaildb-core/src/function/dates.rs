@@ -94,20 +94,26 @@ pub(super) fn weekday_from_monday(days: i32) -> i32 {
 }
 
 /// The days of January 1st, which can lie before the first date there is: dates repeat every
-/// 400 years.
+/// 400 years. The number wraps around then, and so must the difference of a date in the year to it.
 pub(super) fn first_of_year(year: i32) -> i32 {
     match Date::from_ymd(year, 1, 1) {
         Some(date) => date.0,
-        None if year < 0 => Date::from_ymd(year + 400, 1, 1).expect("in range").0 - 146_097,
-        None => Date::from_ymd(year - 400, 1, 1).expect("in range").0 + 146_097,
+        None if year < 0 => Date::from_ymd(year + 400, 1, 1)
+            .expect("in range")
+            .0
+            .wrapping_sub(146_097),
+        None => Date::from_ymd(year - 400, 1, 1)
+            .expect("in range")
+            .0
+            .wrapping_add(146_097),
     }
 }
 
 /// The ISO year and week.
 pub(super) fn iso_week(days: i32) -> (i32, i32) {
-    let thursday = days - weekday_from_monday(days) + 3;
+    let thursday = days.wrapping_sub(weekday_from_monday(days)).wrapping_add(3);
     let (year, _, _) = Date(thursday).to_ymd();
-    (year, (thursday - first_of_year(year)) / 7 + 1)
+    (year, thursday.wrapping_sub(first_of_year(year)) / 7 + 1)
 }
 
 #[derive(Clone, Copy)]
@@ -140,7 +146,7 @@ pub(super) fn date_part_of(part: DatePart, days: i32, time: i64) -> Result<Part>
         DatePart::Quarter => (month - 1) / 3 + 1,
         DatePart::Dow => i64::from(weekday_from_sunday(days)),
         DatePart::IsoDow => i64::from(weekday_from_monday(days)) + 1,
-        DatePart::Doy => i64::from(days - first_of_year(year as i32)) + 1,
+        DatePart::Doy => i64::from(days.wrapping_sub(first_of_year(year as i32))) + 1,
         DatePart::Week => i64::from(iso_week(days).1),
         DatePart::IsoYear => i64::from(iso_week(days).0),
         DatePart::YearWeek => {
