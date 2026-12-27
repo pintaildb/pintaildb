@@ -803,6 +803,12 @@ impl Binder<'_> {
                     if result.names.is_some() || result.columns.is_some() {
                         return Err(binder_error("read_csv column_names/names can only be supplied once"));
                     }
+                    // JSON casts to the VARCHAR[] that the parameter is
+                    let value = if crate::function::json::is_json_type(value.logical_type()) {
+                        crate::function::cast::cast_value(&value, &LogicalType::list(LogicalType::VARCHAR))?
+                    } else {
+                        value.clone()
+                    };
                     if value.is_null() {
                         return Err(binder_error(format!("read_csv \"{option}\" cannot be NULL")));
                     }
