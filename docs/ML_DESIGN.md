@@ -479,6 +479,9 @@ src/scaler.rs      fit_scaler, scale
 src/eigen.rs       eigenvalues and eigenvectors of a symmetric matrix
 src/pca.rs         pca, pca_transform
 src/bayes.rs       naive_bayes, naive_bayes_predict, naive_bayes_proba
+src/imported.rs    import_model, predict, predict_class, predict_proba
+src/xgboost.rs     the models that XGBoost saves
+src/document.rs    JSON and UBJSON
 src/lda.rs         lda, lda_predict, lda_proba, lda_transform
 src/logistic.rs    logistic_regression, logistic_predict, logistic_proba
 src/kmeans.rs      kmeans, kmeans_predict
@@ -524,6 +527,10 @@ Each is a pull request that is useful alone.
 | 9 | `feat(sql): gradient boosting` | §3.9, checked against scikit-learn |
 | 10 | `feat(sql): logistic regression with several classes` | §3.6, checked against scikit-learn |
 | 11 | `feat(sql): linear discriminant analysis` | §3.4a, checked against scikit-learn |
+| 12 | `feat(sql): predict with XGBoost models` | §11, the same leaves as XGBoost, also at thresholds and for missing values |
+| 13 | `feat(sql): predict with LightGBM models` | §11, the same for its text files |
+| 14 | `feat(sql): categories in imported models` | §11, splits by category in both |
+| 15 | `feat(sql): predict with ONNX trees and linear models` | §11, what scikit-learn's exporter writes for them |
 
 2 needs 1, for its threads and memory. 3 needs the crate of 2, and 4 the sums of `fit_scaler` in 3. 5 needs the sums of 2. 7 and 8 need the kept rows of 6, and 8 the
 samples of 7. 9 needs the trees of 8.
@@ -545,5 +552,33 @@ samples of 7. 9 needs the trees of 8.
 ## 10. After this
 
 1. **Logistic regression with more than 2000 weights**, such as 10 classes of 784 inputs: L-BFGS (§3.6).
-2. **Models from elsewhere:** ONNX, XGBoost and LightGBM files, with a general `predict`. The name is kept free for it.
+2. **Models from elsewhere:** §11.
 3. **A vector index** (HNSW) for nearest neighbours.
+
+## 11. Models from elsewhere
+
+Agreed on 2026-12-27. `import_model(content)` turns a file of another library into a model, a value as all others here. XGBoost
+is first; LightGBM, splits by category, and the trees and linear models of ONNX follow (§8). Neural networks are not planned, as
+they need a whole runtime. What can't be reproduced is an error when importing, never a prediction that is a little wrong.
+
+- **Files** come from `read_blob`, which has the rules for access and reads S3 and HTTP. `import_model` opens nothing and finds
+  the format from the content.
+- **The model:**
+  ```
+  STRUCT(source VARCHAR, inputs VARCHAR[], classes VARCHAR[], link VARCHAR, start DOUBLE[],
+         trees STRUCT("input" INTEGER[], threshold DOUBLE[], above INTEGER[], missing_above BOOLEAN[], "value" DOUBLE[],
+                      sets INTEGER[][])[])
+  ```
+  The trees are those of §3.8 with `missing_above`, whether a missing input goes to `above`, and `sets`, for splits by category. `sets`
+  is empty until those can be imported; it is there so that the type, which users save in tables, need not change. The trees of
+  the outputs take turns. `link` turns scores into the answer: `identity`, `exp`, `sigmoid` or `softmax`.
+- **Missing inputs:** a NULL or NaN in `x` goes the way the model learned, unlike in our own models, where it gives NULL.
+- **Thresholds of XGBoost:** it rounds an input to 32 bits and goes to the left if that is less than the threshold. Comparing DOUBLEs with
+  the threshold itself gave other leaves for rows next to it. The import stores the largest DOUBLE that goes left, so that `x <= t` is right
+  for every DOUBLE without rounding per row.
+- **The start of XGBoost** (`base_score`) is saved as an answer, not as a score, and goes through the inverse of the link.
+- **Early stopping:** the rounds after the best one are left out, as XGBoost's scikit-learn classes do.
+- **Fields that the reader doesn't know** are an error, as they may change the predictions: XGBoost 3.4 saves a `dart` booster under the
+  name `gbtree`, with the weights of its trees in one more field.
+- **Untrusted files:** every index is checked, each node must be reached once, nesting and lengths have limits, and `predict` checks
+  again, as a STRUCT can be made by hand.
