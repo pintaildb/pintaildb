@@ -1264,6 +1264,24 @@ fn extreme_row(keys: &Vector, count: usize, lower: bool) -> Option<Option<usize>
     }
 }
 
+/// Which rows of a UNION column hold a member that is NULL: `=` gives NULL for those, so a join on it matches them with
+/// nothing. `None` for a column of another type.
+fn null_union_members(keys: &Vector, count: usize) -> Option<Vec<bool>> {
+    if keys.logical_type().id() != LogicalTypeId::Union {
+        return None;
+    }
+    let mut keys = keys.clone();
+    keys.flatten(count);
+    let members = keys.struct_children();
+    let tags = members[0].to_unified(count);
+    let values: Vec<_> = members[1..].iter().map(|member| member.to_unified(count)).collect();
+    Some(
+        (0..count)
+            .map(|row| tags.is_valid(row) && !values[usize::from(tags.data::<u8>()[tags.sel.get(row)])].is_valid(row))
+            .collect(),
+    )
+}
+
 /// The partition of a key. The tables read the low and the high bits of the hash, so the
 /// partition is in the middle ones.
 fn partition_of(key: &JoinKey) -> usize {
@@ -3453,12 +3471,17 @@ impl PhysicalJoin {
             .iter()
             .zip(&vectors)
             .filter(|(c, _)| !c.null_safe())
-            .map(|(_, v)| v.to_unified(chunk.len()))
+            .map(|(_, v)| (v.to_unified(chunk.len()), null_union_members(v, chunk.len())))
             .collect();
+        let compares = |row: usize| {
+            nulls
+                .iter()
+                .all(|(format, members)| format.is_valid(row) && !members.as_ref().is_some_and(|null| null[row]))
+        };
         Ok(keys
             .into_iter()
             .enumerate()
-            .map(|(row, key)| nulls.iter().all(|u| u.is_valid(row)).then_some(JoinKey::Row(key)))
+            .map(|(row, key)| compares(row).then_some(JoinKey::Row(key)))
             .collect())
     }
 
