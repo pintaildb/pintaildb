@@ -65,6 +65,26 @@ fn reads_time_zone(expr: &BoundExpr) -> bool {
     here || expr.children().into_iter().any(reads_time_zone)
 }
 
+/// Whether an expression reads the time of the transaction, parses with the session, or writes a nested TIMESTAMPTZ in
+/// its time zone. Older versions made indexes with such keys, and their files are opened and written as before.
+fn reads_session(expr: &BoundExpr) -> bool {
+    let here = match &expr.kind {
+        BoundExprKind::Function { function, children, .. } => match function.name.as_str() {
+            // the age of one timestamp is taken at the start of the transaction
+            "age" => children.len() == 1,
+            "json_serialize_sql" | "json_serialize_plan" | "json_deserialize_sql" => true,
+            // JSON has the texts of its values, also of nested ones, in the time zone of the session
+            name if crate::function::json::is_json_function(name) => {
+                crate::function::icu::current().is_some() && children.iter().any(|c| zoned(&c.return_type))
+            }
+            _ => false,
+        },
+        BoundExprKind::ListLambda { body, .. } => reads_session(body),
+        _ => false,
+    };
+    here || expr.children().into_iter().any(reads_session)
+}
+
 /// Whether a `date_part` specifier is the epoch, or a constant list of only epochs (`PartCodeStability`).
 fn epoch_parts(specifier: &BoundExpr) -> bool {
     let BoundExprKind::Constant(value) = &specifier.kind else {
@@ -211,7 +231,7 @@ impl Binder<'_> {
         let mut columns = Vec::new();
         let mut unresolved = None;
         for expression in expressions {
-            let (key, display) = match self.bind_index_expression(&table, expression) {
+            let (key, display) = match self.bind_index_expression(&table, expression, self.loading) {
                 Err(error) if self.loading => {
                     // the columns it reads, which can't be dropped while the index is there
                     visit_expr_mut(&mut expression.clone(), &mut |e: &mut Expr| {
@@ -271,7 +291,7 @@ impl Binder<'_> {
         index
             .parsed
             .iter()
-            .map(|expression| Ok(self.bind_index_expression(table, expression)?.0))
+            .map(|expression| Ok(self.bind_index_expression(table, expression, true)?.0))
             .collect()
     }
 
@@ -293,8 +313,13 @@ impl Binder<'_> {
         ))
     }
 
-    /// `IndexBinder::BindExpression`.
-    fn bind_index_expression(&self, table: &TableCatalogEntry, expression: &Expr) -> Result<(BoundExpr, String)> {
+    /// `IndexBinder::BindExpression`. `stored` if the index is one that a file has already.
+    fn bind_index_expression(
+        &self,
+        table: &TableCatalogEntry,
+        expression: &Expr,
+        stored: bool,
+    ) -> Result<(BoundExpr, String)> {
         let mut error = None;
         visit_expr_mut(&mut expression.clone(), &mut |e: &mut Expr| match &e.kind {
             ExprKind::Function(function) if SESSION_FUNCTIONS.contains(&function.name.name.to_lowercase().as_str()) => {
@@ -349,6 +374,7 @@ impl Binder<'_> {
             .collect();
         resolve_expression(&mut bound, &bindings)?;
         if bound.is_volatile()
+            || (!stored && reads_session(&bound))
             || (crate::function::icu::current().is_some()
                 && (reads_time_zone(&bound) || casts_literal_to_time_zone(expression)))
         {
