@@ -279,16 +279,15 @@ impl KeyColumn {
             PhysicalType::Int8 => signed!(i8),
             PhysicalType::Int16 => signed!(i16),
             PhysicalType::Int32 => signed!(i32),
+            // TIMETZ orders by its time at UTC, then by its offset
+            PhysicalType::Int64 if self.is_timetz => {
+                let time = crate::types::TimeTz(self.format.data::<i64>()[idx] as u64);
+                out.extend_from_slice(&time.sort_key().to_be_bytes());
+            }
             PhysicalType::Int64 => signed!(i64),
             PhysicalType::UInt8 => unsigned!(u8),
             PhysicalType::UInt16 => unsigned!(u16),
             PhysicalType::UInt32 => unsigned!(u32),
-            // TIMETZ orders by its time at UTC, then by its offset (`dtime_tz_t::sort_key`)
-            PhysicalType::UInt64 if self.is_timetz => {
-                let bits = self.format.data::<u64>()[idx];
-                let (micros, offset) = (bits >> 24, bits & 0xFF_FFFF);
-                out.extend_from_slice(&(((micros + offset * 1_000_000) << 24) | offset).to_be_bytes());
-            }
             PhysicalType::UInt64 => unsigned!(u64),
             PhysicalType::Int128 => {
                 let v = self.format.data::<i128>()[idx];

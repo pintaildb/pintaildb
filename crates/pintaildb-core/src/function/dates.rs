@@ -2397,10 +2397,10 @@ fn date_and_time(date: &Value, time: &Value) -> Result<Value> {
     if days == Date::NINFINITY.0 {
         return Ok(Value::timestamp(Timestamp::NINFINITY));
     }
-    let time = time.as_i128().expect("a TIME") as i64;
-    i64::from(days)
-        .checked_mul(MICROS_PER_DAY)
-        .and_then(|m| m.checked_add(time))
+    // the first day of the range has only its last hours: midnight itself is before it
+    let time = time.as_i128().expect("a TIME");
+    i64::try_from(i128::from(days) * i128::from(MICROS_PER_DAY) + time)
+        .ok()
         .map(Timestamp)
         .filter(|t| t.is_finite())
         .map(Value::timestamp)
@@ -2423,10 +2423,9 @@ fn date_and_time_tz(date: &Value, time: &Value) -> Result<Value> {
         return Ok(Value::null(tz));
     };
     let time = pintaildb_common::types::TimeTz(*bits as u64);
-    i64::from(days)
-        .checked_mul(MICROS_PER_DAY)
-        .and_then(|m| m.checked_add(time.time().0))
-        .and_then(|m| m.checked_sub(i64::from(time.offset()) * 1_000_000))
+    let since_midnight = i128::from(time.time().0) - i128::from(time.offset()) * 1_000_000;
+    i64::try_from(i128::from(days) * i128::from(MICROS_PER_DAY) + since_midnight)
+        .ok()
         .filter(|m| Timestamp(*m).is_finite())
         .map(|m| Value::new(tz, ValueData::Int64(m)))
         .transpose()?

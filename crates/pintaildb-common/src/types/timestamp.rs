@@ -310,6 +310,9 @@ pub(crate) fn parse_utc_offset(buf: &[u8], pos: &mut usize, strict: bool) -> Opt
     } else if strict {
         return None;
     }
+    if hh >= 24 {
+        return None;
+    }
     let hh = negate(hh);
     if cur >= len {
         *pos = cur;
@@ -335,6 +338,9 @@ pub(crate) fn parse_utc_offset(buf: &[u8], pos: &mut usize, strict: bool) -> Opt
     } else if strict {
         return None;
     }
+    if mm >= 60 {
+        return None;
+    }
     let mm = negate(mm);
     if cur >= len || !colons || at(cur) != b':' {
         *pos = cur;
@@ -350,6 +356,9 @@ pub(crate) fn parse_utc_offset(buf: &[u8], pos: &mut usize, strict: bool) -> Opt
         ss = ss * 10 + i32::from(at(cur) - b'0');
         cur += 1;
     } else if strict {
+        return None;
+    }
+    if ss >= 60 {
         return None;
     }
     *pos = cur;

@@ -1416,7 +1416,7 @@ fn decimal_scale_up(source: &Vector, result: &mut Vector, count: usize) -> Resul
                 }
                 let value = i128::from(values[index]);
                 match value.checked_mul(factor) {
-                    Some(value) if value.abs() < limit => *slot = value as $target,
+                    Some(value) if -limit < value && value < limit => *slot = value as $target,
                     _ => {
                         fits = false;
                         break;
