@@ -64,7 +64,7 @@ impl SpillOwner {
             // the keys of a new hasher are random, from the system
             let run = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), std::process::id());
             Self {
-                pid: std::process::id(),
+                pid: pintaildb_common::platform::process_id(),
                 place: process_ids_place().unwrap_or(0),
                 run,
             }

@@ -1062,7 +1062,7 @@ fn temporary_suffix() -> String {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos()),
     );
-    hasher.write_u32(std::process::id());
+    hasher.write_u32(pintaildb_common::platform::process_id());
     let high = hasher.finish();
     hasher.write_u64(high);
     let low = hasher.finish();

@@ -10,8 +10,32 @@ use std::fmt;
 #[repr(C)]
 union Tail {
     bytes: [u8; 8],
-    ptr: *const u8,
+    ptr: Pointer,
 }
+
+/// The pointer to a longer string's bytes, in 8 bytes on every platform, so that all 16 of a [`StringT`] are always
+/// initialized.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Pointer {
+    to: *const u8,
+    #[cfg(target_pointer_width = "32")]
+    rest: u32,
+}
+
+impl Pointer {
+    #[inline(always)]
+    fn new(to: *const u8) -> Self {
+        Self {
+            to,
+            #[cfg(target_pointer_width = "32")]
+            rest: 0,
+        }
+    }
+}
+
+// what reads a string's bytes as words relies on it, also where pointers have 4 bytes
+const _: () = assert!(size_of::<StringT>() == 16 && align_of::<StringT>() == 8);
 
 /// `string_t`: the C++ baseline's 16-byte string. Bytes 0..4 hold the length and bytes 4..8 the first
 /// four bytes of the string. Strings of up to 12 bytes continue inline in bytes 8..16; longer
@@ -21,7 +45,7 @@ union Tail {
 /// A `StringT` is a view and does not keep its bytes alive, so reading a non-inlined string is
 /// `unsafe`. Use the vector accessors, which tie the bytes to the vector's lifetime.
 #[derive(Clone, Copy)]
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct StringT {
     len: u32,
     prefix: [u8; 4],
@@ -93,7 +117,7 @@ impl StringT {
         Self {
             len: len as u32,
             prefix,
-            tail: Tail { ptr },
+            tail: Tail { ptr: Pointer::new(ptr) },
         }
     }
 
@@ -111,7 +135,7 @@ impl StringT {
         Self {
             len: len as u32,
             prefix,
-            tail: Tail { ptr },
+            tail: Tail { ptr: Pointer::new(ptr) },
         }
     }
 
@@ -207,7 +231,7 @@ impl StringT {
             }
         } else {
             // SAFETY: the caller guarantees the pointee is alive; it holds len bytes.
-            unsafe { std::slice::from_raw_parts(self.tail.ptr, self.len()) }
+            unsafe { std::slice::from_raw_parts(self.tail.ptr.to, self.len()) }
         }
     }
 

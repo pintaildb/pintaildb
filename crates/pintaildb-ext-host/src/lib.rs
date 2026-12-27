@@ -9,6 +9,8 @@
 //! `unsafe` in this crate is the FFI boundary only (CLAUDE.md §3): opening the library, calling through the ABI's
 //! function pointers, and turning the pointers that cross the ABI into safe types.
 
+#![cfg_attr(target_family = "wasm", allow(dead_code, unused_imports, unused_mut))]
+
 mod files;
 pub mod signing;
 mod vector;

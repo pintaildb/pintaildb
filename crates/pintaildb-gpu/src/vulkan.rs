@@ -121,6 +121,7 @@ struct Instance {
 }
 
 impl Instance {
+    #[cfg_attr(target_family = "wasm", allow(unreachable_code, unused_variables))]
     fn new() -> Result<Self> {
         #[cfg(target_family = "wasm")]
         let entry: ash::Entry = return Err("no Vulkan in a WASM build".to_string());

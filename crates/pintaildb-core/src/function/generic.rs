@@ -987,7 +987,7 @@ fn entropy_seed() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
     // splitmix64 of both, so close clocks give far-apart seeds
-    let mut z = nanos ^ u64::from(std::process::id()).rotate_left(32);
+    let mut z = nanos ^ u64::from(pintaildb_common::platform::process_id()).rotate_left(32);
     z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);

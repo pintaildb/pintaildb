@@ -18,6 +18,7 @@
 
 use parking_lot::Mutex;
 use pintaildb_common::Result;
+use pintaildb_common::platform::ONE_THREAD;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, MutexGuard, OnceLock, Weak};
@@ -29,9 +30,6 @@ const WORKER_STACK_SIZE: usize = 8 << 20;
 
 /// How long a thread without work sleeps during an [`install`], whose work rayon gives out without a word to us.
 const INSTALLED_SLEEP: Duration = Duration::from_micros(50);
-
-/// Whether the build can start no threads: WASM without its threads proposal. Queries then run on the calling thread.
-const ONE_THREAD: bool = cfg!(all(target_family = "wasm", not(target_feature = "atomics")));
 
 static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
