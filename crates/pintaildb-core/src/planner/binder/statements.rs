@@ -3380,7 +3380,11 @@ impl Binder<'_> {
                     } else {
                         table_ref.alias.clone()
                     };
-                    let names = Self::alias_columns(table_ref, &alias, working.names)?;
+                    let names = if table_ref.column_name_alias.is_empty() {
+                        working.names
+                    } else {
+                        alias_column_names(&alias, &working.names, &table_ref.column_name_alias)?
+                    };
                     let table_index = self.generate_table_index();
                     self.bind_context.add_binding(Binding {
                         name_index: Default::default(),
@@ -3639,8 +3643,11 @@ impl Binder<'_> {
                 } else {
                     table_ref.alias.clone()
                 };
-                let names = table.logical_columns().iter().map(|c| c.name.to_string()).collect();
-                let names = Self::alias_columns(table_ref, &alias, names)?;
+                let mut names: Vec<String> = table.logical_columns().iter().map(|c| c.name.to_string()).collect();
+                // a column whose name an alias takes gets another: `t(j)` of the columns i and j is j and j_1
+                if !table_ref.column_name_alias.is_empty() {
+                    names = alias_column_names(&alias, &names, &table_ref.column_name_alias)?;
+                }
                 let table_index = self.generate_table_index();
                 let mut binding = table_binding(&table, alias, table_index, names);
                 match &found_in {
