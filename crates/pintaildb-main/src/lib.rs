@@ -15009,7 +15009,7 @@ fn drop_macro_dependents(
     let dependents = macro_dependents(catalog, schema, name, kind);
     // `ExtractDependencies` of a generated column: the table depends on the scalar macro its expression calls
     let tables = if kind == Some(false) {
-        generated_column_dependents(catalog, name)
+        generated_column_dependents(catalog, schema, name)
     } else {
         Vec::new()
     };
@@ -15018,7 +15018,7 @@ fn drop_macro_dependents(
     }
     if !cascade {
         let mut message = format!("Cannot drop entry \"{name}\" because there are entries that depend on it.\n");
-        for (_, table) in &tables {
+        for TableDependent { table, .. } in &tables {
             message += &format!(
                 "table \"{table}\" depends on {} \"{name}\".\n",
                 type_name.to_lowercase()
@@ -15035,33 +15035,101 @@ fn drop_macro_dependents(
         message += "Use DROP...CASCADE to drop all dependents.";
         return Err(Error::new(ErrorKind::Dependency, message));
     }
+    if let Some(unclear) = tables.iter().find(|table| !table.certain) {
+        return Err(Error::new(
+            ErrorKind::Dependency,
+            format!(
+                "Cannot drop entry \"{name}\" with CASCADE because table \"{}\" calls \"{name}\", and \
+                 more than one schema has a macro of that name.\nDrop the table first if it is to go too.",
+                unclear.table
+            ),
+        ));
+    }
     for (schema, entry) in dependents {
         schema.drop_macro(&entry.name, entry.table_macro);
     }
-    for (schema, table) in tables {
+    for TableDependent { schema, table, .. } in tables {
         schema.drop_entry(&table, "Table")?;
     }
     Ok(())
 }
 
-/// The tables of `catalog` with a generated column that calls the function `name`.
-fn generated_column_dependents(catalog: &Catalog, name: &str) -> Vec<(Arc<SchemaCatalogEntry>, String)> {
+/// A table that calls a macro.
+struct TableDependent {
+    schema: Arc<SchemaCatalogEntry>,
+    table: String,
+    /// whether no other macro can be meant, so that CASCADE may drop the table
+    certain: bool,
+}
+
+/// Whether `call`, in an expression of an entry of `owner`, calls the scalar macro `name` of `schema`, and if so whether
+/// that is certain: the expression has only the name as it was written.
+fn calls_macro(
+    catalog: &Catalog,
+    owner: &SchemaCatalogEntry,
+    call: &pintaildb_parser::ast::QualifiedName,
+    schema: &str,
+    name: &str,
+) -> Option<bool> {
+    use pintaildb_core::catalog::{DEFAULT_SCHEMA, TEMP_SCHEMA};
+    if !call.name.eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let is_it = |found: &str| found.eq_ignore_ascii_case(schema);
+    let written: Vec<&String> = call.qualification.iter().filter(|q| !q.is_empty()).collect();
+    if let Some(last) = written.last() {
+        // `database.macro` is in `main`
+        let in_main = written.len() == 1 && catalog.get_schema(last).is_none();
+        // (three parts can name another database)
+        let certain = written.len() == 1 || written[0].eq_ignore_ascii_case(&catalog.name);
+        return is_it(if in_main { DEFAULT_SCHEMA } else { last }).then_some(certain);
+    }
+    let own = owner.ident();
+    let with_name: Vec<String> = catalog
+        .schemas()
+        .iter()
+        .filter(|schema| schema.get_macro(&call.name, false).is_some_and(|entry| !entry.internal))
+        .map(|schema| schema.ident())
+        // what stays depends on nothing temporary
+        .filter(|schema| own.eq_ignore_ascii_case(TEMP_SCHEMA) || !schema.eq_ignore_ascii_case(TEMP_SCHEMA))
+        .collect();
+    let only = with_name.len() == 1;
+    // the schema of the entry comes first, then `main`, and the built-in functions before the other schemas, one of
+    // which was on the search path when the entry was created
+    let nearest = [own.as_str(), DEFAULT_SCHEMA]
+        .into_iter()
+        .find(|schema| with_name.iter().any(|with| with.eq_ignore_ascii_case(schema)));
+    match nearest {
+        Some(nearest) => is_it(nearest).then_some(only),
+        None if pintaildb_core::planner::binder::is_system_function(name) => None,
+        None => (with_name.iter().any(|schema| is_it(schema))).then_some(only),
+    }
+}
+
+/// The tables of `catalog` with a generated column that calls the scalar macro `name` of `schema`.
+fn generated_column_dependents(catalog: &Catalog, schema: &str, name: &str) -> Vec<TableDependent> {
     let mut found = Vec::new();
-    for schema in catalog.schemas() {
-        for entry in schema.tables_and_views() {
+    for owner in catalog.schemas() {
+        for entry in owner.tables_and_views() {
             let pintaildb_core::catalog::TableOrView::Table(table) = entry else {
                 continue;
             };
-            let mut calls = false;
+            let mut certain = None;
             for column in &table.generated {
                 pintaildb_parser::transformer::visit_expr_mut(&mut column.expr.clone(), &mut |e: &mut Expr| {
-                    if let pintaildb_parser::ast::ExprKind::Function(function) = &e.kind {
-                        calls |= function.name.name.eq_ignore_ascii_case(name);
+                    if let pintaildb_parser::ast::ExprKind::Function(function) = &e.kind
+                        && let Some(sure) = calls_macro(catalog, &owner, &function.name, schema, name)
+                    {
+                        certain = Some(sure || certain == Some(true));
                     }
                 });
             }
-            if calls {
-                found.push((schema.clone(), table.name.clone()));
+            if let Some(certain) = certain {
+                found.push(TableDependent {
+                    schema: owner.clone(),
+                    table: table.name.clone(),
+                    certain,
+                });
             }
         }
     }
