@@ -19,6 +19,8 @@
   fast on one thread ([#220](https://github.com/pintaildb/pintaildb/pull/220)).
 - `list` and `array_agg` of structs, lists, maps and unions are mostly 3 to 10 times faster, with and without GROUP BY, and of
   arrays about 1.8 times ([#219](https://github.com/pintaildb/pintaildb/pull/219)).
+- Large joins that write to disk stay closer to `memory_limit`: threads wait for memory before they read a part of the join
+  back, and give it back to the system afterwards ([#221](https://github.com/pintaildb/pintaildb/pull/221)).
 
 ## 0.3.0
 

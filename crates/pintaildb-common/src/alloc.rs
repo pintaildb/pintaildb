@@ -105,6 +105,17 @@ pub fn grow_list<T>(list: &mut Vec<T>, len: usize) {
     }
 }
 
+/// How many items to make room for so that `len` items of `size` bytes, more than [`GROWN_LIST_FROM`] in all, are a block
+/// that glibc maps on its own, on Linux: it goes back to the system when it is freed. Smaller ones, of up to
+/// [`MAPPED_LIST_BYTES`], stay with the heap of the thread that made them. Pages not written take no memory. Every such
+/// block faults its pages in anew, so this is for blocks that are made seldom and that stay in the way when they are
+/// freed, under a `memory_limit`. Elsewhere it is `len`.
+pub fn room_apart(len: usize, size: usize) -> usize {
+    let apart = cfg!(all(target_os = "linux", target_env = "gnu", not(miri)))
+        && (GROWN_LIST_FROM + 1..MAPPED_LIST_BYTES).contains(&len.saturating_mul(size));
+    if apart { MAPPED_LIST_BYTES.div_ceil(size) } else { len }
+}
+
 /// The bytes that `list` holds: its capacity, but for a list that [`grow_list`] moved to a mapping of its own, of
 /// which only the pages written are held, its items.
 pub fn list_bytes<T>(list: &Vec<T>) -> usize {
@@ -574,6 +585,21 @@ unsafe impl GlobalAlloc for PintailAllocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_apart_is_for_blocks_between_the_thresholds() {
+        assert_eq!(room_apart(0, 8), 0);
+        assert_eq!(room_apart(GROWN_LIST_FROM / 8, 8), GROWN_LIST_FROM / 8);
+        assert_eq!(room_apart(MAPPED_LIST_BYTES / 8, 8), MAPPED_LIST_BYTES / 8);
+        assert_eq!(room_apart(usize::MAX, 8), usize::MAX);
+        assert_eq!(room_apart(usize::MAX, 0), usize::MAX);
+        let between = room_apart(GROWN_LIST_FROM, 3);
+        if cfg!(all(target_os = "linux", target_env = "gnu", not(miri))) {
+            assert!(between * 3 >= MAPPED_LIST_BYTES);
+        } else {
+            assert_eq!(between, GROWN_LIST_FROM);
+        }
+    }
 
     #[test]
     fn grow_list_keeps_items_and_jumps_past_the_threshold() {
