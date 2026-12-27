@@ -160,7 +160,7 @@ fn lists_and_the_memory_limit() {
             );
         }
         let sql = "SELECT len(list({'i': i, 'w': w || i})) FROM t, range(20)";
-        let error = c.query(sql).err().expect("more than the limit").to_string();
+        let error = c.query(sql).expect_err("more than the limit").to_string();
         assert!(error.contains("Out of Memory"), "{threads} threads: {error}");
         assert_eq!(row(&mut c, "SELECT len(list(w)) FROM t"), ["300000"]);
         c.query("RESET memory_limit").unwrap();
