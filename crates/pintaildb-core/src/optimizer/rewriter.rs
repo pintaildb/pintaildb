@@ -1802,7 +1802,12 @@ pub(crate) fn expressions_equal(a: &BoundExpr, b: &BoundExpr) -> bool {
         return false;
     }
     match (&a.kind, &b.kind) {
-        (K::Constant(x), K::Constant(y)) => x == y,
+        // functions tell equal values of some types apart, such as 0e0 and -0e0
+        (K::Constant(x), K::Constant(y)) => {
+            x == y
+                && (crate::planner::domain_keys::equal_values_are_identical(&a.return_type)
+                    || format!("{x:?}") == format!("{y:?}"))
+        }
         (K::ColumnRef { binding: x, depth: d }, K::ColumnRef { binding: y, depth: e }) => x == y && d == e,
         (K::Reference(x), K::Reference(y)) => x == y,
         (

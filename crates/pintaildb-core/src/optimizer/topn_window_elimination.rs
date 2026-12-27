@@ -266,7 +266,10 @@ fn rewrite(op: &mut LogicalOperator, limit: i64, next: &mut usize, replacements:
         if unread.contains(&i) {
             continue;
         }
-        if let Some(group) = partitions.iter().position(|p| p == binding) {
+        // each row keeps its own value where equal ones can differ, as 0e0 and -0e0 do
+        if let Some(group) = partitions.iter().position(|p| p == binding)
+            && crate::planner::domain_keys::equal_values_are_identical(&window.partitions[group].return_type)
+        {
             group_of.insert(i, group);
             continue;
         }

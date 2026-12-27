@@ -20,6 +20,9 @@
 use super::conjunction_of;
 use super::rewriter::split_conjuncts;
 use super::statistics::flip;
+use crate::planner::domain_keys::{
+    casts_text, equal_values_are_identical, is_looked_into, looks_at, operator_casts_text,
+};
 use crate::planner::expression::{BoundExpr, BoundExprKind, BoundOperator, ColumnBinding};
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind as K};
 use parking_lot::Mutex;
@@ -232,7 +235,7 @@ fn remove_join_with_delim_get(
 ) -> Option<Vec<(ColumnBinding, ColumnBinding)>> {
     let straight = is_straight(operator_at(root, path), join);
     let absolute: Path = path.iter().chain(join).copied().collect();
-    let op = operator_at(root, &absolute);
+    let op = operator_at_ref(root, &absolute);
     let K::Join {
         join_type,
         conditions,
@@ -286,11 +289,22 @@ fn remove_join_with_delim_get(
         if !condition.null_safe() && to.return_type.id() == LogicalTypeId::Union {
             return None;
         }
+        // equal values that functions tell apart: the inner one cannot stand for the outer one
+        if !equal_values_are_identical(&to.return_type)
+            && (filters.iter().any(|filter| looks_at(filter, from_column))
+                || is_looked_into(operator_at_ref(root, path), from_column))
+        {
+            return None;
+        }
         replacements.push((from_column, to_column));
         // the join dropped NULLs
         if !condition.null_safe() {
             filters.push(is_not_null(to));
         }
+    }
+    // without the join, a cast above it would see rows whose key no outer row has
+    if filters.iter().any(casts_text) || operators_cast_text(operator_at_ref(root, path), &join[..join.len() - 1]) {
+        return None;
     }
     // the columns of `DelimGet` that something other than an equality compares, as `other op column`
     let mut inequalities = Vec::new();
@@ -409,6 +423,15 @@ fn remove_join_with_delim_get(
     }
     *predicate = Some(conjunction_of(conjuncts));
     Some(replacements)
+}
+
+/// Whether an operator between `op` and the one at `path` casts texts.
+fn operators_cast_text(op: &LogicalOperator, path: &[usize]) -> bool {
+    let mut current = op;
+    path.iter().any(|step| {
+        current = &current.children[*step];
+        operator_casts_text(current)
+    })
 }
 
 fn column_of(expr: &BoundExpr) -> Option<ColumnBinding> {

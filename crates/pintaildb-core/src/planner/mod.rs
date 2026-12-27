@@ -5,6 +5,7 @@ pub mod binder;
 pub mod collation;
 pub mod column_binding_resolver;
 pub mod delim_join_cte;
+pub(crate) mod domain_keys;
 pub mod envelope;
 pub mod expression;
 pub mod fragment;

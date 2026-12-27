@@ -2065,8 +2065,8 @@ impl Group<'_> {
                                     min.logical_type().id() != LogicalTypeId::Varchar || text.len() <= STRING_STATISTICS_BYTES
                                 })
                                 // the sign of a floating point zero is not in the statistics
-                                && !matches!(min.data(), pintaildb_common::value::ValueData::Float(f) if *f == 0.0)
-                                && !matches!(min.data(), pintaildb_common::value::ValueData::Double(d) if *d == 0.0) =>
+                                && !matches!(min.data(), pintaildb_common::value::ValueData::Float(f) if *f == 0.0 || f.is_nan())
+                                && !matches!(min.data(), pintaildb_common::value::ValueData::Double(d) if *d == 0.0 || d.is_nan()) =>
                             {
                                 arguments.push(BoundExpr::constant(min))
                             }
