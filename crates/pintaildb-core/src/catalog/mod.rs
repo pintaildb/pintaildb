@@ -1769,6 +1769,12 @@ impl TableCatalogEntry {
         self.rewrites.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Whether the constraint at `position` is a key whose values can repeat until the transaction commits: one added
+    /// over rows of the transaction itself.
+    pub fn is_unchecked_key(&self, position: usize) -> bool {
+        self.local_keys_from.lock().is_some_and(|from| position >= from)
+    }
+
     /// Whether a PRIMARY KEY or UNIQUE of the table is DEFERRED, which a commit checks.
     pub fn has_deferred_keys(&self) -> bool {
         if self
@@ -2380,7 +2386,6 @@ impl TableCatalogEntry {
     }
 
     pub fn keys(&self) -> Vec<TableKey> {
-        let local_from = *self.local_keys_from.lock();
         let mut keys: Vec<TableKey> = self
             .constraints
             .iter()
@@ -2397,7 +2402,7 @@ impl TableCatalogEntry {
                     names: columns.iter().map(|c| self.columns[*c].name.clone()).collect(),
                     primary_key: *primary_key,
                     deferred: *check_mode == pintaildb_parser::ast::ConstraintCheckMode::Deferred
-                        || local_from.is_some_and(|from| position >= from),
+                        || self.is_unchecked_key(position),
                 }),
                 _ => None,
             })

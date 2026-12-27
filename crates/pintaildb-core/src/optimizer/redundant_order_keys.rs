@@ -177,7 +177,7 @@ fn get_keys(op: &LogicalOperator) -> Vec<Key> {
         )
         .collect();
     let mut keys = Vec::new();
-    for constraint in &table.constraints {
+    for (position, constraint) in table.constraints.iter().enumerate() {
         let TableConstraint::Unique {
             columns,
             primary_key,
@@ -187,7 +187,7 @@ fn get_keys(op: &LogicalOperator) -> Vec<Key> {
         else {
             continue;
         };
-        if *check_mode == ConstraintCheckMode::Deferred {
+        if *check_mode == ConstraintCheckMode::Deferred || table.is_unchecked_key(position) {
             continue;
         }
         let key: Option<Key> = columns

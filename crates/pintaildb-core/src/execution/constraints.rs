@@ -441,11 +441,13 @@ pub(crate) fn current_keys<'a>(
 
 /// Which of the indexes of [`build_keys`] holds exactly `columns`.
 pub(super) fn index_of(table: &TableCatalogEntry, columns: &[usize]) -> usize {
-    table
-        .keys()
-        .iter()
-        .position(|key| !key.deferred && key.columns == columns)
-        .expect("the binder found this key")
+    let keys = table.keys();
+    let with = |deferred: bool| {
+        keys.iter()
+            .position(|key| key.deferred == deferred && key.columns == columns)
+    };
+    // (a key added over rows of the transaction itself is checked at its commit, but can be referenced already)
+    with(false).or_else(|| with(true)).expect("the binder found this key")
 }
 
 /// That `chunk` finds the rows it references in the table `foreign_key` names.
