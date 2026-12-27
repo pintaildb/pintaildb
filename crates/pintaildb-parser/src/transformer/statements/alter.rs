@@ -3,10 +3,10 @@
 //
 //! ALTER, COMMENT ON and SHOW / DESCRIBE / SUMMARIZE.
 
-use super::super::{Transformer, not_implemented, parser_error};
+use super::super::{Transformer, not_implemented, parser_error, unescape};
 use super::{COMPRESSIONS, apply_collation};
 use crate::ast::*;
-use crate::matcher::ParseNode;
+use crate::matcher::{ParseNode, TerminalValue};
 use pintaildb_common::Result;
 
 /// `IsSimpleDefaultValue`: a constant, possibly cast (but not TRY_CAST).
@@ -442,7 +442,16 @@ impl Transformer<'_> {
         };
         let value = match self.name(self.alt(self.req(node, "CommentValue")?)?) {
             "NullLiteral" => Literal::null(),
-            _ => Literal::string(Self::text(self.req(node, "CommentValue")?)),
+            _ => {
+                let value = self.req(node, "CommentValue")?;
+                match Self::terminal(value) {
+                    Some(TerminalValue::String {
+                        value,
+                        prefix: Some('E'),
+                    }) => Literal::string(unescape(value)?),
+                    _ => Literal::string(Self::text(value)),
+                }
+            }
         };
         let kind = if entry_type == "COLUMN" {
             let column = path.pop().unwrap_or_default();
