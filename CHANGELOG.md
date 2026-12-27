@@ -18,6 +18,7 @@
 
 ### Fixes
 
+- Joins, `IN` and `EXISTS` over UNION values no longer match two values whose member is NULL ([#235](https://github.com/pintaildb/pintaildb/pull/235)).
 - INSERT, UPDATE, DELETE and COPY inside `WITH` beside a `MERGE` are no longer dropped without an error: their changes were lost. They also
   work beside `CREATE TABLE ... AS` now ([#233](https://github.com/pintaildb/pintaildb/pull/233)).
 - A filter or join over `ORDER BY ... LIMIT` or `DISTINCT ON` in a subquery no longer fails with "value is out of range for the destination type" ([#234](https://github.com/pintaildb/pintaildb/pull/234)).

@@ -24,7 +24,7 @@ use crate::planner::expression::{BoundExpr, BoundExprKind, BoundOperator, Column
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind as K};
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
-use pintaildb_common::types::LogicalType;
+use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_parser::ast::{ComparisonOp, JoinType};
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -280,6 +280,10 @@ fn remove_join_with_delim_get(
             return None;
         };
         if from.return_type != to.return_type || !seen.insert(from_column) {
+            return None;
+        }
+        // the join dropped the UNION values whose member is NULL too, which are not NULL themselves
+        if !condition.null_safe() && to.return_type.id() == LogicalTypeId::Union {
             return None;
         }
         replacements.push((from_column, to_column));
