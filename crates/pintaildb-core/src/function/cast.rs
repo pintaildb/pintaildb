@@ -1218,7 +1218,10 @@ fn cast_decimal_value(value: &Value, target: &LogicalType) -> Result<Value> {
                 }
             } else {
                 let factor = pow10(scale - target_scale);
-                let limit = 10u128.pow(target_width as u32 + (scale - target_scale) as u32);
+                // no DECIMAL reaches a limit of more than 38 digits
+                let limit = 10u128
+                    .checked_pow(target_width as u32 + (scale - target_scale) as u32)
+                    .unwrap_or(u128::MAX);
                 let rounded = input.unsigned_abs()
                     + if (input % factor).unsigned_abs() >= (factor as u128) / 2 {
                         factor as u128
