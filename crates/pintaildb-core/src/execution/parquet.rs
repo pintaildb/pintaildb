@@ -6225,6 +6225,10 @@ impl<W> Default for OutputFiles<W> {
     }
 }
 
+/// How many partitions are written at a time once all rows are there. Whatever `partitioned_write_max_open_files` says,
+/// there may be more of them than a process can have files open.
+pub(super) const LAST_DIRECTORIES: usize = 64;
+
 impl<W> OutputFiles<W> {
     /// Opens `writer` for `key`; with more than `limit` open, takes out those opened first, to be closed.
     pub fn insert_limited(&mut self, key: String, writer: W, limit: Option<usize>) -> Vec<W> {

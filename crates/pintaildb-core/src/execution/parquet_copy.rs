@@ -18,7 +18,9 @@ use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
 
 use super::copy_batch::{BatchLimits, RowSizer, plan_batches};
 use super::morsel_order::MorselOrder;
-use super::parquet::{OutputFiles, ParquetWriteOptions, Partitioning, WrittenFile, WrittenFiles, append_rows};
+use super::parquet::{
+    LAST_DIRECTORIES, OutputFiles, ParquetWriteOptions, Partitioning, WrittenFile, WrittenFiles, append_rows,
+};
 use super::parquet_writer::{BloomMemory, EncodedRowGroup, Layout, ParquetFileWriter, RowGroupRows};
 use super::physical::{LocalSinkState, PhysicalOperator, SourceState};
 use super::{interrupt, temporary, workers};
@@ -941,9 +943,17 @@ impl PhysicalOperator for PhysicalCopyToParquet {
             }
             match &self.options.partitioning {
                 Some(partitioning) => {
-                    for directory in std::mem::take(&mut incoming.order) {
-                        let mut buffer = incoming.targets.remove(&directory).expect("in the order");
-                        self.cut_partition(&mut buffer, partitioning, true)?;
+                    // a few at a time, whose files are closed before the next ones are opened
+                    for directories in std::mem::take(&mut incoming.order).chunks(LAST_DIRECTORIES) {
+                        for directory in directories {
+                            let mut buffer = incoming.targets.remove(directory).expect("in the order");
+                            self.cut_partition(&mut buffer, partitioning, true)?;
+                        }
+                        self.run_row_groups_on_threads()?;
+                        for directory in directories {
+                            let writer = self.files.lock().open.remove(directory);
+                            writer.map_or(Ok(()), |writer| self.finish(writer))?;
+                        }
                     }
                 }
                 None => {
