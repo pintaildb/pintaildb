@@ -5,7 +5,7 @@
 ### New features
 
 - **Linear discriminant analysis:** `lda(label, [a, b])` learns to tell classes apart whose inputs move together; `lda_predict` and
-  `lda_proba` use the model, and `lda_transform` places a row along the directions that separate the classes.
+  `lda_proba` use the model, and `lda_transform` places a row along the directions that separate the classes ([#227](https://github.com/pintaildb/pintaildb/pull/227)).
 - **Logistic regression with several classes:** with texts as labels, `logistic_regression(kind, [a, b])` learns how likely each of them
   is; `logistic_predict(model, [a, b])` gives the most likely one and `logistic_proba` a map with the probability of each. Whole numbers
   need a cast: `logistic_regression(grade::VARCHAR, [a, b])` ([#212](https://github.com/pintaildb/pintaildb/pull/212)).
