@@ -436,6 +436,24 @@ impl Binder<'_> {
         Ok(found)
     }
 
+    /// Whether `name` is `database.main.type` of a built-in type, which every database has in `main`.
+    fn is_built_in_of_database(&self, name: &ast::QualifiedName) -> bool {
+        let [database, schema] = name.qualification.as_slice() else {
+            return false;
+        };
+        let lower = name.name.to_lowercase();
+        schema.eq_ignore_ascii_case("main")
+            && (builtin_type(&lower).is_some() || lower == "json")
+            // (a stored definition names the database as it was called then)
+            && (self.loading
+                || database.eq_ignore_ascii_case(&self.catalog.name)
+                || self.database().is_none_or(|own| own.eq_ignore_ascii_case(database))
+                || self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| (session.attached_catalog)(database).is_some()))
+    }
+
     fn bind_type_located(&self, target: &CastType) -> Result<LogicalType> {
         let (original, children): (&str, &[Expr]) = match target {
             CastType::Resolved(ty) if ty.contains_unbound() => return self.bind_named_type(ty),
@@ -449,6 +467,9 @@ impl Binder<'_> {
                         let found = self.type_in_schema(name).or_else(|error| {
                             if error.kind != ErrorKind::Catalog || !error.message.starts_with("Schema with name") {
                                 return Err(error);
+                            }
+                            if self.is_built_in_of_database(name) {
+                                return Ok(None);
                             }
                             if name.qualification.len() >= 2 {
                                 let schema = name.qualification.join(".");
