@@ -239,8 +239,18 @@ fn libraries() -> &'static Mutex<HashMap<PathBuf, ExtensionInitFn>> {
     LIBRARIES.get_or_init(Default::default)
 }
 
+/// A WASM build can open no libraries.
+#[cfg(not(any(unix, windows)))]
+pub fn load(path: &Path, _registrar: &Registrar, _policy: &LoadPolicy) -> Result<LoadedExtension> {
+    Err(io_error(format!(
+        "Extension \"{}\" could not be loaded: this build cannot load extensions",
+        path.display()
+    )))
+}
+
 /// Loads the extension in the file at `path` into the database of `registrar`, after [`check_file`]. A signed file
 /// is loaded from a private copy of the bytes that were checked.
+#[cfg(any(unix, windows))]
 pub fn load(path: &Path, registrar: &Registrar, policy: &LoadPolicy) -> Result<LoadedExtension> {
     let checked = check_file(path, policy)?;
     let footer = &checked.footer;

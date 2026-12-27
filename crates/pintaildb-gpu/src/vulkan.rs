@@ -122,6 +122,9 @@ struct Instance {
 
 impl Instance {
     fn new() -> Result<Self> {
+        #[cfg(target_family = "wasm")]
+        let entry: ash::Entry = return Err("no Vulkan in a WASM build".to_string());
+        #[cfg(not(target_family = "wasm"))]
         // SAFETY: loads the system's Vulkan loader, whose functions ash then calls as the Vulkan ABI says.
         let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("no Vulkan: {e}"))?;
         let app = vk::ApplicationInfo::default()

@@ -1,0 +1,17 @@
+[package]
+name = "pintaildb-wasm"
+description = "PintailDB compiled to WebAssembly: a trial"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+pintaildb-common.workspace = true
+# no built-in extension yet: httpfs, aws and azure need sockets, which a browser does not have
+pintaildb-main = { path = "../pintaildb-main", version = "=0.3.0", default-features = false }
+
+[lints]
+workspace = true

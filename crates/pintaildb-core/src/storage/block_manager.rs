@@ -308,6 +308,14 @@ impl Source {
         match self {
             #[cfg(unix)]
             Self::Local(file) => std::os::unix::fs::FileExt::read_exact_at(file, buffer, location),
+            // as in `LocalFileSystem`: a WASM build has one thread
+            #[cfg(not(any(unix, windows)))]
+            Self::Local(file) => {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut file: &std::fs::File = file;
+                file.seek(SeekFrom::Start(location))?;
+                file.read_exact(buffer)
+            }
             #[cfg(windows)]
             Self::Local(file) => {
                 let mut done = 0;

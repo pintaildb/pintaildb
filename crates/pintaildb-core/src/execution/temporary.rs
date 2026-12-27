@@ -1375,6 +1375,14 @@ fn read_exact_at(file: &File, buffer: &mut [u8], position: u64) -> std::io::Resu
     std::os::unix::fs::FileExt::read_exact_at(file, buffer, position)
 }
 
+/// As in `LocalFileSystem`: a WASM build has one thread, so nothing else moves the file's position meanwhile.
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(mut file: &File, buffer: &mut [u8], position: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(position))?;
+    file.read_exact(buffer)
+}
+
 #[cfg(windows)]
 fn read_exact_at(file: &File, buffer: &mut [u8], position: u64) -> std::io::Result<()> {
     let mut done = 0;

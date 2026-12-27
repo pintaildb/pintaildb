@@ -30,11 +30,22 @@ const WORKER_STACK_SIZE: usize = 8 << 20;
 /// How long a thread without work sleeps during an [`install`], whose work rayon gives out without a word to us.
 const INSTALLED_SLEEP: Duration = Duration::from_micros(50);
 
+/// Whether the build can start no threads: WASM without its threads proposal. Queries then run on the calling thread.
+const ONE_THREAD: bool = cfg!(all(target_family = "wasm", not(target_feature = "atomics")));
+
 static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
 /// The threads, one per core.
 fn pool() -> &'static rayon::ThreadPool {
     POOL.get_or_init(|| {
+        if ONE_THREAD {
+            // the calling thread is the pool: it runs the tasks it gave out when it waits for them
+            return rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .use_current_thread()
+                .build()
+                .expect("a pool of the calling thread");
+        }
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
@@ -69,6 +80,10 @@ thread_local! {
 impl OwnThreads {
     /// Those of the calling thread, if it has some.
     fn here() -> Option<Arc<Self>> {
+        // with one thread there are no others to have
+        if ONE_THREAD {
+            return None;
+        }
         OWN.with_borrow(Weak::upgrade)
     }
 
@@ -248,7 +263,8 @@ pub(crate) fn install<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 
 /// Whether the calling thread is one of the threads, or of those that a subquery or fragments have for themselves.
 pub(crate) fn is_worker() -> bool {
-    rayon::current_thread_index().is_some()
+    // the only thread is in the pool, but no other thread waits for it
+    !ONE_THREAD && rayon::current_thread_index().is_some()
 }
 
 /// Checks in debug builds that the calling thread may wait for an exchange, for rows or for room: not one of a pool, as

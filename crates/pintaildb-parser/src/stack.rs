@@ -25,7 +25,7 @@ pub const MAX_LEVELS: usize = 10_000;
 /// Runs `work`, on a new part of stack if little is left. For the functions that recurse.
 #[inline]
 pub fn ensure<R>(work: impl FnOnce() -> R) -> R {
-    stacker::maybe_grow(LEFT, SEGMENT, work)
+    grow(LEFT, SEGMENT, work)
 }
 
 /// Runs `work`, which recurses over something that nests `levels` deep, with room for all of them.
@@ -45,7 +45,20 @@ pub fn with_text<R>(length: usize, max_expression_depth: usize, work: impl FnOnc
 
 fn with_room<R>(room: usize, work: impl FnOnce() -> R) -> R {
     // the system gives the memory of a stack as it is used, so a large one costs little
-    stacker::maybe_grow(LEFT + room, LEFT + room + SEGMENT, work)
+    grow(LEFT + room, LEFT + room + SEGMENT, work)
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+fn grow<R>(left: usize, segment: usize, work: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(left, segment, work)
+}
+
+/// WASM has the one stack its module is linked with, and no way to move to another.
+#[cfg(target_family = "wasm")]
+#[inline]
+fn grow<R>(_left: usize, _segment: usize, work: impl FnOnce() -> R) -> R {
+    work()
 }
 
 #[cfg(test)]
