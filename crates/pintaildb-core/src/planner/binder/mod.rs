@@ -1381,8 +1381,8 @@ struct WorkingTable {
     recurring: Arc<Mutex<ColumnDataCollection>>,
     /// whether the recursive part reads it
     used: Arc<AtomicBool>,
-    /// a transition table of a trigger body, which a CTE of the body can shadow
-    transition: bool,
+    /// how many CTEs are visible where its scope starts: one of those after them shadows it
+    ctes: usize,
 }
 
 /// A column of a query around a subquery (`CorrelatedColumnInfo`).
@@ -1495,7 +1495,7 @@ impl<'a> Binder<'a> {
                     rows: table.rows.clone(),
                     recurring: table.rows.clone(),
                     used: Arc::new(AtomicBool::new(false)),
-                    transition: true,
+                    ctes: 0,
                 });
             }
         }

@@ -787,7 +787,7 @@ impl Binder<'_> {
             rows: working.clone(),
             recurring: recurring.clone(),
             used: used.clone(),
-            transition: false,
+            ctes: self.ctes.len(),
         });
         let recursive = binder.bind_query_node(&node.right)?;
         self.next_table_index = binder.next_table_index;
@@ -3384,7 +3384,10 @@ impl Binder<'_> {
                         .working_tables
                         .iter()
                         .rev()
-                        .filter(|w| !(w.transition && self.ctes.iter().any(|(n, ..)| n.eq_ignore_ascii_case(&w.name))))
+                        .filter(|w| {
+                            let mut inner = self.ctes.iter().skip(w.ctes);
+                            !inner.any(|(n, ..)| n.eq_ignore_ascii_case(&w.name))
+                        })
                         .find(|w| w.name.eq_ignore_ascii_case(&name.name))
                 {
                     let mut working = working.clone();
