@@ -24,6 +24,15 @@
 - In lambdas, `x.f()` on the parameter `x` no longer uses a column or schema of that name, and window functions that read a lambda parameter are refused with a clear error ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - Scalar subqueries can read the alias of a GROUP BY expression, and GROUP BY ALL and USING KEY refuse the invalid cases they missed ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - JOIN USING and NATURAL JOIN work between tables of the same name in different schemas ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
+- Filters and join conditions that call `nextval` or `random` run once for each row the query says, also where a join, a materialized CTE or a constant condition stands beside them ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- A cast in an aggregate, of a STRUCT field or in `UNNEST` no longer fails because of a value in a row that a join or a filter leaves out ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- Correlated subqueries, the first rows of each partition and filters no longer take `-0.0` for `0.0`, or one NaN for one of the other sign, and files keep the sign of a column of NaNs ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- `IS NULL` of a calculation on values that are not NULL, and `NULL BETWEEN` two calculations, no longer fail when the calculation overflows ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- Filters on a date above a window partitioned by a part of it no longer lose the rows with infinite dates ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- A filter on a cast to a UNION no longer turns an outer join into an inner one, which lost the rows without a match ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- `arg_min(v, k, n)` and `arg_max(v, k, n)` skip rows whose value is NULL, and `bitstring_agg(x)` with GROUP BY gives all groups strings over the same range ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- `invoke` computes an argument such as `nextval('s')` or `random()` once, and comparisons whose answer is known in advance still run such calls ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- Correlated subqueries and LATERAL joins on a VARIANT column see the value of each row, also where another row has an equal value of another type ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
 - Parameters of macros can be used in NEAREST joins, PIVOT and MATCH_RECOGNIZE ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - ORDER BY of UNION, INTERSECT and EXCEPT sorts by the right column where the select lists have a star or an UNNEST of a struct before it ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - `COLUMNS` over `t.*` selects only columns of `t`, and a column alias that is also the name of a later column no longer makes both unreadable ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
