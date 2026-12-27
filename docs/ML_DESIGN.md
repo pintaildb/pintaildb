@@ -1,7 +1,7 @@
 # Machine learning in SQL: design
 
 Status, 2026-12-25: agreed. Each step of §8 is a pull request of its own. This covers the first functions: metrics, data preparation, linear
-and ridge regression with prediction, naive Bayes, principal components, logistic
+and ridge regression with prediction, naive Bayes, linear discriminant analysis, principal components, logistic
 regression, k-means, decision trees, random forests, and gradient boosting. §10 says what comes after.
 
 ## 1. Goal
@@ -159,6 +159,34 @@ STRUCT(classes T[], n BIGINT[], mean DOUBLE[][], var DOUBLE[][])
   only rows of new groups can go to disk, so many groups need room for all their classes.
 - **1000 classes at most**, as more is almost always an ID given as the label by mistake.
 - Between classes that are equally likely, the first wins.
+
+### 3.4a Classification: linear discriminant analysis
+
+| Function | Kind | Result |
+|---|---|---|
+| `lda(label, x)` | aggregate | model |
+| `lda_predict(model, x)`, `lda_proba(model, x)` | scalar | as those of naive Bayes |
+| `lda_transform(model, x)` | scalar | `DOUBLE[]`: where the row lies along each direction that tells the classes apart |
+
+Each class has a mean of its own, and all share their covariances. The results are those of scikit-learn's
+`LinearDiscriminantAnalysis` 1.10 with its default solver (`svd`): the covariances within classes are divided by the number of
+rows (earlier releases took the classes away from it first), how likely a class is before its inputs are seen is its share of the rows, and there is one direction less than classes at
+most. The model:
+
+```sql
+STRUCT(classes T[], n BIGINT[], mean DOUBLE[][], center DOUBLE[], weights DOUBLE[][], bias DOUBLE[],
+       components DOUBLE[][], ratio DOUBLE[])
+```
+
+- **The score of a class** is `bias + weights · (x - center)`. scikit-learn's `intercept_` is that at 0 instead of at `center`,
+  which loses digits where inputs are far from 0, such as timestamps.
+- **From exact sums:** each class keeps those of §4 for its rows, so the model has the same digits in any order of the rows and on
+  any number of threads. That is 64 bytes for each pair of inputs, class, group and thread.
+- **The covariances** are scaled to correlations and taken apart by `eigen`. A direction with less than 1e-8 of them follows from
+  the other inputs and is left out, as is an input that is constant in every class, also where it differs between classes.
+  scikit-learn does the same.
+- **The sign of a direction** is as in §3.5.
+- One class is allowed, as in naive Bayes, and has no direction.
 
 ### 3.5 Principal components
 
@@ -386,6 +414,7 @@ A product takes 64 bytes, for each group and each thread that sees the group:
 | Inputs | Per state | 10,000 groups |
 |---:|---:|---:|
 | 10 | 4 KB | 42 MB |
+| 11 | `feat(sql): linear discriminant analysis` | §3.4a, checked against scikit-learn |
 | 100 | 330 KB | 3.3 GB |
 | 1000 | 32 MB | 320 GB |
 
@@ -451,6 +480,7 @@ src/scaler.rs      fit_scaler, scale
 src/eigen.rs       eigenvalues and eigenvectors of a symmetric matrix
 src/pca.rs         pca, pca_transform
 src/bayes.rs       naive_bayes, naive_bayes_predict, naive_bayes_proba
+src/lda.rs         lda, lda_predict, lda_proba, lda_transform
 src/logistic.rs    logistic_regression, logistic_predict, logistic_proba
 src/kmeans.rs      kmeans, kmeans_predict
 src/forest.rs      decision_tree, random_forest and the functions that use their models
@@ -494,6 +524,7 @@ Each is a pull request that is useful alone.
 | 8 | `feat(sql): decision trees and random forests` | §3.8, checked against scikit-learn |
 | 9 | `feat(sql): gradient boosting` | §3.9, checked against scikit-learn |
 | 10 | `feat(sql): logistic regression with several classes` | §3.6, checked against scikit-learn |
+| 11 | `feat(sql): linear discriminant analysis` | §3.4a, checked against scikit-learn |
 
 2 needs 1, for its threads and memory. 3 needs the crate of 2, and 4 the sums of `fit_scaler` in 3. 5 needs the sums of 2. 7 and 8 need the kept rows of 6, and 8 the
 samples of 7. 9 needs the trees of 8.
@@ -514,7 +545,6 @@ samples of 7. 9 needs the trees of 8.
 
 ## 10. After this
 
-1. **From the same sums:** linear discriminant analysis, with the eigenvectors of `pca`.
-2. **Logistic regression with more than 2000 weights**, such as 10 classes of 784 inputs: L-BFGS (§3.6).
-3. **Models from elsewhere:** ONNX, XGBoost and LightGBM files, with a general `predict`. The name is kept free for it.
-4. **A vector index** (HNSW) for nearest neighbours.
+1. **Logistic regression with more than 2000 weights**, such as 10 classes of 784 inputs: L-BFGS (§3.6).
+2. **Models from elsewhere:** ONNX, XGBoost and LightGBM files, with a general `predict`. The name is kept free for it.
+3. **A vector index** (HNSW) for nearest neighbours.

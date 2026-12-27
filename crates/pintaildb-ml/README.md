@@ -1,6 +1,6 @@
 # pintaildb-ml
 
-Machine learning in SQL. Aggregates fit models: linear, ridge and logistic regression, naive Bayes, decision trees, random forests,
+Machine learning in SQL. Aggregates fit models: linear, ridge and logistic regression, naive Bayes, linear discriminant analysis, decision trees, random forests,
 gradient boosting, k-means and principal components. Other functions use the models, judge the predictions and prepare the
 inputs. A model is an ordinary value that a table can keep.
 
@@ -167,6 +167,7 @@ fn main() -> Result<()> {
 |---|---|
 | predict a number | `linear_regression`, `ridge_regression`, then `linear_predict` |
 | tell classes apart | `naive_bayes`, then `naive_bayes_predict` or `naive_bayes_proba` |
+| tell classes apart whose inputs move together | `lda`, then `lda_predict`, `lda_proba` or `lda_transform` |
 | tell how likely a yes is, or each of several classes | `logistic_regression`, then `logistic_proba` or `logistic_predict` |
 | learn rules with yes and no questions, for a class or a number | `decision_tree`, `random_forest`, `gradient_boosting`, their `_regression` forms, then `_predict` or `_proba` |
 | find groups of similar rows | `kmeans`, then `kmeans_predict` |

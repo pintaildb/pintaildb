@@ -9,6 +9,8 @@
 //!   `logistic_predict` and `logistic_proba` to use it,
 //! - `naive_bayes(label, x)`, an aggregate that gives a model of classes, with `naive_bayes_predict` and
 //!   `naive_bayes_proba` to use it,
+//! - `lda(label, x)`, linear discriminant analysis: an aggregate that gives a model of classes, with `lda_predict`,
+//!   `lda_proba` and `lda_transform` to use it,
 //! - `decision_tree(label, x)` and `random_forest(label, x)`, aggregates that give one or many trees, their forms with
 //!   `_regression` for numbers, and `_predict` and `_proba` to use them,
 //! - `gradient_boosting(label, x)`, an aggregate that gives trees that each correct those before, with the same forms,
@@ -32,6 +34,7 @@ mod eigen;
 mod forest;
 mod kmeans;
 mod label;
+mod lda;
 mod linear;
 mod logistic;
 mod macros;
@@ -58,6 +61,7 @@ pub fn register(functions: &UserFunctions) -> Result<()> {
     metrics::register(functions)?;
     scaler::register(functions)?;
     bayes::register(functions)?;
+    lda::register(functions)?;
     pca::register(functions)?;
     macros::register(functions)
 }
