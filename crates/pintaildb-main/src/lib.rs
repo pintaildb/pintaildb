@@ -15024,10 +15024,20 @@ fn drop_macro_dependents(
     if !cascade {
         return Err(macro_in_use(name, type_name, &tables, &dependents));
     }
+    if let Some(unclear) = tables.iter().find(|table| !table.certain) {
+        return Err(Error::new(
+            ErrorKind::Dependency,
+            format!(
+                "Cannot drop entry \"{name}\" with CASCADE because table \"{}\" calls \"{name}\" or a macro that uses it, \
+                 and more than one schema has a macro of the name it calls.\nDrop the table first if it is to go too.",
+                unclear.table
+            ),
+        ));
+    }
     for (schema, entry) in dependents {
         schema.drop_macro(&entry.name, entry.table_macro);
     }
-    for (schema, table) in tables {
+    for TableDependent { schema, table, .. } in tables {
         schema.drop_entry(&table, "Table")?;
     }
     Ok(())
@@ -15037,12 +15047,12 @@ fn drop_macro_dependents(
 fn macro_in_use(
     name: &str,
     type_name: &str,
-    tables: &[(Arc<SchemaCatalogEntry>, String)],
+    tables: &[TableDependent],
     macros: &[(Arc<SchemaCatalogEntry>, Arc<pintaildb_core::catalog::MacroCatalogEntry>)],
 ) -> Error {
     let type_name = type_name.to_lowercase();
     let mut message = format!("Cannot drop entry \"{name}\" because there are entries that depend on it.\n");
-    for (_, table) in tables {
+    for TableDependent { table, .. } in tables {
         message += &format!("table \"{table}\" depends on {type_name} \"{name}\".\n");
     }
     for (_, entry) in macros {
@@ -15056,48 +15066,124 @@ fn macro_in_use(
     Error::new(ErrorKind::Dependency, message)
 }
 
-/// Whether one of `expressions`, which belong to an entry of `owner`, calls one of the scalar macros `macros`, each a
-/// schema and a name.
-fn calls_macro(owner: &SchemaCatalogEntry, expressions: &mut [Expr], macros: &[(String, String)]) -> bool {
-    let mut calls = false;
+/// A table that calls a macro.
+struct TableDependent {
+    schema: Arc<SchemaCatalogEntry>,
+    table: String,
+    /// whether no other macro can be meant, so that CASCADE may drop the table
+    certain: bool,
+}
+
+/// A scalar macro that is dropped, or one that calls it.
+struct CalledMacro {
+    schema: String,
+    name: String,
+    /// as in `TableDependent`
+    certain: bool,
+}
+
+/// Whether `call`, in an expression of an entry of `owner`, calls one of `macros`, and if so whether that is certain: the
+/// expression has only the name as it was written.
+fn calls_macro(
+    catalog: &Catalog,
+    owner: &SchemaCatalogEntry,
+    call: &pintaildb_parser::ast::QualifiedName,
+    macros: &[CalledMacro],
+) -> Option<bool> {
+    use pintaildb_core::catalog::{DEFAULT_SCHEMA, TEMP_SCHEMA};
+    if !macros.iter().any(|called| called.name.eq_ignore_ascii_case(&call.name)) {
+        return None;
+    }
+    let one_of = |schema: &str| {
+        macros
+            .iter()
+            .find(|called| called.schema.eq_ignore_ascii_case(schema) && called.name.eq_ignore_ascii_case(&call.name))
+            .map(|called| called.certain)
+    };
+    let written: Vec<&String> = call.qualification.iter().filter(|q| !q.is_empty()).collect();
+    if let Some(last) = written.last() {
+        // `database.macro` is in `main`
+        let in_main = written.len() == 1 && catalog.get_schema(last).is_none();
+        // (three parts can name another database)
+        let certain = written.len() == 1 || written[0].eq_ignore_ascii_case(&catalog.name);
+        return one_of(if in_main { DEFAULT_SCHEMA } else { last }).map(|called| called && certain);
+    }
+    let own = owner.ident();
+    let with_name: Vec<String> = catalog
+        .schemas()
+        .iter()
+        .filter(|schema| schema.get_macro(&call.name, false).is_some_and(|entry| !entry.internal))
+        .map(|schema| schema.ident())
+        // what stays depends on nothing temporary
+        .filter(|schema| own.eq_ignore_ascii_case(TEMP_SCHEMA) || !schema.eq_ignore_ascii_case(TEMP_SCHEMA))
+        .collect();
+    let only = with_name.len() == 1;
+    // the schema of the entry comes first, then `main`, and the built-in functions before the other schemas, one of
+    // which was on the search path when the entry was created
+    let nearest = [own.as_str(), DEFAULT_SCHEMA]
+        .into_iter()
+        .find(|schema| with_name.iter().any(|with| with.eq_ignore_ascii_case(schema)));
+    match nearest {
+        Some(schema) => one_of(schema).map(|called| called && only),
+        None if pintaildb_core::planner::binder::is_system_function(&call.name) => None,
+        None => with_name
+            .iter()
+            .find_map(|schema| one_of(schema))
+            .map(|called| called && only),
+    }
+}
+
+/// [`calls_macro`] for all calls in `expressions`: certain if one of them is.
+fn call_macros(
+    catalog: &Catalog,
+    owner: &SchemaCatalogEntry,
+    expressions: &mut [Expr],
+    macros: &[CalledMacro],
+) -> Option<bool> {
+    let mut certain = None;
     for expression in expressions {
         pintaildb_parser::transformer::visit_expr_mut(expression, &mut |e: &mut Expr| {
-            if let pintaildb_parser::ast::ExprKind::Function(function) = &e.kind {
-                let called = &function.name;
-                let written = called.qualification.iter().rfind(|q| !q.is_empty());
-                calls |= macros.iter().any(|(schema, name)| {
-                    called.name.eq_ignore_ascii_case(name)
-                        && match written {
-                            Some(written) => written.eq_ignore_ascii_case(schema),
-                            // without a schema, a name is that of the owner's schema if it has one
-                            None => {
-                                owner.ident().eq_ignore_ascii_case(schema) || owner.get_macro(name, false).is_none()
-                            }
-                        }
-                });
+            if let pintaildb_parser::ast::ExprKind::Function(function) = &e.kind
+                && let Some(sure) = calls_macro(catalog, owner, &function.name, macros)
+            {
+                certain = Some(sure || certain == Some(true));
             }
         });
     }
-    calls
+    certain
 }
 
 /// The tables of `catalog` whose generated columns, defaults or checks call the scalar macro `name` of `schema`, or
 /// another one that calls it.
-fn table_dependents(catalog: &Catalog, schema: &str, name: &str) -> Vec<(Arc<SchemaCatalogEntry>, String)> {
-    let mut macros = vec![(schema.to_string(), name.to_string())];
+fn table_dependents(catalog: &Catalog, schema: &str, name: &str) -> Vec<TableDependent> {
+    let mut macros = vec![CalledMacro {
+        schema: schema.to_string(),
+        name: name.to_string(),
+        certain: true,
+    }];
     loop {
         let before = macros.len();
         for owner in catalog.schemas() {
             for entry in owner.macro_entries(false) {
+                let schema = owner.ident();
+                let known = |called: &CalledMacro| {
+                    called.schema.eq_ignore_ascii_case(&schema) && called.name.eq_ignore_ascii_case(&entry.name)
+                };
+                if entry.internal || macros.iter().any(known) {
+                    continue;
+                }
                 let mut bodies: Vec<Expr> = (entry.macros.iter())
                     .filter_map(|m| match &m.body {
                         pintaildb_parser::ast::MacroBody::Scalar(body) => Some((**body).clone()),
                         _ => None,
                     })
                     .collect();
-                let found = (owner.ident(), entry.name.clone());
-                if !macros.contains(&found) && calls_macro(&owner, &mut bodies, &macros) {
-                    macros.push(found);
+                if let Some(certain) = call_macros(catalog, &owner, &mut bodies, &macros) {
+                    macros.push(CalledMacro {
+                        schema,
+                        name: entry.name.clone(),
+                        certain,
+                    });
                 }
             }
         }
@@ -15120,8 +15206,12 @@ fn table_dependents(catalog: &Catalog, schema: &str, name: &str) -> Vec<(Arc<Sch
             for text in table.columns.iter().filter_map(|column| column.default_text.as_deref()) {
                 expressions.extend(pintaildb_parser::parse_expression(text));
             }
-            if calls_macro(&owner, &mut expressions, &macros) {
-                found.push((owner.clone(), table.name.clone()));
+            if let Some(certain) = call_macros(catalog, &owner, &mut expressions, &macros) {
+                found.push(TableDependent {
+                    schema: owner.clone(),
+                    table: table.name.clone(),
+                    certain,
+                });
             }
         }
     }
