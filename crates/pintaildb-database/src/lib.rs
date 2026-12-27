@@ -2348,6 +2348,16 @@ fn cast_type_name(e: &Expr) -> Option<&QualifiedName> {
     }
 }
 
+fn read_only_transaction() -> Error {
+    Error::new(
+        ErrorKind::Transaction,
+        format!(
+            "Cannot write to database {} - transaction is launched in read-only mode",
+            sql_quoted_identifier(DEFAULT_CATALOG)
+        ),
+    )
+}
+
 /// `RemotePushdownOptimizer::StripCatalogName`: `database` taken off the names of `query` that start with it.
 fn strip_view_catalog(query: &mut pintaildb_parser::ast::SelectStatement, database: &str, catalog: &Catalog) {
     // (a schema of the same name is what the name is, not the database)
@@ -6095,10 +6105,18 @@ impl ClientContext {
             return Vec::new();
         };
         let attached = self.home.attached.read();
+        let read_only = self
+            .transaction
+            .as_ref()
+            .is_some_and(|transaction| transaction.read_only);
+        let refusal = |database: &DatabaseInstance| {
+            let refusal = database.write_refusal(statement_type);
+            refusal.or_else(|| read_only.then(read_only_transaction))
+        };
         [&self.home, &self.db]
             .into_iter()
             .chain(attached.values())
-            .filter_map(|database| Some((database.name.clone(), database.write_refusal(statement_type)?)))
+            .filter_map(|database| Some((database.name.clone(), refusal(database)?)))
             .collect()
     }
 
@@ -6584,13 +6602,7 @@ impl ClientContext {
         if write {
             match &mut self.transaction {
                 Some(transaction) if transaction.read_only && writes_database => {
-                    return Err(Error::new(
-                        ErrorKind::Transaction,
-                        format!(
-                            "Cannot write to database {} - transaction is launched in read-only mode",
-                            sql_quoted_identifier(DEFAULT_CATALOG)
-                        ),
-                    ));
+                    return Err(read_only_transaction());
                 }
                 Some(transaction) => {
                     let forks = transaction.forks.iter_mut().map(|(_, fork)| fork);
