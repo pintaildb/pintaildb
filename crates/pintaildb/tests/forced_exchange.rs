@@ -8,6 +8,7 @@
 use pintaildb::{Connection, Database};
 use pintaildb_core::execution::exchange::forced::{JoinStrategy, with_forced_join_strategy, with_forced_partitions};
 use pintaildb_core::execution::exchange::skip::{SkipRule, with_skip_rule};
+use pintaildb_core::planner::fragment::with_verification;
 use std::collections::BTreeSet;
 
 fn rows(connection: &mut Connection, sql: &str) -> Vec<Vec<String>> {
@@ -530,6 +531,149 @@ fn copies_share_the_row_groups_of_a_parquet_file() {
         }
     }
     std::fs::remove_file(&file).ok();
+}
+
+/// The rows the Parquet scan of `sql` gave, those of all its copies together, on `partitions` partitions. The fragments
+/// are those a worker reads from the bytes it is sent.
+fn scanned_rows(connection: &mut Connection, sql: &str, partitions: Option<usize>) -> u64 {
+    let plan = with_forced_partitions(partitions, || {
+        with_verification(|| rows(connection, &format!("EXPLAIN ANALYZE {sql}")))
+    });
+    let plan = plan.concat().join("\n");
+    // the line below the files read, in the same of the boxes beside each other
+    let read = "Total Files Read";
+    let mut lines = plan.lines().skip_while(|line| !line.contains(read));
+    let scanned = lines.next().zip(lines.next()).and_then(|(files, below)| {
+        let column = files.split(read).next()?.chars().count();
+        let below: String = below.chars().skip(column).take_while(|&c| c != '│').collect();
+        below.trim().strip_suffix(" rows")?.replace(',', "").parse().ok()
+    });
+    scanned.unwrap_or_else(|| panic!("no rows of a scan:\n{plan}"))
+}
+
+/// The copies of a split Parquet scan add up the groups of their row groups themselves, as the scan does without
+/// exchanges, and hand on a row for each group of a row group; the first step of the aggregate exports the states of
+/// those totals. Row groups whose texts are not dictionary-encoded give rows, in the same scan. The rows are those of
+/// the aggregate of plain rows, also where chunks of rows skip the first step.
+#[test]
+fn copies_group_in_the_scan_of_a_parquet_file() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let file = std::env::temp_dir().join(format!("pintaildb-scan-groups-{}.parquet", std::process::id()));
+    let at = file.display();
+    // 24 row groups of two vectors; `late` has a text of its own for each row of the last 6
+    connection
+        .query(&format!(
+            "COPY (SELECT i, 'flag ' || (i % 3) AS a, CASE WHEN i % 4 = 0 THEN NULL ELSE 'status ' || (i % 2) END AS b, \
+               CASE WHEN i >= 73728 THEN 'text ' || i ELSE 'text ' || (i % 5) END AS late, \
+               (i % 50)::DECIMAL(15, 2) AS q, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 1000 END AS n, \
+               (i % 100)::TINYINT AS small, i * 1000003 AS big FROM range(98304) r(i)) \
+             TO '{at}' (ROW_GROUP_SIZE 4096)"
+        ))
+        .unwrap();
+    // each with the rows its scan gives when it groups
+    let queries = [
+        // (3 flags by the statuses 0, 1 and NULL)
+        ("SELECT a, b, count(*), sum(q) FROM {} GROUP BY a, b", 24 * 9),
+        (
+            "SELECT a, count(n), sum(n), avg(n), avg(q), sum(small), sum(big), avg(big) FROM {} GROUP BY a",
+            24 * 3,
+        ),
+        ("SELECT b, a, count(*) FROM {} GROUP BY b, a", 24 * 9),
+        (
+            "SELECT k, sum(v), count(*) FROM (SELECT a AS k, q AS v FROM {}) GROUP BY k",
+            24 * 3,
+        ),
+        (
+            "SELECT late, count(*), sum(n), avg(q) FROM {} GROUP BY late",
+            18 * 5 + 24_576,
+        ),
+        (
+            "SELECT a, count(*), sum(q) FROM {} GROUP BY a HAVING count(*) > 5",
+            24 * 3,
+        ),
+        // what the scan can't add up
+        ("SELECT a, max(n), count(*) FROM {} GROUP BY a", 98_304),
+        ("SELECT a, count(DISTINCT n), sum(q) FROM {} GROUP BY a", 98_304),
+        ("SELECT a, sum(q) FILTER (WHERE n > 3) FROM {} GROUP BY a", 98_304),
+    ];
+    for (sql, scanned) in queries {
+        let sql = sql.replace("{}", &format!("'{at}'"));
+        connection.query("SET parquet_aggregate_in_scan = false").unwrap();
+        let expected = sorted(rows(&mut connection, &sql));
+        connection.query("SET parquet_aggregate_in_scan = true").unwrap();
+        for (threads, depth) in [(1, 0), (1, -1), (4, 0), (4, -1)] {
+            connection.query(&format!("SET threads = {threads}")).unwrap();
+            connection.query(&format!("SET read_ahead_depth = {depth}")).unwrap();
+            for partitions in [None, Some(1), Some(3), Some(4)] {
+                let what = format!("{sql} on {partitions:?}, {threads} threads, read_ahead_depth {depth}");
+                for rule in [SkipRule::EveryOther, SkipRule::Measured(1_000)] {
+                    let split = with_skip_rule(rule, || {
+                        with_forced_partitions(partitions, || rows(&mut connection, &sql))
+                    });
+                    assert_eq!(sorted(split), expected, "{what}, {rule:?}");
+                }
+                assert_eq!(scanned_rows(&mut connection, &sql, partitions), scanned, "{what}");
+            }
+        }
+    }
+    // states a query exports itself
+    let states = format!("SELECT a, sum(q) EXPORT_STATE AS s, avg(n) EXPORT_STATE AS v FROM '{at}' GROUP BY a");
+    let sql = format!("SELECT a, finalize(s), finalize(v) FROM ({states})");
+    let expected = sorted(rows(
+        &mut connection,
+        &format!("SELECT a, sum(q), avg(n) FROM '{at}' GROUP BY a"),
+    ));
+    for partitions in [None, Some(3)] {
+        let split = with_forced_partitions(partitions, || rows(&mut connection, &sql));
+        assert_eq!(sorted(split), expected, "{partitions:?}");
+    }
+    std::fs::remove_file(&file).ok();
+}
+
+/// Once the first step of an aggregate has no room for more groups, the split scan below it gives rows from the next
+/// row group on, which can spill, where its totals can't.
+#[test]
+fn copies_that_group_in_the_scan_keep_to_the_memory_limit() {
+    let id = std::process::id();
+    let folder = std::env::temp_dir().join(format!("pintaildb-scan-groups-spill-{id}"));
+    std::fs::create_dir_all(&folder).unwrap();
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let file = folder.join("t.parquet");
+    let at = file.display();
+    // 60 row groups, each with 2,048 texts that no other has, 10 rows of each
+    connection
+        .query(&format!(
+            "COPY (SELECT repeat('a long text ', 20) || (i // 20480 * 2048 + i % 2048) AS t, i % 100 AS n \
+               FROM range(1228800) r(i)) TO '{at}' (ROW_GROUP_SIZE 20480)"
+        ))
+        .unwrap();
+    connection
+        .query(&format!("SET temp_directory = '{}'", folder.display()))
+        .unwrap();
+    connection.query("SET threads = 2").unwrap();
+    let sql = format!("SELECT t, count(*), sum(n), avg(n) FROM '{at}' GROUP BY t");
+    let expected = sorted(rows(&mut connection, &sql));
+    assert_eq!(expected.len(), 122_880);
+    for partitions in [None, Some(2)] {
+        assert_eq!(
+            scanned_rows(&mut connection, &sql, partitions),
+            122_880,
+            "{partitions:?}"
+        );
+    }
+    connection.query("SET memory_limit = '24MB'").unwrap();
+    for partitions in [None, Some(2)] {
+        let limited = with_forced_partitions(partitions, || rows(&mut connection, &sql));
+        assert!(sorted(limited) == expected, "{partitions:?}: other rows");
+        let scanned = scanned_rows(&mut connection, &sql, partitions);
+        assert!(
+            scanned > 122_880 && scanned < 1_228_800,
+            "{partitions:?}: {scanned} rows"
+        );
+    }
+    std::fs::remove_dir_all(&folder).ok();
 }
 
 /// `EXPLAIN ANALYZE` shows what all copies of a fragment did, and the optimized plan the exchanges and split scans the

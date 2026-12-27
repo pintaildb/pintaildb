@@ -319,8 +319,8 @@ fresh runs, no network between them. "Expected" is what the model takes now:
 | `GROUP BY` of a long text | 1000 MB | 2.92 s | 3.33 s | 6.15 s | 6.34 s |
 | `GROUP BY`, 15M groups | 6000 MB | 0.79 s | 0.65 s | 2.62 s | |
 | `GROUP BY`, 1M groups | 6000 MB | 0.36 s | 0.56 s | 0.55 s | |
-| `GROUP BY`, 4 groups of two texts | 6000 MB | 0.05 s | 0.68 s | 0.07 s | |
-| the same over 20 such files | 6000 MB | 0.79 s | 13.5 s | 0.81 s | 8.1 s |
+| `GROUP BY`, 4 groups of two texts | 6000 MB | 0.05 s | 0.68 s | 0.05 s | |
+| the same over 20 such files | 6000 MB | 0.81 s | 13.5 s | 0.57 s | 8.1 s |
 | `lineitem` join `orders` | 6000 MB | 0.54 s | 0.95 s | 0.78 s | |
 | `lineitem` join `orders` | 1000 MB | 0.84 s | 0.95 s | 0.79 s | |
 
@@ -331,10 +331,11 @@ The model had expected 1.3 s of two workers for the 60M groups. Rows that were s
 that make their groups cheap where they are read, so each group made of them now counts 0.7 µs of a thread. Spilling counts
 as 2 GB/s, written and read; the disk writes 2.3 and reads 3.5 GB/s.
 
-The two queries of 4 groups are far faster than expected, and two workers gain nothing: on one node the Parquet scan adds up
-the groups itself, by the entries of their dictionaries (`aggregate_in_scan` in `execution/mod.rs`), and hands on a row for
-each group of a row group. Workers read a split scan, for which the planner does not do so yet, so they take twice the
-CPU time. The model does not know of this way of the scan either.
+The two queries of 4 groups are far faster than expected: the Parquet scan adds up the groups itself, by the entries of
+their dictionaries (`aggregate_in_scan` in `execution/mod.rs`), and hands on a row for each group of a row group. The split
+scans of workers do so too (§4.2; the two rows were timed again with that). Before, they handed on all rows, and two workers
+took 0.79 s and twice the CPU time for the 20 files. They don't halve the time of one process, as they share the machine: one
+process on all of its 16 threads takes 0.54 s. The model does not know of this way of the scan.
 
 ### 4.1 Pruning and runtime filters (the largest measured gains)
 
@@ -384,7 +385,8 @@ all its rows or not at all, also where its rows are far apart. It is looked at a
 time there are twice as many. The step is left out when at least 0.6 of the rows would be left at the end of the fragment,
 as the sample and the estimated rows tell: with a million groups the first half million rows hardly combine, but 30
 million do. A row that skips the step goes into the exchange as a group of its own, with the state the aggregate would
-give for that one row, placed by the hash the sample took. The rows are still counted; once they combine, the threads
+give for that one row, placed by the hash the sample took. The totals a Parquet scan gives (below) are no rows: they
+always go into the step. The rows are still counted; once they combine, the threads
 group for the rest of the fragment, and count no more. `PINTAILDB_FORCE_SKIP_GROUPING=1` has every other chunk skip
 the step, for tests with forced exchanges. `EXPLAIN ANALYZE` shows the rows that did as `Sent Ungrouped`.
 
@@ -400,6 +402,14 @@ Measured with 60 million rows on two workers of 8 threads each on one machine, a
 So the limit is 0.6. Where a few groups have many rows and the others one or two (34 million different texts, or nearly
 half the rows in one group), the sample expects less to be left than there is, and the step stays, although leaving it out would take
 10 to 16% less time. Over a slow link a row that is sent costs more, which the limit does not take into account.
+
+The first step is cheaper still where the Parquet scan can add up the groups itself, by the entries of their dictionaries
+(`aggregate_in_scan` in `execution/mod.rs`, [PARQUET_DECODER.md](PARQUET_DECODER.md)): it hands on a row for each group of a
+row group, with the totals attached. A split scan does so as a whole one does, since its share is whole row groups and no
+exchange lies between it and the first step, which takes the totals into the states it exports. With an exchange, or any
+operator but a projection of columns, between the two, the scan gives rows. Once a worker's first step has no room for more
+groups, its scan gives rows again from the next row group on, as totals can't spill. The cost model does not know of this
+way of the scan yet, neither for one node nor for more (§4).
 
 ### 4.3 Join strategy and plan robustness
 
@@ -1083,9 +1093,9 @@ pipelines) and phase 409 (forced exchanges, the runner's `--force-exchange`, the
   thread at the end of its morsel, and the same thread state goes on afterwards.
 - Main's Parquet scan can count groups itself (`aggregate_in_scan`): it emits a row per group with the totals
   attached to its chunk, by row. A hash exchange splits that chunk, so the totals no longer matched the rows, and a
-  `GROUP BY` of a string or ENUM read from Parquet gave wrong counts. Forced mode now leaves the scan's own
-  counting out; a query in the `forced_exchange` test covers it. A real exchange will need the same: the totals
-  have to travel with the rows, or the scan must not count below an exchange.
+  `GROUP BY` of a string or ENUM read from Parquet gave wrong counts. Forced mode then left the scan's own
+  counting out. Now that exchanges are part of the plan, the scan counts wherever none lies between it and the
+  aggregate, in forced mode too (§4.2).
 
 **What was checked** (on the build machine, 2026-12-16).
 
