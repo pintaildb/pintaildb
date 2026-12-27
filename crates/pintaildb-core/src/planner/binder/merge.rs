@@ -249,6 +249,7 @@ impl Binder<'_> {
 
     fn bind_merge_body(&mut self, merge: &MergeStatement) -> Result<BoundStatement> {
         let (target_plan, table, row_id) = self.bind_write_target(&merge.target, "Can only merge into base tables!")?;
+        self.note_default_sequences(&table)?;
         let target_context = std::mem::take(&mut self.bind_context);
         let mut source_plan = self.bind_table_ref(&merge.source)?;
         let source_context = std::mem::take(&mut self.bind_context);

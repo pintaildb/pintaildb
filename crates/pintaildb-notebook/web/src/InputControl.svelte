@@ -203,7 +203,7 @@
   .wide .value { flex: 1; min-width: 0; padding: 5px 8px; }
   .wide .value.num { width: auto; }
   .value[aria-invalid='true'] { border-color: var(--err); }
-  .value:focus-visible, .pill:focus-visible, .switch:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .value:focus-visible, .pill:focus-visible, .switch:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   .pills { display: inline-flex; flex-wrap: wrap; gap: 6px; }
   .pill { font: 12.5px var(--mono); border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 999px; padding: 2px 11px; cursor: pointer; }
   .pill:hover { border-color: var(--mute); }
@@ -211,7 +211,7 @@
   .switchwrap { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
   .switch { appearance: none; margin: 0; width: 30px; height: 17px; border-radius: 999px; background: var(--line); position: relative; cursor: pointer; transition: background 0.12s; }
   .switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%; background: var(--bg); transition: transform 0.12s; }
-  .switch:checked { background: var(--kw); }
+  .switch:checked { background: var(--acc); }
   .switch:checked::after { transform: translateX(13px); }
   .mono { font: 12.5px var(--mono); color: var(--ink); }
   .mute { color: var(--mute); font-size: 12px; }

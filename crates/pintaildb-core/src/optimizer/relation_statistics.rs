@@ -89,6 +89,8 @@ pub(super) struct ColumnStats {
     pub total: DistinctCount,
     pub current: DistinctCount,
     pub evidence: DomainEvidence,
+    /// about the most values the column has, as the files it is read from counted them: only [`Self::groups`] uses it
+    pub counted: Option<f64>,
 }
 
 impl ColumnStats {
@@ -101,12 +103,24 @@ impl ColumnStats {
             total,
             current,
             evidence: DomainEvidence::default(),
+            counted: None,
+        }
+    }
+
+    /// The values it has as a column of GROUP BY or DISTINCT.
+    pub fn groups(&self) -> DistinctCount {
+        match self.counted {
+            Some(counted) if counted < self.current.count => DistinctCount::cardinality(counted),
+            _ => self.current,
         }
     }
 
     /// Without the SEMI/ANTI evidence, as most operators pass a column on.
     pub fn plain(&self) -> Self {
-        Self::with(self.total, self.current)
+        Self {
+            counted: self.counted,
+            ..Self::with(self.total, self.current)
+        }
     }
 }
 

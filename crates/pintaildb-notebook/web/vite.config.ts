@@ -1,10 +1,15 @@
 import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
+import { readFileSync } from 'node:fs';
+
+// the page's own version, apart from PintailDB's: the status bar shows both
+const { version } = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 
 // `npm run dev` serves the app on :5173 and passes /api to the notebook server. Start that one with
 // `cargo run -p pintaildb-notebook -- --no-browser`, then open :5173 with the token it prints.
 export default defineConfig({
   plugins: [svelte()],
+  define: { __NOTEBOOK_VERSION__: JSON.stringify(version) },
   server: {
     proxy: {
       '/api': { target: `http://127.0.0.1:${process.env.PINTAILDB_NOTEBOOK_PORT ?? 8765}`, changeOrigin: true, configure: (proxy) => proxy.on('proxyReq', (request) => request.removeHeader('origin')) }, // the server refuses other origins

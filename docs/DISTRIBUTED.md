@@ -272,12 +272,16 @@ Phase 695 added the cost model of §1.1 (`optimizer/distribute_cost.rs`). For N 
 runs the pass for N and estimates `time(N)` from the written estimates: scan bytes and rows at a node's rates, the
 part below a split scan or a hash, round-robin or broadcast exchange `0.2 + 0.8 ÷ N` of it, and what the
 exchanges send over the network (`(N − 1) ÷ N` of a hash, round-robin or gather exchange, `N − 1` copies of a
-broadcast) at its rate, plus a fixed overhead; `cost(N) = N × price × time(N)`. It also estimates the largest hash
-table or sort a node holds. A query stays single when one node meets the latency target and holds it; otherwise it
-takes the fewest nodes that meet both, or, when none does, adds nodes from the fewest that hold it, one or several at
-once, while they still speed it up by `alpha` each. Joins run broadcast under the 100 MB cap. `PINTAILDB_COST_MODEL=nodes=8,target_ms=1000,...`
+broadcast) at its rate, plus a fixed overhead, and the time an aggregate takes for each group it makes of rows that a hash
+exchange sent; `cost(N) = N × price × time(N)`. It also estimates the largest hash
+table or sort a node holds, at two bytes of memory for each byte of its rows. An operator that does not fit in the node's
+memory limit writes all it takes in to disk (a join both of its sides) and reads it again, which adds its time; a node with nowhere to spill to cannot run such a plan. The limits are those that are set: the session's
+`memory_limit` for one node, and for more the least that a worker reported when it registered. A query stays single when
+one node meets the latency target; otherwise it takes the fewest nodes that meet it, or, when none does, adds nodes from
+the fewest that can run it, one or several at once, while they still speed it up by `alpha` each. Joins run
+broadcast under the 100 MB cap, or under the least memory limit of the workers where that is lower. `PINTAILDB_COST_MODEL=nodes=8,target_ms=1000,...`
 turns it on (the "nodes" are copies of each fragment in one process until phase 4), and `EXPLAIN` shows a `Cost
-Model` node with the choice and each N's time, memory and bytes sent above the plan. It found that the
+Model` node with the choice, the memory limits, and each N's time, memory, bytes spilled and bytes sent above the plan. It found that the
 pass did not split an aggregate with a `sum` of integers that statistics had made a `sum_no_overflow`, so such a query
 read its scan whole and gained nothing from nodes. Since phase 772 it does: the proof that the sum of all rows fits in 64
 bits holds for any of them. A `sum_no_overflow` that a query calls itself still runs in one phase, as it must fail
@@ -302,6 +306,36 @@ and the N with the least estimated time took 1.07× the time of the best N on av
 holds on average only, and was not checked in node-seconds. Single queries are up to several times off, where the
 estimated rows are (query 18: 8 times). What this does not say: the nodes were processes of one busy machine, so the
 network's rate is still the assumed 10 Gbit/s, and neither S3, larger data nor TPC-DS were timed.
+
+With the memory limits (above) the model was timed at scale factor 10, from Parquet files on the build machine: one
+process on 8 threads and their cores, or two workers with 8 threads and cores each, all with the same limit; median of 3
+fresh runs, no network between them. "Expected" is what the model takes now:
+
+| | limit | one process | expected | two workers | expected |
+|---|---|---|---|---|---|
+| `GROUP BY`, 60M groups | 6000 MB | 1.01 s | 1.26 s | 3.86 s | 3.81 s |
+| `GROUP BY`, 60M groups | 1000 MB | 2.25 s | 2.88 s | 2.85 s | 5.49 s |
+| `GROUP BY` of a long text | 6000 MB | 4.69 s | 0.93 s | 6.94 s | |
+| `GROUP BY` of a long text | 1000 MB | 2.92 s | 3.33 s | 6.15 s | 6.34 s |
+| `GROUP BY`, 15M groups | 6000 MB | 0.79 s | 0.65 s | 2.62 s | |
+| `GROUP BY`, 1M groups | 6000 MB | 0.36 s | 0.56 s | 0.55 s | |
+| `GROUP BY`, 4 groups of two texts | 6000 MB | 0.05 s | 0.68 s | 0.05 s | |
+| the same over 20 such files | 6000 MB | 0.81 s | 13.5 s | 0.57 s | 8.1 s |
+| `lineitem` join `orders` | 6000 MB | 0.54 s | 0.95 s | 0.78 s | |
+| `lineitem` join `orders` | 1000 MB | 0.84 s | 0.95 s | 0.79 s | |
+
+(Without a number, one node met the target of 1 s and the model looked no further.) It takes two nodes for the 20 files,
+1.2 billion rows in 4 groups, and one for all others.
+
+The model had expected 1.3 s of two workers for the 60M groups. Rows that were sent have lost the order and the dense keys
+that make their groups cheap where they are read, so each group made of them now counts 0.7 µs of a thread. Spilling counts
+as 2 GB/s, written and read; the disk writes 2.3 and reads 3.5 GB/s.
+
+The two queries of 4 groups are far faster than expected: the Parquet scan adds up the groups itself, by the entries of
+their dictionaries (`aggregate_in_scan` in `execution/mod.rs`), and hands on a row for each group of a row group. The split
+scans of workers do so too (§4.2; the two rows were timed again with that). Before, they handed on all rows, and two workers
+took 0.79 s and twice the CPU time for the 20 files. They don't halve the time of one process, as they share the machine: one
+process on all of its 16 threads takes 0.54 s. The model does not know of this way of the scan.
 
 ### 4.1 Pruning and runtime filters (the largest measured gains)
 
@@ -351,7 +385,8 @@ all its rows or not at all, also where its rows are far apart. It is looked at a
 time there are twice as many. The step is left out when at least 0.6 of the rows would be left at the end of the fragment,
 as the sample and the estimated rows tell: with a million groups the first half million rows hardly combine, but 30
 million do. A row that skips the step goes into the exchange as a group of its own, with the state the aggregate would
-give for that one row, placed by the hash the sample took. The rows are still counted; once they combine, the threads
+give for that one row, placed by the hash the sample took. The totals a Parquet scan gives (below) are no rows: they
+always go into the step. The rows are still counted; once they combine, the threads
 group for the rest of the fragment, and count no more. `PINTAILDB_FORCE_SKIP_GROUPING=1` has every other chunk skip
 the step, for tests with forced exchanges. `EXPLAIN ANALYZE` shows the rows that did as `Sent Ungrouped`.
 
@@ -367,6 +402,14 @@ Measured with 60 million rows on two workers of 8 threads each on one machine, a
 So the limit is 0.6. Where a few groups have many rows and the others one or two (34 million different texts, or nearly
 half the rows in one group), the sample expects less to be left than there is, and the step stays, although leaving it out would take
 10 to 16% less time. Over a slow link a row that is sent costs more, which the limit does not take into account.
+
+The first step is cheaper still where the Parquet scan can add up the groups itself, by the entries of their dictionaries
+(`aggregate_in_scan` in `execution/mod.rs`, [PARQUET_DECODER.md](PARQUET_DECODER.md)): it hands on a row for each group of a
+row group, with the totals attached. A split scan does so as a whole one does, since its share is whole row groups and no
+exchange lies between it and the first step, which takes the totals into the states it exports. With an exchange, or any
+operator but a projection of columns, between the two, the scan gives rows. Once a worker's first step has no room for more
+groups, its scan gives rows again from the next row group on, as totals can't spill. The cost model does not know of this
+way of the scan yet, neither for one node nor for more (§4).
 
 ### 4.3 Join strategy and plan robustness
 
@@ -1050,9 +1093,9 @@ pipelines) and phase 409 (forced exchanges, the runner's `--force-exchange`, the
   thread at the end of its morsel, and the same thread state goes on afterwards.
 - Main's Parquet scan can count groups itself (`aggregate_in_scan`): it emits a row per group with the totals
   attached to its chunk, by row. A hash exchange splits that chunk, so the totals no longer matched the rows, and a
-  `GROUP BY` of a string or ENUM read from Parquet gave wrong counts. Forced mode now leaves the scan's own
-  counting out; a query in the `forced_exchange` test covers it. A real exchange will need the same: the totals
-  have to travel with the rows, or the scan must not count below an exchange.
+  `GROUP BY` of a string or ENUM read from Parquet gave wrong counts. Forced mode then left the scan's own
+  counting out. Now that exchanges are part of the plan, the scan counts wherever none lies between it and the
+  aggregate, in forced mode too (§4.2).
 
 **What was checked** (on the build machine, 2026-12-16).
 

@@ -167,6 +167,24 @@ fn sequences_of_other_databases() {
     assert!(error.contains(refused), "{error}");
     run(&mut c, "ROLLBACK");
 
+    // a view, a default that is set and a prepared statement only name a sequence, and what runs them writes its database
+    run(&mut c, "CREATE TABLE a (i INTEGER, j INTEGER)");
+    run(&mut c, "CREATE VIEW v AS SELECT nextval('db2.s2') n");
+    let first: i64 = one(&mut c, "SELECT n FROM v").parse().unwrap();
+    assert_eq!(one(&mut c, "SELECT n FROM v"), (first + 1).to_string());
+    run(&mut c, "ALTER TABLE a ALTER i SET DEFAULT nextval('db2.s2')");
+    run(&mut c, "PREPARE p AS INSERT INTO a SELECT nextval('db2.s2'), 1");
+    for sql in ["INSERT INTO a (j) VALUES (1)", "EXECUTE p"] {
+        let error = c.query(sql).unwrap_err().to_string();
+        assert!(error.contains(refused), "{sql}: {error}");
+    }
+    assert_eq!(one(&mut c, "SELECT count(*) FROM a"), "0");
+    run(&mut c, "CREATE TABLE seen (i INTEGER)");
+    run(&mut c, "BEGIN");
+    run(&mut c, "PREPARE q AS SELECT nextval('db2.s2')");
+    run(&mut c, "INSERT INTO seen VALUES (1)");
+    run(&mut c, "COMMIT");
+
     // a temporary sequence is the connection's, in any database
     run(&mut c, "CREATE TEMP SEQUENCE ts");
     run(&mut c, "CREATE TABLE db2.tv AS SELECT nextval('ts') i");

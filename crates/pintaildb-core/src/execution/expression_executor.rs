@@ -78,18 +78,26 @@ fn compare_typed<T: NativeType + DuckOrd>(
 
 fn compare_strings(left: &Vector, right: &Vector, result: &mut Vector, count: usize, op: ComparisonType) {
     let null_aware = matches!(op, ComparisonType::DistinctFrom | ComparisonType::NotDistinctFrom);
-    // `=` and `<>` of a column with a constant that is not NULL: on the strings' lengths and leading bytes
-    if matches!(op, ComparisonType::Equal | ComparisonType::NotEqual) {
+    // a column with a constant that is not NULL: on the strings' lengths and leading bytes
+    if !null_aware {
         let constant = |v: &Vector| v.vector_type() == VectorType::Constant;
         let sides = match (constant(left), constant(right)) {
-            (false, true) => Some((left, right)),
-            (true, false) => Some((right, left)),
+            (false, true) => Some((left, right, false)),
+            (true, false) => Some((right, left, true)),
             _ => None,
         };
-        if let Some((column, value)) = sides {
+        if let Some((column, value, swapped)) = sides {
             let value = value.to_unified(1);
             if value.is_valid(0) {
-                executor::equals_str(column, value.str_at(0), result, count, op == ComparisonType::Equal);
+                let value = value.str_at(0);
+                match op {
+                    ComparisonType::Equal | ComparisonType::NotEqual => {
+                        executor::equals_str(column, value, result, count, op == ComparisonType::Equal);
+                    }
+                    _ => executor::order_str(column, value, result, count, |order| {
+                        op.evaluate(false, false, || if swapped { order.reverse() } else { order })
+                    }),
+                }
                 return;
             }
         }

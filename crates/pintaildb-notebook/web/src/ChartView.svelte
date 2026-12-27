@@ -127,20 +127,26 @@
 
 {#if current}
   <div class="controls">
-    <label>
-      <span>X</span>
-      <select value={current.x} onchange={(e) => set({ x: Number(e.currentTarget.value) })}>
-        {#each columns as c, i (i)}<option value={i}>{labels[i]} · {axisOf(c)}</option>{/each}
-      </select>
-    </label>
     <div class="ys" role="group" aria-label="Y columns">
-      <span>Y</span>
+      <span>Show</span>
       {#each columns.map((c, i) => ({ c, i })).filter(({ c, i }) => c.numeric && i !== current.x) as { i } (i)}
         <button type="button" class="chip" class:on={current.y.includes(i)} aria-pressed={current.y.includes(i)} onclick={() => toggleY(i)}>{labels[i]}</button>
       {:else}
         <span class="none">no number columns</span>
       {/each}
     </div>
+    <label>
+      <span><span class="sr-only">X </span>by</span>
+      <select value={current.x} onchange={(e) => set({ x: Number(e.currentTarget.value) })}>
+        {#each columns as c, i (i)}<option value={i}>{labels[i]} · {axisOf(c)}</option>{/each}
+      </select>
+    </label>
+    <label>
+      <span><span class="sr-only">Chart </span>as</span>
+      <select value={current.kind} onchange={(e) => set({ kind: e.currentTarget.value as ChartKind })}>
+        {#each kinds as k (k)}<option value={k}>{k}</option>{/each}
+      </select>
+    </label>
     <label>
       <span>Split by</span>
       <select
@@ -156,12 +162,6 @@
       <span>Aggregate</span>
       <select value={current.aggregate} onchange={(e) => set({ aggregate: e.currentTarget.value as Aggregate })}>
         {#each aggregates as a (a)}<option value={a} disabled={a !== 'count' && !current.y.length}>{a === 'none' ? 'none (each row)' : a}</option>{/each}
-      </select>
-    </label>
-    <label>
-      <span>Chart</span>
-      <select value={current.kind} onchange={(e) => set({ kind: e.currentTarget.value as ChartKind })}>
-        {#each kinds as k (k)}<option value={k}>{k}</option>{/each}
       </select>
     </label>
     <label>
@@ -206,7 +206,7 @@
   .ys { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
   .chip { font: 12.5px var(--mono); border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 999px; padding: 2px 10px; cursor: pointer; }
   .chip.on { background: var(--chip-on); border-color: var(--cell-on-line); color: var(--chip-on-ink); }
-  .chip:focus-visible, select:focus-visible, .link:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .chip:focus-visible, select:focus-visible, .link:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   .none { color: var(--mute); }
   .chart { height: 360px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
   .empty { color: var(--mute); font-size: 13px; padding: 24px 0; text-align: center; border: 1px dashed var(--line); border-radius: 8px; margin: 0; }
@@ -215,5 +215,5 @@
   select:disabled { opacity: 0.5; }
   .note { font-size: 12.5px; color: var(--mute); margin: 6px 2px 0; }
   .note .bad { color: var(--err); }
-  .link { border: 0; background: none; color: var(--kw); cursor: pointer; font: inherit; padding: 0; text-decoration: underline; }
+  .link { border: 0; background: none; color: var(--acc); cursor: pointer; font: inherit; padding: 0; text-decoration: underline; }
 </style>

@@ -95,7 +95,7 @@
   .err { color: var(--err); margin: 0; padding: 12px; font: 12.5px var(--mono); white-space: pre-wrap; }
   .btn { font: 500 12.5px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 2px 9px; cursor: pointer; }
   .btn:hover { border-color: var(--ink); }
-  .btn:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .btn:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   .scroll { overflow: auto; }
   table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
   th, td { padding: 3px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }

@@ -256,11 +256,11 @@
   .pick.empty select { background: var(--bg); color: var(--mute); border-style: dashed; }
   .icon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border: 0; border-radius: 6px; background: none; color: var(--mute); cursor: pointer; }
   .icon:hover { background: var(--active); color: var(--ink); }
-  select:focus-visible, .argval input:focus-visible, .link:focus-visible, .icon:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  select:focus-visible, .argval input:focus-visible, .link:focus-visible, .icon:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   .spin { width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--ink); border-radius: 50%; animation: spin 0.8s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
-  .link { border: 0; background: none; color: var(--kw); font: 500 12.5px Inter, system-ui, sans-serif; padding: 2px 4px; cursor: pointer; }
+  .link { border: 0; background: none; color: var(--acc); font: 500 12.5px Inter, system-ui, sans-serif; padding: 2px 4px; cursor: pointer; }
   .link:hover { text-decoration: underline; }
   .note { margin: 0; padding: 0 12px 10px; }
   .inputs { --line: var(--code-line); margin: 0 10px 10px; background: var(--code); border: 1px solid var(--line); border-radius: 8px; }
@@ -270,7 +270,7 @@
   .argname.gone { color: var(--err); text-decoration: line-through; }
   .argval { width: 1%; padding: 4px 6px; }
   .argval input { font: 13px var(--mono); border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); padding: 3px 8px; width: 20ch; }
-  .argval input.given { border-color: var(--kw); }
+  .argval input.given { border-color: var(--acc); }
   .argval input::placeholder { color: var(--mute); opacity: 0.7; }
   .saved { padding: 4px 12px; color: var(--mute); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 0; width: 100%; }
   .keeps { color: var(--ink); }
@@ -288,7 +288,7 @@
   summary { display: inline-flex; align-items: center; gap: 4px; list-style: none; cursor: pointer; color: var(--mute); font-size: 12.5px; border-radius: 4px; }
   summary::-webkit-details-marker { display: none; }
   summary:hover { color: var(--ink); }
-  summary:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  summary:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   .chev { flex: none; transform: rotate(-90deg); }
   details[open] .chev { transform: none; }
   .steps { margin: 6px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; }

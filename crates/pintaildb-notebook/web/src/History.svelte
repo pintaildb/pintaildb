@@ -108,7 +108,7 @@
   .versions { overflow-y: auto; border-right: 1px solid var(--line); padding: 2px 10px 2px 2px; }
   .versions button { display: block; width: 100%; text-align: left; border: 0; background: none; color: var(--ink); font: 14px Inter, system-ui, sans-serif; font-variant-numeric: tabular-nums; padding: 5px 8px; border-radius: 6px; cursor: pointer; }
   .versions button:hover { background: var(--active); }
-  .versions button:focus-visible, .lines:focus-visible { outline: 2px solid var(--kw); outline-offset: -2px; }
+  .versions button:focus-visible, .lines:focus-visible { outline: 2px solid var(--acc); outline-offset: -2px; }
   .versions button[aria-pressed='true'] { background: var(--cell-on-cursor-line); }
   .versions button + h3 { margin-top: 12px; }
   .since { display: flex; flex-direction: column; min-width: 0; min-height: 0; }

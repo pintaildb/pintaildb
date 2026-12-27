@@ -594,8 +594,8 @@
   {#if copyNote}<span class="copied" role="status">{copyNote}</span>{/if}
   {#if rowCount > 0}
   <details class="copy columns" bind:this={columnsMenu}>
-    <summary class="tool" aria-label={hiddenCount ? `Columns, ${hiddenCount} hidden` : 'Columns'}
-      ><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M6 2.5v11M10 2.5v11" stroke="currentColor" stroke-width="1.4" /></svg>Columns{#if hiddenCount}<span class="hid">{hiddenCount} hidden</span>{/if}</summary>
+    <summary class="tool" title="Columns" aria-label={hiddenCount ? `Columns, ${hiddenCount} hidden` : 'Columns'}
+      ><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M6 2.5v11M10 2.5v11" stroke="currentColor" stroke-width="1.4" /></svg><span class="sr-only">Columns</span>{#if hiddenCount}<span class="hid">{hiddenCount} hidden</span>{/if}</summary>
     <div class="menu" role="group" aria-label="Columns shown">
       {#if columns.length > 5}
         <label class="find"
@@ -616,8 +616,8 @@
   </details>
   <span class="divider" aria-hidden="true"></span>
   <details class="copy" bind:this={copyMenu}>
-    <summary class="tool"
-      ><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M3 10.5V3.5A1 1 0 0 1 4 2.5h6.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" /></svg>Copy<svg class="caret" viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg></summary>
+    <summary class="tool" title="Copy"
+      ><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M3 10.5V3.5A1 1 0 0 1 4 2.5h6.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" /></svg><span class="sr-only">Copy</span><svg class="caret" viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg></summary>
     <div class="menu">
       <button type="button" onclick={() => copyTable('tsv')}>Tab-separated text<span class="why">for a spreadsheet</span></button>
       <button type="button" onclick={() => copyTable('markdown')}>Markdown table<span class="why">for a doc</span></button>
@@ -812,7 +812,7 @@
   .actions { display: flex; align-items: center; gap: 2px; margin-left: auto; }
   .copied { color: var(--mute); font-size: 12.5px; }
   .copy { position: relative; }
-  .copy .menu button:focus-visible, .prof:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .copy .menu button:focus-visible, .prof:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   .copy[open] { z-index: 6; }
   /* the count of hidden columns: a blue pill on the button */
   .columns .hid { font: 600 11px Inter, system-ui, sans-serif; color: var(--bg); background: var(--cell-on-bar); border-radius: 9px; padding: 1px 6px; }
@@ -820,17 +820,17 @@
   .columns .menu { max-height: 360px; overflow: auto; width: 280px; }
   .columns .find { display: flex; align-items: center; gap: 6px; height: 30px; border: 1px solid var(--line); border-radius: 7px; padding: 0 8px; margin: 2px 2px 4px; color: var(--mute); }
   .columns .find input { flex: 1; min-width: 0; border: 0; outline: none; background: none; color: var(--ink); font: 13px Inter, system-ui, sans-serif; }
-  .columns .find:focus-within { border-color: var(--kw); }
+  .columns .find:focus-within { border-color: var(--acc); }
   .columns .col { display: flex; align-items: center; gap: 8px; padding: 6px 8px; font-size: 13px; cursor: pointer; border-radius: 6px; }
   .columns .col:hover { background: var(--active); }
   .columns .col input { accent-color: var(--cell-on-bar); }
   .columns .col span:first-of-type { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .columns .col.off span:first-of-type { color: var(--mute); text-decoration: line-through; }
   .columns .type { font: 11px var(--mono); color: var(--type); }
-  .columns .col input:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .columns .col input:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   .columns .foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid var(--line); margin-top: 4px; padding: 4px 4px 0; font-size: 12px; color: var(--mute); }
   .columns .foot span { margin-left: auto; padding: 4px 6px; }
-  .copy .menu .all { width: auto; color: var(--kw); font-weight: 500; font-size: 12.5px; padding: 4px 6px; }
+  .copy .menu .all { width: auto; color: var(--acc); font-weight: 500; font-size: 12.5px; padding: 4px 6px; }
   .copy .menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 5; width: 280px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 4px; box-shadow: 0 8px 28px rgb(0 0 0 / 0.12); }
   .copy .menu button { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; text-align: left; border: 0; background: none; color: var(--ink); font: 13px Inter, system-ui, sans-serif; padding: 8px 10px; border-radius: 6px; cursor: pointer; }
   .copy .menu button:hover { background: var(--active); }
@@ -842,13 +842,13 @@
   .prof.on { opacity: 1; color: var(--cell-on-bar); }
   .td.inrange { background: var(--cell-on-tint); }
   /* one box: the glass, what to find, and where */
-  .filter { display: flex; align-items: center; flex: 1 1 240px; max-width: 400px; min-width: 240px; height: 32px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); overflow: hidden; }
-  .filter:focus-within { border-color: var(--kw); box-shadow: 0 0 0 2px var(--cell-on-cursor-line); }
+  .filter { display: flex; align-items: center; flex: 1 1 180px; max-width: 360px; min-width: 180px; height: 32px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); overflow: hidden; }
+  .filter:focus-within { border-color: var(--acc); box-shadow: 0 0 0 2px var(--cell-on-cursor-line); }
   .filter .glass { flex: none; margin: 0 6px 0 10px; color: var(--mute); }
   .filter input { flex: 1; min-width: 72px; height: 100%; border: 0; outline: none; background: none; font: 13px Inter, system-ui, sans-serif; color: var(--ink); padding: 0; }
   .filter .divide { width: 1px; align-self: stretch; background: var(--line); }
   .filter select { flex: 0 1 auto; height: 100%; max-width: 130px; border: 0; background: var(--panel); color: var(--mute); font: 13px Inter, system-ui, sans-serif; padding: 0 8px; cursor: pointer; }
-  .filter select:focus-visible { outline: 2px solid var(--kw); outline-offset: -2px; }
+  .filter select:focus-visible { outline: 2px solid var(--acc); outline-offset: -2px; }
   .frame { position: relative; }
   .grid { width: fit-content; max-width: 100%; overflow: auto; border: 1px solid var(--line); border-radius: 8px; position: relative; font-size: 13px; outline: none; }
   .grid:focus-visible { border-color: var(--ink); }
@@ -862,7 +862,7 @@
   .sortby { all: unset; box-sizing: border-box; display: flex; flex-direction: column; justify-content: center; width: 100%; height: 100%; padding: 0 28px 0 10px; cursor: pointer; }
   .th.right .sortby { align-items: flex-end; }
   .sortby:hover .name { text-decoration: underline; text-decoration-color: var(--mute); }
-  .sortby:focus-visible { outline: 2px solid var(--kw); outline-offset: -2px; }
+  .sortby:focus-visible { outline: 2px solid var(--acc); outline-offset: -2px; }
   .arrow { color: var(--cell-on-bar); margin-right: 4px; }
   /* the header's right edge: drag to resize the column */
   .grip { position: absolute; top: 0; right: 0; width: 6px; height: 100%; cursor: col-resize; touch-action: none; }
@@ -875,7 +875,7 @@
   .vhead button { font: 500 13px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 2px 10px; cursor: pointer; }
   .value pre { margin: 0; padding: 10px 12px; max-height: 260px; overflow: auto; font: 12.5px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; outline: none; }
   .value pre.null { color: var(--mute); font-style: italic; }
-  .value pre:focus-visible { box-shadow: inset 0 0 0 2px var(--kw); }
+  .value pre:focus-visible { box-shadow: inset 0 0 0 2px var(--acc); }
   .pick { font-size: 12px; }
   .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
   .type { font: 11px var(--mono); color: var(--mute); }
@@ -897,7 +897,7 @@
   .handle { height: 10px; margin-top: 1px; cursor: ns-resize; touch-action: none; display: grid; place-items: center; border-radius: 4px; outline: none; }
   .handle::after { content: ''; width: 36px; height: 3px; border-radius: 2px; background: var(--line); transition: background 0.12s; }
   .handle:hover::after, .handle:focus-visible::after { background: var(--mute); }
-  .handle:focus-visible { box-shadow: 0 0 0 2px var(--kw); }
+  .handle:focus-visible { box-shadow: 0 0 0 2px var(--acc); }
   @media (prefers-reduced-motion: reduce) { .edge, .handle::after { transition: none; } }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 </style>

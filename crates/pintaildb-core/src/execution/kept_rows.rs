@@ -196,6 +196,12 @@ impl KeptRows {
     }
 }
 
+/// Runs `task` for each number below `count` on up to as many threads as the query has, and gives what they returned, in that
+/// order, or the error of the first that failed: for work on rows that were read.
+pub fn on_threads<T: Send>(count: usize, task: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
+    workers::parts(current().threads(), count, task)
+}
+
 /// Rows one after another as columns one after another.
 fn by_column(rows: &[f64], columns: usize) -> Vec<f64> {
     let count = rows.len() / columns;

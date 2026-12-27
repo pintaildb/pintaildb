@@ -45,8 +45,8 @@ use crate::planner::expression::{BoundExpr, BoundExprKind};
 use crate::planner::logical::{JoinAlgorithm, JoinCondition};
 use crate::storage::log_writer::can_serialize;
 use hashbrown::HashSet;
-use parking_lot::Mutex;
-use pintaildb_common::alloc::grow_list;
+use parking_lot::{Condvar, Mutex};
+use pintaildb_common::alloc::{grow_list, room_apart};
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::memory_tag::MemoryTag;
 use pintaildb_common::sort_key::{KeyHasher, RowKey, create_row_keys};
@@ -57,9 +57,11 @@ use pintaildb_common::vector::{DataChunk, DictionaryHashes, SelectionVector, Str
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintaildb_parser::ast::ComparisonOp;
 use pintaildb_parser::ast::JoinType;
+use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 /// A chunk without rows, for when an operator has nothing to output this time.
 fn empty_chunk() -> DataChunk {
@@ -201,8 +203,10 @@ pub struct PhysicalJoin {
     pub predicate: Option<BoundExpr>,
     pub children: Vec<Box<dyn PhysicalOperator>>,
     pub build: SleepingMutex<JoinBuild>,
-    /// the build side once all of it is there
-    finished: OnceLock<FinishedBuild>,
+    /// the build side once all of it is there, until nothing reads it any more ([`Self::let_go`])
+    finished: Mutex<Option<Arc<FinishedBuild>>>,
+    /// what the spilled partitions need to know of the whole build side
+    facts: OnceLock<BuildFacts>,
     /// SINGLE: a left row with two matches fails, instead of taking the first one
     pub error_on_multiple_rows: bool,
     /// where the partitions of a hash join past the memory limit go
@@ -410,6 +414,67 @@ struct JoinSpill {
     probe: PartitionedSpill,
     /// the build rows of each spilled partition, once the build side is done
     build_files: Mutex<Vec<Option<SpillFile>>>,
+    /// how many spilled partitions threads read back or have in memory now ([`Loading`])
+    loading: Mutex<usize>,
+    /// one of them is gone, with its memory
+    unloaded: Condvar,
+}
+
+/// What of the memory limit a partition that is read back takes beside others, in times of what its rows and keys
+/// count: while its table is made, the chunks it came in, its keys, its columns and the table are there together, and
+/// malloc keeps some of what is freed. With 1, 16 threads that joined partitions of 114 MB at a limit of 2 GB took
+/// 3.3 GB; with 2, and columns and tables that go back to the system ([`room_apart`]), 2.4 GB, in the same time.
+const LOADING_SHARE: usize = 2;
+
+/// The longest a thread waits for others to be done with their partitions before it reads its own regardless.
+const LONGEST_WAIT: Duration = Duration::from_secs(5);
+
+thread_local! {
+    /// how many partitions this thread has in memory: one that has one does not wait for others, who may wait for it
+    static OWN_PARTITIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// What the rows and keys of the partition in `file` count at most ([`PhysicalJoin::load_partition`]).
+fn loading_bytes(file: &SpillFile) -> usize {
+    file.position() as usize + file.chunk_count() * STANDARD_VECTOR_SIZE * BYTES_PER_KEY
+}
+
+/// A spilled partition that this thread reads back or has in memory, counted in its [`JoinSpill`] until it is dropped,
+/// after what the partition holds.
+struct Loading<'a>(&'a JoinSpill);
+
+impl<'a> Loading<'a> {
+    /// Takes memory from the pool for a partition whose rows and keys count `bytes`: [`LOADING_SHARE`] times that beside
+    /// partitions of other threads, now or when some of them are done; without others `bytes`, so that a lone partition
+    /// leaves the rest to the operators after the join. If there is no room for that either, or after
+    /// [`LONGEST_WAIT`], it goes on with nothing taken: the partition takes what it needs as its rows come, and is
+    /// split when that does not fit.
+    fn start(spill: &'a JoinSpill, memory: &mut Held, bytes: usize) -> Result<Self> {
+        let has_own = OWN_PARTITIONS.get() > 0;
+        let start = Instant::now();
+        let mut loading = spill.loading.lock();
+        loop {
+            let alone = has_own || *loading == 0;
+            let share = if alone { 1 } else { LOADING_SHARE };
+            if memory.try_grow(bytes * share) || alone || start.elapsed() >= LONGEST_WAIT {
+                break;
+            }
+            pintaildb_common::interrupt::check()?;
+            // (other queries give memory back too, which nobody tells)
+            spill.unloaded.wait_for(&mut loading, Duration::from_millis(10));
+        }
+        *loading += 1;
+        OWN_PARTITIONS.set(OWN_PARTITIONS.get() + 1);
+        Ok(Self(spill))
+    }
+}
+
+impl Drop for Loading<'_> {
+    fn drop(&mut self) {
+        *self.0.loading.lock() -= 1;
+        OWN_PARTITIONS.set(OWN_PARTITIONS.get() - 1);
+        self.0.unloaded.notify_all();
+    }
 }
 
 /// A build side has at least this many rows in memory before it spills.
@@ -444,8 +509,9 @@ const UNMATCHED_MORSEL_ROWS: usize = 4 * STANDARD_VECTOR_SIZE;
 /// How many build rows it takes to put them together and look up their keys on more than one thread.
 const MIN_PARALLEL_BUILD_ROWS: usize = 16_384;
 
-/// From how many build rows a join that spilled gives freed memory back to the system once its tables are made
-/// ([`pintaildb_common::alloc::give_back_freed`]). With fewer it frees too little for the time that takes.
+/// From how many build rows a join that spilled gives freed memory back to the system
+/// ([`pintaildb_common::alloc::give_back_freed`]): before its tables are made, and once the probe is over
+/// and they go. With fewer it frees too little for the time that takes.
 const GIVE_BACK_ROWS: usize = 1_000_000;
 
 /// A key of a hash join. A single integer key column (not `IS NOT DISTINCT FROM`, so never NULL) is its value as
@@ -471,6 +537,11 @@ enum KeyList {
     Pairs(Vec<(u64, u64)>),
     Quads(Vec<[u64; 4]>),
     Keys(Vec<JoinKey>),
+}
+
+/// The room for `len` items of `size` bytes: [`room_apart`] with `apart`.
+fn room(len: usize, size: usize, apart: bool) -> usize {
+    if apart { room_apart(len, size) } else { len }
 }
 
 /// Pushes `item` to `list`, which past a megabyte grows by moving its pages rather than copying them
@@ -1274,6 +1345,9 @@ pub struct JoinBuild {
     distinct: Option<DistinctKeys>,
     /// what the threads of a join that can spill handed over, until the build is done
     lots: Lots,
+    /// whether its columns and tables are blocks that go back to the system when they are freed ([`room_apart`]): those
+    /// of a partition that is read back, which the next one follows
+    apart: bool,
 }
 
 /// What the threads that sink a join that can spill handed over, each lot apart (as C++ keeps the rows of each thread
@@ -1382,6 +1456,7 @@ impl JoinBuild {
             pending: types.iter().map(|_| Vec::new()).collect(),
             distinct: None,
             lots: Lots::default(),
+            apart: false,
         }
     }
 
@@ -1407,8 +1482,13 @@ impl JoinBuild {
             return;
         }
         let count = self.count;
-        let room = if done { count } else { count.next_power_of_two() };
+        let room_for = if done { count } else { count.next_power_of_two() };
+        let apart = self.apart;
         let copy = |target: &mut Vector, sources: Vec<(Vector, usize, usize)>| {
+            let physical = target.physical_type();
+            // (vectors of other types are made with the rows they have room for)
+            let apart = apart && (physical.is_constant_size() || physical == PhysicalType::Varchar);
+            let room = room(room_for, physical.size(), apart);
             if sources.first().is_some_and(|&(_, offset, _)| offset == 0) {
                 // no row yet
                 *target = Vector::with_room(target.logical_type().clone(), room);
@@ -1467,10 +1547,15 @@ struct Slots {
 impl Slots {
     const GROUP: u64 = u32::MAX as u64;
 
-    fn with_capacity(groups: usize) -> Self {
-        Self {
-            slots: vec![0; (groups * 2).next_power_of_two()],
+    fn with_capacity(groups: usize, apart: bool) -> Self {
+        let count = (groups * 2).next_power_of_two();
+        let room = room(count, size_of::<u64>(), apart);
+        if room == count {
+            return Self { slots: vec![0; count] };
         }
+        let mut slots = Vec::with_capacity(room);
+        slots.resize(count, 0);
+        Self { slots }
     }
 
     /// Asks for the slots a lookup of `hash` starts at.
@@ -1525,7 +1610,8 @@ struct Partition {
 impl Partition {
     /// The partition of the keys of the build, `keys`, and of those threads handed over after them, `segments`.
     /// Each list goes once it is read: copying them into one first would take the room of all of them again.
-    fn new((keys, segments): PartitionKeys) -> Self {
+    /// With `apart`, its lists and table are blocks that go back to the system when they are freed ([`room_apart`]).
+    fn new((keys, segments): PartitionKeys, apart: bool) -> Self {
         macro_rules! of_one_kind {
             ($kind:ident) => {{
                 let is_kind = |list: &KeyRows| list.is_empty() || matches!(list.keys, KeyList::$kind(_));
@@ -1537,7 +1623,7 @@ impl Partition {
                             _ => None,
                         })
                         .collect();
-                    return Self::of_items(lists, KeyList::$kind);
+                    return Self::of_items(lists, KeyList::$kind, apart);
                 }
             }};
         }
@@ -1561,13 +1647,13 @@ impl Partition {
                 .map(move |(key, hash, row)| (key, hash, row + first))
         }));
         let mut partition = Self {
-            table: Slots::with_capacity(count),
+            table: Slots::with_capacity(count, apart),
             keys: KeyList::Words(Vec::with_capacity(count)),
             ..Self::default()
         };
-        let mut group_of = Vec::with_capacity(count);
+        let mut group_of = Vec::with_capacity(room(count, size_of::<u32>(), apart));
         let mut sizes: Vec<u32> = Vec::new();
-        let mut rows_in_order = Vec::with_capacity(count);
+        let mut rows_in_order = Vec::with_capacity(room(count, size_of::<u32>(), apart));
         // a window of keys at a time, whose slots are asked for first
         const WINDOW: usize = 32;
         let mut keys = keys.peekable();
@@ -1607,12 +1693,12 @@ impl Partition {
     /// [`Self::new`] of `lists` of keys of one size, with the hashes and the rows of each and where its rows start: the
     /// keys are read where they are, with no [`JoinKey`] made of each. While every key is new (a primary key), a row's
     /// group is its place, and no group is kept for it, as in [`Self::new_dense`].
-    fn of_items<K: Copy + PartialEq>(lists: Vec<ItemList<K>>, list_of: fn(Vec<K>) -> KeyList) -> Self {
+    fn of_items<K: Copy + PartialEq>(lists: Vec<ItemList<K>>, list_of: fn(Vec<K>) -> KeyList, apart: bool) -> Self {
         const AHEAD: usize = 16;
         let count = lists.iter().map(|(keys, ..)| keys.len()).sum::<usize>();
-        let mut table = Slots::with_capacity(count);
-        let mut found: Vec<K> = Vec::with_capacity(count);
-        let mut rows_in_order = Vec::with_capacity(count);
+        let mut table = Slots::with_capacity(count, apart);
+        let mut found: Vec<K> = Vec::with_capacity(room(count, size_of::<K>(), apart));
+        let mut rows_in_order = Vec::with_capacity(room(count, size_of::<u32>(), apart));
         let mut repeated: Option<(Vec<u32>, Vec<u32>)> = None;
         for (keys, hashes, rows, first) in lists {
             for (at, ((key, &hash), row)) in keys.iter().zip(&hashes).zip(rows).enumerate() {
@@ -1767,6 +1853,16 @@ impl Partition {
             super::prefetch(row);
         }
     }
+}
+
+/// What stays known of the build side of a join after its rows are gone.
+#[derive(Debug, Clone, Copy)]
+struct BuildFacts {
+    /// the build rows, those in files included
+    total_count: usize,
+    has_null_key: bool,
+    /// whether it is large and some of it in files, so that freed memory goes back to the system ([`GIVE_BACK_ROWS`])
+    gives_back: bool,
 }
 
 /// The build side once all of it is there, which threads probe at once.
@@ -2306,6 +2402,8 @@ impl DistinctKeys {
 /// What a thread probing a join keeps between calls.
 #[derive(Default)]
 struct JoinProbeState {
+    /// the build side, which the thread asks the join for once and not for each chunk
+    build: Option<Arc<FinishedBuild>>,
     probe: Option<Probe>,
     /// the rows of the input chunk that are probed now, when others went to a file
     input: Option<DataChunk>,
@@ -2335,6 +2433,8 @@ struct PendingPartition {
 struct SpilledMorsels {
     /// how many morsels the build rows in memory are
     memory: usize,
+    /// how many of them are not done yet
+    memory_left: AtomicUsize,
     /// each spilled partition and its build rows, until a thread takes them
     spilled: Vec<(usize, Mutex<Option<SpillFile>>)>,
     /// the probe rows of each partition, taken from their files by the first thread that joins a partition
@@ -2402,6 +2502,8 @@ impl PhysicalJoin {
             build: PartitionedSpill::new(PARTITIONS, MemoryTag::HashTable),
             probe: PartitionedSpill::new(PARTITIONS, MemoryTag::HashTable),
             build_files: Mutex::default(),
+            loading: Mutex::default(),
+            unloaded: Condvar::new(),
         });
         Self {
             types,
@@ -2410,7 +2512,8 @@ impl PhysicalJoin {
             predicate,
             children,
             build: SleepingMutex::new(build),
-            finished: OnceLock::new(),
+            finished: Mutex::default(),
+            facts: OnceLock::new(),
             error_on_multiple_rows: false,
             spill,
             memory: OperatorMemory::new(MemoryTag::HashTable),
@@ -2626,8 +2729,23 @@ impl PhysicalJoin {
         )
     }
 
-    fn finished(&self) -> &FinishedBuild {
-        self.finished.get().expect("the build side is finished")
+    fn finished(&self) -> Result<Arc<FinishedBuild>> {
+        let finished = self.finished.lock().clone();
+        finished.ok_or_else(|| Error::new(ErrorKind::Internal, "a join has no build side to probe"))
+    }
+
+    /// The probe is over, and the build rows in memory that come after it are out: they go, and so does what they take
+    /// of the memory limit. The spilled partitions, which threads read back next, then have all of it (as C++'s
+    /// `PrepareExternalFinalize` resets the hash table before the next partitions).
+    fn let_go(&self) {
+        let finished = self.finished.lock().take();
+        if finished.is_some() {
+            drop(finished);
+            self.memory.finish();
+            if self.facts.get().is_some_and(|facts| facts.gives_back) {
+                pintaildb_common::alloc::give_back_freed();
+            }
+        }
     }
 
     /// Whether a build row only says that its key is there: the join emits no build rows, and its conditions are all
@@ -2993,6 +3111,7 @@ impl PhysicalJoin {
     /// The build side, done.
     fn finish_build(build: &mut JoinBuild, threads: usize, total_count: usize, has_null_key: bool) -> FinishedBuild {
         build.materialize(true, threads);
+        let apart = build.apart;
         let count = build.count;
         let keys = std::mem::take(&mut build.keys);
         let segments = std::mem::replace(&mut build.segments, (0..PARTITIONS).map(|_| Vec::new()).collect());
@@ -3008,7 +3127,7 @@ impl PhysicalJoin {
                 (partitions, Some(dense))
             }
             None => {
-                let partitions = Self::partitions(lists, threads, |_, keys| Partition::new(keys));
+                let partitions = Self::partitions(lists, threads, |_, keys| Partition::new(keys, apart));
                 let dense = DenseKeys::new(&partitions);
                 (partitions, dense)
             }
@@ -3046,18 +3165,20 @@ impl PhysicalJoin {
     /// Reads a spilled partition's build rows into memory and builds its table: [`LoadedPartition::Whole`]; or, when
     /// the pool has no room for them and the partition may be split again, gives back what it read
     /// ([`LoadedPartition::TooLarge`]). No build file is a partition with probe rows only, whose table is empty.
-    fn load_partition(&self, file: Option<SpillFile>, splits: u32) -> Result<LoadedPartition> {
-        let mut memory = current().held(MemoryTag::HashTable);
+    /// `memory` is what was taken for it already ([`Loading::start`]).
+    fn load_partition(&self, file: Option<SpillFile>, splits: u32, mut memory: Held) -> Result<LoadedPartition> {
         let may_split = splits < MAX_SPLITS && !self.conditions.is_empty();
         let forced = may_split && current().forces_spill();
         let mut chunks = Vec::new();
+        let mut counted = 0;
         if let Some(file) = file {
             let mut reader = file.into_reader()?;
             while let Some(chunk) = reader.next_chunk()? {
-                let bytes = estimated_bytes(&chunk) + chunk.len() * BYTES_PER_KEY;
+                counted += estimated_bytes(&chunk) + chunk.len() * BYTES_PER_KEY;
                 chunks.push(chunk);
+                let bytes = counted.saturating_sub(memory.bytes());
                 let too_large = if may_split {
-                    !memory.try_grow(bytes) || (forced && memory.bytes() > FORCED_SPLIT_BYTES)
+                    !memory.try_grow(bytes) || (forced && counted > FORCED_SPLIT_BYTES)
                 } else {
                     memory.grow(bytes, &self.memory)?;
                     false
@@ -3070,12 +3191,13 @@ impl PhysicalJoin {
             }
         }
         let mut build = JoinBuild::new(self.children[1].types());
+        build.apart = true;
         for chunk in chunks {
             let keys = self.build_keys(&chunk, false)?;
             Self::append_rows(&mut build, &chunk, keys);
         }
-        let main = self.finished();
-        let mut finished = Self::finish_build(&mut build, 1, main.total_count, main.has_null_key);
+        let facts = self.facts.get().expect("the build side was finished");
+        let mut finished = Self::finish_build(&mut build, 1, facts.total_count, facts.has_null_key);
         finished.spilled = vec![false; PARTITIONS];
         Ok(LoadedPartition::Whole(Box::new(finished), memory))
     }
@@ -3169,12 +3291,12 @@ impl PhysicalJoin {
         position: usize,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<()> {
+        let spill = self.spill.as_ref().expect("spilled partitions come from spilling");
         let (partition, build) = &state.spilled[position];
         let build = build.lock().take();
         let probe = {
             let mut probes = state.probes.lock();
             if probes.is_none() {
-                let spill = self.spill.as_ref().expect("spilled partitions come from spilling");
                 *probes = Some(spill.probe.take()?);
             }
             probes.as_mut().expect("just taken")[*partition].take()
@@ -3189,7 +3311,10 @@ impl PhysicalJoin {
             if probe.is_none() && !self.emits_build_rows() {
                 continue;
             }
-            let (build, _memory) = match self.load_partition(build, splits)? {
+            // (dropped after what the partition holds, in reverse order)
+            let mut memory = current().held(MemoryTag::HashTable);
+            let _loading = Loading::start(spill, &mut memory, build.as_ref().map_or(0, loading_bytes))?;
+            let (build, _memory) = match self.load_partition(build, splits, memory)? {
                 LoadedPartition::Whole(build, memory) => (*build, memory),
                 LoadedPartition::TooLarge(loaded, rest) => {
                     let mut parts = self.split_partition(loaded, rest, probe, splits)?;
@@ -3260,7 +3385,7 @@ impl PhysicalJoin {
                 if probe.is_none() && !self.emits_build_rows() {
                     continue;
                 }
-                let (build, memory) = match self.load_partition(build, splits)? {
+                let (build, memory) = match self.load_partition(build, splits, current().held(MemoryTag::HashTable))? {
                     LoadedPartition::Whole(build, memory) => (*build, memory),
                     LoadedPartition::TooLarge(loaded, rest) => {
                         let mut parts = self.split_partition(loaded, rest, probe, splits)?;
@@ -3371,6 +3496,7 @@ impl PhysicalJoin {
         let JoinProbeState {
             probe: slot,
             input: kept,
+            build: _,
         } = state;
         // `EmptyResultIfRHSIsEmpty`: without build rows these joins give nothing, and the keys of the probe rows are
         // not evaluated (a cast of them that would fail does not)
@@ -4236,13 +4362,13 @@ impl PhysicalOperator for PhysicalJoin {
                 &[("external", (!complete).to_string())],
             );
         }
-        let mut finished = Self::finish_build(&mut build, threads, total_count, has_null_key);
-        // the rows were copied to columns and to files, and what they took before lies free between blocks that stay; the
-        // probe and the partitions read back take new memory on top of it. A build that is all in memory reads nothing
-        // back, and its peak stays as it is.
-        if !complete && total_count >= GIVE_BACK_ROWS {
+        // what the rows in files took lies free between blocks that stay, and the columns and tables made next take new
+        // memory on top of it. A build that is all in memory freed little so far.
+        let gives_back = !complete && total_count >= GIVE_BACK_ROWS;
+        if gives_back {
             pintaildb_common::alloc::give_back_freed();
         }
+        let mut finished = Self::finish_build(&mut build, threads, total_count, has_null_key);
         if !self.range.is_empty() {
             finished.range = Some(self.range_index(&finished.data, finished.count)?);
         }
@@ -4303,9 +4429,16 @@ impl PhysicalOperator for PhysicalJoin {
                 }
             }
         }
-        self.finished
-            .set(finished)
-            .map_err(|_| Error::new(ErrorKind::Internal, "a join build side was finished twice"))
+        let facts = BuildFacts {
+            total_count,
+            has_null_key,
+            gives_back,
+        };
+        self.facts
+            .set(facts)
+            .map_err(|_| Error::new(ErrorKind::Internal, "a join build side was finished twice"))?;
+        *self.finished.lock() = Some(Arc::new(finished));
+        Ok(())
     }
     fn parallel_operator(&self) -> bool {
         self.conditions
@@ -4319,7 +4452,13 @@ impl PhysicalOperator for PhysicalJoin {
     }
     fn execute_stateful(&self, input: &DataChunk, state: &mut OperatorState) -> Result<(DataChunk, OperatorResult)> {
         let state = state.downcast_mut::<JoinProbeState>().expect("join state");
-        self.probe_with(self.finished(), input, state, true)
+        let build = match state.build.take() {
+            Some(build) => build,
+            None => self.finished()?,
+        };
+        let output = self.probe_with(&build, input, state, true);
+        state.build = Some(build);
+        output
     }
     fn has_unmatched_source(&self) -> bool {
         // a join that can spill may have partitions to join after the probe
@@ -4336,9 +4475,9 @@ impl PhysicalOperator for PhysicalJoin {
     /// external partitions that threads join at once): a thread reads the partition's build rows, builds its table,
     /// probes it with the partition's probe rows and gives the build rows nothing matched.
     fn parallel_source(&self) -> Option<(super::SharedSourceState, usize)> {
-        let finished = self.finished.get()?;
+        let count = self.finished.lock().as_ref()?.count;
         let memory = match self.emits_build_rows() {
-            true => finished.count.div_ceil(UNMATCHED_MORSEL_ROWS),
+            true => count.div_ceil(UNMATCHED_MORSEL_ROWS),
             false => 0,
         };
         let spilled: Vec<_> = match &self.spill {
@@ -4349,12 +4488,16 @@ impl PhysicalOperator for PhysicalJoin {
                 .collect(),
             None => Vec::new(),
         };
-        if spilled.is_empty() && (memory == 0 || finished.count < MIN_PARALLEL_BUILD_ROWS) {
+        if spilled.is_empty() && (memory == 0 || count < MIN_PARALLEL_BUILD_ROWS) {
             return None;
+        }
+        if memory == 0 {
+            self.let_go();
         }
         let morsels = memory + spilled.len();
         let state = SpilledMorsels {
             memory,
+            memory_left: AtomicUsize::new(memory),
             spilled,
             probes: Mutex::new(None),
         };
@@ -4370,11 +4513,15 @@ impl PhysicalOperator for PhysicalJoin {
         if index >= state.memory {
             return self.join_spilled_morsel(state, index - state.memory, emit);
         }
-        let build = self.finished();
+        let build = self.finished()?;
         let mut next = index * UNMATCHED_MORSEL_ROWS;
         let end = (next + UNMATCHED_MORSEL_ROWS).min(build.count);
-        while let Some(chunk) = self.build_rows_chunk_until(build, &mut next, end) {
+        while let Some(chunk) = self.build_rows_chunk_until(&build, &mut next, end) {
             emit(chunk)?;
+        }
+        drop(build);
+        if state.memory_left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.let_go();
         }
         Ok(())
     }
@@ -4384,11 +4531,12 @@ impl PhysicalOperator for PhysicalJoin {
         let source = state.downcast_mut::<JoinSource>().expect("join source state");
         if !source.memory_done {
             if self.emits_build_rows()
-                && let Some(chunk) = self.build_rows_chunk(self.finished(), &mut source.next)
+                && let Some(chunk) = self.build_rows_chunk(&*self.finished()?, &mut source.next)
             {
                 return Ok(Some(chunk));
             }
             source.memory_done = true;
+            self.let_go();
         }
         self.next_spilled(source)
     }
@@ -4396,7 +4544,48 @@ impl PhysicalOperator for PhysicalJoin {
 
 #[cfg(test)]
 mod tests {
+    use super::super::temporary::QueryMemory;
     use super::*;
+    use crate::storage::buffer_pool::BufferPool;
+
+    #[test]
+    fn a_partition_waits_for_those_of_other_threads() {
+        const KB: usize = 1 << 10;
+        let memory = QueryMemory::new(BufferPool::new(1000 * KB), None, None);
+        let spill = JoinSpill {
+            build: PartitionedSpill::new(PARTITIONS, MemoryTag::HashTable),
+            probe: PartitionedSpill::new(PARTITIONS, MemoryTag::HashTable),
+            build_files: Mutex::default(),
+            loading: Mutex::default(),
+            unloaded: Condvar::new(),
+        };
+        let mut first = memory.held(MemoryTag::HashTable);
+        let loading = Loading::start(&spill, &mut first, 600 * KB).unwrap();
+        // alone, it takes what it counts, not more
+        assert_eq!(first.bytes(), 600 * KB);
+        // this thread has one, which others may wait for: its next one does not wait
+        let mut own = memory.held(MemoryTag::HashTable);
+        drop(Loading::start(&spill, &mut own, 500 * KB).unwrap());
+        assert_eq!(own.bytes(), 0);
+
+        let first_done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // 250 KB fit beside the first, but not twice that
+            let second = scope.spawn(|| {
+                let mut second = memory.held(MemoryTag::HashTable);
+                let _loading = Loading::start(&spill, &mut second, 250 * KB).unwrap();
+                assert!(first_done.load(Ordering::Acquire));
+                assert!(second.bytes() >= 250 * KB);
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            first_done.store(true, Ordering::Release);
+            drop(first);
+            drop(loading);
+            second.join().unwrap();
+        });
+        assert_eq!(*spill.loading.lock(), 0);
+        assert_eq!(memory.pool().used_memory(), 0);
+    }
 
     #[test]
     fn key_list_takes_the_form_of_its_keys() {
@@ -4502,7 +4691,7 @@ mod tests {
     /// apart by the upper half of the hash first and by the key then.
     #[test]
     fn slots_find_groups_that_collide() {
-        let mut slots = Slots::with_capacity(4);
+        let mut slots = Slots::with_capacity(4, false);
         assert_eq!(slots.slots.len(), 8);
         // all point at the last slot; the first two have the same upper half
         let hashes = [(1 << 32) | 7, (1 << 32) | 15, (2 << 32) | 7, 7];
@@ -4566,7 +4755,7 @@ mod tests {
             KeySegment { keys: first, first: 1 },
             KeySegment { keys: second, first: 3 },
         ];
-        let partition = Partition::new((build, segments));
+        let partition = Partition::new((build, segments), false);
         let five = partition
             .group(key_hash(&JoinKey::Word(5)), &JoinKey::Word(5))
             .expect("5 is a key");
@@ -4643,7 +4832,7 @@ mod tests {
             ),
         ] {
             let segments = vec![segment(&[quad(1), quad(2)], 0), segment(&[], 2), segment(&second, 2)];
-            let partition = Partition::new((KeyRows::default(), segments));
+            let partition = Partition::new((KeyRows::default(), segments), false);
             for (n, rows) in (1..).zip(rows) {
                 let key = quad(n);
                 let found = partition
@@ -4722,7 +4911,7 @@ mod tests {
         assert_eq!(rows(5), None);
         assert_eq!(rows(11), None);
         // the hash tables, which [`DenseKeys::new`] builds the slots from, give the same groups
-        let hashed: Vec<Partition> = lists().into_iter().map(Partition::new).collect();
+        let hashed: Vec<Partition> = lists().into_iter().map(|keys| Partition::new(keys, false)).collect();
         assert_eq!(DenseKeys::new(&hashed).expect("dense").slots, dense.slots);
 
         // a long string is not a word, and keys far apart span too many values

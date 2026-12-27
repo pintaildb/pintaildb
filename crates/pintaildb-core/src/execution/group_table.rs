@@ -1192,6 +1192,10 @@ impl GroupTable {
             if id % INTERRUPT_EVERY == INTERRUPT_EVERY - 1 {
                 crate::execution::interrupt::check()?;
             }
+            // the hashes come in no order: in a large table each entry is somewhere else in memory
+            if let Some(&ahead) = self.hashes.get(id + PREFETCH_DISTANCE) {
+                super::prefetch(&self.entries[ahead as usize & mask]);
+            }
             let mut slot = hash as usize & mask;
             while self.entries[slot] != 0 {
                 slot = (slot + 1) & mask;

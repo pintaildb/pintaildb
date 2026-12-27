@@ -159,3 +159,38 @@ fn len_evaluates_its_argument() {
         .expect_err("a text that is no number");
     assert!(error.to_string().contains("Could not convert string"), "{error}");
 }
+
+/// Lists cast to an ARRAY: the elements, NULLs, and what a list of another length gives.
+#[test]
+fn lists_cast_to_arrays() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    conn.query(
+        "CREATE TABLE t AS SELECT i, CASE WHEN i % 11 != 0 THEN [i, CASE WHEN i % 7 != 0 THEN i * 2 END] END AS l,
+           range(i % 4) AS r FROM range(5000) x(i)",
+    )
+    .unwrap();
+    // all rows, and those a filter leaves
+    for rows in ["t", "t WHERE i % 3 = 1"] {
+        for ty in ["BIGINT", "INTEGER", "DOUBLE", "VARCHAR"] {
+            let sql = format!(
+                "SELECT count(*) FROM (SELECT *, l::{ty}[2] AS a FROM {rows}) WHERE (a IS NULL) != (l IS NULL)
+                 OR a[1] IS DISTINCT FROM l[1]::{ty} OR a[2] IS DISTINCT FROM l[2]::{ty}"
+            );
+            assert_eq!(one(&mut conn, &sql), "0", "{sql}");
+        }
+    }
+    let sql = "SELECT count(*) FROM (SELECT r, TRY_CAST(r AS INTEGER[2]) AS a FROM t)
+               WHERE (a IS NOT NULL) != (len(r) = 2) OR a::BIGINT[] != r";
+    assert_eq!(one(&mut conn, sql), "0");
+    // rows with a list of another length are fine where a filter leaves them out
+    let sql = "SELECT count(r::INTEGER[2]) FROM t WHERE len(r) = 2";
+    assert_eq!(one(&mut conn, sql), "1250");
+    let error = conn
+        .query("SELECT r::INTEGER[2] FROM t WHERE i >= 3")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Cannot cast list with length 3 to array with length 2"),
+        "{error}"
+    );
+}

@@ -3,13 +3,14 @@
 //
 //! `COPY ... TO` a Parquet file, or files. The rows are put in the order one thread would give them and cut into row
 //! groups. Any thread then encodes a row group, which is most of the work, and the files get the row groups in the order
-//! they were cut. So a file comes out the same whatever the number of threads.
+//! they were cut, also those of different files: which files are open, and so when one is closed to stay under the limit of
+//! open files, depends on it. So the files come out the same whatever the number of threads.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use pintaildb_common::types::{Interval, LogicalType, PhysicalType, StringT};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
@@ -48,7 +49,11 @@ pub struct PhysicalCopyToParquet {
     written: Mutex<WrittenFiles>,
     incoming: Mutex<Incoming>,
     /// the row groups cut and not encoded yet
-    row_groups: Mutex<VecDeque<CutRowGroup>>,
+    row_groups: Mutex<CutRowGroups>,
+    /// the order the row groups are written in; not locked while one is written
+    order: Mutex<WriteOrder>,
+    /// told when row groups left `order`
+    room: Condvar,
     /// the logger of the statement the copy runs in
     logger: Option<Arc<crate::logging::LogTarget>>,
 }
@@ -99,8 +104,6 @@ struct Buffer {
     rows: usize,
     /// about what they take in memory, where the row groups are limited by that
     bytes: usize,
-    /// the row groups cut so far
-    cut: usize,
 }
 
 impl Buffer {
@@ -109,13 +112,11 @@ impl Buffer {
             target: Arc::new(Target {
                 directory: directory.to_string(),
                 bloom_memory: Arc::default(),
-                order: Mutex::default(),
             }),
             pieces: Vec::new(),
             open: false,
             rows: 0,
             bytes: 0,
-            cut: 0,
         }
     }
 
@@ -168,7 +169,13 @@ fn compacted(chunk: &DataChunk) -> DataChunk {
 struct Target {
     directory: String,
     bloom_memory: Arc<BloomMemory>,
-    order: Mutex<WriteOrder>,
+}
+
+#[derive(Default)]
+struct CutRowGroups {
+    waiting: VecDeque<CutRowGroup>,
+    /// the row groups cut so far
+    cut: usize,
 }
 
 #[derive(Default)]
@@ -179,12 +186,32 @@ struct WriteOrder {
     ready: BTreeMap<usize, ReadyRowGroup>,
     /// whether a thread is writing
     writing: bool,
+    /// a row group could not be written: no others are
+    failed: bool,
+}
+
+/// The thread that writes the row groups whose turn it is. If it stops before there are none, the copy failed.
+struct Writing<'a> {
+    copy: &'a PhysicalCopyToParquet,
+    done: bool,
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let mut order = self.copy.order.lock();
+            order.writing = false;
+            order.failed = true;
+            order.ready.clear();
+        }
+        self.copy.room.notify_all();
+    }
 }
 
 /// The rows of a row group, not encoded yet.
 struct CutRowGroup {
     target: Arc<Target>,
-    /// its place among those of the target
+    /// its place among those of the copy
     sequence: usize,
     /// runs of rows: the chunk, the first row and the count
     pieces: Vec<(DataChunk, usize, usize)>,
@@ -201,6 +228,7 @@ struct RowGroupInfo {
 }
 
 struct ReadyRowGroup {
+    target: Arc<Target>,
     row_group: EncodedRowGroup,
     info: RowGroupInfo,
 }
@@ -239,6 +267,8 @@ impl PhysicalCopyToParquet {
             written: Mutex::new((Vec::new(), HashMap::new())),
             incoming: Mutex::default(),
             row_groups: Mutex::default(),
+            order: Mutex::default(),
+            room: Condvar::new(),
             logger: crate::logging::current_file_logger(),
         }
     }
@@ -341,10 +371,11 @@ impl PhysicalCopyToParquet {
         self.cut(buffer, pieces, info);
     }
 
-    fn cut(&self, buffer: &mut Buffer, pieces: Vec<(DataChunk, usize, usize)>, info: RowGroupInfo) {
-        let sequence = buffer.cut;
-        buffer.cut += 1;
-        self.row_groups.lock().push_back(CutRowGroup {
+    fn cut(&self, buffer: &Buffer, pieces: Vec<(DataChunk, usize, usize)>, info: RowGroupInfo) {
+        let mut row_groups = self.row_groups.lock();
+        let sequence = row_groups.cut;
+        row_groups.cut += 1;
+        row_groups.waiting.push_back(CutRowGroup {
             target: Arc::clone(&buffer.target),
             sequence,
             pieces,
@@ -518,7 +549,7 @@ impl PhysicalCopyToParquet {
     /// Encodes the row groups that are cut, and writes those whose turn it is, until there are none.
     fn run_row_groups(&self) -> Result<()> {
         loop {
-            let Some(row_group) = self.row_groups.lock().pop_front() else {
+            let Some(row_group) = self.row_groups.lock().waiting.pop_front() else {
                 return Ok(());
             };
             self.run_row_group(row_group)?;
@@ -527,7 +558,7 @@ impl PhysicalCopyToParquet {
 
     /// [`Self::run_row_groups`] on as many threads as the query has.
     fn run_row_groups_on_threads(&self) -> Result<()> {
-        let threads = temporary::current().threads().min(self.row_groups.lock().len());
+        let threads = temporary::current().threads().min(self.row_groups.lock().waiting.len());
         if threads < 2 || self.has_variants() {
             return self.run_row_groups();
         }
@@ -538,7 +569,7 @@ impl PhysicalCopyToParquet {
                     let result = self.run_row_groups();
                     if result.is_err() {
                         // the other threads stop after the row group they are on
-                        self.row_groups.lock().clear();
+                        self.row_groups.lock().waiting.clear();
                     }
                     result
                 })
@@ -577,29 +608,47 @@ impl PhysicalCopyToParquet {
         })?;
         drop(rows);
         drop(pieces);
-        let mut order = target.order.lock();
+        let mut order = self.order.lock();
+        if order.failed {
+            return Ok(());
+        }
         order.ready.insert(
             sequence,
             ReadyRowGroup {
+                target,
                 row_group: encoded,
                 info,
             },
         );
         if order.writing {
-            // the thread that is writing goes on to this one
+            // The thread that is writing goes on to this one. Where it is slower than the others encode, they wait for it,
+            // so that only so many row groups are in memory.
+            let most = 2 * temporary::current().threads().max(1);
+            while order.writing && order.ready.len() > most {
+                self.room.wait(&mut order);
+            }
             return Ok(());
         }
         order.writing = true;
+        drop(order);
+        let mut writing = Writing {
+            copy: self,
+            done: false,
+        };
         loop {
+            let mut order = self.order.lock();
             let next = order.next;
             let Some(ready) = order.ready.remove(&next) else {
                 order.writing = false;
+                writing.done = true;
                 return Ok(());
             };
             order.next += 1;
             drop(order);
-            self.write(&target, ready.info, |writer| writer.write_row_group(ready.row_group))?;
-            order = target.order.lock();
+            self.room.notify_all();
+            self.write(&ready.target, ready.info, |writer| {
+                writer.write_row_group(ready.row_group)
+            })?;
         }
     }
 
@@ -814,7 +863,7 @@ impl PhysicalOperator for PhysicalCopyToParquet {
         }
         self.rows.fetch_add(chunk.len() as u64, Ordering::Relaxed);
         // a row group for each thread, so that they all have one to encode
-        let cut = self.row_groups.lock().len();
+        let cut = self.row_groups.lock().waiting.len();
         if cut > 0 && (cut >= temporary::current().threads() || self.has_variants()) {
             self.run_row_groups_on_threads()?;
         }

@@ -82,7 +82,7 @@
   .phead { display: flex; align-items: baseline; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
   .phead .sp { flex: 1; }
   .phead button { font: 500 13px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 2px 10px; cursor: pointer; }
-  .phead button:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .phead button:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
   .type { font: 11px var(--mono); color: var(--mute); }
   .of, .mute { color: var(--mute); font-size: 12px; }
   .stats { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 0; padding: 8px 10px; }

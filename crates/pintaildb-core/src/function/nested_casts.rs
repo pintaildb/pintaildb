@@ -3,7 +3,8 @@
 //
 //! Casts of the nested types. Unlike the C++ baseline's they work value by value, recursing into the
 //! children: a row of a TRY_CAST loses only what failed, as in the C++ baseline. An ARRAY read as a LIST of the same
-//! elements shares them instead ([`array_as_list`]).
+//! elements shares them instead ([`array_as_list`]), and most casts of a LIST or an ARRAY to another and of a STRUCT to
+//! another cast the elements or a field of all rows as one vector ([`cast_elements`], [`cast_fields`]).
 
 use super::cast::{CastMode, cast_vector, conversion_error};
 use super::cast_rules::implicit_cast;
@@ -512,7 +513,250 @@ pub(super) fn nested_cast(source: &Vector, result: &mut Vector, count: usize, mo
         array_as_list(source, result, count);
         return Ok(());
     }
+    // where an element fails, the cast of each value says which error it is, or that it is none
+    if casts_elements(source.logical_type(), &target) && cast_elements(source, result, count, mode).is_ok() {
+        return Ok(());
+    }
+    if casts_fields(source.logical_type(), &target) && cast_fields(source, result, count, mode).is_ok() {
+        return Ok(());
+    }
     cast_by_value(source, result, count, mode)
+}
+
+/// Whether [`cast_vector`] gives what [`cast_inner`] does for each of the values: of types that are not nested, which
+/// [`cast_inner`] casts one by one with [`cast_vector`] or as their text, and of lists and STRUCTs of what casts so.
+fn casts_as_vector(from: &LogicalType, to: &LogicalType) -> bool {
+    use LogicalTypeId as L;
+    let single = |ty: &LogicalType| !ty.is_nested() && !matches!(ty.id(), L::Variant | L::Type);
+    from == to
+        || from.id() == L::SqlNull
+        || (single(from) && single(to))
+        || casts_elements(from, to)
+        || casts_fields(from, to)
+}
+
+/// Whether [`cast_elements`] gives what the cast of each value does: for a LIST or an ARRAY cast to another.
+fn casts_elements(source: &LogicalType, target: &LogicalType) -> bool {
+    use LogicalTypeId as L;
+    if !matches!(source.id(), L::List | L::Array) || !matches!(target.id(), L::List | L::Array) {
+        return false;
+    }
+    let (Some(from), Some(to)) = (source.child_type(), target.child_type()) else {
+        return false;
+    };
+    casts_as_vector(from, to)
+}
+
+/// Whether [`cast_fields`] gives what the cast of each value does: for a STRUCT cast to another.
+fn casts_fields(source: &LogicalType, target: &LogicalType) -> bool {
+    use LogicalTypeId as L;
+    if !matches!(source.id(), L::Struct | L::Tuple) || !matches!(target.id(), L::Struct | L::Tuple) {
+        return false;
+    }
+    let (from, to) = (source.struct_children(), target.struct_children());
+    field_mapping(source, target).is_ok_and(|mapping| {
+        let mut fields = mapping.into_iter().zip(to);
+        fields.all(|(index, (_, to))| index.is_none_or(|index| casts_as_vector(&from[index].1, to)))
+    })
+}
+
+/// `StructBoundCastData::StructToStructCast`: each field is cast as one vector; one that the source does not have is
+/// NULL. Only the rows that a dictionary has are cast, as others may fail.
+fn cast_fields(source: &Vector, result: &mut Vector, count: usize, mode: CastMode) -> Result<()> {
+    let constant = source.vector_type() == VectorType::Constant;
+    let rows = if constant { 1 } else { count };
+    result.prepare_flat(rows.max(1));
+    if rows == 0 {
+        return Ok(());
+    }
+    let mut flat;
+    let (sel, structs) = match source.dictionary() {
+        Some((sel, structs)) if structs.vector_type() == VectorType::Flat => (Some(sel), structs),
+        None => (None, source),
+        Some(_) => {
+            flat = source.clone();
+            flat.flatten(rows);
+            (None, &flat)
+        }
+    };
+    let mapping = field_mapping(source.logical_type(), result.logical_type())?;
+    for (field, from) in result.struct_children_mut().iter_mut().zip(mapping) {
+        let mut cast = Vector::constant_null(field.logical_type().clone());
+        if let Some(from) = from {
+            let from = &structs.struct_children()[from];
+            match sel {
+                Some(sel) => {
+                    let mut taken = from.clone();
+                    taken.slice(sel, rows);
+                    cast_vector(&taken, &mut cast, rows, mode)?;
+                }
+                None => cast_vector(from, &mut cast, rows, mode)?,
+            }
+        }
+        cast.flatten(rows);
+        *field = cast;
+    }
+    let validity = structs.validity();
+    if !validity.all_valid() {
+        // the fields of a NULL are NULL too
+        for row in 0..rows {
+            if !validity.is_valid(sel.map_or(row, |sel| sel.get(row))) {
+                result.set_null(row, true);
+            }
+        }
+    }
+    if constant {
+        result.set_constant();
+    }
+    Ok(())
+}
+
+/// `ListCast::ListToListCast` and `ListToArrayCast`, `ArrayCast` of an ARRAY to another type of elements: the elements
+/// the rows have are cast as one vector. Those that no row has (a filter left its row out, or a slice of the list the
+/// element) are not cast, as they may fail.
+fn cast_elements(source: &Vector, result: &mut Vector, count: usize, mode: CastMode) -> Result<()> {
+    let target = result.logical_type().child_type().expect("a child type").clone();
+    // how many elements a row has to have, if the result is an ARRAY
+    let size = (result.logical_type().id() == LogicalTypeId::Array)
+        .then(|| u64::from(result.logical_type().array_size().expect("ARRAY has a size")));
+    if source.logical_type().id() == LogicalTypeId::Array {
+        let elements = source.logical_type().child_type().expect("ARRAY has a child").clone();
+        let mut lists = Vector::new(LogicalType::list(elements), 1);
+        array_as_list(source, &mut lists, count);
+        return cast_elements(&lists, result, count, mode);
+    }
+    let constant = source.vector_type() == VectorType::Constant;
+    let rows = if constant { 1 } else { count };
+    let mut flat;
+    let (sel, lists) = match source.dictionary() {
+        Some((sel, lists)) if lists.vector_type() == VectorType::Flat => (sel, lists),
+        None => (&SelectionVector::Identity, source),
+        Some(_) => {
+            flat = source.clone();
+            flat.flatten(rows);
+            (&SelectionVector::Identity, &flat)
+        }
+    };
+    let (validity, from) = (lists.validity(), lists.data::<ListEntry>());
+
+    // where the elements of each row go: one after another, and those of a dictionary's repeated row only once
+    let used = (0..rows).map(|row| sel.get(row) + 1).max().unwrap_or(0);
+    let mut placed = vec![
+        None;
+        if source.dictionary().is_some() && used <= rows {
+            used
+        } else {
+            0
+        }
+    ];
+    let mut entries = Vec::with_capacity(rows);
+    let mut taken: Vec<ListEntry> = Vec::with_capacity(rows);
+    let mut total = 0;
+    let mut side_by_side = true;
+    let mut wrong_size = false;
+    for row in 0..rows {
+        let at = sel.get(row);
+        if !validity.is_valid(at) || from[at].length == 0 {
+            wrong_size |= size.is_some() && validity.is_valid(at);
+            entries.push(ListEntry::default());
+            continue;
+        }
+        if size.is_some_and(|size| from[at].length != size) {
+            wrong_size = true;
+            entries.push(ListEntry::default());
+            continue;
+        }
+        if let Some(Some(entry)) = placed.get(at) {
+            entries.push(*entry);
+            continue;
+        }
+        let entry = ListEntry::new(total, from[at].length);
+        side_by_side &= taken
+            .first()
+            .is_none_or(|first| from[at].offset == first.offset + total);
+        taken.push(from[at]);
+        total += entry.length;
+        entries.push(entry);
+        if let Some(place) = placed.get_mut(at) {
+            *place = Some(entry);
+        }
+    }
+    let total = total as usize;
+    if wrong_size && mode == CastMode::Strict {
+        // (the cast of each value says which row it is)
+        return Err(conversion_error(
+            "Cannot cast a list to an array of another length".to_string(),
+        ));
+    }
+
+    let mut cast = Vector::new(target, total);
+    if total > 0 {
+        let first = taken[0].offset as usize;
+        let mut part;
+        let elements = if side_by_side && first == 0 {
+            lists.list_child()
+        } else if side_by_side {
+            part = lists.list_child().range(first, total);
+            &part
+        } else {
+            let mut indices = Vec::with_capacity(total);
+            for entry in &taken {
+                indices.extend(entry.offset as u32..(entry.offset + entry.length) as u32);
+            }
+            part = lists.list_child().clone();
+            part.slice(&SelectionVector::from_vec(indices), total);
+            &part
+        };
+        cast_vector(elements, &mut cast, total, mode)?;
+        cast.flatten(total);
+    }
+
+    result.prepare_flat(rows.max(1));
+    if let Some(size) = size {
+        place_in_arrays(cast, &entries, size as usize, result);
+        if constant {
+            result.set_constant();
+        }
+        return Ok(());
+    }
+    *result.list_child_mut() = cast;
+    result.set_list_size(total);
+    result.data_mut::<ListEntry>()[..rows].copy_from_slice(&entries);
+    if !validity.all_valid() {
+        result
+            .validity_mut()
+            .set_range(0, rows, |row| validity.is_valid(sel.get(row)));
+    }
+    if constant {
+        result.set_constant();
+    }
+    Ok(())
+}
+
+/// Makes the elements that `entries` names, `size` for each row, the ARRAYs of `result`; a row without any is NULL.
+fn place_in_arrays(mut elements: Vector, entries: &[ListEntry], size: usize, result: &mut Vector) {
+    let in_place = |(row, entry): (usize, &ListEntry)| entry.length != 0 && entry.offset == (row * size) as u64;
+    if entries.iter().enumerate().all(in_place) {
+        if !entries.is_empty() {
+            *result.array_child_mut() = elements;
+        }
+        return;
+    }
+    if entries.iter().any(|entry| entry.length != 0) {
+        // (a NULL row takes the first elements, and is made NULL below, with its elements)
+        let mut rows = Vec::with_capacity(entries.len() * size);
+        for entry in entries {
+            rows.extend(entry.offset as u32..entry.offset as u32 + size as u32);
+        }
+        elements.slice(&SelectionVector::from_vec(rows), entries.len() * size);
+        elements.flatten(entries.len() * size);
+        *result.array_child_mut() = elements;
+    }
+    for (row, entry) in entries.iter().enumerate() {
+        if entry.length == 0 {
+            result.set_null(row, true);
+        }
+    }
 }
 
 /// `ArrayToListCast` of an ARRAY to a LIST of the same elements: the LIST takes the ARRAY's elements as they lie, and
@@ -782,5 +1026,400 @@ mod tests {
         assert_eq!(texts(&list), texts(&second));
         assert_eq!(texts(&first), before);
         assert_eq!(texts(&kept), before);
+    }
+
+    /// Compares the cast of `source` to `target` with the cast of each of its values: what the rows hold, or the error.
+    fn assert_same_list_cast(source: &Vector, target: &LogicalType, count: usize, what: &str) {
+        let what = format!("{} to {target}, {what}", source.logical_type());
+        assert!(casts_elements(source.logical_type(), target), "{what}");
+        for mode in [CastMode::Strict, CastMode::Try] {
+            let (mut whole, mut by_value) = (Vector::new(target.clone(), 1), Vector::new(target.clone(), 1));
+            let expected = cast_by_value(source, &mut by_value, count, mode);
+            let failed = expected.is_err();
+            // by itself too: `nested_cast` would hide that it fails where no value does
+            if !failed {
+                cast_elements(source, &mut whole, count, mode).unwrap_or_else(|e| panic!("{what}: {e}"));
+            }
+            let cast = nested_cast(source, &mut whole, count, mode);
+            assert_eq!(
+                cast.map_err(|e| e.to_string()),
+                expected.map_err(|e| e.to_string()),
+                "{what}"
+            );
+            for row in 0..if failed { 0 } else { count } {
+                assert_eq!(whole.get_value(row), by_value.get_value(row), "{what}, row {row}");
+            }
+        }
+    }
+
+    /// Lists of `items(row)`, `None` for a NULL one; NULL rows keep an entry of elements, as a filter's can.
+    fn lists(element: &LogicalType, rows: usize, items: impl Fn(usize) -> Option<Vec<Value>>) -> Vector {
+        let ty = LogicalType::list(element.clone());
+        let mut lists = Vector::new(ty.clone(), rows);
+        for row in 0..rows {
+            let some = items(row).unwrap_or_else(|| vec![Value::null(element.clone())]);
+            let value = Value::new(ty.clone(), ValueData::List(some)).unwrap();
+            lists.set_value(row, &value).unwrap();
+            if items(row).is_none() {
+                lists.validity_mut().set_invalid(row);
+            }
+        }
+        lists
+    }
+
+    /// `flat` itself, parts of it as dictionaries, and rows of it as constants.
+    fn assert_same_in_all_vectors(flat: &Vector, target: &LogicalType, rows: usize) {
+        for count in [0, 1, rows] {
+            assert_same_list_cast(flat, target, count, "flat");
+        }
+        for (count, step) in [(2 * rows, 7), (9, 7), (rows, 1), (0, 1)] {
+            let taken = (0..count).map(|row| (row * step % rows) as u32).collect();
+            let mut dictionary = flat.clone();
+            dictionary.slice(&SelectionVector::from_vec(taken), count);
+            assert_same_list_cast(&dictionary, target, count, "dictionary");
+        }
+        for row in 0..4 {
+            assert_same_list_cast(&Vector::constant(&flat.get_value(row)), target, rows, "constant");
+        }
+        // rows whose elements start within the child, and lists cut to some of their elements, which leaves gaps
+        let mut later = flat.clone();
+        let entries = later.data::<ListEntry>().to_vec();
+        later.data_mut::<ListEntry>()[..rows - 6].copy_from_slice(&entries[6..rows]);
+        assert_same_list_cast(&later, target, rows - 6, "later rows");
+        let mut cut = flat.clone();
+        for entry in &mut cut.data_mut::<ListEntry>()[..rows] {
+            if entry.length > 1 {
+                *entry = ListEntry::new(entry.offset + 1, entry.length - 1);
+            }
+        }
+        assert_same_list_cast(&cut, target, rows, "cut lists");
+    }
+
+    #[test]
+    fn lists_cast_like_each_value() {
+        let numbers = [
+            LogicalType::BOOLEAN,
+            LogicalType::TINYINT,
+            LogicalType::INTEGER,
+            LogicalType::BIGINT,
+            LogicalType::HUGEINT,
+            LogicalType::DOUBLE,
+            LogicalType::decimal(9, 2),
+            LogicalType::VARCHAR,
+        ];
+        for from in &numbers {
+            let flat = lists(from, ROWS, |row| {
+                (row % 7 != 4).then(|| (0..row % 4).map(|k| element(from, row + k)).collect())
+            });
+            for to in &numbers {
+                if from != to {
+                    assert_same_in_all_vectors(&flat, &LogicalType::list(to.clone()), ROWS);
+                }
+            }
+            // lists of lists and of arrays, and arrays read as lists of another type
+            let to = if *from == LogicalType::INTEGER {
+                LogicalType::DOUBLE
+            } else {
+                LogicalType::INTEGER
+            };
+            for inner in [LogicalType::list(from.clone()), LogicalType::array(from.clone(), 2)] {
+                let flat = lists(&inner, ROWS, |row| {
+                    (row % 7 != 4).then(|| (0..row % 4).map(|k| element(&inner, row + k)).collect())
+                });
+                let target = LogicalType::list(LogicalType::list(to.clone()));
+                assert_same_in_all_vectors(&flat, &target, ROWS);
+            }
+            let array = LogicalType::array(from.clone(), 3);
+            let mut arrays = Vector::new(array.clone(), ROWS);
+            for row in 0..ROWS {
+                arrays.set_value(row, &element(&array, row)).unwrap();
+            }
+            assert_same_list_cast(&arrays, &LogicalType::list(to), ROWS, "arrays");
+        }
+        let nulls = lists(&LogicalType::SQLNULL, ROWS, |row| {
+            Some(vec![Value::null(LogicalType::SQLNULL); row % 3])
+        });
+        for to in [
+            LogicalType::INTEGER,
+            LogicalType::list(LogicalType::VARCHAR),
+            LogicalType::struct_type(vec![("a".to_string(), LogicalType::BIGINT)]),
+        ] {
+            assert_same_in_all_vectors(&nulls, &LogicalType::list(to), ROWS);
+        }
+    }
+
+    /// Texts of which some are no numbers: TRY_CAST makes those elements NULL, a cast fails for the first of them.
+    #[test]
+    fn lists_with_elements_that_fail_cast_like_each_value() {
+        let text = |i: usize| match i % 6 {
+            4 => Value::varchar(format!("no number {i}")),
+            5 => Value::null(LogicalType::VARCHAR),
+            _ => Value::varchar(i.to_string()),
+        };
+        let texts = lists(&LogicalType::VARCHAR, ROWS, |row| {
+            (row % 7 != 4).then(|| (0..row % 4).map(|k| text(row + k)).collect())
+        });
+        for to in [
+            LogicalType::INTEGER,
+            LogicalType::DOUBLE,
+            LogicalType::BOOLEAN,
+            LogicalType::decimal(4, 1),
+            LogicalType::DATE,
+        ] {
+            assert_same_in_all_vectors(&texts, &LogicalType::list(to), ROWS);
+        }
+        let large = lists(&LogicalType::BIGINT, ROWS, |row| {
+            Some((0..row % 4).map(|k| Value::bigint(((row + k) * 10) as i64)).collect())
+        });
+        assert_same_in_all_vectors(&large, &LogicalType::list(LogicalType::TINYINT), ROWS);
+    }
+
+    /// `rows` rows of `ty`, some of them NULL with fields that are not, as a filter can leave them.
+    fn structs(ty: &LogicalType, rows: usize) -> Vector {
+        let mut structs = Vector::new(ty.clone(), rows);
+        for row in 0..rows {
+            let fields = ty.struct_children().iter().enumerate();
+            let fields = fields.map(|(k, (_, field))| element(field, row + k)).collect();
+            let value = Value::new(ty.clone(), ValueData::Struct(fields)).unwrap();
+            structs.set_value(row, &value).unwrap();
+            match row % 7 {
+                4 => structs.set_null(row, true),
+                5 => structs.validity_mut().set_invalid(row),
+                _ => {}
+            }
+        }
+        structs
+    }
+
+    /// [`cast_fields`] alone and [`nested_cast`] against the cast of each value.
+    fn assert_same_struct_cast(source: &Vector, target: &LogicalType, count: usize, what: &str) {
+        let what = format!("{} to {target}, {what}", source.logical_type());
+        assert!(casts_fields(source.logical_type(), target), "{what}");
+        for mode in [CastMode::Strict, CastMode::Try] {
+            let (mut whole, mut by_value) = (Vector::new(target.clone(), 1), Vector::new(target.clone(), 1));
+            let expected = cast_by_value(source, &mut by_value, count, mode).map_err(|e| e.to_string());
+            if expected.is_ok() {
+                cast_fields(source, &mut whole, count, mode).unwrap_or_else(|e| panic!("{what}: {e}"));
+                for row in 0..count {
+                    assert_eq!(whole.get_value(row), by_value.get_value(row), "{what}, row {row}");
+                }
+            }
+            let cast = nested_cast(source, &mut whole, count, mode).map_err(|e| e.to_string());
+            assert_eq!(cast, expected, "{what}");
+            if expected.is_err() {
+                continue;
+            }
+            whole.flatten(count);
+            for row in 0..count {
+                assert_eq!(whole.get_value(row), by_value.get_value(row), "{what}, row {row}");
+                // what reads a field without looking at the STRUCT finds a NULL as well
+                for field in whole.struct_children() {
+                    assert!(whole.is_valid(row) || !field.is_valid(row), "{what}, row {row}");
+                }
+            }
+        }
+    }
+
+    fn named(fields: &[(&str, LogicalType)]) -> LogicalType {
+        LogicalType::struct_type(fields.iter().map(|(n, ty)| (n.to_string(), ty.clone())).collect())
+    }
+
+    #[test]
+    fn structs_cast_like_each_value() {
+        use LogicalType as T;
+        let inner = |ty: &T| named(&[("x", ty.clone()), ("y", T::VARCHAR)]);
+        let source = named(&[
+            ("a", T::INTEGER),
+            ("b", T::VARCHAR),
+            ("c", T::list(T::INTEGER)),
+            ("d", inner(&T::BIGINT)),
+            ("e", T::list(inner(&T::INTEGER))),
+        ]);
+        let targets = [
+            // other types, another order, other cases of the names, fields left out, and fields that are not there
+            named(&[("a", T::BIGINT), ("b", T::VARCHAR)]),
+            named(&[("B", T::BLOB), ("A", T::VARCHAR), ("new", T::list(T::DATE))]),
+            named(&[
+                ("c", T::list(T::DOUBLE)),
+                ("a", T::decimal(9, 2)),
+                ("none", inner(&T::DATE)),
+            ]),
+            named(&[("d", inner(&T::DOUBLE)), ("c", T::list(T::VARCHAR))]),
+            named(&[("d", named(&[("y", T::VARCHAR), ("z", T::DATE)])), ("a", T::TINYINT)]),
+            named(&[("e", T::list(inner(&T::DOUBLE))), ("a", T::INTEGER)]),
+            // lists of a length that no ARRAY of this size has, and texts that are no numbers
+            named(&[("c", T::array(T::INTEGER, 2)), ("a", T::INTEGER)]),
+            named(&[("b", T::INTEGER), ("a", T::INTEGER)]),
+        ];
+        let flat = structs(&source, ROWS);
+        for target in &targets {
+            for count in [0, 1, ROWS] {
+                assert_same_struct_cast(&flat, target, count, "flat");
+            }
+            for (count, step) in [(2 * ROWS, 7), (9, 7), (ROWS, 1), (0, 1)] {
+                let taken = (0..count).map(|row| (row * step % ROWS) as u32).collect();
+                let mut dictionary = flat.clone();
+                dictionary.slice(&SelectionVector::from_vec(taken), count);
+                assert_same_struct_cast(&dictionary, target, count, "dictionary");
+            }
+            for row in 0..7 {
+                let constant = Vector::constant(&flat.get_value(row));
+                assert_same_struct_cast(&constant, target, ROWS, "constant");
+                assert_same_struct_cast(&constant, target, 0, "constant without rows");
+            }
+            // lists and arrays of them
+            let some = |row: usize| (row % 7 != 4).then(|| (0..row % 4).map(|k| element(&source, row + k)).collect());
+            assert_same_in_all_vectors(&lists(&source, ROWS, some), &T::list(target.clone()), ROWS);
+            let two = |row: usize| (row % 7 != 4).then(|| (0..2).map(|k| element(&source, row + k)).collect());
+            assert_same_in_all_vectors(&lists(&source, ROWS, two), &T::array(target.clone(), 2), ROWS);
+        }
+    }
+
+    /// Fields without names are cast by their place, and rows that a filter left out are not cast.
+    #[test]
+    fn unnamed_and_filtered_structs_cast_like_each_value() {
+        use LogicalType as T;
+        let source = named(&[("", T::INTEGER), ("", T::VARCHAR)]);
+        let target = named(&[("p", T::BIGINT), ("q", T::BLOB)]);
+        assert_same_struct_cast(&structs(&source, ROWS), &target, ROWS, "unnamed");
+        let texts = named(&[("a", T::VARCHAR)]);
+        let mut flat = Vector::new(texts.clone(), 3);
+        for (row, text) in ["1", "x", "3"].into_iter().enumerate() {
+            let value = Value::new(texts.clone(), ValueData::Struct(vec![Value::varchar(text)])).unwrap();
+            flat.set_value(row, &value).unwrap();
+        }
+        let mut result = Vector::new(named(&[("a", T::INTEGER)]), 1);
+        assert!(cast_fields(&flat, &mut result, 3, CastMode::Strict).is_err());
+        flat.slice(&SelectionVector::from_vec(vec![0, 2, 2]), 3);
+        cast_fields(&flat, &mut result, 3, CastMode::Strict).unwrap();
+        assert_eq!(result.struct_children()[0].data::<i32>()[..3], [1, 3, 3]);
+    }
+
+    #[test]
+    fn arrays_cast_like_each_value() {
+        let types = [
+            LogicalType::BOOLEAN,
+            LogicalType::INTEGER,
+            LogicalType::BIGINT,
+            LogicalType::DOUBLE,
+            LogicalType::decimal(9, 2),
+            LogicalType::VARCHAR,
+        ];
+        for from in &types {
+            // lists of three, and lists of other lengths among them; NULL rows in both
+            let threes = |row: usize| (row % 7 != 4).then(|| (0..3).map(|k| element(from, row + k)).collect());
+            let mixed = |row: usize| (row % 7 != 4).then(|| (0..row % 4).map(|k| element(from, row + k)).collect());
+            let full = |row: usize| Some((0..3).map(|k| element(from, row + k)).collect());
+            let from_lists = [
+                lists(from, ROWS, threes),
+                lists(from, ROWS, mixed),
+                lists(from, ROWS, full),
+            ];
+            let array = LogicalType::array(from.clone(), 3);
+            let mut arrays = Vector::new(array.clone(), ROWS);
+            for row in 0..ROWS {
+                arrays.set_value(row, &element(&array, row)).unwrap();
+            }
+            for to in &types {
+                let target = LogicalType::array(to.clone(), 3);
+                for flat in &from_lists {
+                    assert_same_in_all_vectors(flat, &target, ROWS);
+                }
+                if from != to {
+                    assert_same_list_cast(&arrays, &target, ROWS, "arrays");
+                    let mut some = arrays.clone();
+                    some.slice(&SelectionVector::from_vec(vec![5, 3, 3, 0]), 4);
+                    assert_same_list_cast(&some, &target, 4, "a dictionary of arrays");
+                }
+            }
+            // arrays in lists, lists in arrays, and arrays of arrays
+            let to = if *from == LogicalType::INTEGER {
+                LogicalType::DOUBLE
+            } else {
+                LogicalType::INTEGER
+            };
+            let list = |ty: &LogicalType| LogicalType::list(ty.clone());
+            let two = |ty: &LogicalType| LogicalType::array(ty.clone(), 2);
+            for (inner, target) in [
+                (list(from), list(&two(&to))),
+                (list(from), two(&list(&to))),
+                (list(from), two(&two(&to))),
+                (two(from), two(&two(&to))),
+                (two(from), two(&list(&to))),
+            ] {
+                let flat = lists(&inner, ROWS, |row| {
+                    (row % 7 != 4).then(|| {
+                        (0..2)
+                            .map(|k| {
+                                let items = (0..2).map(|j| element(from, row + k + j)).collect();
+                                Value::new(inner.clone(), ValueData::List(items)).unwrap()
+                            })
+                            .collect()
+                    })
+                });
+                assert_same_in_all_vectors(&flat, &target, ROWS);
+            }
+        }
+        let nulls = lists(&LogicalType::SQLNULL, ROWS, |_| {
+            Some(vec![Value::null(LogicalType::SQLNULL); 2])
+        });
+        for to in [
+            LogicalType::INTEGER,
+            LogicalType::struct_type(vec![("a".to_string(), LogicalType::BIGINT)]),
+        ] {
+            assert_same_in_all_vectors(&nulls, &LogicalType::array(to, 2), ROWS);
+        }
+        // texts of which some are no numbers
+        let texts = lists(&LogicalType::VARCHAR, ROWS, |row| {
+            let text = |k: usize| match (row + k) % 6 {
+                4 => format!("no number {row}"),
+                other => other.to_string(),
+            };
+            Some((0..2).map(|k| Value::varchar(text(k))).collect())
+        });
+        assert_same_in_all_vectors(&texts, &LogicalType::array(LogicalType::INTEGER, 2), ROWS);
+    }
+
+    /// The elements of an ARRAY that is NULL are NULL, also those of a list of another length that TRY_CAST gives up.
+    #[test]
+    fn elements_of_null_arrays_are_null() {
+        let source = lists(&LogicalType::INTEGER, 4, |row| {
+            (row != 1).then(|| vec![Value::integer(7); if row == 2 { 3 } else { 2 }])
+        });
+        let mut arrays = Vector::new(LogicalType::array(LogicalType::BIGINT, 2), 1);
+        cast_elements(&source, &mut arrays, 4, CastMode::Try).unwrap();
+        for row in 0..4 {
+            let valid = row == 0 || row == 3;
+            assert_eq!(arrays.is_valid(row), valid);
+            assert_eq!(arrays.array_child().is_valid(row * 2 + 1), valid);
+        }
+    }
+
+    /// Elements that no row has are not cast: they fail nothing, and are not in the result.
+    #[test]
+    fn unused_elements_are_not_cast() {
+        let texts = |row: usize| {
+            let items = if row == 1 { ["1", "x", "3"] } else { ["4", "5", "6"] };
+            items.map(Value::varchar).to_vec()
+        };
+        let flat = lists(&LogicalType::VARCHAR, 3, |row| Some(texts(row)));
+        let cast = |source: &Vector, count| {
+            let mut result = Vector::new(LogicalType::list(LogicalType::INTEGER), 1);
+            cast_elements(source, &mut result, count, CastMode::Strict).map(|()| result)
+        };
+        assert!(cast(&flat, 3).is_err());
+        let mut filtered = flat.clone();
+        filtered.slice(&SelectionVector::from_vec(vec![0, 2]), 2);
+        assert_eq!(cast(&filtered, 2).unwrap().list_size(), 6);
+        let mut null = flat.clone();
+        null.validity_mut().set_invalid(1);
+        assert_eq!(cast(&null, 3).unwrap().list_size(), 6);
+        let mut cut = flat.clone();
+        cut.data_mut::<ListEntry>()[1] = ListEntry::new(5, 1);
+        assert_eq!(cast(&cut, 3).unwrap().list_size(), 7);
+        // a row that is there many times is cast once
+        let mut repeated = flat.clone();
+        repeated.slice(&SelectionVector::from_vec(vec![2; ROWS]), ROWS);
+        assert_eq!(cast(&repeated, ROWS).unwrap().list_size(), 3);
     }
 }

@@ -286,6 +286,33 @@ fn worker_processes_run_the_fragments_of_scans_of_files() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+/// The Parquet scans of workers add up the groups of their row groups. (How many rows they then give, the `pintaildb` test
+/// `copies_group_in_the_scan_of_a_parquet_file` checks: workers don't send back what their operators did.)
+#[test]
+fn workers_group_in_the_scans_of_files() {
+    let (cluster, _processes) = cluster(2);
+    let mut connection = connection(&cluster);
+    let file = std::env::temp_dir().join(format!("pintaildb-cluster-groups-{}.parquet", std::process::id()));
+    let at = file.display();
+    connection
+        .query(&format!(
+            "COPY (SELECT 'flag ' || (i % 3) AS a, 'status ' || (i % 2) AS b, (i % 50)::DECIMAL(15, 2) AS q \
+             FROM range(102400) r(i)) TO '{at}' (ROW_GROUP_SIZE 4096)"
+        ))
+        .unwrap();
+    let sql = format!("SELECT a, b, count(*), sum(q), avg(q) FROM '{at}' GROUP BY a, b");
+    connection.query("SET parquet_aggregate_in_scan = false").unwrap();
+    let expected = run(&mut connection, &sql).unwrap();
+    connection.query("SET parquet_aggregate_in_scan = true").unwrap();
+    for copies in [2, 3, 5] {
+        let sent = cluster.fragments_sent();
+        let read = with_forced_partitions(Some(copies), || run(&mut connection, &sql)).unwrap();
+        assert_eq!(read, expected, "{copies} copies");
+        assert!(cluster.fragments_sent() > sent);
+    }
+    std::fs::remove_file(&file).ok();
+}
+
 #[test]
 fn an_error_of_a_worker_is_the_error_of_the_query() {
     let (cluster, _processes) = cluster(2);
@@ -655,6 +682,52 @@ fn a_worker_keeps_to_its_own_memory_and_disk() {
     let nowhere: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let said = WorkerProcess::start(nowhere, &plain(&secret()), &["--memory-limit", "much"]).fails();
     assert!(said.contains("the worker's memory_limit"), "{said}");
+}
+
+#[test]
+fn plans_with_the_memory_limits_that_are_set() {
+    const GROUPS: &str = "SELECT count(*), max(n) FROM (SELECT i, count(*) AS n FROM range(1000000) r(i) GROUP BY i)";
+    let security = plain(&secret());
+    let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &security).unwrap();
+    cluster.set_profile(Some(pintaildb_cluster::ClusterProfile::default()));
+    let start = |limit: &str| WorkerProcess::start(cluster.address(), &security, &["--memory-limit", limit]);
+    let _workers = ["300MB", "200MB"].map(start);
+    assert!(cluster.wait_for_workers(2, Duration::from_secs(60)));
+    let mut connection = connection(&cluster);
+    connection.query("SET explain_output = 'optimized_only'").unwrap();
+    let mut plan = |setting: &str| {
+        connection.query(setting).unwrap();
+        run(&mut connection, &format!("EXPLAIN {GROUPS}"))
+            .unwrap()
+            .concat()
+            .join("\n")
+    };
+    // the session's own limit, and that of the worker with the least
+    let small = plan("SET memory_limit = '4MB'");
+    assert!(small.contains("4 MB here, 200 MB on a worker"), "{small}");
+    assert!(!small.contains(" 0.0 MB spilled"), "{small}");
+    let large = plan("SET memory_limit = '1GB'");
+    assert!(large.contains("1000 MB here, 200 MB on a worker"), "{large}");
+    assert!(large.contains(" 0.0 MB spilled"), "{large}");
+    let unlimited = plan("SET memory_limit = 'none'");
+    assert!(unlimited.contains("no limit here, 200 MB on a worker"), "{unlimited}");
+    // a worker that joins counts from the next query on, and one that is gone no more
+    let third = start("100MB");
+    assert!(cluster.wait_for_workers(3, Duration::from_secs(60)));
+    let joined = plan("SET memory_limit = '1GB'");
+    assert!(joined.contains("1000 MB here, 100 MB on a worker"), "{joined}");
+    drop(third);
+    let until = Instant::now() + Duration::from_secs(60);
+    while cluster.worker_count() > 2 {
+        assert!(Instant::now() < until, "the worker that ended still counts");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let left = plan("SET memory_limit = '1GB'");
+    assert!(left.contains("1000 MB here, 200 MB on a worker"), "{left}");
+    // with nowhere to spill to, this process can't run what does not fit
+    plan("SET temp_directory = ''");
+    let nowhere = plan("SET memory_limit = '4MB'");
+    assert!(nowhere.contains("nowhere to spill to"), "{nowhere}");
 }
 
 #[test]

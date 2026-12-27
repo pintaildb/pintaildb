@@ -6,7 +6,7 @@
 //! Binding parsed expressions into [`BoundExpr`]s.
 
 use super::{Binder, ColumnMode, CorrelatedColumn, binder_error};
-use crate::catalog::{DEFAULT_CATALOG, SequenceCatalogEntry};
+use crate::catalog::{DEFAULT_CATALOG, SequenceCatalogEntry, TEMP_SCHEMA, TableCatalogEntry};
 use crate::execution::expression_executor::{evaluate_scalar, try_evaluate_scalar};
 use crate::function::binder::{bind_scalar_function, expression_return_type};
 use crate::function::combine_types::{force_max_logical_type, normalize_type, try_max_logical_type};
@@ -3514,26 +3514,10 @@ impl Binder<'_> {
             name: name.clone(),
         };
         let (sequence, database, counter_derives_last_value) = self.lookup_sequence(&qualified)?;
-        // `NextValModifiedDatabases`: nextval and setval write the database of the sequence
         if op != SequenceOp::Current
             && let Some(database) = database
-            && let Some(session) = &self.session
         {
-            let refusal = session
-                .sequence_refusals
-                .iter()
-                .find(|(refused, _)| refused.eq_ignore_ascii_case(&database));
-            if let Some((_, error)) = refusal {
-                return Err(error.clone());
-            }
-            let mut recorded = session.sequence_writes.lock().expect("not poisoned");
-            match session.written_database.clone().or_else(|| recorded.clone()) {
-                Some(written) if !written.eq_ignore_ascii_case(&database) => {
-                    return Err(sequence_write_conflict(&database, &written));
-                }
-                Some(_) => {}
-                None => *recorded = Some(database),
-            }
+            self.note_sequence_write(&database)?;
         }
         Ok(BoundExpr::new(
             BoundExprKind::Sequence {
@@ -3544,6 +3528,77 @@ impl Binder<'_> {
             },
             LogicalType::BIGINT,
         ))
+    }
+
+    /// `NextValModifiedDatabases`: nextval and setval write the database of the sequence, which is refused if the
+    /// statement can't write it, or if it or its transaction writes another one.
+    fn note_sequence_write(&self, database: &str) -> Result<()> {
+        let Some(session) = &self.session else {
+            return Ok(());
+        };
+        if session.names_sequences.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let refusal = session
+            .sequence_refusals
+            .iter()
+            .find(|(refused, _)| refused.eq_ignore_ascii_case(database));
+        if let Some((_, error)) = refusal {
+            return Err(error.clone());
+        }
+        let mut recorded = session.sequence_writes.lock().expect("not poisoned");
+        match session.written_database.clone().or_else(|| recorded.clone()) {
+            Some(written) if !written.eq_ignore_ascii_case(database) => {
+                return Err(sequence_write_conflict(database, &written));
+            }
+            Some(_) => {}
+            None => *recorded = Some(database.to_string()),
+        }
+        Ok(())
+    }
+
+    /// [`Self::note_sequence_write`] of the sequences that the defaults of `table` advance, of a statement that writes
+    /// rows of it: they were bound when they were set, which advances nothing. As in C++, the default of any column
+    /// counts, also of one the statement gives a value.
+    pub(super) fn note_default_sequences(&self, table: &TableCatalogEntry) -> Result<()> {
+        let mut advanced = Vec::new();
+        for default in table.columns.iter().filter_map(|column| column.default_value.as_ref()) {
+            default.walk(&mut |e| {
+                if let BoundExprKind::Sequence { op, sequence, .. } = &e.kind
+                    && *op != SequenceOp::Current
+                {
+                    advanced.push(sequence.clone());
+                }
+            });
+        }
+        let (false, Some(session)) = (advanced.is_empty(), &self.session) else {
+            return Ok(());
+        };
+        let has = |catalog: &crate::catalog::Catalog, sequence: &Arc<SequenceCatalogEntry>| {
+            let schemas = catalog.schemas();
+            // (a temporary sequence is in no database)
+            let mut stored = schemas.iter().filter(|schema| schema.key() != TEMP_SCHEMA);
+            stored.any(|schema| {
+                schema
+                    .sequence_entries()
+                    .iter()
+                    .any(|entry| Arc::ptr_eq(entry, sequence))
+            })
+        };
+        for sequence in &advanced {
+            if has(self.catalog, sequence) {
+                self.note_sequence_write(&session.database)?;
+                continue;
+            }
+            for database in self.catalog.databases() {
+                let other = !database.name.eq_ignore_ascii_case(&session.database);
+                if other && (session.attached_catalog)(&database.name).is_some_and(|catalog| has(&catalog, sequence)) {
+                    self.note_sequence_write(&database.name)?;
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `BindSequence`: the sequence `name` names along the search path, and the database it is in (`None`

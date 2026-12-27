@@ -40,6 +40,24 @@ const FILTERS: [&str; 8] = [
     "s IS NULL",
 ];
 
+/// Filters that compute with fields: of each kind, several, beside other columns, and beside the whole STRUCT.
+const COMPUTED: [&str; 14] = [
+    "s.n % 10 = 0",
+    "s.n % 2000 = 7",
+    "s.t LIKE '%7'",
+    "s.t IS NULL",
+    "s.d * 2 > 1000",
+    "NOT s.b",
+    "len(s.l) = 2 AND s.l[1] LIKE '%9'",
+    "s.a[1] % 7 = 1",
+    "s.s.y.w % 5 = 0 AND s.s.y.z LIKE '%1' AND i % 2 = 0",
+    "s.s.y IS NULL",
+    "s.same + s.few = 44 OR s.u = 'one of few 3'",
+    "s.n % 5 = 0 AND s IS NOT NULL",
+    "s.n BETWEEN 100 AND 30000 AND s.n % 9 = 1 AND s.few >= 2",
+    "hash(s.t) % 3 = 0 AND s.n + i > 50000",
+];
+
 fn run(connection: &mut Connection, sql: &str) {
     connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
@@ -94,13 +112,21 @@ fn same(file: &mut Connection, memory: &mut Connection, step: &str) {
             format!("SELECT (bit_xor(hash(i, s.n, s::VARCHAR)), max(s.d), min(s.t)) FROM t WHERE {filter}"),
         ]
     });
+    // the rows alone, then with a field the filter may read too, and with the whole column
+    let computed = COMPUTED.iter().flat_map(|filter| {
+        [
+            format!("SELECT count(*) FROM t WHERE {filter}"),
+            format!("SELECT bit_xor(hash(i, s.n, s.t, s.u::VARCHAR)) FROM t WHERE {filter}"),
+            format!("SELECT bit_xor(hash(i, s::VARCHAR)) FROM t WHERE {filter}"),
+        ]
+    });
     let others = [
         "SELECT list(f ORDER BY i) FROM (SELECT i, s.t AS f FROM t LIMIT 9 OFFSET 20475)",
         "SELECT list((f, g)) FROM (SELECT s.s.y.z AS f, s.n AS g FROM t ORDER BY s.n DESC NULLS LAST, i LIMIT 20)",
         "SELECT count(*) FROM t a JOIN t b ON a.s.n = b.s.s.x WHERE a.i < 9000",
         "SELECT list(f ORDER BY f) FROM (SELECT DISTINCT s.few AS f FROM t)",
     ];
-    for sql in alone.chain(several).chain(others.map(String::from)) {
+    for sql in alone.chain(several).chain(computed).chain(others.map(String::from)) {
         let expected = one(memory, &sql);
         for threads in [1, 16] {
             run(file, &format!("SET threads = {threads}"));
@@ -195,6 +221,8 @@ fn null_texts_in_a_file_of_the_baseline() {
                 "i % 30 = 5",
                 "i % 10 <> 3",
                 "i BETWEEN 2040 AND 2060",
+                "s.b % 10 = 0",
+                "s.a LIKE '%1' OR s.c.d IS NULL",
             ] {
                 let of = |table: &str| format!("SELECT list({value} ORDER BY i) FROM {table} t WHERE {filter}");
                 let (stored, made) = (one(&mut file, &of("f.t")), one(&mut file, &of(expected)));

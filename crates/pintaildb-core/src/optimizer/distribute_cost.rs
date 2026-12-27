@@ -4,15 +4,19 @@
 //! For each N up to the profile's `nodes` it estimates the time of the plan, from the estimates the optimizer wrote
 //! into it ([`LogicalOperator::estimate`]) and the plan the pass makes for N:
 //!
-//! `time(N) = scan ÷ scan rate + rows ÷ CPU rate + exchanged bytes ÷ (N × network rate) + overhead`
+//! `time(N) = scan ÷ scan rate + rows ÷ CPU rate + exchanged bytes ÷ (N × network rate) + groups made of sent rows ÷ (N × group rate) + spilled bytes ÷ disk rate + overhead`
 //!
 //! with the rates of a thread times the threads of a node. What runs split (below a split scan or a hash, round-robin
 //! or broadcast exchange) takes `0.2 + 0.8 ÷ N` of its scan and rows, and what runs in one place all of it. A hash, round-robin or gather exchange sends
 //! `(N − 1) ÷ N` of its bytes over the network, a broadcast `N − 1` copies. `cost(N) = N × price × time(N)`.
 //!
-//! A query stays on one node when that meets the latency target and its largest hash table or sort fits in a node's
-//! memory. Otherwise it takes the smallest N that meets both; failing that, from the smallest N where the memory fits
-//! it adds nodes, one or several at once, while they still speed it up by at least `alpha` each.
+//! A hash table or sort that does not fit in a node's memory limit goes through files: all that the operator takes in, a
+//! join's two sides, once written and once read. That is slower, but often still faster than more nodes. Only where a
+//! node has nowhere to spill to can it not run such a query at all.
+//!
+//! A query stays on one node when that meets the latency target. Otherwise it takes the smallest N that does; failing
+//! that, from the smallest N that can run it, it adds nodes, one or several at once, while they still speed it up by at
+//! least `alpha` each.
 //!
 //! The default rates were fitted to TPC-H at scale factors 0.3 and 1 on up to 5 worker processes of 2 threads, on one
 //! machine (phase 779, `tools/cluster_rates.py`); the network's is an assumption. Files of a remote store are scanned at a
@@ -40,6 +44,10 @@ const SERIAL_SHARE: f64 = 0.2;
 /// Parquet file has of them: about 2 to 4 with TPC-H's tables.
 const WIDTH_OF_A_BYTE_READ: f64 = 3.0;
 
+/// The memory a hash table or sort takes for each byte of its rows as the model estimates them. Those measured for
+/// `spill_bytes_per_second` spilled at a limit of 1.6 and 1.9 times the estimate, and not at 4.8 and 5.6 times.
+const MEMORY_OF_A_BYTE_HELD: f64 = 2.0;
+
 /// What the nodes a query may run on are like.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClusterProfile {
@@ -58,10 +66,20 @@ pub struct ClusterProfile {
     pub storage_bytes_per_second: f64,
     /// the rows a thread's operators take in, in a second (`cpu_mrows`, in millions)
     pub rows_per_second: f64,
+    /// the groups a thread makes in a second of rows that a hash exchange sent it (`group_mrows`, in millions)
+    pub sent_groups_per_second: f64,
     /// the bytes a node sends or receives in a second (`net_mbps`, in MB/s)
     pub network_bytes_per_second: f64,
-    /// the memory of a node for hash tables and sorts (`memory_mb`, in MB)
+    /// the memory of a node for hash tables and sorts (`memory_mb`, in MB); with several nodes, of the one with the
+    /// least
     pub memory_bytes: f64,
+    /// the memory of this process, for a query on one node (`memory_here_mb`, in MB; `memory_mb` sets both)
+    pub memory_here: f64,
+    /// whether nodes have somewhere to spill to, all of them, and this process
+    pub spills: bool,
+    pub spills_here: bool,
+    /// the bytes a node writes to temporary files or reads from them in a second (`spill_mbps`, in MB/s)
+    pub spill_bytes_per_second: f64,
     /// the time a distributed run takes more, for starting the fragments (`overhead_ms`)
     pub overhead_seconds: f64,
     /// the time a query should take at most (`target_ms`)
@@ -84,9 +102,20 @@ impl Default for ClusterProfile {
             // 10 Gbit/s
             storage_bytes_per_second: 1.25e9,
             rows_per_second: 40e6,
+            // sent rows have lost the order and the dense keys that make groups cheap where they are read: 60M groups took
+            // two workers of 8 threads 3.9 s and one such process 1.0 s (scale factor 10). That is 0.7 µs of a thread each
+            // beyond what the rest of the model counts
+            sent_groups_per_second: 1.4e6,
             // 10 Gbit/s
             network_bytes_per_second: 1.25e9,
             memory_bytes: 16e9,
+            memory_here: 16e9,
+            spills: true,
+            spills_here: true,
+            // fitted to the whole times of GROUP BYs that spill, TPC-H at scale factor 10 with 8 and 16 threads, on one
+            // machine whose NVMe disk writes 2.3 and reads 3.5 GB/s. Most of that time is the work around the files, not
+            // the disk
+            spill_bytes_per_second: 2e9,
             overhead_seconds: 0.002,
             target_seconds: 1.0,
             alpha: 0.1,
@@ -111,8 +140,14 @@ impl ClusterProfile {
                 "remote_mbps" if value > 0.0 => profile.remote_scan_bytes_per_second = value * 1e6,
                 "storage_mbps" if value > 0.0 => profile.storage_bytes_per_second = value * 1e6,
                 "cpu_mrows" if value > 0.0 => profile.rows_per_second = value * 1e6,
+                "group_mrows" if value > 0.0 => profile.sent_groups_per_second = value * 1e6,
                 "net_mbps" if value > 0.0 => profile.network_bytes_per_second = value * 1e6,
-                "memory_mb" => profile.memory_bytes = value * 1e6,
+                "memory_mb" => {
+                    profile.memory_bytes = value * 1e6;
+                    profile.memory_here = value * 1e6;
+                }
+                "memory_here_mb" => profile.memory_here = value * 1e6,
+                "spill_mbps" if value > 0.0 => profile.spill_bytes_per_second = value * 1e6,
                 "overhead_ms" => profile.overhead_seconds = value / 1e3,
                 "target_ms" => profile.target_seconds = value / 1e3,
                 "alpha" => profile.alpha = value,
@@ -121,6 +156,21 @@ impl ClusterProfile {
             }
         }
         Some(profile)
+    }
+
+    /// The memory limit of each of `nodes` nodes.
+    fn limit(&self, nodes: usize) -> f64 {
+        if nodes > 1 { self.memory_bytes } else { self.memory_here }
+    }
+
+    /// The time that `spilled` bytes take on each of `nodes` nodes, written and read again.
+    fn spill_seconds(&self, nodes: usize, spilled: f64) -> f64 {
+        let spills = if nodes > 1 { self.spills } else { self.spills_here };
+        match spills {
+            _ if spilled == 0.0 => 0.0,
+            true => 2.0 * spilled / self.spill_bytes_per_second,
+            false => f64::INFINITY,
+        }
     }
 }
 
@@ -156,9 +206,9 @@ pub fn with_cluster_profile<T>(profile: Option<ClusterProfile>, f: impl FnOnce()
 /// Why a query runs on the nodes it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
-    /// one node meets the target, and its memory holds the query
+    /// one node meets the target
     OneNode,
-    /// the fewest nodes that meet the target and hold the query
+    /// the fewest nodes that meet the target
     Target,
     /// no number of nodes meets the target: as many as still pay for themselves
     BestEffort,
@@ -186,6 +236,8 @@ pub struct Estimate {
     pub cost: f64,
     /// the largest hash table or sort on one node
     pub memory_bytes: f64,
+    /// what goes through files on one node, as it does not fit in the memory limit
+    pub spilled_bytes: f64,
     /// the bytes the exchanges send over the network
     pub exchanged_bytes: f64,
     /// what the time is made of, which the `cluster_rates` example fits the rates to
@@ -197,6 +249,9 @@ pub struct Estimate {
 pub struct Choice {
     pub nodes: usize,
     pub reason: Reason,
+    /// the memory limits it planned with: this process's, and that of the nodes
+    pub memory_here: f64,
+    pub memory_bytes: f64,
     /// the estimates of each N it looked at, from 1
     pub estimates: Vec<Estimate>,
 }
@@ -214,11 +269,12 @@ pub fn plan_nodes(
     profile: &ClusterProfile,
     takes: impl FnOnce(&LogicalOperator) -> bool,
 ) -> (LogicalOperator, Choice) {
-    let strategy = JoinStrategy::Cap(BROADCAST_CAP_BYTES);
+    // every node holds all of a broadcast build side, which more nodes don't make smaller: one that a node can't hold is
+    // partitioned
+    let strategy = JoinStrategy::Cap(BROADCAST_CAP_BYTES.min((profile.memory_bytes / MEMORY_OF_A_BYTE_HELD) as u64));
     let one = estimate(&plan, 1, profile);
     let mut estimates = vec![one];
-    let fits = |e: &Estimate| e.memory_bytes <= profile.memory_bytes;
-    let meets = |e: &Estimate| e.seconds <= profile.target_seconds && fits(e);
+    let meets = |e: &Estimate| e.seconds <= profile.target_seconds;
     let mut plans = vec![None];
     if !meets(&one) {
         for nodes in 2..=profile.nodes {
@@ -239,6 +295,8 @@ pub fn plan_nodes(
     let choice = Choice {
         nodes: estimates[at].nodes,
         reason,
+        memory_here: profile.memory_here,
+        memory_bytes: profile.memory_bytes,
         estimates,
     };
     LAST.with(|last| *last.borrow_mut() = Some(choice.clone()));
@@ -248,16 +306,16 @@ pub fn plan_nodes(
 
 /// Which of `estimates` (for 1, 2, ... nodes) to take, and why.
 pub fn choose(estimates: &[Estimate], profile: &ClusterProfile) -> (usize, Reason) {
-    let fits = |e: &Estimate| e.memory_bytes <= profile.memory_bytes;
-    let meets = |e: &Estimate| e.seconds <= profile.target_seconds && fits(e);
+    let meets = |e: &Estimate| e.seconds <= profile.target_seconds;
     if meets(&estimates[0]) {
         return (0, Reason::OneNode);
     }
     if let Some(at) = estimates.iter().position(meets) {
         return (at, Reason::Target);
     }
-    // from the fewest nodes that hold the query, more while one more is worth it
-    let mut at = estimates.iter().position(fits).unwrap_or(estimates.len() - 1);
+    // from the fewest nodes that can run the query, more while one more is worth it
+    let runs = |e: &Estimate| e.seconds.is_finite();
+    let mut at = estimates.iter().position(runs).unwrap_or(estimates.len() - 1);
     // (several at once where one alone doesn't: the second node can cost more than it brings, as an aggregate then
     // has two phases)
     let pays = |from: usize, to: usize| {
@@ -273,7 +331,7 @@ pub fn choose(estimates: &[Estimate], profile: &ClusterProfile) -> (usize, Reaso
 /// What `plan`, with the exchanges for `nodes` nodes (none for one), takes.
 pub fn estimate(plan: &LogicalOperator, nodes: usize, profile: &ClusterProfile) -> Estimate {
     let mut work = Work::default();
-    walk(plan, nodes as f64, false, &mut work);
+    walk(plan, nodes as f64, false, profile.limit(nodes), &mut work);
     let n = nodes as f64;
     let threads = if nodes > 1 {
         profile.threads
@@ -292,19 +350,22 @@ pub fn estimate(plan: &LogicalOperator, nodes: usize, profile: &ClusterProfile) 
     seconds += (work.serial_remote + split * work.split_remote) / remote;
     if nodes > 1 {
         seconds += work.exchanged / (n * profile.network_bytes_per_second) + profile.overhead_seconds;
+        seconds += work.sent_groups / (n * threads * profile.sent_groups_per_second);
     }
+    seconds += profile.spill_seconds(nodes, work.spilled);
     Estimate {
         nodes,
         seconds,
         cost: n * profile.price_per_hour * seconds / 3600.0,
         memory_bytes: work.memory,
+        spilled_bytes: work.spilled,
         exchanged_bytes: work.exchanged,
         work,
     }
 }
 
 /// What a plan has to do: the bytes its scans read and the rows its operators take, in one place (`serial`) and split
-/// over the nodes, the bytes sent, and the most memory a node holds at once.
+/// over the nodes, the bytes sent, the most memory a node holds at once, and what it spills.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Work {
     pub serial_scan: f64,
@@ -315,7 +376,10 @@ pub struct Work {
     pub serial_rows: f64,
     pub split_rows: f64,
     pub exchanged: f64,
+    /// the groups that aggregates make of rows a hash exchange sent
+    pub sent_groups: f64,
     pub memory: f64,
+    pub spilled: f64,
 }
 
 fn rows(op: &LogicalOperator) -> f64 {
@@ -323,12 +387,12 @@ fn rows(op: &LogicalOperator) -> f64 {
 }
 
 /// Adds what `op` and the operators below it take to `work`, and returns whether `op` runs split, one copy on each of
-/// `nodes` nodes; `split_scan` says that `op` is the scan of a split scan.
-fn walk(op: &LogicalOperator, nodes: f64, split_scan: bool, work: &mut Work) -> bool {
+/// `nodes` nodes, which have `limit` bytes of memory each; `split_scan` says that `op` is the scan of a split scan.
+fn walk(op: &LogicalOperator, nodes: f64, split_scan: bool, limit: f64, work: &mut Work) -> bool {
     let children: Vec<bool> = op
         .children
         .iter()
-        .map(|child| walk(child, nodes, matches!(op.kind, K::ScanSplit { .. }), work))
+        .map(|child| walk(child, nodes, matches!(op.kind, K::ScanSplit { .. }), limit, work))
         .collect();
     let split = match &op.kind {
         K::ScanSplit { .. } => return true,
@@ -366,6 +430,17 @@ fn walk(op: &LogicalOperator, nodes: f64, split_scan: bool, work: &mut Work) -> 
     } else {
         work.serial_rows += rows(op);
     }
+    if matches!(op.kind, K::Aggregate { .. })
+        && matches!(
+            op.children.first().map(|child| &child.kind),
+            Some(K::Exchange {
+                partitioning: ExchangePartitioning::Hash(_),
+                ..
+            })
+        )
+    {
+        work.sent_groups += rows(op);
+    }
     // what a node holds at once: a hash join's build side, an aggregate's groups, a sort's rows; split, each node
     // holds its share, but every node holds all of a broadcast build side
     let share = |at: usize| {
@@ -375,7 +450,8 @@ fn walk(op: &LogicalOperator, nodes: f64, split_scan: bool, work: &mut Work) -> 
             1.0
         }
     };
-    let held = match &op.kind {
+    // and what the operator takes in, which goes through files where it does not fit
+    let (held, taken) = match &op.kind {
         K::Join { .. } | K::MarkJoin { .. } if op.children.len() == 2 => {
             let right = &op.children[1];
             let broadcast = matches!(
@@ -386,13 +462,21 @@ fn walk(op: &LogicalOperator, nodes: f64, split_scan: bool, work: &mut Work) -> 
                 }
             );
             let bytes = estimated_bytes(right) as f64;
-            if broadcast { bytes } else { bytes / share(1) }
+            let build = if broadcast { bytes } else { bytes / share(1) };
+            (build, build + estimated_bytes(&op.children[0]) as f64 / share(0))
         }
-        K::Aggregate { .. } => estimated_bytes(op) as f64 / share(0),
-        K::Order { .. } => estimated_bytes(op) as f64 / share(0),
-        _ => 0.0,
+        // (of an aggregate its groups, as rows of the same group are put together before they are written)
+        K::Aggregate { .. } | K::Order { .. } => {
+            let bytes = estimated_bytes(op) as f64 / share(0);
+            (bytes, bytes)
+        }
+        _ => (0.0, 0.0),
     };
-    work.memory = work.memory.max(held);
+    let memory = held * MEMORY_OF_A_BYTE_HELD;
+    work.memory = work.memory.max(memory);
+    if memory > limit {
+        work.spilled += taken;
+    }
     split
 }
 
@@ -400,12 +484,13 @@ fn walk(op: &LogicalOperator, nodes: f64, split_scan: bool, work: &mut Work) -> 
 mod tests {
     use super::*;
 
-    fn at(nodes: usize, seconds: f64, memory_bytes: f64) -> Estimate {
+    fn at(nodes: usize, seconds: f64) -> Estimate {
         Estimate {
             nodes,
             seconds,
             cost: 0.0,
-            memory_bytes,
+            memory_bytes: 0.0,
+            spilled_bytes: 0.0,
             exchanged_bytes: 0.0,
             work: Work::default(),
         }
@@ -435,38 +520,56 @@ mod tests {
     fn chooses_the_fewest_nodes_that_meet_the_target() {
         let profile = ClusterProfile {
             target_seconds: 1.0,
-            memory_bytes: 100.0,
             alpha: 0.1,
             ..ClusterProfile::default()
         };
-        assert_eq!(choose(&[at(1, 0.5, 10.0)], &profile), (0, Reason::OneNode));
-        // one node is fast enough, but can't hold it
+        assert_eq!(choose(&[at(1, 0.5)], &profile), (0, Reason::OneNode));
         assert_eq!(
-            choose(&[at(1, 0.5, 150.0), at(2, 0.6, 75.0)], &profile),
-            (1, Reason::Target)
-        );
-        assert_eq!(
-            choose(&[at(1, 4.0, 10.0), at(2, 2.1, 5.0), at(3, 0.9, 4.0)], &profile),
+            choose(&[at(1, 4.0), at(2, 2.1), at(3, 0.9)], &profile),
             (2, Reason::Target)
         );
         // out of reach: 2 is 25% faster than 1, 3 only 5% faster than 2
         assert_eq!(
-            choose(&[at(1, 5.0, 10.0), at(2, 4.0, 5.0), at(3, 3.8, 4.0)], &profile),
+            choose(&[at(1, 5.0), at(2, 4.0), at(3, 3.8)], &profile),
             (1, Reason::BestEffort)
         );
         // out of reach: the second node alone costs more than it brings, but with a third they pay for both
         assert_eq!(
-            choose(&[at(1, 9.0, 10.0), at(2, 9.5, 5.0), at(3, 6.5, 4.0)], &profile),
+            choose(&[at(1, 9.0), at(2, 9.5), at(3, 6.5)], &profile),
             (2, Reason::BestEffort)
         );
         assert_eq!(
-            choose(&[at(1, 9.0, 10.0), at(2, 9.5, 5.0), at(3, 8.0, 4.0)], &profile),
+            choose(&[at(1, 9.0), at(2, 9.5), at(3, 8.0)], &profile),
             (0, Reason::BestEffort)
         );
-        // out of reach, and only 3 nodes hold it
+        // only 3 nodes can run it, or none can by the estimate: then as many as there are
+        let never = f64::INFINITY;
         assert_eq!(
-            choose(&[at(1, 5.0, 300.0), at(2, 4.0, 150.0), at(3, 3.9, 90.0)], &profile),
+            choose(&[at(1, never), at(2, never), at(3, 3.9)], &profile),
             (2, Reason::BestEffort)
         );
+        assert_eq!(choose(&[at(1, never), at(2, never)], &profile), (1, Reason::BestEffort));
+    }
+
+    #[test]
+    fn memory_beyond_the_limit_takes_time() {
+        let profile = ClusterProfile {
+            memory_bytes: 1e9,
+            memory_here: 4e9,
+            spill_bytes_per_second: 1e9,
+            ..ClusterProfile::default()
+        };
+        // nodes have the limit of the one with the least, this process its own
+        assert_eq!((profile.limit(1), profile.limit(2)), (4e9, 1e9));
+        assert_eq!(profile.spill_seconds(1, 0.0), 0.0);
+        assert_eq!(profile.spill_seconds(1, 3e9), 6.0);
+        // with nowhere to spill to there is no such plan, but one that fits is as good as ever
+        let nowhere = ClusterProfile {
+            spills_here: false,
+            ..profile
+        };
+        assert_eq!(nowhere.spill_seconds(1, 0.0), 0.0);
+        assert_eq!(nowhere.spill_seconds(1, 3e9), f64::INFINITY);
+        assert_eq!(nowhere.spill_seconds(2, 3e9), 6.0);
     }
 }

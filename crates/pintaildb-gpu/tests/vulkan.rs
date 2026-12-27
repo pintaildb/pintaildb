@@ -6,7 +6,13 @@ use pintaildb_gpu::bitpack::{BLOCK_SLOT, Blocks, GroupRef};
 use pintaildb_gpu::page_aligned;
 use pintaildb_gpu::vulkan::{Arg, Device, Info, Step, devices};
 
+/// Held while a test has a device: NVIDIA's driver takes about 2.6 GB to compile one kernel, and the tests run at the
+/// same time.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn each_device(test: impl Fn(&mut Device)) {
+    // a test that failed must not fail the others
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let found: Vec<Info> = devices().into_iter().filter(|d| d.host_import.is_some()).collect();
     if found.is_empty() {
         eprintln!("no Vulkan device that imports memory: nothing to test");

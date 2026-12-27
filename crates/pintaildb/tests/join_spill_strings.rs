@@ -64,6 +64,82 @@ fn spilled_joins_keep_their_strings() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+/// The build side in memory goes once the probe is over, before the partitions in files are read back: joins that still
+/// read it then (those that give build rows), joins that don't, two joins in one pipeline and a correlated one give the
+/// rows they give with room for all.
+#[test]
+fn joins_let_go_of_their_build_side_after_the_probe() {
+    let directory = std::env::temp_dir().join(format!("pintail-join-let-go-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let mut c = db.connect().unwrap();
+    run(&mut c, &format!("SET temp_directory = '{}'", directory.display()));
+    // the sides stay as written, so that the build side is the one that spills
+    run(&mut c, "SET disabled_optimizers = 'join_order,build_side_probe_side'");
+    run(
+        &mut c,
+        "CREATE TABLE probe AS SELECT CASE WHEN i % 7 = 0 THEN NULL ELSE i % 230000 END AS k, i AS p FROM range(250000) r(i)",
+    );
+    run(
+        &mut c,
+        "CREATE TABLE build AS SELECT CASE WHEN i % 13 = 0 THEN NULL ELSE i END AS k, 'the tag of build row ' || i AS t \
+         FROM range(200000) r(i)",
+    );
+    let pairs = |join: &str| {
+        format!(
+            "SELECT count(*), count(p), count(t), sum(hash(p, t)::HUGEINT) FROM probe {join} build ON probe.k = build.k"
+        )
+    };
+    let mut queries: Vec<String> = ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"].map(pairs).into();
+    for (side, column, other) in [("probe", "p", "build"), ("build", "t", "probe")] {
+        for not in ["", "NOT "] {
+            queries.push(format!(
+                "SELECT count(*), sum(hash({column})::HUGEINT) FROM {side} \
+                 WHERE {not}EXISTS (FROM {other} WHERE {other}.k = {side}.k)"
+            ));
+        }
+    }
+    queries.push(
+        "SELECT count(*), count(k IN (SELECT k FROM build)), sum(p) FILTER (k IN (SELECT k FROM build)) FROM probe"
+            .into(),
+    );
+    queries.push(
+        "SELECT count(*), sum(hash(p, a.t, b.t)::HUGEINT) FROM probe LEFT JOIN build a ON probe.k = a.k \
+         FULL JOIN build b ON probe.p = b.k"
+            .into(),
+    );
+    queries.push(
+        "SELECT count(*), sum(hash(p, n)::HUGEINT) FROM (SELECT p, (SELECT max(t) FROM build WHERE build.k = probe.k) AS n \
+         FROM probe)"
+            .into(),
+    );
+    let unlimited: Vec<_> = queries.iter().map(|query| one(&mut c, query)).collect();
+    run(&mut c, "CALL enable_logging('PhysicalOperator')");
+    for threads in [1, 4] {
+        run(&mut c, &format!("SET threads = {threads}"));
+        run(&mut c, "SET memory_limit = '8MiB'");
+        for (query, expected) in queries.iter().zip(&unlimited) {
+            run(&mut c, "CALL truncate_pintaildb_logs()");
+            assert_eq!(&one(&mut c, query), expected, "{query} on {threads} threads");
+            let in_files = one(
+                &mut c,
+                "SELECT count(*) > 0 AND bool_and(message LIKE '%external%true%') FROM pintaildb_logs \
+                 WHERE type = 'PhysicalOperator' AND message LIKE '%external%'",
+            );
+            assert_eq!(
+                in_files,
+                ["true"],
+                "a build side stayed in memory: {query} on {threads} threads"
+            );
+        }
+        run(&mut c, "RESET memory_limit");
+    }
+    drop(c);
+    drop(db);
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
 /// A build side of more than a million rows that spills gives freed memory back to the system before the probe starts:
 /// the rows that stayed in memory, their strings and keys are as before.
 #[test]

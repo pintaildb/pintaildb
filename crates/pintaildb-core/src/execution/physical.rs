@@ -36,6 +36,7 @@ use crate::function::aggregates::{
 };
 use crate::function::run_states::{PackedStates, RunStates};
 use crate::function::slot_rows::{KeyShape, KeyTable, SlotAggregate, SlotRows, is_key};
+use crate::optimizer::reorder_filter;
 use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind, ColumnBinding};
 use crate::planner::logical::{
     BoundOrderByNode, COLUMN_IDENTIFIER_ROW_ID, COLUMN_IDENTIFIER_ROW_NUMBER, CteKey, LogicalOperator, OnConflict,
@@ -1309,7 +1310,17 @@ impl PhysicalTableScan {
 struct FilterPlan<'a> {
     /// the conjuncts, those of the same columns that follow each other merged
     merged: Vec<FilterConjunct<'a>>,
+    /// the fields of STRUCT columns that the conjuncts read without the others, each at a position past `column_ids`
+    fields: Vec<FilterField>,
+    /// per position, what stands in a chunk for a column no filter has read yet
     unread: Vec<Vector>,
+}
+
+/// A field of a STRUCT column that a filtered scan reads for its filter ([`FilterPlan::fields`]).
+struct FilterField {
+    column: ScanColumn,
+    /// the field, of the column at `Reference(0)`
+    expression: BoundExpr,
 }
 
 /// A conjunct of a [`FilterPlan`].
@@ -1441,9 +1452,9 @@ impl PhysicalTableScan {
         ids: &RowIds,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<()> {
-        let plan = self.filter_plan();
         // these are read as the fields they are, whether the source gives the field or the column
         let struct_fields = self.struct_fields();
+        let mut plan = self.filter_plan(Some(&struct_fields));
         let field_at = |position: usize| struct_fields.iter().find(|field| field.position == position);
         let done: Vec<usize> = struct_fields.iter().map(|field| field.position).collect();
         let read_at = |position: usize| ScanColumn {
@@ -1458,18 +1469,32 @@ impl PhysicalTableScan {
             }
             _ => Ok(column),
         };
-        let first_column = self
-            .column_ids
-            .iter()
-            .copied()
-            .find(|&column| !matches!(column, COLUMN_IDENTIFIER_ROW_ID | COLUMN_IDENTIFIER_ROW_NUMBER));
+        // a column to ask the source for its reader: one that is read, as the reader of a STRUCT is one of all its fields
+        let positions = self.column_ids.len();
+        let stored = |position: &usize| {
+            !matches!(
+                self.column_ids[*position],
+                COLUMN_IDENTIFIER_ROW_ID | COLUMN_IDENTIFIER_ROW_NUMBER
+            )
+        };
+        let is_read = |position: &usize| {
+            self.projection.as_ref().is_none_or(|p| p.contains(position))
+                || plan.merged.iter().any(|conjunct| conjunct.positions.contains(position))
+        };
+        let first_column = (0..positions)
+            .find(|position| stored(position) && is_read(position))
+            .or_else(|| (!plan.fields.is_empty()).then_some(positions))
+            .or_else(|| (0..positions).find(stored));
         // `RowGroup::Scan` with the filters: a vector at a time, each column read by a reader that keeps its place,
         // where the source has them for the group (no deleted rows) and no VARIANT fields are read per group
-        let mut readers: Vec<Option<Box<dyn ColumnVectors>>> = (0..self.column_ids.len()).map(|_| None).collect();
+        let mut readers: Vec<Option<Box<dyn ColumnVectors>>> = plan.unread.iter().map(|_| None).collect();
         let windowed = match first_column {
-            Some(column) if self.variant_fields().is_empty() => {
-                let position = self.column_ids.iter().position(|&c| c == column).expect("found above");
-                readers[position] = source.column_vectors(group, &read_at(position))?;
+            Some(position) if self.variant_fields().is_empty() => {
+                let column = match position.checked_sub(positions) {
+                    Some(field) => plan.fields[field].column.clone(),
+                    None => read_at(position),
+                };
+                readers[position] = source.column_vectors(group, &column)?;
                 if let Some(reader) = &mut readers[position] {
                     reader.read_part(part.clone());
                 }
@@ -1478,6 +1503,8 @@ impl PhysicalTableScan {
             _ => false,
         };
         if !windowed {
+            // the columns are read whole
+            plan = self.filter_plan(None);
             let whole_part = part.len() >= group_rows;
             let mut fetch = |position: usize, selection: &[u32]| -> Result<Vector> {
                 match self.column_ids[position] {
@@ -1508,7 +1535,8 @@ impl PhysicalTableScan {
             let mut fetch = |position: usize, selection: &[u32]| -> Result<Vector> {
                 let relative =
                     || SelectionVector::from_vec(selection.iter().map(|&row| row - window.start as u32).collect());
-                match self.column_ids[position] {
+                let filter_field = position.checked_sub(positions).map(|field| &plan.fields[field]);
+                match filter_field.map_or_else(|| self.column_ids[position], |field| field.column.column) {
                     COLUMN_IDENTIFIER_ROW_ID => {
                         let mut ids = ids.vector(first_row + window.start, window.len())?;
                         ids.slice(&relative(), selection.len());
@@ -1522,7 +1550,8 @@ impl PhysicalTableScan {
                     }
                     column => {
                         if readers[position].is_none() {
-                            readers[position] = source.column_vectors(group, &read_at(position))?;
+                            let column = filter_field.map_or_else(|| read_at(position), |field| field.column.clone());
+                            readers[position] = source.column_vectors(group, &column)?;
                             if let Some(reader) = &mut readers[position] {
                                 reader.read_part(part.clone());
                             }
@@ -1546,7 +1575,13 @@ impl PhysicalTableScan {
                             }
                             None => {
                                 let vector = source.fetch_rows_of_part(group, column, selection)?;
-                                field_of(position, vector, selection.len())
+                                match filter_field {
+                                    Some(field) => {
+                                        let input = DataChunk::from_columns(vec![vector], selection.len());
+                                        crate::execution::expression_executor::execute(&field.expression, &input)
+                                    }
+                                    None => field_of(position, vector, selection.len()),
+                                }
                             }
                         }
                     }
@@ -1571,18 +1606,50 @@ impl PhysicalTableScan {
 
     /// The conjuncts of the filter in the order a filtered scan evaluates them, with what they read, and the vectors
     /// that stand for columns no filter has read yet: made once for a row group, for each part of it the scan filters.
-    fn filter_plan(&self) -> FilterPlan<'_> {
+    /// With `outputs`, the fields the scan outputs, the fields that the filter reads of STRUCT columns are read without
+    /// the others too.
+    fn filter_plan(&self, outputs: Option<&[StructField]>) -> FilterPlan<'_> {
+        use std::borrow::Cow;
         let filter = self.filter.as_ref().expect("a filtered scan has a filter");
-        let mut conjuncts: Vec<(&BoundExpr, Vec<usize>)> = match &filter.kind {
-            BoundExprKind::Conjunction { and: true, children } => {
-                children.iter().map(|c| (c, referenced_positions(c))).collect()
+        let of_fields = outputs.and_then(|outputs| self.filter_fields(filter, outputs));
+        let (conjuncts, fields): (Vec<Cow<'_, BoundExpr>>, _) = match of_fields {
+            Some((filter, fields)) => match filter.kind {
+                BoundExprKind::Conjunction { and: true, children } => {
+                    (children.into_iter().map(Cow::Owned).collect(), fields)
+                }
+                _ => (vec![Cow::Owned(filter)], fields),
+            },
+            None => match &filter.kind {
+                BoundExprKind::Conjunction { and: true, children } => {
+                    (children.iter().map(Cow::Borrowed).collect(), Vec::new())
+                }
+                _ => (vec![Cow::Borrowed(filter)], Vec::new()),
+            },
+        };
+        let mut conjuncts: Vec<(Cow<'_, BoundExpr>, Vec<usize>)> = conjuncts
+            .into_iter()
+            .map(|conjunct| {
+                let positions = referenced_positions(&conjunct);
+                (conjunct, positions)
+            })
+            .collect();
+        let type_of = |position: usize| -> LogicalType {
+            if let Some(field) = position.checked_sub(self.column_ids.len()) {
+                return fields[field].expression.return_type.clone();
             }
-            _ => vec![(filter, referenced_positions(filter))],
+            match self.column_ids[position] {
+                COLUMN_IDENTIFIER_ROW_ID | COLUMN_IDENTIFIER_ROW_NUMBER => LogicalType::BIGINT,
+                column => self.table.columns[column].ty.clone(),
+            }
         };
         // of those of as many columns, a join filter that has its keys goes first: it hashes an integer
         // and often drops most rows. Then come those of numbers, then those that read strings. A join
         // filter that drops too few rows for now goes last, so that its column is only read for the rows
-        // the others keep
+        // the others keep. After those of any number of columns come those that make a text for each row, in the order
+        // of `order_scan_filters`, unless one of the conjuncts can fail, whose guards may be among them, or is a barrier
+        let texts_last = !conjuncts
+            .iter()
+            .any(|(conjunct, _)| reorder_filter::stays(conjunct) || reorder_filter::has_barrier(conjunct));
         let cost = |conjunct: &BoundExpr, positions: &[usize]| match &conjunct.kind {
             BoundExprKind::JoinFilter { filter, .. } => {
                 if filter.is_active() && !filter.is_paused() {
@@ -1591,19 +1658,21 @@ impl PhysicalTableScan {
                     3
                 }
             }
-            _ if positions.iter().all(|&position| {
-                matches!(
-                    self.column_ids[position],
-                    COLUMN_IDENTIFIER_ROW_ID | COLUMN_IDENTIFIER_ROW_NUMBER
-                ) || self.table.columns[self.column_ids[position]].ty.id()
-                    != pintaildb_common::types::LogicalTypeId::Varchar
-            }) =>
+            _ if positions
+                .iter()
+                .all(|&position| type_of(position).id() != pintaildb_common::types::LogicalTypeId::Varchar) =>
             {
                 1
             }
             _ => 2,
         };
-        conjuncts.sort_by_key(|(conjunct, positions)| (positions.len(), cost(conjunct, positions)));
+        conjuncts.sort_by_cached_key(|(conjunct, positions)| {
+            if texts_last && reorder_filter::makes_text(conjunct) {
+                (usize::MAX, 0)
+            } else {
+                (positions.len(), cost(conjunct, positions))
+            }
+        });
         // those of the same columns that follow each other are one pass over their rows, each seeing the rows the
         // ones before it kept (`SelectAnd`), as they would one after another
         let mut merged: Vec<(std::borrow::Cow<'_, BoundExpr>, Vec<usize>)> = Vec::with_capacity(conjuncts.len());
@@ -1618,23 +1687,19 @@ impl PhysicalTableScan {
                         }
                         _ => vec![last.as_ref().clone()],
                     };
-                    children.push(conjunct.clone());
+                    children.push(conjunct.into_owned());
                     *last = std::borrow::Cow::Owned(BoundExpr::new(
                         BoundExprKind::Conjunction { and: true, children },
                         LogicalType::BOOLEAN,
                     ));
                 }
-                _ => merged.push((std::borrow::Cow::Borrowed(conjunct), positions)),
+                _ => merged.push((conjunct, positions)),
             }
         }
-        let type_of = |position: usize| -> LogicalType {
-            match self.column_ids[position] {
-                COLUMN_IDENTIFIER_ROW_ID | COLUMN_IDENTIFIER_ROW_NUMBER => LogicalType::BIGINT,
-                column => self.table.columns[column].ty.clone(),
-            }
-        };
         let reads: Vec<Vec<usize>> = merged.iter().map(|(_, positions)| positions.clone()).collect();
-        let in_output = |position: usize| self.projection.as_ref().is_none_or(|p| p.contains(&position));
+        let in_output = |position: usize| {
+            position < self.column_ids.len() && self.projection.as_ref().is_none_or(|p| p.contains(&position))
+        };
         // comparisons of a column of integers with constants: the values it has are a range, which a loop over
         // them keeps (C++'s `ConstantFilter` in the scan)
         let merged = merged
@@ -1660,10 +1725,52 @@ impl PhysicalTableScan {
             })
             .collect();
         // what stands in a chunk for a column no filter has read yet
-        let unread: Vec<Vector> = (0..self.column_ids.len())
+        let unread: Vec<Vector> = (0..self.column_ids.len() + fields.len())
             .map(|position| Vector::constant_null(type_of(position)))
             .collect();
-        FilterPlan { merged, unread }
+        FilterPlan { merged, fields, unread }
+    }
+
+    /// `filter` with each field of a STRUCT column that it reads as a position past `column_ids`, and those fields; one
+    /// that is also among `outputs` as it is stored has the position it has there, so that it is read once. `None` where
+    /// the filter reads no such fields, or one of their columns as a whole too.
+    fn filter_fields(&self, filter: &BoundExpr, outputs: &[StructField]) -> Option<(BoundExpr, Vec<FilterField>)> {
+        let positions = self.column_ids.len();
+        let (mut filter, extracts) = struct_fields_of(filter, &self.column_ids)?;
+        let whole = |position: &usize| {
+            self.column_ids
+                .get(*position)
+                .is_some_and(|column| extracts.iter().any(|(of, _)| of == column))
+        };
+        if extracts.is_empty() || referenced_positions(&filter).iter().any(whole) {
+            return None;
+        }
+        let fields = extracts
+            .into_iter()
+            .map(|(column, extract)| {
+                let field = StructField::new(0, &extract.expression)?.path;
+                Some(FilterField {
+                    column: ScanColumn { column, field },
+                    expression: extract.expression,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        filter.walk_mut(&mut |e| {
+            if let BoundExprKind::Reference(position) = &mut e.kind
+                && let Some(field) = position.checked_sub(positions)
+            {
+                let field = &fields[field].column;
+                let same = |output: &&StructField| {
+                    output.cast.is_none()
+                        && output.path == field.field
+                        && self.column_ids[output.position] == field.column
+                };
+                if let Some(output) = outputs.iter().find(same) {
+                    *position = output.position;
+                }
+            }
+        });
+        Some((filter, fields))
     }
 
     /// The first conjuncts of the filter, as far as they are ranges, over all rows `all` of a window, while many of
@@ -1744,7 +1851,7 @@ impl PhysicalTableScan {
             return Ok(());
         }
         let mut selection: Arc<Vec<u32>> = Arc::new(rows);
-        let mut fetched: Vec<Option<Vector>> = vec![None; self.column_ids.len()];
+        let mut fetched: Vec<Option<Vector>> = vec![None; plan.unread.len()];
         let unread = &plan.unread;
         let output: Vec<usize> = match &self.projection {
             Some(positions) => positions.clone(),
@@ -1820,7 +1927,7 @@ impl PhysicalTableScan {
             for start in (0..selection.len()).step_by(STANDARD_VECTOR_SIZE) {
                 let count = STANDARD_VECTOR_SIZE.min(selection.len() - start);
                 // the columns the conjunct reads, and in place of the others what stands for them
-                let columns = (0..self.column_ids.len())
+                let columns = (0..unread.len())
                     .map(|position| match &fetched[position] {
                         Some(vector) if positions.contains(&position) => vector.range(start, count),
                         _ => unread[position].clone(),
@@ -5523,7 +5630,8 @@ struct SpilledOutput {
 /// A partition of spilled rows still to aggregate.
 #[derive(Debug)]
 struct PendingPartition {
-    file: SpillFile,
+    /// none only of [`OrderedGroups`], where no group of the partition had come when the states spilled
+    file: Option<SpillFile>,
     /// of [`OrderedGroups`] that spilled, the rows after those of the states in `file`
     rows: Option<SpillFile>,
     level: u32,
@@ -5665,6 +5773,17 @@ struct AggregateSinkState {
     collected: Vec<super::ordered_digests::Collected>,
 }
 
+/// From how many bytes per group on the states of [`OrderedGroups`] are written each time there is no more room, rather
+/// than once with the rows after them.
+const REWRITTEN_STATE_BYTES: usize = 1024;
+
+/// About what the rows of a thread take that it has split for [`OrderedGroups`], or that wait for the partitions.
+const SPLIT_ROWS_BYTES: usize = 8 << 20;
+
+/// What the states of [`OrderedGroups`] leave of the memory limit at least, unless that is more than half of it: also
+/// for what the scan and few threads take.
+const LEFT_BY_STATES: usize = 64 << 20;
+
 /// The groups of a partition whose states take their rows in order ([`PhysicalAggregate::takes_rows_in_order`]).
 #[derive(Debug, Default)]
 struct OrderedGroups {
@@ -5673,6 +5792,9 @@ struct OrderedGroups {
     /// whether the states went to a file, for good: the rows from then on go to files as they are, to be added to them
     /// when they are read. States that began anew would have to be combined, which is not the same for a digest.
     spilled: bool,
+    /// whether states of its groups are in a file that those of `state` are to be combined with, behind them
+    /// ([`PhysicalAggregate::combines_exactly`])
+    written: bool,
 }
 
 /// The states of the rows a thread read so far with one stored dictionary, which go to the groups once it reads another.
@@ -6465,7 +6587,10 @@ impl PhysicalAggregate {
             {
                 std::mem::size_of::<crate::function::holistic_states::Folding>() + 32
             }
-            _ => 0,
+            _ => aggregate
+                .children
+                .first()
+                .map_or(0, |input| aggregate.function.list_state_bytes(&input.return_type)),
         };
         2 * list.state_size() + 32 + apart
     }
@@ -6829,7 +6954,9 @@ impl PhysicalAggregate {
                     }
                 })
                 .collect();
+            let mut places = Vec::with_capacity(destination_of.len());
             for (id, &destination) in destination_of.iter().enumerate() {
+                places.push((destination, ids[destination].len()));
                 ids[destination].push(id);
             }
             let mut states: Vec<Vec<StateList>> = (0..destinations)
@@ -6857,6 +6984,7 @@ impl PhysicalAggregate {
                 };
                 self.absorb(into, &table, &ids, states)?;
             }
+            Self::move_held(old.ordered, &places, state, &mut taken);
             return Ok(taken);
         }
         let old = std::mem::replace(state, new_state());
@@ -6866,6 +6994,7 @@ impl PhysicalAggregate {
             keys[id] = Some(key);
         }
         let mut old_states: Vec<Vec<AggregateState>> = old.states.into_iter().map(StateList::into_states).collect();
+        let mut places = Vec::with_capacity(old.group_count);
         let mut first = 0;
         for chunk in old.group_values.chunks() {
             // per destination (a partition, or what stays at the end), the rows of this chunk
@@ -6884,6 +7013,7 @@ impl PhysicalAggregate {
                 } else {
                     taken[destination].get_or_insert_with(new_state)
                 };
+                places.push((destination, into.group_count));
                 into.group_ids.insert(key, into.group_count);
                 into.group_count += 1;
                 for ((states, old), aggregate) in
@@ -6906,7 +7036,27 @@ impl PhysicalAggregate {
             }
             first += chunk.len();
         }
+        Self::move_held(old.ordered, &places, state, &mut taken);
         Ok(taken)
+    }
+
+    /// The rows ORDER BY holds back go where [`Self::take_partitions`] put their groups: `places` has for each its
+    /// partition, or [`AGGREGATE_PARTITIONS`] for `state`, and its number there.
+    fn move_held(
+        ordered: Vec<HeldRows>,
+        places: &[(usize, usize)],
+        state: &mut AggregateSinkState,
+        taken: &mut [Option<AggregateSinkState>],
+    ) {
+        for (i, held) in ordered.into_iter().enumerate().filter(|(_, held)| held.len() > 0) {
+            for (destination, held) in held.split(places, AGGREGATE_PARTITIONS + 1).into_iter().enumerate() {
+                match taken.get_mut(destination) {
+                    Some(Some(part)) => part.ordered[i] = held,
+                    Some(None) => debug_assert_eq!(held.len(), 0, "rows of no group"),
+                    None => state.ordered[i] = held,
+                }
+            }
+        }
     }
 
     /// What ORDER BY held back goes in now, in order (stably, like the C++ baseline), on up to `threads` threads.
@@ -7207,7 +7357,7 @@ impl PhysicalAggregate {
             .enumerate()
             .filter_map(|(partition, file)| {
                 file.map(|file| PendingPartition {
-                    file,
+                    file: Some(file),
                     rows: None,
                     level: target.level + 1,
                     groups: groups[partition].take(),
@@ -7253,7 +7403,10 @@ impl PhysicalAggregate {
         }
         let mut states = vec![state];
         let target = (partition.level <= MAX_AGGREGATE_SPILL_LEVEL).then(|| SpillTarget::new(partition.level));
-        let mut reader = partition.file.into_reader()?;
+        let file = partition
+            .file
+            .expect("only partitions of ordered groups come without one");
+        let mut reader = file.into_reader()?;
         let of_states = self.spills_states();
         while let Some(chunk) = reader.next_chunk()? {
             if of_states {
@@ -8655,8 +8808,19 @@ impl PhysicalOperator for PhysicalAggregate {
         Ok(())
     }
     fn finalize(&self) -> Result<()> {
-        if let Some(ordered) = self.ordered.as_ref().filter(|ordered| ordered.is_started()) {
-            return self.finish_ordered_groups(ordered);
+        if let Some(ordered) = &self.ordered {
+            let written = self.spill.as_ref().is_some_and(|spill| spill.target.has_states());
+            if written {
+                if !ordered.is_started()
+                    && let Some(spill) = &self.spill
+                {
+                    self.spill_states(&mut self.state.lock()[0], &spill.target)?;
+                }
+                self.start_ordered(ordered)?;
+            }
+            if written || ordered.is_started() {
+                return self.finish_ordered_groups(ordered);
+            }
         }
         // (not locked while threads work on them)
         let mut states = std::mem::take(&mut *self.state.lock());
@@ -8876,14 +9040,15 @@ impl PhysicalAggregate {
     }
 
     /// Whether threads split the rows by group and add those of a group in the order of the input
-    /// ([`super::ordered_partitions`]): an aggregate with groups that has an `approx_quantile`, whose digest depends on
-    /// that order. The states of the others beside it are then those of one thread too. Not where states can't go to
+    /// ([`super::ordered_partitions`]): an aggregate with groups that has an `approx_quantile`, a `list` or a
+    /// `string_agg`, whose results depend on that order. The states of the others beside it are then those of one thread too. Not where states can't go to
     /// files, or need what is not written there.
     fn takes_rows_in_order(&self) -> bool {
-        self.aggregates
-            .iter()
-            .any(|a| !a.distinct && a.order_by.is_empty() && a.function.collects_values())
-            && self.spills_states()
+        self.aggregates.iter().any(|a| {
+            // (ORDER BY leaves the rows it finds equal in the order of the input)
+            let ordered = a.order_by.is_empty() && a.function.collects_values();
+            !a.distinct && (ordered || a.function.joins_rows())
+        }) && self.spills_states()
             && self.spills_by_hash()
             && self.aggregates.iter().all(|a| {
                 a.children.iter().all(parallel_expression)
@@ -8917,13 +9082,69 @@ impl PhysicalAggregate {
     fn add_ordered(&self, groups: &mut OrderedGroups, chunk: &DataChunk, target: Option<&SpillTarget>) -> Result<()> {
         let state = groups.state.get_or_insert_with(|| Box::new(self.new_state()));
         self.sink_uncharged(&self.widen(chunk), state)?;
-        if self.charge_or_spill_states(state, target)? {
+        let again = self.writes_again(state);
+        // (no rows wait for the partitions of a file)
+        let crowds = |target: &&SpillTarget| target.level == 0 && self.crowds_rows(state);
+        let spills = match target.filter(crowds) {
+            Some(target) => self.spill_states(state, target).map(|()| true)?,
+            None => self.charge_or_spill_states(state, target)?,
+        };
+        if spills {
             *groups = OrderedGroups {
                 state: None,
-                spilled: true,
+                spilled: !again,
+                written: again,
             };
         }
         Ok(())
+    }
+
+    /// Whether the states of all partitions leave too little of the memory limit for the rows that threads split, and
+    /// `state` is one of the larger. Those rows would go to files, from which one thread alone gives them to the
+    /// partitions.
+    fn crowds_rows(&self, state: &AggregateSinkState) -> bool {
+        let Some(spill) = &self.spill else {
+            return false;
+        };
+        let memory = temporary::current();
+        let rows = (memory.threads() * SPLIT_ROWS_BYTES)
+            .max(LEFT_BY_STATES)
+            .min(memory.limit() / 2);
+        let most = memory.limit() - rows;
+        memory.can_spill()
+            && spill.reserved.load(Ordering::Relaxed) > most
+            && state.bytes > most / (2 * AGGREGATE_PARTITIONS)
+    }
+
+    /// Whether `state`, when there is no more room, is written each time rather than once with the rows after it: states
+    /// of many values, as those rows would take more to write and to add later.
+    fn writes_again(&self, state: &AggregateSinkState) -> bool {
+        state.bytes / state.groups().max(1) >= REWRITTEN_STATE_BYTES && self.combines_exactly()
+    }
+
+    /// Writes what is in memory of `groups` to `target`, if other states of them are there.
+    fn write_rest(&self, groups: &mut OrderedGroups, target: &SpillTarget) -> Result<()> {
+        if groups.written
+            && let Some(mut state) = groups.state.take()
+        {
+            self.spill_states(&mut state, target)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the states of a group from parts of its rows, combined in the order of the parts, give the very same
+    /// result as one state of all rows.
+    fn combines_exactly(&self) -> bool {
+        use crate::function::aggregates::AggregateKind::{AnyValue, First, Last};
+        self.aggregates.iter().all(|a| {
+            let input = a.children.first().map(|child| &child.return_type);
+            !a.order_by.is_empty()
+                || a.function.joins_rows()
+                || a.function.kind.is_order_independent()
+                || a.function.kind.keeps_best_row()
+                || matches!(a.function.kind, First | Last | AnyValue)
+                || input.is_some_and(|input| a.function.splits_exactly(input))
+        })
     }
 
     /// Sinks `chunk` into `state` and counts what it grows by, which is not taken from the memory limit yet.
@@ -8942,6 +9163,11 @@ impl PhysicalAggregate {
             self.sink_uncharged(chunk, &mut states[0])?;
             if !self.charge_or_fill(&mut states[0])? {
                 return Ok(());
+            }
+            if self.writes_again(&states[0])
+                && let Some(spill) = &self.spill
+            {
+                return self.spill_states(&mut states[0], &spill.target);
             }
             drop(states);
             return self.start_ordered(ordered);
@@ -8981,13 +9207,19 @@ impl PhysicalAggregate {
                         part.table_bytes = part.table.as_ref().map_or(0, GroupTable::size_in_bytes);
                         Box::new(part)
                     });
-                    OrderedGroups { state, spilled: false }
+                    OrderedGroups {
+                        state,
+                        ..OrderedGroups::default()
+                    }
                 })
                 .collect();
             // what rounding left
             if let Some(state) = parts.iter_mut().find_map(|part| part.state.as_mut()) {
                 state.bytes += bytes_left;
                 state.reserved += reserved_left;
+            }
+            if spill.target.has_states() {
+                parts.iter_mut().for_each(|part| part.written = true);
             }
             Ok(parts)
         })
@@ -8999,7 +9231,9 @@ impl PhysicalAggregate {
         let Some(spill) = &self.spill else {
             return Err(Error::new(ErrorKind::Internal, "ordered groups that can't spill"));
         };
-        let parts = ordered.finish(&InOrder(self))?;
+        let mut parts = ordered.finish(&InOrder(self))?;
+        let write = |part| move || self.write_rest(part, &spill.target);
+        super::workers::each(parts.iter_mut().filter(|part| part.written).map(write).collect())?;
         let pending = Self::spilled_partitions(&spill.target)?;
         let outputs = super::workers::each(
             parts
@@ -9015,11 +9249,12 @@ impl PhysicalAggregate {
                 })
                 .collect(),
         )?;
-        // the partitions of few groups together
+        // the partitions of few groups together, unless that copies the values of their lists
+        let nested = self.types.iter().any(LogicalType::is_nested);
         let mut output: Vec<DataChunk> = Vec::new();
         let mut small = ColumnDataCollection::new(self.types.clone());
         for chunk in outputs.into_iter().flatten() {
-            match chunk.len() < STANDARD_VECTOR_SIZE / 2 {
+            match chunk.len() < STANDARD_VECTOR_SIZE / 2 && !nested {
                 true => small.append_shared(&chunk),
                 false => output.push(chunk),
             }
@@ -9039,10 +9274,11 @@ impl PhysicalAggregate {
         }
         let states = target.take()?;
         let rows = target.files.take()?;
-        let partitions = states.into_iter().zip(rows).filter_map(|(states, rows)| {
-            debug_assert!(states.is_some() || rows.is_none(), "rows spill after the states");
-            Some(PendingPartition {
-                file: states?,
+        let partitions = states.into_iter().zip(rows).filter_map(|(file, rows)| {
+            // (the first rows of a group may come after the states: below the first level, where the groups of one
+            // partition are split again, there may be no other group with it)
+            (file.is_some() || rows.is_some()).then_some(PendingPartition {
+                file,
                 rows,
                 level: target.level + 1,
                 groups: None,
@@ -9063,16 +9299,17 @@ impl PhysicalAggregate {
     ) -> Result<(Vec<DataChunk>, usize)> {
         let target = (partition.level <= MAX_AGGREGATE_SPILL_LEVEL).then(|| SpillTarget::new(partition.level));
         let mut state = Box::new(self.new_state());
-        let mut reader = partition.file.into_reader()?;
-        while let Some(chunk) = reader.next_chunk()? {
-            self.read_states(&chunk, &mut state)?;
-            // (the states of other groups come next, so that none is written twice)
-            self.charge_or_spill_states(&mut state, target.as_ref())?;
+        if let Some(states) = partition.file {
+            let mut reader = states.into_reader()?;
+            while let Some(chunk) = reader.next_chunk()? {
+                self.read_states(&chunk, &mut state)?;
+                // (the states of other groups come next, so that none is written twice)
+                self.charge_or_spill_states(&mut state, target.as_ref())?;
+            }
         }
-        drop(reader);
         let mut groups = OrderedGroups {
             state: Some(state),
-            spilled: false,
+            ..OrderedGroups::default()
         };
         if let Some(target) = target.as_ref().filter(|target| target.has_states())
             && let Some(mut state) = groups.state.take()
@@ -9090,6 +9327,7 @@ impl PhysicalAggregate {
             }
         }
         if let Some(target) = &target {
+            self.write_rest(&mut groups, target)?;
             pending.extend(Self::spilled_partitions(target)?);
         }
         let Some(mut state) = groups.state else {
@@ -10601,7 +10839,7 @@ impl PhysicalAggregate {
             .enumerate()
             .filter_map(|(partition, file)| {
                 file.map(|file| PendingPartition {
-                    file,
+                    file: Some(file),
                     rows: None,
                     level: 1,
                     groups: None,

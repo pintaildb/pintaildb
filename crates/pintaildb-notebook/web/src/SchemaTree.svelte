@@ -278,7 +278,7 @@
   .crow:hover .query, .profb.on { opacity: 1; }
   .profb { display: grid; place-items: center; padding: 4px 5px; }
   .profb.on { color: var(--cell-on-bar); }
-  .key { flex: none; font: 600 9.5px var(--mono); color: var(--kw); border: 1px solid currentColor; border-radius: 3px; padding: 0 3px; line-height: 13px; }
+  .key { flex: none; font: 600 9.5px var(--mono); color: var(--acc); border: 1px solid currentColor; border-radius: 3px; padding: 0 3px; line-height: 13px; }
   .about { margin: -2px 0 2px 6px; color: var(--mute); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   h2 { font: 600 13px Inter, system-ui, sans-serif; color: var(--mute); margin: 0; }
   .small { font: 500 13px Inter, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
@@ -290,7 +290,7 @@
   .row { display: flex; align-items: center; }
   button { border: 0; background: none; color: var(--ink); font: inherit; cursor: pointer; border-radius: 6px; }
   button:hover:not(:disabled) { background: var(--active); }
-  button:focus-visible { outline: 2px solid var(--kw); }
+  button:focus-visible { outline: 2px solid var(--acc); }
   .chev { width: 22px; height: 28px; color: var(--mute); flex: none; padding: 0; }
   .chev:disabled { cursor: default; }
   .name { flex: 1; min-width: 0; text-align: left; padding: 5px 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

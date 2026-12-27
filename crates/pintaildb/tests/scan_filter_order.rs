@@ -31,7 +31,7 @@ fn any_order_gives_the_same_rows() {
     ] {
         connection.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
-    let filters: [&[&str]; 8] = [
+    let filters: [&[&str]; 11] = [
         &["n::VARCHAR LIKE '%7%'", "a < 40"],
         &["n::VARCHAR LIKE '%7%'", "a < 40", "s LIKE '%4%'", "c > 10"],
         &["s LIKE 'name 4%'", "a BETWEEN 10 AND 500"],
@@ -40,6 +40,9 @@ fn any_order_gives_the_same_rows() {
         &["c::VARCHAR = '31.0'", "s IS NULL"],
         &["s > 'name 3'", "(a < 100 OR a > 900)", "n % 7 = 3"],
         &["a::VARCHAR LIKE '1%'", "a > 100", "a < 150"],
+        &["n::VARCHAR LIKE '9%'", "s = 'name 7'"],
+        &["n::VARCHAR LIKE '9%'", "a < n", "s LIKE '%1%'"],
+        &["s || n::VARCHAR LIKE '%77'", "a > n", "c::VARCHAR <> '31.0'"],
     ];
     let output = "count(*), sum(i), min(s), max(n)";
     for parts in filters {

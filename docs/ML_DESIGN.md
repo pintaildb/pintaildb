@@ -2,7 +2,7 @@
 
 Status, 2026-12-25: agreed. Each step of §8 is a pull request of its own. This covers the first functions: metrics, data preparation, linear
 and ridge regression with prediction, naive Bayes, principal components, logistic
-regression, and k-means. §10 says what comes after.
+regression, k-means, decision trees, random forests, and gradient boosting. §10 says what comes after.
 
 ## 1. Goal
 
@@ -191,16 +191,26 @@ component. These are scikit-learn's `components_`, `explained_variance_` and `ex
 | Function | Kind | Result |
 |---|---|---|
 | `logistic_regression(label, x)`, `logistic_regression(label, x, alpha)` | aggregate | model |
-| `logistic_predict(model, x)` | scalar | `BOOLEAN`: whether `TRUE` is at least as likely as `FALSE` |
-| `logistic_proba(model, x)` | scalar | `DOUBLE`: how likely `TRUE` is |
+| `logistic_predict(model, x)` | scalar | `BOOLEAN`: whether `TRUE` is at least as likely as `FALSE`; of texts, the most likely one |
+| `logistic_proba(model, x)` | scalar | `DOUBLE`: how likely `TRUE` is; of texts, a `MAP` from each to its probability |
 
-The model:
+The model, and the one of labels that are texts:
 
 ```sql
 STRUCT(intercept DOUBLE, weights DOUBLE[], n BIGINT, iterations INTEGER, converged BOOLEAN)
+STRUCT(classes VARCHAR[], intercept DOUBLE[], weights DOUBLE[][], n BIGINT, iterations INTEGER, converged BOOLEAN)
 ```
 
-- **Two classes**, `BOOLEAN` or a number where 0 is `FALSE`, as for the metrics. For more, fit one model per class.
+- **Two classes** are a `BOOLEAN`, or the numbers 0 and 1. Another number is an error that names the cast to `VARCHAR`: it most often stands
+  for a class, and all numbers but 0 would be `TRUE`.
+- **Several classes** are texts. Each has a score, and the probabilities are their softmax. Adding the same to the scores of all classes
+  changes nothing, so the numbers in the model add up to 0 over the classes, where the penalty is least. In each step the class whose
+  probabilities are the least settled stands still, and the others move. Were it one that is told apart almost without an error, the others
+  would look as if they depended on each other.
+- **Two texts** are fitted as a `BOOLEAN`, so the probabilities are the same. As in scikit-learn, the penalty is then on the difference of the
+  two classes, and with more classes on the weights of each.
+- **At most 2000 weights** are solved for: `(classes - 1) * (inputs + 1)`. A row costs about half the square of that in products. More would
+  need a method that does without the curvature, such as L-BFGS, with more passes.
 - **What it makes smallest** is `sum(log loss) + alpha / 2 * sum(weights²)`, without the intercept. This is scikit-learn's, with the same default,
   `alpha = 1`. The penalty is on the weights of the inputs as they come, so their unit matters, as in `ridge_regression`.
 - **Newton's method**, about 6 passes over the rows. A step that goes past the lowest point is halved. It ends when a step changes no weight by
@@ -237,6 +247,79 @@ STRUCT(centers DOUBLE[][], n BIGINT[], inertia DOUBLE, iterations INTEGER, conve
   centers.
 - **One start.** Another seed gives another one; the model with the smallest `inertia` is the best.
 - `k` is from 1 to 10,000. Inputs are not scaled, as for `pca`.
+
+### 3.8 Trees and forests
+
+| Function | Kind | Result |
+|---|---|---|
+| `decision_tree(label, x [, max_depth, min_rows])` | aggregate | model of classes |
+| `decision_tree_regression(y, x [, max_depth, min_rows])` | aggregate | model of a number |
+| `random_forest(label, x [, trees, max_depth, min_rows, seed])` | aggregate | model of classes |
+| `random_forest_regression(y, x [, trees, max_depth, min_rows, seed])` | aggregate | model of a number |
+| `decision_tree_predict(model, x)`, `random_forest_predict(model, x)` | scalar | the class or the number |
+| `decision_tree_proba(model, x)`, `random_forest_proba(model, x)` | scalar | `MAP` from class to probability |
+
+If not given, `trees` is 100, `max_depth` 12, `min_rows` 1 and `seed` 0. The model, where `classes` is only in one of classes:
+
+```sql
+STRUCT(classes T[], trees STRUCT("input" INTEGER[], threshold DOUBLE[], above INTEGER[], "value" DOUBLE[])[],
+       importance DOUBLE[], n BIGINT)
+```
+
+A tree is a list of nodes. `input` is the place in `x` of what a node looks at, from 1 on, and 0 for a leaf. Rows up to `threshold` go on to
+the next node in the list, the others to the node `above`. `value` has the share of each class, or the mean, for every node, not only for the
+leaves. A decision tree is a forest of one tree, so each `_predict` takes the models of both.
+
+- **Splits** are those of CART: the ones that make the squared error, or for classes the Gini impurity, smallest. Where two are equally good,
+  the first input and the lowest threshold win. The threshold is halfway between the two values next to it.
+- **Bins:** each input is put into 256 bins at most, by a sample of 65,536 rows (fewer with more than 15 inputs, but at least 4096). An input with up to 256
+  different values has a bin for each, and then the trees are those of scikit-learn, except where splits are equally good. Otherwise only the
+  edges of the bins can be thresholds.
+- **The same trees on every run:** the choice of a split only uses whole numbers. For classes these are counts. A number to predict is
+  rounded to a multiple of its range by 2^-52 at most (fewer bits with more than 32 rows, so that sums stay below 2^62), and only for the
+  choice of the split; the mean in a node comes from an `ExactSum`.
+- **Two ways to grow, with the same result.** A node with many rows is split by a pass over all rows, by all threads, as many nodes in a pass
+  as there is room for. The rows of smaller nodes are brought to memory, many nodes at once, and each is finished by one thread. In a forest
+  whole trees are small enough for that.
+- **Forests:** how often a tree has a row comes from the Poisson distribution, as for very many rows drawn with replacement. The random number
+  is a hash of the row's values, the seed and the tree, so it doesn't depend on the order of the rows. Rows that are the same in all inputs and
+  in the label are therefore drawn together. For classes, each split tries as many inputs as the square root of their number, and more only if
+  none of them splits the node; for numbers it tries all. Both are the defaults of scikit-learn.
+- **Memory:** a bin is a byte, so a row takes about an eighth of what it does as DOUBLEs. The kept rows can be in files (§4.6). The model must
+  fit in memory.
+- **A model per group** grows with one group after another on each thread.
+
+### 3.9 Gradient boosting
+
+| Function | Kind | Result |
+|---|---|---|
+| `gradient_boosting(label, x [, rounds, learning_rate, max_depth, min_rows])` | aggregate | model of classes |
+| `gradient_boosting_regression(y, x [, rounds, learning_rate, max_depth, min_rows])` | aggregate | model of a number |
+| `gradient_boosting_predict(model, x)` | scalar | the class or the number |
+| `gradient_boosting_proba(model, x)` | scalar | `MAP` from class to probability |
+
+If not given, `rounds` is 100, `learning_rate` 0.1, `max_depth` 3 and `min_rows` 1, as in scikit-learn. The model is that of §3.8 with one more field,
+`start DOUBLE[]`, before `trees`.
+
+- **How it learns:** a model starts with the mean, or with how frequent each class is (`start`). Each round grows a tree on what is left: a row's
+  number less the prediction so far, or for a class 1 or 0 less its probability. The predictions then move by `learning_rate` times the tree's.
+  `value` has this product already, so a score is `start` plus the values of the leaves.
+- **Classes:** two classes have one score, the logarithm of the odds of the second. More have one each, a tree for each in every round, and
+  the probabilities are their softmax. A leaf's value is one step of Newton's method, for `k` classes times `(k - 1) / k` as in
+  scikit-learn's `GradientBoostingClassifier`. Its `HistGradientBoostingClassifier` leaves that out, so the same `learning_rate` learns faster
+  there.
+- **The same results as scikit-learn**, except for ties and inputs with more than 256 different values (§3.8). A fit ends early
+  when no tree of a round has a split, as no later one would.
+- **The same model on every run:** the splits use whole numbers as in §3.8, the leaves come from an `ExactSum`, and what is left of a row
+  depends only on the row and the trees. `exp` is computed by the crate itself, so it is the same on every CPU.
+- **Rows in memory:** if the rows and the counts of their bins take no more than a quarter of `memory_limit`, and trees are at most 10 deep,
+  the rows are in memory while the trees grow, sorted by node. A node then reads only its own rows, and of the two sides of a split only the
+  smaller one is counted: the other is the node less that, which is exact, as these are whole numbers. This memory counts against
+  `memory_limit`.
+- **Rows in files:** otherwise the rows are kept rows (§4.6), which each level of a tree reads all of, and which are written again after each
+  round with what is left of them. For a moment there are two copies. Both ways give the same model to the last bit, which a test compares.
+- **Left out:** growing each tree on a part of the rows or the inputs, and stopping when rows held back get no better. More rounds or a
+  smaller `learning_rate` can be compared with `ml_split` and a metric.
 
 ## 4. How the fit works
 
@@ -311,7 +394,7 @@ states against `memory_limit` belongs in the first version.
 
 ### 4.6 Reading the rows many times
 
-Logistic regression and k-means read their rows again for each step. Their states keep the rows (`KeptRows` in
+Logistic regression, k-means and trees read their rows again for each step. Their states keep the rows (`KeptRows` in
 `pintaildb-core/src/execution/kept_rows.rs`):
 
 - **A fit uses its rows up.** A window whose frame grows from row to row finishes the same state after each row, so there it is an error
@@ -370,6 +453,12 @@ src/pca.rs         pca, pca_transform
 src/bayes.rs       naive_bayes, naive_bayes_predict, naive_bayes_proba
 src/logistic.rs    logistic_regression, logistic_predict, logistic_proba
 src/kmeans.rs      kmeans, kmeans_predict
+src/forest.rs      decision_tree, random_forest and the functions that use their models
+src/boosting.rs    the rounds of gradient_boosting
+src/tree.rs        growing trees
+src/bins.rs        the bins of an input
+src/label.rs       labels of classes
+src/sample.rs      rows and numbers at random, the same on every run
 src/metrics.rs     r2_score, roc_auc
 ```
 
@@ -402,8 +491,12 @@ Each is a pull request that is useful alone.
 | 5 | `feat(sql): principal components` | §3.5, checked against scikit-learn; the time for 1000 inputs measured |
 | 6 | `feat(sql): logistic regression` | §3.6 and §4.6, checked against scikit-learn; rows that don't fit in memory |
 | 7 | `feat(sql): k-means` | §3.7, checked against scikit-learn |
+| 8 | `feat(sql): decision trees and random forests` | §3.8, checked against scikit-learn |
+| 9 | `feat(sql): gradient boosting` | §3.9, checked against scikit-learn |
+| 10 | `feat(sql): logistic regression with several classes` | §3.6, checked against scikit-learn |
 
-2 needs 1, for its threads and memory. 3 needs the crate of 2, and 4 the sums of `fit_scaler` in 3. 5 needs the sums of 2. 7 needs the kept rows of 6.
+2 needs 1, for its threads and memory. 3 needs the crate of 2, and 4 the sums of `fit_scaler` in 3. 5 needs the sums of 2. 7 and 8 need the kept rows of 6, and 8 the
+samples of 7. 9 needs the trees of 8.
 
 ## 9. Decisions needed
 
@@ -422,7 +515,6 @@ Each is a pull request that is useful alone.
 ## 10. After this
 
 1. **From the same sums:** linear discriminant analysis, with the eigenvectors of `pca`.
-2. **More than two classes** in one logistic regression.
-3. **Trees:** decision tree, random forest, gradient boosting, on the kept rows of §4.6.
-4. **Models from elsewhere:** ONNX, XGBoost and LightGBM files, with a general `predict`. The name is kept free for it.
-5. **A vector index** (HNSW) for nearest neighbours.
+2. **Logistic regression with more than 2000 weights**, such as 10 classes of 784 inputs: L-BFGS (§3.6).
+3. **Models from elsewhere:** ONNX, XGBoost and LightGBM files, with a general `predict`. The name is kept free for it.
+4. **A vector index** (HNSW) for nearest neighbours.

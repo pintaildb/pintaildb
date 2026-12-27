@@ -374,6 +374,97 @@ fn strings_equal_to_a_constant_as_their_bytes_are() {
     assert_eq!(hits, vec![count - 1 - 2]);
 }
 
+/// `order_str` gives what comparing the bytes does, around the four bytes it looks at first, with zero bytes and NULL.
+#[test]
+fn strings_ordered_to_a_constant_as_their_bytes_are() {
+    let texts: [&[u8]; 16] = [
+        b"",
+        b"\0",
+        b"\0\0\0\0",
+        b"\0\0\0\0\0",
+        b"5",
+        b"5\0",
+        b"5\0\0\0",
+        b"49999",
+        b"50",
+        b"abc",
+        b"abcd",
+        b"abcde",
+        b"abcd\xff",
+        b"abcd, longer than inlined",
+        b"abcd, longer than inlined!",
+        b"\xff\xfe",
+    ];
+    let count = texts.len() + 1;
+    let mut input = Vector::new(LogicalType::BLOB, count);
+    for (row, text) in texts.iter().enumerate() {
+        input.set_str(row, text);
+    }
+    input.set_null(texts.len(), true);
+    let orders = [Ordering::Less, Ordering::Equal, Ordering::Greater];
+    for constant in texts {
+        for kept in 0..8usize {
+            let keep = |order: Ordering| {
+                orders
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &o)| o == order && kept >> i & 1 == 1)
+            };
+            let mut got = Vector::new(LogicalType::BOOLEAN, count);
+            order_str(&input, constant, &mut got, count, keep);
+            for (row, text) in texts.iter().enumerate() {
+                assert!(got.is_valid(row));
+                assert_eq!(
+                    got.data::<bool>()[row],
+                    keep(text.cmp(&constant)),
+                    "{text:?} {constant:?} {kept}"
+                );
+            }
+            assert!(!got.is_valid(texts.len()));
+        }
+    }
+}
+
+/// Strings of a length known before: inlined, made in the array, made in the buffer, each after a longer one, and NULL.
+#[test]
+fn strings_of_a_known_length() {
+    let lengths = [40, 33, 32, 13, 12, 5, 0, 100, 1];
+    let count = lengths.len() + 1;
+    let mut input = Vector::new(LogicalType::VARCHAR, count);
+    for (row, &length) in lengths.iter().enumerate() {
+        input.set_str(row, &vec![b'a' + row as u8; length]);
+    }
+    input.set_null(lengths.len(), true);
+    let mut got = Vector::new(LogicalType::VARCHAR, count);
+    unary_str_to_sized_str(
+        &input,
+        &mut got,
+        count,
+        |length| length,
+        |bytes, _| bytes,
+        |text, out| out.copy_from_slice(text),
+    );
+    // half of each: some long ones give a short one
+    let mut half = Vector::new(LogicalType::VARCHAR, count);
+    unary_str_to_sized_str(
+        &input,
+        &mut half,
+        count,
+        |length| length / 2,
+        |bytes, length| bytes & ((1 << (8 * (length / 2))) - 1),
+        |text, out| out.copy_from_slice(&text[..out.len()]),
+    );
+    for (row, length) in lengths.iter().enumerate() {
+        assert_eq!(
+            half.get_value(row),
+            Value::varchar("abcdefghi"[row..=row].repeat(length / 2))
+        );
+    }
+    for row in 0..count {
+        assert_eq!(got.get_value(row), input.get_value(row));
+    }
+}
+
 /// Each copy of `fill_binary` the processor runs, not only the one `binary_simple` picks: 64-bit products (DECIMAL),
 /// 128-bit ones and `i32` sums, with rows on either side or both, into a new vector and into one that has values.
 #[cfg(all(target_arch = "x86_64", not(miri)))]

@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### New features
+
+- **Logistic regression with several classes:** with texts as labels, `logistic_regression(kind, [a, b])` learns how likely each of them
+  is; `logistic_predict(model, [a, b])` gives the most likely one and `logistic_proba` a map with the probability of each. Whole numbers
+  need a cast: `logistic_regression(grade::VARCHAR, [a, b])` ([#212](https://github.com/pintaildb/pintaildb/pull/212)).
+
+### Performance
+
+- Casts from one struct type to another, such as `STRUCT(a INTEGER)` to `STRUCT(a BIGINT)`, also inside lists and arrays, work
+  on whole columns and are mostly 30 to 60 times as fast on one thread ([#223](https://github.com/pintaildb/pintaildb/pull/223)).
+- Casts from a list to an array, such as `[a, b]::BIGINT[2]`, and between arrays of different element types work on whole
+  columns and are mostly 10 to 40 times as fast on one thread ([#222](https://github.com/pintaildb/pintaildb/pull/222)).
+- Slices such as `x[1:3]`, `list_slice` and `array_slice` no longer copy every element of the list: over lists of ten numbers
+  they are about 10 times as fast, over longer lists more. Slices of texts are 8 to 10 times as fast
+  ([#217](https://github.com/pintaildb/pintaildb/pull/217)).
+- Casts from one list type to another, such as `BIGINT[]` to `DOUBLE[]` or `VARCHAR[]` to `INTEGER[]`, are 13 to 140 times as
+  fast on one thread ([#220](https://github.com/pintaildb/pintaildb/pull/220)).
+- `list` and `array_agg` of structs, lists, maps and unions are mostly 3 to 10 times faster, with and without GROUP BY, and of
+  arrays about 1.8 times ([#219](https://github.com/pintaildb/pintaildb/pull/219)).
+- Large joins that write to disk stay closer to `memory_limit`: threads wait for memory before they read a part of the join
+  back, and give it back to the system afterwards ([#221](https://github.com/pintaildb/pintaildb/pull/221)).
+
+## 0.3.0
+
 ### Breaking changes
 
 - `count_if` over rows that are all NULL gives NULL, as in DuckDB, not 0. Without any rows it gives NULL, as before; for a
@@ -54,6 +78,11 @@
 - `trim`, `ltrim` and `rtrim` without a second argument take only spaces off, as in DuckDB, and leave tabs and line breaks;
   for those write `trim(s, chr(9) || chr(10) || chr(13) || ' ')`. `reverse` of an ASCII text also swaps a carriage return
   and the line feed after it ([#154](https://github.com/pintaildb/pintaildb/pull/154)).
+- `nextval` and `setval` of a sequence stored in a database that is open read-only are an error, as in DuckDB; `nextval` gave
+  a number that was not saved, so the next session got it again. This holds in queries, views, macros and prepared
+  statements, and for databases attached with `READ_ONLY`. To advance the sequence, open the database without read-only;
+  `currval` and temporary sequences work as before
+  ([#196](https://github.com/pintaildb/pintaildb/pull/196)).
 
 ### New features
 
@@ -64,6 +93,9 @@
 - **Workers:** `pintaildb-server worker` takes `--memory-limit`, `--temp-directory` and `--max-temp-directory-size`. Until now,
   each worker on a shared machine took up to 80 % of its memory, whatever the others used
   ([#54](https://github.com/pintaildb/pintaildb/pull/54)).
+- **Workers:** the server plans with the memory limits that are set, its own and the smallest of its workers', and counts the
+  time of spilling to disk. Until now it took every machine to have 16 GB for a query. `EXPLAIN` shows the limits and what it
+  expects to spill ([#128](https://github.com/pintaildb/pintaildb/pull/128)).
 - **Damaged files:** a database file that a crash during a checkpoint of version 0.2.0 or earlier left with a wrong checksum can be
   read again: `ATTACH 'shop.db' AS old (READ_ONLY, IGNORE_METADATA_CHECKSUMS)`, and then copied to a new file. The error of such
   a file names the option, and the manual has a page on it
@@ -81,19 +113,35 @@
   `naive_bayes_predict(model, [a, b])` gives the most likely class, and `naive_bayes_proba` the probability of each
   ([#164](https://github.com/pintaildb/pintaildb/pull/164)).
 - **Logistic regression in SQL:** `logistic_regression(label, [a, b])` learns how likely a label is `TRUE`; `logistic_proba(model, [a, b])`
-  gives the probability and `logistic_predict` the answer. The rows of a model can be more than fit in memory
-  ([#177](https://github.com/pintaildb/pintaildb/pull/177)).
+  gives the probability and `logistic_predict` the answer. A label is a `BOOLEAN`, or a number that is 0 or 1. The rows of a model can
+  be more than fit in memory ([#177](https://github.com/pintaildb/pintaildb/pull/177),
+  [#209](https://github.com/pintaildb/pintaildb/pull/209)).
 - **Clusters in SQL:** `kmeans([a, b], 3)` finds three groups of rows that are close to each other, and `kmeans_predict(model, [a, b])` gives
   the group of a row ([#188](https://github.com/pintaildb/pintaildb/pull/188)).
+- **Decision trees and random forests in SQL:** `decision_tree(label, [a, b])` and `random_forest(label, [a, b])` learn to tell classes
+  apart, and with `_regression` in the name to predict a number. `random_forest_predict(model, [a, b])` gives the answer, and
+  `random_forest_proba` the probability of each class
+  ([#195](https://github.com/pintaildb/pintaildb/pull/195)).
+- **Gradient boosting in SQL:** `gradient_boosting(label, [a, b])` and `gradient_boosting_regression(y, [a, b])` grow trees that each
+  correct those before, often the best model for rows of a table. `gradient_boosting_predict(model, [a, b])` gives the answer, and
+  `gradient_boosting_proba` the probability of each class
+  ([#206](https://github.com/pintaildb/pintaildb/pull/206)).
 - **Principal components in SQL:** `pca([a, b, c], 2)` finds the two directions in which the rows vary most, and
   `pca_transform(model, [a, b, c])` gives a row's place along them, to turn many inputs into a few
   ([#170](https://github.com/pintaildb/pintaildb/pull/170)).
 - **Aggregates written in Rust** (`pintaildb::udf`) can run on all threads and count towards `memory_limit`: implement
   `order_independent` and `state_bytes` of `AggregateUdf`. Without them they work as before
   ([#109](https://github.com/pintaildb/pintaildb/pull/109)).
+- The notebook has a new look: the inputs and tables on the right or, if you choose, in the sidebar, cells without boxes,
+  a choice of four colours, a status bar that shows the database and whether a transaction is open, and on phones a bar
+  with Run all. The page has a version of its own, shown in the status bar
+  ([#184](https://github.com/pintaildb/pintaildb/pull/184)).
 
 ### Fixes
 
+- `CREATE VIEW`, `ALTER TABLE … SET DEFAULT` and `PREPARE` can name a sequence of another attached database: only running them
+  writes it. The error of a write to a database attached read-only names it as it is attached, not after its file
+  ([#196](https://github.com/pintaildb/pintaildb/pull/196)).
 - With a database open read-only, temporary tables, views, macros, types, sequences and indexes can be changed and dropped, as in
   DuckDB. Before, every `DROP`, `INSERT`, `UPDATE`, `DELETE`, `ALTER` and `COMMENT` was refused there, also for temporary ones.
   `DROP INDEX`, and `COMMENT ON` a macro, type, sequence or index, now also find a temporary one without `temp.` before its name
@@ -239,14 +287,29 @@
 - A filter on a SYSTEM sample of a table in a file, as in `FROM t TABLESAMPLE 10% (system) WHERE x > 5`, takes only from the
   rows of the sample. It gave the matching rows of the whole table
   ([#179](https://github.com/pintaildb/pintaildb/pull/179)).
+- The notebook run history refuses a path that leads outside its folder. Snapshot CSV files put a `'` in front of a text that starts with `=`, `@`, `+` or `-`, so a spreadsheet does not run it as a formula ([#194](https://github.com/pintaildb/pintaildb/pull/194)).
+- Rows added after a transaction altered a table and deleted its last rows are no longer lost when the program is killed before the
+  next checkpoint, nor do the deleted rows come back. It took rows added since the last checkpoint, before the transaction or in
+  it. Databases that were closed normally kept all rows in our checks
+  ([#193](https://github.com/pintaildb/pintaildb/pull/193)).
+- A `GROUP BY` over tens of millions of rows with millions of groups could run forever where one group has many of the later
+  rows ([#201](https://github.com/pintaildb/pintaildb/pull/201)).
+- `COPY ... TO` Parquet files with `PARTITION_BY` writes the same files on every run. With more partitions than
+  `partitioned_write_max_open_files`, the number of files of a partition and the rows in each could differ from run to run
+  ([#203](https://github.com/pintaildb/pintaildb/pull/203)).
 
 ### Performance
 
+- `SELECT DISTINCT` and `GROUP BY` over millions of texts that are mostly different take about a quarter less time on 8 threads
+  ([#211](https://github.com/pintaildb/pintaildb/pull/211)).
 - `approx_quantile` without GROUP BY uses all threads, and so do sums and other aggregates in the same SELECT. The result stays
   that of one thread ([#155](https://github.com/pintaildb/pintaildb/pull/155)).
 - `approx_quantile` with GROUP BY uses all threads, and gives the same result on any number of them. It no longer depends on
   `memory_limit` either: groups that don't fit gave slightly different results. Without GROUP BY, reading from Parquet files,
   8 threads are no longer slower than 2 ([#183](https://github.com/pintaildb/pintaildb/pull/183)).
+- `list`, `array_agg` and `string_agg` with GROUP BY use all threads, also with ORDER BY inside: mostly 2 to 4 times
+  faster on 8 threads, more where they do not fit in `memory_limit`. The values stay in the order of the input. Groups may
+  come out in another order than before unless the query has an ORDER BY ([#208](https://github.com/pintaildb/pintaildb/pull/208)).
 - The first query after a table in a file is filled no longer reads the LIST, ARRAY, MAP and STRUCT columns it doesn't use: beside
   a list of three numbers `sum` of a BIGINT column of 20 million rows takes 0.23 s instead of 1.2 s, as without the list
   ([#162](https://github.com/pintaildb/pintaildb/pull/162)).
@@ -312,6 +375,9 @@
   `memory_limit` of 1 GB takes a quarter of the time ([#69](https://github.com/pintaildb/pintaildb/pull/69)).
 - The scan of a table runs its cheap filters first: `WHERE x < 40 AND y::VARCHAR LIKE '%7%'` tests the text only for the rows that
   `x < 40` leaves, whatever order the two are written in ([#71](https://github.com/pintaildb/pintaildb/pull/71)).
+- Filters that turn a number or a date into a text, such as `y::VARCHAR LIKE '9%'`, run after a filter on a text column on tables in a
+  database file: `y::VARCHAR LIKE '9%' AND s = 'n7'` takes about a sixth of the time
+  ([#204](https://github.com/pintaildb/pintaildb/pull/204)).
 - Sums of FLOATs and DOUBLEs take longer than before, as they now give the same result on each run: up to about a third on
   one thread, and more with a million groups or more on several threads ([#70](https://github.com/pintaildb/pintaildb/pull/70)).
 - `approx_count_distinct` over texts takes a thirteenth to a third of the time on one thread. With a million groups it takes
@@ -330,6 +396,9 @@
   block at a time ([#84](https://github.com/pintaildb/pintaildb/pull/84)).
 - `sum` and `avg` of DOUBLE columns with NULLs are faster without GROUP BY
   ([#86](https://github.com/pintaildb/pintaildb/pull/86)).
+- Queries that read DOUBLE and FLOAT columns with many digits from a database file are faster, and so is each `sum` and `avg` of a
+  DOUBLE without GROUP BY: together, such a sum takes about half the time
+  ([#197](https://github.com/pintaildb/pintaildb/pull/197)).
 - `combine_aggr` of many `EXPORT_STATE` values of `list`, `median`, the quantiles, `mad`, `string_agg`, `approx_count_distinct` and
   aggregates with ORDER BY is much faster: 180,000 states of `list` take 0.04 s instead of 88, and those of
   `approx_count_distinct` 0.07 s instead of 8. A `string_agg` state that `combine_aggr(s, n)` would repeat to more than 4 GB
@@ -360,6 +429,9 @@
   ([#137](https://github.com/pintaildb/pintaildb/pull/137)).
 - Functions of a stored text column whose values are mostly different take about two thirds of the time, as they no longer run
   over part of the values twice. `encode` is faster too ([#168](https://github.com/pintaildb/pintaildb/pull/168)).
+- `to_base64` takes half to three quarters of the time. Filters that compare a stored text with a constant by `<`, `<=`, `>` or
+  `>=` are up to a third faster on one thread, and gain less on 8 threads
+  ([#200](https://github.com/pintaildb/pintaildb/pull/200)).
 - `list_sum`, `list_max` and the other aggregates of lists, `list_contains` and `list_position` are much faster: over lists and
   arrays of ten numbers, queries that spend most of their time on them take about a tenth of the time on one thread, and
   less than a third on 8 ([#120](https://github.com/pintaildb/pintaildb/pull/120)).
@@ -382,17 +454,26 @@
   fast ([#182](https://github.com/pintaildb/pintaildb/pull/182)).
 - Reading lists, arrays and structs of a database file with a filter that keeps about one row in ten or fewer is up to 3 times
   as fast on 8 threads, and takes less memory ([#185](https://github.com/pintaildb/pintaildb/pull/185)).
+- A filter that computes with a field of a STRUCT column in a database file, such as `s.a % 10 = 0`, reads only that field: with 20
+  fields it is about 8 times as fast ([#192](https://github.com/pintaildb/pintaildb/pull/192)).
 - `x <> ANY (SELECT …)` and other comparisons with a subquery that the query can't turn into a join are 14 to 38 times as
   fast on one thread, and 60 times or more on eight. For every row, each thread asked for the subquery's result, one thread
   after another, so that more threads could make them slower
   ([#172](https://github.com/pintaildb/pintaildb/pull/172)).
-- Large joins that write to disk under a `memory_limit` take less memory on Linux: what building the join's tables freed goes back
-  to the system before the join goes on. A join of 60 million rows by numbers at 3 GB peaks at 3.2 GB instead of 4.4, one that
-  carries texts at 4.3 instead of 4.7 GB. Joins with texts can still go well past the limit
-  ([#180](https://github.com/pintaildb/pintaildb/pull/180)).
+- Large joins that write to disk under a `memory_limit` take less memory: they let go of the rows they no longer need before they
+  read the rest back, and on Linux what they freed goes back to the system. A join of 60 million rows by numbers at 3 GB peaks at
+  2.4 GB instead of 4.4, one that carries texts at 3.5 instead of 4.7 GB. Joins with texts can still go past the limit
+  ([#180](https://github.com/pintaildb/pintaildb/pull/180), [#210](https://github.com/pintaildb/pintaildb/pull/210)).
 - GROUP BY on workers with about as many groups as rows no longer groups the rows twice: each worker finds out from its first
   rows whether grouping them before it sends them is worth it. 60 million rows of as many groups on two workers take 3.9
   instead of 5.0 s and 30% less memory ([#171](https://github.com/pintaildb/pintaildb/pull/171)).
+- GROUP BY of text columns of Parquet files is added up inside the scan on workers too, as on one machine, where the texts
+  are dictionary-encoded and the aggregates are counts, sums and averages of integers and decimals: 1.2
+  billion rows in four groups take 0.57 instead of 0.79 s on two workers with 8 threads each
+  ([#207](https://github.com/pintaildb/pintaildb/pull/207)).
+- `GROUP BY` and `DISTINCT` of Parquet columns are planned with the counts of distinct values that the files store. Until now a
+  text column was taken to have as many values as rows, so four groups of 60 million rows looked like 60 million
+  ([#191](https://github.com/pintaildb/pintaildb/pull/191)).
 
 ## 0.2.5
 

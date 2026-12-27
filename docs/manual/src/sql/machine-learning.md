@@ -168,7 +168,7 @@ accuracy|roc_auc
 
 | Function | What it gives |
 |---|---|
-| `logistic_regression(label, x)` | a model of how likely the label is `TRUE`; the label is a `BOOLEAN`, or a number of any type where 0 is `FALSE` |
+| `logistic_regression(label, x)` | a model of how likely the label is `TRUE`; the label is a `BOOLEAN`, or a number that is 0 or 1. With a text as the label, a model of [several classes](#several-classes) |
 | `logistic_regression(label, x, alpha)` | the same with another penalty: `alpha / 2` times the sum of the squared weights. It is 1 if not given, and 0 is none |
 | `logistic_predict(model, x)` | `TRUE` or `FALSE`, the more likely one |
 | `logistic_proba(model, x)` | the probability of `TRUE` |
@@ -179,6 +179,8 @@ accuracy|roc_auc
 | `n` | how many rows it was fitted on |
 | `iterations`, `converged` | how many times the rows were read, and whether the weights settled |
 
+- A label that is a number other than 0 and 1 is an error, as it most often stands for a class: `label::VARCHAR` gives a model of several
+  classes, and `label > 0` one of yes or no.
 - If a line separates the labels without an error and `alpha` is 0, no weights are the best: `converged` is `FALSE`. Give a penalty then.
 - The model is `NULL` where all labels are the same.
 - A fit leaves out rows with a `NULL` in the label or in an input, and a prediction gives `NULL` where an input is `NULL`. NaN and
@@ -190,6 +192,161 @@ accuracy|roc_auc
   The newest rows of each group stay in memory, up to 2048 of them or 1 MB for each thread. So thousands of groups can end with an
   out-of-memory error: raise `memory_limit` or lower `threads` then, or fit fewer groups at a time. On 8 threads, groups too small to
   go to files can need three times the size of their rows, at 8 bytes for the label and for each input.
+
+### Several classes
+
+With texts as labels, `logistic_regression` learns how likely each of them is, for two classes or more:
+
+```sql
+CREATE TABLE trips AS
+SELECT i AS id, i * 37 % 40 AS km, i * 53 % 5 AS bags,
+       CASE WHEN i * 37 % 40 + i * 7919 % 13 < 14 THEN 'walk'
+            WHEN i * 37 % 40 + 6 * (i * 53 % 5) + i * 71 % 17 < 40 THEN 'bus' ELSE 'taxi' END AS taken
+FROM range(4000) t(i);
+
+CREATE TABLE travellers AS
+SELECT logistic_regression(taken, [km, bags]) AS model FROM trips WHERE ml_split(id, 0.8);
+
+SELECT logistic_predict(model, [2, 1]) AS near, logistic_predict(model, [15, 0]) AS middle,
+       round(logistic_proba(model, [22, 2])['taxi'], 2) AS taxi
+FROM travellers;
+```
+
+```text
+near|middle|taxi
+walk|bus|0.71
+```
+
+| Function | What it gives |
+|---|---|
+| `logistic_regression(label, x)`, `logistic_regression(label, x, alpha)` | a model of how likely each text is |
+| `logistic_predict(model, x)` | the most likely class |
+| `logistic_proba(model, x)` | a map from each class to its probability |
+
+| Field | Meaning |
+|---|---|
+| `classes` | the labels, sorted |
+| `intercept`, `weights` | for each class, what an input adds to its score; the class with the highest score is the most likely one. The numbers of an input add up to 0 over the classes |
+| `n`, `iterations`, `converged` | as above |
+
+- Whole numbers as classes need a cast: `logistic_regression(grade::VARCHAR, x)`. The predictions are texts then.
+- Two texts give the same probabilities as a `BOOLEAN`.
+- The number of classes less 1, times the number of inputs plus 1, can be 2000 at most: 20 classes with 100 inputs, for example. The time
+  for a row grows with the square of that number.
+
+## Trees and forests
+
+`decision_tree(label, x)` learns a tree of questions such as "is `minutes` more than 32?". `random_forest(label, x)` learns many
+different trees and takes their average, which is slower and most often better on new rows. Both find effects that a straight line
+can't, and the size of the inputs doesn't matter, so there is no need to scale them:
+
+```sql
+CREATE TABLE loans AS
+SELECT i AS id, 20 + i * 37 % 50 AS age, i * 53 % 90 AS income, i * 71 % 40 AS debt,
+       CASE WHEN i * 53 % 90 + i * 7919 % 31 < 40 AND i * 71 % 40 > 10 THEN 'refused'
+            WHEN i * 71 % 40 > 30 OR i * 37 % 50 < 5 THEN 'checked' ELSE 'given' END AS answer
+FROM range(4000) t(i);
+
+CREATE TABLE judges AS
+SELECT decision_tree(answer, [age, income, debt], 5) AS tree, random_forest(answer, [age, income, debt], 50) AS forest
+FROM loans WHERE ml_split(id, 0.8);
+
+SELECT decision_tree_predict(tree, [40, 20, 30]) AS poor, decision_tree_predict(tree, [40, 80, 5]) AS rich,
+       list_transform(forest.importance, lambda share: round(share, 2)) AS importance
+FROM judges;
+
+SELECT round(accuracy(answer, decision_tree_predict(tree, [age, income, debt])), 2) AS tree,
+       round(accuracy(answer, random_forest_predict(forest, [age, income, debt])), 2) AS forest
+FROM loans, judges WHERE NOT ml_split(id, 0.8);
+```
+
+```text
+poor|rich|importance
+refused|given|[0.21, 0.31, 0.48]
+tree|forest
+0.95|0.96
+```
+
+| Function | What it gives |
+|---|---|
+| `decision_tree(label, x)` | a tree that tells classes apart; the label is a text, a whole number or a `BOOLEAN` |
+| `decision_tree_regression(y, x)` | a tree for a number |
+| `random_forest(label, x)`, `random_forest_regression(y, x)` | the same with many trees |
+| `decision_tree_predict(model, x)`, `random_forest_predict(model, x)` | the most likely class, or the number |
+| `decision_tree_proba(model, x)`, `random_forest_proba(model, x)` | a map from each class to its probability |
+
+Settings follow `x` in this order: `max_depth, min_rows` for a tree, and `trees, max_depth, min_rows, seed` for a forest. Later
+ones can be left out.
+
+| Setting | If not given | Meaning |
+|---|---|---|
+| `trees` | 100 | how many trees, 1000 at most |
+| `max_depth` | 12 | the most questions one after another, 50 at most |
+| `min_rows` | 1 | the fewest rows that an answer comes from; more make a tree smaller and less sure of rare cases |
+| `seed` | 0 | another one gives other trees |
+
+| Field | Meaning |
+|---|---|
+| `classes` | the labels, sorted; not in a model of numbers |
+| `trees` | for each tree four lists with a place for each node: `input` (which input it looks at, 0 for an answer), `threshold` (rows up to it go on to the next node), `above` (the node for the others) and `value` (the share of each class, or the average) |
+| `importance` | how much each input helps to tell the rows apart; adds up to 1 |
+| `n` | how many rows it was fitted on |
+
+- A single tree with a large `max_depth` learns its rows by heart. Judge it on rows it has not seen, as above.
+- An input with more than 256 different values is put into 256 ranges, and a tree only asks for the ends of these.
+- A forest is large: 100 trees on many rows can take many megabytes. Fewer trees or a smaller `max_depth` make it smaller and faster.
+- Labels of another type, such as `DOUBLE`, `DECIMAL`, `DATE` or a sum of whole numbers (`HUGEINT`), need a cast:
+  `decision_tree(label::BIGINT, x)`, or `label::VARCHAR`. The number of a `_regression` can be of any numeric type.
+- A fit leaves out rows with a `NULL` in the label or in an input, and a prediction gives `NULL` where an input is `NULL`. NaN and
+  infinity are errors in both, and so are numbers to predict beyond 1e280. A model has 1000 inputs and 1000 classes at most.
+- As window functions, these fits work like `logistic_regression`: with `PARTITION BY`, but not with a frame that grows.
+- The rows are read several times. Those that don't fit into half of `memory_limit` wait in the temporary directory, which takes longer.
+  With many groups, the newest rows of each stay in memory, as for `logistic_regression`. Choosing the ranges takes up to 25 MB, or up to 100 MB with 1000 inputs. This counts towards `memory_limit`, and without room for it the
+  query ends with an out-of-memory error.
+- A tree can't go beyond what it has seen: for a number it never predicts more than the largest one.
+
+## Gradient boosting
+
+`gradient_boosting(label, x)` also grows many trees, but one after another: each corrects what those before got wrong. With the right
+settings it is often the best of these models for rows of a table. `gradient_boosting_regression(y, x)` predicts a number. On the
+loans from above:
+
+```sql
+CREATE TABLE boosted AS SELECT gradient_boosting(answer, [age, income, debt]) AS model FROM loans WHERE ml_split(id, 0.8);
+
+SELECT round(accuracy(answer, gradient_boosting_predict(model, [age, income, debt])), 2) AS accuracy
+FROM loans, boosted WHERE NOT ml_split(id, 0.8);
+
+SELECT gradient_boosting_predict(model, [40, 80, 5]) AS answer,
+       round(gradient_boosting_proba(model, [40, 80, 5])['given'], 2) AS sure
+FROM boosted;
+```
+
+```text
+accuracy
+0.95
+answer|sure
+given|1.0
+```
+
+The settings follow `x` in the order `rounds, learning_rate, max_depth, min_rows`:
+
+| Setting | If not given | Meaning |
+|---|---|---|
+| `rounds` | 100 | how many times trees are added, 10,000 at most: one tree, or one for each class if there are more than two |
+| `learning_rate` | 0.1 | how much of each correction is taken, up to 1; a smaller one needs more rounds and is often better on new rows |
+| `max_depth` | 3 | the most questions of a tree one after another |
+| `min_rows` | 1 | the fewest rows that an answer of a tree comes from |
+
+Too many rounds learn the rows by heart. Compare a few settings on rows that the model has not seen, as above. With more than two
+classes each correction is a smaller one (two thirds of it for three classes), so try a larger `learning_rate` or more rounds there.
+
+A model has the fields of a forest and one more, `start`: the score of a row before the first tree, one for a number or for two
+classes, otherwise one for each class. `value` is what a tree adds to the score.
+
+- The labels, `NULL`, NaN, windows and the limits are as for trees. Rows and what is counted of them stay in memory if they take up to a
+  quarter of `memory_limit`. Otherwise they are read again for each level of each tree, which takes much longer.
+- For two classes the score is the logarithm of the odds of the second. Use `gradient_boosting_proba` for the probabilities.
 
 ## Groups of rows
 

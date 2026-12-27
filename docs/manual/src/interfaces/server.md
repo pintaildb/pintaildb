@@ -462,7 +462,9 @@ PINTAILDB_CLUSTER_SECRET="$(cat cluster-secret)" pintaildb-server worker \
 - **Limits.** A worker's memory and `--threads` are shared by the queries it runs; the limits of `[limits]` and
   `[tenants]` on memory hold on the server only. `--memory-limit` (as `4GB`, or `50%` of the machine's memory) is what
   a worker's queries may hold before they spill to disk. The default is 80 % of the machine's memory, so workers that
-  share a machine, or run beside the server, each need a limit. They spill to `--temp-directory`, by default `.tmp` in
+  share a machine, or run beside the server, each need a limit. The server plans with these limits and its own: for a
+  query that does not fit in memory it counts the time that spilling takes, here and on the workers. `EXPLAIN` shows the
+  limits. They spill to `--temp-directory`, by default `.tmp` in
   the folder the worker was started in, and at most `--max-temp-directory-size` (as `100GB`; by default there is no
   limit): a query that needs more fails with an "Out of Memory" error, and the worker goes on. So does one at the
   memory limit when spilling is off (`--temp-directory ""`), or in an operator that cannot spill. Workers in containers

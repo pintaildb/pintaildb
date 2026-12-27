@@ -9,6 +9,9 @@
 //!   `logistic_predict` and `logistic_proba` to use it,
 //! - `naive_bayes(label, x)`, an aggregate that gives a model of classes, with `naive_bayes_predict` and
 //!   `naive_bayes_proba` to use it,
+//! - `decision_tree(label, x)` and `random_forest(label, x)`, aggregates that give one or many trees, their forms with
+//!   `_regression` for numbers, and `_predict` and `_proba` to use them,
+//! - `gradient_boosting(label, x)`, an aggregate that gives trees that each correct those before, with the same forms,
 //! - `kmeans(x, k)`, an aggregate that puts the rows into k groups, and `kmeans_predict(model, x)`,
 //! - `pca(x, k)`, an aggregate that gives the directions in which the rows vary most, and `pca_transform(model, x)`,
 //! - `fit_scaler(x)` and `scale(scaler, x)`, which bring inputs to the same size,
@@ -22,9 +25,13 @@
 #![forbid(unsafe_code)]
 
 mod bayes;
+mod bins;
+mod boosting;
 mod columns;
 mod eigen;
+mod forest;
 mod kmeans;
+mod label;
 mod linear;
 mod logistic;
 mod macros;
@@ -32,8 +39,11 @@ mod metrics;
 mod moments;
 mod pca;
 mod rows;
+mod sample;
 mod scaler;
+mod shards;
 mod solve;
+mod tree;
 mod wide;
 
 use pintaildb_common::Result;
@@ -42,6 +52,7 @@ use pintaildb_core::function::udf::UserFunctions;
 /// The functions of the crate, in `functions`.
 pub fn register(functions: &UserFunctions) -> Result<()> {
     linear::register(functions)?;
+    forest::register(functions)?;
     kmeans::register(functions)?;
     logistic::register(functions)?;
     metrics::register(functions)?;
