@@ -16,6 +16,6 @@ deepStrictEqual(rows("SELECT sum(n)::INTEGER AS s FROM 'a.csv'"), [{ s: 3 }]);
 rows("ATTACH 'x.db' AS x; CREATE TABLE x.t AS SELECT range AS a FROM range(1000); DETACH x; ATTACH 'x.db' AS y");
 deepStrictEqual(rows('SELECT sum(a) AS s FROM y.t'), [{ s: 499500n }]);
 throws(() => rows('SELECT nothing'), /Binder Error/);
-throws(() => rows(`SELECT ${'('.repeat(200)}1${')'.repeat(200)}`), /nest deeper/);
+throws(() => rows(`SELECT ${'('.repeat(200)}1${')'.repeat(200)}`), /nests too deep/);
 deepStrictEqual(rows('SELECT count(*) AS n FROM range(1000000)'), [{ n: 1000000n }]);
 console.log('all passed');
