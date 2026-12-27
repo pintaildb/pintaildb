@@ -76,9 +76,9 @@ With texts as labels, `logistic_regression` learns how likely each of them is, f
 CREATE TABLE trips AS
 SELECT i AS id, i * 37 % 40 AS km, i * 53 % 5 AS bags,
        CASE
-         WHEN i * 37 % 40 + i * 7919 % 13 < 14 THEN 'walk'
-         WHEN i * 37 % 40 + 6 * (i * 53 % 5) + i * 71 % 17 < 40 THEN 'bus'
-         ELSE 'taxi' END AS taken
+    WHEN i * 37 % 40 + i * 7919 % 13 < 14 THEN 'walk'
+    WHEN i * 37 % 40 + 6 * (i * 53 % 5) + i * 71 % 17 < 40 THEN 'bus'
+    ELSE 'taxi' END AS taken
 FROM range(4000) t(i);
 
 CREATE TABLE travellers AS

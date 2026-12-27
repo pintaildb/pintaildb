@@ -4,7 +4,7 @@
 
 ### Documentation
 
-- Machine learning in the manual has a page for each algorithm, and pages for preparing inputs and for metrics.
+- Machine learning in the manual has a page for each algorithm, and pages for preparing inputs and for metrics ([#228](https://github.com/pintaildb/pintaildb/pull/228)).
 
 ### New features
 

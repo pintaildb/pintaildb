@@ -14,9 +14,9 @@ CREATE TABLE loans AS
 SELECT i AS id, 20 + i * 37 % 50 AS age, i * 53 % 90 AS income,
        i * 71 % 40 AS debt,
        CASE
-         WHEN i * 53 % 90 + i * 7919 % 31 < 40 AND i * 71 % 40 > 10 THEN 'refused'
-         WHEN i * 71 % 40 > 30 OR i * 37 % 50 < 5 THEN 'checked'
-         ELSE 'given' END AS answer
+    WHEN i * 53 % 90 + i * 7919 % 31 < 40 AND i * 71 % 40 > 10 THEN 'refused'
+    WHEN i * 71 % 40 > 30 OR i * 37 % 50 < 5 THEN 'checked'
+    ELSE 'given' END AS answer
 FROM range(4000) t(i);
 ```
 
