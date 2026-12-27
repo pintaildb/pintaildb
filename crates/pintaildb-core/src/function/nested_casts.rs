@@ -564,7 +564,7 @@ fn casts_fields(source: &LogicalType, target: &LogicalType) -> bool {
 /// NULL. Only the rows that a dictionary has are cast, as others may fail.
 fn cast_fields(source: &Vector, result: &mut Vector, count: usize, mode: CastMode) -> Result<()> {
     let constant = source.vector_type() == VectorType::Constant;
-    let rows = if constant { count.min(1) } else { count };
+    let rows = if constant { 1 } else { count };
     result.prepare_flat(rows.max(1));
     if rows == 0 {
         return Ok(());
