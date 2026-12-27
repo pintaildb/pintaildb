@@ -891,7 +891,7 @@ impl KeptColumn {
     /// The values of `parts`, columns of one type, one part after another into `child`, from its row `at` on, which has
     /// room for them and only valid rows from there. `run` puts the parts on threads. Texts are taken over rather than
     /// copied, so this is for many values.
-    pub fn write_parts(parts: Vec<Self>, child: &mut Vector, at: usize, run: Run) -> Result<()> {
+    pub(crate) fn write_parts(parts: Vec<Self>, child: &mut Vector, at: usize, run: Run) -> Result<()> {
         let mut starts = Vec::with_capacity(parts.len());
         let mut next = at;
         for part in &parts {
