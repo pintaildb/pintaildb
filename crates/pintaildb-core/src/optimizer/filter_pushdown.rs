@@ -128,11 +128,46 @@ fn auxiliary_filter(partition: &BoundExpr, filter: &BoundExpr) -> Option<BoundEx
     if let BoundExprKind::Function { children, .. } = &mut of_constant.kind {
         children[0] = (**constant).clone();
     }
-    Some(BoundExpr::new(
+    // `e` can be NULL where its argument is not, as year(infinity): of the constant, that leaves nothing to compare with,
+    // and the rows where it is NULL make up a partition, which stays whole
+    let evaluate = crate::execution::expression_executor::try_evaluate_scalar;
+    let (value, bound) = (evaluate(constant)?, evaluate(&of_constant)?);
+    if bound.is_null() && !value.is_null() {
+        return None;
+    }
+    // `e` tells the constant from other values, as these comparisons do
+    if matches!(
+        op,
+        ComparisonOp::Equal | ComparisonOp::NotDistinctFrom | ComparisonOp::DistinctFrom
+    ) {
+        return Some(BoundExpr::new(
+            BoundExprKind::Comparison {
+                op,
+                left: Box::new(partition.clone()),
+                right: Box::new(of_constant),
+            },
+            LogicalType::BOOLEAN,
+        ));
+    }
+    let comparison = BoundExpr::new(
         BoundExprKind::Comparison {
             op,
             left: Box::new(partition.clone()),
-            right: Box::new(of_constant),
+            right: Box::new(BoundExpr::constant(bound)),
+        },
+        LogicalType::BOOLEAN,
+    );
+    let is_null = BoundExpr::new(
+        BoundExprKind::Operator {
+            op: BoundOperator::IsNull,
+            children: vec![partition.clone()],
+        },
+        LogicalType::BOOLEAN,
+    );
+    Some(BoundExpr::new(
+        BoundExprKind::Conjunction {
+            and: false,
+            children: vec![comparison, is_null],
         },
         LogicalType::BOOLEAN,
     ))
