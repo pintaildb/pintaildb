@@ -22,34 +22,43 @@ pub(super) fn is_side_effecting(node: &QueryNode) -> bool {
     )
 }
 
-/// The WITH clause of a top-level statement: of a SELECT, of the query of a COPY TO, or of an
-/// INSERT, UPDATE or DELETE that comes after it.
-fn cte_map(statement: &mut Statement) -> Option<&mut CteMap> {
+/// The WITH clause of a top-level statement: of a SELECT, of the query of a COPY TO or a CREATE
+/// TABLE AS, or of an INSERT, UPDATE, DELETE or MERGE that comes after it.
+fn cte_map(statement: &Statement) -> Option<&CteMap> {
+    match statement {
+        Statement::Select(select) => Some(&select.node.cte_map),
+        Statement::Copy(copy) if !copy.is_from => copy.select.as_deref().map(|node| &node.cte_map),
+        Statement::CreateTable(create) => create.query.as_deref().map(|select| &select.node.cte_map),
+        Statement::Insert(insert) => Some(&insert.cte_map),
+        Statement::Update(update) => Some(&update.cte_map),
+        Statement::Delete(delete) => Some(&delete.cte_map),
+        Statement::Merge(merge) => Some(&merge.cte_map),
+        _ => None,
+    }
+}
+
+/// [`cte_map`], to change it.
+fn cte_map_mut(statement: &mut Statement) -> Option<&mut CteMap> {
     match statement {
         Statement::Select(select) => Some(&mut select.node.cte_map),
         Statement::Copy(copy) if !copy.is_from => copy.select.as_deref_mut().map(|node| &mut node.cte_map),
+        Statement::CreateTable(create) => create.query.as_deref_mut().map(|select| &mut select.node.cte_map),
         Statement::Insert(insert) => Some(&mut insert.cte_map),
         Statement::Update(update) => Some(&mut update.cte_map),
         Statement::Delete(delete) => Some(&mut delete.cte_map),
+        Statement::Merge(merge) => Some(&mut merge.cte_map),
         _ => None,
     }
 }
 
 /// The side-effecting CTEs of a top-level statement, in order, and the statement without them.
 pub(super) fn split(statement: &Statement) -> Option<(Vec<(String, CteInfo)>, Statement)> {
-    let has = match statement {
-        Statement::Select(select) => &select.node.cte_map,
-        Statement::Copy(copy) if !copy.is_from => &copy.select.as_deref()?.cte_map,
-        Statement::Insert(insert) => &insert.cte_map,
-        Statement::Update(update) => &update.cte_map,
-        Statement::Delete(delete) => &delete.cte_map,
-        _ => return None,
-    };
+    let has = cte_map(statement)?;
     if !has.0.iter().any(|(_, cte)| is_side_effecting(&cte.query)) {
         return None;
     }
     let mut rest = statement.clone();
-    let map = cte_map(&mut rest)?;
+    let map = cte_map_mut(&mut rest)?;
     let (dml, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut map.0)
         .into_iter()
         .partition(|(_, cte)| is_side_effecting(&cte.query));
@@ -81,7 +90,13 @@ fn body_statement(node: &QueryNode) -> Statement {
             }
             Statement::Delete(delete)
         }
-        QueryNodeKind::Merge(merge) => Statement::Merge(merge.clone()),
+        QueryNodeKind::Merge(merge) => {
+            let mut merge = merge.clone();
+            if !node.cte_map.0.is_empty() {
+                merge.cte_map = node.cte_map.clone();
+            }
+            Statement::Merge(merge)
+        }
         QueryNodeKind::Copy(copy) => Statement::Copy(copy.clone()),
         _ => unreachable!("only side-effecting CTEs are run"),
     }

@@ -313,6 +313,20 @@ fn schema_path(path: &[String]) -> String {
 /// The alias of a COLLATE that an ORDER BY position applies to its select list entry.
 pub(super) const ORDER_POSITION_COLLATE: &str = "\u{1}order position";
 
+/// Refuses a CTE that writes or copies. The client runs those of a top-level statement before it (`dml_cte`), so one
+/// that comes here is somewhere it would not run.
+fn check_cte_reads(cte: &ast::CteInfo) -> Result<()> {
+    match &cte.query.kind {
+        QueryNodeKind::Select(_) | QueryNodeKind::SetOperation(_) | QueryNodeKind::RecursiveCte(_) => Ok(()),
+        QueryNodeKind::Copy(_) => Err(binder_error(
+            "WITH clause containing a COPY statement must be at the top level",
+        )),
+        _ => Err(binder_error(
+            "WITH clause containing a data-modifying statement must be at the top level",
+        )),
+    }
+}
+
 impl Binder<'_> {
     /// `schema_of` in this binder's catalog, which a qualification can name by its own name, as
     /// the body of a view of an attached database does.
@@ -435,21 +449,7 @@ impl Binder<'_> {
     ) -> Result<BoundStatement> {
         let scope = self.ctes.len();
         for (name, cte) in &node.cte_map.0 {
-            match &cte.query.kind {
-                QueryNodeKind::Select(_) | QueryNodeKind::SetOperation(_) => {}
-                QueryNodeKind::RecursiveCte(_) => {}
-                // the client runs those of the top-level query before it (`dml_cte`)
-                QueryNodeKind::Copy(_) => {
-                    return Err(binder_error(
-                        "WITH clause containing a COPY statement must be at the top level",
-                    ));
-                }
-                _ => {
-                    return Err(binder_error(
-                        "WITH clause containing a data-modifying statement must be at the top level",
-                    ));
-                }
-            }
+            check_cte_reads(cte)?;
             // `PrepareCTE`: a CTE runs once, and `CTEInlining` puts its query back where that is
             // better, unless it says MATERIALIZED. A NOT MATERIALIZED one is planned the same way, and
             // `CTEInlining` inlines it wherever it can (and not at all when it is disabled).
@@ -4301,6 +4301,7 @@ impl Binder<'_> {
     pub(super) fn with_ctes<T>(&mut self, cte_map: &CteMap, bind: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let scope = self.ctes.len();
         for (name, cte) in &cte_map.0 {
+            check_cte_reads(cte)?;
             self.ctes
                 .push((name.clone(), Arc::new(cte.clone()), self.outer_contexts.len(), None));
         }
