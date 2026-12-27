@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Performance
+
+- Slices such as `x[1:3]`, `list_slice` and `array_slice` no longer copy every element of the list: over lists of ten numbers
+  they are about 10 times as fast, over longer lists more. Slices of texts are 8 to 10 times as fast
+  ([#217](https://github.com/pintaildb/pintaildb/pull/217)).
+
 ## 0.3.0
 
 ### Breaking changes
@@ -278,9 +284,6 @@
 
 ### Performance
 
-- Slices such as `x[1:3]`, `list_slice` and `array_slice` no longer copy every element of the list: over lists of ten numbers
-  they are about 10 times as fast, over longer lists more. Slices of texts are 8 to 10 times as fast
-  ([#217](https://github.com/pintaildb/pintaildb/pull/217)).
 - `SELECT DISTINCT` and `GROUP BY` over millions of texts that are mostly different take about a quarter less time on 8 threads
   ([#211](https://github.com/pintaildb/pintaildb/pull/211)).
 - `approx_quantile` without GROUP BY uses all threads, and so do sums and other aggregates in the same SELECT. The result stays
