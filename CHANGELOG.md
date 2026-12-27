@@ -8,6 +8,11 @@
   is; `logistic_predict(model, [a, b])` gives the most likely one and `logistic_proba` a map with the probability of each. Whole numbers
   need a cast: `logistic_regression(grade::VARCHAR, [a, b])` ([#212](https://github.com/pintaildb/pintaildb/pull/212)).
 
+### Performance
+
+- Casts from one list type to another, such as `BIGINT[]` to `DOUBLE[]` or `VARCHAR[]` to `INTEGER[]`, are 13 to 140 times as
+  fast on one thread ([#220](https://github.com/pintaildb/pintaildb/pull/220)).
+
 ## 0.3.0
 
 ### Breaking changes
