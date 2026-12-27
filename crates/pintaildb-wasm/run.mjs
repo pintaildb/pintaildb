@@ -1,10 +1,12 @@
 // Runs the trial: node run.mjs MODULE.wasm [SQL]...
+// With DATA=FOLDER in the environment, the module sees that folder as /data.
 import { readFile } from 'node:fs/promises';
 import { WASI } from 'node:wasi';
 
 const [file, ...statements] = process.argv.slice(2);
-// no folder of the machine, and nothing of the machine's environment
-const wasi = new WASI({ version: 'preview1', args: ['pintaildb', ...statements], env: {}, returnOnExit: true });
+// no other folder of the machine, and nothing of its environment
+const preopens = process.env.DATA ? { '/data': process.env.DATA } : {};
+const wasi = new WASI({ version: 'preview1', args: ['pintaildb', ...statements], env: {}, preopens, returnOnExit: true });
 const started = performance.now();
 const module = await WebAssembly.compile(await readFile(file));
 const compiled = performance.now();

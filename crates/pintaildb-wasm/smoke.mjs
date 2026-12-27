@@ -1,9 +1,10 @@
 // Runs queries that need more than constants, each in a database of its own, and compares their last row with what it
 // should be (as a native build says): node smoke.mjs MODULE.wasm [only those whose name contains this]
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { WASI } from 'node:wasi';
+import { fileURLToPath } from 'node:url';
 
 const rows = 'CREATE TABLE t AS SELECT i, i % 7 AS g, (i * 7919) % 100003 AS k, \'text number \' || (i % 1000) AS s FROM range(100000) r(i)';
 const cases = [
@@ -37,33 +38,25 @@ const cases = [
 ];
 
 const [file, only = ''] = process.argv.slice(2);
-const module = await WebAssembly.compile(readFileSync(file));
+const run = fileURLToPath(new URL('run.mjs', import.meta.url));
 const folder = mkdtempSync(join(tmpdir(), 'pintaildb-wasm-'));
 let failed = 0;
 for (const [name, statements, wanted] of cases.filter(([name]) => name.includes(only))) {
-    const log = join(folder, 'out.txt');
-    const out = openSync(log, 'w');
-    const wasi = new WASI({
-        version: 'preview1', args: ['pintaildb', ...statements], env: {}, preopens: { '/data': folder },
-        stdout: out, stderr: out, returnOnExit: true,
-    });
-    const started = performance.now();
-    let error = '';
-    let code = 1;
-    try {
-        code = wasi.start(await WebAssembly.instantiate(module, wasi.getImportObject()));
-    } catch (e) {
-        error = `${e}`;
-    }
-    const time = (performance.now() - started).toFixed(0);
-    closeSync(out);
-    const lines = readFileSync(log, 'utf8').trimEnd().split('\n');
-    const last = lines.at(-1).trim();
-    const ok = code === 0 && !error && last === wanted;
+    // a process each, so that one that crashes leaves the others alone
+    const { status, signal, stdout, stderr } = spawnSync(
+        process.execPath,
+        ['--no-warnings', run, file, ...statements],
+        { encoding: 'utf8', env: { ...process.env, DATA: folder }, timeout: 30_000 },
+    );
+    const lines = stdout.trimEnd().split('\n');
+    // run.mjs's own line is the last
+    const time = lines.at(-1).startsWith('compiled in') ? lines.pop() : 'did not end';
+    const last = (lines.at(-1) ?? '').trim();
+    const ok = status === 0 && last === wanted;
     failed += ok ? 0 : 1;
-    console.log(`${ok ? 'ok    ' : 'FAILED'} ${name} (${time} ms)${ok ? '' : `: ${last}, not ${wanted}`}`);
-    if (!ok) console.log(`    ${error}\n    ${lines.slice(-6).join('\n    ')}`);
+    console.log(`${ok ? 'ok    ' : 'FAILED'} ${name} (${time})${ok ? '' : `: ${last}, not ${wanted}`}`);
+    if (!ok) console.log(`    ${signal ?? status}\n    ${stderr.trimEnd().split('\n').slice(0, 25).join('\n    ')}`);
 }
 rmSync(folder, { recursive: true });
-console.log(failed ? `${failed} failed` : 'all passed');
+console.log(failed ? `${failed} of ${cases.length} failed` : 'all passed');
 process.exitCode = failed ? 1 : 0;
