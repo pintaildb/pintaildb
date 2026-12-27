@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Documentation
+
+- Machine learning in the manual has a page for each algorithm, and pages for preparing inputs and for metrics ([#228](https://github.com/pintaildb/pintaildb/pull/228)).
+
 ### New features
 
 - **Linear discriminant analysis:** `lda(label, [a, b])` learns to tell classes apart whose inputs move together; `lda_predict` and
