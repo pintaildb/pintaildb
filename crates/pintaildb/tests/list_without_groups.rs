@@ -41,7 +41,8 @@ fn table(connection: &mut Connection) {
     connection.query("SET threads = 1").unwrap();
     connection
         .query(
-            "CREATE TABLE t AS SELECT i, CASE WHEN i % 5 > 0 THEN (hash(i) % 90001)::INTEGER END AS n, (i % 2 = 0) AS b, \
+            "CREATE TABLE t AS SELECT i, CASE WHEN i % 5 > 0 THEN (hash(i) % 90001)::INTEGER END AS n, \
+             (i % 2 = 0) AS b, \
              CASE WHEN i % 7 > 0 THEN (hash(i) % 1000)::VARCHAR END AS s, \
              'a text that is not inlined ' || (hash(i) % 500) AS w, (hash(i) % 100000)::DECIMAL(9, 2) AS m \
              FROM range(300000) r(i)",
@@ -94,7 +95,8 @@ fn lists_have_each_value_in_its_place() {
             .unwrap();
         let sql = "SELECT (SELECT count(*) FROM (SELECT unnest(w) AS w, unnest(s) AS s, unnest(x) AS x FROM kept) k \
                      POSITIONAL JOIN t WHERE k.w = t.w AND k.s IS NOT DISTINCT FROM t.s AND k.x.w = t.w), \
-                   (SELECT len(w[1000:200000]) FROM kept), (SELECT w[-1] = (SELECT w FROM t WHERE i = 299999) FROM kept)";
+                   (SELECT len(w[1000:200000]) FROM kept), \
+                   (SELECT w[-1] = (SELECT w FROM t WHERE i = 299999) FROM kept)";
         assert_eq!(row(&mut c, sql), ["300000", "199001", "true"], "{threads} threads");
     }
 }
@@ -130,7 +132,8 @@ fn lists_beside_others_and_over_other_inputs() {
     // of a RIGHT or FULL join, or a CTE that is read twice, all rows are there, whatever their order
     let sorted = "SELECT hash(list_sort(list(i))), count(*) FROM";
     for from in [
-        "(SELECT coalesce(a.i, -b.i) AS i FROM (FROM t WHERE i % 3 = 0) a FULL JOIN (FROM t WHERE i % 5 = 0) b ON a.i = b.i)",
+        "(SELECT coalesce(a.i, -b.i) AS i FROM (FROM t WHERE i % 3 = 0) a \
+         FULL JOIN (FROM t WHERE i % 5 = 0) b ON a.i = b.i)",
         "(SELECT b.i FROM (FROM t WHERE i % 7 = 0) a RIGHT JOIN t b ON a.i = b.i)",
     ] {
         let sql = format!("{sorted} {from}");
