@@ -20,7 +20,7 @@ pub use chunk::DataChunk;
 pub use copy::StringCopy;
 pub use gather::ChunkRows;
 pub use selection::{SelectionVector, max_index};
-pub use shared_strs::{SharedStr, SharedStrs};
+pub use shared_strs::{SharedStr, SharedStrs, TextRun};
 pub use validity::ValidityMask;
 
 use crate::types::{Interval, ListEntry, LogicalType, NativeType, PhysicalType, StringT};

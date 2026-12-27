@@ -381,6 +381,44 @@ impl KeptData {
         Ok(())
     }
 
+    /// The values of `parts`, one part after another, into `child` from its row `at` on, which has room for them.
+    fn write_parts(parts: Vec<Self>, child: &mut Vector, at: usize, run: Run) -> Result<()> {
+        fn numbers<T: KeptNumber>(parts: Vec<Vec<T>>, child: &mut Vector, at: usize, run: Run) -> Result<()> {
+            let count = parts.iter().map(Vec::len).sum();
+            let tasks = split(parts, &mut child.data_mut::<T>()[at..][..count], Vec::len);
+            run_parts(count, tasks.len(), run, &|task| {
+                // (its values go when they are copied)
+                if let Some((values, slots)) = tasks[task].lock().take() {
+                    slots.copy_from_slice(&values);
+                }
+            })
+        }
+        macro_rules! write {
+            ($($variant:ident)*) => {
+                match parts.first() {
+                    None => Ok(()),
+                    $(Some(Self::$variant(_)) => {
+                        let lists = parts.into_iter().map(|part| match part {
+                            Self::$variant(values) => Ok(values),
+                            _ => Err(failure()),
+                        });
+                        numbers(lists.collect::<Result<Vec<_>>>()?, child, at, run)
+                    })*
+                    Some(Self::Text(_)) => {
+                        let runs = parts.into_iter().map(|part| match part {
+                            Self::Text(texts) => Ok((texts.bytes, texts.ends)),
+                            _ => Err(failure()),
+                        });
+                        let runs = runs.collect::<Result<Vec<_>>>()?;
+                        let count = runs.iter().map(|(_, ends)| ends.len()).sum();
+                        child.write_text_runs(at, runs, |tasks, task| run_parts(count, tasks, run, task))
+                    }
+                }
+            };
+        }
+        write!(Bool Int8 Int16 Int32 Int64 Int128 UInt8 UInt16 UInt32 UInt64 UInt128 Float Double Interval)
+    }
+
     /// How many of the values from `from` on go together into a piece of about [`PIECE_BYTES`], at least one.
     fn piece(&self, from: usize) -> usize {
         fn numbers<T: KeptNumber>(values: &[T], from: usize) -> usize {
@@ -391,6 +429,33 @@ impl KeptData {
             texts.ends[from..].partition_point(|&end| end - start <= PIECE_BYTES).max(1).min(texts.ends.len() - from)
         })
     }
+}
+
+/// What a task takes, until it does.
+type Taken<'a, P, T> = parking_lot::Mutex<Option<(P, &'a mut [T])>>;
+
+/// Each of `parts` with its slots among `slots`, as many as `len` says of it.
+fn split<P, T>(parts: Vec<P>, mut slots: &mut [T], len: impl Fn(&P) -> usize) -> Vec<Taken<'_, P, T>> {
+    let mut taken = Vec::with_capacity(parts.len());
+    for part in parts {
+        let (own, rest) = slots.split_at_mut(len(&part));
+        slots = rest;
+        taken.push(parking_lot::Mutex::new(Some((part, own))));
+    }
+    taken
+}
+
+/// Does `parts` tasks for `values` values in all, on threads if there are enough of them.
+fn run_parts(values: usize, parts: usize, run: Run, task: &(dyn Fn(usize) + Sync)) -> Result<()> {
+    const FEW_VALUES: usize = 1 << 16;
+    if values < FEW_VALUES {
+        (0..parts).for_each(task);
+        return Ok(());
+    }
+    run.run(parts, &|part| {
+        task(part);
+        Ok(())
+    })
 }
 
 /// About how much of a state goes into one row of a spill file ([`super::aggregates::SpilledStates`]).
@@ -468,6 +533,53 @@ impl KeptRows {
             children,
             array_size,
         }
+    }
+
+    /// [`Self::bytes`] of the rows `range`.
+    pub fn bytes_of_range(&self, range: std::ops::Range<usize>) -> usize {
+        let width = |bytes: usize| range.len() * (bytes + bytes / 2);
+        match self.values.physical_type() {
+            PhysicalType::Struct => {
+                let fields = self.children.iter();
+                fields.map(|field| field.bytes_of_range(range.clone())).sum()
+            }
+            PhysicalType::List => {
+                let elements: usize = self
+                    .element_ranges(range.clone())
+                    .into_iter()
+                    .map(|elements| self.children[0].bytes_of_range(elements))
+                    .sum();
+                width(size_of::<usize>()) + elements
+            }
+            PhysicalType::Array => {
+                let size = self.array_size;
+                self.children[0].bytes_of_range(range.start * size..range.end * size)
+            }
+            PhysicalType::Varchar => {
+                let valid = range.clone().filter(|&row| self.values.is_valid(row));
+                let texts: usize = valid.map(|row| self.values.str_at(row).len()).sum();
+                width(size_of::<usize>()) + texts * 3 / 2
+            }
+            physical => width(physical.size().max(1)),
+        }
+    }
+
+    /// Where the elements of the lists `range` are, in order: those of lists that lie one after another as one range.
+    fn element_ranges(&self, range: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
+        let entries = self.values.data::<ListEntry>();
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        for row in range {
+            let index = self.values.sel.get(row);
+            if !self.values.validity.is_valid(index) || entries[index].length == 0 {
+                continue;
+            }
+            let elements = element_range(&entries[index]);
+            match ranges.last_mut() {
+                Some(last) if last.end == elements.start => last.end = elements.end,
+                _ => ranges.push(elements),
+            }
+        }
+        ranges
     }
 
     /// Whether [`Self::new`] of `vector` takes the same time whatever its rows.
@@ -669,6 +781,55 @@ impl KeptColumn {
         }
     }
 
+    /// The rows `range` of `rows`, column by column.
+    pub fn extend_rows(&mut self, rows: &KeptRows, range: std::ops::Range<usize>) {
+        if matches!(self.data, ColumnData::Flat(_)) {
+            return self.extend(&rows.values, range);
+        }
+        if rows.values.validity.all_valid() {
+            return self.extend_valid(rows, range);
+        }
+        // the rows between two NULLs together
+        let mut start = range.start;
+        for row in range.clone().filter(|&row| !rows.values.is_valid(row)) {
+            self.extend_valid(rows, start..row);
+            self.push_null();
+            start = row + 1;
+        }
+        self.extend_valid(rows, start..range.end);
+    }
+
+    /// [`Self::extend_rows`] of values of a nested type, none of them NULL.
+    fn extend_valid(&mut self, rows: &KeptRows, range: std::ops::Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        match &mut self.data {
+            ColumnData::Flat(_) => self.extend(&rows.values, range),
+            ColumnData::Struct { len, fields } => {
+                *len += range.len();
+                for (field, values) in fields.iter_mut().zip(&rows.children) {
+                    field.extend_rows(values, range.clone());
+                }
+            }
+            ColumnData::List { ends, elements } => {
+                let entries = rows.values.data::<ListEntry>();
+                let mut end = elements.len();
+                ends.extend(range.clone().map(|row| {
+                    end += entries[rows.values.sel.get(row)].length as usize;
+                    end
+                }));
+                for elements_of in rows.element_ranges(range) {
+                    elements.extend_rows(&rows.children[0], elements_of);
+                }
+            }
+            ColumnData::Array { len, size, elements } => {
+                *len += range.len();
+                elements.extend_rows(&rows.children[0], range.start * *size..range.end * *size);
+            }
+        }
+    }
+
     fn push_range(&mut self, rows: &KeptRows, range: std::ops::Range<usize>) {
         match self.data {
             ColumnData::Flat(_) => self.extend(&rows.values, range),
@@ -725,6 +886,85 @@ impl KeptColumn {
         for &null in &self.nulls {
             child.set_null(at + null, true);
         }
+    }
+
+    /// The values of `parts`, columns of one type, one part after another into `child`, from its row `at` on, which has
+    /// room for them and only valid rows from there. `run` puts the parts on threads. Texts are taken over rather than
+    /// copied, so this is for many values.
+    pub fn write_parts(parts: Vec<Self>, child: &mut Vector, at: usize, run: Run) -> Result<()> {
+        let mut starts = Vec::with_capacity(parts.len());
+        let mut next = at;
+        for part in &parts {
+            starts.push(next);
+            next += part.len();
+        }
+        let (data, nulls): (Vec<ColumnData>, Vec<Vec<usize>>) =
+            parts.into_iter().map(|part| (part.data, part.nulls)).unzip();
+        match data.first() {
+            None => return Ok(()),
+            Some(ColumnData::Flat(_)) => {
+                let parts = data.into_iter().map(|part| match part {
+                    ColumnData::Flat(values) => Ok(values),
+                    _ => Err(failure()),
+                });
+                KeptData::write_parts(parts.collect::<Result<_>>()?, child, at, run)?;
+            }
+            Some(ColumnData::Struct { .. }) => {
+                let mut columns: Vec<Vec<Self>> = child.struct_children().iter().map(|_| Vec::new()).collect();
+                for part in data {
+                    let ColumnData::Struct { fields, .. } = part else {
+                        return Err(failure());
+                    };
+                    for (column, field) in columns.iter_mut().zip(fields) {
+                        column.push(field);
+                    }
+                }
+                for (field, parts) in child.struct_children_mut().iter_mut().zip(columns) {
+                    Self::write_parts(parts, field, at, run)?;
+                }
+            }
+            Some(ColumnData::List { .. }) => {
+                let first = child.list_size();
+                let mut total = first;
+                let (mut lists, mut columns) = (Vec::new(), Vec::new());
+                for part in data {
+                    let ColumnData::List { ends, elements } = part else {
+                        return Err(failure());
+                    };
+                    lists.push((total, ends));
+                    total += elements.len();
+                    columns.push(*elements);
+                }
+                child.set_list_size(total);
+                Self::write_parts(columns, child.list_child_mut(), first, run)?;
+                let slots = &mut child.data_mut::<ListEntry>()[at..next];
+                let tasks = split(lists, slots, |(_, ends)| ends.len());
+                run_parts(next - at, tasks.len(), run, &|task| {
+                    let Some(((first, ends), entries)) = tasks[task].lock().take() else {
+                        return;
+                    };
+                    let mut start = 0;
+                    for (entry, end) in entries.iter_mut().zip(ends) {
+                        *entry = ListEntry::new((first + start) as u64, (end - start) as u64);
+                        start = end;
+                    }
+                })?;
+            }
+            Some(&ColumnData::Array { size, .. }) => {
+                let parts = data.into_iter().map(|part| match part {
+                    ColumnData::Array { elements, .. } => Ok(*elements),
+                    _ => Err(failure()),
+                });
+                Self::write_parts(parts.collect::<Result<_>>()?, child.array_child_mut(), at * size, run)?;
+            }
+        }
+        // (what is in a NULL is NULL in its own column)
+        for (start, nulls) in starts.into_iter().zip(nulls) {
+            nulls
+                .into_iter()
+                .for_each(|null| child.validity_mut().set_invalid(start + null));
+        }
+        Ok(())
     }
 
     /// Writes a piece of the values, from `from` on, and says how many they are.

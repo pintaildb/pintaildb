@@ -2,7 +2,7 @@
 
 use super::{StringBuffer, Vector};
 use crate::types::StringT;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The bytes of many strings, which every vector that has some of them keeps alive ([`Vector::write_shared_strs`]).
 #[derive(Debug, Clone)]
@@ -87,6 +87,66 @@ impl Vector {
     }
 }
 
+/// The bytes of some strings, end to end, and where each ends.
+pub type TextRun = (Vec<u8>, Vec<usize>);
+
+impl Vector {
+    /// Writes the strings of `runs`, one run after another from row `at` on, into a flat VARCHAR/BLOB vector that has
+    /// these rows, all of them valid. Long strings point into the bytes of their run, which the vector's string buffer
+    /// takes as they are.
+    ///
+    /// `each` is given how many tasks there are, one for each run, and what does the task of a number: it may do them on
+    /// threads. The strings of a task it leaves out are empty.
+    pub fn write_text_runs<T>(
+        &mut self,
+        at: usize,
+        runs: Vec<TextRun>,
+        each: impl FnOnce(usize, &(dyn Fn(usize) + Sync)) -> T,
+    ) -> T {
+        let buffer = self.string_buffer();
+        let count: usize = runs.iter().map(|(_, ends)| ends.len()).sum();
+        let runs: Vec<(Arc<Vec<u8>>, Vec<usize>)> =
+            runs.into_iter().map(|(bytes, ends)| (Arc::new(bytes), ends)).collect();
+        for (bytes, ends) in &runs {
+            // (short strings are in the vector itself)
+            let mut start = 0;
+            let long = bytes.len() > ends.len() * StringT::INLINE_LENGTH
+                || ends
+                    .iter()
+                    .any(|&end| end.saturating_sub(std::mem::replace(&mut start, end)) > StringT::INLINE_LENGTH);
+            if long {
+                buffer.adopt_owner(Box::new(Share(Arc::clone(bytes))));
+            }
+        }
+        // SAFETY: every string written is empty, inlined or, if longer, points into the bytes of its run, which this
+        // vector's own string buffer keeps alive: it took those of each run that has such a string.
+        let mut rest = unsafe { &mut self.string_data_mut()[at..at + count] };
+        let mut tasks = Vec::with_capacity(runs.len());
+        for (bytes, ends) in runs {
+            let (strings, after) = rest.split_at_mut(ends.len());
+            rest = after;
+            tasks.push(Mutex::new(Some((strings, bytes, ends))));
+        }
+        each(tasks.len(), &|task| {
+            let Some((strings, bytes, ends)) = tasks[task].lock().unwrap_or_else(PoisonError::into_inner).take() else {
+                return;
+            };
+            let mut start = 0;
+            for (slot, end) in strings.iter_mut().zip(ends) {
+                let text = &bytes[start..end];
+                *slot = match bytes[start..].first_chunk::<16>() {
+                    // one load for any length
+                    Some(first) if text.len() <= StringT::INLINE_LENGTH => StringT::inlined_start(first, text.len()),
+                    // SAFETY: `text` is valid for its length, and stays where it is while the buffer has a share of its
+                    // bytes, as nothing writes to the `Vec` they share.
+                    _ => unsafe { StringT::from_raw_parts(text.as_ptr(), text.len()) },
+                };
+                start = end;
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +194,45 @@ mod tests {
         ];
         let seen = moved.join().expect("the strings");
         assert_eq!(seen.iter().map(Option::as_deref).collect::<Vec<_>>(), expected);
+    }
+
+    /// Strings written run by run on threads are read once the runs are gone; a run that is left out has empty ones.
+    #[test]
+    fn strings_of_runs_outlive_the_runs() {
+        let run = |texts: &[&str]| -> TextRun {
+            let mut end = 0;
+            let ends = texts.iter().map(|text| {
+                end += text.len();
+                end
+            });
+            (texts.concat().into_bytes(), ends.collect())
+        };
+        let runs = [
+            vec!["first", "", "a string that is not inlined"],
+            vec![],
+            vec!["short", "exactly 12 b", "13 characters"],
+            vec!["another string that is not inlined", "x"],
+        ];
+        let mut vector = Vector::new(LogicalType::VARCHAR, 16);
+        vector.set_str(0, b"one that was there before");
+        let texts = runs.iter().map(|texts| run(texts)).collect();
+        vector.write_text_runs(1, texts, |tasks, task| {
+            std::thread::scope(|scope| {
+                (0..tasks).for_each(|n| {
+                    scope.spawn(move || task(n));
+                });
+            });
+        });
+        vector.write_text_runs(9, vec![run(&["never written, as its task is left out"])], |_, _| ());
+        let moved = vector.clone();
+        drop(vector);
+        let mut seen = Vec::new();
+        moved.each_str(10, |_, text| {
+            seen.push(String::from_utf8(text.expect("a string").to_vec()).expect("text"))
+        });
+        let mut expected = vec!["one that was there before"];
+        expected.extend(runs.iter().flatten());
+        expected.push("");
+        assert_eq!(seen, expected);
     }
 }
