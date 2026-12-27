@@ -58,3 +58,48 @@ fn a_join_condition_that_calls_nextval_is_computed_for_the_pairs_the_keys_let_th
     assert_eq!(rows(&mut connection, sql), ["9"]);
     assert_eq!(rows(&mut connection, "SELECT currval('s')"), ["9"]);
 }
+
+#[test]
+fn what_a_volatile_call_gives_can_be_known_before_it_runs() {
+    let mut connection = connect();
+    for (sql, expected) in [
+        (
+            "SELECT coalesce(CASE WHEN nextval('s') > 0 THEN NULL::BIGINT END, i) FROM l ORDER BY i",
+            vec!["1", "2", "3"],
+        ),
+        ("SELECT currval('s')", vec!["3"]),
+        (
+            "SELECT (CASE WHEN nextval('s') > 0 THEN 1 ELSE 2 END) > 0 FROM l",
+            vec!["true"; 3],
+        ),
+        ("SELECT currval('s')", vec!["6"]),
+        (
+            "SELECT (CASE WHEN nextval('s') > 0 THEN 1 ELSE 2 END) BETWEEN 0 AND 9 FROM l",
+            vec!["true"; 3],
+        ),
+        ("SELECT currval('s')", vec!["9"]),
+    ] {
+        assert_eq!(rows(&mut connection, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn an_argument_of_invoke_runs_once() {
+    let mut connection = connect();
+    for (sql, expected) in [
+        ("SELECT invoke(lambda x: x * 10 + x, nextval('s'))", vec!["11"]),
+        ("SELECT invoke(lambda x: 7, nextval('s'))", vec!["7"]),
+        ("SELECT currval('s')", vec!["2"]),
+        (
+            "SELECT invoke(lambda x, y: x = x AND y = 5, random(), 5) FROM l",
+            vec!["true"; 3],
+        ),
+        (
+            "SELECT invoke(lambda x, y: x + y, i, 1) FROM l ORDER BY i",
+            vec!["2", "3", "4"],
+        ),
+        ("SELECT sum(invoke(lambda x: x - x, random())) FROM l", vec!["0.0"]),
+    ] {
+        assert_eq!(rows(&mut connection, sql), expected, "{sql}");
+    }
+}

@@ -1959,6 +1959,13 @@ impl StatisticsPropagator {
         }
         let op = *op;
         let can_be_null = left_stats.can_be_null || right_stats.can_be_null;
+        // whatever is decided, a volatile side still runs for each row
+        if left.is_volatile() || right.is_volatile() {
+            return Stats {
+                can_be_null,
+                ..unknown()
+            };
+        }
         // a side that is only NULL makes NULL; one without any value (a column of an empty table)
         // prunes a filter (`FILTER_ALWAYS_FALSE`), but a projection keeps the comparison
         let only_null = |stats: &Stats| stats.can_be_null && !stats.can_be_valid;
@@ -2037,6 +2044,9 @@ impl StatisticsPropagator {
         let input_stats = self.expression(input, false);
         let lower_stats = self.expression(lower, false);
         let upper_stats = self.expression(upper, false);
+        if input.is_volatile() || lower.is_volatile() || upper.is_volatile() {
+            return unknown();
+        }
         let above = decide(lower_op, &input_stats, &lower_stats);
         let below = decide(upper_op, &input_stats, &upper_stats);
         let bounds_cross = !lower_stats.can_be_null
