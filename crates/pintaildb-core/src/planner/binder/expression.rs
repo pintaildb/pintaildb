@@ -1958,6 +1958,20 @@ impl Binder<'_> {
                 ));
             }
         }
+        // `x.f()` on the parameter of a lambda is `f(x)`, also where a schema or a database is called `x`
+        if let ExprKind::Function(function) = &expr.kind
+            && !self.lambda_scopes.is_empty()
+            && let [parameter] = function.name.qualification.as_slice()
+            && self.is_lambda_parameter(std::slice::from_ref(parameter))
+        {
+            let mut call = function.clone();
+            call.name.qualification.clear();
+            if is_system_function(&call.name.name) || self.find_macro(&call.name, false)?.is_some() {
+                let parameter = Expr::column(vec![parameter.clone()]);
+                call.args.insert(0, ast::FunctionArgument::positional(parameter));
+                return self.bind_expression(&ExprKind::Function(call).into());
+            }
+        }
         if let ExprKind::Function(function) = &expr.kind
             && let Some(entry) = self.find_macro(&function.name, false)?
         {

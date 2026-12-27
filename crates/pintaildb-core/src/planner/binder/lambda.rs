@@ -84,7 +84,14 @@ impl Binder<'_> {
             return Ok(None);
         };
         if at < self.inaccessible_lambdas {
-            return Err(binder_error("aggregate functions cannot reference lambda parameters"));
+            let what = if self.inside_window && !self.aggregates.as_ref().is_some_and(|state| state.inside_aggregate) {
+                "window"
+            } else {
+                "aggregate"
+            };
+            return Err(binder_error(format!(
+                "{what} functions cannot reference lambda parameters"
+            )));
         }
         let mut bound = BoundExpr::column_ref(ColumnBinding::new(table_index, index), ty, names[0].clone());
         for field in &names[1..] {

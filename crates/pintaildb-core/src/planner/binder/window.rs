@@ -206,7 +206,10 @@ impl Binder<'_> {
             return Err(binder_error("RANGE frames must have only one ORDER BY expression"));
         }
         self.inside_window = true;
+        // the parameters of the lambdas around the window are not values of the rows it reads
+        let lambdas = std::mem::replace(&mut self.inaccessible_lambdas, self.lambda_scopes.len());
         let bound = self.bind_window_children(window, function, set, is_range);
+        self.inaccessible_lambdas = lambdas;
         self.inside_window = false;
         let bound = bound?;
         let state = self.windows.as_mut().expect("checked above");
