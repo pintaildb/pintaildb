@@ -1,5 +1,5 @@
 // Runs queries that need more than constants, each in a database of its own, and compares their last row with what it
-// should be: node smoke.mjs MODULE.wasm [only those whose name contains this]
+// should be (as a native build says): node smoke.mjs MODULE.wasm [only those whose name contains this]
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,24 +8,24 @@ import { WASI } from 'node:wasi';
 const rows = 'CREATE TABLE t AS SELECT i, i % 7 AS g, (i * 7919) % 100003 AS k, \'text number \' || (i % 1000) AS s FROM range(100000) r(i)';
 const cases = [
     ['constant', ['SELECT 42'], '42'],
-    ['numbers', ["SELECT 1.5::DECIMAL(10,2) * 3, 2::HUGEINT ** 70, 0.1::DOUBLE + 0.2"], null],
+    ['numbers', ["SELECT 1.5::DECIMAL(10,2) * 3, 2::HUGEINT ** 70, 0.1::DOUBLE + 0.2"], '4.50 | 1.1805916207174113e+21 | 0.30000000000000004'],
     ['long text', ["SELECT upper(s) FROM (VALUES ('a much longer string value')) v(s)"], 'A MUCH LONGER STRING VALUE'],
-    ['filter', [rows, 'SELECT count(*) FROM t WHERE k < 50000 AND g = 3'], null],
+    ['filter', [rows, 'SELECT count(*) FROM t WHERE k < 50000 AND g = 3'], '7141'],
     ['sums', [rows, 'SELECT count(*), sum(i), min(k), max(k) FROM t'], '100000 | 4999950000 | 0 | 100002'],
     ['group', [rows, 'SELECT count(*), sum(c) FROM (SELECT g, count(*) AS c FROM t GROUP BY g)'], '7 | 100000'],
     ['many groups', [rows, 'SELECT count(*), sum(c) FROM (SELECT k, count(*) AS c FROM t GROUP BY k)'], '100000 | 100000'],
     ['text groups', [rows, 'SELECT count(*), max(c), max(s) FROM (SELECT s, count(*) AS c FROM t GROUP BY s)'], '1000 | 100 | text number 999'],
     ['sort', [rows, 'SELECT i, s FROM t ORDER BY s DESC, i LIMIT 1'], '999 | text number 999'],
     ['full sort', [rows, 'SELECT count(*), sum((r = 1)::INT * i) FROM (SELECT i, row_number() OVER (ORDER BY i DESC) AS r FROM t)'], '100000 | 99999'],
-    ['join', [rows, 'SELECT count(*), sum(b.i) FROM t a JOIN t b ON a.i = b.i WHERE a.g = 0'], null],
+    ['join', [rows, 'SELECT count(*), sum(b.i) FROM t a JOIN t b ON a.i = b.i WHERE a.g = 0'], '14286 | 714264285'],
     ['text join', [rows, 'SELECT count(*) FROM t JOIN (SELECT DISTINCT s FROM t WHERE i < 10) USING (s)'], '1000'],
-    ['window', [rows, 'SELECT max(x) FROM (SELECT sum(i) OVER (PARTITION BY g ORDER BY i) AS x FROM t)'], null],
+    ['window', [rows, 'SELECT max(x) FROM (SELECT sum(i) OVER (PARTITION BY g ORDER BY i) AS x FROM t)'], '714321429'],
     ['union', ['SELECT sum(x) FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3)'], '6'],
     ['lists', ['SELECT list_sum(list_transform(range(10), lambda x: x * 2)), [1, 2, 3][2]'], '90 | 2'],
     ['json', [`SELECT '{"a": {"b": [1, 2, 3]}}'::JSON -> '$.a.b[1]'`], '2'],
     ['subquery', [rows, 'SELECT count(*) FROM t a WHERE i = (SELECT max(i) FROM t b WHERE b.g = a.g)'], '7'],
     ['recursion', ['WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 100) SELECT sum(n) FROM r'], '5050'],
-    ['dates', ["SELECT DATE '2024-02-29' + INTERVAL 1 YEAR, date_diff('day', DATE '2024-01-01', DATE '2025-01-01')"], null],
+    ['dates', ["SELECT DATE '2024-02-29' + INTERVAL 1 YEAR, date_diff('day', DATE '2024-01-01', DATE '2025-01-01')"], '2025-02-28 00:00:00 | 366'],
     ['random', ['SELECT length(uuid()::VARCHAR), random() < 1'], '36 | true'],
     ['transaction', ['CREATE TABLE a(x INT)', 'BEGIN', 'INSERT INTO a VALUES (1)', 'ROLLBACK', 'SELECT count(*) FROM a'], '0'],
     ['threads', ['SET threads = 4', rows, 'SELECT count(DISTINCT k) FROM t'], '100000'],
@@ -59,10 +59,9 @@ for (const [name, statements, wanted] of cases.filter(([name]) => name.includes(
     closeSync(out);
     const lines = readFileSync(log, 'utf8').trimEnd().split('\n');
     const last = lines.at(-1).trim();
-    const ok = code === 0 && !error && (wanted === null || last === wanted);
+    const ok = code === 0 && !error && last === wanted;
     failed += ok ? 0 : 1;
-    // no expected answer is written here for some: their row is shown, to compare with a native build
-    console.log(`${ok ? (wanted === null ? 'ran   ' : 'ok    ') : 'FAILED'} ${name} (${time} ms)${ok && wanted !== null ? '' : `: ${last}`}`);
+    console.log(`${ok ? 'ok    ' : 'FAILED'} ${name} (${time} ms)${ok ? '' : `: ${last}, not ${wanted}`}`);
     if (!ok) console.log(`    ${error}\n    ${lines.slice(-6).join('\n    ')}`);
 }
 rmSync(folder, { recursive: true });
