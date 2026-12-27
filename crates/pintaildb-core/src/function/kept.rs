@@ -1144,10 +1144,13 @@ pub fn keep_column<S>(
     for &(row, group) in rows {
         let index = values.sel.get(row);
         let column = state(&mut states[group])?;
-        match &mut column.data {
-            ColumnData::Flat(data) if values.validity.is_valid(index) => push(data, values, row, index),
-            ColumnData::Flat(_) => column.push_null(),
-            _ => return Err(failure()),
+        let ColumnData::Flat(data) = &mut column.data else {
+            return Err(failure());
+        };
+        if values.validity.is_valid(index) {
+            push(data, values, row, index);
+        } else {
+            column.push_null();
         }
     }
     Ok(())

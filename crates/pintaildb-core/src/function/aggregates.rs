@@ -6749,6 +6749,7 @@ impl AggregateFunction {
                 })?;
             }
             Some(KeptForm::Listed) => {
+                #[inline(always)]
                 fn column<'a>(state: &'a mut AggregateState, ty: &LogicalType) -> Result<&'a mut KeptColumn> {
                     if let AggregateState::List(None) = state {
                         let column = KeptColumn::new(ty).ok_or_else(state_failure)?;
