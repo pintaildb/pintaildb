@@ -1027,6 +1027,17 @@ impl Binder<'_> {
                 groups.push((key, name));
             }
         }
+        // so does the alias that a group of this query was written as
+        if let Some(state) = self.aggregates.as_ref().filter(|state| !state.inside_aggregate) {
+            for (alias, group) in &state.group_alias_map {
+                let known = outer_aggregates
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(alias));
+                if !known && !self.bind_context.has_column(std::slice::from_ref(alias)) {
+                    outer_aggregates.push((alias.clone(), self.bind_group(*group, alias.clone())));
+                }
+            }
+        }
         let groups: Arc<[(Expr, String)]> = groups.into();
         let bound_columns = self.aggregates.as_ref().map(|state| state.bound_columns.len());
         let (binder, bound) = loop {

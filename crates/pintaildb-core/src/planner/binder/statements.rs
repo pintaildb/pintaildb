@@ -857,13 +857,6 @@ impl Binder<'_> {
                             names[column]
                         )));
                     }
-                    if keys.contains(&column) {
-                        return Err(binder_error(format!(
-                            "Column {} cannot be used as both key and aggregate in USING KEY clause.\nTry using an \
-                             alias for the aggregation.",
-                            names[column]
-                        )));
-                    }
                     return_types[column] = aggregate.return_type.clone();
                     payload.push((column, aggregate));
                 }
@@ -871,6 +864,14 @@ impl Binder<'_> {
             }
         }
         self.next_table_index = binder.next_table_index;
+        // once all are known: a key may come after the aggregate
+        if let Some((column, _)) = payload.iter().find(|(column, _)| keys.contains(column)) {
+            return Err(binder_error(format!(
+                "Column {} cannot be used as both key and aggregate in USING KEY clause.\nTry using an alias for the \
+                 aggregation.",
+                names[*column]
+            )));
+        }
         if keys.is_empty() {
             return Err(binder_error("USING KEY clause requires at least one key column."));
         }
@@ -1793,6 +1794,7 @@ impl Binder<'_> {
                     .push((alias.clone(), state.original_expressions[*j].clone()));
             }
             self.later_select_aliases = Some((all_aliases.clone(), before));
+            let windows_before = self.windows.as_ref().map_or(0, |state| state.windows.len());
             let bound = match used_select_entries.iter().find(|(entry, _)| *entry == i) {
                 Some((_, group)) => Ok(self.bind_group(*group, expression_name(expr))),
                 None => self.bind_expression(expr),
@@ -1815,8 +1817,8 @@ impl Binder<'_> {
                         self.alias_fallback.clear();
                         return Err(binder_error("Cannot mix aggregates with non-aggregated columns!"));
                     }
-                    // a window over aggregates is fine, a window over a group is not
-                    if matches!(expr.kind, ExprKind::Window(_)) {
+                    // a window over aggregates is fine, a window over a group is not, also inside another expression
+                    if self.windows.as_ref().map_or(0, |state| state.windows.len()) > windows_before {
                         self.alias_fallback.clear();
                         return Err(binder_error("Cannot group on a window clause"));
                     }
