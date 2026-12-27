@@ -90,7 +90,7 @@
   const deep = {
     brackets: around('(', ')'), functions: around('abs(', ')'), lists: around('[', ']'), structs: around("{'a':", '}'),
     cases: around('CASE WHEN true THEN ', ' END'), casts: around('CAST(', ' AS INTEGER)'), minus: around('- ', ''),
-    not: around('NOT ', '', 'true'), 'scalar subqueries': around('(SELECT ', ')'), types: around('NULL::STRUCT(a ', ')', 'INTEGER'),
+    not: around('NOT ', '', 'true'), 'scalar subqueries': around('(SELECT ', ')'), types: (n) => `SELECT NULL::${'STRUCT(a '.repeat(n)}INTEGER${')'.repeat(n)} AS a`,
     'subqueries in FROM': (n) => `${'SELECT * FROM ('.repeat(n)}SELECT 1 AS a${')'.repeat(n)}`,
     'subqueries in WHERE': (n) => `${'SELECT 1 AS a WHERE 1 IN ('.repeat(n)}SELECT 1${')'.repeat(n)}`,
     sums: (n) => `SELECT ${'range + '.repeat(n)}1 FROM range(3)`,
