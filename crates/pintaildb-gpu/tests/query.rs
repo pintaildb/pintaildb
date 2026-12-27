@@ -106,11 +106,18 @@ fn on_devices(query: &Query, regions: &Regions) -> Vec<(String, Result<Vec<i128>
     vec![(device.info().name, device.aggregate(&plan, &refs).map(|(sums, _)| sums))]
 }
 
+/// Held while a test has a Vulkan device: NVIDIA's driver takes about 2.6 GB to compile one kernel, and the tests run at
+/// the same time.
+#[cfg(not(target_os = "macos"))]
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(not(target_os = "macos"))]
 fn on_devices(query: &Query, regions: &Regions) -> Vec<(String, Result<Vec<i128>, String>)> {
     use pintaildb_gpu::vulkan::{Device, GpuBuffer, devices};
     let plan = query.plan().expect("a plan");
     let slices = regions.slices();
+    // a test that failed must not fail the others
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     devices()
         .into_iter()
         .filter(|info| info.host_import.is_some() && info.int64)
