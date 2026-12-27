@@ -1273,6 +1273,9 @@ pub struct Binder<'a> {
     left_of_join: Vec<BindContext>,
     /// the table indexes of the relations an outer join NULL-extends (`Binding::IsNullExtended`)
     pub(super) null_extended: std::collections::HashSet<usize>,
+    /// what the SELECT counts by `count(t.*)`, for the relations of its FROM clause
+    row_marks: star::RowMarks,
+    mark_columns: star::MarkColumns,
     /// whether the SELECT has a GROUP BY, so that a window reads its groups and not its rows
     pub(super) grouped: bool,
     /// binding the argument of a TRY or HAS_ERROR, where aggregates and windows are refused
@@ -1443,6 +1446,8 @@ impl<'a> Binder<'a> {
             refused_aliases: Vec::new(),
             left_of_join: Vec::new(),
             null_extended: std::collections::HashSet::new(),
+            row_marks: Default::default(),
+            mark_columns: Default::default(),
             grouped: false,
             inside_try: false,
             loading: false,

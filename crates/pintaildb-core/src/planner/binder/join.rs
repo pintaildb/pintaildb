@@ -319,7 +319,13 @@ impl Binder<'_> {
         if join.ref_type == JoinRefType::Nearest {
             return self.bind_nearest_join(table_ref, join);
         }
-        let left = self.bind_table_ref(&join.left)?;
+        // a positional join NULL-extends the shorter side, whichever it is
+        let positional = join.ref_type == JoinRefType::Positional;
+        let left_extended = positional || matches!(join.join_type, JoinType::Right | JoinType::Outer);
+        // a SINGLE join NULL-extends the right side as a LEFT join does
+        let right_extended =
+            positional || matches!(join.join_type, JoinType::Left | JoinType::Outer | JoinType::Single);
+        let left = self.bind_join_side(&join.left, left_extended)?;
         let left_context = std::mem::take(&mut self.bind_context);
         self.left_of_join.push(left_context);
         // the right side can read the columns of the left side
@@ -327,7 +333,7 @@ impl Binder<'_> {
         let mut left_side = self.left_of_join.last().expect("pushed above").clone();
         left_side.left_of_lateral = true;
         self.outer_contexts.push(left_side);
-        let right = self.bind_table_ref(&join.right);
+        let right = self.bind_join_side(&join.right, right_extended);
         self.outer_contexts.pop();
         let lateral_columns = std::mem::replace(&mut self.correlated, enclosing);
         let right = right?;
@@ -401,13 +407,10 @@ impl Binder<'_> {
         let extends = |context: &BindContext, set: &mut std::collections::HashSet<usize>| {
             set.extend(context.bindings.iter().map(|b| b.table_index));
         };
-        // a positional join NULL-extends the shorter side, whichever it is
-        let positional = join.ref_type == JoinRefType::Positional;
-        // a SINGLE join NULL-extends the right side as a LEFT join does
-        if positional || matches!(join.join_type, JoinType::Left | JoinType::Outer | JoinType::Single) {
+        if right_extended {
             extends(&right_context, &mut self.null_extended);
         }
-        if positional || matches!(join.join_type, JoinType::Right | JoinType::Outer) {
+        if left_extended {
             extends(&left_context, &mut self.null_extended);
         }
         self.bind_context.using_columns.extend(new_sets);

@@ -1677,7 +1677,10 @@ impl Binder<'_> {
             _ => None,
         };
         let outer_hint = std::mem::replace(&mut self.where_hint, hint);
+        let marks = self.row_marks_of(node, modifiers);
+        let outer_marks = std::mem::replace(&mut self.row_marks, marks);
         let plan = self.bind_table_ref(&node.from_table);
+        self.row_marks = outer_marks;
         self.where_hint = outer_hint;
         let mut plan = plan?;
         self.grouped = !node.groups.grouping_sets.is_empty() || !node.groups.group_expressions.is_empty();
@@ -2204,7 +2207,8 @@ impl Binder<'_> {
                 return;
             }
             if let ExprKind::ColumnRef(names) = &e.kind
-                && parameters.contains(&names[0].to_lowercase())
+                && (parameters.contains(&names[0].to_lowercase())
+                    || names.last().is_some_and(|name| name == super::star::ROW_MARK))
             {
                 return;
             }
@@ -3077,9 +3081,13 @@ impl Binder<'_> {
         let before = self.bind_context.bindings.len();
         let plan = self.nested(|binder| binder.bind_unsampled_table_ref(table_ref))?;
         self.apply_setof_alias(table_ref, before);
-        match &table_ref.sample {
-            Some(options) => bind_sample(options, plan),
-            None => Ok(plan),
+        let plan = match &table_ref.sample {
+            Some(options) => bind_sample(options, plan)?,
+            None => plan,
+        };
+        match &table_ref.kind {
+            TableRefKind::Join(_) => Ok(plan),
+            _ => Ok(self.mark_rows(plan, before)),
         }
     }
 

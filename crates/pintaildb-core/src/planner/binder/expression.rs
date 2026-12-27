@@ -2052,6 +2052,16 @@ impl Binder<'_> {
                 return crate::function::json::bind_function("->", children, &|name| types.borrow_mut().csv_type(name));
             }
             // a lambda's parameter is one before a name of a table function's argument is its text
+            ExprKind::ColumnRef(names)
+                if let [table_index, name] = names.as_slice()
+                    && name == super::star::ROW_MARK
+                    && let Some(mark) = self.bind_row_mark(table_index) =>
+            {
+                if let Some(state) = self.aggregates.as_mut().filter(|state| !state.inside_aggregate) {
+                    state.bound_columns.push(mark.alias.clone());
+                }
+                mark
+            }
             ExprKind::ColumnRef(names) if !self.lambda_scopes.is_empty() && self.is_lambda_parameter(names) => {
                 return Ok(self.bind_lambda_parameter(names)?.expect("just checked"));
             }
