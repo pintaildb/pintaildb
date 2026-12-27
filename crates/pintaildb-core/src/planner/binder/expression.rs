@@ -1457,7 +1457,12 @@ impl Binder<'_> {
             _ => false,
         };
         let bound = match self.bind_expression_inner(expr) {
-            Err(error) if not_lambda_call && error.kind == ErrorKind::Binder => {
+            // (the aggregate of a macro being created is none)
+            Err(error)
+                if not_lambda_call
+                    && error.kind == ErrorKind::Binder
+                    && error.message != super::macros::MACRO_AGGREGATE =>
+            {
                 return Err(binder_error(format!(
                     "failed to bind function, either: This scalar function does not support lambdas!\n or: {}",
                     error.message
