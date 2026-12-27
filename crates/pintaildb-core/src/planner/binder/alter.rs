@@ -341,6 +341,12 @@ impl Binder<'_> {
                 ),
             ));
         }
+        if !matches!(
+            info.kind,
+            AlterKind::SetComment { .. } | AlterKind::SetColumnComment { .. }
+        ) {
+            self.check_index_keys(&table)?;
+        }
         self.bind_table_alter(&info.kind, schema, table)
     }
 

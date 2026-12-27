@@ -21,7 +21,7 @@ pub mod file_limits;
 pub mod file_lock;
 mod float_codecs;
 mod fsst;
-mod index_data;
+pub(crate) mod index_data;
 pub mod layered;
 pub mod log_writer;
 pub mod metadata;

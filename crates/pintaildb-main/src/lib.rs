@@ -114,6 +114,8 @@ pub struct DatabaseInstance {
     pause_before_log: AtomicU64,
     /// Set when this database came from a file that takes no writes.
     file_access: Option<FileAccess>,
+    /// Whether the file had indexes whose keys could not be bound as it was opened ([`Self::unbound_indexes`]).
+    has_unbound_indexes: AtomicBool,
     /// The file of this database, if it has one that checkpoints go to.
     file: Option<DatabaseFile>,
     /// Whether anything changed since the last checkpoint.
@@ -810,6 +812,7 @@ impl DatabaseInstance {
             statements: statement_lock::StatementLock::default(),
             pause_before_log: AtomicU64::new(0),
             file_access,
+            has_unbound_indexes: AtomicBool::new(false),
             file: None,
             changed: AtomicBool::new(false),
             checkpoint_on_shutdown: AtomicBool::new(true),
@@ -1347,8 +1350,10 @@ impl DatabaseInstance {
         } else if !storage::takes_checkpoints(&buffer) || db.has_foreign_indexes() {
             Some(FileAccess::WritesNotPorted)
         } else {
-            db.unresolved_index().map(FileAccess::UnresolvedIndex)
+            None
         };
+        db.has_unbound_indexes
+            .store(!Self::unbound_indexes(&db.catalog).is_empty(), AtomicOrdering::Relaxed);
         // `ROW_GROUP_SIZE`: the row groups the tables get from now on; those in the file keep the size they have
         let group_rows = options
             .row_group_size
@@ -1413,7 +1418,14 @@ impl DatabaseInstance {
         // `RecoveryMode::NO_WAL_WRITES`: the log stays until a checkpoint writes what it replayed
         if db.file_access.is_none() && storage::has_log(path) {
             db.changed.store(true, AtomicOrdering::SeqCst);
-            if !options.no_wal_writes
+            if let Some(reason) = db.checkpoint_refusal() {
+                let file = db.file.as_ref().expect("set above");
+                match file.log.lock().resume(path) {
+                    Ok(true) if !options.no_wal_writes => {}
+                    Err(error) => db.file_access = Some(FileAccess::NotWritten(error.message)),
+                    Ok(_) => db.file_access = Some(FileAccess::UnresolvedIndex(reason)),
+                }
+            } else if !options.no_wal_writes
                 && let Err(error) = db.write_checkpoint()
             {
                 db.changed.store(false, AtomicOrdering::SeqCst);
@@ -1628,23 +1640,39 @@ impl DatabaseInstance {
         listing
     }
 
-    /// Why the key of an index of the file that was opened can't be evaluated, if there is one.
-    fn unresolved_index(&self) -> Option<String> {
-        let schemas = self.catalog.schemas();
-        let mut entries = schemas.iter().flat_map(|schema| schema.tables_and_views());
-        entries.find_map(|entry| match entry {
-            TableOrView::Table(table) => {
+    /// The indexes of the file that was opened whose keys can't be evaluated yet, with their tables.
+    fn unbound_indexes(
+        catalog: &Catalog,
+    ) -> Vec<(Arc<pintaildb_core::catalog::TableCatalogEntry>, Arc<IndexCatalogEntry>)> {
+        let mut found = Vec::new();
+        for entry in catalog.schemas().iter().flat_map(|schema| schema.tables_and_views()) {
+            if let TableOrView::Table(table) = entry {
                 let indexes = table.indexes.read();
-                let mut unresolved = indexes.iter().filter_map(|index| {
-                    let reason = index.unresolved.as_ref()?;
-                    Some(format!(
-                        "Index \"{}\" of table \"{}\": {reason}",
-                        index.name, table.name
-                    ))
-                });
-                unresolved.next()
+                let unbound = indexes.iter().filter(|index| index.unbound_key().is_some());
+                found.extend(unbound.map(|index| (table.clone(), index.clone())));
             }
-            TableOrView::View(_) => None,
+        }
+        found
+    }
+
+    /// Why a checkpoint can't be written now, if it can't: it would have to build an index whose key can't be evaluated.
+    /// The log goes on meanwhile.
+    fn checkpoint_refusal(&self) -> Option<String> {
+        if !self.has_unbound_indexes.load(AtomicOrdering::Relaxed) {
+            return None;
+        }
+        let version = self.file.as_ref()?.storage_version;
+        Self::unbound_indexes(&self.catalog).iter().find_map(|(table, index)| {
+            let key = index.unbound_key()?;
+            let has_tree = key.tree.lock().as_ref().is_some_and(|tree| tree.is_of(version));
+            (!has_tree).then(|| {
+                format!(
+                    "The key of index \"{}\" of table \"{}\" can't be evaluated: {}",
+                    index.name,
+                    table.name,
+                    key.reason()
+                )
+            })
         })
     }
 
@@ -1932,6 +1960,10 @@ impl DatabaseInstance {
         if !self.changed.swap(false, AtomicOrdering::SeqCst) {
             return Ok(());
         }
+        if self.checkpoint_refusal().is_some() {
+            self.changed.store(true, AtomicOrdering::SeqCst);
+            return Ok(());
+        }
         let mut log = file.log.lock();
         let log_ref = &mut *log;
         let mut mark = |root: storage::metadata::MetaBlockPointer| log_ref.mark_checkpoint(&file.path, root);
@@ -1993,7 +2025,7 @@ impl DatabaseInstance {
             ),
             FileAccess::UnresolvedIndex(reason) => Error::new(
                 ErrorKind::Catalog,
-                format!("This database can only be read, as the key of an index can't be evaluated.\n{reason}"),
+                format!("This database can only be read, as its log can't go on.\n{reason}"),
             ),
             FileAccess::WritesNotPorted => Error::not_implemented(
                 "writing to this database file is not yet ported to pintaildb: it is from a version before \
@@ -5062,6 +5094,9 @@ impl ClientContext {
             self.db = previous;
             return result;
         }
+        if is_write(statement) {
+            self.bind_index_keys();
+        }
         let _search_path = pintaildb_core::catalog::SearchPathGuard::set(self.search_path_for(&self.db.name.clone()));
         let catalog = self.catalog();
         let mut binder = Binder::with_options(&catalog, self.bind_options());
@@ -6083,6 +6118,9 @@ impl ClientContext {
                 ErrorKind::Catalog,
                 format!("Catalog with name {} does not exist!", self.db.name),
             ));
+        }
+        if is_write(statement) {
+            self.bind_index_keys();
         }
         match statement {
             // the statements a PIVOT was rewritten into: the last one has the result
@@ -8215,6 +8253,33 @@ impl ClientContext {
         }
     }
 
+    /// Binds the keys of the indexes of the database that could not be bound as its file was opened, where this
+    /// connection has what they name. The others stay as they are, for a later statement or connection.
+    fn bind_index_keys(&mut self) {
+        if !self.db.has_unbound_indexes.load(AtomicOrdering::Relaxed) {
+            return;
+        }
+        let _search_path = pintaildb_core::catalog::SearchPathGuard::set(self.search_path_for(&self.db.name.clone()));
+        let catalog = self.catalog();
+        let mut left = false;
+        for (table, index) in DatabaseInstance::unbound_indexes(&catalog) {
+            let mut binder = Binder::with_options(&catalog, self.bind_options());
+            binder.session = Some(self.session_values());
+            let bound = binder.bind_key_again(&table, &index);
+            let bound = bound.and_then(|key| pintaildb_core::execution::alter::bind_index_key(&table, &index, key));
+            if let Err(error) = bound {
+                left = true;
+                if let Some(unbound) = index.unbound_key() {
+                    unbound.set_reason(error.to_string());
+                }
+            }
+        }
+        // a transaction may not see all of them
+        if !left && self.transaction.is_none() {
+            self.db.has_unbound_indexes.store(false, AtomicOrdering::Relaxed);
+        }
+    }
+
     /// `CheckpointFunction`. In memory there is nothing to write, so only its errors are left.
     fn checkpoint(&mut self, function: &Expr) -> Result<MaterializedQueryResult> {
         let (force, argument) = checkpoint_call(function).expect("checked by the caller");
@@ -8256,6 +8321,16 @@ impl ClientContext {
         let database = target.unwrap_or_else(|| self.db.clone());
         self.check_valid(&database)?;
         let abort = self.setting_text("debug_checkpoint_abort").to_lowercase();
+        if database.has_unbound_indexes.load(AtomicOrdering::Relaxed) {
+            let previous = std::mem::replace(&mut self.db, database.clone());
+            let was_routed = self.routed_from.replace(previous.name.clone());
+            self.bind_index_keys();
+            self.routed_from = was_routed;
+            self.db = previous;
+            if let Some(reason) = database.checkpoint_refusal() {
+                return Err(Error::new(ErrorKind::Catalog, format!("Cannot CHECKPOINT: {reason}")));
+            }
+        }
         let mut writing = database.statements.write();
         while database.catalog.has_writers() {
             if !force {

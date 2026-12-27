@@ -3688,8 +3688,8 @@ impl<'a> Writer<'a> {
         // gaps a file can say and no keys of GEOMETRYs as before v1.5.0
         // `CanRebuildExistingIndexesAfterVacuum`: REBUILD before KEEP_ROW_IDS, for tables small enough
         let rebuild = self.vacuum_rebuild_indexes > 0 && ids.next() <= self.vacuum_rebuild_indexes;
-        let keep_ids =
-            !rebuild && ((dense && !indexes.is_empty()) || indexes.iter().any(|index| index.legacy_geometry));
+        let keep_ids = indexes.iter().any(TableIndex::has_saved_tree)
+            || (!rebuild && ((dense && !indexes.is_empty()) || indexes.iter().any(|index| index.legacy_geometry)));
         // `storage.total_vacuum_time`: what writing the row groups that came together took
         let mut vacuum_time = std::time::Duration::ZERO;
         // `WriteUnchangedTable`: of a table whose row groups all stay as they were, the statistics and the list of
@@ -3827,7 +3827,7 @@ impl<'a> Writer<'a> {
             let (pointer, rows, next_row_id) = self.write_table_data(table, &mut indexes)?;
             let mut storage = Vec::with_capacity(indexes.len());
             for index in &mut indexes {
-                storage.push(index.storage_info(|data| {
+                storage.push(index.storage_info(self.buffer, |data| {
                     let (block_id, offset) = self.place(data)?;
                     Ok(g::BlockPointer { block_id, offset })
                 })?);

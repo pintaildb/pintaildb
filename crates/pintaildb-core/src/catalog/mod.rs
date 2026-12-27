@@ -17,7 +17,7 @@ use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_gpu::scan::{DOUBLE_ROWS, decimal, double_key};
 use pintaildb_parser::ast::{Expr, MacroFunction, SelectStatement, sql_identifier, sql_quoted_identifier};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 pub mod default_types;
 pub mod defaults;
@@ -1210,8 +1210,58 @@ pub struct IndexCatalogEntry {
     /// `ART::storage_version` of an index a file had: `Some(None)` where the file says none
     /// (`StorageVersion::INVALID`, of before v1.5.0). `None` for a new index, which has the version of its file.
     pub storage_version: Option<Option<u64>>,
-    /// Why its key can't be evaluated: what it names was not found as the file was opened. Its database can only be read.
-    pub unresolved: Option<String>,
+    /// Of an index of a file whose key could not be bound as the file was opened
+    pub unbound: Option<Arc<UnboundKey>>,
+}
+
+/// The key of an index of a file, which could not be bound as the file was opened: it names a macro that only the
+/// connection that made it had, or that is gone. The rows of its table stay as they are until a connection binds it.
+#[derive(Debug, Default)]
+pub struct UnboundKey {
+    /// Why it can't be bound.
+    reason: Mutex<String>,
+    bound: OnceLock<Vec<BoundExpr>>,
+    /// The tree the file or its log has of the rows of the table, for a checkpoint to write as it is. `None` once the
+    /// log changed rows after it.
+    pub tree: Mutex<Option<Arc<crate::storage::index_data::SavedTree>>>,
+}
+
+impl UnboundKey {
+    pub fn new(reason: String) -> Self {
+        Self {
+            reason: Mutex::new(reason),
+            ..Self::default()
+        }
+    }
+
+    pub fn reason(&self) -> String {
+        self.reason.lock().clone()
+    }
+
+    pub fn set_reason(&self, reason: String) {
+        *self.reason.lock() = reason;
+    }
+}
+
+impl IndexCatalogEntry {
+    /// The expressions of the key, also where they were bound after the file was opened.
+    pub fn key_expressions(&self) -> &[BoundExpr] {
+        let bound = self.unbound.as_ref().and_then(|unbound| unbound.bound.get());
+        bound.map_or(&self.expressions, Vec::as_slice)
+    }
+
+    /// The key, if it still can't be evaluated.
+    pub fn unbound_key(&self) -> Option<&UnboundKey> {
+        self.unbound.as_deref().filter(|unbound| unbound.bound.get().is_none())
+    }
+
+    /// Its key can be evaluated from now on, as `expressions`.
+    pub fn bind_key(&self, expressions: Vec<BoundExpr>) {
+        if let Some(unbound) = &self.unbound {
+            let _ = unbound.bound.set(expressions);
+            *unbound.tree.lock() = None;
+        }
+    }
 }
 
 /// The tree of a key, for scans.
@@ -1762,7 +1812,7 @@ impl TableCatalogEntry {
             .collect();
         keys.extend(self.indexes.read().iter().map(|index| TableKey {
             columns: index.columns.clone(),
-            expressions: Some(index.expressions.clone()),
+            expressions: Some(index.key_expressions().to_vec()),
             names: index.names.clone(),
             primary_key: false,
             deferred: false,
@@ -2359,7 +2409,7 @@ impl TableCatalogEntry {
                 .filter(|index| index.unique)
                 .map(|index| TableKey {
                     columns: index.columns.clone(),
-                    expressions: Some(index.expressions.clone()),
+                    expressions: Some(index.key_expressions().to_vec()),
                     names: index.names.clone(),
                     primary_key: false,
                     deferred: false,

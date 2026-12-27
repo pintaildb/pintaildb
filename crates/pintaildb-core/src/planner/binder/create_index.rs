@@ -4,7 +4,7 @@
 //! Binds CREATE INDEX.
 
 use super::{Binder, Binding, binder_error};
-use crate::catalog::{IndexCatalogEntry, TableCatalogEntry, TableOrView, missing_entry};
+use crate::catalog::{IndexCatalogEntry, TableCatalogEntry, TableOrView, UnboundKey, missing_entry};
 use crate::planner::column_binding_resolver::resolve_expression;
 use crate::planner::expression::{BoundExpr, BoundExprKind, ColumnBinding};
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
@@ -228,22 +228,6 @@ impl Binder<'_> {
                 }
                 bound => bound?,
             };
-            // lambda functions need a ClientContext to execute, which appends and deletes do not have
-            let mut lambda = None;
-            key.clone().walk_mut(&mut |e| {
-                if let BoundExprKind::ListLambda { kind, .. } = &e.kind {
-                    lambda.get_or_insert(match kind {
-                        crate::planner::expression::LambdaKind::Transform => "list_transform",
-                        crate::planner::expression::LambdaKind::Filter => "list_filter",
-                        crate::planner::expression::LambdaKind::Reduce => "list_reduce",
-                    });
-                }
-            });
-            if let Some(name) = lambda {
-                return Err(binder_error(format!(
-                    "Index keys cannot contain lambda functions such as \"{name}\"."
-                )));
-            }
             key.clone().walk_mut(&mut |e| {
                 if let BoundExprKind::Reference(column) = e.kind
                     && !columns.contains(&column)
@@ -276,9 +260,37 @@ impl Binder<'_> {
                 sql: info.to_string(),
                 comment: None,
                 storage_version: None,
-                unresolved,
+                unbound: unresolved.map(|reason| Arc::new(UnboundKey::new(reason))),
             },
         )))
+    }
+
+    /// The key of `index`, whose file was opened without what it names, as this connection finds that now
+    /// (`IndexBinder::BindIndex` of an `UnboundIndex`).
+    pub fn bind_key_again(&self, table: &TableCatalogEntry, index: &IndexCatalogEntry) -> Result<Vec<BoundExpr>> {
+        index
+            .parsed
+            .iter()
+            .map(|expression| Ok(self.bind_index_expression(table, expression)?.0))
+            .collect()
+    }
+
+    /// That no key of an index of `table` is still to be bound, as the rows of the table then can't change.
+    pub(super) fn check_index_keys(&self, table: &TableCatalogEntry) -> Result<()> {
+        let indexes = table.indexes.read();
+        let unbound = indexes.iter().find_map(|index| Some((index, index.unbound_key()?)));
+        let Some((index, key)) = unbound else {
+            return Ok(());
+        };
+        Err(Error::new(
+            ErrorKind::Catalog,
+            format!(
+                "Cannot change table {}, as the key of its index {} can't be evaluated: {}",
+                sql_quoted_identifier(&table.name),
+                sql_quoted_identifier(&index.name),
+                key.reason()
+            ),
+        ))
     }
 
     /// `IndexBinder::BindExpression`.
@@ -341,6 +353,22 @@ impl Binder<'_> {
                 && (reads_time_zone(&bound) || casts_literal_to_time_zone(expression)))
         {
             return Err(binder_error(SIDE_EFFECTS));
+        }
+        // lambda functions need a ClientContext to execute, which appends and deletes do not have
+        let mut lambda = None;
+        bound.clone().walk_mut(&mut |e| {
+            if let BoundExprKind::ListLambda { kind, .. } = &e.kind {
+                lambda.get_or_insert(match kind {
+                    crate::planner::expression::LambdaKind::Transform => "list_transform",
+                    crate::planner::expression::LambdaKind::Filter => "list_filter",
+                    crate::planner::expression::LambdaKind::Reduce => "list_reduce",
+                });
+            }
+        });
+        if let Some(name) = lambda {
+            return Err(binder_error(format!(
+                "Index keys cannot contain lambda functions such as \"{name}\"."
+            )));
         }
         if super::table_constraints::invalid_key_type(&bound.return_type) {
             return Err(Error::new(

@@ -1216,6 +1216,22 @@ impl WriteAheadLog {
     /// `WriteCheckpoint`: before a checkpoint, for a crash during it to be told from one after it. It stays if the
     /// checkpoint fails, whether that has written the header or not, and nothing may be committed after it.
     pub fn mark_checkpoint(&mut self, path: &Path, root: MetaBlockPointer) -> Result<()> {
+        self.resume(path)?;
+        if self.file.is_some() {
+            // `WALStartCheckpoint`: with a marker in this log, one left from an earlier checkpoint would count
+            let mut second = path.as_os_str().to_owned();
+            second.push(".wal.checkpoint");
+            super::remove_if_there(Path::new(&second))?;
+            let mut records = Records(Vec::new(), self.version, 0, self.encryption.clone(), false, false);
+            records.entry(wal_type::CHECKPOINT, |s| s.write_property(101, "meta_block", &root));
+            records.entry(wal_type::WAL_FLUSH, |_| {});
+            self.append(path, &records.0)?;
+        }
+        Ok(())
+    }
+
+    /// Goes on with a log that was replayed, where what it committed ends. Whether there is a log to go on with.
+    pub fn resume(&mut self, path: &Path) -> Result<bool> {
         if self.file.is_none()
             && let Some(end) = self.replayed.take()
         {
@@ -1231,17 +1247,7 @@ impl WriteAheadLog {
             self.file = Some(file);
             self.size = end;
         }
-        if self.file.is_some() {
-            // `WALStartCheckpoint`: with a marker in this log, one left from an earlier checkpoint would count
-            let mut second = path.as_os_str().to_owned();
-            second.push(".wal.checkpoint");
-            super::remove_if_there(Path::new(&second))?;
-            let mut records = Records(Vec::new(), self.version, 0, self.encryption.clone(), false, false);
-            records.entry(wal_type::CHECKPOINT, |s| s.write_property(101, "meta_block", &root));
-            records.entry(wal_type::WAL_FLUSH, |_| {});
-            self.append(path, &records.0)?;
-        }
-        Ok(())
+        Ok(self.file.is_some())
     }
 
     /// All of `catalog` is in the file now, and the log file is gone.
