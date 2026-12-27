@@ -31,19 +31,6 @@
 - Joins, `IN` and `EXISTS` over UNION values no longer match two values whose member is NULL ([#235](https://github.com/pintaildb/pintaildb/pull/235)).
 - INSERT, UPDATE, DELETE and COPY inside `WITH` beside a `MERGE` are no longer dropped without an error: their changes were lost. They also
   work beside `CREATE TABLE ... AS` now ([#233](https://github.com/pintaildb/pintaildb/pull/233)).
-- A filter or join over `ORDER BY ... LIMIT` or `DISTINCT ON` in a subquery no longer fails with "value is out of range for the destination type" ([#234](https://github.com/pintaildb/pintaildb/pull/234)).
-- In the notebook, Explain analyze, export, and a chart or filter of the whole result no longer run a statement again
-  when it writes after `WITH`, such as `WITH c AS (...) INSERT ...`: each repeated the write ([#225](https://github.com/pintaildb/pintaildb/pull/225)).
-- Generated columns read the right columns after an earlier column is dropped, UPDATE refuses values they cannot be computed from, and they match a GROUP BY of their expression ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
-- ALTER TABLE ... ALTER ... TYPE looks up types and macros in the schema of the table first, so it no longer depends on the current schema ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
-- Views on a query with an ORDER BY or LIMIT around another one keep both in their text, and COMMENT reads the escapes of `E'...'` strings ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
-- Fields can be added to structs that contain a struct without fields, and a struct is refused as the default of a new list or map field ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
-- Built-in types and the tables of foreign keys can be named with their database, as in `d.main.integer` and `REFERENCES d.parent(i)` ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
-- With `show_behavior = 'setting'`, `SHOW main.t` no longer describes a table ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
-- A macro that a DEFAULT or CHECK of a table uses can no longer be dropped or replaced, which broke inserts once the database was opened again ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
-- Joins, `IN` and `EXISTS` over UNION values no longer match two values whose member is NULL ([#235](https://github.com/pintaildb/pintaildb/pull/235)).
-- INSERT, UPDATE, DELETE and COPY inside `WITH` beside a `MERGE` are no longer dropped without an error: their changes were lost. They also
-  work beside `CREATE TABLE ... AS` now ([#233](https://github.com/pintaildb/pintaildb/pull/233)).
 - Deeply nested CTEs, subqueries and parenthesized joins no longer take exponential time to parse ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
 - INSERT, UPDATE and DELETE in a WITH clause can read the CTEs before them ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
 - `to_json` and JSON files write a DECIMAL such as `0.5::DECIMAL(18,18)` with its leading zero ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
@@ -53,6 +40,12 @@
 - A filter or join over `ORDER BY ... LIMIT` or `DISTINCT ON` in a subquery no longer fails with "value is out of range for the destination type" ([#234](https://github.com/pintaildb/pintaildb/pull/234)).
 - In the notebook, Explain analyze, export, and a chart or filter of the whole result no longer run a statement again
   when it writes after `WITH`, such as `WITH c AS (...) INSERT ...`: each repeated the write ([#225](https://github.com/pintaildb/pintaildb/pull/225)).
+- Generated columns read the right columns after an earlier column is dropped, UPDATE refuses values they cannot be computed from, and they match a GROUP BY of their expression ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- ALTER TABLE ... ALTER ... TYPE looks up types and macros in the schema of the table first, so it no longer depends on the current schema ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- Views on a query with an ORDER BY or LIMIT around another one keep both in their text, and COMMENT reads the escapes of `E'...'` strings ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- Fields can be added to structs that contain a struct without fields, and a struct is refused as the default of a new list or map field ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- Built-in types and the tables of foreign keys can be named with their database, as in `d.main.integer` and `REFERENCES d.parent(i)` ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- With `show_behavior = 'setting'`, `SHOW main.t` no longer describes a table ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 - A macro that a DEFAULT or CHECK of a table uses can no longer be dropped or replaced, which broke inserts once the database was opened again. `DROP MACRO ... CASCADE` drops the tables that use the macro, with their rows, but no longer those that only call another function of the same name ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 
 ### Performance
