@@ -5,5 +5,6 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_FAMILY").is_ok_and(|family| family == "wasm") {
         println!("cargo::rustc-link-arg-bins=-zstack-size={}", 64 << 20);
+        println!("cargo::rustc-link-arg-cdylib=-zstack-size={}", 64 << 20);
     }
 }

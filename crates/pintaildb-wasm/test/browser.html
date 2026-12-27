@@ -1,0 +1,103 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>running</title>
+<h1>PintailDB in this browser</h1>
+<pre id="out"></pre>
+<script type="module">
+  // Serve the folder above (python3 -m http.server) and open test/browser.html; the title tells how it went.
+  import { PintailDB } from '../js/index.js';
+
+  const out = document.getElementById('out');
+  const say = (line) => out.append(`${line}\n`);
+  const text = (value) => JSON.stringify(value, (_, v) =>
+    typeof v === 'bigint' ? `${v}n` : v instanceof Map ? { map: [...v] } : v instanceof Uint8Array ? { bytes: [...v] }
+      : typeof v === 'number' && !Number.isFinite(v) ? String(v) : v);
+  let failed = 0;
+  const test = async (name, work, wanted) => {
+    const start = performance.now();
+    let got;
+    try {
+      got = text(await work());
+    } catch (error) {
+      got = `Error: ${error.message.split('\n')[0]}`;
+    }
+    const ok = typeof wanted === 'string' ? got.startsWith(wanted) : got === text(wanted);
+    if (!ok) failed++;
+    say(`${ok ? 'ok    ' : 'FAILED'} ${name} (${(performance.now() - start).toFixed(0)} ms)${ok ? '' : `\n  got    ${got}\n  wanted ${text(wanted)}`}`);
+  };
+
+  const started = performance.now();
+  const db = await PintailDB.open();
+  const con = await db.connect();
+  say(`opened version ${db.version} in ${(performance.now() - started).toFixed(0)} ms`);
+  const rows = async (...query) => (await con.query(...query)).rows;
+
+  await test('constant', () => con.query('SELECT 42 AS answer'), { columns: [{ name: 'answer', type: 'INTEGER' }], rows: [{ answer: 42 }] });
+  await test('values', () => rows(`SELECT 9007199254740993 AS a, 1.50 AS b, 'inf'::DOUBLE AS c, '\\xAB'::BLOB AS d, NULL AS e,
+    true AS f, DATE '2026-12-28' AS g, 'ü"' AS h`), [{ a: 9007199254740993n, b: '1.50', c: Infinity, d: new Uint8Array([0xab]), e: null, f: true, g: '2026-12-28', h: 'ü"' }]);
+  await test('nested', () => rows("SELECT [1, NULL] AS a, {'x': 1::BIGINT, 'y': ['b']} AS b, MAP {'k': 2::BIGINT} AS c"),
+    [{ a: [1, null], b: { x: 1n, y: ['b'] }, c: new Map([['k', 2n]]) }]);
+  await test('same name twice', () => rows('SELECT 1 AS a, 2 AS a'), [{ a: 1, a_1: 2 }]);
+  await test('no rows', () => rows('SELECT 1 AS a WHERE false'), []);
+  await test('parameters', () => rows('SELECT ? AS a, ? AS b, ? AS c, ? AS d, ? AS e',
+    [1, 'x', 5n, new Uint8Array([1, 2]), new Date(0)]), [{ a: 1, b: 'x', c: 5n, d: new Uint8Array([1, 2]), e: '1970-01-01 00:00:00' }]);
+  await test('named parameters', () => rows('SELECT $x || $y AS z', { x: 'a', y: 'b' }), [{ z: 'ab' }]);
+  await test('error', () => rows('SELECT nothing'), 'Error: Binder Error');
+  await test('after an error', () => rows('SELECT 1 AS a'), [{ a: 1 }]);
+  await test('transaction', async () => {
+    await con.query('CREATE TABLE t (a INTEGER); BEGIN; INSERT INTO t VALUES (1); ROLLBACK; INSERT INTO t VALUES (2)');
+    return rows('FROM t');
+  }, [{ a: 2 }]);
+  await test('a second connection', async () => {
+    const other = await db.connect();
+    const found = (await other.query('SELECT count(*) AS n FROM t')).rows;
+    await other.close();
+    return found;
+  }, [{ n: 1n }]);
+  await test('groups of 1 million rows', () => rows('SELECT count(*) AS n, max(s) AS m FROM (SELECT range % 1000 AS g, sum(range) AS s FROM range(1000000) GROUP BY g)'), [{ n: 1000n, m: 500499000n }]);
+  await test('join', () => rows('SELECT count(*) AS n FROM range(100000) a JOIN range(0, 200000, 2) b ON a.range = b.range'), [{ n: 50000n }]);
+  await test('100000 rows', async () => (await rows('SELECT range AS a, range::VARCHAR AS b FROM range(100000)')).length, 100000);
+  await test('arrow', async () => (await con.queryArrow('SELECT range AS a, range::VARCHAR AS b FROM range(100000)')).length > 1_000_000, true);
+  await test('a CSV file as text', async () => {
+    await db.registerFile('people.csv', 'name,age\nAda,36\nAlan,41\n');
+    return rows("SELECT sum(age)::INTEGER AS s FROM 'people.csv'");
+  }, [{ s: 77 }]);
+  await test('a CSV file as Blob', async () => {
+    await db.registerFile('blob.csv', new Blob(['a\n', '1\n'.repeat(100000)]));
+    return rows("SELECT sum(a)::INTEGER AS s FROM 'blob.csv'");
+  }, [{ s: 100000 }]);
+  await test('Parquet out and in', async () => {
+    await con.query("COPY (SELECT range AS a FROM range(100000)) TO 'out.parquet'");
+    await db.registerFile('in.parquet', new Blob([await db.readFile('out.parquet')]));
+    return rows("SELECT sum(a) AS s FROM 'in.parquet'");
+  }, [{ s: 4999950000n }]);
+  await test('a database file', async () => {
+    await con.query("ATTACH 'x.db' AS x; CREATE TABLE x.t AS SELECT range AS a FROM range(1000); DETACH x");
+    const second = await PintailDB.open({ path: 'x.db', files: { 'x.db': await db.readFile('x.db') } });
+    const found = (await (await second.connect()).query('SELECT sum(a) AS s FROM t')).rows;
+    await second.close();
+    return found;
+  }, [{ s: 499500n }]);
+  await test('files', async () => {
+    await db.removeFile('out.parquet');
+    return (await db.listFiles()).map((file) => file.name).sort();
+  }, ['blob.csv', 'in.parquet', 'people.csv', 'x.db']);
+  await test('45 brackets', () => rows(`SELECT ${'('.repeat(45)}1${')'.repeat(45)} AS a`), [{ a: 1 }]);
+  await test('45 subqueries', () => rows(`${'SELECT * FROM ('.repeat(45)}SELECT 1 AS a${')'.repeat(45)}`), [{ a: 1 }]);
+  await test('200 brackets', () => rows(`SELECT ${'('.repeat(200)}1${')'.repeat(200)}`), 'Error: Parser Error: Brackets nest deeper');
+  await test('over the memory limit', () => rows("SELECT count(*) FROM (SELECT DISTINCT range::VARCHAR || repeat('x', 200) FROM range(20000000))"), 'Error: Out of Memory Error');
+  await test('after that', () => rows('SELECT 1 AS a'), [{ a: 1 }]);
+  await test('a query is stopped', async () => {
+    const second = await PintailDB.open();
+    const running = (await second.connect()).query('SELECT count(*) FROM range(1000000) a, range(1000000) b WHERE a.range + b.range = 7');
+    setTimeout(() => second.terminate(), 200);
+    return running;
+  }, 'Error: the database was terminated');
+  await test('close', async () => {
+    await db.close();
+    return rows('SELECT 1');
+  }, 'Error: the database is closed');
+
+  say(failed ? `${failed} failed` : 'all passed');
+  document.title = failed ? 'failed' : 'all passed';
+</script>

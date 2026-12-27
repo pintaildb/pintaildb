@@ -18,7 +18,7 @@ reference = ["reference-api", "libduckdb-sys/bundled", "libduckdb-sys/parquet", 
 reference-api = ["dep:libduckdb-sys"]
 
 [dependencies]
-pintaildb = { path = "../../crates/pintaildb", default-features = false }
+pintaildb = { path = "../../crates/pintaildb", default-features = false, features = ["extensions"] }
 clap.workspace = true
 md-5.workspace = true
 regex.workspace = true

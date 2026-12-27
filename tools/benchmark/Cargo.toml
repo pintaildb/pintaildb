@@ -21,7 +21,7 @@ path = "src/main.rs"
 [dependencies]
 sqllogictest = { path = "../sqllogictest" }
 # the TPC-H and TPC-DS generators of datagen.rs
-pintaildb = { path = "../../crates/pintaildb", default-features = false }
+pintaildb = { path = "../../crates/pintaildb", default-features = false, features = ["extensions"] }
 regex.workspace = true
 walkdir.workspace = true
 

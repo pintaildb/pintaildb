@@ -2687,8 +2687,12 @@ dependencies = [
 name = "pintaildb-wasm"
 version = "0.3.0"
 dependencies = [
+ "arrow-ipc",
+ "pintaildb",
  "pintaildb-common",
  "pintaildb-main",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
