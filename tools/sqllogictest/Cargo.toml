@@ -24,7 +24,8 @@ md-5.workspace = true
 regex.workspace = true
 walkdir.workspace = true
 libc.workspace = true
-libduckdb-sys = { workspace = true, optional = true }
+# Only for the `reference` features, which add `bundled`, `parquet` and `json`; PintailDB itself never uses it.
+libduckdb-sys = { version = "1.20001.0", default-features = false, features = ["capi-v1"], optional = true }
 
 [lints]
 workspace = true
