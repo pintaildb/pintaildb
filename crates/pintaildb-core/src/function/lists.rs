@@ -9,6 +9,7 @@ use super::aggregates::{StateList, value_key_buffer, value_keys};
 use super::binder::{as_bound_before, bind_aggregate_function, expression_return_type};
 use super::bit_functions::strict_rows;
 use super::combine_types::force_max_logical_type;
+use super::generic::{SliceBound, clamp_slice};
 use super::nested::{bound_function, row_wise};
 use crate::execution::expression_executor::{evaluate_scalar, execute};
 use crate::planner::expression::{BoundExpr, BoundExprKind};
@@ -150,6 +151,8 @@ struct Lists<'a> {
     /// `None` for a NULL
     entries: Vec<Option<ListEntry>>,
     elements: &'a Vector,
+    /// how many elements that vector has
+    size: usize,
 }
 
 impl<'a> Lists<'a> {
@@ -169,6 +172,7 @@ impl<'a> Lists<'a> {
         Self {
             entries,
             elements: stored.list_child(),
+            size: stored.list_size(),
         }
     }
 
@@ -337,6 +341,97 @@ fn search_native<T: NativeType + DuckOrd>(
         };
         found(row, place);
     }
+}
+
+/// `ArraySliceFunction` of lists: `list[begin:end]` and `list[begin:end:step]`. A slice without a step is an entry of
+/// its own for elements that stay where they are, if enough of them are in use; else, and with a step, the result has
+/// only the elements of its slices.
+pub(super) fn list_slice(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    let (count, constant) = distinct_rows(args);
+    let lists = Lists::new(args.column(0), count);
+    let (begins, ends) = (
+        SliceBound::new(args.column(1), count),
+        SliceBound::new(args.column(2), count),
+    );
+    let steps = (args.column_count() > 3).then(|| SliceBound::new(args.column(3), count));
+    result.prepare_flat(count.max(1));
+    let mut nulls = Vec::new();
+    // with steps, the elements of the slices so far
+    let mut stepped: Vec<u32> = Vec::new();
+    let mut used = 0;
+    for (row, slot) in result.data_mut::<ListEntry>()[..count].iter_mut().enumerate() {
+        *slot = ListEntry::default();
+        let step = match &steps {
+            // (one left out is 1)
+            Some(steps) => steps.at(row).map(|step| step.unwrap_or(1)),
+            None => Some(1),
+        };
+        let (Some(entry), Some(begin), Some(end), Some(step)) =
+            (lists.entries[row], begins.at(row), ends.at(row), step)
+        else {
+            nulls.push(row);
+            continue;
+        };
+        if step == 0 {
+            return Err(Error::new(ErrorKind::InvalidInput, "Slice step cannot be zero"));
+        }
+        // a negative step walks from `begin` down to `end`
+        let (lower, upper) = if step < 0 { (end, begin) } else { (begin, end) };
+        let (begin, end) = clamp_slice(lower, upper, entry.length as i64);
+        let (begin, end) = (entry.offset + begin as u64, entry.offset + end as u64);
+        if steps.is_none() {
+            if end > begin {
+                *slot = ListEntry::new(begin, end - begin);
+                used += (end - begin) as usize;
+            }
+            continue;
+        }
+        let start = stepped.len();
+        let by = step.unsigned_abs() as usize;
+        if step < 0 {
+            stepped.extend((begin..end).rev().step_by(by).map(|at| at as u32));
+        } else {
+            stepped.extend((begin..end).step_by(by).map(|at| at as u32));
+        }
+        *slot = ListEntry::new(start as u64, (stepped.len() - start) as u64);
+    }
+    let taken = if steps.is_some() {
+        Some(stepped)
+    } else if used < lists.size / 2 {
+        // what reads the elements of the result does not go through all the others
+        let mut taken = Vec::with_capacity(used);
+        for slot in &mut result.data_mut::<ListEntry>()[..count] {
+            let start = taken.len() as u64;
+            taken.extend((slot.offset..slot.offset + slot.length).map(|at| at as u32));
+            slot.offset = start;
+        }
+        Some(taken)
+    } else {
+        None
+    };
+    let mut elements = lists.elements.clone();
+    let size = match taken {
+        Some(taken) => {
+            let size = taken.len();
+            elements.slice(&SelectionVector::from_vec(taken), size);
+            elements.flatten(size);
+            size
+        }
+        None => {
+            // (elements in a dictionary)
+            elements.flatten(lists.size);
+            lists.size
+        }
+    };
+    *result.list_child_mut() = elements;
+    result.set_list_size(size);
+    for row in nulls {
+        result.set_null(row, true);
+    }
+    if constant {
+        result.set_constant();
+    }
+    Ok(())
 }
 
 fn list_contains(args: &DataChunk, result: &mut Vector) -> Result<()> {
@@ -1127,6 +1222,7 @@ pub fn bind_list_function(name: &str, children: Vec<BoundExpr>) -> Result<BoundE
 
 #[cfg(test)]
 mod tests {
+    use super::super::generic::tests::{array_slice_by_value, slice_bounds};
     use super::*;
     use rayon::prelude::*;
 
@@ -1501,6 +1597,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Slices of lists are those of a `Value` at a time, without a step and with one, and the elements they have are
+    /// all in the result.
+    #[test]
+    fn slices_like_each_value() {
+        let steps = [None, Some(1), Some(2), Some(-1), Some(-3), Some(i64::MIN), Some(0)];
+        let mut steps: Vec<Option<Vector>> = steps
+            .map(|step| step.map(|step| Vector::constant(&Value::bigint(step))))
+            .into();
+        steps.push(Some(Vector::constant_null(LogicalType::BIGINT)));
+        // a step left out, and another in each row
+        let bounds = slice_bounds(ROWS);
+        steps.push(Some(bounds[0].clone()));
+        let mut each = Vector::new(LogicalType::BIGINT, ROWS);
+        (0..ROWS).for_each(|i| each.set_value(i, &Value::bigint([1, -1, 2, -2][i % 4])).unwrap());
+        steps.push(Some(each));
+        types().into_par_iter().enumerate().for_each(|(t, ty)| {
+            for (k, (kind, lists)) in lists(&ty).into_iter().enumerate() {
+                let list = lists.logical_type().clone();
+                for (b, begin) in bounds.iter().enumerate() {
+                    for (e, end) in bounds.iter().enumerate() {
+                        for (s, step) in steps.iter().enumerate() {
+                            // a part of them for each type, each of them for some
+                            if (t + k + b * 3 + e + s) % 5 != 0 {
+                                continue;
+                            }
+                            let mut columns = vec![lists.clone(), begin.clone(), end.clone()];
+                            columns.extend(step.clone());
+                            let args = DataChunk::from_columns(columns, ROWS);
+                            let what = format!("{ty}, {kind}, bounds {b} and {e}, step {s}");
+                            assert_same(&what, &args, &list, list_slice, array_slice_by_value);
+                            let mut result = Vector::new(list.clone(), 1);
+                            if list_slice(&args, &mut result).is_err() {
+                                continue;
+                            }
+                            result.flatten(ROWS);
+                            let size = result.list_size();
+                            assert!(size <= result.list_child().capacity(), "{what}");
+                            for entry in &result.data::<ListEntry>()[..ROWS] {
+                                assert!((entry.offset + entry.length) as usize <= size, "{what}");
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 
     /// Every aggregate that takes a list's elements gives what it gave a `Value` at a time, whether the lists go into
