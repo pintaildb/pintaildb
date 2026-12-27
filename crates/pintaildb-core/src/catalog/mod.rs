@@ -23,11 +23,13 @@ pub mod default_types;
 pub mod defaults;
 mod defaults_table;
 mod fork;
+mod macro_calls;
 pub use fork::failed_commit;
 mod row_ids;
 pub mod trigger;
 mod used_types;
 pub use fork::{CatalogVersions, Fork, RowVersions, TableOrigin, tick};
+pub use macro_calls::{IsBuiltIn, TableDependent, table_dependents};
 pub use row_ids::{IdSet, MAX_ROW_ID, RowIds};
 pub use trigger::{TriggerCatalogEntry, TriggerEvent, TriggerForEach, TriggerTiming};
 pub use used_types::UsedType;
@@ -1781,6 +1783,28 @@ impl TableCatalogEntry {
         self.local_keys_from.lock().is_some_and(|from| position >= from)
     }
 
+    /// Whether a default or a CHECK of the table calls `sequence`.
+    pub fn uses_sequence(&self, sequence: &SequenceCatalogEntry) -> bool {
+        let mut uses = false;
+        let mut look = |expression: &BoundExpr| {
+            expression.clone().walk_mut(&mut |e| {
+                if let BoundExprKind::Sequence { sequence: called, .. } = &e.kind {
+                    uses |= called.is_same(sequence);
+                }
+            });
+        };
+        self.columns
+            .iter()
+            .filter_map(|c| c.default_value.as_ref())
+            .for_each(&mut look);
+        for constraint in &self.constraints {
+            if let TableConstraint::Check { expression, .. } = constraint {
+                look(expression);
+            }
+        }
+        uses
+    }
+
     /// Whether a PRIMARY KEY or UNIQUE of the table is DEFERRED, which a commit checks.
     pub fn has_deferred_keys(&self) -> bool {
         if self
@@ -2681,13 +2705,39 @@ pub struct SequenceCatalogEntry {
     /// shared with the entry a `COMMENT ON SEQUENCE` replaces it by, whose counter it is
     data: Arc<Mutex<SequenceData>>,
     /// `ALTER SEQUENCE ... OWNED BY`: the table or sequence of its schema that owns it, which
-    /// takes it along when dropped (an ownership dependency, not transactional here)
-    owner: Mutex<Option<(&'static str, String)>>,
+    /// takes it along when dropped (an ownership dependency, which is not saved)
+    owner: Option<(&'static str, String)>,
     /// What `COMMENT ON SEQUENCE` said.
     pub comment: Option<String>,
 }
 
 impl SequenceCatalogEntry {
+    /// Whether the entry `name` of the kind `kind` owns it.
+    fn is_owned_by(&self, kind: &str, name: &str) -> bool {
+        let owner = self.owner.as_ref();
+        owner.is_some_and(|(k, o)| *k == kind && o.eq_ignore_ascii_case(name))
+    }
+
+    /// This sequence as an entry of its own, for a transaction that others don't see, owned by `name`.
+    fn with_owner(&self, kind: &'static str, name: &str) -> Arc<Self> {
+        Arc::new(Self {
+            name: self.name.clone(),
+            data: Arc::clone(&self.data),
+            owner: Some((kind, name.to_string())),
+            comment: self.comment.clone(),
+        })
+    }
+
+    /// Whether `other` is this sequence, though its comment or owner can have changed.
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data)
+    }
+
+    /// Whether what a file says of `other` is what it says of this one, the state aside: who owns it is not saved.
+    pub fn is_stored_as(&self, other: &Self) -> bool {
+        self.is_same(other) && self.comment == other.comment
+    }
+
     /// Its state, for a checkpoint.
     pub fn data(&self) -> SequenceData {
         self.data.lock().clone()
@@ -3216,7 +3266,7 @@ impl SchemaCatalogEntry {
         let replacement = SequenceCatalogEntry {
             name: sequence.name.clone(),
             data: Arc::clone(&sequence.data),
-            owner: Mutex::new(sequence.owner.lock().clone()),
+            owner: sequence.owner.clone(),
             comment,
         };
         sequences.insert(key(name), Arc::new(replacement));
@@ -3442,7 +3492,7 @@ impl SchemaCatalogEntry {
         let sequence = SequenceCatalogEntry {
             name: name.to_string(),
             data: Arc::new(Mutex::new(data)),
-            owner: Mutex::new(None),
+            owner: None,
             comment: None,
         };
         sequences.insert(key(name), Arc::new(sequence));
@@ -3464,12 +3514,7 @@ impl SchemaCatalogEntry {
             .sequences
             .read()
             .values()
-            .filter(|s| {
-                s.owner
-                    .lock()
-                    .as_ref()
-                    .is_some_and(|(k, o)| *k == kind && o.eq_ignore_ascii_case(owner))
-            })
+            .filter(|s| s.is_owned_by(kind, owner))
             .map(|s| s.name.clone())
             .collect();
         for sequence in owned {
@@ -3478,14 +3523,21 @@ impl SchemaCatalogEntry {
     }
 
     /// A renamed table or sequence keeps what it owns.
-    pub fn rename_owner(&self, kind: &str, old_name: &str, new_name: &str) {
-        for sequence in self.sequences.read().values() {
-            let mut owner = sequence.owner.lock();
-            if let Some((k, o)) = owner.as_mut()
-                && *k == kind
-                && o.eq_ignore_ascii_case(old_name)
+    pub fn rename_owner(&self, kind: &'static str, old_name: &str, new_name: &str) {
+        for sequence in self.sequences.write().values_mut() {
+            if sequence.is_owned_by(kind, old_name) {
+                *sequence = sequence.with_owner(kind, new_name);
+            }
+        }
+    }
+
+    /// `sequence` of this schema gets the owner that `from`, the same one in a transaction, has.
+    fn take_owner(&self, from: &SequenceCatalogEntry) {
+        for sequence in self.sequences.write().values_mut() {
+            if sequence.is_same(from)
+                && let Some((kind, name)) = &from.owner
             {
-                *o = new_name.to_string();
+                *sequence = sequence.with_owner(kind, name);
             }
         }
     }
@@ -3511,48 +3563,48 @@ impl SchemaCatalogEntry {
                     }
                 },
             };
-        // the owner may not be owned itself
-        if let Some(sequence) = &owner.2
-            && let Some((_, by)) = sequence.owner.lock().as_ref()
-        {
-            return Err(dependency(format!(
-                "{} can not become the owner, it is already owned by {}",
-                sql_quoted_identifier(&owner.1),
-                sql_quoted_identifier(by)
-            )));
+        if let Some(sequence) = &owner.2 {
+            if sequence.is_same(&entry) {
+                return Err(dependency(format!(
+                    "{} can not become its own owner",
+                    sql_quoted_identifier(&entry.name)
+                )));
+            }
+            // the owner may not be owned itself
+            if let Some((_, by)) = &sequence.owner {
+                return Err(dependency(format!(
+                    "{} can not become the owner, it is already owned by {}",
+                    sql_quoted_identifier(&owner.1),
+                    sql_quoted_identifier(by)
+                )));
+            }
         }
         // nor may the entry own others
-        if let Some(owned) = self.sequences.read().values().find(|s| {
-            s.owner
-                .lock()
-                .as_ref()
-                .is_some_and(|(k, o)| *k == "sequence" && o.eq_ignore_ascii_case(&entry.name))
-        }) {
+        let mut sequences = self.sequences.write();
+        if let Some(owned) = sequences.values().find(|s| s.is_owned_by("sequence", &entry.name)) {
             return Err(dependency(format!(
                 "{} already owns {}. Cannot have circular dependencies",
                 sql_quoted_identifier(&entry.name),
                 sql_quoted_identifier(&owned.name)
             )));
         }
-        let mut current = entry.owner.lock();
-        if let Some((kind, by)) = current.as_ref()
-            && !(*kind == owner.0 && by.eq_ignore_ascii_case(&owner.1))
-        {
-            return Err(dependency(format!(
+        match &entry.owner {
+            Some((kind, by)) if !(*kind == owner.0 && by.eq_ignore_ascii_case(&owner.1)) => Err(dependency(format!(
                 "{} is already owned by {}",
                 sql_quoted_identifier(&entry.name),
                 sql_quoted_identifier(by)
-            )));
+            ))),
+            Some(_) => Ok(()),
+            None => {
+                sequences.insert(key(name), entry.with_owner(owner.0, &owner.1));
+                Ok(())
+            }
         }
-        *current = Some((owner.0, owner.1));
-        Ok(())
     }
 
     /// The entry that owns the sequence `name`, as its kind and name, if one does.
     fn owner_of(&self, name: &str) -> Option<(&'static str, String)> {
-        let sequence = self.get_sequence(name)?;
-        let owner = sequence.owner.lock();
-        owner.clone()
+        self.get_sequence(name)?.owner.clone()
     }
 
     pub fn get_macro(&self, name: &str, table_macro: bool) -> Option<Arc<MacroCatalogEntry>> {
@@ -3623,37 +3675,14 @@ impl SchemaCatalogEntry {
 
     /// The tables of this schema whose defaults or CHECK constraints call `current`, a sequence of any schema.
     fn tables_using_sequence_entry(&self, current: &Arc<SequenceCatalogEntry>) -> Vec<String> {
-        let current = current.clone();
-        let mut users = Vec::new();
-        for entry in self.tables.read().values() {
-            let TableOrView::Table(table) = entry else {
-                continue;
-            };
-            let mut uses = false;
-            for column in &table.columns {
-                let Some(default_value) = &column.default_value else {
-                    continue;
-                };
-                default_value.clone().walk_mut(&mut |e| {
-                    if let BoundExprKind::Sequence { sequence, .. } = &e.kind {
-                        uses |= Arc::ptr_eq(sequence, &current);
-                    }
-                });
-            }
-            for constraint in &table.constraints {
-                if let TableConstraint::Check { expression, .. } = constraint {
-                    expression.clone().walk_mut(&mut |e| {
-                        if let BoundExprKind::Sequence { sequence, .. } = &e.kind {
-                            uses |= Arc::ptr_eq(sequence, &current);
-                        }
-                    });
-                }
-            }
-            if uses {
-                users.push(table.name.clone());
-            }
-        }
-        users
+        self.tables
+            .read()
+            .values()
+            .filter_map(|entry| match entry {
+                TableOrView::Table(table) if table.uses_sequence(current) => Some(table.name.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// An index whose expressions call the macro `name`, which keeps it from going

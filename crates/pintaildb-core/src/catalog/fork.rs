@@ -13,8 +13,9 @@
 use super::TEMP_SCHEMA;
 use super::row_ids::{MAX_ROW_ID, RowIds};
 use super::{
-    Catalog, CatalogSnapshot, ForeignKey, IndexCatalogEntry, ReferencedTable, SchemaCatalogEntry, SchemaEntries,
-    TableCatalogEntry, TableConstraint, TableOrView, key,
+    Catalog, CatalogSnapshot, ForeignKey, IndexCatalogEntry, IsBuiltIn, ReferencedTable, SchemaCatalogEntry,
+    SchemaEntries, SequenceCatalogEntry, TableCatalogEntry, TableConstraint, TableOrView, TriggerCatalogEntry, key,
+    table_dependents,
 };
 use crate::execution::constraints;
 use crate::storage::appended::{self, AppendedPart, AppendedTable};
@@ -26,6 +27,7 @@ use pintaildb_common::types::LogicalType;
 use pintaildb_common::value::Value;
 use pintaildb_common::vector::DataChunk;
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
+use pintaildb_parser::ast::sql_quoted_identifier;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -445,6 +447,13 @@ struct ChangedEntry {
     table: Option<String>,
 }
 
+/// A schema as it was when the transaction started, as it is in the transaction, and as it is now.
+type SharedSchema<'a> = (
+    &'a SchemaEntries,
+    Option<Arc<SchemaCatalogEntry>>,
+    Option<Arc<SchemaCatalogEntry>>,
+);
+
 /// Whether `new` is what `old` is, changed rows aside.
 fn same_table_entry(old: &TableOrView, new: &TableOrView) -> bool {
     match (old, new) {
@@ -539,7 +548,8 @@ fn changed_entries(base: &[SchemaEntries], catalog: &Catalog) -> Vec<ChangedEntr
             &name,
             &saved.sequences,
             &sequences,
-            Arc::ptr_eq,
+            // who owns one is not part of it: `check_owners`
+            |a, b| a.is_stored_as(b),
             &mut found,
         );
         for (index, prefix) in ["macro", "table macro"].iter().enumerate() {
@@ -1013,10 +1023,13 @@ impl Fork {
     }
 
     /// `DuckTransactionManager::CommitTransaction`. Whoever calls this keeps everyone else out.
-    pub fn commit(&self) -> Result<()> {
+    /// `is_built_in` tells functions from macros in the expressions of tables.
+    pub fn commit(&self, is_built_in: IsBuiltIn) -> Result<()> {
         let entries = self.changed_entries();
         let changed: HashSet<&str> = entries.iter().map(|entry| entry.key.as_str()).collect();
         self.check_drops(&entries)?;
+        self.check_dependencies(is_built_in)?;
+        let owners = self.check_owners()?;
         // the DEFERRED keys among the rows as the transaction leaves them, also of the tables it
         // created or altered; `prepare_table` checks the rows of others with them
         for table in self.catalog.deferred_tables() {
@@ -1124,6 +1137,11 @@ impl Fork {
         // from here on nothing fails: what is applied is seen by all, and the next commit would save it
         let now = tick();
         self.apply_entries(&entries, now);
+        for (schema, sequence) in owners {
+            if let Some(schema) = self.database.get_schema(&schema) {
+                schema.take_owner(&sequence);
+            }
+        }
         for PreparedTable { fork, change } in prepared {
             let origin = fork.origin.as_ref().expect("only tables of the database get here");
             origin.apply(&fork, change.expect("only changes get here"), now)?;
@@ -1167,6 +1185,274 @@ impl Fork {
             }
         }
         Ok(())
+    }
+
+    /// The schemas that the database had when the transaction started, still has and shares with others, each with what
+    /// it was, is in the transaction (nothing if dropped), and is now.
+    fn shared_schemas(&self) -> Vec<SharedSchema<'_>> {
+        let own = self.catalog.schemas.read();
+        let live = self.database.schema_map();
+        let shared = self.base.iter().map(|saved| (saved, saved.schema.key()));
+        shared
+            .filter(|(_, name)| name != TEMP_SCHEMA)
+            .map(|(saved, name)| (saved, own.get(&name).cloned(), live.get(&name).cloned()))
+            .collect()
+    }
+
+    /// `DependencyManager::VerifyCommitDrop` and its like for new entries: a table that this transaction made uses
+    /// sequences and macros that are still there, and nothing that others made since uses one that it dropped.
+    fn check_dependencies(&self, is_built_in: IsBuiltIn) -> Result<()> {
+        let schemas = self.shared_schemas();
+        // the tables that only one side has, of the transaction or of the others
+        let new_tables = |own: bool| -> Vec<(Arc<SchemaCatalogEntry>, Arc<TableCatalogEntry>)> {
+            let mut found = Vec::new();
+            let all = if own {
+                self.catalog.schemas()
+            } else {
+                self.database.schemas()
+            };
+            for schema in all.into_iter().filter(|schema| schema.key() != TEMP_SCHEMA) {
+                let name = schema.key();
+                let saved = self.base.iter().find(|saved| saved.schema.key() == name);
+                for (key, entry) in schema.tables.read().iter() {
+                    let old = saved.and_then(|saved| saved.tables.get(key));
+                    if let TableOrView::Table(table) = entry
+                        && !old.is_some_and(|old| same_table_entry(old, entry))
+                    {
+                        found.push((schema.clone(), table.clone()));
+                    }
+                }
+            }
+            found
+        };
+        let (mut own_tables, mut live_tables) = (None, None);
+        for (saved, own, live) in &schemas {
+            let schema = saved.schema.ident();
+            let sequence_in = |schema: &Option<Arc<SchemaCatalogEntry>>, sequence: &SequenceCatalogEntry| {
+                let schema = schema.as_ref();
+                schema.is_some_and(|schema| schema.sequences.read().values().any(|s| s.is_same(sequence)))
+            };
+            for (key, sequence) in &saved.sequences {
+                let (in_own, in_live) = (sequence_in(own, sequence), sequence_in(live, sequence));
+                if in_own && !in_live {
+                    let tables = own_tables.get_or_insert_with(|| new_tables(true));
+                    if tables.iter().any(|(_, table)| table.uses_sequence(sequence)) {
+                        let again = live
+                            .as_ref()
+                            .is_some_and(|live| live.sequences.read().contains_key(key));
+                        return Err(gone_subject(&sequence.name, again));
+                    }
+                } else if in_live && !in_own {
+                    let tables = live_tables.get_or_insert_with(|| new_tables(false));
+                    if tables.iter().any(|(_, table)| table.uses_sequence(sequence)) {
+                        return Err(kept_from_drop(&sequence.name));
+                    }
+                }
+            }
+            for (key, entry) in &saved.macros[0] {
+                let of = |schema: &Option<Arc<SchemaCatalogEntry>>| {
+                    schema
+                        .as_ref()
+                        .and_then(|schema| schema.macros[0].read().get(key).cloned())
+                };
+                // (another one of the same name does as well, as tables look a macro up by its name)
+                let (in_own, in_live) = (of(own).is_some(), of(live).is_some());
+                if in_own == in_live {
+                    continue;
+                }
+                let tables = if in_own {
+                    own_tables.get_or_insert_with(|| new_tables(true))
+                } else {
+                    live_tables.get_or_insert_with(|| new_tables(false))
+                };
+                // (as the side of the tables finds the macro. One that may be meant counts, as only the commit fails)
+                let catalog = if in_own { &self.catalog } else { &self.database };
+                let called = !tables.is_empty()
+                    && table_dependents(catalog, &schema, &entry.name, is_built_in)
+                        .iter()
+                        .any(|user| {
+                            let is_user = |(of, table): &(Arc<SchemaCatalogEntry>, Arc<TableCatalogEntry>)| {
+                                Arc::ptr_eq(of, &user.schema) && table.name == user.table
+                            };
+                            tables.iter().any(is_user)
+                        });
+                if called {
+                    return Err(if in_own {
+                        gone_subject(&entry.name, false)
+                    } else {
+                        kept_from_drop(&entry.name)
+                    });
+                }
+            }
+        }
+        self.check_triggers(&schemas)
+    }
+
+    /// That what the triggers of one side read is still there on the other, the columns of `UPDATE OF` too.
+    fn check_triggers(&self, schemas: &[SharedSchema<'_>]) -> Result<()> {
+        let table_in = |schema: &Option<Arc<SchemaCatalogEntry>>, name: &str| {
+            let schema = schema.as_ref()?;
+            schema.tables.read().get(&key(name)).cloned()
+        };
+        for (saved, own, live) in schemas {
+            for (side, other, own_side) in [(own, live, true), (live, own, false)] {
+                let Some(side) = side else { continue };
+                let triggers = side.triggers.read().clone();
+                let is_new = |name: &String, trigger: &Arc<TriggerCatalogEntry>| {
+                    !saved.triggers.get(name).is_some_and(|old| Arc::ptr_eq(old, trigger))
+                };
+                for (_, trigger) in triggers.iter().filter(|(name, trigger)| is_new(name, trigger)) {
+                    let gone = |name: &str| {
+                        if own_side {
+                            gone_subject(name, false)
+                        } else {
+                            kept_from_drop(name)
+                        }
+                    };
+                    // (a table that only one side has is new there, so nothing was taken from it)
+                    let table_before = saved.tables.get(&key(&trigger.table));
+                    if let Some(before) = table_before {
+                        match table_in(other, &trigger.table) {
+                            None => return Err(gone(&trigger.table)),
+                            Some(TableOrView::Table(table))
+                                if !same_table_entry(before, &TableOrView::Table(table.clone())) =>
+                            {
+                                if let Some(column) = trigger.columns.iter().find(|c| table.column_index(c).is_none()) {
+                                    return Err(gone(column));
+                                }
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    for (schema, name) in &trigger.dependencies {
+                        let of = schemas.iter().find(|(of, _, _)| {
+                            if schema.is_empty() {
+                                of.schema.key() == saved.schema.key()
+                            } else {
+                                of.schema.key().eq_ignore_ascii_case(schema)
+                            }
+                        });
+                        let Some((of, own, live)) = of else { continue };
+                        let other = if own_side { live } else { own };
+                        if of.tables.contains_key(&key(name)) && table_in(other, name).is_none() {
+                            return Err(gone(name));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Who owns which sequence isn't written anywhere and conflicts with nothing until the commit, where the rules of
+    /// `ALTER SEQUENCE ... OWNED BY` are checked with what others committed. Gives the sequences whose owner this
+    /// transaction changed, with their schemas.
+    fn check_owners(&self) -> Result<Vec<(String, Arc<SequenceCatalogEntry>)>> {
+        let mut changed = Vec::new();
+        for (saved, own, live) in self.shared_schemas() {
+            let own_sequences = own.as_ref().map(|own| own.sequences.read().clone()).unwrap_or_default();
+            let live_sequences = live
+                .as_ref()
+                .map(|live| live.sequences.read().clone())
+                .unwrap_or_default();
+            let same_as = |list: &BTreeMap<String, Arc<SequenceCatalogEntry>>, sequence: &SequenceCatalogEntry| {
+                list.values().find(|s| s.is_same(sequence)).cloned()
+            };
+            let table_of = |schema: &Option<Arc<SchemaCatalogEntry>>, lineage: u64| {
+                let schema = schema.as_ref();
+                schema.is_some_and(|schema| {
+                    let tables = schema.tables.read();
+                    tables
+                        .values()
+                        .any(|entry| matches!(entry, TableOrView::Table(table) if table.lineage == lineage))
+                })
+            };
+            for sequence in own_sequences.values() {
+                let before = same_as(&saved.sequences, sequence);
+                let Some((kind, owner)) = &sequence.owner else { continue };
+                if before.as_ref().is_some_and(|before| before.owner == sequence.owner) {
+                    continue;
+                }
+                let current = same_as(&live_sequences, sequence);
+                if let Some(before) = &before {
+                    let Some(current) = &current else {
+                        let again = live_sequences.contains_key(&key(&sequence.name));
+                        return Err(gone_subject(&sequence.name, again));
+                    };
+                    if let Some((_, by)) = current.owner.as_ref().filter(|_| current.owner != before.owner) {
+                        return Err(owner_conflict(format!(
+                            "{} is already owned by {}",
+                            sql_quoted_identifier(&sequence.name),
+                            sql_quoted_identifier(by)
+                        )));
+                    }
+                }
+                let owner_key = key(owner);
+                if *kind == "sequence" {
+                    let Some(owning) = own_sequences.get(&owner_key) else {
+                        continue;
+                    };
+                    let now = same_as(&live_sequences, owning);
+                    if now.is_none() && same_as(&saved.sequences, owning).is_some() {
+                        return Err(gone_subject(owner, live_sequences.contains_key(&owner_key)));
+                    }
+                    if let Some((_, by)) = now.as_ref().and_then(|now| now.owner.as_ref()) {
+                        return Err(owner_conflict(format!(
+                            "{} can not become the owner, it is already owned by {}",
+                            sql_quoted_identifier(owner),
+                            sql_quoted_identifier(by)
+                        )));
+                    }
+                } else {
+                    let tables = own.as_ref().map(|own| own.tables.read().get(&owner_key).cloned());
+                    if let Some(Some(TableOrView::Table(table))) = tables {
+                        let known = saved
+                            .tables
+                            .values()
+                            .any(|entry| matches!(entry, TableOrView::Table(t) if t.lineage == table.lineage));
+                        if known && !table_of(&live, table.lineage) {
+                            let again = live
+                                .as_ref()
+                                .is_some_and(|live| live.tables.read().contains_key(&owner_key));
+                            return Err(gone_subject(owner, again));
+                        }
+                    }
+                }
+                let owned = live_sequences
+                    .values()
+                    .find(|s| s.is_owned_by("sequence", &sequence.name));
+                if let Some(owned) = owned {
+                    return Err(owner_conflict(format!(
+                        "{} already owns {}. Cannot have circular dependencies",
+                        sql_quoted_identifier(&sequence.name),
+                        sql_quoted_identifier(&owned.name)
+                    )));
+                }
+                changed.push((saved.schema.key(), sequence.clone()));
+            }
+            // what others gave to a table or sequence that this transaction dropped
+            for sequence in live_sequences.values() {
+                let Some((kind, owner)) = &sequence.owner else { continue };
+                let before = same_as(&saved.sequences, sequence);
+                if before.is_some_and(|before| before.owner == sequence.owner) {
+                    continue;
+                }
+                let owner_key = key(owner);
+                let dropped = if *kind == "sequence" {
+                    let owning = live_sequences.get(&owner_key);
+                    owning.is_some_and(|owning| {
+                        same_as(&saved.sequences, owning).is_some() && same_as(&own_sequences, owning).is_none()
+                    })
+                } else {
+                    matches!(saved.tables.get(&owner_key), Some(TableOrView::Table(table))
+                        if table_of(&live, table.lineage) && !table_of(&own, table.lineage))
+                };
+                if dropped {
+                    return Err(kept_from_drop(owner));
+                }
+            }
+        }
+        Ok(changed)
     }
 
     /// What was created, dropped or altered goes to the database.
@@ -1221,7 +1507,7 @@ impl Fork {
                 &schema.sequences,
                 &live.sequences,
                 saved.map(|saved| &saved.sequences),
-                Arc::ptr_eq,
+                |a, b| a.is_stored_as(b),
             );
             for index in [0, 1] {
                 copy_changes(
@@ -1269,6 +1555,29 @@ fn copy_changes<V: Clone>(
             to.insert(name.clone(), value.clone());
         }
     }
+}
+
+/// `DependencyManager::VerifyExistence`.
+fn gone_subject(name: &str, created_again: bool) -> Error {
+    let how = if created_again {
+        "was dropped and re-created by another transaction"
+    } else {
+        "has been deleted"
+    };
+    let name = sql_quoted_identifier(name);
+    owner_conflict(format!("Could not commit creation of dependency, subject {name} {how}"))
+}
+
+/// `DependencyManager::VerifyCommitDrop`.
+fn kept_from_drop(name: &str) -> Error {
+    owner_conflict(format!(
+        "Could not commit DROP of {} because a dependency was created after the transaction started",
+        sql_quoted_identifier(name)
+    ))
+}
+
+fn owner_conflict(message: String) -> Error {
+    Error::new(ErrorKind::Transaction, format!("Failed to commit: {message}"))
 }
 
 /// `CommitState`.

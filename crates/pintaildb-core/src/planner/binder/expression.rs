@@ -3654,12 +3654,7 @@ impl Binder<'_> {
             let schemas = catalog.schemas();
             // (a temporary sequence is in no database)
             let mut stored = schemas.iter().filter(|schema| schema.key() != TEMP_SCHEMA);
-            stored.any(|schema| {
-                schema
-                    .sequence_entries()
-                    .iter()
-                    .any(|entry| Arc::ptr_eq(entry, sequence))
-            })
+            stored.any(|schema| schema.sequence_entries().iter().any(|entry| entry.is_same(sequence)))
         };
         for sequence in &advanced {
             if has(self.catalog, sequence) {
