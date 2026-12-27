@@ -608,6 +608,16 @@ impl Vector {
         matches!(&self.repr, Repr::Constant(f) if !f.validity.is_valid(0))
     }
 
+    /// A constant vector of the value at `row`. Strings and the elements of lists and maps are shared with this vector,
+    /// not copied.
+    pub fn constant_row(&self, row: usize) -> Self {
+        let mut constant = self.clone();
+        constant.slice(&SelectionVector::from_vec(vec![row as u32]), 1);
+        constant.flatten(1);
+        constant.set_constant();
+        constant
+    }
+
     /// Reinterprets row 0 of a flat vector as a constant (`SetVectorType(CONSTANT_VECTOR)`).
     pub fn set_constant(&mut self) {
         let placeholder = Repr::Sequence { start: 0, increment: 0 };

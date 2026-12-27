@@ -40,6 +40,8 @@
   arrays about 1.8 times ([#219](https://github.com/pintaildb/pintaildb/pull/219)).
 - Large joins that write to disk stay closer to `memory_limit`: threads wait for memory before they read a part of the join
   back, and give it back to the system afterwards ([#221](https://github.com/pintaildb/pintaildb/pull/221)).
+- **Joining every row with one large value:** a query such as `FROM houses, models`, where the model is large (a random forest, say),
+  no longer copies it for every 2048 rows ([#230](https://github.com/pintaildb/pintaildb/pull/230)).
 
 ## 0.3.0
 

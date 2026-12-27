@@ -179,7 +179,7 @@ impl PhysicalOperator for PhysicalCrossProduct {
         let right_chunk = right.chunk(state.current.expect("just set"));
         let constants = |chunk: &DataChunk| -> Vec<Vector> {
             (0..chunk.column_count())
-                .map(|column| Vector::constant(&chunk.get_value(column, state.position)))
+                .map(|column| chunk.columns()[column].constant_row(state.position))
                 .collect()
         };
         let (mut columns, right_columns, count) = if state.scan_input {

@@ -553,6 +553,15 @@ fn centred(name: &str, x: &Lists, inputs: Range<usize>, center: &[f64], centred:
     Ok(())
 }
 
+/// An error where the inputs, finite as they are, make sums with the weights of a model that are not: of those no class
+/// could be told, nor a place.
+fn check_size(name: &str, sums: &[f64]) -> Result<()> {
+    match sums.iter().all(|sum| sum.is_finite()) {
+        true => Ok(()),
+        false => Err(invalid(format!("{name}: the inputs are too large for the model"))),
+    }
+}
+
 /// A model made ready to be used on many rows.
 struct Prepared {
     /// where its labels are
@@ -648,8 +657,9 @@ impl ScalarUdfExecutor for Classify {
                     .bias
                     .iter()
                     .zip(model.weights.chunks(inputs.len()))
-                    .map(|(bias, weights)| (bias + dot(weights, &inputs)).clamp(f64::MIN, f64::MAX)),
+                    .map(|(bias, weights)| bias + dot(weights, &inputs)),
             );
+            check_size(name, &scores)?;
             let best = scores.iter().enumerate().fold(
                 0,
                 |best, (class, score)| if *score > scores[best] { class } else { best },
@@ -710,6 +720,7 @@ impl ScalarUdfExecutor for Transform {
                     .chunks(inputs.len())
                     .map(|component| dot(component, &inputs)),
             );
+            check_size(TRANSFORM, &values[from..])?;
             result.data_mut::<ListEntry>()[row] = ListEntry::new(from as u64, (values.len() - from) as u64);
         }
         result.set_list_size(values.len());
