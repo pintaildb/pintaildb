@@ -201,36 +201,10 @@ pub fn parse_on_this_thread_with(sql: &str, options: &ParserOptions) -> Result<(
 /// The statements of `sql` and the offset each starts at, in the text they were parsed from.
 type ParsedStatements = (String, Vec<Token>, Vec<Arc<ParseNode>>, Vec<usize>);
 
-/// How deep brackets may nest in a WASM build. The engine that runs the module keeps a stack of its own, which the module
-/// cannot see or grow, and ends the module when it is full: with node's default one, 60 levels of brackets worked and 80
-/// did not, and of subqueries 80 did and 100 did not.
-const MAX_NESTING_ON_SMALL_STACK: usize = 50;
-
-/// How deep the brackets of `tokens` nest.
-fn nesting(tokens: &[Token]) -> usize {
-    let mut depth = 0usize;
-    let mut deepest = 0;
-    for token in tokens {
-        match token.text.as_str() {
-            "(" | "[" | "{" => depth += 1,
-            ")" | "]" | "}" => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        deepest = deepest.max(depth);
-    }
-    deepest
-}
-
 fn parse_statements(sql: &str, options: &ParserOptions) -> Result<ParsedStatements> {
     let stripped = unicode::strip_unicode_spaces(sql);
     let text = stripped.unwrap_or_else(|| sql.to_string());
     let tokens = tokenizer::tokenize(&text)?;
-    if pintaildb_common::platform::ONE_THREAD && nesting(&tokens) > MAX_NESTING_ON_SMALL_STACK {
-        return Err(Error::new(
-            ErrorKind::Parser,
-            format!("Brackets nest deeper than the {MAX_NESTING_ON_SMALL_STACK} levels this build has stack for"),
-        ));
-    }
     let grammar = Grammar::pintaildb();
     let statement = grammar.rule("Statement").expect("the grammar has a Statement rule");
     let mut matcher = Matcher::new(grammar, &tokens);
@@ -242,6 +216,9 @@ fn parse_statements(sql: &str, options: &ParserOptions) -> Result<ParsedStatemen
     loop {
         let matched = matcher.match_rule(statement, pos);
         if matcher.depth_exceeded {
+            if cfg!(target_family = "wasm") {
+                return Err(Error::new(ErrorKind::Parser, stack::TOO_DEEP));
+            }
             return Err(Error::new(
                 ErrorKind::Parser,
                 format!(
@@ -415,14 +392,6 @@ fn highlight_on_this_thread(sql: &str) -> Vec<(usize, &'static str, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn brackets_nest_as_deep_as_they_open() {
-        let deepest = |sql: &str| nesting(&tokenizer::tokenize(sql).unwrap());
-        assert_eq!(deepest("SELECT 1"), 0);
-        assert_eq!(deepest("SELECT (1), ([2, {'a': 3}])"), 3);
-        assert_eq!(deepest("SELECT '(((', \"((\""), 0);
-    }
 
     #[test]
     fn parses_statements() {

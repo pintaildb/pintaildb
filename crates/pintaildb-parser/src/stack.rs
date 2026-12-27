@@ -64,6 +64,20 @@ fn grow<R>(_left: usize, _segment: usize, work: impl FnOnce() -> R) -> R {
     work()
 }
 
+/// The file that is there while little stack is left, in a WASM build with a file system that knows
+/// (`crates/pintaildb-wasm/js/files.js`). The engine that runs a module keeps the calls on a stack of its own, which the
+/// module cannot see, and ends the module when it is full.
+const FULL: &str = "/.pintaildb/stack-is-full";
+
+/// Whether so little stack is left that going deeper has to be an error. Never where [`ensure`] can add some.
+#[inline]
+pub fn is_full() -> bool {
+    cfg!(target_family = "wasm") && std::fs::metadata(FULL).is_ok()
+}
+
+/// What a query that [`is_full`] stops fails with.
+pub const TOO_DEEP: &str = "The query nests too deep for the stack there is";
+
 #[cfg(test)]
 mod tests {
     fn sum(depth: u64) -> u64 {

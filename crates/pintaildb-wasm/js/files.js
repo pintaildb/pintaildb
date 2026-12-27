@@ -17,6 +17,23 @@ class Folder {
   size = 0;
 }
 
+// The browser keeps a stack for the calls of this thread, and ends the module in the middle of its work when it is full.
+// The module asks whether that is near by looking for a file (`stack::is_full` in pintaildb-parser). A call with many
+// arguments needs its room on the stack at once, 8 bytes for each, so whether it works tells how much is left.
+const ASK_STACK = '.pintaildb/stack-is-full';
+// what the module gets to finish with before it asks again, or to give its error: 160 KiB
+const RESERVE = new Array(20_480).fill(0);
+const nothing = () => {};
+
+function stackIsFull() {
+  try {
+    nothing(...RESERVE);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /** A file in memory. */
 class MemoryFile {
   type = REGULAR;
@@ -392,6 +409,9 @@ export class Files {
         return OK;
       },
       path_filestat_get: (fd, _follow, at, length, out) => {
+        if (length === ASK_STACK.length && text(at, length) === ASK_STACK) {
+          return stackIsFull() ? stat(this.root, out) : NOENT;
+        }
         const found = locate(fd, at, length);
         return found.error ?? (found.node ? stat(found.node, out) : NOENT);
       },

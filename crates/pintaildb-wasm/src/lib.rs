@@ -21,6 +21,9 @@ const RESPONSE: &str = "/.pintaildb/response";
 /// while a query over the limit is an error.
 const MEMORY_LIMIT: &str = "2GB";
 
+/// How deep an expression may nest: a worker's stack was full at 460.
+const EXPRESSION_DEPTH: usize = 250;
+
 /// The rows in one record batch of an Arrow answer.
 const BATCH_ROWS: usize = 65_536;
 
@@ -94,6 +97,8 @@ impl Session {
         connection.query(&format!("SET GLOBAL memory_limit = '{MEMORY_LIMIT}'"))?;
         // temporary files would be in the same memory
         connection.query("SET GLOBAL temp_directory = ''")?;
+        // what goes over an expression after it was parsed takes a level of the stack for each term of a + b + c
+        connection.query(&format!("SET GLOBAL max_expression_depth = {EXPRESSION_DEPTH}"))?;
         let version = connection.query("SELECT version()")?.value(0, 0).try_to_string()?;
         self.database = Some(database);
         Ok(json!({ "version": version }).to_string().into_bytes())

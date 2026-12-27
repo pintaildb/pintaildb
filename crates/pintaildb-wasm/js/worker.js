@@ -29,7 +29,7 @@ const operations = {
   get: ({ name }) => engine.files.get(name),
   remove: ({ name }) => engine.files.remove(name),
   list: () => engine.files.list(),
-  close: () => void engine.call({ op: 'close' }),
+  close: () => void (engine.failure || engine.call({ op: 'close' })),
 };
 
 let last = Promise.resolve();

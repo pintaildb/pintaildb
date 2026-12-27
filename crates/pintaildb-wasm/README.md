@@ -37,11 +37,13 @@ const bytes = await db.readFile('first.csv');
 Open a database file, and keep it after changes:
 
 ```js
-const db = await PintailDB.open({ path: 'my.db', files: { 'my.db': file } });
+const db = await PintailDB.open({ path: 'my.db', files: { 'my.db': await file.arrayBuffer() } });
+const con = await db.connect();
+await con.query('CREATE TABLE notes (text VARCHAR); CHECKPOINT');
+const changed = await db.readFile('my.db'); // the bytes to save
 ```
 
-A `File` or `Blob` can only be read. To change a database, pass its bytes (`await file.arrayBuffer()`), run `CHECKPOINT`
-and save what `db.readFile('my.db')` gives.
+Pass the bytes of a database, as here: a `File` or `Blob` can only be read.
 
 `con.queryArrow(sql)` gives an Arrow IPC stream, which `tableFromIPC` of the `apache-arrow` package reads. It is the better
 way for large results. `db.close()` ends the database, and `db.terminate()` stops it in the middle of a query.
@@ -58,7 +60,8 @@ way for large results. `db.close()` ends the database, and `db.terminate()` stop
 
 - One thread, and `memory_limit` is 2 GB; there are no temporary files.
 - No remote files and none of the other built-in extensions. Fetch a file in the page and register it.
-- Brackets nest at most 50 levels.
+- How deep a query can nest depends on the stack the browser gives a worker; one that nests deeper gives an error.
+  `max_expression_depth` is 250.
 - Files are in memory: they are gone when the page is closed.
 
 ## Build and test

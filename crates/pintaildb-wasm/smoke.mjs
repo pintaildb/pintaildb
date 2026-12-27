@@ -31,7 +31,6 @@ const cases = [
     ['transaction', ['CREATE TABLE a(x INT)', 'BEGIN', 'INSERT INTO a VALUES (1)', 'ROLLBACK', 'SELECT count(*) FROM a'], '0'],
     ['threads', ['SET threads = 4', rows, 'SELECT count(DISTINCT k) FROM t'], '100000'],
     ['deep', [`SELECT ${'('.repeat(45)}1${')'.repeat(45)}`], '1'],
-    ['too deep', [`SELECT ${'('.repeat(200)}1${')'.repeat(200)}`], 'Parser Error: Brackets nest deeper than the 50 levels this build has stack for'],
     ['csv', ["COPY (SELECT range AS a, 'x' || range AS b FROM range(1000)) TO '/data/a.csv'", "SELECT count(*), sum(a), max(b) FROM '/data/a.csv'"], '1000 | 499500 | x999'],
     ['parquet', ["COPY (SELECT range AS a, 'x' || range AS b FROM range(100000)) TO '/data/a.parquet'", "SELECT count(*), sum(a), max(b) FROM '/data/a.parquet'"], '100000 | 4999950000 | x99999'],
     ['parquet zstd', ["COPY (SELECT range AS a FROM range(100000)) TO '/data/z.parquet' (COMPRESSION zstd)", "SELECT sum(a) FROM '/data/z.parquet'"], '4999950000'],
