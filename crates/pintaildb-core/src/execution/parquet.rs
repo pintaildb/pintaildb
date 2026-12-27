@@ -2494,6 +2494,13 @@ fn nested_bloom_target(
     (stored && ty.alias().is_none()).then_some((leaf, ty))
 }
 
+/// `ParquetColumnSchema::ValidateNullCount`: how many NULLs the statistics of a column count that has no definition
+/// levels, and so can't have any.
+fn impossible_nulls(chunk: &parquet::file::metadata::ColumnChunkMetaData) -> Option<u64> {
+    let nulls = chunk.statistics()?.null_count_opt()?;
+    (nulls > 0 && chunk.column_descr().max_def_level() == 0).then_some(nulls)
+}
+
 /// `ParquetColumnSchema::ValidateColumnMetadata` with `validate_row_count`, for the top-level columns
 /// `reads` says the scan reads: a column outside lists has one value per row of its row group.
 fn validate_column_metadata(
@@ -2522,6 +2529,16 @@ fn validate_column_metadata(
                     format!(
                         "Failed to read file \"{path}\": metadata is corrupt. Column has invalid number of values \
                          ({values})"
+                    ),
+                ));
+            }
+            if let Some(nulls) = impossible_nulls(chunk) {
+                return Err(Error::new(
+                    ErrorKind::Invalid,
+                    format!(
+                        "Failed to read file \"{path}\": metadata is corrupt. Column \"{}\" cannot hold NULL values \
+                         but its statistics count {nulls} NULL values",
+                        column.name()
                     ),
                 ));
             }
@@ -7359,6 +7376,10 @@ fn group_zone_of(
 ) -> Option<crate::catalog::ColumnZone> {
     use parquet::basic::Type as Physical;
     let descriptor = metadata.file_metadata().schema_descr().column(leaf);
+    // (nothing is known then, and reading the column fails)
+    if impossible_nulls(group.column(leaf)).is_some() {
+        return None;
+    }
     let statistics = group.column(leaf).statistics()?;
     // of a leaf in a list, its values rather than the rows: some NULLs in each list can be more than the rows
     let values = group.column(leaf).num_values() as u64;
@@ -7458,6 +7479,10 @@ fn statistic_text(column: &parquet::schema::types::ColumnDescriptor, bytes: &[u8
     let blob = |b: &[u8]| Value::blob(b.to_vec()).try_to_string().ok();
     let logical = column.logical_type_ref();
     let converted = column.converted_type();
+    // INTERVALs have no order, and a column of the NULL type no values
+    if converted == ConvertedType::INTERVAL || matches!(logical, Some(Logical::Unknown)) {
+        return None;
+    }
     let is_decimal = matches!(logical, Some(Logical::Decimal(_))) || converted == ConvertedType::DECIMAL;
     let shown = |value: Value| value.try_to_string().ok();
     match column.physical_type() {
@@ -9412,6 +9437,10 @@ mod variant_stats {
     ) -> Option<crate::catalog::ColumnZone> {
         use parquet::basic::Type as Physical;
         let descriptor = metadata.file_metadata().schema_descr().column(leaf);
+        // (nothing is known then, and reading the column fails)
+        if impossible_nulls(group.column(leaf)).is_some() {
+            return None;
+        }
         let statistics = group.column(leaf).statistics()?;
         // (of a leaf in a list, its values rather than the rows)
         let rows = group.column(leaf).num_values() as u64;
