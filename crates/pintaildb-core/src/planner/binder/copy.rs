@@ -3738,7 +3738,11 @@ impl Binder<'_> {
                 None => file_system::file_stats(&file).and_then(|stats| stats.last_modified),
             }
             .unwrap_or(0);
-            let size = bytes.len() as i64;
+            // (as a file of the system says that it is empty, `/proc/self/status` say)
+            let size = match file_system::file_size(&file) {
+                Some(0) => 0,
+                _ => bytes.len() as i64,
+            };
             let content = if text {
                 match String::from_utf8(bytes) {
                     Ok(content) => Value::varchar(content),
