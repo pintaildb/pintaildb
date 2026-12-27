@@ -14,6 +14,7 @@ many times, so they keep them with the engine's `KeptRows`. The reasons are in [
 | `src/lib.rs` | `register`: adds the functions to a database |
 | `src/linear.rs` | `linear_regression`, `ridge_regression` and `linear_predict` |
 | `src/bayes.rs` | `naive_bayes`, `naive_bayes_predict` and `naive_bayes_proba` |
+| `src/lda.rs` | `lda`, `lda_predict`, `lda_proba` and `lda_transform` |
 | `src/logistic.rs` | `logistic_regression`, `logistic_predict` and `logistic_proba` |
 | `src/kmeans.rs` | `kmeans` and `kmeans_predict` |
 | `src/forest.rs` | `decision_tree`, `random_forest`, `gradient_boosting`, their forms for numbers, and the functions that use their models |
@@ -34,4 +35,4 @@ many times, so they keep them with the engine's `KeptRows`. The reasons are in [
 | `src/wide.rs` | `Wide`: exact arithmetic on those sums, rounded once at the end |
 | `src/solve.rs` | `fit`: scales the matrix and solves it by its Cholesky factorization |
 
-The tests through SQL are in `boosting.rs`, `linear_regression.rs`, `logistic_regression.rs`, `logistic_classes.rs`, `kmeans.rs`, `ml_metrics.rs`, `naive_bayes.rs`, `pca.rs` and `trees.rs` of `crates/pintaildb/tests`.
+The tests through SQL are in `boosting.rs`, `linear_regression.rs`, `logistic_regression.rs`, `logistic_classes.rs`, `kmeans.rs`, `lda.rs`, `ml_metrics.rs`, `naive_bayes.rs`, `pca.rs` and `trees.rs` of `crates/pintaildb/tests`.
