@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### New features
+
+- **Logistic regression with several classes:** with texts as labels, `logistic_regression(kind, [a, b])` learns how likely each of them
+  is; `logistic_predict(model, [a, b])` gives the most likely one and `logistic_proba` a map with the probability of each. Whole numbers
+  need a cast: `logistic_regression(grade::VARCHAR, [a, b])` ([#212](https://github.com/pintaildb/pintaildb/pull/212)).
+
 ### Performance
 
 - Slices such as `x[1:3]`, `list_slice` and `array_slice` no longer copy every element of the list: over lists of ten numbers

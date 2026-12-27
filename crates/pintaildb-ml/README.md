@@ -167,7 +167,7 @@ fn main() -> Result<()> {
 |---|---|
 | predict a number | `linear_regression`, `ridge_regression`, then `linear_predict` |
 | tell classes apart | `naive_bayes`, then `naive_bayes_predict` or `naive_bayes_proba` |
-| tell how likely a yes is | `logistic_regression`, then `logistic_proba` or `logistic_predict` |
+| tell how likely a yes is, or each of several classes | `logistic_regression`, then `logistic_proba` or `logistic_predict` |
 | learn rules with yes and no questions, for a class or a number | `decision_tree`, `random_forest`, `gradient_boosting`, their `_regression` forms, then `_predict` or `_proba` |
 | find groups of similar rows | `kmeans`, then `kmeans_predict` |
 | turn many inputs into a few | `pca`, then `pca_transform` |

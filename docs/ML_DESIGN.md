@@ -191,17 +191,26 @@ component. These are scikit-learn's `components_`, `explained_variance_` and `ex
 | Function | Kind | Result |
 |---|---|---|
 | `logistic_regression(label, x)`, `logistic_regression(label, x, alpha)` | aggregate | model |
-| `logistic_predict(model, x)` | scalar | `BOOLEAN`: whether `TRUE` is at least as likely as `FALSE` |
-| `logistic_proba(model, x)` | scalar | `DOUBLE`: how likely `TRUE` is |
+| `logistic_predict(model, x)` | scalar | `BOOLEAN`: whether `TRUE` is at least as likely as `FALSE`; of texts, the most likely one |
+| `logistic_proba(model, x)` | scalar | `DOUBLE`: how likely `TRUE` is; of texts, a `MAP` from each to its probability |
 
-The model:
+The model, and the one of labels that are texts:
 
 ```sql
 STRUCT(intercept DOUBLE, weights DOUBLE[], n BIGINT, iterations INTEGER, converged BOOLEAN)
+STRUCT(classes VARCHAR[], intercept DOUBLE[], weights DOUBLE[][], n BIGINT, iterations INTEGER, converged BOOLEAN)
 ```
 
-- **Two classes**, `BOOLEAN` or the numbers 0 and 1. Any other number is an error: it most often stands for one of several classes, which
-  would all be `TRUE`. For more classes, fit one model per class.
+- **Two classes** are a `BOOLEAN`, or the numbers 0 and 1. Another number is an error that names the cast to `VARCHAR`: it most often stands
+  for a class, and all numbers but 0 would be `TRUE`.
+- **Several classes** are texts. Each has a score, and the probabilities are their softmax. Adding the same to the scores of all classes
+  changes nothing, so the numbers in the model add up to 0 over the classes, where the penalty is least. In each step the class whose
+  probabilities are the least settled stands still, and the others move. Were it one that is told apart almost without an error, the others
+  would look as if they depended on each other.
+- **Two texts** are fitted as a `BOOLEAN`, so the probabilities are the same. As in scikit-learn, the penalty is then on the difference of the
+  two classes, and with more classes on the weights of each.
+- **At most 2000 weights** are solved for: `(classes - 1) * (inputs + 1)`. A row costs about half the square of that in products. More would
+  need a method that does without the curvature, such as L-BFGS, with more passes.
 - **What it makes smallest** is `sum(log loss) + alpha / 2 * sum(weights²)`, without the intercept. This is scikit-learn's, with the same default,
   `alpha = 1`. The penalty is on the weights of the inputs as they come, so their unit matters, as in `ridge_regression`.
 - **Newton's method**, about 6 passes over the rows. A step that goes past the lowest point is halved. It ends when a step changes no weight by
@@ -484,6 +493,7 @@ Each is a pull request that is useful alone.
 | 7 | `feat(sql): k-means` | §3.7, checked against scikit-learn |
 | 8 | `feat(sql): decision trees and random forests` | §3.8, checked against scikit-learn |
 | 9 | `feat(sql): gradient boosting` | §3.9, checked against scikit-learn |
+| 10 | `feat(sql): logistic regression with several classes` | §3.6, checked against scikit-learn |
 
 2 needs 1, for its threads and memory. 3 needs the crate of 2, and 4 the sums of `fit_scaler` in 3. 5 needs the sums of 2. 7 and 8 need the kept rows of 6, and 8 the
 samples of 7. 9 needs the trees of 8.
@@ -505,6 +515,6 @@ samples of 7. 9 needs the trees of 8.
 ## 10. After this
 
 1. **From the same sums:** linear discriminant analysis, with the eigenvectors of `pca`.
-2. **More than two classes** in one logistic regression.
+2. **Logistic regression with more than 2000 weights**, such as 10 classes of 784 inputs: L-BFGS (§3.6).
 3. **Models from elsewhere:** ONNX, XGBoost and LightGBM files, with a general `predict`. The name is kept free for it.
 4. **A vector index** (HNSW) for nearest neighbours.
