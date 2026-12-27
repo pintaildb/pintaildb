@@ -1511,14 +1511,17 @@ impl KeyTable {
     /// [`Self::add_all`] of blocks that may be a great many: the first of them tell how many groups the others bring, for
     /// which the table then grows once.
     pub fn add_many(&mut self, blocks: &[RowBlock]) {
+        match blocks.len() < Self::MANY_BLOCKS {
+            true => self.add_all(blocks),
+            false => self.add_packed(blocks),
+        }
+    }
+
+    /// [`Self::add_all`] of blocks that bring most of the groups: of a great many, or of the only ones.
+    pub fn add_packed(&mut self, blocks: &[RowBlock]) {
         const FIRST: usize = 4;
-        if blocks.len() < Self::MANY_BLOCKS {
-            return self.add_all(blocks);
-        }
-        let (first, others) = blocks.split_at(FIRST);
-        if !self.shape.texts {
-            self.pack();
-        }
+        let (first, others) = blocks.split_at(FIRST.min(blocks.len()));
+        self.pack();
         let before = self.groups;
         self.add_all(first);
         let count = |blocks: &[RowBlock]| -> usize {
@@ -1536,8 +1539,7 @@ impl KeyTable {
     }
 
     /// Puts the groups one after another, with an index to find them, so that new ones go to the end: nothing else is
-    /// written for a group of one row, and what reads the groups out has no free slots between them. Of keys of numbers,
-    /// and for a table that only gets more rows ([`Self::add_all`]) before it is read.
+    /// written for a group of one row, and what reads the groups out has no free slots between them.
     fn pack(&mut self) {
         if self.index.is_some() {
             return;
@@ -1616,6 +1618,48 @@ impl KeyTable {
         words.truncate(self.groups * stride);
     }
 
+    /// [`Self::find_packed`] of keys with texts, whose bytes are in `bytes`.
+    fn find_packed_texts(&mut self, rows: &[u64], width: usize, bytes: &[u8]) {
+        let (stride, key_words) = (self.rows.stride, self.shape.words);
+        let Some(index) = &mut self.index else {
+            return;
+        };
+        let words = &mut self.rows.words;
+        words.resize((self.groups + rows.len() / width) * stride, 0);
+        let last = index.slots.len() - 1;
+        for (at, row) in rows.chunks_exact(width).enumerate() {
+            // (the first word of such a key is its hash)
+            if let Some(&hash) = rows.get((at + AHEAD) * width) {
+                pintaildb_common::prefetch(&index.slots[index.slot(hash)]);
+            }
+            let (key, hash) = (&row[..key_words], row[0]);
+            let mut slot = index.slot(hash);
+            let group = loop {
+                let found = index.slots[slot];
+                if found == 0 {
+                    let group = self.groups;
+                    index.slots[slot] = hash & !GroupIndex::GROUP | (group as u64 + 1);
+                    let new = &mut words[group * stride + 1..][..key_words];
+                    new.copy_from_slice(key);
+                    self.shape.move_texts(new, bytes, &mut self.bytes);
+                    self.groups += 1;
+                    break group;
+                }
+                if (found ^ hash) & !GroupIndex::GROUP == 0 {
+                    let group = (found & GroupIndex::GROUP) as usize - 1;
+                    let there = &words[group * stride + 1..][..key_words];
+                    if self.shape.same(there, &self.bytes, key, bytes) {
+                        break group;
+                    }
+                }
+                slot = (slot + 1) & last;
+            };
+            words[group * stride] += 1;
+            self.ids.push(group as u32);
+        }
+        words.truncate(self.groups * stride);
+    }
+
     /// How many rows `blocks` have about, and how many groups, whether or not they are in the table: counted among those
     /// with one of so many hashes.
     pub fn groups_among(&self, blocks: &[RowBlock]) -> (usize, usize) {
@@ -1682,23 +1726,7 @@ impl KeyTable {
                 }
             }
             self.ids.clear();
-            match (self.shape.texts, self.shape.words) {
-                (false, 1) if self.index.is_some() => self.find_packed::<1>(rows, width),
-                (false, 2) if self.index.is_some() => self.find_packed::<2>(rows, width),
-                (false, 3) if self.index.is_some() => self.find_packed::<3>(rows, width),
-                (false, _) if self.index.is_some() => self.find_packed::<4>(rows, width),
-                (true, _) => {
-                    for (at, row) in rows.chunks_exact(width).enumerate() {
-                        self.prefetch_texts(rows, at, width);
-                        let slot = self.find_texts(&row[..self.shape.words], &block.bytes);
-                        self.ids.push(slot);
-                    }
-                }
-                (false, 1) => self.find_numbers::<1>(rows, width),
-                (false, 2) => self.find_numbers::<2>(rows, width),
-                (false, 3) => self.find_numbers::<3>(rows, width),
-                (false, _) => self.find_numbers::<4>(rows, width),
-            }
+            self.find_rows(rows, width, &block.bytes);
             let stride = self.rows.stride;
             for (i, cell) in self.rows.cells.iter().enumerate() {
                 if cell.same.is_some() {
@@ -1743,13 +1771,27 @@ impl KeyTable {
         }
     }
 
-    /// Finds the slot of `key`, of `width` words, all numbers, and counts a row of it, whether or not the groups are packed.
-    #[inline(always)]
-    fn find_number_key<const K: usize>(&mut self, key: &[u64], width: usize) {
-        match self.index.is_some() {
-            // (which has no free slots, where a search for a new key would not end)
-            true => self.find_packed::<K>(key, width),
-            false => self.find_numbers::<K>(key, width),
+    /// Finds the slot of each of `rows`, of `width` words that start with a key whose texts are in `bytes`, and counts the
+    /// row: a free one for a new key, which there is room for ([`Self::reserve`]).
+    #[inline]
+    fn find_rows(&mut self, rows: &[u64], width: usize, bytes: &[u8]) {
+        match (self.index.is_some(), self.shape.texts, self.shape.words) {
+            (true, true, _) => self.find_packed_texts(rows, width, bytes),
+            (true, false, 1) => self.find_packed::<1>(rows, width),
+            (true, false, 2) => self.find_packed::<2>(rows, width),
+            (true, false, 3) => self.find_packed::<3>(rows, width),
+            (true, false, _) => self.find_packed::<4>(rows, width),
+            (false, true, _) => {
+                for (at, row) in rows.chunks_exact(width).enumerate() {
+                    self.prefetch_texts(rows, at, width);
+                    let slot = self.find_texts(&row[..self.shape.words], bytes);
+                    self.ids.push(slot);
+                }
+            }
+            (false, false, 1) => self.find_numbers::<1>(rows, width),
+            (false, false, 2) => self.find_numbers::<2>(rows, width),
+            (false, false, 3) => self.find_numbers::<3>(rows, width),
+            (false, false, _) => self.find_numbers::<4>(rows, width),
         }
     }
 
@@ -1834,18 +1876,11 @@ impl KeyTable {
                 *word = column[group as usize];
             }
             // counts a row of it until its states are there: the slot is taken for the next key
-            match (self.shape.texts, width) {
-                (true, _) => {
-                    bytes.clear();
-                    self.shape.take_texts(&mut key, texts, &mut bytes);
-                    let slot = self.find_texts(&key, &bytes);
-                    self.ids.push(slot);
-                }
-                (false, 1) => self.find_number_key::<1>(&key, width),
-                (false, 2) => self.find_number_key::<2>(&key, width),
-                (false, 3) => self.find_number_key::<3>(&key, width),
-                (false, _) => self.find_number_key::<4>(&key, width),
+            if self.shape.texts {
+                bytes.clear();
+                self.shape.take_texts(&mut key, texts, &mut bytes);
             }
+            self.find_rows(&key, width, &bytes);
         }
         targets.extend(self.ids.iter().copied().zip(groups.iter().copied()));
         let taken = self.rows.absorb(&targets, lists);
@@ -1880,18 +1915,11 @@ impl KeyTable {
                 continue;
             }
             last.copy_from_slice(&key);
-            match (self.shape.texts, width) {
-                (true, _) => {
-                    bytes.clear();
-                    self.shape.take_texts(&mut key, texts, &mut bytes);
-                    let slot = self.find_texts(&key, &bytes);
-                    self.ids.push(slot);
-                }
-                (false, 1) => self.find_number_key::<1>(&key, width),
-                (false, 2) => self.find_number_key::<2>(&key, width),
-                (false, 3) => self.find_number_key::<3>(&key, width),
-                (false, _) => self.find_number_key::<4>(&key, width),
+            if self.shape.texts {
+                bytes.clear();
+                self.shape.take_texts(&mut key, texts, &mut bytes);
             }
+            self.find_rows(&key, width, &bytes);
         }
         for (i, cell) in self.rows.cells.iter().enumerate() {
             if cell.same.is_some() {
@@ -1930,16 +1958,7 @@ impl KeyTable {
         }
         // (which counts a row of it)
         self.ids.clear();
-        match (self.shape.texts, self.shape.words) {
-            (true, _) => {
-                let slot = self.find_texts(key, bytes);
-                self.ids.push(slot);
-            }
-            (false, 1) => self.find_number_key::<1>(key, 1),
-            (false, 2) => self.find_number_key::<2>(key, 2),
-            (false, 3) => self.find_number_key::<3>(key, 3),
-            (false, _) => self.find_number_key::<4>(key, 4),
-        }
+        self.find_rows(key, self.shape.words, bytes);
         let stride = self.rows.stride;
         let state = &mut self.rows.words[self.ids[0] as usize * stride..][..stride];
         state[0] += rows.len() as u64 - 1;
@@ -1999,16 +2018,7 @@ impl KeyTable {
             let key = &from[1..1 + width];
             // (which counts a row of it)
             self.ids.clear();
-            match (self.shape.texts, width) {
-                (true, _) => {
-                    let slot = self.find_texts(key, &other.bytes);
-                    self.ids.push(slot);
-                }
-                (false, 1) => self.find_number_key::<1>(key, width),
-                (false, 2) => self.find_number_key::<2>(key, width),
-                (false, 3) => self.find_number_key::<3>(key, width),
-                (false, _) => self.find_number_key::<4>(key, width),
-            }
+            self.find_rows(key, width, &other.bytes);
             let stride = self.rows.stride;
             let to = &mut self.rows.words[self.ids[0] as usize * stride..][..stride];
             to[0] += from[0] - 1;
@@ -2809,5 +2819,19 @@ mod tests {
         one.merge(&other);
         assert!(groups(&one) == expected);
         assert!(groups(&turned) == expected);
+        // and so do tables whose groups are one after another, from the start or after some rows
+        let blocks: Vec<RowBlock> = (0..10).map(|at| block(at * 500..(at + 1) * 500, false)).collect();
+        let later: Vec<RowBlock> = (8..18).map(|at| block(at * 500..(at + 1) * 500, true)).collect();
+        let (mut packed, mut both) = (table(), table());
+        packed.add_packed(&blocks);
+        assert!(packed.is_packed());
+        packed.merge(&other);
+        assert!(groups(&packed) == expected);
+        both.add_all(&blocks);
+        both.add_packed(&later);
+        assert!(both.is_packed() && groups(&both) == expected);
+        let mut into = table();
+        into.merge(&both);
+        assert!(groups(&into) == expected);
     }
 }

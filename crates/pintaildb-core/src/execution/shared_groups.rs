@@ -36,6 +36,10 @@ const WAITING_BYTES: usize = 512 << 10;
 /// the groups do come again, which the tables then put together.
 const LATER_BLOCKS: usize = 1024;
 
+/// From how many rows on, more than it has groups, a table gets those that waited to the end as [`KeyTable::add_packed`]
+/// does: it would otherwise grow several times.
+const FILLED_AT_ONCE_FROM: usize = 8 * BLOCK_ROWS;
+
 /// Rows that have this many times as many groups go on to wait, as the table would hardly be smaller.
 const LATER_ROWS_PER_GROUP: usize = 2;
 
@@ -586,12 +590,16 @@ impl FinishedPartition {
     /// The table, with where its memory goes once it was read, if others can use it.
     pub fn into_table(self) -> (KeyTable, Option<Arc<SpareWords>>) {
         let mut table = self.table;
-        // (others have their groups already, and no use for more memory)
-        let many = self.waiting.len() >= KeyTable::MANY_BLOCKS;
+        // a table that has most of its groups already has no use for more memory
+        let rows: usize = self.waiting.iter().map(|block| table.rows_of(block)).sum();
+        let many = self.waiting.len() >= KeyTable::MANY_BLOCKS || rows > FILLED_AT_ONCE_FROM.max(table.len());
         if many && let Some(words) = self.spare.0.lock().pop() {
             table.take_spare(words);
         }
-        table.add_many(&self.waiting);
+        match many {
+            true => table.add_packed(&self.waiting),
+            false => table.add_many(&self.waiting),
+        }
         (table, many.then_some(self.spare))
     }
 }
