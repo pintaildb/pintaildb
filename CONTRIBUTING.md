@@ -20,6 +20,24 @@ Areas are the parts of PintailDB: `storage`, `sql`, `optimizer`, `execution`, `p
 `server`, `cli`, `capi`, `extensions`, `distributed`. Add an `!` after the area, as in `feat(sql)!: ...`, and the label
 `breaking change` when users have to change something.
 
+## Release branches
+
+New features and everything else go to `main`, which becomes the next version. Each release line has a branch of its own
+for bug fixes, named after its first two numbers: 0.3.0, 0.3.1 and 0.3.2 are tags on `release/0.3`.
+
+| Branch | Takes | Becomes |
+|---|---|---|
+| `main` | features, speedups, fixes, documentation | the next version, such as 0.4.0 |
+| `release/0.3` | only fixes | 0.3.1, 0.3.2 |
+
+- The branch starts at the line's first tag: `git push origin 'v0.3.0^{commit}:refs/heads/release/0.3'`.
+- A fix goes to `main` first. Then copy its commit to each line that needs it, in a pull request whose base is that release
+  branch: `git switch -c fix/short-name-0.3 origin/release/0.3`, then `git cherry-pick -x <commit on main>`.
+- A bug that `main` doesn't have is fixed on the release branch directly; the pull request says why `main` doesn't need it.
+- `main` is never merged into a release branch, nor a release branch into `main`. After a fix release, its changelog
+  section is copied to `main`.
+- A release branch stays when its line ends, and takes no more fixes.
+
 ## The changelog
 
 A change that users notice adds an entry to `## Unreleased` in [`CHANGELOG.md`](CHANGELOG.md), in the same pull request:
