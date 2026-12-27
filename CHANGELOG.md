@@ -4,6 +4,8 @@
 
 ### Performance
 
+- Casts from one list type to another, such as `BIGINT[]` to `DOUBLE[]` or `VARCHAR[]` to `INTEGER[]`, are 13 to 140 times as
+  fast on one thread ([#220](https://github.com/pintaildb/pintaildb/pull/220)).
 - `list` and `array_agg` of structs, lists, maps and unions are mostly 3 to 10 times faster, with and without GROUP BY, and of
   arrays about 1.8 times ([#219](https://github.com/pintaildb/pintaildb/pull/219)).
 
