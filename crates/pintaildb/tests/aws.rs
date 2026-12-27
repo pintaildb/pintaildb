@@ -122,7 +122,7 @@ fn credential_chain_secrets() {
                 "credential_chain",
                 "['s3://', 's3n://', 's3a://']",
                 "name=d;type=s3;provider=credential_chain;serializable=true;scope=s3://,s3n://,s3a://;\
-                 endpoint=s3.amazonaws.com;key_id=AKDEV;refresh_info={'chain': config, 'profile': dev, 'refresh': auto};\
+                 endpoint=s3.amazonaws.com;key_id=AKDEV;refresh_info=redacted;\
                  region=ap-south-1;secret=redacted;session_token=redacted"
             ],
             vec![
@@ -280,7 +280,7 @@ fn default_secrets_after_load_aws() {
                 "__aws_default_s3",
                 "credential_chain",
                 "name=__aws_default_s3;type=s3;provider=credential_chain;serializable=true;scope=s3://,s3n://,s3a://;\
-                 key_id=AKDEFAULT;refresh_info={'validation': none, 'refresh': auto};region=eu-west-2;\
+                 key_id=AKDEFAULT;refresh_info=redacted;region=eu-west-2;\
                  secret=redacted;session_token=redacted"
             ],
         ]
