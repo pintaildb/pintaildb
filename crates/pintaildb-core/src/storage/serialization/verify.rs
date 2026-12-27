@@ -47,6 +47,9 @@ fn query_node(node: Option<&g::QueryNode>) -> Result<()> {
         };
         match &modifier.kind {
             g::ResultModifierKind::OrderModifier(order) => {
+                if order.orders.is_empty() {
+                    return Err(invalid("ORDER BY without expressions"));
+                }
                 for order in &order.orders {
                     let Some(expression) = &order.expression else {
                         return Err(invalid("missing ORDER BY expression"));
@@ -194,6 +197,15 @@ fn table_ref(table: &g::TableRef) -> Result<()> {
             };
             if pivot.pivots.is_empty() {
                 return Err(invalid("no PIVOT or UNPIVOT columns"));
+            }
+            if pivot.aggregates.is_empty() {
+                if pivot.pivots.len() != 1 || pivot.pivots[0].unpivot_names.is_empty() || !pivot.groups.is_empty() {
+                    return Err(invalid(
+                        "UNPIVOT requires exactly one unpivot clause with a name column and no groups",
+                    ));
+                }
+            } else if pivot.pivots.iter().any(|clause| !clause.unpivot_names.is_empty()) {
+                return Err(invalid("PIVOT clauses cannot have UNPIVOT names"));
             }
             table_ref(source)?;
         }
