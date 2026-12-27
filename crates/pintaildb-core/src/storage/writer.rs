@@ -4776,11 +4776,12 @@ pub fn write_checkpoint(
     s.write_object_value(|s| {
         s.write_list(100, "catalog_entries", entries.len(), |s, i| s.write_raw(&entries[i]));
     });
-    let mut catalog_bytes = s.into_bytes();
+    let catalog_bytes = s.into_bytes();
     #[cfg(debug_assertions)]
-    if CUT_CATALOG.get() {
-        catalog_bytes.truncate(catalog_bytes.len() / 2);
-    }
+    let catalog_bytes = match CUT_CATALOG.get() {
+        true => catalog_bytes[..catalog_bytes.len() / 2].to_vec(),
+        false => catalog_bytes,
+    };
     checkpoint::check_catalog(&catalog_bytes, writer.version < StorageVersion::V2_0_0)?;
     writer.write_metadata(&mut root, &catalog_bytes);
     let loaded = std::mem::take(&mut writer.loaded);
