@@ -175,6 +175,9 @@ impl Binder<'_> {
                 "Lambda functions are currently not supported in CHECK constraints.",
             ));
         }
+        if !self.loading {
+            super::generated::no_positions(check, "positional references are not allowed in check constraints")?;
+        }
         let mut error = None;
         let mut parsed = check.clone();
         visit_expr_mut(&mut parsed, &mut |expr: &mut Expr| match &expr.kind {
@@ -387,6 +390,14 @@ impl Binder<'_> {
                 })
                 .collect()
         };
+        // `database.table`, of this database
+        let in_main = !referenced_schema.is_empty()
+            && self.catalog.get_schema(referenced_schema).is_none()
+            && (referenced_schema.eq_ignore_ascii_case(&self.catalog.name)
+                || self
+                    .database()
+                    .is_some_and(|database| database.eq_ignore_ascii_case(referenced_schema)));
+        let referenced_schema = if in_main { "main" } else { referenced_schema };
         let same_schema = referenced_schema.is_empty() || referenced_schema.eq_ignore_ascii_case(&schema.name);
         let parent = if same_schema && referenced_table.eq_ignore_ascii_case(&info.name.name) {
             None

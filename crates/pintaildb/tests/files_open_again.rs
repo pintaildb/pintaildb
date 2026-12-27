@@ -152,14 +152,14 @@ fn entries_that_are_gone_do_not_close_the_file() {
     let file = path("gone.db");
     ask(
         &mut open(&file),
-        "CREATE MACRO f(x) AS x * 10; CREATE TYPE e AS ENUM ('x');
+        "CREATE TEMP MACRO f(x) AS x * 10; CREATE TYPE e AS ENUM ('x');
          CREATE TABLE d (a INTEGER, n INTEGER DEFAULT f(4)); INSERT INTO d (a) VALUES (1);
          CREATE TABLE c (a INTEGER, CHECK (f(a) < 100)); INSERT INTO c VALUES (1);
          CREATE TEMP MACRO of_session(x) AS x * 10;
          CREATE TABLE g (a INTEGER, g INTEGER GENERATED ALWAYS AS (of_session(a))); INSERT INTO g (a) VALUES (1);
          CREATE TABLE t (c VARCHAR CHECK (c::e IS NOT NULL)); INSERT INTO t VALUES ('x');
          CREATE TABLE other (a INTEGER DEFAULT 7);
-         DROP MACRO f; DROP TYPE e;",
+         DROP TYPE e;",
     );
     // twice, as the first time writes the file again
     for time in 0..2 {

@@ -74,8 +74,9 @@ fn macros_of_an_attached_database_need_its_name() {
     check(&mut c, &[("SELECT i FROM second.anchor ORDER BY i", "1\n8")]);
     text(&mut c, "DELETE FROM second.anchor WHERE i = abs(-8)");
     check(&mut c, &[("SELECT i FROM second.anchor", "1")]);
+    // but the expression of an ALTER finds what the schema of the table has first, as newer versions of the baseline do
     text(&mut c, "ALTER TABLE second.anchor ALTER i TYPE VARCHAR USING abs(i)");
-    check(&mut c, &[("SELECT i FROM second.anchor", "1")]);
+    check(&mut c, &[("SELECT i FROM second.anchor", "second")]);
     // a macro of the default database and a temporary one come before the built-in, but not before a qualified one
     text(&mut c, "CREATE MACRO abs(a) AS 'memory'");
     text(&mut c, "CREATE TEMP MACRO only_there(a) AS 'temp'");
