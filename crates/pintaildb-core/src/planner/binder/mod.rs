@@ -1236,6 +1236,8 @@ pub struct Binder<'a> {
     pub(super) defining: bool,
     /// Numbers the subqueries in FROM without an alias.
     unnamed_subquery_index: usize,
+    /// of the query this binder bound last
+    entry_columns: statements::EntryColumns,
     /// The grouping of the select node being bound; `None` where aggregates are not allowed.
     aggregates: Option<AggregateBindState>,
     /// The error for an aggregate where it is not allowed (`UnsupportedAggregateMessage`).
@@ -1418,6 +1420,7 @@ impl<'a> Binder<'a> {
             identifier_conversion_allowed: false,
             defining: false,
             unnamed_subquery_index: 1,
+            entry_columns: Default::default(),
             aggregates: None,
             aggregate_error: "Aggregate functions are not supported here",
             session: None,

@@ -1990,9 +1990,39 @@ impl<'g> Transformer<'g> {
         {
             aggr.order_by = orders.clone();
         }
+        // a position is a column of the subquery, which has one, not a sort key that is added below
+        let position = |expr: &Expr| match &expr.kind {
+            ExprKind::Constant(literal) => literal.try_get_i64(),
+            ExprKind::Positional(position) => Some(i64::try_from(*position).unwrap_or(i64::MAX)),
+            _ => None,
+        };
+        let mut positions: Vec<i64> = aggr.order_by.iter().filter_map(|order| position(&order.expr)).collect();
+        for modifier in &inner.node.modifiers {
+            if let ResultModifier::Distinct(targets) = modifier {
+                positions.extend(targets.iter().filter_map(position));
+            }
+        }
+        // (a star or an UNNEST can be several)
+        let mut one_column = false;
+        if let QueryNodeKind::Select(select) = &mut inner.node.kind {
+            one_column = true;
+            visit_expr_mut(&mut select.select_list[0], &mut |e| match &e.kind {
+                ExprKind::Star(_) => one_column = false,
+                ExprKind::Function(function) if function.name.name.eq_ignore_ascii_case("unnest") => one_column = false,
+                _ => {}
+            });
+        }
+        if one_column && positions.iter().any(|position| *position != 1) {
+            return Err(Error::new(
+                ErrorKind::Binder,
+                "ORDER term out of range - should be between 1 and 1",
+            ));
+        }
         let mut array_idx = 0;
         for order in aggr.order_by.iter_mut() {
-            if let ExprKind::Constant(literal) = &order.expr.kind {
+            if let ExprKind::Positional(_) = &order.expr.kind {
+                // as it is
+            } else if let ExprKind::Constant(literal) = &order.expr.kind {
                 if let Some(index) = literal.try_get_i64() {
                     let positional = if index < 0 { u64::MAX } else { index as u64 };
                     order.expr = ExprKind::Positional(positional).into();
