@@ -271,3 +271,18 @@ fn a_window_stops_between_the_results_of_a_user_defined_aggregate() {
         assert!(elapsed < Duration::from_secs(2), "{order} stopped after {elapsed:?}");
     }
 }
+
+#[test]
+fn a_pattern_with_many_ways_to_match_stops() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    connection.query("SET max_execution_time = 100").unwrap();
+    // each row can be any of nine variables, and the condition reads which it was
+    let error = connection
+        .query(
+            "SELECT count(*) FROM range(10) t(x) MATCH_RECOGNIZE (
+               ORDER BY x MEASURES 1 AS m PATTERN ((A | B | C | D | E | F | G | H | I)* Z)
+               DEFINE Z AS Z.x < avg(A.x) - avg(B.x))",
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Interrupt, "{error}");
+}

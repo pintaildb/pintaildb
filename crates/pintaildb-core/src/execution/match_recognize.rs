@@ -356,6 +356,8 @@ struct Matcher<'a> {
     history_trail: Vec<(usize, usize)>,
     pending: Vec<Pending>,
     match_end: usize,
+    /// how many steps it took, to look now and then whether the query is to end
+    steps: usize,
 }
 
 impl<'a> Matcher<'a> {
@@ -381,6 +383,7 @@ impl<'a> Matcher<'a> {
             history_trail: Vec::new(),
             pending: Vec::new(),
             match_end: 0,
+            steps: 0,
         }
     }
 
@@ -463,6 +466,10 @@ impl<'a> Matcher<'a> {
             self.unwind(state.trail);
             let mut walk = state.scope;
             loop {
+                self.steps += 1;
+                if self.steps.is_multiple_of(1024) {
+                    pintaildb_common::interrupt::check()?;
+                }
                 if !self.visit(pc, offset, walk) {
                     break;
                 }
