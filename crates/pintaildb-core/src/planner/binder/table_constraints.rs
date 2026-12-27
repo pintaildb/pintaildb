@@ -175,6 +175,9 @@ impl Binder<'_> {
                 "Lambda functions are currently not supported in CHECK constraints.",
             ));
         }
+        if !self.loading {
+            super::generated::no_positions(check, "positional references are not allowed in check constraints")?;
+        }
         let mut error = None;
         let mut parsed = check.clone();
         visit_expr_mut(&mut parsed, &mut |expr: &mut Expr| match &expr.kind {

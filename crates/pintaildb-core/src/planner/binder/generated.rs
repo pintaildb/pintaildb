@@ -9,7 +9,7 @@ use crate::catalog::{Catalog, DEFAULT_SCHEMA, GeneratedColumn, SchemaCatalogEntr
 use crate::function::binder::expression_return_type;
 use crate::function::combine_types::normalize_type;
 use crate::planner::column_binding_resolver::resolve_expression;
-use crate::planner::expression::ColumnBinding;
+use crate::planner::expression::{BoundExprKind, ColumnBinding};
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_parser::ast::{self, ColumnDefinition as ParsedColumn, Expr, ExprKind};
@@ -39,6 +39,19 @@ pub(crate) fn dependencies(expr: &Expr) -> Result<Vec<String>> {
         ));
     }
     Ok(names)
+}
+
+/// `message` is the error where `expr`, which belongs to a table, refers to a column by its position (`#1`): there is
+/// no FROM clause to count in.
+pub(super) fn no_positions(expr: &Expr, message: &str) -> Result<()> {
+    let mut found = false;
+    visit_expr_mut(&mut expr.clone(), &mut |e| {
+        found |= matches!(e.kind, ExprKind::Positional(_))
+    });
+    match found {
+        true => Err(binder_error(message)),
+        false => Ok(()),
+    }
 }
 
 /// Starts the name of a column that is referred to by its position in the table.
@@ -237,6 +250,13 @@ impl Binder<'_> {
                     ast::sql_quoted_identifier(&parsed[index].name)
                 )));
             }
+            let failed = |why: &str| {
+                let name = ast::sql_quoted_identifier(&parsed[index].name);
+                format!("Failed to bind generated column {name}: {why}")
+            };
+            if !self.loading {
+                no_positions(expr, &failed("it cannot contain a positional reference"))?;
+            }
             let mut binder = Binder::new(self.catalog);
             binder.aggregate_error = "Aggregate functions are not allowed in generated columns";
             let table_index = binder.generate_table_index();
@@ -258,6 +278,12 @@ impl Binder<'_> {
             });
             let ty = types[index].clone().unwrap_or(LogicalType::SQLNULL);
             let mut bound = self.or_unresolved(binder.bind_expression(&qualify(expr, table)), expr, &ty)?;
+            // (that of a macro: the parser refuses one written in the expression)
+            let mut subquery = false;
+            bound.walk(&mut |e| subquery |= matches!(e.kind, BoundExprKind::Subquery { .. }));
+            if subquery && !self.loading {
+                return Err(binder_error(failed("it cannot contain a subquery")));
+            }
             if types[index].is_none() {
                 types[index] = Some(normalize_type(&expression_return_type(&bound)));
             }

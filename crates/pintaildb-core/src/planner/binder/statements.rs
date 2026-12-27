@@ -5155,6 +5155,9 @@ impl Binder<'_> {
                 if named {
                     return Err(binder_error("DEFAULT values cannot contain parameters"));
                 }
+                if !self.loading {
+                    super::generated::no_positions(default, "DEFAULT value cannot contain positional references")?;
+                }
                 let mut binder = Binder::new(self.catalog);
                 binder.aggregate_error = "DEFAULT value cannot contain aggregates!";
                 binder.search_schema = self.search_schema.clone();

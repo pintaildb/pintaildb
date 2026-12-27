@@ -377,6 +377,9 @@ impl Binder<'_> {
     }
 
     pub(super) fn bind_default(&self, default: &Expr, ty: &LogicalType) -> Result<BoundExpr> {
+        if !self.loading {
+            super::generated::no_positions(default, "DEFAULT value cannot contain positional references")?;
+        }
         let mut binder = Binder::with_options(self.catalog, self.options.clone());
         binder.aggregate_error = "DEFAULT value cannot contain aggregates!";
         self.share_lookup(&mut binder);
@@ -885,6 +888,13 @@ fn remove_column(alter: &mut BoundTableAlter, index: usize) -> Result<()> {
             }
         }
         constraints.push(constraint);
+    }
+    for generated in &mut alter.generated {
+        generated.bound.walk_mut(&mut |e| {
+            if let BoundExprKind::Reference(column) = &mut e.kind {
+                *column = shifted(*column);
+            }
+        });
     }
     let mut projection = identity(&table)?;
     projection.remove(index);

@@ -2203,6 +2203,14 @@ impl Binder<'_> {
                     return Ok(outer);
                 }
                 if mode == Some(ColumnMode::Having) {
+                    // a generated column is its expression over the groups, where that is one
+                    if self.aggregates.as_ref().is_some_and(|state| !state.force_aggregates)
+                        && self.bind_context.bind_column_ref(names).is_ok()
+                        && let Some(generated) = self.bind_context.generated_expression(names)
+                        && let Ok(bound) = crate::function::binder::as_bound_before(|| self.bind_expression(&generated))
+                    {
+                        return Ok(bound.with_alias(names.last().expect("a name").clone()));
+                    }
                     return self.bind_having_column(names);
                 }
                 if let [column] = names.as_slice()

@@ -401,7 +401,12 @@ impl BindContext {
                 && let [alias, column] = parts.as_slice()
                 && alias.eq_ignore_ascii_case(&binding.alias)
             {
-                *parts = self.qualified_names(binding, column);
+                // by its name if it has one of its own, as the query writes it: `GROUP BY lower(x)` is this column too
+                let name = binding.column_index(column).and_then(|at| {
+                    let name = binding.names.get(at)?;
+                    (binding.column_index(name) == Some(at)).then_some(name)
+                });
+                *parts = self.qualified_names(binding, name.unwrap_or(column));
             }
         });
         Some(generated)
