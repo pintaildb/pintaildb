@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixes
+
+- `DROP MACRO ... CASCADE` no longer deletes tables whose generated columns only call a built-in function, or a macro of another schema, with the same name ([#240](https://github.com/pintaildb/pintaildb/pull/240)).
+
 ## 0.3.0
 
 ### Breaking changes
