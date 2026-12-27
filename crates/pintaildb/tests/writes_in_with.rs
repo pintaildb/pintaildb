@@ -80,3 +80,33 @@ fn a_write_that_would_not_run_is_refused() {
     }
     assert_eq!(rows(&mut conn), "[0, 100]");
 }
+
+#[test]
+fn a_write_reads_the_ctes_before_it() {
+    for (statement, expected) in [
+        ("SELECT count(*) FROM ins", "[0, 7, 100]"),
+        ("UPDATE t SET i = i + (SELECT v FROM s)", "[7, 14, 107]"),
+        ("DELETE FROM t WHERE i = (SELECT v FROM s)", "[0, 100]"),
+        ("INSERT INTO t SELECT v + 1 FROM s", "[0, 7, 8, 100]"),
+    ] {
+        let mut conn = connect();
+        let with = "WITH s AS (SELECT 7 AS v), ins AS (INSERT INTO t SELECT v FROM s RETURNING i)";
+        conn.query(&format!("{with} {statement}")).unwrap();
+        assert_eq!(rows(&mut conn), expected, "{statement}");
+    }
+    // which runs once, for the write and for what comes after it
+    let mut conn = connect();
+    let sql =
+        "WITH s AS (SELECT (random() * 1000000)::INTEGER AS v), ins AS (INSERT INTO t SELECT v FROM s RETURNING i)
+               SELECT (SELECT i FROM ins) = (SELECT v FROM s)";
+    assert_eq!(one(&mut conn, sql), "true");
+}
+
+#[test]
+fn a_write_inside_a_write_is_refused() {
+    let mut conn = connect();
+    let sql = "WITH a AS (WITH b AS (DELETE FROM t) DELETE FROM t) SELECT 1";
+    let error = conn.query(sql).unwrap_err().to_string();
+    assert!(error.contains("must be at the top level"), "{error}");
+    assert_eq!(rows(&mut conn), "[0, 100]");
+}

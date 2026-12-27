@@ -158,3 +158,18 @@ fn formats_are_in_the_time_zone_of_the_session() {
     );
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn a_decimal_without_integer_digits_starts_with_a_zero() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    let rows = "SELECT x, [x] AS l FROM (VALUES ('0.5'::DECIMAL(18, 18)), ('-0.25'), (NULL)) t(x)";
+    check(&mut connection, "decimals", rows);
+    let sql = "SELECT count(*) FROM rows WHERE NOT json_valid(to_json(l)::VARCHAR)";
+    let result = connection.query(sql).unwrap();
+    assert_eq!(result.value(0, 0).try_to_string().unwrap(), "0");
+    let sql = "SELECT list(to_json(x)), json_valid(to_json(list(x))::VARCHAR) FROM (
+                 VALUES ('0.5'::DECIMAL(3, 3)), ('-0.5'::DECIMAL(3, 3))) t(x)";
+    let result = connection.query(sql).unwrap();
+    assert_eq!(result.value(0, 0).try_to_string().unwrap(), "[0.5, -0.5]");
+    assert_eq!(result.value(1, 0).try_to_string().unwrap(), "true");
+}
