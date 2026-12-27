@@ -613,12 +613,7 @@ fn scatter(source: &Vector, rows: &[u32], result: &mut Vector) -> Result<()> {
                 return scatter_nested(source, rows, result);
             }
             PhysicalType::Varchar => {
-                for (i, &row) in rows.iter().enumerate() {
-                    match u.validity.is_valid(u.sel.get(i)) {
-                        true => result.set_str(row as usize, u.str_at(i)),
-                        false => result.set_null(row as usize, true),
-                    }
-                }
+                result.scatter_strs(source, rows);
                 return Ok(());
             }
             _ => {}
@@ -774,7 +769,7 @@ fn execute_case(
         && simple(else_expr)
         && !matches!(
             return_type.physical_type(),
-            PhysicalType::Varchar | PhysicalType::List | PhysicalType::Struct | PhysicalType::Array
+            PhysicalType::List | PhysicalType::Struct | PhysicalType::Array
         )
     {
         let (selected, count) = select(when, input)?;
