@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Documentation
+
+- Machine learning in the manual has a page for each algorithm, and pages for preparing inputs and for metrics ([#228](https://github.com/pintaildb/pintaildb/pull/228)).
+
 ### New features
 
 - **Linear discriminant analysis:** `lda(label, [a, b])` learns to tell classes apart whose inputs move together; `lda_predict` and
@@ -17,8 +21,8 @@
 
 ### Performance
 
-- **Joining every row with one large value:** a query such as `FROM houses, models`, where the model is large (a random forest, say),
-  no longer copies it for every 2048 rows ([#230](https://github.com/pintaildb/pintaildb/pull/230)).
+- `CASE`, `if` and `coalesce` that give texts no longer copy them, and are mostly 2 to 4 times as fast on one thread
+  ([#226](https://github.com/pintaildb/pintaildb/pull/226)).
 - `CASE`, `if` and `coalesce` that give structs, lists, arrays or maps no longer copy them one value at a time, and are 3 to
   14 times as fast on one thread ([#224](https://github.com/pintaildb/pintaildb/pull/224)).
 - Casts from one struct type to another, such as `STRUCT(a INTEGER)` to `STRUCT(a BIGINT)`, also inside lists and arrays, work
@@ -34,6 +38,8 @@
   arrays about 1.8 times ([#219](https://github.com/pintaildb/pintaildb/pull/219)).
 - Large joins that write to disk stay closer to `memory_limit`: threads wait for memory before they read a part of the join
   back, and give it back to the system afterwards ([#221](https://github.com/pintaildb/pintaildb/pull/221)).
+- **Joining every row with one large value:** a query such as `FROM houses, models`, where the model is large (a random forest, say),
+  no longer copies it for every 2048 rows ([#230](https://github.com/pintaildb/pintaildb/pull/230)).
 
 ## 0.3.0
 

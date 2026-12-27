@@ -414,7 +414,6 @@ A product takes 64 bytes, for each group and each thread that sees the group:
 | Inputs | Per state | 10,000 groups |
 |---:|---:|---:|
 | 10 | 4 KB | 42 MB |
-| 11 | `feat(sql): linear discriminant analysis` | §3.4a, checked against scikit-learn |
 | 100 | 330 KB | 3.3 GB |
 | 1000 | 32 MB | 320 GB |
 

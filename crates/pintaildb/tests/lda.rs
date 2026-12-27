@@ -155,6 +155,25 @@ fn models_of_groups() {
     assert_eq!(one(&mut con, joined), one(&mut con, &alone));
 }
 
+/// Finite inputs whose sums with the weights are not: an error, not probabilities that are NaN.
+#[test]
+fn inputs_too_large_for_the_model() {
+    let mut con = connect();
+    con.query("CREATE TABLE small AS SELECT lda(kind, [a / 1000, b / 1000, d / 1000]) AS m FROM mails")
+        .unwrap();
+    for function in ["lda_predict", "lda_proba", "lda_transform"] {
+        let error = error(
+            &mut con,
+            &format!("SELECT {function}(m, [1e307, 1e307, 1e307]) FROM small"),
+        );
+        let message = format!("{function}: the inputs are too large for the model");
+        assert!(error.contains(&message), "{error}");
+    }
+    let sql = "SELECT lda_predict(m, [1e300, 1e300, 1e300]), lda_proba(m, [1e300, 1e300, 1e300])['spam'], \
+               isfinite(lda_transform(m, [1e300, 1e300, 1e300])[1]) FROM small";
+    assert_eq!(row(&mut con, sql), ["spam", "1.0", "true"]);
+}
+
 /// Inputs that add nothing, and inputs far from 0, leave the probabilities as they are.
 #[test]
 fn inputs_that_add_nothing_and_large_values() {
