@@ -497,6 +497,10 @@ fn partitioned_aggregate(op: &LogicalOperator) -> bool {
 /// its columns, that gives its rows as they are in the files (no filter, no columns of its own). The scan then gives
 /// the totals of a row group by group as rows the aggregate adds into its states; it checks for each file and row
 /// group that the columns are as it needs them, and gives the rows otherwise.
+///
+/// The scan may be split ([`LogicalOperatorKind::ScanSplit`]), as each copy of the aggregate then reads whole row groups;
+/// so may the first step of an aggregate in two steps, whose states are the same though it exports them. Not with an
+/// exchange between the two: the totals are attached to a chunk by row, and it would deal the rows out without them.
 fn aggregate_in_scan(op: &mut LogicalOperator) {
     use crate::planner::expression::BoundExprKind;
     let LogicalOperatorKind::Aggregate {
@@ -546,7 +550,6 @@ fn aggregate_in_scan(op: &mut LogicalOperator) {
         if aggregate.distinct
             || aggregate.filter.is_some()
             || !aggregate.order_by.is_empty()
-            || function.export.is_some()
             || function.user.is_some()
             || !crate::function::aggregates::takes_totals(function.kind)
         {
@@ -582,6 +585,8 @@ fn aggregate_in_scan(op: &mut LogicalOperator) {
                 columns = mapped;
                 below = &mut below.children[0];
             }
+            // a share of the row groups, its columns those of the scan
+            LogicalOperatorKind::ScanSplit { .. } if below.children.len() == 1 => below = &mut below.children[0],
             LogicalOperatorKind::ParquetScan { .. } => break,
             _ => return,
         }
@@ -963,11 +968,7 @@ fn prepare(mut op: LogicalOperator) -> Prepared {
     }
     let types = op.types();
     let partitioned = partitioned_aggregate(&op);
-    // forced exchanges split the scan's rows by partition, and the totals the scan would count travel on its chunks
-    // by row: they would no longer match the rows (`docs/DISTRIBUTED.md` §9)
-    if exchange::forced::forced_partitions().is_none() {
-        aggregate_in_scan(&mut op);
-    }
+    aggregate_in_scan(&mut op);
     share_filter_values(&mut op);
     // `CreatePlan(LogicalSample)`: a SYSTEM sample of rows keeps them at the rate of their number
     // to the child's estimated rows

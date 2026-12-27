@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0
+
 ### Breaking changes
 
 - `count_if` over rows that are all NULL gives NULL, as in DuckDB, not 0. Without any rows it gives NULL, as before; for a
@@ -279,6 +281,8 @@
 
 ### Performance
 
+- `SELECT DISTINCT` and `GROUP BY` over millions of texts that are mostly different take about a quarter less time on 8 threads
+  ([#211](https://github.com/pintaildb/pintaildb/pull/211)).
 - `approx_quantile` without GROUP BY uses all threads, and so do sums and other aggregates in the same SELECT. The result stays
   that of one thread ([#155](https://github.com/pintaildb/pintaildb/pull/155)).
 - `approx_quantile` with GROUP BY uses all threads, and gives the same result on any number of them. It no longer depends on
@@ -437,13 +441,17 @@
   fast on one thread, and 60 times or more on eight. For every row, each thread asked for the subquery's result, one thread
   after another, so that more threads could make them slower
   ([#172](https://github.com/pintaildb/pintaildb/pull/172)).
-- Large joins that write to disk under a `memory_limit` take less memory on Linux: what building the join's tables freed goes back
-  to the system before the join goes on. A join of 60 million rows by numbers at 3 GB peaks at 3.2 GB instead of 4.4, one that
-  carries texts at 4.3 instead of 4.7 GB. Joins with texts can still go well past the limit
-  ([#180](https://github.com/pintaildb/pintaildb/pull/180)).
+- Large joins that write to disk under a `memory_limit` take less memory: they let go of the rows they no longer need before they
+  read the rest back, and on Linux what they freed goes back to the system. A join of 60 million rows by numbers at 3 GB peaks at
+  2.4 GB instead of 4.4, one that carries texts at 3.5 instead of 4.7 GB. Joins with texts can still go past the limit
+  ([#180](https://github.com/pintaildb/pintaildb/pull/180), [#210](https://github.com/pintaildb/pintaildb/pull/210)).
 - GROUP BY on workers with about as many groups as rows no longer groups the rows twice: each worker finds out from its first
   rows whether grouping them before it sends them is worth it. 60 million rows of as many groups on two workers take 3.9
   instead of 5.0 s and 30% less memory ([#171](https://github.com/pintaildb/pintaildb/pull/171)).
+- GROUP BY of text columns of Parquet files is added up inside the scan on workers too, as on one machine, where the texts
+  are dictionary-encoded and the aggregates are counts, sums and averages of integers and decimals: 1.2
+  billion rows in four groups take 0.57 instead of 0.79 s on two workers with 8 threads each
+  ([#207](https://github.com/pintaildb/pintaildb/pull/207)).
 - `GROUP BY` and `DISTINCT` of Parquet columns are planned with the counts of distinct values that the files store. Until now a
   text column was taken to have as many values as rows, so four groups of 60 million rows looked like 60 million
   ([#191](https://github.com/pintaildb/pintaildb/pull/191)).
