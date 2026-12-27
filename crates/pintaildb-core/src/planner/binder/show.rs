@@ -934,7 +934,8 @@ impl Binder<'_> {
     pub(super) fn bind_show_ref(&mut self, table_ref: &TableRef, show: &ShowRef) -> Result<LogicalOperator> {
         match show.show_type {
             ShowType::Summary => self.bind_summarize(table_ref, show),
-            ShowType::Show if show.query.is_none() => {
+            // (a qualified name comes with the query that reads the table)
+            ShowType::Show if show.query.is_none() || show.name.is_some() => {
                 let name = show.name.as_ref();
                 let can_be_setting = name.is_some_and(|n| n.qualification.is_empty());
                 if self.options.show_behavior == ShowBehavior::Setting {
