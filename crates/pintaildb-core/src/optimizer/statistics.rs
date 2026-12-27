@@ -2062,6 +2062,21 @@ impl StatisticsPropagator {
         unknown()
     }
 
+    /// Whether a sum, difference or product of integers, which is NULL only for a NULL, has no NULL among its inputs.
+    fn is_never_null(&mut self, expr: &mut BoundExpr) -> bool {
+        match &mut expr.kind {
+            BoundExprKind::Function {
+                function,
+                children,
+                is_operator: true,
+            } if expr.return_type.is_integral() && matches!(function.name.as_str(), "+" | "-" | "*") => {
+                children.iter_mut().all(|child| self.is_never_null(child))
+            }
+            BoundExprKind::Constant(value) => !value.is_null(),
+            _ => !self.expression(expr, false).can_be_null,
+        }
+    }
+
     /// `PropagateExpression(BoundOperatorExpression)` for IS NULL and IS NOT NULL.
     fn is_null(&mut self, expr: &mut BoundExpr) -> Stats {
         let BoundExprKind::Operator { op, children } = &mut expr.kind else {
@@ -2069,7 +2084,7 @@ impl StatisticsPropagator {
         };
         let is_null = *op == BoundOperator::IsNull;
         let stats = self.expression(&mut children[0], false);
-        let is_always = if !stats.can_be_null {
+        let is_always = if !stats.can_be_null || self.is_never_null(&mut children[0]) {
             Some(!is_null)
         } else if !stats.can_be_valid {
             Some(is_null)

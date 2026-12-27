@@ -208,6 +208,7 @@ fn apply_rules(expr: &mut BoundExpr, root: Root, preimage: bool) -> bool {
         || comparison_simplification(expr)
         || cast_comparison_simplification(expr)
         || not_comparison_simplification(expr)
+        || between_null_input(expr)
         || not_conjunction_simplification(expr)
         || (root != Root::None && join_dependent_filter(expr))
         || (in_filter && predicate_factoring(expr))
@@ -1651,6 +1652,25 @@ fn not_comparison_simplification(expr: &mut BoundExpr) -> bool {
     *op = op.negate();
     let child = children.remove(0);
     *expr = child;
+    true
+}
+
+/// `NULL BETWEEN lower AND upper` is NULL whatever its bounds are, so what they compute cannot fail.
+fn between_null_input(expr: &mut BoundExpr) -> bool {
+    let BoundExprKind::Between {
+        input, lower, upper, ..
+    } = &expr.kind
+    else {
+        return false;
+    };
+    let foldable = lower.is_foldable() && upper.is_foldable();
+    if foldable || lower.is_volatile() || upper.is_volatile() || !input.is_foldable() {
+        return false;
+    }
+    if !try_evaluate_scalar(input).is_some_and(|value| value.is_null()) {
+        return false;
+    }
+    expr.kind = BoundExprKind::Constant(Value::null(LogicalType::BOOLEAN));
     true
 }
 
