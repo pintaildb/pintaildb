@@ -421,7 +421,11 @@ impl Binder<'_> {
         });
         let mut error = None;
         visit_expr_mut(&mut expression.clone(), &mut |e: &mut Expr| match &e.kind {
-            ExprKind::ColumnRef(names) if names.len() == 1 && lambda_parameters.contains(&names[0].to_lowercase()) => {}
+            // (or a field of one)
+            ExprKind::ColumnRef(names)
+                if names
+                    .first()
+                    .is_some_and(|name| lambda_parameters.contains(&name.to_lowercase())) => {}
             ExprKind::Subquery { .. } => {
                 error.get_or_insert_with(|| "cannot use subquery in alter statement".to_string());
             }
