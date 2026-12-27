@@ -69,3 +69,62 @@ fn nested_results_are_those_of_the_branch() {
         assert_eq!(result.try_value(column, 0).unwrap().try_to_string().unwrap(), rows);
     }
 }
+
+/// Texts from the branches of CASE, `if` and COALESCE: short and long ones, NULLs, constants and computed texts, also
+/// where what comes after keeps or changes them.
+#[test]
+fn texts_are_those_of_the_branch() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    conn.query(
+        "CREATE TABLE t AS SELECT i, CASE WHEN i < 5000 THEN i % 3 ELSE i // 3000 END AS k,
+           CASE WHEN i % 11 != 0 THEN 'short ' || i % 100 END AS v,
+           CASE WHEN i % 7 != 0 THEN 'a text that is not inlined ' || i END AS w
+         FROM range(14000) r(i)",
+    )
+    .unwrap();
+    // a text and its place are checked together, by a condition for each branch
+    for (case, first, second) in [
+        ("CASE WHEN k = 0 THEN v ELSE w END", "v", "w"),
+        ("CASE WHEN k = 0 THEN w ELSE NULL END", "w", "NULL"),
+        ("CASE WHEN k = 0 THEN NULL ELSE w END", "NULL", "w"),
+        (
+            "CASE WHEN k = 0 THEN 'a constant that is not inlined' ELSE v END",
+            "'a constant that is not inlined'",
+            "v",
+        ),
+        ("CASE WHEN k = 0 THEN upper(w) ELSE w || v END", "upper(w)", "w || v"),
+        ("if(k = 0, w, lower(w))", "w", "lower(w)"),
+        (
+            "CASE WHEN k = 0 THEN w WHEN k = 1 THEN v || 'x' ELSE v || 'x' END",
+            "w",
+            "v || 'x'",
+        ),
+    ] {
+        for rows in [
+            "t",
+            "t WHERE i % 7 = 2",
+            "t JOIN range(0, 20000, 4) r(j) ON t.i = r.j // 8",
+        ] {
+            let sql = format!(
+                "SELECT count(*) FROM (SELECT *, {case} AS y FROM {rows})
+                 WHERE (k = 0 AND y IS DISTINCT FROM {first}) OR (k != 0 AND y IS DISTINCT FROM {second})"
+            );
+            assert_eq!(one(&mut conn, &sql), "0", "{sql}");
+        }
+        // kept past the chunk they were made in: sorted, grouped and stored
+        conn.query(&format!(
+            "CREATE OR REPLACE TABLE s AS SELECT i, k, v, w, {case} AS y FROM t ORDER BY y, i DESC"
+        ))
+        .unwrap();
+        let sql = format!("SELECT count(*) FROM s WHERE y IS DISTINCT FROM if(k = 0, {first}, {second})");
+        assert_eq!(one(&mut conn, &sql), "0", "{sql}");
+        let sql = format!(
+            "SELECT (SELECT sum(hash(y)::HUGEINT * n) FROM (SELECT {case} AS y, count(*) AS n FROM t GROUP BY ALL))
+                    = (SELECT sum(hash(y)::HUGEINT) FROM s)"
+        );
+        assert_eq!(one(&mut conn, &sql), "true", "{sql}");
+    }
+    let sql = "SELECT count(*) FROM t WHERE coalesce(if(k = 0, v, NULL), w, 'none') IS DISTINCT FROM
+               CASE WHEN k = 0 AND v IS NOT NULL THEN v WHEN w IS NOT NULL THEN w ELSE 'none' END";
+    assert_eq!(one(&mut conn, sql), "0");
+}

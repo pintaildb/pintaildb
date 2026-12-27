@@ -356,6 +356,42 @@ impl Vector {
         }
     }
 
+    /// Writes `source[i]` to row `rows[i]` of this flat VARCHAR/BLOB vector for each of `rows`, NULLs too. The bytes of
+    /// long strings are not copied: `source`'s string buffer is kept alive ([`StringCopy::Reference`]).
+    pub fn scatter_strs(&mut self, source: &Vector, rows: &[u32]) {
+        let u = source.to_unified(rows.len());
+        self.keep_strings_alive(source);
+        let input = u.data::<StringT>();
+        let all_valid = u.validity.all_valid();
+        let mut nulls = Vec::new();
+        {
+            // SAFETY: the strings written are inlined or point into `source`'s string buffer, which keep_strings_alive
+            // just registered with this vector; a NULL row, which may point nowhere, is written as an empty string.
+            let out = unsafe { self.string_data_mut() };
+            for (i, &row) in rows.iter().enumerate() {
+                let index = u.sel.get(i);
+                out[row as usize] = if all_valid || u.validity.is_valid(index) {
+                    input[index]
+                } else {
+                    nulls.push(row);
+                    StringT::default()
+                };
+            }
+        }
+        if !self.validity().all_valid() {
+            let valid = self.validity_mut().entries_mut();
+            for &row in rows {
+                valid[row as usize / 64] |= 1 << (row % 64);
+            }
+        }
+        if !nulls.is_empty() {
+            let valid = self.validity_mut().entries_mut();
+            for row in nulls {
+                valid[row as usize / 64] &= !(1 << (row % 64));
+            }
+        }
+    }
+
     fn copy_nested(&mut self, source: &Vector, count: usize, target_offset: usize, strings: StringCopy) {
         for i in 0..count {
             let valid = source.is_valid(i);
@@ -451,6 +487,51 @@ mod tests {
                     }
                     before = (rows == 40).then(|| (appended.clone(), rows));
                 }
+            }
+        }
+    }
+
+    /// Strings scattered from flat, dictionary and constant vectors are read after their sources are gone, a NULL takes the
+    /// place of a string and a string that of a NULL, and rows that are not named stay as they are.
+    #[test]
+    fn scattered_strings_outlive_their_source() {
+        let text = |i: usize| match i % 5 {
+            0 => Value::null(LogicalType::VARCHAR),
+            1 | 2 => Value::varchar(format!("short {i}")),
+            _ => Value::varchar(format!("a string too long to be inlined {i}")),
+        };
+        let rows: Vec<u32> = (0..70).rev().filter(|row| row % 3 != 1).collect();
+        for kind in ["flat", "dictionary", "dictionary of a dictionary", "constant", "NULL"] {
+            let mut target = Vector::new(LogicalType::VARCHAR, 70);
+            let mut expected: Vec<Value> = (0..70).map(|i| text(i + 100)).collect();
+            for (row, value) in expected.iter().enumerate() {
+                target.set_value(row, value).unwrap();
+            }
+            let before = target.clone();
+            {
+                let mut source = Vector::new(LogicalType::VARCHAR, 70);
+                for i in 0..70 {
+                    source.set_value(i, &text(i)).unwrap();
+                }
+                let reversed = SelectionVector::from_vec((0..70).rev().collect());
+                match kind {
+                    "flat" => {}
+                    "dictionary" => source.slice(&reversed, 70),
+                    "dictionary of a dictionary" => {
+                        source.slice(&reversed, 70);
+                        source.slice(&SelectionVector::from_vec((0..70).map(|i| i / 2).collect()), 70);
+                    }
+                    "constant" => source = Vector::constant(&text(4)),
+                    _ => source = Vector::constant_null(LogicalType::VARCHAR),
+                }
+                for (i, &row) in rows.iter().enumerate() {
+                    expected[row as usize] = source.get_value(i);
+                }
+                target.scatter_strs(&source, &rows);
+            }
+            for (row, expected) in expected.iter().enumerate() {
+                assert_eq!(target.get_value(row), *expected, "{kind}, row {row}");
+                assert_eq!(before.get_value(row), text(row + 100), "{kind}, the clone, row {row}");
             }
         }
     }
