@@ -11,7 +11,7 @@
 ### Fixes
 
 - In the notebook, Explain analyze, export, and a chart or filter of the whole result no longer run a statement again
-  when it writes after `WITH`, such as `WITH c AS (...) INSERT ...`: each repeated the write. ([#225](https://github.com/pintaildb/pintaildb/pull/225)).
+  when it writes after `WITH`, such as `WITH c AS (...) INSERT ...`: each repeated the write ([#225](https://github.com/pintaildb/pintaildb/pull/225)).
 
 ### Performance
 
