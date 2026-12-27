@@ -17,6 +17,8 @@
 
 ### Performance
 
+- **Joining every row with one large value:** a query such as `FROM houses, models`, where the model is large (a random forest, say),
+  no longer copies it for every 2048 rows.
 - `CASE`, `if` and `coalesce` that give structs, lists, arrays or maps no longer copy them one value at a time, and are 3 to
   14 times as fast on one thread ([#224](https://github.com/pintaildb/pintaildb/pull/224)).
 - Casts from one struct type to another, such as `STRUCT(a INTEGER)` to `STRUCT(a BIGINT)`, also inside lists and arrays, work

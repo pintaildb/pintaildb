@@ -527,3 +527,39 @@ fn each_string_is_that_at_its_row() {
         assert_eq!(seen, expected);
     }
 }
+
+/// `constant_row` gives the value at the row, from a flat vector, a dictionary and a constant, of nested types and NULL;
+/// the elements of a list are those of the source, not a copy.
+#[test]
+fn a_constant_of_one_row() {
+    let numbers = |from: i32| {
+        let items = (from..from + 3).map(Value::integer).collect();
+        Value::list(LogicalType::INTEGER, items).unwrap()
+    };
+    let model = |name: &str, from: i32| {
+        Value::struct_value(vec![
+            ("name".to_string(), Value::varchar(name)),
+            ("weights".to_string(), numbers(from)),
+        ])
+    };
+    let (first, second) = (model("a name longer than 12 bytes", 0), model("short", 10));
+    let mut flat = Vector::new(first.logical_type().clone(), 3);
+    flat.set_value(0, &first).unwrap();
+    flat.set_null(1, true);
+    flat.set_value(2, &second).unwrap();
+    let mut dictionary = flat.clone();
+    dictionary.slice(&SelectionVector::from_vec(vec![2, 0]), 2);
+    let constant = Vector::constant(&second);
+    for (source, rows) in [(&flat, 3), (&dictionary, 2), (&constant, 4)] {
+        for row in 0..rows {
+            let one = source.constant_row(row);
+            assert_eq!(one.vector_type(), VectorType::Constant);
+            assert_eq!(one.get_value(100), source.get_value(row), "row {row}");
+        }
+    }
+    let one = flat.constant_row(2);
+    assert_eq!(
+        one.struct_children()[1].list_size(),
+        flat.struct_children()[1].list_size()
+    );
+}
