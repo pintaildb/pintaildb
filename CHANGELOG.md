@@ -22,7 +22,7 @@
 ### Performance
 
 - `list` without `GROUP BY` runs on all threads and copies its values in blocks: up to 3 times as fast on one
-  thread and mostly 2 to 7 times on 8 ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+  thread and mostly 2 to 7 times on 8 ([#231](https://github.com/pintaildb/pintaildb/pull/231)).
 - `CASE`, `if` and `coalesce` that give texts no longer copy them, and are mostly 2 to 4 times as fast on one thread
   ([#226](https://github.com/pintaildb/pintaildb/pull/226)).
 - `CASE`, `if` and `coalesce` that give structs, lists, arrays or maps no longer copy them one value at a time, and are 3 to
