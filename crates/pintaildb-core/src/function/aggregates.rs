@@ -11,7 +11,7 @@ use super::cast::{int_to_double, uhuge_to_double};
 use super::exact_sum::ExactSum;
 use super::holistic::{Holistic, finish};
 use super::holistic_states::{Dev, is_deviation};
-use super::kept::{CountedValues, Joined, KeptColumn, KeptQuantile, QuantileArguments};
+use super::kept::{CountedValues, Joined, KeptColumn, KeptQuantile, KeptRows, QuantileArguments};
 use pintaildb_common::alloc::{grow_list, list_bytes};
 use pintaildb_common::comparison::DuckOrd;
 use pintaildb_common::serializer::{BinaryDeserializer, BinarySerializer, SerializationOptions};
@@ -6412,7 +6412,7 @@ impl AggregateFunction {
         use super::holistic::Holistic as H;
         let kind = match self.kind {
             AggregateKind::List => {
-                let kept = super::kept::KeptData::keeps(input.physical_type());
+                let kept = KeptColumn::keeps(input);
                 return Some(if kept { KeptForm::Listed } else { KeptForm::Values });
             }
             AggregateKind::Holistic(_) if self.kind.keeps_best_row() => return None,
@@ -6604,6 +6604,14 @@ impl AggregateFunction {
         Ok(())
     }
 
+    /// What a state of a list of nested values takes besides those values; 0 for other states.
+    pub fn list_state_bytes(&self, input: &LogicalType) -> usize {
+        match self.kept_form(input) {
+            Some(KeptForm::Listed) => KeptColumn::empty_bytes(input),
+            _ => 0,
+        }
+    }
+
     /// About what the values in `states` take.
     pub fn condensed_bytes(states: &StateList) -> usize {
         let StateList::States(states) = states else {
@@ -6643,6 +6651,17 @@ impl AggregateFunction {
         };
         match self.kept_form(ty) {
             None | Some(KeptForm::Folded) => 0,
+            Some(KeptForm::Listed) if ty.is_nested() => {
+                let all: Vec<usize>;
+                let rows = match rows {
+                    Some(rows) => rows,
+                    None => {
+                        all = (0..count).collect();
+                        &all
+                    }
+                };
+                KeptRows::new(input, count).bytes(rows)
+            }
             Some(KeptForm::Listed) => taken * kept_width(ty) + text_bytes(input, rows, count) * 3 / 2,
             Some(KeptForm::Quantile) => {
                 let values = &arguments(input)[0];
@@ -6686,14 +6705,15 @@ impl AggregateFunction {
         let ty = input.logical_type();
         // of arguments that do not lie as they are, only the rows asked for are made so: a window asks for a few rows of
         // the same vector many times
-        if ty.id() == LogicalTypeId::Struct
-            && input.vector_type() != VectorType::Flat
-            && rows.len() < count
-            && matches!(
-                self.kept_form(ty),
-                Some(KeptForm::Quantile | KeptForm::Joined | KeptForm::Points)
-            )
-        {
+        let gathers = rows.len() < count
+            && match self.kept_form(ty) {
+                Some(KeptForm::Quantile | KeptForm::Joined | KeptForm::Points) => {
+                    ty.id() == LogicalTypeId::Struct && input.vector_type() != VectorType::Flat
+                }
+                Some(KeptForm::Listed) => ty.is_nested() && !KeptRows::lies_ready(input),
+                _ => false,
+            };
+        if gathers {
             let mut taken = input.clone();
             let of = rows.iter().map(|&(row, _)| row as u32).collect();
             taken.slice(&SelectionVector::from_vec(of), rows.len());
@@ -6729,16 +6749,22 @@ impl AggregateFunction {
                 })?;
             }
             Some(KeptForm::Listed) => {
-                super::kept::keep_column(&input.to_unified(count), rows, states, |state| {
+                #[inline(always)]
+                fn column<'a>(state: &'a mut AggregateState, ty: &LogicalType) -> Result<&'a mut KeptColumn> {
                     if let AggregateState::List(None) = state {
-                        let column = KeptColumn::new(ty.physical_type()).ok_or_else(state_failure)?;
+                        let column = KeptColumn::new(ty).ok_or_else(state_failure)?;
                         *state = AggregateState::Listed(Box::new(column));
                     }
                     match state {
                         AggregateState::Listed(column) => Ok(column),
                         _ => Err(state_failure()),
                     }
-                })?;
+                }
+                if ty.is_nested() {
+                    super::kept::keep_nested(&KeptRows::new(input, count), rows, states, |state| column(state, ty))?;
+                } else {
+                    super::kept::keep_column(&input.to_unified(count), rows, states, |state| column(state, ty))?;
+                }
             }
             Some(KeptForm::Points) => {
                 let arguments = packed(input);
@@ -7071,8 +7097,8 @@ impl SpilledStates {
             }
             2 => S::Joined(Joined::take(bytes)?),
             3 => {
-                let physical = input.ok_or_else(state_failure)?.physical_type();
-                S::Listed(Box::new(KeptColumn::take(physical, &mut bytes)?))
+                let ty = input.ok_or_else(state_failure)?;
+                S::Listed(Box::new(KeptColumn::take(ty, &mut bytes)?))
             }
             14 => S::Points(Box::new(super::lttb::Points::take(bytes)?)),
             4 => S::Deviation(Dev::from_bytes(bytes)?),

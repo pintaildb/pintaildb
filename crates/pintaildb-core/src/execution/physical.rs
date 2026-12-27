@@ -6587,7 +6587,10 @@ impl PhysicalAggregate {
             {
                 std::mem::size_of::<crate::function::holistic_states::Folding>() + 32
             }
-            _ => 0,
+            _ => aggregate
+                .children
+                .first()
+                .map_or(0, |input| aggregate.function.list_state_bytes(&input.return_type)),
         };
         2 * list.state_size() + 32 + apart
     }

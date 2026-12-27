@@ -200,7 +200,7 @@ fn add_lists(
             let Some(range) = taken(row, times)? else { continue };
             let state = &mut states[group];
             if let AggregateState::Rows(_) = state {
-                let column = KeptColumn::new(physical).ok_or_else(state_failure)?;
+                let column = KeptColumn::new(child.logical_type()).ok_or_else(state_failure)?;
                 *state = AggregateState::Listed(Box::new(column));
             }
             let AggregateState::Listed(column) = state else {
