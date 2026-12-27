@@ -345,11 +345,22 @@ pub fn diff_part(cal: &mut Cal, part: DatePart, start: i64, end: i64) -> Result<
         set_time(cal, end);
         return Ok(i64::from(extract(cal, Field::Era)?) - i64::from(start_era));
     }
-    // weeks are computed without anchors
-    let trunc = if part == DatePart::Week { DatePart::Day } else { part };
+    // the days are counted, as the first moments of two days can be less than a day apart where one has no midnight;
+    // weeks are seven of them, without anchors
+    let days = matches!(
+        part,
+        DatePart::Day | DatePart::Dow | DatePart::IsoDow | DatePart::Doy | DatePart::JulianDay | DatePart::Week
+    );
+    if days {
+        set_time(cal, start);
+        let first = extract(cal, Field::JulianDay)?;
+        set_time(cal, end);
+        let days = i64::from(extract(cal, Field::JulianDay)?) - i64::from(first);
+        return Ok(if part == DatePart::Week { days / 7 } else { days });
+    }
     let mut truncated = |instant: i64| -> Result<i64> {
         let mut micros = set_time(cal, instant);
-        truncate_fields(cal, trunc, &mut micros)?;
+        truncate_fields(cal, part, &mut micros)?;
         time_unsafe(cal, micros)
     };
     let (start, end) = (truncated(start)?, truncated(end)?);
@@ -649,6 +660,11 @@ pub fn make(cal: &mut Cal, parts: [i64; 5], seconds: f64) -> Result<i64> {
         millis,
         micros,
     } = make_fields(parts, seconds)?;
+    // no month this far off is in the range of TIMESTAMPTZ, about 294 thousand years before and after 1970: a calendar
+    // that counts new moons does not find it either
+    if month.unsigned_abs() > 13 * 600_000 {
+        return Err(Error::new(ErrorKind::OutOfRange, "Timestamp out of range"));
+    }
     cal.set(Field::Year, year);
     cal.set(Field::Month, month);
     cal.set(Field::Date, day);

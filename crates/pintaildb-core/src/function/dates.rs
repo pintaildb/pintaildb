@@ -1456,6 +1456,10 @@ fn date_diff(args: &DataChunk, result: &mut Vector) -> Result<()> {
             let zone = icu_zone(args.columns()[1].logical_type()).expect("a zone");
             return super::icu::functions::era_difference(&zone, args, result);
         }
+        // `TruncateForDiff`: hours and minutes are those of the local time
+        if matches!(constant, None | Some(DatePart::Hour | DatePart::Minute)) {
+            return zoned_date_diff(&zone, constant, args, result);
+        }
         let elapsed = constant.is_some_and(super::icu::functions::is_elapsed);
         return date_diff(&super::icu::functions::as_naive(args, !elapsed)?, result);
     }
@@ -1502,6 +1506,83 @@ fn date_diff(args: &DataChunk, result: &mut Vector) -> Result<()> {
         };
         Ok(Value::bigint(difference_of(part, start, end)?))
     })
+}
+
+/// `ICUDateDiffFunction` in the Gregorian calendar, row by row, of `part` or of the one each row names: time is counted
+/// between the starts of the hours or minutes of the local time that both instants are in, days and longer between
+/// the local times.
+fn zoned_date_diff(
+    zone: &super::icu::Zone,
+    part: Option<DatePart>,
+    args: &DataChunk,
+    result: &mut Vector,
+) -> Result<()> {
+    let nanoseconds = args.column(1).logical_type().id() == LogicalTypeId::TimestampTzNs;
+    let micros = |instant: i64| if nanoseconds { instant.div_euclid(1000) } else { instant };
+    let mut clock = super::icu::functions::Clock::new(zone);
+    let mut difference = |part: DatePart, start: i64, end: i64| -> Result<Option<i64>> {
+        if !Timestamp(start).is_finite() || !Timestamp(end).is_finite() {
+            return Ok(None);
+        }
+        let (start, end) = (micros(start), micros(end));
+        let unit = match part {
+            DatePart::Era => {
+                let mut era = |instant| {
+                    Ok(match clock.part(part, instant)? {
+                        Some(Part::Integer(era)) => era,
+                        _ => 0,
+                    })
+                };
+                let first = era(start)?;
+                return Ok(Some(era(end)? - first));
+            }
+            DatePart::Hour => MICROS_PER_HOUR,
+            DatePart::Minute => MICROS_PER_MINUTE,
+            _ if super::icu::functions::is_elapsed(part) => {
+                return difference_of(part, Moment::Timestamp(start), Moment::Timestamp(end)).map(Some);
+            }
+            _ => {
+                let local = |instant| {
+                    zone.local(instant)
+                        .map(Moment::Timestamp)
+                        .ok_or_else(|| Error::new(ErrorKind::OutOfRange, "Timestamp out of range"))
+                };
+                return difference_of(part, local(start)?, local(end)?).map(Some);
+            }
+        };
+        // the ends of the range are further apart than an i64 of microseconds
+        let first = i128::from(clock.truncate(part, start)?);
+        let difference = i128::from(clock.truncate(part, end)?) - first;
+        Ok(Some((difference / i128::from(unit)) as i64))
+    };
+    if let Some(part) = part {
+        return executor::binary_fallible::<i64, i64, i64>(
+            args.column(1),
+            args.column(2),
+            result,
+            args.len(),
+            |start, end| difference(part, start, end),
+        );
+    }
+    let count = args.len();
+    let [parts, starts, ends] = [0, 1, 2].map(|column| args.column(column).to_unified(count));
+    result.prepare_flat(count.max(1));
+    for row in 0..count {
+        let (part, start, end) = (parts.sel.get(row), starts.sel.get(row), ends.sel.get(row));
+        let valid = parts.validity.is_valid(part) && starts.validity.is_valid(start) && ends.validity.is_valid(end);
+        let value = match valid {
+            true => {
+                let part = parse_part(&String::from_utf8_lossy(parts.str_at(row)))?;
+                difference(part, starts.data::<i64>()[start], ends.data::<i64>()[end])?
+            }
+            false => None,
+        };
+        match value {
+            Some(value) => result.data_mut::<i64>()[row] = value,
+            None => result.set_null(row, true),
+        }
+    }
+    Ok(())
 }
 
 /// `DateDiff` of a part of `UNIT` microseconds: how many of its boundaries lie between two timestamps, NULL for an

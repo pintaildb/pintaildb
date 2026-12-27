@@ -85,10 +85,10 @@ fn filters_on_date_trunc_keep_their_rows() {
         &mut conn,
         "CREATE TABLE ny AS SELECT TIMESTAMPTZ '2021-11-07 04:00:00+00' + INTERVAL (i) MINUTE AS d FROM range(240) r(i)",
     );
-    // 01:30 before the clocks went back is in the hour that starts at 05:00 UTC, not in the repeated one
+    // the hour from 01:00 that comes twice starts at its later occurrence, 06:00 UTC, for the times of both
     let sql = "SELECT count(*) FROM ny WHERE date_trunc('hour', d) >= TIMESTAMPTZ '2021-11-07 06:00:00+00'
                AND date_trunc('hour', d) <= TIMESTAMPTZ '2021-11-07 07:00:00+00'";
-    assert_eq!(one(&mut conn, sql), "120");
+    assert_eq!(one(&mut conn, sql), "180");
     // the clocks went back two hours
     run(&mut conn, "SET TimeZone = 'Asia/Magadan'");
     run(

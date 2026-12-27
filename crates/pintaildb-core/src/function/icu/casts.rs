@@ -75,8 +75,8 @@ pub fn local_cast(
         }
         (L::TimestampTzNs, L::Timestamp) => ns_to_naive_micros(zone, source, result, count, mode),
         (L::TimestampTzNs, L::TimestampNs) => ns_to_naive_ns(zone, source, result, count, mode),
-        (L::TimestampTz, L::Date) => to_date(zone, source, result, count),
-        (L::TimestampTzNs, L::Date) => ns_to_date(zone, source, result, count),
+        (L::TimestampTz, L::Date) => to_date(zone, source, result, count, mode),
+        (L::TimestampTzNs, L::Date) => ns_to_date(zone, source, result, count, mode),
         (L::TimestampTz, L::TimeTz) => to_time_tz(zone, source, result, count, mode),
         (L::Time, L::TimeTz) => time_to_time_tz(zone, source, result, count, mode),
         (L::Varchar, L::TimestampTz | L::TimestampTzNs) => varchar_to_timestamp_tz(zone, source, result, count, mode),
@@ -90,6 +90,14 @@ fn fail<T>(mode: CastMode, message: impl Into<String>) -> Result<Option<T>> {
     match mode {
         CastMode::Try => Ok(None),
         _ => Err(conversion_error(message.into())),
+    }
+}
+
+/// What a calendar makes of a row: an instant it has no fields for is NULL in a TRY_CAST.
+fn or_null<T>(mode: CastMode, value: Result<T>) -> Result<Option<T>> {
+    match value {
+        Err(_) if mode == CastMode::Try => Ok(None),
+        value => value.map(Some),
     }
 }
 
@@ -148,12 +156,12 @@ fn from_naive_ns(zone: &Zone, source: &Vector, result: &mut Vector, count: usize
 }
 
 /// `ICUToNaiveTimestamp::TryOperation`: the local time of an instant.
-fn local_of(zone: &Zone, cal: &mut Option<Cal>, instant: i64) -> Result<Option<i64>> {
+fn local_of(zone: &Zone, cal: &mut Option<Cal>, instant: i64, mode: CastMode) -> Result<Option<i64>> {
     if !is_finite(instant) {
         return Ok(Some(instant));
     }
     match cal {
-        Some(cal) => Ok(calendared::to_naive(cal, instant)?.ok()),
+        Some(cal) => Ok(or_null(mode, calendared::to_naive(cal, instant))?.and_then(|local| local.ok())),
         None => Ok(zone.local(instant).filter(|v| is_finite(*v))),
     }
 }
@@ -168,7 +176,7 @@ fn to_naive(zone: &Zone, source: &Vector, result: &mut Vector, count: usize, mod
     };
     let mut cal = calendared::calendar_of(zone);
     executor::unary_fallible::<i64, i64>(source, &mut naive, count, |instant| {
-        match local_of(zone, &mut cal, instant)? {
+        match local_of(zone, &mut cal, instant, mode)? {
             Some(local) => Ok(Some(local)),
             None => fail(mode, "Unable to convert TIMESTAMPTZ to local TIMESTAMP"),
         }
@@ -217,7 +225,7 @@ fn ns_to_naive_micros(zone: &Zone, source: &Vector, result: &mut Vector, count: 
             return Ok(Some(instant));
         }
         let (micros, nanos) = (instant / NANOS_PER_MICRO, instant % NANOS_PER_MICRO);
-        match local_of(zone, &mut cal, micros)? {
+        match local_of(zone, &mut cal, micros, mode)? {
             Some(local) => Ok(Some(round_to_micros(local, nanos))),
             None => fail(mode, "Unable to convert TIMESTAMPTZ to local TIMESTAMP"),
         }
@@ -233,7 +241,7 @@ fn ns_to_naive_ns(zone: &Zone, source: &Vector, result: &mut Vector, count: usiz
         }
         let micros = instant.div_euclid(NANOS_PER_MICRO);
         if cal.is_some() {
-            let local = local_of(zone, &mut cal, micros)?;
+            let local = local_of(zone, &mut cal, micros, mode)?;
             return match local.and_then(|l| {
                 l.checked_mul(NANOS_PER_MICRO)?
                     .checked_add(instant.rem_euclid(NANOS_PER_MICRO))
@@ -260,10 +268,10 @@ fn date_of(zone: &Zone, instant: i64) -> i32 {
 }
 
 /// `ICUMakeDate::CastToDate`: the local date of a TIMESTAMPTZ.
-fn to_date(zone: &Zone, source: &Vector, result: &mut Vector, count: usize) -> Result<()> {
+fn to_date(zone: &Zone, source: &Vector, result: &mut Vector, count: usize, mode: CastMode) -> Result<()> {
     if let Some(mut cal) = calendared::calendar_of(zone) {
         return executor::unary_fallible::<i64, i32>(source, result, count, |instant| {
-            calendared::to_date(&mut cal, instant).map(Some)
+            or_null(mode, calendared::to_date(&mut cal, instant))
         });
     }
     executor::unary::<i64, i32>(source, result, count, |instant| date_of(zone, instant));
@@ -271,7 +279,7 @@ fn to_date(zone: &Zone, source: &Vector, result: &mut Vector, count: usize) -> R
 }
 
 /// `ICUMakeDate::CastNsToDate`: the date of the microsecond instant, floored so no instant moves past midnight.
-fn ns_to_date(zone: &Zone, source: &Vector, result: &mut Vector, count: usize) -> Result<()> {
+fn ns_to_date(zone: &Zone, source: &Vector, result: &mut Vector, count: usize, mode: CastMode) -> Result<()> {
     if let Some(mut cal) = calendared::calendar_of(zone) {
         return executor::unary_fallible::<i64, i32>(source, result, count, |instant| {
             let micros = if is_finite(instant) {
@@ -279,7 +287,7 @@ fn ns_to_date(zone: &Zone, source: &Vector, result: &mut Vector, count: usize) -
             } else {
                 instant
             };
-            calendared::to_date(&mut cal, micros).map(Some)
+            or_null(mode, calendared::to_date(&mut cal, micros))
         });
     }
     executor::unary::<i64, i32>(source, result, count, |instant| {
