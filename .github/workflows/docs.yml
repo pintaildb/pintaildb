@@ -2,8 +2,9 @@ name: Docs
 
 # Builds the documentation site in docs/site (SvelteKit, from the Markdown pages in docs/manual/src), with its
 # Pagefind search index. It publishes it to GitHub Pages (https://pintaildb.github.io/pintaildb/) only for a release:
-# when a v* tag is pushed, or when run by hand. A push to main publishes nothing; pull requests only check that it
-# builds. The build fails on a link to a page or heading that doesn't exist.
+# when the v* tag of the newest version is pushed, or when run by hand. A fix for an older release line leaves the site as
+# it is. A push to main publishes nothing; pull requests only check that it builds. The build fails on a link to a page or
+# heading that doesn't exist.
 on:
   push:
     tags: ["v*"]
@@ -21,8 +22,20 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.publish.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
+      - name: Is this the newest version?
+        id: publish
+        if: github.event_name != 'pull_request'
+        run: |
+          publish=true
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            git ls-remote --tags origin 'v*' > "$RUNNER_TEMP/tags"
+            publish=$(tools/is_latest_release.sh "$GITHUB_REF_NAME" < "$RUNNER_TEMP/tags")
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -40,7 +53,7 @@ jobs:
           path: docs/site/build
 
   deploy:
-    if: github.event_name != 'pull_request'
+    if: needs.build.outputs.publish == 'true'
     needs: build
     runs-on: ubuntu-latest
     permissions:
