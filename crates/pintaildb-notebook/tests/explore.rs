@@ -513,3 +513,45 @@ async fn the_schema_has_the_temporary_tables_and_the_open_transaction() {
     assert_eq!(run("ROLLBACK").await.status, 200);
     assert_eq!(schema().await["transaction"], serde_json::Value::Null);
 }
+
+#[tokio::test]
+async fn a_statement_that_writes_after_with_is_not_run_again() {
+    let address = start().await;
+    run(address, "CREATE TABLE w (x INTEGER)", 10).await;
+    let writes = [
+        "WITH c AS (SELECT 1 AS x) INSERT INTO w SELECT x FROM c",
+        "WITH c AS (SELECT 2 AS x) UPDATE w SET x = x + 1",
+        "WITH c AS (SELECT 1 AS x) DELETE FROM w WHERE x IN (SELECT x FROM c)",
+        "WITH i AS (INSERT INTO w VALUES (3) RETURNING x) SELECT * FROM i",
+        "-- note\n(WITH i AS (INSERT INTO w VALUES (4) RETURNING x) SELECT * FROM i)",
+    ];
+    for sql in writes {
+        for (path, body) in [
+            ("/api/explain", serde_json::json!({ "sql": sql, "analyze": true })),
+            ("/api/export", serde_json::json!({ "sql": sql, "format": "csv" })),
+        ] {
+            let again = request(address, "POST", path, Some(body)).await;
+            assert_ne!(again.status, 200, "{path} ran {sql}");
+        }
+    }
+    // no row came of it
+    let export = request(
+        address,
+        "POST",
+        "/api/export",
+        Some(serde_json::json!({ "sql": "SELECT count(*) AS n FROM w", "format": "csv" })),
+    )
+    .await
+    .json();
+    let file = request(address, "GET", export["url"].as_str().unwrap(), None).await;
+    assert_eq!(String::from_utf8_lossy(&file.body).trim(), "n\n0");
+    // a query after WITH still is one
+    let plan = request(
+        address,
+        "POST",
+        "/api/explain",
+        Some(serde_json::json!({ "sql": "WITH c AS (SELECT 1 AS x) SELECT * FROM c", "analyze": true })),
+    )
+    .await;
+    assert_eq!(plan.status, 200, "{}", String::from_utf8_lossy(&plan.body));
+}

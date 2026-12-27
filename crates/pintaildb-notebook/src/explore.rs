@@ -9,6 +9,7 @@
 use crate::kernel::{Failure, Kernel};
 use pintaildb::arrow::array::{Array, RecordBatch, StringArray};
 use pintaildb::{Database, Error, ErrorKind};
+use pintaildb_parser::ast::{QueryNodeKind, Statement};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -572,20 +573,41 @@ pub fn first_keyword(statement: &str) -> String {
 /// Whether `statement` is a query: one whose rows can be exported, and which `EXPLAIN ANALYZE` can run again without
 /// changing anything. Statements that change data or the catalog (INSERT, CREATE, SET, ...) are not.
 pub fn is_query(statement: &str) -> bool {
+    let keyword = first_keyword(statement);
+    // what comes after WITH, or a CTE itself, can write
+    if keyword == "WITH" {
+        return !writes(statement);
+    }
     matches!(
-        first_keyword(statement).as_str(),
-        "SELECT"
-            | "WITH"
-            | "FROM"
-            | "VALUES"
-            | "TABLE"
-            | "DESCRIBE"
-            | "DESC"
-            | "SUMMARIZE"
-            | "SHOW"
-            | "PIVOT"
-            | "UNPIVOT"
+        keyword.as_str(),
+        "SELECT" | "FROM" | "VALUES" | "TABLE" | "DESCRIBE" | "DESC" | "SUMMARIZE" | "SHOW" | "PIVOT" | "UNPIVOT"
     )
+}
+
+/// Whether `statement`, which starts with WITH, changes data: an INSERT, UPDATE, DELETE, MERGE or COPY after its CTEs
+/// or in one of them. One that can't be read counts as writing.
+fn writes(statement: &str) -> bool {
+    let Ok(parsed) = pintaildb_parser::parse_ast(statement) else {
+        return true;
+    };
+    parsed.iter().any(|statement| match statement {
+        Statement::Insert(_)
+        | Statement::Update(_)
+        | Statement::Delete(_)
+        | Statement::Merge(_)
+        | Statement::Copy(_) => true,
+        Statement::Select(select) => select.node.cte_map.0.iter().any(|(_, cte)| {
+            matches!(
+                cte.query.kind,
+                QueryNodeKind::Insert(_)
+                    | QueryNodeKind::Update(_)
+                    | QueryNodeKind::Delete(_)
+                    | QueryNodeKind::Merge(_)
+                    | QueryNodeKind::Copy(_)
+            )
+        }),
+        _ => false,
+    })
 }
 
 /// The refusal of `what` (an export, or a plan that runs) for a statement that isn't a query.
