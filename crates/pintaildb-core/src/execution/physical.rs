@@ -8639,7 +8639,7 @@ impl PhysicalOperator for PhysicalAggregate {
                         // `arg_min` and `arg_max` of groups: a thread's best row of a group, the better of them kept,
                         // as C++'s threads combine `ArgMinMaxState`s
                         || (a.function.kind.keeps_best_row() && (in_order || !self.groups.is_empty()))
-                        || (in_order && matches!(a.function.kind, First | Last | AnyValue))
+                        || (in_order && (matches!(a.function.kind, First | Last | AnyValue) || Self::lists_in_parts(a)))
                         || self.makes_digest(a)
                         || a.function.kind
                             == crate::function::aggregates::AggregateKind::Holistic(
@@ -8719,7 +8719,12 @@ impl PhysicalOperator for PhysicalAggregate {
         let states: &mut Vec<AggregateSinkState> = local.downcast_mut().expect("aggregate local state");
         self.give_collected(&mut states[0], batch)?;
         if self.merges_in_order() {
-            let morsel = std::mem::replace(&mut states[0], AggregateSinkState::new(Vec::new(), &self.aggregates));
+            let mut morsel = std::mem::replace(&mut states[0], AggregateSinkState::new(Vec::new(), &self.aggregates));
+            for (aggregate, states) in self.aggregates.iter().zip(&mut morsel.states) {
+                if Self::lists_in_parts(aggregate) {
+                    states.states_mut().iter_mut().for_each(AggregateState::start_parts);
+                }
+            }
             self.collect_for_digests(&mut states[0]);
             return self
                 .morsels
@@ -9014,8 +9019,8 @@ fn slots_of_one(ranges: &[PerfectHashGroup], column: &Vector, count: usize, rows
 
 impl PhysicalAggregate {
     /// Whether threads keep a state per morsel, and the states of the morsels are combined in the order of the input: an
-    /// aggregate without groups whose result can depend on which row came first (`first`, `last`, `any_value`, and
-    /// `arg_min` and `arg_max` where keys are equal), so that it gives what one thread would. C++ gives such an
+    /// aggregate without groups whose result can depend on which row came first (`first`, `last`, `any_value`, `list`,
+    /// and `arg_min` and `arg_max` where keys are equal), so that it gives what one thread would. C++ gives such an
     /// aggregate its rows on one thread (`SinkOrderDependent`).
     fn merges_in_order(&self) -> bool {
         use crate::function::aggregates::AggregateKind::{AnyValue, First, Last};
@@ -9024,9 +9029,25 @@ impl PhysicalAggregate {
             && self
                 .aggregates
                 .iter()
-                .any(|a| a.function.kind.keeps_best_row() || matches!(a.function.kind, First | Last | AnyValue))
-            // states of a value per row would be as many as before, and may have to go to files
-            && !self.aggregates.iter().any(|a| Self::keeps_values_of(a) && !self.makes_digest(a))
+                .any(|a| {
+                    a.function.kind.keeps_best_row()
+                        || matches!(a.function.kind, First | Last | AnyValue)
+                        || Self::lists_in_parts(a)
+                })
+            // other states of a value per row would be put together again for each morsel
+            && !self
+                .aggregates
+                .iter()
+                .any(|a| Self::keeps_values_of(a) && !self.makes_digest(a) && !Self::lists_in_parts(a))
+    }
+
+    /// Whether the states of `aggregate`, a `list`, are put together as they are, none of their values copied before the
+    /// result is written.
+    fn lists_in_parts(aggregate: &BoundAggregate) -> bool {
+        let input = aggregate.children.first();
+        !aggregate.distinct
+            && aggregate.order_by.is_empty()
+            && input.is_some_and(|child| aggregate.function.lists_in_parts(&child.return_type))
     }
 
     /// Whether threads make the digest of `aggregate`, an `approx_quantile` without groups, together: with the values in
