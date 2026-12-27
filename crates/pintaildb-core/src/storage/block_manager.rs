@@ -1507,7 +1507,12 @@ fn new_db_identifier(path: &Path) -> [u8; DB_IDENTIFIER_LEN] {
     let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_nanos());
     let mut result = [0; DB_IDENTIFIER_LEN];
     for (part, bytes) in result.chunks_exact_mut(8).enumerate() {
-        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one((part, time, std::process::id(), path));
+        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one((
+            part,
+            time,
+            pintaildb_common::platform::process_id(),
+            path,
+        ));
         bytes.copy_from_slice(&hash.to_le_bytes());
     }
     result

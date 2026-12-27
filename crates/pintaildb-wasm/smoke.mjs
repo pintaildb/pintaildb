@@ -42,10 +42,10 @@ const run = fileURLToPath(new URL('run.mjs', import.meta.url));
 const folder = mkdtempSync(join(tmpdir(), 'pintaildb-wasm-'));
 let failed = 0;
 for (const [name, statements, wanted] of cases.filter(([name]) => name.includes(only))) {
-    // a process each, so that one that crashes leaves the others alone
+    // a process each, so that one that crashes leaves the others alone; Node 22 crashes in its fast calls to WASI
     const { status, signal, stdout, stderr } = spawnSync(
         process.execPath,
-        ['--no-warnings', run, file, ...statements],
+        ['--no-warnings', '--no-turbo-fast-api-calls', run, file, ...statements],
         { encoding: 'utf8', env: { ...process.env, DATA: folder }, timeout: 30_000 },
     );
     const lines = stdout.trimEnd().split('\n');

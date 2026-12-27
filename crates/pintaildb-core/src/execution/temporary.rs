@@ -62,7 +62,10 @@ impl SpillOwner {
         static OWN: std::sync::OnceLock<SpillOwner> = std::sync::OnceLock::new();
         *OWN.get_or_init(|| {
             // the keys of a new hasher are random, from the system
-            let run = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), std::process::id());
+            let run = std::hash::BuildHasher::hash_one(
+                &std::hash::RandomState::new(),
+                pintaildb_common::platform::process_id(),
+            );
             Self {
                 pid: pintaildb_common::platform::process_id(),
                 place: process_ids_place().unwrap_or(0),
