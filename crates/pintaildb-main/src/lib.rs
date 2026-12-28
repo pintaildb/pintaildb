@@ -6458,6 +6458,14 @@ impl ClientContext {
         {
             transaction.modified = Some(database.clone());
         }
+        // COMMIT writes the logs of the databases that the transaction has started on
+        if let Some(database) = &sequence_database
+            && self.transaction.is_some()
+        {
+            let previous = std::mem::replace(&mut self.db, database.clone());
+            self.start_on_database();
+            self.db = previous;
+        }
         if let Err(error) = &result {
             // a streaming SELECT whose reader closed its result wrote nothing: the transaction goes on
             // (`CleanupInternal(..., invalidate_transaction = false)` of a closed stream)
