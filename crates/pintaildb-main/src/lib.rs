@@ -10085,8 +10085,8 @@ impl ClientContext {
         // without the name it keeps working when the database is attached under another one
         let mut query = (**query).clone();
         strip_view_catalog(&mut query, &self.db.name, &catalog);
-        if !info.temporary {
-            check_storable_in(&catalog, || {
+        if !(info.temporary || schema.key() == TEMP_SCHEMA || on_conflict == OnCreateConflict::Ignore && exists) {
+            check_storable_in(&catalog, self.db.file.is_some(), || {
                 pintaildb_core::storage::serialization::to_stored::select_statement(&query).map(drop)
             })?;
         }
@@ -10177,10 +10177,12 @@ impl ClientContext {
                 }
             }
         }
-        if !info.temporary {
+        let stays = on_create_conflict(info.on_conflict) == OnCreateConflict::Ignore
+            && schema.get_macro(&info.name.name, *table_macro).is_some();
+        if !(info.temporary || schema.key() == TEMP_SCHEMA || stays) {
             use pintaildb_core::storage::serialization::to_stored;
             let catalog = self.catalog();
-            check_storable_in(&catalog, || {
+            check_storable_in(&catalog, self.db.file.is_some(), || {
                 macros.iter().try_for_each(|function| match &function.body {
                     pintaildb_parser::ast::MacroBody::Scalar(body) => to_stored::expression(body).map(drop),
                     pintaildb_parser::ast::MacroBody::Table(body) => to_stored::query_node(body).map(drop),
@@ -15446,16 +15448,25 @@ fn configuring_select(statement: &Statement) -> Option<Expr> {
     (plain && configuring).then(|| (**function).clone())
 }
 
-/// What a file of an older storage version can't hold is refused before it is created, as the baseline's
-/// serializer refuses it (`JoinRef::SerializedRefType` of a NEAREST join before v2.0.0).
-fn check_storable_in(catalog: &pintaildb_core::catalog::Catalog, check: impl FnOnce() -> Result<()>) -> Result<()> {
-    match catalog.storage_version() {
-        Some(version) if version < pintaildb_common::serializer::StorageVersion::V2_0_0 => {
-            match pintaildb_core::storage::serialization::to_stored::for_version(version, check) {
-                Err(error) if error.kind == ErrorKind::Serialization => Err(error),
-                _ => Ok(()),
-            }
+/// What a database file can't hold is refused before it is created: the log is written from what the catalog has, so an
+/// entry that can't be written would keep everything after it out of the file too. An older storage version holds less,
+/// as the baseline's serializer has it (`JoinRef::SerializedRefType` of a NEAREST join before v2.0.0); a database in
+/// memory (`in_file` is false) refuses only that.
+pub(crate) fn check_storable_in(
+    catalog: &pintaildb_core::catalog::Catalog,
+    in_file: bool,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    use pintaildb_common::serializer::StorageVersion;
+    let checked = match catalog.storage_version() {
+        Some(version) if in_file || version < StorageVersion::V2_0_0 => {
+            pintaildb_core::storage::serialization::to_stored::for_version(version, check)
         }
-        _ => Ok(()),
+        None if in_file => check(),
+        _ => return Ok(()),
+    };
+    match checked {
+        Err(error) if !in_file && error.kind != ErrorKind::Serialization => Ok(()),
+        checked => checked,
     }
 }

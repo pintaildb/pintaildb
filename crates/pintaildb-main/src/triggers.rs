@@ -1043,6 +1043,11 @@ impl ClientContext {
             dependencies,
             comment: None,
         };
+        if !temporary {
+            crate::check_storable_in(&catalog, self.db.file.is_some(), || {
+                pintaildb_core::storage::serialization::to_stored::query_node(&trigger.action).map(drop)
+            })?;
+        }
         schema
             .create_trigger(trigger, on_create_conflict(info.on_conflict))
             .map(drop)
