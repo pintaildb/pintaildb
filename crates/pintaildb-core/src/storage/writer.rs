@@ -1237,9 +1237,9 @@ pub(super) fn table_info(
     info.comment = table.comment.lock().clone().map(Value::varchar);
     // `LogicalDependencyList`: the user types its columns name
     let mut types: Vec<String> = Vec::new();
-    for (_, name) in table.type_dependencies.lock().iter() {
-        if !types.contains(name) {
-            types.push(name.clone());
+    for (_, used) in table.type_dependencies.lock().iter() {
+        if !types.contains(&used.name) {
+            types.push(used.name.clone());
         }
     }
     if !types.is_empty() {
