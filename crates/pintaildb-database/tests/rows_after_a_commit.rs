@@ -1,7 +1,7 @@
 //! Rows that come after a transaction changed a table in a file are rows like any other: later transactions change them
 //! and a checkpoint writes them.
 
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

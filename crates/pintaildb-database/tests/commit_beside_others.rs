@@ -1,7 +1,7 @@
 //! What a transaction did to a table that others changed meanwhile: after its commit the table has all of it, and all
 //! that they did, as if one had come after the other.
 
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

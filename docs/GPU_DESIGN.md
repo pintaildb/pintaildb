@@ -438,7 +438,7 @@ had left open:
   Those are from one sweep in one process; a later run on its own, at load 49, took 1.5 and 0.47 ms for this batch
   size and the same 8.6 ms for 2^22 rows, so short batches vary a lot.
 
-`pintaildb-main/tests/gpu_aggregate.rs` runs the same queries both ways and checks from the plan which ran on the GPU.
+`pintaildb-database/tests/gpu_aggregate.rs` runs the same queries both ways and checks from the plan which ran on the GPU.
 Q1 and Q6 give the CPU's results at SF1 and SF10. Times on the M1 Pro in ms, the median of the queries after the first
 in a shell, the same build both ways (one-minute load 18 falling to 12, as other builds had
 just ended, so not yet a quiet laptop; the rounds agreed closely at SF1, less so at SF10):

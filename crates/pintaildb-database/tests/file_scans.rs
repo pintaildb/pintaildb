@@ -1,7 +1,7 @@
 //! Queries over a database file that C++ baseline wrote: they read what they need of the file, and
 //! keep the tables in it. Moved from `pintaildb-core`'s storage tests, as they run SQL end to end.
 
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use std::path::Path;
 
 /// A query reads what it needs of a file: all of this runs without the rows in memory.

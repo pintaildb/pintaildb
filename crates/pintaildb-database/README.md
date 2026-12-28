@@ -1,4 +1,4 @@
-# pintaildb-main
+# pintaildb-database
 
 Opens databases and runs SQL on connections. It keeps what lives around a query: settings, transactions, attached
 databases, secrets, prepared statements and loaded extensions. It sits between the engine
@@ -17,7 +17,7 @@ A `DatabaseInstance` is an open database, and a `ClientContext` is one connectio
 ```rust
 use pintaildb_common::Result;
 use pintaildb_common::value::Value;
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 
 fn main() -> Result<()> {
     let database = DatabaseInstance::new(); // in memory
@@ -58,5 +58,5 @@ Each links in one built-in extension, and all are on by default:
 ## Learn more
 
 - [Settings](https://pintaildb.github.io/pintaildb/config/settings/)
-- [API documentation](https://docs.rs/pintaildb-main)
+- [API documentation](https://docs.rs/pintaildb-database)
 - [`DESIGN.md`](DESIGN.md): how a statement runs, where to add things, and what each file does

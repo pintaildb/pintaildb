@@ -296,8 +296,8 @@ fn workers_get_the_shared_rows_their_fragments_read() {
 fn fragments_run_on_the_threads_of_their_worker() {
     use pintaildb_core::execution::exchange::InMemoryTransport;
     use pintaildb_core::execution::temporary::QueryMemory;
-    let database = pintaildb_main::DatabaseInstance::new();
-    let mut connection = pintaildb_main::ClientContext::new(Arc::clone(&database));
+    let database = pintaildb_database::DatabaseInstance::new();
+    let mut connection = pintaildb_database::ClientContext::new(Arc::clone(&database));
     connection
         .query("CREATE TABLE t AS SELECT i, i % 7 AS g FROM range(5000) r(i)")
         .unwrap();

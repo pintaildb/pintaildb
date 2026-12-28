@@ -1,8 +1,8 @@
 //! `LOAD 'file.pintaildb_extension'`: the demo extension (`extensions/demo`) loaded from its library, the checks
 //! that come before any of its code runs, and each kind of thing it adds.
 
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use pintaildb_extension_abi::footer::Footer;
-use pintaildb_main::{ClientContext, DatabaseInstance};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 

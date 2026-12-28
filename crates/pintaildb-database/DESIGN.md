@@ -1,4 +1,4 @@
-# pintaildb-main: design
+# pintaildb-database: design
 
 For people working on the crate. To use it, see [`README.md`](README.md).
 

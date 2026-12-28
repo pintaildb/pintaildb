@@ -3,8 +3,8 @@
 
 use pintaildb_common::STANDARD_VECTOR_SIZE;
 use pintaildb_common::types::LogicalTypeId;
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use pintaildb_gpu::scan::{DOUBLE_ROWS, double_key};
-use pintaildb_main::{ClientContext, DatabaseInstance};
 
 #[test]
 fn packed_values_are_the_columns() {

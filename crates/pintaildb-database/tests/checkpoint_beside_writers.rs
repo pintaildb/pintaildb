@@ -6,7 +6,7 @@ use pintaildb_common::types::LogicalType;
 use pintaildb_common::value::Value;
 use pintaildb_common::vector::DataChunk;
 use pintaildb_core::execution::result_stream::StreamItem;
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

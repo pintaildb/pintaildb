@@ -1,6 +1,6 @@
 //! Machine learning in SQL for PintailDB (`docs/ML_DESIGN.md`).
 //!
-//! It is compiled in, as fts is: `pintaildb-main` registers it on every new database with the `ml` feature. What it
+//! It is compiled in, as fts is: `pintaildb-database` registers it on every new database with the `ml` feature. What it
 //! registers:
 //!
 //! - `linear_regression(y, x)` and `ridge_regression(y, x, alpha)`, aggregates that give a model of `y` by the inputs `x`,

@@ -1,4 +1,4 @@
-# pintaildb-main
+# pintaildb-database
 
 The layer of PintailDB that opens databases, runs SQL on connections, and holds settings and secrets. It is part of
 [PintailDB](https://crates.io/crates/pintaildb), an analytical SQL database that runs inside your program. PintailDB
@@ -47,7 +47,7 @@ used under its MIT licence. PintailDB is not affiliated with or endorsed by Duck
 - [Rust guide](https://pintaildb.github.io/pintaildb/interfaces/rust/)
 - [Settings](https://pintaildb.github.io/pintaildb/config/settings/)
 - [The `pintaildb` crate](https://crates.io/crates/pintaildb)
-- [API documentation](https://docs.rs/pintaildb-main)
+- [API documentation](https://docs.rs/pintaildb-database)
 - [Source code](https://github.com/pintaildb/pintaildb)
 - [Report a problem](https://github.com/pintaildb/pintaildb/issues)
 

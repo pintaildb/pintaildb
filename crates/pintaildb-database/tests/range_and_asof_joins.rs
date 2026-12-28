@@ -1,7 +1,7 @@
 //! IE, piecewise merge and ASOF joins look rows up by words made of their keys: for keys of several types, they give
 //! what comparing every pair of rows gives.
 
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 
 /// The rows of `sql`, one a line.
 fn text(context: &mut ClientContext, sql: &str) -> String {

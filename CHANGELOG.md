@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- The crate `pintaildb-main` is now `pintaildb-database`. Rust programs that depend on it directly use the new name in `Cargo.toml` and in `use` lines; the `pintaildb` crate is unchanged.
+
 ### Documentation
 
 - Machine learning in the manual has a page for each algorithm, and pages for preparing inputs and for metrics ([#228](https://github.com/pintaildb/pintaildb/pull/228)).

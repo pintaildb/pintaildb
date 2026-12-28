@@ -5,7 +5,7 @@ mod checkpoints;
 
 use checkpoints::*;
 use pintaildb_core::storage::block_manager::{FileChange, SingleFileBlockManager};
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -99,7 +99,7 @@ fn a_checkpoint_that_an_older_version_stopped_in_loses_nothing() {
     stopped(false);
 }
 
-/// `cargo test -p pintaildb-main --test ignore_metadata_checksums -- --ignored`
+/// `cargo test -p pintaildb-database --test ignore_metadata_checksums -- --ignored`
 #[test]
 #[ignore = "takes minutes in a debug build"]
 fn every_place_an_older_version_stopped_at() {
@@ -366,7 +366,7 @@ fn damage_in_use_is_an_error_or_reads_as_something() {
     damage(250);
 }
 
-/// `cargo test -p pintaildb-main --test ignore_metadata_checksums -- --ignored`
+/// `cargo test -p pintaildb-database --test ignore_metadata_checksums -- --ignored`
 #[test]
 #[ignore = "takes minutes in a debug build"]
 fn more_damage_in_use() {

@@ -1,7 +1,7 @@
 //! A transaction alters a table whose rows others changed since it started: it takes their rows along, or its commit
 //! fails. It never puts the rows it started with in the place of theirs.
 
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

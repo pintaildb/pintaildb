@@ -4,7 +4,7 @@
 
 use pintaildb_core::execution::gpu_aggregate::gpu_name;
 use pintaildb_core::execution::result_stream::StreamItem;
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 
 /// On Linux, has the blocks of files where the GPU can read them, as in the shell.
 #[global_allocator]

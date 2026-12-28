@@ -232,7 +232,7 @@ clients of the same engine, and they all run it in their own process.
  pintaildb shell   notebook   pintaildb-server   Python   C API   Rust
         └───────────┴────────────┴───────────┴────────┴───────┘
                                  │
-                pintaildb-main  (databases, connections, settings, transactions)
+                pintaildb-database  (databases, connections, settings, transactions)
                                  │
    SQL text ─► pintaildb-parser ─► pintaildb-core: bind ─► optimize ─► pipelines on all cores ─► result
                                  │
@@ -270,7 +270,7 @@ Each crate's README shows what it is for and how to use it, with examples, and i
 | [`pintaildb-common`](crates/pintaildb-common/) | vectors, data chunks, types, the row format, sort keys, the file system layer |
 | [`pintaildb-parser`](crates/pintaildb-parser/) | the SQL grammar and the syntax tree |
 | [`pintaildb-core`](crates/pintaildb-core/) | the engine: catalog, functions, binder, optimizer, execution, storage |
-| [`pintaildb-main`](crates/pintaildb-main/) | databases, connections, settings, loading extensions: the client API the others build on |
+| [`pintaildb-database`](crates/pintaildb-database/) | databases, connections, settings, loading extensions: the client API the others build on |
 | [`pintaildb`](crates/pintaildb/) | the Rust API |
 | [`pintaildb-cli`](crates/pintaildb-cli/) | the `pintaildb` shell |
 | [`pintaildb-notebook`](crates/pintaildb-notebook/) | the browser notebook |

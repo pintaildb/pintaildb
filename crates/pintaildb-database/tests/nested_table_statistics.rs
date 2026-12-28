@@ -6,7 +6,7 @@ use pintaildb_core::storage::buffer_manager::BufferManager;
 use pintaildb_core::storage::buffer_pool::BufferPool;
 use pintaildb_core::storage::checkpoint::{StoredEntry, read_catalog};
 use pintaildb_core::storage::statistics::BaseStatistics;
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use std::path::Path;
 use std::sync::Arc;
 

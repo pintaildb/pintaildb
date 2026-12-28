@@ -3,7 +3,7 @@
 
 use pintaildb_common::value::Value;
 use pintaildb_core::execution::result_stream::StreamItem;
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;

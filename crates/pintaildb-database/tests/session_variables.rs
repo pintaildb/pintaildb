@@ -2,7 +2,7 @@
 //! other connections of the same database are doing.
 
 use pintaildb_common::Result;
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use std::sync::mpsc;
 use std::time::Duration;
 

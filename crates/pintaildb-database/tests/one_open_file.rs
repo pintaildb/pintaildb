@@ -3,7 +3,7 @@
 
 use pintaildb_common::vector::DataChunk;
 use pintaildb_core::function::udf::{CopyToBindInput, CopyToBound, CopyToSink, CopyToUdf, UserCopyFunction};
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};

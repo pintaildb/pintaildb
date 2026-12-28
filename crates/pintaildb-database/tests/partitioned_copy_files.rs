@@ -1,7 +1,7 @@
 //! Which files a partitioned COPY TO writes, and the rows of each, are the same on every run: with few files open at a time,
 //! a partition gets another file each time others were written in between.
 
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use std::path::Path;
 
 #[test]

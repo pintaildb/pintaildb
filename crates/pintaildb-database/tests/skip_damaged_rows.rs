@@ -5,7 +5,7 @@
 //! a table `other` of 1000 rows and a table `t` of 16000, of which the INSERT of those from 3000 on had a CHECKPOINT
 //! before its entry in the log. `lost_blocks.wal` is a log for beside it, which changes `t` afterwards.
 
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

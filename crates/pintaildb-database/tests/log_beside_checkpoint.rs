@@ -1,7 +1,7 @@
 //! What is confirmed is there once the file is opened again, whatever became of the write-ahead log: a write that failed
 //! partway, a checkpoint that failed beside commits, a process that was killed, and logs earlier versions left.
 
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

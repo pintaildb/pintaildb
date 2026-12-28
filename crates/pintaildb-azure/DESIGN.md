@@ -7,7 +7,7 @@ The Azure file systems of PintailDB: `AzureBlobFileSystem` for Blob Storage (`az
 Azure paths, authenticated by an `azure` secret or the `azure_*` settings (`SETTINGS`). The crate talks to the Blob
 and DFS REST APIs itself and signs every request with Shared Key, a SAS token or a Microsoft Entra ID bearer token.
 Requests go through the HTTP client of `pintaildb-httpfs`, so they get its connection reuse, retries and timeouts.
-`pintaildb-main` registers both file systems in every new database and defines the `azure` secret type
+`pintaildb-database` registers both file systems in every new database and defines the `azure` secret type
 (`secret/azure_secrets.rs`), which this crate reads.
 
 ## How a request is made

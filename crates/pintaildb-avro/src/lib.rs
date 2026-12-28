@@ -4,7 +4,7 @@
 //!
 //! The extension reads and writes the container format with avro-c; this crate does both itself: [`container`]
 //! is the file (header, blocks, codecs), [`schema`] the JSON schema, [`types`] what a schema is read as, and the
-//! decoders put values straight into typed vectors. It is compiled in, as excel is: `pintaildb-main` registers it on
+//! decoders put values straight into typed vectors. It is compiled in, as excel is: `pintaildb-database` registers it on
 //! every new database with the `avro` feature.
 //!
 //! From Rust, [`AvroReader`] reads the chunks of one file (the iceberg manifests are read so).

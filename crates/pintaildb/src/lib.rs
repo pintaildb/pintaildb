@@ -17,8 +17,8 @@ pub use pintaildb_core::execution::file_system::StatementFiles;
 pub use pintaildb_core::execution::result_stream::{STREAM_BUFFER_CHUNKS, StreamItem, reader_stopped};
 /// What a replacement scan reads in place of a table ([`Database::add_replacement_scan`]).
 pub use pintaildb_core::planner::binder::{Replacement, ReplacementScan};
-pub use pintaildb_main::MaterializedQueryResult as QueryResult;
-pub use pintaildb_main::{panic_error, with_error_location};
+pub use pintaildb_database::MaterializedQueryResult as QueryResult;
+pub use pintaildb_database::{panic_error, with_error_location};
 /// The parsed form of SQL ([`Connection::parse`]): statements and expressions that
 /// [`Connection::query_statement`] runs, built from parts or changed after parsing.
 pub use pintaildb_parser::ast;
@@ -28,15 +28,15 @@ pub use pintaildb_parser::ast;
 pub fn is_data_file(path: &std::path::Path) -> bool {
     pintaildb_core::storage::is_open_file(path)
 }
-pub use pintaildb_main::{OpenTransaction, SessionState, SessionWatch, TemporaryEntry};
-pub use pintaildb_main::{RemoteAccess, RemoteSecretRefresh};
-pub use pintaildb_main::{StatementProperties, StatementReturnType, StatementType};
-pub use pintaildb_main::{TableDescription, TableDescriptionColumn};
+pub use pintaildb_database::{OpenTransaction, SessionState, SessionWatch, TemporaryEntry};
+pub use pintaildb_database::{RemoteAccess, RemoteSecretRefresh};
+pub use pintaildb_database::{StatementProperties, StatementReturnType, StatementType};
+pub use pintaildb_database::{TableDescription, TableDescriptionColumn};
 
 /// The configuration options (`DBConfig::GetOptionByIndex` / `GetOptionByName`).
 pub mod settings {
-    pub use pintaildb_main::settings::SetScope;
-    pub use pintaildb_main::settings::{
+    pub use pintaildb_database::settings::SetScope;
+    pub use pintaildb_database::settings::{
         ExtensionOption, SettingDefinition, SettingLookupScope, all_settings, find_setting,
     };
 }
@@ -125,7 +125,7 @@ mod instance_cache;
 mod relation;
 pub use relation::{JoinKind, Relation};
 
-use pintaildb_main::{ClientContext, DatabaseInstance, PreparedStatementData};
+use pintaildb_database::{ClientContext, DatabaseInstance, PreparedStatementData};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

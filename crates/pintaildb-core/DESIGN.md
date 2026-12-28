@@ -4,7 +4,7 @@ For people working on the crate. To use it, see [`README.md`](README.md).
 
 The PintailDB engine. Everything between a parsed statement and its result happens here: name resolution
 and typing, planning, optimization, parallel execution, memory management, transactions and the database
-file. The client (`pintaildb-main`) owns databases and connections and calls in; `pintaildb-common` supplies the
+file. The client (`pintaildb-database`) owns databases and connections and calls in; `pintaildb-common` supplies the
 vectors, types and row format the engine computes on, and `pintaildb-parser` the syntax tree it starts from.
 
 ## How a statement runs
@@ -98,7 +98,7 @@ registry (`function::udf`), which the binder consults after the built-ins.
 | a storage codec | `storage/compression.rs` to read it, `storage/writer.rs` (with `encode.rs` and the `dict_fsst_*` files) to write it |
 
 Two rules hold everywhere: code in a lower module never imports a higher one (`storage` doesn't use
-`optimizer`, nothing here uses `pintaildb-main`), and per-row work goes through typed vectors, not
+`optimizer`, nothing here uses `pintaildb-database`), and per-row work goes through typed vectors, not
 `Value`, which is for constants, binding and error messages.
 
 ## Modules

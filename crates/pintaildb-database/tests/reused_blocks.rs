@@ -3,7 +3,7 @@
 //! what was read of such a block is not taken for what the insert wrote there later.
 
 use pintaildb_core::execution::result_stream::StreamItem;
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};

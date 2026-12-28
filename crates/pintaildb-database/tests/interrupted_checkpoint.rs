@@ -7,12 +7,12 @@ mod checkpoints;
 
 use checkpoints::*;
 use pintaildb_core::storage::block_manager::FileChange;
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use std::path::Path;
 use std::sync::Arc;
 
 /// Every kind of file, each at many more points. After a change to checkpoints, run it with
-/// `cargo test -p pintaildb-main --test interrupted_checkpoint -- --ignored`.
+/// `cargo test -p pintaildb-database --test interrupted_checkpoint -- --ignored`.
 #[test]
 #[ignore = "takes minutes in a debug build"]
 fn every_point_of_every_kind() {

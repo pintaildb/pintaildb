@@ -1,5 +1,5 @@
 [package]
-name = "pintaildb-main"
+name = "pintaildb-database"
 description = "Databases, connections and settings of PintailDB, a Rust port of DuckDB"
 version.workspace = true
 edition.workspace = true

@@ -854,7 +854,7 @@ persisting anything:
 - `planner/` or `optimizer/`: the distributed planner pass, off unless a cluster is configured.
 - `storage/serialization/plan.rs`: fragment serialization (§3).
 - Storage and the object-store `FileSystem`: the reader of §6.1, decode of §6.2, the cache of §6.3.
-- New crate `pintaildb-cluster`, above `pintaildb-main`: coordinator, worker, scheduler, cost model, the
+- New crate `pintaildb-cluster`, above `pintaildb-database`: coordinator, worker, scheduler, cost model, the
   exchange multiplexer and network transport, RPC. Reuses the `tonic`, `prost` and `arrow-flight` versions
   already in `pintaildb-server`. Behind a Cargo feature, so `pintaildb`, `libpintaildb_capi` and the Python
   package don't pull in tokio or gRPC.
@@ -923,7 +923,7 @@ its own yet:
 | Phase | Status | Built | Left |
 |---|---|---|---|
 | A | in part | fewer requests for remote Parquet files; join filters on scans in single mode | the goals were not measured; hedged requests, adaptive pre-aggregation, the stride scheduler |
-| 0 | started | the client is a crate of its own, `pintaildb-main` | the other crates, whose cycles need a design first; process-wide state (`RANDOM_STATE`) |
+| 0 | started | the client is a crate of its own, `pintaildb-database` | the other crates, whose cycles need a design first; process-wide state (`RANDOM_STATE`) |
 | 1 | done | fragment format, envelope, round-trip check, capability check | a few plans have no form and run in the coordinator's process (§14, item 7) |
 | 2 | built | exchanges, pausable pipelines, codec, LZ4 per stream, forced modes in CI | the replay window |
 | 3 | mostly built | the planner's pass, scan splits, two-phase aggregates, broadcast joins, Top-N, `EXPLAIN`, cost model | LIMIT pushdown into scans, co-partition awareness, estimated against actual rows by fingerprint; the chosen N is within 1.25× of the best on average only |

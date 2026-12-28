@@ -7,7 +7,7 @@ adds the type with its casts to and from VARCHAR; the functions `host`, `family`
 `broadcast`; `+` and `-` with an integer to move an address; the containment operators `<<=` and `>>=`; and the
 string functions `html_escape` and `html_unescape`. `register` puts the type and functions on a database's
 `UserFunctions` (`pintaildb-core`'s registry for functions added at run time) and registers the text casts with
-`pintaildb-common` for the whole process. `pintaildb-main` calls it on every new database when built with the `inet`
+`pintaildb-common` for the whole process. `pintaildb-database` calls it on every new database when built with the `inet`
 feature.
 
 ## How a value is stored
