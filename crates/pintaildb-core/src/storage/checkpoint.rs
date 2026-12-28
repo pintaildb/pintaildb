@@ -110,8 +110,8 @@ pub struct StoredTable {
     /// What `COMMENT ON TABLE` and `COMMENT ON COLUMN` said, the columns by name.
     pub comment: Option<String>,
     pub column_comments: Vec<(String, String)>,
-    /// The user types it depends on, by name (the TYPE entries of its `dependencies`).
-    pub type_dependencies: Vec<String>,
+    /// The user types it depends on, by name and the path of their schema (the TYPE entries of its `dependencies`).
+    pub type_dependencies: Vec<(String, Vec<String>)>,
 }
 
 /// `CreateSequenceInfo`, which is what C++ checkpoints of a sequence.
@@ -424,12 +424,12 @@ pub(super) fn convert_entry(info: g::CreateInfo, stand_ins: bool) -> Result<Conv
         };
     }
     let schema = schema_of(&info)?;
-    let type_dependencies: Vec<String> = info
+    let type_dependencies: Vec<(String, Vec<String>)> = info
         .dependencies
         .iter()
         .flat_map(|list| list.set.iter())
         .filter(|dependency| dependency.entry.type_ == g::enums::catalog_type::TYPE_ENTRY)
-        .map(|dependency| dependency.entry.name.clone())
+        .map(|dependency| (dependency.entry.name.clone(), dependency.entry.schema_path.clone()))
         .collect();
     Ok(Converted::Entry(match info.kind {
         g::CreateInfoKind::CreateSchemaInfo(_) => unreachable!("returned above"),
