@@ -6,7 +6,7 @@
 //! Binding parsed expressions into [`BoundExpr`]s.
 
 use super::{Binder, ColumnMode, CorrelatedColumn, binder_error};
-use crate::catalog::{DEFAULT_CATALOG, SequenceCatalogEntry, TEMP_SCHEMA, TableCatalogEntry};
+use crate::catalog::{DEFAULT_CATALOG, SequenceCatalogEntry, TEMP_SCHEMA, TableCatalogEntry, UsedType};
 use crate::execution::expression_executor::{evaluate_scalar, try_evaluate_scalar};
 use crate::function::binder::{bind_scalar_function, expression_return_type};
 use crate::function::combine_types::{force_max_logical_type, normalize_type, try_max_logical_type};
@@ -396,16 +396,16 @@ impl Binder<'_> {
         Err(crate::unported(format!("the type {ty}")))
     }
 
-    fn note_used_type(&self, name: &str) {
+    fn note_used_type(&self, schema: &str, name: &str) {
         let mut used = self.used_types.lock().expect("not poisoned");
-        let name = name.to_lowercase();
-        if !used.contains(&name) {
-            used.push(name);
+        let found = UsedType::named(schema, name);
+        if !used.contains(&found) {
+            used.push(found);
         }
     }
 
-    /// The user types that binding types found since the last call, by name.
-    pub(crate) fn take_used_types(&self) -> Vec<String> {
+    /// The user types of this catalog that binding types found since the last call.
+    pub(crate) fn take_used_types(&self) -> Vec<UsedType> {
         std::mem::take(&mut *self.used_types.lock().expect("not poisoned"))
     }
 
@@ -425,15 +425,18 @@ impl Binder<'_> {
             return catalog.get_type(Some(&schema), None, &name.name);
         }
         let found = match self.schema_of(name)? {
-            Some(schema) => self.catalog.get_type(Some(&schema), None, &name.name)?,
+            Some(schema) => {
+                let ty = self.catalog.get_type(Some(&schema), None, &name.name)?;
+                ty.map(|ty| (schema, ty))
+            }
             None => self
                 .find_in_own_database(|schema| schema.get_type(&name.name))
-                .map(|found| found.entry),
+                .map(|found| (found.schema, found.entry)),
         };
-        if found.is_some() {
-            self.note_used_type(&name.name);
-        }
-        Ok(found)
+        Ok(found.map(|(schema, ty)| {
+            self.note_used_type(&schema, &name.name);
+            ty
+        }))
     }
 
     fn bind_type_located(&self, target: &CastType) -> Result<LogicalType> {
@@ -474,7 +477,11 @@ impl Binder<'_> {
                                     .database()
                                     .is_none_or(|database| database.eq_ignore_ascii_case(catalog))
                             {
-                                self.catalog.get_type(Some("main"), None, &name.name)?
+                                let own = self.catalog.get_type(Some("main"), None, &name.name)?;
+                                if own.is_some() {
+                                    self.note_used_type("main", &name.name);
+                                }
+                                own
                             } else {
                                 self.session
                                     .as_ref()
@@ -512,7 +519,7 @@ impl Binder<'_> {
         let name = original.to_lowercase();
         let found = self.find_on_path(|schema| schema.get_type(&name)).map(|found| {
             if found.other.is_none() {
-                self.note_used_type(&name);
+                self.note_used_type(&found.schema, &name);
             }
             found.entry
         });

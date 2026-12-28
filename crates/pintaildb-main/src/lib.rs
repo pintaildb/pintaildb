@@ -10349,7 +10349,7 @@ impl ClientContext {
             "TYPE" => {
                 let schema = schema_of(&info.name).map_err(|_| pintaildb_core::unported("this form of DROP TYPE"))?;
                 let dropped = match catalog.schema_for(schema.as_deref()) {
-                    Ok(schema) => schema.drop_type_checked(&info.name.name, info.cascade)?,
+                    Ok(schema) => catalog.drop_type_checked(&schema, &info.name.name, info.cascade)?,
                     Err(_) if info.if_exists => false,
                     Err(error) => return Err(missing_schema(error, "Type", &info.name)),
                 };

@@ -26,9 +26,11 @@ mod fork;
 pub use fork::failed_commit;
 mod row_ids;
 pub mod trigger;
+mod used_types;
 pub use fork::{CatalogVersions, Fork, RowVersions, TableOrigin, tick};
 pub use row_ids::{IdSet, MAX_ROW_ID, RowIds};
 pub use trigger::{TriggerCatalogEntry, TriggerEvent, TriggerForEach, TriggerTiming};
+pub use used_types::UsedType;
 
 /// The name of the in-memory database's catalog.
 pub const DEFAULT_CATALOG: &str = "memory";
@@ -855,7 +857,7 @@ pub struct TableCatalogEntry {
     /// The user types of this catalog its columns name, by column and type name (the `LogicalDependencyList` of its
     /// `CreateInfo` names the types): a type that is an alias of VARCHAR leaves no trace in the column's type. A type
     /// read from a file that no column shows is the table's, column "".
-    pub type_dependencies: Mutex<Vec<(String, String)>>,
+    pub type_dependencies: Mutex<Vec<(String, UsedType)>>,
     /// Which row is which. Rows added at the end are in here once somebody asks.
     row_ids: Mutex<Arc<RowIds>>,
     versions: Arc<Mutex<RowVersions>>,
@@ -3583,54 +3585,6 @@ impl SchemaCatalogEntry {
         None
     }
 
-    /// The tables with a column of the ENUM `name`, however deep in a nested type. A column does
-    /// not remember the name of its type, so an ENUM is known by its type, and other user types
-    /// are not tracked yet.
-    /// The dependencies of `table` on the types `names` that a file lists, by the columns that show them (an ENUM, or
-    /// an alias), and the table's for the others.
-    pub fn attach_type_dependencies(&self, table: &TableCatalogEntry, names: &[String]) {
-        let mut found = Vec::new();
-        for name in names {
-            let Some(target) = self.get_type(name) else { continue };
-            let columns: Vec<String> = table
-                .columns
-                .iter()
-                .filter(|c| type_mentions(&c.ty, &target, name))
-                .map(|c| c.name.clone())
-                .collect();
-            if columns.is_empty() {
-                found.push((String::new(), name.clone()));
-            }
-            found.extend(columns.into_iter().map(|column| (column, name.clone())));
-        }
-        *table.type_dependencies.lock() = found;
-    }
-
-    fn tables_using_type(&self, name: &str) -> Vec<String> {
-        let mentions = type_mentions;
-        let Some(target) = self.get_type(name) else {
-            return Vec::new();
-        };
-        self.tables
-            .read()
-            .values()
-            .filter_map(|entry| match entry {
-                TableOrView::Table(table)
-                    if !table.from_query.load(std::sync::atomic::Ordering::Relaxed)
-                        && (table.columns.iter().any(|c| mentions(&c.ty, &target, name))
-                            || table
-                                .type_dependencies
-                                .lock()
-                                .iter()
-                                .any(|(_, t)| t.eq_ignore_ascii_case(name))) =>
-                {
-                    Some(table.name.clone())
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
     /// `DROP SEQUENCE`: the tables that use it stop it, or go with it under CASCADE, those of the other schemas
     /// `others` of its catalog too.
     pub fn drop_sequence_checked(&self, name: &str, cascade: bool, others: &[Arc<SchemaCatalogEntry>]) -> Result<bool> {
@@ -3688,21 +3642,6 @@ impl SchemaCatalogEntry {
         Ok(true)
     }
 
-    /// `DROP TYPE`: the tables that use it stop it, or go with it under CASCADE.
-    pub fn drop_type_checked(&self, name: &str, cascade: bool) -> Result<bool> {
-        if self.get_type(name).is_none() {
-            return Ok(false);
-        }
-        let users = self.tables_using_type(name);
-        if !users.is_empty() && !cascade {
-            return Err(entry_in_use(name, "type", &users));
-        }
-        for table in &users {
-            self.drop_entry(table, "Table")?;
-        }
-        Ok(self.drop_type(name))
-    }
-
     /// The type and name of each entry, for "depends on" messages.
     fn entries(&self) -> Vec<(String, String)> {
         let tables = self.tables.read();
@@ -3729,17 +3668,6 @@ impl SchemaCatalogEntry {
 fn next_lineage() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(20000);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Whether `ty` is the user type `target` named `name`, or holds it.
-fn type_mentions(ty: &LogicalType, target: &LogicalType, name: &str) -> bool {
-    (target.id() == LogicalTypeId::Enum && ty == target)
-        || ty.alias().is_some_and(|alias| alias.eq_ignore_ascii_case(name))
-        || ty.child_type().is_some_and(|child| type_mentions(child, target, name))
-        || ty
-            .struct_children()
-            .iter()
-            .any(|(_, child)| type_mentions(child, target, name))
 }
 
 /// A database's catalog (`DuckCatalog`).
@@ -4527,20 +4455,10 @@ impl Catalog {
 }
 
 /// `DependencyManager::CollectDependents`: why `name` cannot be dropped.
-/// [`entry_in_use`], for dependents of any kind.
 fn entries_in_use(name: &str, kind: &str, dependents: &[(&str, String)]) -> Error {
     let mut message = format!("Cannot drop entry \"{name}\" because there are entries that depend on it.\n");
     for (dependent_kind, dependent) in dependents {
         message += &format!("{dependent_kind} \"{dependent}\" depends on {kind} \"{name}\".\n");
-    }
-    message += "Use DROP...CASCADE to drop all dependents.";
-    Error::new(ErrorKind::Dependency, message)
-}
-
-fn entry_in_use(name: &str, kind: &str, tables: &[String]) -> Error {
-    let mut message = format!("Cannot drop entry \"{name}\" because there are entries that depend on it.\n");
-    for table in tables {
-        message += &format!("table \"{table}\" depends on {kind} \"{name}\".\n");
     }
     message += "Use DROP...CASCADE to drop all dependents.";
     Error::new(ErrorKind::Dependency, message)

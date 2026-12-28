@@ -1184,7 +1184,7 @@ impl<'a> Replay<'a> {
             .create_table(&name, columns, generated, constraints, on_conflict)?
             .expect("OnCreateConflict::Error fails or creates");
         *entry.comment.lock() = comment;
-        schema.attach_type_dependencies(&entry, &type_dependencies);
+        self.catalog.attach_used_types(&entry, &type_dependencies);
         entry.set_source(disk.clone());
         // the deleted rows of the file are known only by scanning it
         let ids = entry.row_ids(0);
