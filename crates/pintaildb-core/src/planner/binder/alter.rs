@@ -10,8 +10,8 @@ use super::expression::checked_cast;
 use super::table_constraints::{bind_unique, check_key_types};
 use super::{Binder, Binding, binder_error};
 use crate::catalog::{
-    ColumnDefinition, GeneratedColumn, SchemaCatalogEntry, TableCatalogEntry, TableConstraint, TableOrView,
-    ViewCatalogEntry, missing_entry,
+    ColumnDefinition, GeneratedColumn, SchemaCatalogEntry, TEMP_SCHEMA, TableCatalogEntry, TableConstraint,
+    TableOrView, ViewCatalogEntry, missing_entry,
 };
 use crate::planner::column_binding_resolver::resolve_expression;
 use crate::planner::expression::{BoundExpr, BoundExprKind, ColumnBinding};
@@ -377,6 +377,9 @@ impl Binder<'_> {
     }
 
     pub(super) fn bind_default(&self, default: &Expr, ty: &LogicalType) -> Result<BoundExpr> {
+        if !self.loading {
+            super::generated::no_positions(default, "DEFAULT value cannot contain positional references")?;
+        }
         let mut binder = Binder::with_options(self.catalog, self.options.clone());
         binder.aggregate_error = "DEFAULT value cannot contain aggregates!";
         self.share_lookup(&mut binder);
@@ -432,8 +435,9 @@ impl Binder<'_> {
             return Err(binder_error(error));
         }
         let mut binder = Binder::with_options(self.catalog, self.options.clone());
-        // (the expression runs once, and is not the table's: its names are the statement's)
         binder.session = self.session.clone();
+        // (its names are looked up in the schema of the table first)
+        binder.search_schema = self.search_schema.clone();
         binder.aggregate_error = "aggregate functions are not allowed in alter statement";
         let table_index = binder.generate_table_index();
         binder.bind_context.add_binding(Binding {
@@ -642,7 +646,14 @@ impl Binder<'_> {
                     )));
                 }
                 let index = column_index(&table, &path[0])?;
-                self.change_type(&mut alter, index, target.as_ref(), using.as_deref())?;
+                let search_schema = self.search_schema.clone();
+                let own_schema = alter.schema.ident();
+                if own_schema != TEMP_SCHEMA {
+                    self.search_schema = Some(own_schema);
+                }
+                let changed = self.change_type(&mut alter, index, target.as_ref(), using.as_deref());
+                self.search_schema = search_schema;
+                changed?;
                 alter.retyped = Some(index);
             }
             AlterKind::SetDefault { path, expression } => {
@@ -885,6 +896,13 @@ fn remove_column(alter: &mut BoundTableAlter, index: usize) -> Result<()> {
             }
         }
         constraints.push(constraint);
+    }
+    for generated in &mut alter.generated {
+        generated.bound.walk_mut(&mut |e| {
+            if let BoundExprKind::Reference(column) = &mut e.kind {
+                *column = shifted(*column);
+            }
+        });
     }
     let mut projection = identity(&table)?;
     projection.remove(index);

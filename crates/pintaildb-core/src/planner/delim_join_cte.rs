@@ -19,6 +19,7 @@
 //! projection, with conditions that are equalities. `GeneratedDomainJoinEliminator`,
 //! `CTEFilterDependency` and the evidence side cases of marker joins are not ported.
 
+use super::domain_keys::{equal_values_are_identical, is_looked_into, operator_casts_text};
 use super::expression::{BoundExpr, BoundExprKind, BoundOperator, ColumnBinding};
 use super::logical::{JoinCondition, LogicalOperator, LogicalOperatorKind as K};
 use parking_lot::Mutex;
@@ -425,9 +426,13 @@ fn materialize(op: &mut LogicalOperator, next: &mut usize, null_rejecting: bool)
     // `RewriteDelimScanReferences`
     let mut right = op.children[1].clone();
     replace_delim_gets(&mut right, &delim, dedup_cte_index, &dedup_data);
+    let preserve = has_selection(&op.children[0]);
+    if !can_eliminate(&right, &right, dedup_cte_index, preserve) {
+        return Ok(Map::new());
+    }
     let mut eliminator = Eliminator {
         dedup_cte_index,
-        preserve: has_selection(&op.children[0]),
+        preserve,
         next: &mut rewrite_next,
     };
     let Ok(right_map) = eliminator.rewrite(&mut right, false) else {
@@ -619,6 +624,32 @@ fn replace_delim_gets(
     for child in &mut op.children {
         replace_delim_gets(child, delim, cte_index, data);
     }
+}
+
+/// Whether the columns of `plan` that equal the distinct values below `op` can stand for them, and nothing above fails
+/// for the rows that only the join with them drops. With `preserve` that join stays as a SEMI join.
+fn can_eliminate(plan: &LogicalOperator, op: &LogicalOperator, dedup_cte_index: usize, preserve: bool) -> bool {
+    if let K::CteRef {
+        cte_index,
+        table_index,
+        types,
+        ..
+    } = &op.kind
+        && *cte_index == dedup_cte_index
+    {
+        return types.iter().enumerate().all(|(index, ty)| {
+            equal_values_are_identical(ty) || !is_looked_into(plan, ColumnBinding::new(*table_index, index))
+        });
+    }
+    let above_join = op
+        .children
+        .iter()
+        .any(|child| count_dedup_refs(child, dedup_cte_index) > 0 && !matches!(child.kind, K::CteRef { .. }));
+    !(above_join && !preserve && operator_casts_text(op))
+        && op
+            .children
+            .iter()
+            .all(|child| can_eliminate(plan, child, dedup_cte_index, preserve))
 }
 
 fn count_dedup_refs(op: &LogicalOperator, dedup_cte_index: usize) -> usize {

@@ -94,20 +94,26 @@ pub(super) fn weekday_from_monday(days: i32) -> i32 {
 }
 
 /// The days of January 1st, which can lie before the first date there is: dates repeat every
-/// 400 years.
+/// 400 years. The number wraps around then, and so must the difference of a date in the year to it.
 pub(super) fn first_of_year(year: i32) -> i32 {
     match Date::from_ymd(year, 1, 1) {
         Some(date) => date.0,
-        None if year < 0 => Date::from_ymd(year + 400, 1, 1).expect("in range").0 - 146_097,
-        None => Date::from_ymd(year - 400, 1, 1).expect("in range").0 + 146_097,
+        None if year < 0 => Date::from_ymd(year + 400, 1, 1)
+            .expect("in range")
+            .0
+            .wrapping_sub(146_097),
+        None => Date::from_ymd(year - 400, 1, 1)
+            .expect("in range")
+            .0
+            .wrapping_add(146_097),
     }
 }
 
 /// The ISO year and week.
 pub(super) fn iso_week(days: i32) -> (i32, i32) {
-    let thursday = days - weekday_from_monday(days) + 3;
+    let thursday = days.wrapping_sub(weekday_from_monday(days)).wrapping_add(3);
     let (year, _, _) = Date(thursday).to_ymd();
-    (year, (thursday - first_of_year(year)) / 7 + 1)
+    (year, thursday.wrapping_sub(first_of_year(year)) / 7 + 1)
 }
 
 #[derive(Clone, Copy)]
@@ -140,7 +146,7 @@ pub(super) fn date_part_of(part: DatePart, days: i32, time: i64) -> Result<Part>
         DatePart::Quarter => (month - 1) / 3 + 1,
         DatePart::Dow => i64::from(weekday_from_sunday(days)),
         DatePart::IsoDow => i64::from(weekday_from_monday(days)) + 1,
-        DatePart::Doy => i64::from(days - first_of_year(year as i32)) + 1,
+        DatePart::Doy => i64::from(days.wrapping_sub(first_of_year(year as i32))) + 1,
         DatePart::Week => i64::from(iso_week(days).1),
         DatePart::IsoYear => i64::from(iso_week(days).0),
         DatePart::YearWeek => {
@@ -1456,6 +1462,10 @@ fn date_diff(args: &DataChunk, result: &mut Vector) -> Result<()> {
             let zone = icu_zone(args.columns()[1].logical_type()).expect("a zone");
             return super::icu::functions::era_difference(&zone, args, result);
         }
+        // `TruncateForDiff`: hours and minutes are those of the local time
+        if matches!(constant, None | Some(DatePart::Hour | DatePart::Minute)) {
+            return zoned_date_diff(&zone, constant, args, result);
+        }
         let elapsed = constant.is_some_and(super::icu::functions::is_elapsed);
         return date_diff(&super::icu::functions::as_naive(args, !elapsed)?, result);
     }
@@ -1502,6 +1512,83 @@ fn date_diff(args: &DataChunk, result: &mut Vector) -> Result<()> {
         };
         Ok(Value::bigint(difference_of(part, start, end)?))
     })
+}
+
+/// `ICUDateDiffFunction` in the Gregorian calendar, row by row, of `part` or of the one each row names: time is counted
+/// between the starts of the hours or minutes of the local time that both instants are in, days and longer between
+/// the local times.
+fn zoned_date_diff(
+    zone: &super::icu::Zone,
+    part: Option<DatePart>,
+    args: &DataChunk,
+    result: &mut Vector,
+) -> Result<()> {
+    let nanoseconds = args.column(1).logical_type().id() == LogicalTypeId::TimestampTzNs;
+    let micros = |instant: i64| if nanoseconds { instant.div_euclid(1000) } else { instant };
+    let mut clock = super::icu::functions::Clock::new(zone);
+    let mut difference = |part: DatePart, start: i64, end: i64| -> Result<Option<i64>> {
+        if !Timestamp(start).is_finite() || !Timestamp(end).is_finite() {
+            return Ok(None);
+        }
+        let (start, end) = (micros(start), micros(end));
+        let unit = match part {
+            DatePart::Era => {
+                let mut era = |instant| {
+                    Ok(match clock.part(part, instant)? {
+                        Some(Part::Integer(era)) => era,
+                        _ => 0,
+                    })
+                };
+                let first = era(start)?;
+                return Ok(Some(era(end)? - first));
+            }
+            DatePart::Hour => MICROS_PER_HOUR,
+            DatePart::Minute => MICROS_PER_MINUTE,
+            _ if super::icu::functions::is_elapsed(part) => {
+                return difference_of(part, Moment::Timestamp(start), Moment::Timestamp(end)).map(Some);
+            }
+            _ => {
+                let local = |instant| {
+                    zone.local(instant)
+                        .map(Moment::Timestamp)
+                        .ok_or_else(|| Error::new(ErrorKind::OutOfRange, "Timestamp out of range"))
+                };
+                return difference_of(part, local(start)?, local(end)?).map(Some);
+            }
+        };
+        // the ends of the range are further apart than an i64 of microseconds
+        let first = i128::from(clock.truncate(part, start)?);
+        let difference = i128::from(clock.truncate(part, end)?) - first;
+        Ok(Some((difference / i128::from(unit)) as i64))
+    };
+    if let Some(part) = part {
+        return executor::binary_fallible::<i64, i64, i64>(
+            args.column(1),
+            args.column(2),
+            result,
+            args.len(),
+            |start, end| difference(part, start, end),
+        );
+    }
+    let count = args.len();
+    let [parts, starts, ends] = [0, 1, 2].map(|column| args.column(column).to_unified(count));
+    result.prepare_flat(count.max(1));
+    for row in 0..count {
+        let (part, start, end) = (parts.sel.get(row), starts.sel.get(row), ends.sel.get(row));
+        let valid = parts.validity.is_valid(part) && starts.validity.is_valid(start) && ends.validity.is_valid(end);
+        let value = match valid {
+            true => {
+                let part = parse_part(&String::from_utf8_lossy(parts.str_at(row)))?;
+                difference(part, starts.data::<i64>()[start], ends.data::<i64>()[end])?
+            }
+            false => None,
+        };
+        match value {
+            Some(value) => result.data_mut::<i64>()[row] = value,
+            None => result.set_null(row, true),
+        }
+    }
+    Ok(())
 }
 
 /// `DateDiff` of a part of `UNIT` microseconds: how many of its boundaries lie between two timestamps, NULL for an
@@ -2316,10 +2403,10 @@ fn date_and_time(date: &Value, time: &Value) -> Result<Value> {
     if days == Date::NINFINITY.0 {
         return Ok(Value::timestamp(Timestamp::NINFINITY));
     }
-    let time = time.as_i128().expect("a TIME") as i64;
-    i64::from(days)
-        .checked_mul(MICROS_PER_DAY)
-        .and_then(|m| m.checked_add(time))
+    // the first day of the range has only its last hours: midnight itself is before it
+    let time = time.as_i128().expect("a TIME");
+    i64::try_from(i128::from(days) * i128::from(MICROS_PER_DAY) + time)
+        .ok()
         .map(Timestamp)
         .filter(|t| t.is_finite())
         .map(Value::timestamp)
@@ -2342,10 +2429,9 @@ fn date_and_time_tz(date: &Value, time: &Value) -> Result<Value> {
         return Ok(Value::null(tz));
     };
     let time = pintaildb_common::types::TimeTz(*bits as u64);
-    i64::from(days)
-        .checked_mul(MICROS_PER_DAY)
-        .and_then(|m| m.checked_add(time.time().0))
-        .and_then(|m| m.checked_sub(i64::from(time.offset()) * 1_000_000))
+    let since_midnight = i128::from(time.time().0) - i128::from(time.offset()) * 1_000_000;
+    i64::try_from(i128::from(days) * i128::from(MICROS_PER_DAY) + since_midnight)
+        .ok()
         .filter(|m| Timestamp(*m).is_finite())
         .map(|m| Value::new(tz, ValueData::Int64(m)))
         .transpose()?

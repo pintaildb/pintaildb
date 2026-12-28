@@ -5,7 +5,7 @@
 //! work, and the texts go to the files in the order one thread would write them in: one thread at a time writes what is
 //! next, while the others go on. So a file comes out the same whatever the number of threads.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -17,7 +17,7 @@ use pintaildb_common::{Error, ErrorKind, Result};
 use super::csv::CsvWriteOptions;
 use super::file_system::Compression;
 use super::morsel_order::MorselOrder;
-use super::parquet::{OutputFiles, PartitionBuffers};
+use super::parquet::{LAST_DIRECTORIES, OutputFiles, PartitionBuffers};
 use super::physical::{LocalSinkState, PhysicalOperator, SourceState};
 use super::{interrupt, temporary, workers};
 
@@ -527,6 +527,12 @@ impl PhysicalCopyToFile {
         Ok(opened)
     }
 
+    /// Closes the file of a partition that has all its rows.
+    fn close_directory(&self, directory: &str) -> Result<()> {
+        let output = self.files.lock().open.remove(directory);
+        output.map_or(Ok(()), |output| self.close(output))
+    }
+
     /// The suffix of a file, and its end.
     fn close(&self, out: TextOutput) -> Result<()> {
         let mut writer = out.writer;
@@ -651,22 +657,34 @@ impl PhysicalOperator for PhysicalCopyToFile {
         Ok(())
     }
     fn finalize(&self) -> Result<()> {
-        {
+        let kept = {
             let mut incoming = self.incoming.lock();
             for blocks in incoming.morsels.rest() {
                 self.add_blocks(&mut incoming, blocks);
             }
             self.take_chunks(&mut incoming)?;
-            for directory in std::mem::take(&mut incoming.order) {
-                let (blocks, _) = incoming.partitions.remove(&directory).expect("in the order");
-                self.enqueue(blocks);
+            let kept: Vec<_> = incoming.rows.drain().into_iter().collect();
+            let more: HashSet<&String> = kept.iter().map(|(directory, _)| directory).collect();
+            // a few at a time, whose files are closed before the next ones are opened
+            for directories in std::mem::take(&mut incoming.order).chunks(LAST_DIRECTORIES) {
+                for directory in directories {
+                    let (blocks, _) = incoming.partitions.remove(directory).expect("in the order");
+                    self.enqueue(blocks);
+                }
+                self.write_queued()?;
+                for directory in directories {
+                    if !more.contains(directory) {
+                        self.close_directory(directory)?;
+                    }
+                }
             }
-        }
+            kept
+        };
         self.write_queued()?;
-        let kept = self.incoming.lock().rows.drain();
         for (directory, pieces) in kept {
             self.add_pieces(&directory, pieces)?;
             self.write_queued()?;
+            self.close_directory(&directory)?;
         }
         let mut files = self.files.lock();
         if files.created == 0 && !self.options.output.write_empty_file {

@@ -1649,15 +1649,34 @@ impl From<QueryNodeKind> for QueryNode {
 }
 
 impl QueryNode {
-    fn modifiers_to_string(&self) -> String {
-        let mut r = String::new();
+    /// The query `select` with its modifiers behind it (`QueryNode::ResultModifiersToString`). One level takes an ORDER
+    /// BY and then a LIMIT with an OFFSET: a modifier after those was written behind the query in parentheses.
+    fn with_modifiers(&self, select: String) -> String {
+        let mut r = select;
+        let (mut has_order, mut has_limit) = (false, false);
         for modifier in &self.modifiers {
+            let full = match modifier {
+                ResultModifier::Order(_) => has_order || has_limit,
+                ResultModifier::Limit {
+                    limit: None,
+                    offset: None,
+                    ..
+                }
+                | ResultModifier::Distinct(_) => continue,
+                ResultModifier::Limit { .. } => has_limit,
+            };
+            if full {
+                r = format!("({r})");
+                (has_order, has_limit) = (false, false);
+            }
             match modifier {
                 ResultModifier::Order(orders) => {
+                    has_order = true;
                     r += " ORDER BY ";
                     r += &join(orders, ", ", |o| o.to_string());
                 }
                 ResultModifier::Limit { limit, offset, percent } => {
+                    has_limit = true;
                     if let Some(limit) = limit {
                         if *percent {
                             r += &format!(" LIMIT ({limit}) %");
@@ -1763,10 +1782,10 @@ impl QueryNode {
                     }
                     r += ")";
                 }
-                write!(f, "{r}{}", self.modifiers_to_string())
+                f.write_str(&self.with_modifiers(r))
             }
             QueryNodeKind::SetOperation(node) => {
-                write!(f, "{}({}) ", self.cte_map, node.children[0])?;
+                let mut r = format!("{}({}) ", self.cte_map, node.children[0]);
                 let op = match (node.setop_type, node.setop_all) {
                     (SetOpType::Union, false) => "UNION",
                     (SetOpType::Union, true) => "UNION ALL",
@@ -1778,9 +1797,9 @@ impl QueryNode {
                     (SetOpType::Intersect, true) => "INTERSECT ALL",
                 };
                 for child in &node.children[1..] {
-                    write!(f, "{op} ({child})")?;
+                    r += &format!("{op} ({child})");
                 }
-                f.write_str(&self.modifiers_to_string())
+                f.write_str(&self.with_modifiers(r))
             }
             QueryNodeKind::RecursiveCte(node) => {
                 write!(f, "{}({}) UNION ", self.cte_map, node.left)?;

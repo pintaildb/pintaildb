@@ -5,6 +5,7 @@
 ### Documentation
 
 - Machine learning in the manual has a page for each algorithm, and pages for preparing inputs and for metrics ([#228](https://github.com/pintaildb/pintaildb/pull/228)).
+- A complete machine learning tutorial on the blog: from a raw table to a list of customers to call, all in SQL ([#236](https://github.com/pintaildb/pintaildb/pull/236)).
 
 ### New features
 
@@ -18,12 +19,54 @@
 
 ### Fixes
 
+- `DROP MACRO ... CASCADE` no longer deletes tables whose generated columns only call a built-in function, or a macro of another schema, with the same name ([#240](https://github.com/pintaildb/pintaildb/pull/240)).
+- Macros with parameter types can use an aggregate on a column, such as `CREATE MACRO total(x BIGINT) AS sum(x)`, instead of failing with a GROUP BY error ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
+- In lambdas, `x.f()` on the parameter `x` no longer uses a column or schema of that name, and window functions that read a lambda parameter are refused with a clear error ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
+- Scalar subqueries can read the alias of a GROUP BY expression, and GROUP BY ALL and USING KEY refuse the invalid cases they missed ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
+- JOIN USING and NATURAL JOIN work between tables of the same name in different schemas ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
+- Filters and join conditions that call `nextval` or `random` run once for each row the query says, also where a join, a materialized CTE or a constant condition stands beside them ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- A cast in an aggregate, of a STRUCT field or in `UNNEST` no longer fails because of a value in a row that a join or a filter leaves out ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- Correlated subqueries, the first rows of each partition and filters no longer take `-0.0` for `0.0`, or one NaN for one of the other sign, and files keep the sign of a column of NaNs ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- `IS NULL` of a calculation on values that are not NULL, and `NULL BETWEEN` two calculations, no longer fail when the calculation overflows ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- Filters on a date above a window partitioned by a part of it no longer lose the rows with infinite dates ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- A filter on a cast to a UNION no longer turns an outer join into an inner one, which lost the rows without a match ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- `arg_min(v, k, n)` and `arg_max(v, k, n)` skip rows whose value is NULL, and `bitstring_agg(x)` with GROUP BY gives all groups strings over the same range ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- `invoke` computes an argument such as `nextval('s')` or `random()` once, and comparisons whose answer is known in advance still run such calls ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- Correlated subqueries and LATERAL joins on a VARIANT column see the value of each row, also where another row has an equal value of another type ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- Parameters of macros can be used in NEAREST joins, PIVOT and MATCH_RECOGNIZE ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
+- ORDER BY of UNION, INTERSECT and EXCEPT sorts by the right column where the select lists have a star or an UNNEST of a struct before it ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
+- `COLUMNS` over `t.*` selects only columns of `t`, and a column alias that is also the name of a later column no longer makes both unreadable ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
+- UNNEST works over aggregates in correlated subqueries ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - Joins, `IN` and `EXISTS` over UNION values no longer match two values whose member is NULL ([#235](https://github.com/pintaildb/pintaildb/pull/235)).
 - INSERT, UPDATE, DELETE and COPY inside `WITH` beside a `MERGE` are no longer dropped without an error: their changes were lost. They also
   work beside `CREATE TABLE ... AS` now ([#233](https://github.com/pintaildb/pintaildb/pull/233)).
+- Deeply nested CTEs, subqueries and parenthesized joins no longer take exponential time to parse ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
+- `date_trunc`, `date_diff` and filters on `date_sub` are right around changes of the clocks, at the ends of months and in zones with half hours, and `TRY_CAST` of a TIMESTAMP WITH TIME ZONE gives NULL where the calendar has no such date ([#242](https://github.com/pintaildb/pintaildb/pull/242)).
+- `least` and `greatest` of TIME WITH TIME ZONE compare the times at UTC, time zone offsets over 23:59 are refused, casts of BIGNUM to DOUBLE give the nearest value, and the smallest HUGEINT no longer passes for a DECIMAL ([#242](https://github.com/pintaildb/pintaildb/pull/242)).
+- `fill` past the last known values gives exact results for large integers, and NULL where they do not fit the type ([#242](https://github.com/pintaildb/pintaildb/pull/242)).
+- Casts of a DECIMAL to a smaller scale, such as DECIMAL(38, 10) to DECIMAL(38, 0), no longer refuse some large values that fit ([#242](https://github.com/pintaildb/pintaildb/pull/242)).
+- INSERT, UPDATE and DELETE in a WITH clause can read the CTEs before them ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
+- `to_json` and JSON files write a DECIMAL such as `0.5::DECIMAL(18,18)` with its leading zero ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
+- `read_csv` accepts a JSON array for `names` ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
+- `json_execute_serialized_sql` refuses ORDER BY, PIVOT and UNPIVOT clauses with missing parts instead of failing with an internal error ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
+- `max_execution_time` and interrupts end a MATCH_RECOGNIZE that searches for long ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
 - A filter or join over `ORDER BY ... LIMIT` or `DISTINCT ON` in a subquery no longer fails with "value is out of range for the destination type" ([#234](https://github.com/pintaildb/pintaildb/pull/234)).
+- A secret for one host or bucket is no longer used for others whose names start with the same text, such as `s3://bucket-other` for `s3://bucket`, and the options a secret is refreshed with are no longer shown ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
+- Parquet files whose statistics count NULLs in a column that can't have any, or with a VARIANT that lacks its keys, are refused instead of read with missing rows or as `NULL` ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
+- CSV files with mixed line ends, comments or empty lines no longer lose the first character of a line or a row, or get an extra empty row ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
+- Parquet files written with delta encoding can be read back when INTEGER values are far apart, and `max`, NaNs, lists read with `schema` and partitions by TIMESTAMP or TIME give the right values ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
+- A COPY to thousands of partitions no longer fails with "Too many open files" ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
+- `read_text` reads files of the system such as `/proc/self/status`, which came back empty ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
+- Parquet files whose footer says that they have no rows, though their row groups have some, give all rows also for lists, structs and maps ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
 - In the notebook, Explain analyze, export, and a chart or filter of the whole result no longer run a statement again
   when it writes after `WITH`, such as `WITH c AS (...) INSERT ...`: each repeated the write ([#225](https://github.com/pintaildb/pintaildb/pull/225)).
+- Generated columns read the right columns after an earlier column is dropped, UPDATE refuses values they cannot be computed from, and they match a GROUP BY of their expression ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- ALTER TABLE ... ALTER ... TYPE looks up types and macros in the schema of the table first, so it no longer depends on the current schema ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- Views on a query with an ORDER BY or LIMIT around another one keep both in their text, and COMMENT reads the escapes of `E'...'` strings ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- Fields can be added to structs that contain a struct without fields, and a struct is refused as the default of a new list or map field ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- Built-in types and the tables of foreign keys can be named with their database, as in `d.main.integer` and `REFERENCES d.parent(i)` ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- With `show_behavior = 'setting'`, `SHOW main.t` no longer describes a table ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- A macro that a DEFAULT or CHECK of a table uses can no longer be dropped or replaced, which broke inserts once the database was opened again. `DROP MACRO ... CASCADE` drops the tables that use the macro, with their rows, but no longer those that only call another function of the same name ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 
 ### Performance
 

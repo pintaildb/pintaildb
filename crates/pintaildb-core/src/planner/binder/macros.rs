@@ -434,12 +434,17 @@ impl Binder<'_> {
         let mut named: Vec<(&str, &Expr, LogicalType)> = Vec::new();
         for argument in &call.args {
             let ty = if requires_bind {
-                // bound for its type alone: the correlation it notes is the body's to note, if the body uses it
+                // bound for its type alone: the correlation and the columns outside of aggregates it notes are the
+                // body's to note, if the body uses it so
                 let correlated = self.correlated.lock().len();
+                let columns = self.aggregates.as_ref().map_or(0, |state| state.bound_columns.len());
                 let ty = self
                     .bind_expression(&argument.expr)
                     .map_or(unknown.clone(), |bound| expression_return_type(&bound));
                 self.correlated.lock().truncate(correlated);
+                if let Some(state) = self.aggregates.as_mut() {
+                    state.bound_columns.truncate(columns);
+                }
                 ty
             } else {
                 unknown.clone()
@@ -843,4 +848,4 @@ impl Binder<'_> {
 }
 
 /// Stands in for the error of an aggregate while a macro's body is checked.
-const MACRO_AGGREGATE: &str = "\0macro aggregate";
+pub(super) const MACRO_AGGREGATE: &str = "\0macro aggregate";

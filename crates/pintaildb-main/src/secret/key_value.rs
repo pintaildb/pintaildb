@@ -53,6 +53,20 @@ pub struct KeyValueSecret {
     pub redact_keys: BTreeSet<String>,
 }
 
+/// Whether `path` starts with the scope `prefix`. A scope that is a scheme and a host or bucket alone, such as
+/// `s3://bucket`, covers that host or bucket and what is in it, not others whose names start with the same text.
+fn starts_with_scope(path: &str, prefix: &str) -> bool {
+    let Some(rest) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    let host = prefix
+        .split_once("://")
+        .filter(|(scheme, _)| !scheme.is_empty() && !scheme.contains(['/', '\\']))
+        .map_or("", |(_, host)| host);
+    let host_only = !host.is_empty() && !host.contains(['/', '\\', '?', '#']);
+    !host_only || rest.is_empty() || rest.starts_with('/')
+}
+
 impl KeyValueSecret {
     pub fn new(scope: Vec<String>, secret_type: &str, provider: &str, name: &str) -> Self {
         Self {
@@ -79,7 +93,7 @@ impl KeyValueSecret {
                 longest = Some(0);
                 continue;
             }
-            if path.starts_with(prefix.as_str()) {
+            if starts_with_scope(path, prefix) {
                 longest = Some(longest.map_or(prefix.len() as i64, |l: i64| l.max(prefix.len() as i64)));
             }
         }
@@ -105,7 +119,10 @@ impl KeyValueSecret {
             .map
             .iter()
             .map(|(key, (given, value))| {
-                let shown = if mode == SecretDisplayType::Redacted && self.redact_keys.contains(key) {
+                let shown = if mode == SecretDisplayType::Redacted
+                    // the options a secret is made again with have its credentials too
+                    && (key == "refresh_info" || self.redact_keys.contains(key))
+                {
                     "redacted".to_string()
                 } else if value.is_null() {
                     "NULL".to_string()
@@ -257,4 +274,20 @@ fn skip_own_type(d: &mut BinaryDeserializer<'_>) -> Result<()> {
 
 fn serialization(message: &str) -> Error {
     Error::new(ErrorKind::Serialization, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_options_a_secret_is_made_again_with_are_not_shown() {
+        let mut secret = KeyValueSecret::new(Vec::new(), "s3", "credential_chain", "s");
+        let options = vec![("secret".to_string(), Value::varchar("dummy-secret"))];
+        secret.set("REFRESH_INFO", Value::struct_value(options));
+        let shown = secret.to_display_string(SecretDisplayType::Redacted);
+        assert!(shown.contains("REFRESH_INFO=redacted"), "{shown}");
+        let all = secret.to_display_string(SecretDisplayType::Unredacted);
+        assert!(all.contains("dummy-secret"), "{all}");
+    }
 }

@@ -10,10 +10,11 @@ use super::art::key::{ArtKey, chunk_keys};
 use super::art::tree::{AppendMode, Art};
 use super::expression_executor::execute;
 use crate::catalog::{ForeignKey, IndexTree, TableCatalogEntry, TableConstraint, TableKey, UniqueKeys};
+use crate::planner::expression::BoundExprKind;
 use parking_lot::MutexGuard;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::sort_key::{OrderModifiers, create_sort_keys};
-use pintaildb_common::vector::{DataChunk, Vector};
+use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintaildb_parser::ast::{sql_identifier, sql_quoted_identifier};
 use std::collections::HashSet;
@@ -168,10 +169,12 @@ fn still_referenced(name: &str) -> Error {
     ))
 }
 
-/// `DataTable::VerifyNotNullConstraint` for each NOT NULL.
-pub fn verify_not_null(table: &TableCatalogEntry, chunk: &DataChunk) -> Result<()> {
-    // `VerifyGeneratedExpressionSuccess`
-    for column in &table.generated {
+/// `VerifyGeneratedExpressionSuccess`: every generated column has a value for the rows of `chunk`.
+fn verify_generated<'a>(
+    generated: impl Iterator<Item = &'a crate::catalog::GeneratedColumn>,
+    chunk: &DataChunk,
+) -> Result<()> {
+    for column in generated {
         execute(&column.bound, chunk).map_err(|error| {
             violation(format!(
                 "Incorrect value for generated column '{} {} AS ({})' : {}",
@@ -182,6 +185,53 @@ pub fn verify_not_null(table: &TableCatalogEntry, chunk: &DataChunk) -> Result<(
             ))
         })?;
     }
+    Ok(())
+}
+
+/// [`verify_generated`] after an UPDATE of the columns `updated`: of the generated columns that read one of them, for
+/// the rows `rows` of what `column` gives for a column of the table.
+pub fn verify_generated_after_update(
+    table: &TableCatalogEntry,
+    updated: &[usize],
+    rows: &[u32],
+    column: impl Fn(usize) -> Result<Vector>,
+) -> Result<()> {
+    let mut read = vec![false; table.columns.len()];
+    let generated: Vec<_> = (table.generated.iter())
+        .filter(|generated| {
+            let mut own = Vec::new();
+            generated.bound.walk(&mut |e| {
+                if let BoundExprKind::Reference(index) = e.kind {
+                    own.push(index);
+                }
+            });
+            let changes = own.iter().any(|index| updated.contains(index));
+            if changes {
+                own.iter().for_each(|index| read[*index] = true);
+            }
+            changes
+        })
+        .collect();
+    if generated.is_empty() {
+        return Ok(());
+    }
+    let columns = (table.columns.iter().zip(read).enumerate())
+        .map(|(index, (definition, read))| match read {
+            true => column(index),
+            false => Ok(Vector::constant_null(definition.ty.clone())),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for rows in rows.chunks(STANDARD_VECTOR_SIZE) {
+        let mut chunk = DataChunk::from_columns(columns.clone(), rows.len());
+        chunk.slice(&SelectionVector::from_vec(rows.to_vec()), rows.len());
+        verify_generated(generated.iter().copied(), &chunk)?;
+    }
+    Ok(())
+}
+
+/// `DataTable::VerifyNotNullConstraint` for each NOT NULL.
+pub fn verify_not_null(table: &TableCatalogEntry, chunk: &DataChunk) -> Result<()> {
+    verify_generated(table.generated.iter(), chunk)?;
     for (i, column) in table.columns.iter().enumerate() {
         let unified = chunk.column(i).to_unified(chunk.len());
         if column.not_null && (0..chunk.len()).any(|r| !unified.is_valid(r)) {

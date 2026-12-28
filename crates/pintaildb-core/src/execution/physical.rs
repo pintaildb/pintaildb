@@ -12178,6 +12178,12 @@ impl PhysicalUpdate {
                 },
             );
         }
+        for (group, rows) in by_group.iter().enumerate().filter(|(_, rows)| !rows.is_empty()) {
+            let rows: Vec<u32> = rows.iter().map(|(row, _)| *row as u32).collect();
+            constraints::verify_generated_after_update(table, &self.columns, &rows, |column| {
+                layered.column(column, group)
+            })?;
+        }
         table.keep_in_file(Arc::new(layered));
         Ok(true)
     }
@@ -12283,6 +12289,10 @@ impl PhysicalOperator for PhysicalUpdate {
                 columns[column] = target;
             }
             let updated = DataChunk::from_columns(columns, chunk.len());
+            let picked: Vec<u32> = rows.iter().map(|(row, _)| *row as u32).collect();
+            constraints::verify_generated_after_update(&self.table, &self.columns, &picked, |column| {
+                Ok(updated.column(column).clone())
+            })?;
             if moves_rows {
                 let stay: Vec<u32> = (0..chunk.len() as u32)
                     .filter(|row| rows.iter().all(|(updated, _)| *updated != *row as usize))
@@ -12298,7 +12308,6 @@ impl PhysicalOperator for PhysicalUpdate {
             }
             constraints::verify_checks(&self.table, &updated)?;
             if self.returning || key_update {
-                let picked: Vec<u32> = rows.iter().map(|(row, _)| *row as u32).collect();
                 let count = picked.len();
                 let mut part = updated.clone();
                 part.slice(&SelectionVector::from_vec(picked.clone()), count);

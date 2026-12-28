@@ -383,11 +383,15 @@ pub struct Grammar {
     pub memoized: Vec<bool>,
 }
 
-/// The rules the C++ baseline packrat-memoizes (`AddPackratMemoizedRule`); memoizing every rule costs more
-/// than the backtracking it saves.
+/// The rules the C++ baseline packrat-memoizes (`AddPackratMemoizedRule`), and those that more than one alternative
+/// tries at the same place and that nest: without them the time doubles with each level. Memoizing every rule costs
+/// more than the backtracking it saves.
 const MEMOIZED_RULES: &[&str] = &[
     "Expression",
     "TableRef",
+    "ParensTableRef",
+    "SelectParens",
+    "WithClause",
     "Identifier",
     "ColId",
     "CatalogQualification",

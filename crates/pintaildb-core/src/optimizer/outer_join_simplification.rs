@@ -10,6 +10,7 @@
 use super::rewriter::cast_is_invertible;
 use crate::planner::expression::{BoundExpr, BoundExprKind, BoundOperator, ColumnBinding};
 use crate::planner::logical::{JoinCondition, LogicalOperator, LogicalOperatorKind as K};
+use pintaildb_common::types::LogicalTypeId;
 use pintaildb_common::value::Value;
 use pintaildb_parser::ast::{ComparisonOp, JoinType};
 use std::collections::HashSet;
@@ -48,6 +49,8 @@ fn add_references(expr: &BoundExpr, bindings: &mut Bindings) {
 fn column_binding(expr: &BoundExpr) -> Option<ColumnBinding> {
     match &expr.kind {
         BoundExprKind::ColumnRef { binding, .. } => Some(*binding),
+        // a UNION made of a NULL has a member, which is NULL, but is not NULL itself
+        BoundExprKind::Cast { .. } if expr.return_type.id() == LogicalTypeId::Union => None,
         BoundExprKind::Cast { child, .. } => column_binding(child),
         _ => None,
     }

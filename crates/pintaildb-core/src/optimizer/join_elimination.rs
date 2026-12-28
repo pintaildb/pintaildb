@@ -43,6 +43,12 @@ fn column_ref(expr: &crate::planner::expression::BoundExpr) -> Option<ColumnBind
 /// The distinct groups of an operator's parent that hold for the operator's rows too, mapped to
 /// its columns.
 fn groups_for_child(op: &LogicalOperator, above: &[Group]) -> Vec<Group> {
+    // a volatile expression runs once for each row, repeated or not
+    let above = if LogicalOperator::new(op.kind.clone(), Vec::new()).is_volatile() {
+        &[]
+    } else {
+        above
+    };
     match &op.kind {
         // these pick rows by count, or compute values that depend on how often rows occur
         K::Limit { .. } | K::LimitPercent { .. } | K::TopN { .. } | K::Sample { .. } | K::Window { .. } => Vec::new(),
@@ -214,6 +220,10 @@ fn find(
         _ => return None,
     };
     if has_filter(&op.children[inner]) {
+        return None;
+    }
+    // what is volatile there or in the condition runs, whether its rows are read or not
+    if op.children[inner].is_volatile() || super::filter_pushdown::joins_on_volatile(op) {
         return None;
     }
     // nothing outside of the join may read the inner side

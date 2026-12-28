@@ -1555,6 +1555,64 @@ pub fn simplify_filters(plan: &mut LogicalOperator, side_effects: bool) -> bool 
     propagator.filter_bindings_changed
 }
 
+/// Whether what is known of the values that `plan` gives proves that `exprs`, of its columns, cannot fail for its rows.
+pub(super) fn cannot_fail_over(plan: &LogicalOperator, exprs: &[&BoundExpr]) -> bool {
+    if !has_unique_tables(plan, &mut HashSet::new()) {
+        return false;
+    }
+    let mut plan = plan.clone();
+    let mut propagator = StatisticsPropagator {
+        filter_simplification: true,
+        side_effects: true,
+        ..Default::default()
+    };
+    propagator.visit(&mut plan);
+    exprs.iter().all(|expr| {
+        let mut expr = (*expr).clone();
+        propagator.expression(&mut expr, false);
+        // `x / 2.0` cannot fail either: only a division by zero does
+        expr.walk_mut(&mut |e| {
+            while let BoundExprKind::Function { function, children, .. } = &e.kind
+                && function.name == "/"
+                && matches!(e.return_type.id(), LogicalTypeId::Float | LogicalTypeId::Double)
+                && let [_, divisor] = children.as_slice()
+                && let BoundExprKind::Constant(value) = &divisor.kind
+                && match value.data() {
+                    pintaildb_common::value::ValueData::Double(value) => *value != 0.0,
+                    pintaildb_common::value::ValueData::Float(value) => *value != 0.0,
+                    _ => false,
+                }
+            {
+                *e = children[0].clone();
+            }
+        });
+        !super::rewriter::can_throw(&expr)
+    })
+}
+
+/// `BitstringPropagateStats`: `bitstring_agg(x)` has a bit for each value from the least to the greatest of all of its
+/// input, not of a group's.
+fn set_bitstring_range(aggregate: &mut BoundAggregate, stats: &Stats) {
+    if aggregate.function.name != "bitstring_agg" || aggregate.function.export.is_some() {
+        return;
+    }
+    let (Some(min), Some(max)) = (&stats.min, &stats.max) else {
+        return;
+    };
+    let mut children = aggregate.children.clone();
+    let ty = children[0].return_type.clone();
+    if min.logical_type() != &ty || max.logical_type() != &ty {
+        return;
+    }
+    children.extend([BoundExpr::constant(min.clone()), BoundExpr::constant(max.clone())]);
+    if let Some(set) = BuiltinFunctions::get().aggregate(&aggregate.function.name)
+        && let Ok(bound) = bind_aggregate_function(set, children, None, false)
+    {
+        aggregate.function = bound.function;
+        aggregate.children = bound.children;
+    }
+}
+
 /// The statistics of the columns of a plan after `propagate_statistics` (`statistics_map`).
 pub struct StatisticsMap(StatisticsPropagator);
 
@@ -1901,6 +1959,13 @@ impl StatisticsPropagator {
         }
         let op = *op;
         let can_be_null = left_stats.can_be_null || right_stats.can_be_null;
+        // whatever is decided, a volatile side still runs for each row
+        if left.is_volatile() || right.is_volatile() {
+            return Stats {
+                can_be_null,
+                ..unknown()
+            };
+        }
         // a side that is only NULL makes NULL; one without any value (a column of an empty table)
         // prunes a filter (`FILTER_ALWAYS_FALSE`), but a projection keeps the comparison
         let only_null = |stats: &Stats| stats.can_be_null && !stats.can_be_valid;
@@ -1979,6 +2044,9 @@ impl StatisticsPropagator {
         let input_stats = self.expression(input, false);
         let lower_stats = self.expression(lower, false);
         let upper_stats = self.expression(upper, false);
+        if input.is_volatile() || lower.is_volatile() || upper.is_volatile() {
+            return unknown();
+        }
         let above = decide(lower_op, &input_stats, &lower_stats);
         let below = decide(upper_op, &input_stats, &upper_stats);
         let bounds_cross = !lower_stats.can_be_null
@@ -2027,6 +2095,21 @@ impl StatisticsPropagator {
         unknown()
     }
 
+    /// Whether a sum, difference or product of integers, which is NULL only for a NULL, has no NULL among its inputs.
+    fn is_never_null(&mut self, expr: &mut BoundExpr) -> bool {
+        match &mut expr.kind {
+            BoundExprKind::Function {
+                function,
+                children,
+                is_operator: true,
+            } if expr.return_type.is_integral() && matches!(function.name.as_str(), "+" | "-" | "*") => {
+                children.iter_mut().all(|child| self.is_never_null(child))
+            }
+            BoundExprKind::Constant(value) => !value.is_null(),
+            _ => !self.expression(expr, false).can_be_null,
+        }
+    }
+
     /// `PropagateExpression(BoundOperatorExpression)` for IS NULL and IS NOT NULL.
     fn is_null(&mut self, expr: &mut BoundExpr) -> Stats {
         let BoundExprKind::Operator { op, children } = &mut expr.kind else {
@@ -2034,7 +2117,7 @@ impl StatisticsPropagator {
         };
         let is_null = *op == BoundOperator::IsNull;
         let stats = self.expression(&mut children[0], false);
-        let is_always = if !stats.can_be_null {
+        let is_always = if !stats.can_be_null || self.is_never_null(&mut children[0]) {
             Some(!is_null)
         } else if !stats.can_be_valid {
             Some(is_null)
@@ -4035,8 +4118,13 @@ impl StatisticsPropagator {
                 }
                 // `PropagateStatistics(LogicalAggregate)`: the arguments of the aggregates are expressions too
                 for aggregate in aggregates.iter_mut() {
-                    for child in &mut aggregate.children {
-                        self.expression(child, false);
+                    let stats: Vec<Stats> = aggregate
+                        .children
+                        .iter_mut()
+                        .map(|child| self.expression(child, false))
+                        .collect();
+                    if let [stats] = stats.as_slice() {
+                        set_bitstring_range(aggregate, stats);
                     }
                 }
                 let (aggregate_index, aggregates) = (*aggregate_index, aggregates.clone());

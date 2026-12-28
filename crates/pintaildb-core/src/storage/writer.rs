@@ -2366,7 +2366,13 @@ impl<'a> Writer<'a> {
             let same_bits = || {
                 let mut valid = values.chunks_exact(width).zip(valid_rows).filter(|(_, valid)| **valid);
                 let first = valid.next().map(|(value, _)| value);
-                valid.all(|(value, _)| Some(value) == first)
+                // statistics do not keep the sign of a NaN
+                let nan = first.is_some_and(|value| match physical {
+                    PhysicalType::Float => f32::from_le_bytes(value.try_into().expect("4 bytes")).is_nan(),
+                    PhysicalType::Double => f64::from_le_bytes(value.try_into().expect("8 bytes")).is_nan(),
+                    _ => false,
+                });
+                !nan && valid.all(|(value, _)| Some(value) == first)
             };
             // an all-NULL segment is constant too: its empty statistics have the minimum above the maximum
             let all_null = !valid_rows.iter().any(|valid| *valid);

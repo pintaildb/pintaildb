@@ -166,6 +166,9 @@ pub struct DbpEncoder {
     previous_value: i64,
     min_delta: i64,
     data: Vec<i64>,
+    /// The values are an INT32's: they and their differences wrap around at 32 bits, or readers find numbers in the
+    /// page that don't fit.
+    narrow: bool,
 }
 
 impl DbpEncoder {
@@ -180,13 +183,27 @@ impl DbpEncoder {
             previous_value: 0,
             min_delta: i64::MAX,
             data: Vec::with_capacity(Self::BLOCK_SIZE_IN_VALUES),
+            narrow: false,
         }
+    }
+
+    /// The encoder for the values of an INT32 column.
+    pub fn narrow(total_value_count: u64) -> Self {
+        Self {
+            narrow: true,
+            ..Self::new(total_value_count)
+        }
+    }
+
+    fn wrap(&self, value: i64) -> i64 {
+        if self.narrow { i64::from(value as i32) } else { value }
     }
 
     pub fn begin_write(&mut self, out: &mut Vec<u8>, first_value: i64) {
         varint(out, Self::BLOCK_SIZE_IN_VALUES as u64);
         varint(out, Self::MINIBLOCKS as u64);
         varint(out, self.total_value_count);
+        let first_value = self.wrap(first_value);
         varint(out, zigzag(first_value));
         if self.total_value_count != 0 {
             self.count += 1;
@@ -197,7 +214,7 @@ impl DbpEncoder {
     }
 
     pub fn write_value(&mut self, out: &mut Vec<u8>, value: i64) {
-        let delta = value.wrapping_sub(self.previous_value);
+        let delta = self.wrap(value.wrapping_sub(self.previous_value));
         self.previous_value = value;
         self.min_delta = self.min_delta.min(delta);
         self.data.push(delta);

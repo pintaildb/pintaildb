@@ -450,6 +450,10 @@ impl FilterCombiner {
         });
         for column in &columns {
             let Some(set) = set_of_column(column) else { continue };
+            // a function can tell equal values of these types apart
+            if !crate::planner::domain_keys::equal_values_are_identical(&column.return_type) {
+                continue;
+            }
             let Some((members, _)) = self.sets.get(&set) else {
                 continue;
             };

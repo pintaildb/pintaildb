@@ -79,6 +79,22 @@ struct SelectBindState {
     projection_map: Vec<(Expr, usize)>,
     /// the select list as written (qualified)
     original_expressions: Vec<Expr>,
+    /// the alias of an UNNEST of a struct -> its first field
+    unnest_aliases: Vec<(String, usize)>,
+}
+
+impl SelectBindState {
+    /// The select list index of a position (from 1) in ORDER BY or DISTINCT ON, which are those of the columns of the
+    /// result: the entries that other ORDER BY expressions add behind them have none.
+    fn select_position(&self, position: usize) -> Result<usize> {
+        let columns = self.original_expressions.len();
+        if position == 0 || position > columns {
+            return Err(binder_error(format!(
+                "ORDER term out of range - should be between 1 and {columns}"
+            )));
+        }
+        Ok(position - 1)
+    }
 }
 
 /// `GroupBinder::ReplaceSelectRef`: a group naming a select list entry (by alias or position)
@@ -132,6 +148,103 @@ fn replace_select_ref(
     );
     used_select_entries.push((select_index, group_index));
     Ok(None)
+}
+
+/// Where the entries of the select lists of a query are among the columns of its result: a star, or an UNNEST of a struct,
+/// is more than one column.
+#[derive(Debug, Default)]
+pub(super) enum EntryColumns {
+    #[default]
+    Unknown,
+    /// the first column of each entry
+    Select(Vec<usize>),
+    /// those of the children of a set operation, as columns of its result
+    SetOperation(Vec<EntryColumns>),
+}
+
+impl EntryColumns {
+    fn renumber(&mut self, column: &dyn Fn(usize) -> Option<usize>) {
+        match self {
+            EntryColumns::Unknown => {}
+            EntryColumns::Select(columns) => columns
+                .iter_mut()
+                .for_each(|at| *at = column(*at).unwrap_or(usize::MAX)),
+            EntryColumns::SetOperation(children) => children.iter_mut().for_each(|child| child.renumber(column)),
+        }
+    }
+}
+
+/// `OrderBinder` over the binders of the leaves: the columns of the result that are `expr` in the select list of one.
+fn selected_columns(expr: &Expr, node: &QueryNode, entries: &EntryColumns, found: &mut Vec<usize>) {
+    match (&node.kind, entries) {
+        (QueryNodeKind::SetOperation(operation), EntryColumns::SetOperation(children)) => {
+            for (child, entries) in operation.children.iter().zip(children) {
+                selected_columns(expr, child, entries, found);
+            }
+        }
+        (QueryNodeKind::Select(select), EntryColumns::Select(columns)) => {
+            let wanted = without_aliases(expr);
+            for (entry, &column) in select.select_list.iter().zip(columns) {
+                let matches = match (&entry.kind, &wanted.kind) {
+                    // `t.x` is the entry `x` too
+                    (ExprKind::ColumnRef(entry), ExprKind::ColumnRef(wanted)) if entry.len() == 1 => {
+                        entry[0].eq_ignore_ascii_case(wanted.last().expect("a name"))
+                    }
+                    _ => without_aliases(entry) == wanted,
+                };
+                if matches && column != usize::MAX && !found.contains(&column) {
+                    found.push(column);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The column of the result of a set operation that `expr` of its ORDER BY is: the one with that name, or the one that is
+/// this expression in a select list.
+fn set_operation_column(
+    expr: &Expr,
+    operation: &SetOperationNode,
+    entries: &EntryColumns,
+    aliases: &[(String, usize)],
+) -> Result<usize> {
+    let name = match &expr.kind {
+        ExprKind::ColumnRef(names) => names.last().expect("a name").clone(),
+        _ => expression_name(expr),
+    };
+    let by_alias = || {
+        aliases
+            .iter()
+            .find(|(a, _)| a.eq_ignore_ascii_case(&name))
+            .map(|(_, i)| *i)
+    };
+    // `IsPotentialAlias`: only a plain name may name an alias first
+    let plain = matches!(&expr.kind, ExprKind::ColumnRef(names) if names.len() == 1);
+    // `projection_map`: an expression at different positions is ambiguous
+    let mut selected = Vec::new();
+    if let EntryColumns::SetOperation(children) = entries {
+        for (child, entries) in operation.children.iter().zip(children) {
+            selected_columns(expr, child, entries, &mut selected);
+        }
+    }
+    let by_expression = match selected.as_slice() {
+        [index] => Some(*index),
+        [] => None,
+        _ if !plain => return Err(binder_error("Ambiguous reference to column")),
+        _ => None,
+    };
+    let found = if plain {
+        by_alias().or(by_expression)
+    } else {
+        by_expression.or_else(by_alias)
+    };
+    found.ok_or_else(|| {
+        binder_error(format!(
+            "Could not ORDER BY column \"{expr}\": add the expression/function to every SELECT, or move the UNION into a \
+             FROM clause."
+        ))
+    })
 }
 
 /// `GroupBinder::FindDuplicateGroup`: the last earlier group with the same expression as the group at `index`.
@@ -857,13 +970,6 @@ impl Binder<'_> {
                             names[column]
                         )));
                     }
-                    if keys.contains(&column) {
-                        return Err(binder_error(format!(
-                            "Column {} cannot be used as both key and aggregate in USING KEY clause.\nTry using an \
-                             alias for the aggregation.",
-                            names[column]
-                        )));
-                    }
                     return_types[column] = aggregate.return_type.clone();
                     payload.push((column, aggregate));
                 }
@@ -871,6 +977,14 @@ impl Binder<'_> {
             }
         }
         self.next_table_index = binder.next_table_index;
+        // once all are known: a key may come after the aggregate
+        if let Some((column, _)) = payload.iter().find(|(column, _)| keys.contains(column)) {
+            return Err(binder_error(format!(
+                "Column {} cannot be used as both key and aggregate in USING KEY clause.\nTry using an alias for the \
+                 aggregation.",
+                names[*column]
+            )));
+        }
         if keys.is_empty() {
             return Err(binder_error("USING KEY clause requires at least one key column."));
         }
@@ -981,6 +1095,31 @@ impl Binder<'_> {
                 modifiers: distinct,
                 cte_map: Default::default(),
             };
+            // the other expressions are columns of the result, by their position
+            let is_column = |expr: &Expr| match &expr.kind {
+                ExprKind::ColumnRef(names) => names.len() > 1,
+                _ => !simple(expr) && node.children.iter().any(|child| provided(expr, child)),
+            };
+            let mut outer = outer;
+            let mut columns: Vec<&mut Expr> = outer
+                .iter_mut()
+                .filter_map(|modifier| match modifier {
+                    ResultModifier::Order(orders) => Some(orders),
+                    _ => None,
+                })
+                .flatten()
+                .map(|order| &mut order.expr)
+                .filter(|expr| is_column(expr))
+                .collect();
+            if !columns.is_empty() {
+                let mut binder = self.child_binder();
+                binder.ctes = self.ctes.clone();
+                let bound = binder.bind_query_node(&inner)?;
+                for expr in &mut columns {
+                    let index = set_operation_column(expr, node, &binder.entry_columns, &bound.column_aliases)?;
+                    **expr = Expr::from(ExprKind::Positional(index as u64 + 1));
+                }
+            }
             let select = SelectNode {
                 select_list: vec![Expr::star()],
                 from_table: TableRef::subquery(SelectStatement { node: inner }),
@@ -989,12 +1128,14 @@ impl Binder<'_> {
             return self.bind_select_node(&select, &outer);
         }
         let mut children = Vec::with_capacity(node.children.len());
+        let mut entry_columns = Vec::with_capacity(node.children.len());
         for child in &node.children {
             let mut binder = self.child_binder();
             binder.ctes = self.ctes.clone();
             let bound = binder.bind_query_node(child)?;
             self.next_table_index = binder.next_table_index;
             children.push(bound);
+            entry_columns.push(binder.entry_columns);
         }
         let by_name = node.setop_type == SetOpType::UnionByName;
         let (names, types, sources) = if by_name {
@@ -1016,6 +1157,15 @@ impl Binder<'_> {
             let sources = children.iter().map(|_| (0..columns).map(Some).collect()).collect();
             (children[0].names.clone(), types, sources)
         };
+        if by_name {
+            for (columns, child) in entry_columns.iter_mut().zip(&children) {
+                columns.renumber(&|column| {
+                    let name = child.names.get(column)?;
+                    names.iter().position(|n| n.eq_ignore_ascii_case(name))
+                });
+            }
+        }
+        self.entry_columns = EntryColumns::SetOperation(entry_columns);
         // an alias of any of the children can name a column in ORDER BY
         let mut aliases: Vec<(String, usize)> = Vec::new();
         for child in &children {
@@ -1239,26 +1389,6 @@ impl Binder<'_> {
         types: &[LogicalType],
         node: &SetOperationNode,
     ) -> Result<PreparedModifier> {
-        // `OrderBinder` over the binders of the leaves: an expression one of them selects
-        fn selected_by(expr: &Expr, node: &QueryNode, found: &mut Vec<usize>) {
-            match &node.kind {
-                QueryNodeKind::SetOperation(operation) => {
-                    operation
-                        .children
-                        .iter()
-                        .for_each(|child| selected_by(expr, child, found));
-                }
-                QueryNodeKind::Select(select) => {
-                    let wanted = without_aliases(expr);
-                    for (at, e) in select.select_list.iter().enumerate() {
-                        if without_aliases(e) == wanted && !found.contains(&at) {
-                            found.push(at);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
         let operation = node;
         let ResultModifier::Order(nodes) = modifier else {
             let mut unused = Vec::new();
@@ -1314,11 +1444,13 @@ impl Binder<'_> {
                      this behavior.",
                 ));
             }
-            // `BindSelectNode`: a position with a collation
+            // `BindSelectNode`: a position or the name of a column with a collation
             let (order_expr, collation) = match &node.expr.kind {
                 ExprKind::Collate { child, collation }
                     if matches!(&child.kind, ExprKind::Constant(l) if l.kind == LiteralKind::Integer)
-                        || matches!(&child.kind, ExprKind::Positional(_)) =>
+                        || matches!(&child.kind, ExprKind::Positional(_))
+                        || matches!(&child.kind, ExprKind::ColumnRef(names)
+                            if matches!(names.as_slice(), [name] if aliases.iter().any(|(a, _)| a.eq_ignore_ascii_case(name)))) =>
                 {
                     (&**child, Some(collation.clone()))
                 }
@@ -1336,46 +1468,7 @@ impl Binder<'_> {
                     value as usize - 1
                 }
                 ExprKind::Positional(index) => *index as usize - 1,
-                _ => {
-                    let name = match &node.expr.kind {
-                        ExprKind::ColumnRef(names) => names.last().expect("a name").clone(),
-                        _ => expression_name(&node.expr),
-                    };
-                    let by_alias = || {
-                        aliases
-                            .iter()
-                            .find(|(a, _)| a.eq_ignore_ascii_case(&name))
-                            .map(|(_, i)| *i)
-                    };
-                    // `projection_map`: an expression at different positions is ambiguous
-                    let mut selected = Vec::new();
-                    operation
-                        .children
-                        .iter()
-                        .for_each(|child| selected_by(&node.expr, child, &mut selected));
-                    let by_expression = match selected.as_slice() {
-                        [index] if *index < types.len() => Some(*index),
-                        [] | [_] => None,
-                        _ if !matches!(node.expr.kind, ExprKind::ColumnRef(_)) => {
-                            return Err(binder_error("Ambiguous reference to column"));
-                        }
-                        _ => None,
-                    };
-                    // `IsPotentialAlias`: only a plain name may name an alias first
-                    let found = if matches!(&node.expr.kind, ExprKind::ColumnRef(names) if names.len() == 1) {
-                        by_alias().or(by_expression)
-                    } else {
-                        by_expression.or_else(by_alias)
-                    };
-                    let Some(index) = found else {
-                        return Err(binder_error(format!(
-                            "Could not ORDER BY column \"{}\": add the expression/function to every SELECT, or move \
-                             the UNION into a FROM clause.",
-                            node.expr
-                        )));
-                    };
-                    index
-                }
+                _ => set_operation_column(order_expr, operation, &self.entry_columns, aliases)?,
             };
             if collation.is_some() && types.get(index).is_some_and(|t| t.id() != LogicalTypeId::Varchar) {
                 return Err(binder_error("COLLATE can only be applied to varchar columns"));
@@ -1582,16 +1675,24 @@ impl Binder<'_> {
         for expr in &mut normalized {
             self.normalize_filter_stars(expr)?;
         }
-        for expr in self.expand_star_expressions(&normalized)? {
-            match self.struct_unnest_fields(&expr) {
-                Some(fields) if fields.is_empty() => {
-                    return Err(binder_error("UNNEST of an empty struct is not supported"));
+        let mut state = SelectBindState::default();
+        let mut entry_columns = Vec::with_capacity(normalized.len());
+        for entry in &normalized {
+            entry_columns.push(select_list.len());
+            for expr in self.expand_star_expressions(std::slice::from_ref(entry))? {
+                match self.struct_unnest_fields(&expr) {
+                    Some(fields) if fields.is_empty() => {
+                        return Err(binder_error("UNNEST of an empty struct is not supported"));
+                    }
+                    Some(fields) => {
+                        if !expr.alias.is_empty() {
+                            state.unnest_aliases.push((expr.alias.clone(), select_list.len()));
+                        }
+                        unnested_fields.extend(select_list.len()..select_list.len() + fields.len());
+                        select_list.extend(fields);
+                    }
+                    None => select_list.push(expr),
                 }
-                Some(fields) => {
-                    unnested_fields.extend(select_list.len()..select_list.len() + fields.len());
-                    select_list.extend(fields);
-                }
-                None => select_list.push(expr),
             }
         }
         if select_list.is_empty() {
@@ -1599,7 +1700,6 @@ impl Binder<'_> {
         }
         // SelectBindState: names, aliases and the (qualified) select list entries
         let mut names = Vec::with_capacity(select_list.len());
-        let mut state = SelectBindState::default();
         for (i, expr) in select_list.iter_mut().enumerate() {
             // `BindPositionalReference`: the reference binds as the column, and is named after it
             if let ExprKind::Positional(position) = expr.kind
@@ -1793,6 +1893,7 @@ impl Binder<'_> {
                     .push((alias.clone(), state.original_expressions[*j].clone()));
             }
             self.later_select_aliases = Some((all_aliases.clone(), before));
+            let windows_before = self.windows.as_ref().map_or(0, |state| state.windows.len());
             let bound = match used_select_entries.iter().find(|(entry, _)| *entry == i) {
                 Some((_, group)) => Ok(self.bind_group(*group, expression_name(expr))),
                 None => self.bind_expression(expr),
@@ -1815,8 +1916,8 @@ impl Binder<'_> {
                         self.alias_fallback.clear();
                         return Err(binder_error("Cannot mix aggregates with non-aggregated columns!"));
                     }
-                    // a window over aggregates is fine, a window over a group is not
-                    if matches!(expr.kind, ExprKind::Window(_)) {
+                    // a window over aggregates is fine, a window over a group is not, also inside another expression
+                    if self.windows.as_ref().map_or(0, |state| state.windows.len()) > windows_before {
                         self.alias_fallback.clear();
                         return Err(binder_error("Cannot group on a window clause"));
                     }
@@ -2032,6 +2133,7 @@ impl Binder<'_> {
         let plan = self.apply_modifiers(plan, prepared, projection_index, &modifier_names, &types, column_count)?;
         let mut column_aliases: Vec<(String, usize)> = names.iter().cloned().zip(0..).collect();
         column_aliases.truncate(column_count);
+        self.entry_columns = EntryColumns::Select(entry_columns);
         Ok(BoundStatement {
             plan,
             types: types[..column_count].to_vec(),
@@ -2456,18 +2558,18 @@ impl Binder<'_> {
                     )));
                 }
                 let value: i64 = literal.text.replace('_', "").parse().unwrap_or(i64::MAX);
-                return Ok(if value <= 0 {
-                    i64::MAX as usize
-                } else {
-                    value as usize - 1
-                });
+                return state.select_position(usize::try_from(value).unwrap_or(0));
             }
-            ExprKind::Positional(index) => return Ok(*index as usize - 1),
+            ExprKind::Positional(index) => return state.select_position(*index as usize),
             // `IsPotentialAlias`: a plain name, or one qualified with the word "alias"
             ExprKind::ColumnRef(names) if names.len() == 1 || (names.len() == 2 && names[0] == "alias") => {
                 let name = names.last().expect("checked above");
                 // an alias of the select list
                 if let Some((_, i)) = state.alias_map.iter().find(|(a, _)| a.eq_ignore_ascii_case(name)) {
+                    return Ok(*i);
+                }
+                // the alias of a struct UNNEST is its first field
+                if let Some((_, i)) = state.unnest_aliases.iter().find(|(a, _)| a.eq_ignore_ascii_case(name)) {
                     return Ok(*i);
                 }
                 // a column the select list names without an alias
@@ -2512,6 +2614,16 @@ impl Binder<'_> {
         Ok(index)
     }
 
+    /// Binds a select list entry only for its type, before the groups are bound: aggregates and windows may be in it.
+    fn bind_for_type(&mut self, expr: &Expr) -> Result<BoundExpr> {
+        let aggregates = self.aggregates.replace(AggregateBindState::default());
+        let windows = self.windows.replace(WindowBindState::default());
+        let bound = self.bind_expression(expr);
+        self.aggregates = aggregates;
+        self.windows = windows;
+        bound
+    }
+
     /// The `BoundExpandedExpression` of `BindSelectNode`: an UNNEST of a STRUCT in the select list
     /// stands for a column per field of the struct.
     fn struct_unnest_fields(&mut self, expr: &Expr) -> Option<Vec<Expr>> {
@@ -2529,7 +2641,7 @@ impl Binder<'_> {
         let argument = &call.args[0].expr;
         // inside the UNNEST, where another is refused
         self.unnest_level += 1;
-        let bound = self.bind_expression(argument);
+        let bound = self.bind_for_type(argument);
         self.unnest_level -= 1;
         let bound = bound.ok()?;
         let (list_unnests, struct_unnests) = unnest_depths(&bound.return_type, max_depth);
@@ -2545,7 +2657,7 @@ impl Binder<'_> {
             base = Expr::from(ExprKind::Function(unnest));
         }
         let mut expressions: Vec<(Expr, LogicalType, bool)> = {
-            let ty = self.bind_expression(&base).ok()?.return_type;
+            let ty = self.bind_for_type(&base).ok()?.return_type;
             vec![(base, ty, false)]
         };
         for _ in 0..struct_unnests {
@@ -2850,7 +2962,7 @@ impl Binder<'_> {
                     continue;
                 }
                 let set = if star.relation_name.is_empty() {
-                    self.bind_context.using_binding_of(name, &binding.alias)
+                    self.bind_context.using_binding_of(name, binding.table_index)
                 } else {
                     None
                 };
@@ -2858,7 +2970,8 @@ impl Binder<'_> {
                     Some(set) if handled_using_columns.contains(&set) => continue,
                     Some(set) => {
                         handled_using_columns.push(set);
-                        self.bind_context.using_columns[set].expression(name)
+                        self.bind_context
+                            .using_set_expression(&self.bind_context.using_columns[set], name)
                     }
                     None => ExprKind::ColumnRef(self.bind_context.qualified_names(binding, name)).into(),
                 };
@@ -3277,7 +3390,11 @@ impl Binder<'_> {
                     } else {
                         table_ref.alias.clone()
                     };
-                    let names = Self::alias_columns(table_ref, &alias, working.names)?;
+                    let names = if table_ref.column_name_alias.is_empty() {
+                        working.names
+                    } else {
+                        alias_column_names(&alias, &working.names, &table_ref.column_name_alias)?
+                    };
                     let table_index = self.generate_table_index();
                     self.bind_context.add_binding(Binding {
                         name_index: Default::default(),
@@ -3536,8 +3653,11 @@ impl Binder<'_> {
                 } else {
                     table_ref.alias.clone()
                 };
-                let names = table.logical_columns().iter().map(|c| c.name.to_string()).collect();
-                let names = Self::alias_columns(table_ref, &alias, names)?;
+                let mut names: Vec<String> = table.logical_columns().iter().map(|c| c.name.to_string()).collect();
+                // a column whose name an alias takes gets another: `t(j)` of the columns i and j is j and j_1
+                if !table_ref.column_name_alias.is_empty() {
+                    names = alias_column_names(&alias, &names, &table_ref.column_name_alias)?;
+                }
                 let table_index = self.generate_table_index();
                 let mut binding = table_binding(&table, alias, table_index, names);
                 match &found_in {
@@ -5034,6 +5154,9 @@ impl Binder<'_> {
                 });
                 if named {
                     return Err(binder_error("DEFAULT values cannot contain parameters"));
+                }
+                if !self.loading {
+                    super::generated::no_positions(default, "DEFAULT value cannot contain positional references")?;
                 }
                 let mut binder = Binder::new(self.catalog);
                 binder.aggregate_error = "DEFAULT value cannot contain aggregates!";

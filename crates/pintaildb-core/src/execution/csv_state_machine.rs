@@ -444,6 +444,8 @@ pub struct Machine {
     pub used_unstrictness: bool,
     /// the end of the data was handled
     pub finished: bool,
+    /// the last line ended with a carriage return that is an end of its own
+    returned: bool,
     /// the lines that ended in the bytes the machine went over, as `count_lines` counts them: every `\r`, and every
     /// `\n` that doesn't follow one (no run it skips holds either, so each comes to it a byte at a time)
     pub lines: usize,
@@ -456,6 +458,8 @@ pub trait Sink {
     fn add_row(&mut self, machine: &Machine, data: &[u8], position: usize) -> bool;
     fn empty_line(&mut self, machine: &Machine, position: usize) -> bool;
     fn invalid_state(&mut self);
+    /// The line feed after a carriage return that ended the row, where any of the two ends one.
+    fn end_of_pair(&mut self, _position: usize) {}
     fn is_comment_set(&self) -> bool;
     fn set_comment(&mut self, machine: &Machine, position: usize);
     fn unset_comment(&mut self, machine: &Machine, data: &[u8], position: usize) -> bool;
@@ -480,6 +484,7 @@ impl Machine {
             ever_escaped: false,
             used_unstrictness: false,
             finished: false,
+            returned: false,
             lines: 0,
         }
     }
@@ -538,7 +543,9 @@ impl Machine {
                 }
                 State::RecordSeparator => {
                     let mut done = false;
-                    if matches!(self.states[0], State::RecordSeparator | State::NotSet) {
+                    if byte == b'\n' && self.returned && self.states[0] == State::RecordSeparator {
+                        sink.end_of_pair(position);
+                    } else if matches!(self.states[0], State::RecordSeparator | State::NotSet) {
                         done = sink.empty_line(self, position);
                     } else if self.states[0] != State::CarriageReturn {
                         done = if sink.is_comment_set() {
@@ -547,6 +554,7 @@ impl Machine {
                             sink.add_row(self, data, position)
                         };
                     }
+                    self.returned = byte == b'\r';
                     self.position += 1;
                     if done {
                         return;
@@ -699,9 +707,14 @@ impl Sink for CountSink {
         self.rows.len() >= self.limit
     }
 
-    fn empty_line(&mut self, _machine: &Machine, _position: usize) -> bool {
+    fn empty_line(&mut self, _machine: &Machine, position: usize) -> bool {
         self.empty_lines += 1;
+        self.line_start = position + 1;
         false
+    }
+
+    fn end_of_pair(&mut self, position: usize) {
+        self.line_start = position + 1;
     }
 
     fn invalid_state(&mut self) {
@@ -889,7 +902,7 @@ impl Sink for SkipSink {
     }
 
     fn set_comment(&mut self, machine: &Machine, _position: usize) {
-        if machine.states[0] != State::Standard {
+        if machine.states[0] != State::Standard && machine.states[0] != State::Delimiter {
             self.starts_as_comment = true;
         }
         self.comment = true;
@@ -915,10 +928,12 @@ pub fn skip_rows(data: &[u8], dialect: &Dialect, transitions: &Arc<Transitions>,
     };
     machine.process(data, &mut sink);
     // the line ended on its \r: what comes next is the \n of the same end
-    if dialect.new_line == NewLine::CarryOn
-        && machine.states[1] == State::CarriageReturn
-        && data.get(machine.position) == Some(&b'\n')
-    {
+    let returned = match dialect.new_line {
+        NewLine::CarryOn => machine.states[1] == State::CarriageReturn,
+        NewLine::NotSet => machine.returned && machine.states[1] == State::RecordSeparator,
+        _ => false,
+    };
+    if returned && data.get(machine.position) == Some(&b'\n') {
         machine.position += 1;
     }
     machine.position
@@ -965,6 +980,9 @@ pub enum ScannedInto {
         end: usize,
     },
     EmptyLine,
+    /// A line that is only a comment. The next row may be many of them further on, so a file read a buffer at a time can go
+    /// on with its next buffer between them.
+    Comment,
     Unterminated,
     Invalid,
 }
@@ -991,6 +1009,7 @@ struct ValueSink {
     spans: Vec<Span>,
     row_ready: bool,
     empty_line: bool,
+    comment_line: bool,
     invalid: bool,
     row_start: usize,
     row_end: usize,
@@ -1078,6 +1097,11 @@ impl Sink for ValueSink {
         true
     }
 
+    fn end_of_pair(&mut self, position: usize) {
+        self.last = position + 1;
+        self.row_start = self.last;
+    }
+
     fn invalid_state(&mut self) {
         self.invalid = true;
     }
@@ -1104,15 +1128,17 @@ impl Sink for ValueSink {
             done = self.finish(machine, data, before);
         }
         self.comment = false;
-        self.last = if machine.dialect.new_line == NewLine::CarryOn {
+        // (a comment can end with a line feed alone where the lines end with two bytes)
+        self.last = if machine.dialect.new_line == NewLine::CarryOn && machine.states[1] != State::RecordSeparator {
             position + 2
         } else {
             position + 1
         };
         if !done {
             self.row_start = self.last;
+            self.comment_line = true;
         }
-        done
+        true
     }
 
     fn set_quoted(&mut self, position: usize) {
@@ -1201,7 +1227,14 @@ impl ValueScanner {
     /// The next row, or `None` at the end of the data.
     pub fn next<'a>(&mut self, data: &'a [u8]) -> Option<Scanned<'a>> {
         let mut fields = Vec::new();
-        Some(match self.next_into(data, &mut fields)? {
+        let scanned = loop {
+            match self.next_into(data, &mut fields)? {
+                ScannedInto::Comment => {}
+                scanned => break scanned,
+            }
+        };
+        Some(match scanned {
+            ScannedInto::Comment => unreachable!("passed over"),
             ScannedInto::Row { start, end } => Scanned::Row(Row { fields, start, end }),
             ScannedInto::EmptyLine => Scanned::EmptyLine,
             ScannedInto::Unterminated => Scanned::Unterminated,
@@ -1216,11 +1249,16 @@ impl ValueScanner {
         sink.spans.clear();
         sink.row_ready = false;
         sink.empty_line = false;
+        sink.comment_line = false;
         sink.invalid = false;
         sink.row_start = sink.last;
         self.machine.process(data, sink);
-        if !sink.row_ready && !sink.empty_line && !sink.invalid {
+        if !sink.row_ready && !sink.empty_line && !sink.comment_line && !sink.invalid {
             if self.machine.finished {
+                return None;
+            }
+            // (the data may go on, and the comment with it)
+            if sink.comment && sink.spans.is_empty() && sink.last >= sink.position_before_comment {
                 return None;
             }
             self.machine.finished = true;
@@ -1268,6 +1306,9 @@ impl ValueScanner {
         }
         if sink.empty_line {
             return Some(ScannedInto::EmptyLine);
+        }
+        if sink.comment_line {
+            return Some(ScannedInto::Comment);
         }
         let dialect = &self.machine.dialect;
         let escape = dialect.escape.unwrap_or(0);

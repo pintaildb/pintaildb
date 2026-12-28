@@ -47,6 +47,8 @@ fn fixed<const N: usize>(data: &[u8], at: usize) -> Result<[u8; N]> {
 /// `VariantMetadata`: the keys of a row.
 pub struct Metadata {
     keys: Vec<String>,
+    /// the row has none (NULL), which only a value without keys can do without
+    missing: bool,
     /// the header byte, the offsets and the keys
     total_size: usize,
 }
@@ -93,6 +95,7 @@ impl Metadata {
         }
         Ok(Self {
             keys,
+            missing: false,
             total_size: at + last,
         })
     }
@@ -194,6 +197,12 @@ impl Container {
     }
 
     fn key<'m>(&self, data: &[u8], metadata: &'m Metadata, i: usize) -> Result<&'m str> {
+        if metadata.missing {
+            return Err(Error::new(
+                pintaildb_common::ErrorKind::DataCorruption,
+                "VARIANT metadata cannot be NULL",
+            ));
+        }
         let id = read_le(data, self.ids + i * self.id_size, self.id_size)?;
         metadata
             .keys
@@ -485,10 +494,17 @@ pub fn read_row(group: &StructArray, row: usize) -> Result<Value> {
             "the Variant column must have 'metadata' and 'value' as the first two columns",
         ));
     }
-    let Some(metadata) = metadata.and_then(|m| bytes_at(m, row)) else {
+    if group.is_null(row) {
         return Ok(Value::null(ty));
+    }
+    let metadata = match metadata.and_then(|m| bytes_at(m, row)) {
+        Some(metadata) => Metadata::parse(metadata)?,
+        None => Metadata {
+            keys: Vec::new(),
+            missing: true,
+            total_size: 0,
+        },
     };
-    let metadata = Metadata::parse(metadata)?;
     Ok(match resolve_group(&metadata, group, row, 0)? {
         None | Some(VariantNode::Null) => Value::null(ty),
         Some(node) => Value::new(ty, ValueData::Bytes(node.encode()))?,

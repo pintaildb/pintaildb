@@ -180,6 +180,31 @@ pub(super) fn is_qualified_count_star(expr: &Expr) -> bool {
             && star.rename_list.is_empty())
 }
 
+/// The table that a `COLUMNS` selects from: its own (`t.COLUMNS(...)`), or that of the stars in its argument, which are
+/// all of one. Empty is a star over all tables, `None` an argument without stars.
+fn columns_relation(own: &str, argument: &mut Expr) -> Result<Option<String>> {
+    let mut relation = (!own.is_empty()).then(|| own.to_lowercase());
+    let mut error = None;
+    visit_expr_mut(argument, &mut |e| {
+        let ExprKind::Star(star) = &e.kind else {
+            return;
+        };
+        let name = star.relation_name.to_lowercase();
+        match &relation {
+            Some(first) if *first == name => {}
+            Some(first) => {
+                error = Some(binder_error(if first.is_empty() || name.is_empty() {
+                    "COLUMNS cannot mix qualified and unqualified stars"
+                } else {
+                    "COLUMNS cannot combine stars from different relations"
+                }));
+            }
+            None => relation = Some(name),
+        }
+    });
+    error.map_or(Ok(relation), Err)
+}
+
 impl Binder<'_> {
     /// `Binder::TryRewriteQualifiedCountStar`: `count(t.*)` skips the rows an outer join made up.
     pub(super) fn rewrite_qualified_count_star(&self, expr: &mut Expr) {
@@ -370,11 +395,20 @@ impl Binder<'_> {
                 ));
                 return;
             }
-            if let Some(argument) = &mut star.expr
-                && let Err(e) = self.columns_argument(argument)
-            {
-                error = Some(e);
-                return;
+            if let Some(argument) = &mut star.expr {
+                // before the stars in it become lists of names
+                match columns_relation(&star.relation_name, argument) {
+                    Ok(Some(relation)) => star.relation_name = relation,
+                    Ok(None) => {}
+                    Err(e) => {
+                        error = Some(e);
+                        return;
+                    }
+                }
+                if let Err(e) = self.columns_argument(argument) {
+                    error = Some(e);
+                    return;
+                }
             }
             match &found {
                 Some(existing) if existing != star => {

@@ -101,7 +101,8 @@ macro_rules! float_item {
             }
             #[inline]
             fn same(self, other: Self) -> bool {
-                self.to_bits() == other.to_bits() || (self.is_nan() && other.is_nan())
+                // (as a NaN has a sign, two of them can differ)
+                self.to_bits() == other.to_bits()
             }
             #[inline]
             fn less(self, other: Self) -> bool {
