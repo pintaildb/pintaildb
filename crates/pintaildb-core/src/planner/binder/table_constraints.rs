@@ -412,7 +412,13 @@ impl Binder<'_> {
             path => path,
         };
         let referenced_schema = path.join(&SCHEMA_PATH_SEPARATOR.to_string());
-        let same_schema = path.is_empty() || schema_key(path) == schema.key();
+        let key = schema_key(path);
+        // (versions up to v0.3.0 showed only the last schema of the path of a nested one) a path that no schema has is
+        // tried from the schemas around the table; another schema than its own could not be referenced anyway
+        let around = || {
+            self.catalog.get_schema(&key).is_none() && schema.key().ends_with(&format!("{SCHEMA_PATH_SEPARATOR}{key}"))
+        };
+        let same_schema = path.is_empty() || key == schema.key() || around();
         let parent = if same_schema && referenced_table.eq_ignore_ascii_case(&info.name.name) {
             None
         } else {
