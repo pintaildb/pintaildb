@@ -1,12 +1,12 @@
 # pintaildb-gpu
 
 Runs parts of PintailDB's queries on a GPU that shares its memory with the processor: Metal on Apple silicon, Vulkan on
-Linux and Windows. It is experimental, and off by default.
+Linux and Windows. It is experimental. On Apple silicon it is on by default, elsewhere off.
 
 ## Do you need this crate?
 
 Usually not: it is built into [`pintaildb`](../pintaildb/), the shell and the Python package, where a setting turns it
-on. Its Rust interface is for PintailDB's engine and may change with every version.
+on and off. Its Rust interface is for PintailDB's engine and may change with every version.
 
 ## Examples
 
@@ -19,8 +19,8 @@ SELECT city, sum(amount) FROM sales GROUP BY city;
 
 | `gpu` | What it does |
 |---|---|
-| `'off'` | never uses the GPU; the default |
-| `'auto'` | on Apple silicon, runs large aggregates over a table in a database file on the GPU where that should be faster |
+| `'off'` | never uses the GPU; the default on Linux, Windows and Intel Macs |
+| `'auto'` | on Apple silicon, runs large aggregates over a table in a database file on the GPU where that should be faster; the default there |
 | `'force'` | uses the GPU wherever it can, to try it out; the only way to use it on Linux and Windows |
 
 ### In Rust

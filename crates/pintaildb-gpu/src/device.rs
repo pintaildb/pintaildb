@@ -24,6 +24,8 @@ pub type Result<T> = std::result::Result<T, String>;
 pub struct Gpu {
     device: Mutex<backend::Device>,
     name: String,
+    /// see [`Gpu::is_apple_silicon`]
+    apple_silicon: bool,
     /// what runs generated kernels over storage blocks
     scanner: crate::scanner::Scanner,
 }
@@ -76,6 +78,11 @@ impl Gpu {
         &self.name
     }
 
+    /// Whether it is the GPU of an Apple chip, M1 or later, as Metal tells it: not that of an Intel Mac or a virtual one.
+    pub fn is_apple_silicon(&self) -> bool {
+        self.apple_silicon
+    }
+
     /// What runs generated kernels over storage blocks ([`crate::scan`]).
     pub fn scanner(&self) -> &crate::scanner::Scanner {
         &self.scanner
@@ -121,6 +128,7 @@ fn open() -> Result<Gpu> {
     }
     Ok(Gpu {
         name: info.name,
+        apple_silicon: info.apple_family > 0,
         scanner: device.scanner(),
         device: Mutex::new(device),
     })
@@ -144,6 +152,7 @@ fn open() -> Result<Gpu> {
     let device = backend::Device::open(info.index)?;
     Ok(Gpu {
         name: info.name.clone(),
+        apple_silicon: false,
         scanner: device.scanner()?,
         device: Mutex::new(device),
     })
