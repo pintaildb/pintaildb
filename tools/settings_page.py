@@ -25,6 +25,7 @@ EXCLUDED = {'debug_checkpoint_scan_sleep_ms'}
 # defaults that depend on the machine or the database, as the page states them
 MACHINE_DEFAULTS = {
     'threads': 'the number of CPU cores',
+    'gpu': '`auto` on Macs with Apple silicon, `off` elsewhere',
     'max_memory': '80% of the machine\'s memory',
     'http_client_pool_capacity': 'the number of CPU cores',
     'temp_directory': 'the database file\'s path with `.tmp` added; `.tmp` for a database in memory',

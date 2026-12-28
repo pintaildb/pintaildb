@@ -12,6 +12,7 @@ use super::block_manager::{DB_IDENTIFIER_LEN, corrupt};
 use super::buffer_manager::BufferManager;
 use super::checkpoint::{self, Converted, StoredEntry, StoredSequence, StoredTable};
 use super::checksum::checksum;
+use super::index_data::SavedTree;
 use super::metadata::MetaBlockPointer;
 use super::serialization::custom::QualifiedName;
 use super::serialization::generated::enums::{vector_type, wal_type};
@@ -24,10 +25,12 @@ use crate::planner::binder::Binder;
 use crate::planner::logical::LogicalOperatorKind;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::serializer::{BinaryDeserializer, Deserialize};
+use pintaildb_common::storage_version::StorageVersion;
 use pintaildb_common::types::{ListEntry, LogicalType, PhysicalType};
 use pintaildb_common::value::Value;
 use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -103,6 +106,7 @@ struct FileState {
     before_v2: bool,
     /// of an encrypted file, whose log is encrypted as well
     encryption: Option<super::encryption::FileEncryption>,
+    storage_version: Option<StorageVersion>,
 }
 
 impl FileState {
@@ -114,6 +118,7 @@ impl FileState {
             iteration: header.iteration,
             before_v2: checkpoint::is_before_v2(&header),
             encryption: blocks.encryption().cloned(),
+            storage_version: blocks.storage_version().ok(),
         }
     }
 }
@@ -144,6 +149,24 @@ fn entry_name(schema: String, name: String, path: Option<QualifiedName>) -> Resu
         [schemas @ .., name] if !schemas.is_empty() => Ok((crate::catalog::schema_key(schemas), name.clone())),
         _ => Err(corrupt("a log entry names no schema")),
     }
+}
+
+/// `ReplayAlter`: the type a column or field gets must be one that a column can have (`HasPhysicalType`), as altering
+/// the table takes it for that.
+fn check_altered_type(kind: &g::AlterTableInfoKind) -> Result<()> {
+    let (what, ty) = match kind {
+        g::AlterTableInfoKind::AddColumnInfo(info) => ("add column", &info.new_column.type_),
+        g::AlterTableInfoKind::AddFieldInfo(info) => ("add field", &info.new_field.type_),
+        g::AlterTableInfoKind::ChangeColumnTypeInfo(info) => ("alter type", &info.target_type),
+        _ => return Ok(()),
+    };
+    if matches!(ty.physical_type(), PhysicalType::Invalid | PhysicalType::Unknown) {
+        return Err(Error::new(
+            ErrorKind::DataCorruption,
+            format!("Corrupt WAL file: {what} entry with a type that no column can have"),
+        ));
+    }
+    Ok(())
 }
 
 fn create(info: Option<Box<g::CreateInfo>>) -> Result<Record> {
@@ -416,17 +439,25 @@ fn read_chunk(d: &mut BinaryDeserializer<'_>, field_id: u16) -> Result<DataChunk
     })
 }
 
-/// `ReplayIndexData`: the ART, which isn't needed here (see "Indexes" in `docs/ARCHITECTURE.md`).
-fn skip_index_data(d: &mut BinaryDeserializer<'_>, info: &g::IndexStorageInfo) -> Result<()> {
+/// `ReplayIndexData`: the ART, which is only needed of an index whose key can't be evaluated (see "Indexes" in
+/// `docs/ARCHITECTURE.md`): nothing of it is kept unless `keep`.
+fn read_index_data(
+    d: &mut BinaryDeserializer<'_>,
+    info: &g::IndexStorageInfo,
+    keep: bool,
+) -> Result<Vec<Vec<Vec<u8>>>> {
     let mut allocators = info.allocator_infos.iter();
     d.read_list(103, "index_storage", |d| {
         let allocator = allocators.next().ok_or_else(|| corrupt("too much index data"))?;
+        let mut buffers = Vec::new();
         for _ in &allocator.allocation_sizes {
-            d.read_blob()?;
+            let buffer = d.read_blob()?;
+            if keep {
+                buffers.push(buffer.to_vec());
+            }
         }
-        Ok(())
+        Ok(buffers)
     })
-    .map(drop)
 }
 
 struct Reader<'a> {
@@ -519,8 +550,26 @@ impl Reader<'_> {
             CREATE_INDEX => {
                 let info: Option<Box<g::CreateInfo>> = d.read_property(101, "index_catalog_entry")?;
                 let storage: g::IndexStorageInfo = d.read_property(102, "index_storage_info")?;
-                skip_index_data(d, &storage)?;
-                create(info)?
+                let mut record = create(info)?;
+                let index = match &mut record {
+                    Record::Create(entry) => match &mut **entry {
+                        StoredEntry::Index(info, _, tree) => Some((info, tree)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                // a key of columns alone can always be evaluated
+                let index = index.filter(|(info, _)| match &info.kind {
+                    pintaildb_parser::ast::CreateKind::Index { expressions, .. } => expressions
+                        .iter()
+                        .any(|e| !matches!(e.kind, pintaildb_parser::ast::ExprKind::ColumnRef(_))),
+                    _ => false,
+                });
+                let buffers = read_index_data(d, &storage, index.is_some())?;
+                if let (Some((_, tree)), Some(version)) = (index, self.file.storage_version) {
+                    *tree = Some(Box::new(SavedTree::new(storage, Some(buffers), version)));
+                }
+                record
             }
             DROP_TABLE => {
                 let e = g::WALDropTable::read_members(d)?;
@@ -597,6 +646,9 @@ impl Reader<'_> {
                 {
                     return Err(not_ported("ADD CONSTRAINT in a write-ahead log"));
                 }
+                if let g::AlterInfoKind::AlterTableInfo(g::AlterTableInfo { kind, .. }) = &alter.kind {
+                    check_altered_type(kind)?;
+                }
                 Record::Alter(super::serialization::convert::alter_info(alter)?)
             }
             other => return Err(corrupt(format!("unknown write-ahead log entry {other}"))),
@@ -615,6 +667,33 @@ impl Reader<'_> {
             let entry = self.read_entry(&mut d)?;
             return Ok((entry, position + d.position()));
         }
+        let (frame, end) = self.frame(data, position)?;
+        let entry = self.read_entry(&mut self.deserializer(&frame))?;
+        Ok((entry, end))
+    }
+
+    /// Whether a transaction was committed in what follows `position`, where an entry can't be read: a crash leaves
+    /// no such log.
+    fn commits_after(&self, data: &[u8], mut position: usize) -> bool {
+        if self.version < FRAMED_VERSION {
+            return false;
+        }
+        while let Ok((frame, end)) = self.frame(data, position) {
+            let mut ty = None;
+            let _ = self.deserializer(&frame).read_object_value(|d| {
+                ty = Some(d.read_property::<u64>(100, "wal_type")?);
+                Ok(())
+            });
+            if ty == Some(wal_type::WAL_FLUSH) {
+                return true;
+            }
+            position = end;
+        }
+        false
+    }
+
+    /// The bytes of the entry at `position`, whose checksum is right, and where the next one starts.
+    fn frame<'b>(&self, data: &'b [u8], position: usize) -> Result<(Cow<'b, [u8]>, usize)> {
         // the size of the entry stays plain, then come the nonce, the encrypted checksum and entry, and GCM's tag
         if self.version == ENCRYPTED_VERSION
             && let Some(encryption) = &self.file.encryption
@@ -647,9 +726,7 @@ impl Reader<'_> {
                     ),
                 ));
             }
-            let mut d = self.deserializer(&entry);
-            let entry = self.read_entry(&mut d)?;
-            return Ok((entry, end));
+            return Ok((Cow::Owned(entry), end));
         }
         let header = data
             .get(position..position + FRAME_HEADER_SIZE)
@@ -673,9 +750,7 @@ impl Reader<'_> {
                 ),
             ));
         }
-        let mut d = self.deserializer(frame);
-        let entry = self.read_entry(&mut d)?;
-        Ok((entry, end))
+        Ok((Cow::Borrowed(frame), end))
     }
 }
 
@@ -752,7 +827,7 @@ fn scan(data: &[u8], file: &FileState, kind: LogKind, abort: bool) -> Result<Sca
                 position = next;
             }
             // what a crash leaves at the end of a log
-            Err(error) if error.kind == ErrorKind::Serialization && !abort => {
+            Err(error) if error.kind == ErrorKind::Serialization && !abort && !reader.commits_after(data, position) => {
                 entries = None;
                 break;
             }
@@ -976,7 +1051,7 @@ pub(super) fn read_records(
         read.insert(LogRead::default()),
     )
     .map_err(|error| {
-        if abort && error.kind == ErrorKind::Serialization {
+        if error.kind == ErrorKind::Serialization {
             let message = format!(
                 "Failure while replaying WAL file \"{}\": {}",
                 wal.display(),
@@ -1125,6 +1200,8 @@ pub(super) struct Replay<'a> {
     current: Option<EntryName>,
     /// The `storage_version` of each index whose ART the file has, by schema and name.
     index_versions: HashMap<EntryName, Option<u64>>,
+    /// The ART of each, which only those need whose key can't be evaluated.
+    stored_trees: HashMap<EntryName, g::IndexStorageInfo>,
 }
 
 impl<'a> Replay<'a> {
@@ -1139,6 +1216,7 @@ impl<'a> Replay<'a> {
             sequence_usage: HashMap::new(),
             current: None,
             index_versions: HashMap::new(),
+            stored_trees: HashMap::new(),
         }
     }
 
@@ -1146,15 +1224,17 @@ impl<'a> Replay<'a> {
     /// and constraints. Its rows stay in the file.
     fn load_table(&mut self, table: StoredTable) -> Result<()> {
         // `ART::ART` of an index with storage: the version it has, if it says
-        for index in &table.indexes {
+        let mut table = table;
+        for index in std::mem::take(&mut table.indexes) {
             let version = index
                 .options
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("storage_version"))
                 .and_then(|(_, value)| value.as_i128())
                 .map(|version| version as u64);
-            self.index_versions
-                .insert(key(&(table.schema.clone(), index.name.clone())), version);
+            let name = key(&(table.schema.clone(), index.name.clone()));
+            self.index_versions.insert(name.clone(), version);
+            self.stored_trees.insert(name, index);
         }
         let plan = Binder::new(self.catalog).bind_stored_table(&table.definition, &table.schema)?;
         let LogicalOperatorKind::CreateTable {
@@ -1311,7 +1391,7 @@ impl<'a> Replay<'a> {
                 let schema = self.catalog.schema_for(Some(&schema))?;
                 schema.create_trigger(*trigger, OnCreateConflict::Error)?;
             }
-            StoredEntry::Index(mut info, comment) => {
+            StoredEntry::Index(mut info, comment, tree) => {
                 let index_type = match &mut info.kind {
                     pintaildb_parser::ast::CreateKind::Index { index_type, .. } => {
                         std::mem::replace(index_type, "ART".to_string())
@@ -1324,6 +1404,13 @@ impl<'a> Replay<'a> {
                     index.storage_version = self.index_versions.get(&name).copied();
                     index.index_type = index_type;
                     index.comment = comment;
+                    if let Some(unbound) = &index.unbound {
+                        let version = self.buffer.block_manager().storage_version()?;
+                        let stored = self.stored_trees.get(&name).cloned();
+                        *unbound.tree.lock() = tree
+                            .map(|tree| Arc::new(*tree))
+                            .or_else(|| stored.map(|info| Arc::new(SavedTree::new(info, None, version))));
+                    }
                     table.indexes.write().push(Arc::new(index));
                 }
             }
@@ -1385,7 +1472,17 @@ impl<'a> Replay<'a> {
             .current
             .clone()
             .ok_or_else(|| corrupt("a log changes rows without a table"))?;
+        self.forget_trees(&name)?;
         self.live_table(&name)
+    }
+
+    /// The rows of the table change, so that the tree of an index whose key can't be evaluated is out of date.
+    fn forget_trees(&self, (schema, name): &EntryName) -> Result<()> {
+        let table = self.catalog.get_table(Some(schema), name)?;
+        for unbound in table.indexes.read().iter().filter_map(|index| index.unbound.as_ref()) {
+            *unbound.tree.lock() = None;
+        }
+        Ok(())
     }
 
     fn append(&mut self, chunk: &DataChunk) -> Result<()> {
@@ -1416,12 +1513,9 @@ impl<'a> Replay<'a> {
             let rows = row_group.count as usize;
             // also where the rows are read into memory: a checkpoint of them must not write over these blocks, as the log
             // is replayed again if it stops
-            let mut blocks = Vec::new();
+            let blocks = self.buffer.block_manager();
             for column in &row_group.columns {
-                table_data::column_blocks(column, &mut blocks);
-            }
-            for block in blocks {
-                self.buffer.block_manager().mark_used(block);
+                table_data::named_blocks(column, &mut |block| blocks.mark_used(block))?;
             }
             let group = if keep && rest.is_empty() && row_group.types == table.types() {
                 let row_start = self.current_table()?.next_row_id;
@@ -1553,6 +1647,9 @@ impl<'a> Replay<'a> {
         };
         let entry_name = (schema.clone(), name.name.clone());
         let table_key = key(&entry_name);
+        if self.disk.contains_key(&table_key) {
+            self.forget_trees(&entry_name)?;
+        }
         if self.disk.contains_key(&table_key) || self.tables.contains_key(&table_key) {
             self.live_table(&entry_name)?;
             let table = self.catalog.get_table(Some(&schema), &name.name)?;

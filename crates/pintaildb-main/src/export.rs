@@ -20,6 +20,27 @@ fn binder_error(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Binder, message)
 }
 
+/// The error of a statement of a copied or imported database. Files of older versions can have an index whose key a new
+/// one is refused, and it says which of them has to go.
+fn of_copied_index(statement: &Statement, error: Error) -> Error {
+    match statement {
+        Statement::Create(info)
+            if matches!(info.kind, CreateKind::Index { .. }) && error.message.starts_with("Index keys cannot") =>
+        {
+            let name = &info.name.name;
+            Error::new(
+                error.kind,
+                format!(
+                    "Index {} can't be copied. Drop it in the old database first. {}",
+                    pintaildb_parser::ast::sql_quoted_identifier(name),
+                    error.message
+                ),
+            )
+        }
+        _ => error,
+    }
+}
+
 /// `SanitizeExportIdentifier`: lower case letters, the rest underscores.
 fn sanitize(name: &str) -> String {
     name.chars()
@@ -496,6 +517,7 @@ impl ClientContext {
             schema_only,
         })?;
         let previous = std::mem::replace(&mut self.db, source.clone());
+        self.start_on_database();
         let result = self.copy_database_from(&target, schema_only);
         self.db = previous;
         result
@@ -537,7 +559,7 @@ impl ClientContext {
                 // reads the original
                 let copied = self.catalog();
                 for schema in catalog.schemas() {
-                    let Ok(into) = copied.schema_for(Some(&schema.name)) else {
+                    let Ok(into) = copied.schema_for(Some(&schema.ident())) else {
                         continue;
                     };
                     for sequence in schema.sequence_entries() {
@@ -596,7 +618,9 @@ impl ClientContext {
     fn run_in_statement(&mut self, sql: &str) -> Result<MaterializedQueryResult> {
         let mut result = Self::success();
         for statement in pintaildb_parser::parse_ast_with(sql, &self.parser_options())? {
-            result = self.execute_statement(&statement)?;
+            result = self
+                .execute_statement(&statement)
+                .map_err(|e| of_copied_index(&statement, e))?;
         }
         Ok(result)
     }
@@ -634,7 +658,9 @@ impl ClientContext {
         }
         let mut result = Self::success();
         for statement in &statements {
-            result = self.execute_statement(statement)?;
+            result = self
+                .execute_statement(statement)
+                .map_err(|e| of_copied_index(statement, e))?;
         }
         Ok(result)
     }

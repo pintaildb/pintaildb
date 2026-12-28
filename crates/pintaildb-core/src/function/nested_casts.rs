@@ -315,7 +315,10 @@ fn union_to_union(value: &Value, fields: &[Value], target: &LogicalType, mode: C
     let Some(tag) = fields[0].as_i128() else {
         return Some(Ok(Value::null(target.clone())));
     };
-    let tag = tag as usize;
+    let tag = match usize::try_from(tag) {
+        Ok(tag) if tag < tags.len() => tag,
+        _ => return Some(Err(pintaildb_common::value::union_tag_error(tag, tags.len()))),
+    };
     // the member is cast strictly: a TRY_CAST that fails on it loses the whole UNION
     let member = cast_inner(&fields[tag + 1], &to[tags[tag]].1, CastMode::Strict);
     Some(match member {

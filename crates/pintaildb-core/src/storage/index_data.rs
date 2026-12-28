@@ -5,8 +5,9 @@
 //! change by being rewritten, so each checkpoint builds them from the rows it writes. Nothing reads
 //! them back: `pintail` builds its keys from the rows, and only C++ needs them to be there.
 
+use super::buffer_manager::BufferManager;
 use super::serialization::generated::{self as g};
-use crate::catalog::{IndexCatalogEntry, TableCatalogEntry, TableConstraint, TableKey};
+use crate::catalog::{IndexCatalogEntry, TableCatalogEntry, TableConstraint, TableKey, UnboundKey};
 use crate::execution::art::allocator::{LEGACY_NODE_256_LEAF_SIZE, NODE_256_LEAF_SIZE};
 use crate::execution::art::tree::{AppendMode, Art, Conflict};
 use crate::execution::constraints::{key_prefix_count, keys_of_converted};
@@ -27,6 +28,70 @@ enum SerializationFormat {
 /// `ART::DEPRECATED_ALLOCATOR_COUNT`: the allocators of `V1_0_0`, which has no leaf nodes.
 const DEPRECATED_ALLOCATOR_COUNT: usize = 6;
 
+/// The ART of an index as a file or its log has it.
+#[derive(Debug, Clone)]
+pub struct SavedTree {
+    info: g::IndexStorageInfo,
+    /// The buffers of each allocator where a log has them; else they are in blocks of the file.
+    buffers: Option<Vec<Vec<Vec<u8>>>>,
+    /// The version of the file.
+    version: StorageVersion,
+}
+
+impl SavedTree {
+    pub(super) fn new(info: g::IndexStorageInfo, buffers: Option<Vec<Vec<Vec<u8>>>>, version: StorageVersion) -> Self {
+        Self { info, buffers, version }
+    }
+
+    /// Whether a checkpoint in `version` can write it as it is.
+    pub fn is_of(&self, version: StorageVersion) -> bool {
+        self.version == version
+    }
+
+    /// The tree with its buffers where `place` puts them.
+    fn copy(
+        &self,
+        buffer: &BufferManager,
+        mut place: impl FnMut(&[u8]) -> Result<g::BlockPointer>,
+    ) -> Result<g::IndexStorageInfo> {
+        let mut info = self.info.clone();
+        for (allocator, stored) in info.allocator_infos.iter_mut().enumerate() {
+            for (at, pointer) in stored.block_pointers.iter_mut().enumerate() {
+                let missing = || {
+                    Error::new(
+                        ErrorKind::DataCorruption,
+                        format!("The index {} is damaged", self.info.name),
+                    )
+                };
+                *pointer = match &self.buffers {
+                    Some(buffers) => place(buffers.get(allocator).and_then(|b| b.get(at)).ok_or_else(missing)?)?,
+                    None => {
+                        let size = *stored.allocation_sizes.get(at).ok_or_else(missing)? as usize;
+                        let block = buffer.pin(u64::try_from(pointer.block_id).map_err(|_| missing())?)?;
+                        let start = pointer.offset as usize;
+                        place(block.get(start..start + size).ok_or_else(missing)?)?
+                    }
+                };
+            }
+        }
+        Ok(info)
+    }
+}
+
+/// A tree that a checkpoint copied: where the next one finds it. This holds only once the header of the checkpoint is
+/// written, as that frees the blocks the tree was in; if the checkpoint fails before, the blocks of the copy are free.
+pub(super) struct CopiedTree {
+    key: Arc<UnboundKey>,
+    tree: Arc<SavedTree>,
+}
+
+impl CopiedTree {
+    /// The header is written.
+    pub fn use_from_now_on(self) {
+        *self.key.tree.lock() = Some(self.tree);
+    }
+}
+
 /// An index of a table and the tree it has so far, for a file of `version`.
 pub(super) struct TableIndex {
     pub name: String,
@@ -39,6 +104,8 @@ pub(super) struct TableIndex {
     pub legacy_geometry: bool,
     /// Whether the tree is in the `V1_0_0` format already.
     deprecated: bool,
+    /// Of an index whose key can't be evaluated: its tree, which goes on as it is, as the rows of the table do
+    saved: Option<(Arc<UnboundKey>, Arc<SavedTree>)>,
 }
 
 impl TableIndex {
@@ -65,6 +132,7 @@ impl TableIndex {
             key_version: Some(version),
             legacy_geometry: false,
             deprecated: false,
+            saved: None,
         }
     }
 
@@ -138,7 +206,7 @@ impl TableIndex {
     ) -> Self {
         let key = TableKey {
             columns: index.columns.clone(),
-            expressions: Some(index.expressions.clone()),
+            expressions: Some(index.key_expressions().to_vec()),
             names: index.names.clone(),
             primary_key: false,
             deferred: false,
@@ -149,11 +217,24 @@ impl TableIndex {
             Some(stored) => stored.map(StorageVersion),
         };
         result.legacy_geometry = result.has_legacy_geometry_keys(table);
+        if index.unbound_key().is_some()
+            && let Some(unbound) = &index.unbound
+        {
+            result.saved = unbound.tree.lock().clone().map(|tree| (unbound.clone(), tree));
+        }
         result
+    }
+
+    /// Whether the rows have to keep their ids, as its tree isn't built again.
+    pub fn has_saved_tree(&self) -> bool {
+        self.saved.is_some()
     }
 
     /// Adds the rows of `chunk`, of which `row_id` says what they are. Not after [`Self::storage_info`].
     pub fn add(&mut self, chunk: &DataChunk, row_id: impl Fn(usize) -> i64) -> Result<()> {
+        if self.saved.is_some() {
+            return Ok(());
+        }
         // `ART::ConvertKeyInput`
         let keys = keys_of_converted(&self.key, chunk, self.legacy_geometry)?;
         for (row, key) in keys.into_iter().enumerate() {
@@ -178,9 +259,25 @@ impl TableIndex {
     }
 
     /// `PrepareSerialize` and `GetInfo`. What `place` says of each buffer is where it is.
-    pub fn storage_info(&mut self, place: impl FnMut(&[u8]) -> Result<g::BlockPointer>) -> Result<g::IndexStorageInfo> {
+    pub fn storage_info(
+        &mut self,
+        buffer: &BufferManager,
+        place: impl FnMut(&[u8]) -> Result<g::BlockPointer>,
+    ) -> Result<g::IndexStorageInfo> {
+        if let Some((_, tree)) = &self.saved {
+            return tree.copy(buffer, place);
+        }
         self.prepare()?;
         self.info(place)
+    }
+
+    /// Of an index whose tree was copied to where `info` says.
+    pub fn copied_tree(&self, info: &g::IndexStorageInfo) -> Option<CopiedTree> {
+        let (key, tree) = self.saved.as_ref()?;
+        Some(CopiedTree {
+            key: key.clone(),
+            tree: Arc::new(SavedTree::new(info.clone(), None, tree.version)),
+        })
     }
 
     fn info(&self, mut place: impl FnMut(&[u8]) -> Result<g::BlockPointer>) -> Result<g::IndexStorageInfo> {

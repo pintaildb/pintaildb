@@ -886,3 +886,109 @@ fn blocks_at_the_end_that_others_have_are_not_counted_and_not_cut() {
         opens(&folder, &file, None, &expected, when);
     }
 }
+
+/// The tree of an index whose macro is missing, as the file has it: its root and the bytes of its nodes.
+fn stored_tree(db: &DatabaseInstance) -> Vec<Vec<u8>> {
+    use pintaildb_core::storage::checkpoint::{StoredEntry, read_catalog};
+    let entries = read_catalog(&db.file.as_ref().unwrap().buffer).unwrap().entries;
+    let mut indexes = entries.into_iter().filter_map(|entry| match entry {
+        StoredEntry::Table(table) if table.name == "t" => Some(table.indexes),
+        _ => None,
+    });
+    let index = indexes.next().unwrap().remove(0);
+    let mut nodes = vec![index.root.to_le_bytes().to_vec()];
+    for allocator in &index.allocator_infos {
+        for (pointer, size) in allocator.block_pointers.iter().zip(&allocator.allocation_sizes) {
+            let block = blocks(db).read_block(pointer.block_id as u64).unwrap();
+            nodes.push(block[pointer.offset as usize..][..*size as usize].to_vec());
+        }
+    }
+    nodes
+}
+
+/// Such a tree, in the file or in its log, beside checkpoints that fail before their header: the next one that is written
+/// has it as it was, whatever went into the blocks of the copies meanwhile. CHECKPOINT invalidates the database when it
+/// fails, so this goes on without the rest of it.
+#[test]
+fn a_tree_outlives_checkpoints_that_fail() {
+    let folder = Folder::new("tree");
+    for (unique, in_log) in [("UNIQUE", false), ("", false), ("UNIQUE", true), ("", true)] {
+        let start = folder.0.join(format!("start{unique}{in_log}.db"));
+        {
+            let db = open(&start).unwrap();
+            let mut c = ClientContext::new(db.clone());
+            c.query("CREATE TEMP MACRO m(x) AS x + 1").unwrap();
+            c.query("CREATE TABLE t AS SELECT i * 7919 % 100003 AS v FROM range(6000) r(i)")
+                .unwrap();
+            c.query("DELETE FROM t WHERE v % 10 = 3; CHECKPOINT").unwrap();
+            c.query(&format!("CREATE {unique} INDEX i ON t(m(v))")).unwrap();
+            if !in_log {
+                c.query("CHECKPOINT").unwrap();
+            }
+        }
+        let again = |name: &str| {
+            let path = copy(&start, name);
+            if in_log {
+                std::fs::copy(with_log(&start), with_log(&path)).unwrap();
+            }
+            let db = open(&path).unwrap();
+            run(&db, "CREATE TABLE small AS SELECT 1 AS i");
+            db
+        };
+        let expected = {
+            let db = again("right.db");
+            run(&db, "CHECKPOINT");
+            stored_tree(&db)
+        };
+        let mut taken = Vec::new();
+        let mut check = |failures: usize, fail: &dyn Fn(&DatabaseInstance) -> bool, when: &str| {
+            let when = format!("{unique} index, in the log: {in_log}, {failures} times {when}");
+            let db = again("tree.db");
+            let mut failed = false;
+            for n in 0..failures {
+                failed = fail(&db);
+                run(
+                    &db,
+                    &format!("CREATE TABLE filler{n} AS SELECT i, md5(i::VARCHAR) AS s FROM range(20000) r(i)"),
+                );
+            }
+            run(&db, "CHECKPOINT");
+            assert!(stored_tree(&db) == expected, "{when}");
+            for n in 0..failures {
+                run(&db, &format!("DROP TABLE filler{n}"));
+            }
+            run(&db, "CHECKPOINT");
+            assert!(stored_tree(&db) == expected, "{when}, and another checkpoint");
+            taken.push(blocks(&db).header().block_count as usize - blocks(&db).free_list().len());
+            failed
+        };
+        for failures in [1, 2] {
+            let abort = "before_header_non_fatal";
+            let fail = |db: &DatabaseInstance| db.write_checkpoint_with(abort).is_err();
+            assert!(check(failures, &fail, abort));
+            let fail = |db: &DatabaseInstance| {
+                blocks(db).fail_next_sync();
+                db.write_checkpoint_with("").is_err()
+            };
+            assert!(check(failures, &fail, "a sync"));
+        }
+        // the disk is full after any number of blocks
+        let mut room = 0;
+        while check(
+            1,
+            &|db| {
+                blocks(db).leave_room(room);
+                let failed = db.write_checkpoint_with("").is_err();
+                blocks(db).leave_room(usize::MAX);
+                failed
+            },
+            &format!("room for {room}"),
+        ) {
+            room += 1;
+        }
+        assert!(room > 5, "{room}");
+        // no blocks of the copies stay behind
+        let (least, most) = (taken.iter().min().unwrap(), taken.iter().max().unwrap());
+        assert!(most - least <= 1, "{taken:?}");
+    }
+}

@@ -174,7 +174,7 @@ pub(super) fn unique_column_combinations(op: &LogicalOperator) -> Vec<BTreeSet<C
                 Some(ColumnBinding::new(*table_index, position))
             };
             let mut result = Vec::new();
-            for constraint in &table.constraints {
+            for (at, constraint) in table.constraints.iter().enumerate() {
                 let TableConstraint::Unique {
                     columns,
                     primary_key,
@@ -184,7 +184,7 @@ pub(super) fn unique_column_combinations(op: &LogicalOperator) -> Vec<BTreeSet<C
                 else {
                     continue;
                 };
-                if *check_mode == ConstraintCheckMode::Deferred {
+                if *check_mode == ConstraintCheckMode::Deferred || table.is_unchecked_key(at) {
                     continue;
                 }
                 let key = columns
