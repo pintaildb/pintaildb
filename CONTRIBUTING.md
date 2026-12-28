@@ -17,7 +17,7 @@ Name the branch `type/short-name`, such as `fix/attach-detach-race`, and give th
 | `test`, `ci`, `refactor`, `chore` | what users don't notice | |
 
 Areas are the parts of PintailDB: `storage`, `sql`, `optimizer`, `execution`, `parquet`, `csv`, `python`, `notebook`,
-`server`, `cli`, `capi`, `extensions`, `distributed`. Add an `!` after the area, as in `feat(sql)!: ...`, and the label
+`server`, `cli`, `capi`, `wasm`, `extensions`, `distributed`. Add an `!` after the area, as in `feat(sql)!: ...`, and the label
 `breaking change` when users have to change something.
 
 ## Release branches
