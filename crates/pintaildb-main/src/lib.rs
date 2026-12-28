@@ -6266,10 +6266,19 @@ impl ClientContext {
         if let Some(result) = self.run_with_triggers(statement)? {
             return Ok(result);
         }
-        let write = is_write(statement);
+        // EXPLAIN ANALYZE runs the statement it is about, which writes as it does without
+        let running = match statement {
+            Statement::Explain {
+                statement,
+                explain_type: ExplainType::Analyze,
+                ..
+            } => statement,
+            _ => statement,
+        };
+        let write = is_write(running);
         // (the transaction's fork of the database has its temporary entries)
         self.start_on_database();
-        let target = write.then(|| self.write_target(statement));
+        let target = write.then(|| self.write_target(running));
         let writes_database = target == Some(WriteTarget::Stored);
         if writes_database {
             self.db.check_writable(statement)?;
@@ -6277,7 +6286,7 @@ impl ClientContext {
             self.db.mark_changed();
         }
         if write {
-            self.check_table_conflict(statement)?;
+            self.check_table_conflict(running)?;
         }
         // `MetaTransaction::ModifyDatabase`: a transaction writes to one database (and the temporary one)
         if writes_database && let Some(transaction) = &mut self.transaction {
@@ -6299,7 +6308,7 @@ impl ClientContext {
         // what a failed statement outside of a transaction undoes: INSERT is the one that can
         // fail halfway through
         let mut appending = None;
-        let stops_checkpoints = match statement {
+        let stops_checkpoints = match running {
             Statement::Delete(_) => false,
             Statement::Insert(insert) => insert.on_conflict.as_ref().is_some_and(|c| c.set_info.is_some()),
             _ => true,
@@ -6323,7 +6332,7 @@ impl ClientContext {
                 }
                 None => {}
             }
-            if let Statement::Insert(insert) = statement
+            if let Statement::Insert(insert) = running
                 && let Ok(table) = self
                     .catalog()
                     .get_table(schema_of(&insert.table).ok().flatten().as_deref(), &insert.table.name)
@@ -6340,7 +6349,7 @@ impl ClientContext {
         // what isn't a change to rows can conflict with what transactions did to the catalog
         let changes_entries = write
             && !matches!(
-                statement,
+                running,
                 Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_)
             );
         // what a sequence of another database it uses is refused for (`NextValModifiedDatabases`)
@@ -6404,7 +6413,7 @@ impl ClientContext {
             {
                 Self::undo_append(&db, table, rows);
                 // (ON CONFLICT may have changed the rows before them)
-                if !matches!(statement, Statement::Insert(insert) if insert.on_conflict.is_some()) {
+                if !matches!(running, Statement::Insert(insert) if insert.on_conflict.is_some()) {
                     table.changes_undone(changes);
                 }
             }
