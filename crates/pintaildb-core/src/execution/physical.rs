@@ -10207,8 +10207,13 @@ impl PhysicalAggregate {
                 .reserved
                 .lock()
                 .saturating_sub(shared.bytes.load(Ordering::Relaxed));
-            spill.memory.release(unused);
-            spill.reserved.fetch_sub(unused, Ordering::Relaxed);
+            let before = spill
+                .reserved
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
+                    Some(reserved.saturating_sub(unused))
+                })
+                .expect("always some");
+            spill.memory.release(unused.min(before));
         }
         let left: Vec<FinishedPartition> = shared
             .into_partitions()
@@ -14136,6 +14141,9 @@ mod tests {
             Room,
             NoRoom,
             Interrupted,
+            /// few rows in the shared tables, which don't use the room that was taken for them
+            Few,
+            FewInterrupted,
         }
         let number = |row: i64| (row * 7919 % 300_007) << 20;
         let keys_of: [(&str, Vec<LogicalType>); 3] = [
@@ -14202,8 +14210,11 @@ mod tests {
             let (mut first, mut other) = (aggregate.local_sink_state(), aggregate.local_sink_state());
             // (some rows twice, so that it is seen that groups come again)
             sink(&mut first, 0, 8 * STANDARD_VECTOR_SIZE as i64);
-            sink(&mut first, 0, ROWS);
-            assert!(state(&mut first).shared.is_some(), "{what}: it shares tables");
+            let few = matches!(case, Case::Few | Case::FewInterrupted);
+            sink(&mut first, 0, if few { ROWS / 5 } else { ROWS });
+            let shared = &state(&mut first).shared.as_ref().expect("it shares tables").0;
+            let (reserved, bytes) = (*shared.reserved.lock(), shared.bytes.load(Ordering::Relaxed));
+            assert!(!few || bytes < reserved, "{what}: {bytes} of {reserved}");
             sink(&mut other, 0, 3 * STANDARD_VECTOR_SIZE as i64);
             state(&mut other).full = true;
             sink(&mut other, ROWS / 2, ROWS);
@@ -14215,6 +14226,10 @@ mod tests {
             let pool = Arc::clone(temporary::current().pool());
             let taken = match case {
                 Case::NoRoom => {
+                    // (the room the tables did not use would go back, and there would be some)
+                    if let Some(shared) = &*aggregate.shared.lock() {
+                        *shared.reserved.lock() = 0;
+                    }
                     let mut taken = 0;
                     for step in [1 << 20, 1 << 10, 1] {
                         while pool.try_reserve(MemoryTag::OrderBy, step) {
@@ -14225,7 +14240,8 @@ mod tests {
                 }
                 _ => 0,
             };
-            if case == Case::Interrupted {
+            assert_eq!(spill.memory.held(), spill.reserved.load(Ordering::Relaxed), "{what}");
+            if matches!(case, Case::Interrupted | Case::FewInterrupted) {
                 let past = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
                 super::super::interrupt::with_deadline(past, || aggregate.finalize()).expect_err("interrupted");
                 // only what the partitions took before is still taken, and that goes with the aggregate
@@ -14235,9 +14251,11 @@ mod tests {
                 return;
             }
             aggregate.finalize().unwrap();
+            assert_eq!(spill.memory.held(), spill.reserved.load(Ordering::Relaxed), "{what}");
             pool.release(MemoryTag::OrderBy, taken);
             let (split, stopped) = (&spill.split.0, &spill.split.1);
-            assert!(split.load(Ordering::Relaxed) > 300_000, "{what}: groups split");
+            let groups = if few { 60_000 } else { 300_000 };
+            assert!(split.load(Ordering::Relaxed) > groups, "{what}: groups split");
             match case {
                 Case::NoRoom => assert_eq!(stopped.load(Ordering::Relaxed), threads - 1, "{what}"),
                 _ => assert_eq!(stopped.load(Ordering::Relaxed), 0, "{what}"),
@@ -14262,6 +14280,8 @@ mod tests {
                     (1, Case::Room),
                     (4, Case::NoRoom),
                     (4, Case::Interrupted),
+                    (4, Case::Few),
+                    (4, Case::FewInterrupted),
                 ] {
                     if *name != "two" && threads == 1 {
                         continue;
