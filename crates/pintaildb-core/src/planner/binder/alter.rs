@@ -383,6 +383,15 @@ impl Binder<'_> {
         checked_cast(binder.bind_expression(default)?, ty)
     }
 
+    /// Whether `bind` gives `bound` also when the log is replayed, which has the text of the expression and binds it
+    /// without what only this connection has: temporary macros, settings, those of another database, a search path.
+    fn binds_alike_in_log(&self, bound: &BoundExpr, bind: impl Fn(&Binder<'_>) -> Result<BoundExpr>) -> bool {
+        let _search_path = crate::catalog::SearchPathGuard::set(crate::catalog::SearchPath::default());
+        let _temporary = crate::catalog::SessionTemp::enter(&crate::catalog::SessionTemp::new_schema());
+        let replayed = crate::function::binder::as_bound_before(|| bind(&Binder::new(self.catalog)));
+        replayed.is_ok_and(|replayed| replayed.to_string() == bound.to_string())
+    }
+
     /// `AlterBinder`: an expression over the rows of the table.
     fn bind_alter_expression(&self, table: &TableCatalogEntry, expression: &Expr) -> Result<BoundExpr> {
         // the parameters of lambdas, which are no columns
@@ -573,6 +582,12 @@ impl Binder<'_> {
                 }
                 let mut definition = self.bind_new_column(column, &alter.schema.key())?;
                 definition.not_null = *not_null;
+                if let (Some(value), Some(default)) = (&definition.default_value, &column.default_value)
+                    && (value.is_volatile()
+                        || !self.binds_alike_in_log(value, |binder| binder.bind_default(default, &definition.ty)))
+                {
+                    alter.logged = None;
+                }
                 let mut projection = identity(&table)?;
                 projection.push(
                     definition
@@ -659,7 +674,14 @@ impl Binder<'_> {
                 }
                 let index = column_index(&table, &path[0])?;
                 let default = match expression {
-                    Some(expression) => Some(self.bind_default(expression, &table.columns[index].ty)?),
+                    Some(expression) => {
+                        let ty = &table.columns[index].ty;
+                        let default = self.bind_default(expression, ty)?;
+                        if !self.binds_alike_in_log(&default, |binder| binder.bind_default(expression, ty)) {
+                            alter.logged = None;
+                        }
+                        Some(default)
+                    }
                     None => None,
                 };
                 alter.columns[index].default_value = default;
@@ -767,6 +789,11 @@ impl Binder<'_> {
         let (expression, target) = match using {
             Some(using) => {
                 let bound = self.bind_alter_expression(&table, using)?;
+                if bound.is_volatile()
+                    || !self.binds_alike_in_log(&bound, |binder| binder.bind_alter_expression(&table, using))
+                {
+                    alter.logged = None;
+                }
                 let target = target.unwrap_or_else(|| bound.return_type.clone());
                 (bound.cast_to(&target, false), target)
             }
