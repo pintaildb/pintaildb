@@ -233,9 +233,8 @@ pub struct QueryMemory {
 }
 
 /// The `gpu` setting (`docs/GPU_DESIGN.md` §7): whether a query's scans and aggregates run on a GPU.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuMode {
-    #[default]
     Off,
     /// where that is expected to be faster
     Auto,
@@ -243,9 +242,19 @@ pub enum GpuMode {
     Force,
 }
 
+impl Default for GpuMode {
+    /// `auto` on Macs with an Apple chip, the only GPUs it was measured on, and off elsewhere.
+    fn default() -> Self {
+        if Self::AUTO_BY_DEFAULT { Self::Auto } else { Self::Off }
+    }
+}
+
 impl GpuMode {
+    /// Whether `auto` is the default here, and may choose the GPU at all.
+    pub const AUTO_BY_DEFAULT: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
     /// The mode `gpu` was SET to, or where nobody did, that of the environment's `PINTAILDB_GPU`, of the same values, or
-    /// else the default, off.
+    /// else the default.
     pub fn of_setting(text: Option<&str>) -> Self {
         static ENVIRONMENT: std::sync::OnceLock<GpuMode> = std::sync::OnceLock::new();
         text.and_then(Self::parse).unwrap_or_else(|| {

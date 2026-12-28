@@ -19,6 +19,7 @@ use pintaildb_common::types::LogicalType;
 use pintaildb_common::value::Value;
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_core::execution::file_system::{FileAccess, sanitize_allowed_path};
+use pintaildb_core::execution::temporary::GpuMode;
 pub(crate) use pintaildb_core::function::cast::cast_value;
 pub use pintaildb_core::planner::binder::SettingRow;
 pub use pintaildb_parser::ast::SetScope;
@@ -170,10 +171,10 @@ static EXTENSION_SETTINGS: [SettingDefinition; 14] = [
         aliases: &[],
         input_type: "VARCHAR",
         scope: SettingScope::LocalDefault,
-        default_value: Some("off"),
+        default_value: Some(if GpuMode::AUTO_BY_DEFAULT { "auto" } else { "off" }),
         enum_name: Some("GpuMode"),
         enum_values: &["off", "auto", "force"],
-        description: "Whether large aggregates over a table run on a GPU that shares the CPU's memory: 'off' never (the default), 'auto' where that is expected to be faster (Apple silicon only), 'force' wherever it can, for tests. The environment variable PINTAILDB_GPU, of the same values, applies where this is not set.",
+        description: "Whether large aggregates over a table run on a GPU that shares the CPU's memory: 'off' never, 'auto' where that is expected to be faster (Apple silicon only), 'force' wherever it can, for tests. The default is 'auto' on Macs with Apple silicon, and 'off' elsewhere. The environment variable PINTAILDB_GPU, of the same values, applies where this is not set.",
         is_debug: false,
         is_deprecated: false,
     },

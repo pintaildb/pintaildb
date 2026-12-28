@@ -236,7 +236,7 @@ fn gpu_scans_of_a_file_match_the_cpu() {
 
 /// `gpu = 'auto'`: a query runs on the GPU once its kernel is compiled, which happens while the CPU runs it, and only
 /// where the GPU can read many rows as they are stored.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn auto_picks_the_gpu_where_it_is_faster() {
     let path = std::env::temp_dir().join(format!("pintaildb-gpu-auto-{}.db", std::process::id()));
@@ -276,15 +276,14 @@ fn auto_picks_the_gpu_where_it_is_faster() {
         rows(&mut context, sql)
     };
     assert!(!planned(&mut context, sql));
-    // which is the default
-    context.query("RESET gpu").unwrap();
-    let mode = context.query("SELECT current_setting('gpu')").unwrap();
-    assert_eq!(mode.value(0, 0).try_to_string().unwrap(), "off");
     for _ in 0..5 {
         assert!(!planned(&mut context, sql));
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    gpu(&mut context, "auto");
+    // the default here is `auto`
+    context.query("RESET gpu").unwrap();
+    let mode = context.query("SELECT current_setting('gpu')").unwrap();
+    assert_eq!(mode.value(0, 0).try_to_string().unwrap(), "auto");
     // the first time nothing is compiled; some time after that it is
     assert!(!planned(&mut context, sql), "no query waits for its kernel");
     let mut tries = 0;

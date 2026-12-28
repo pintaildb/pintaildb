@@ -52,6 +52,19 @@ error). `RESET threads` goes back to the number of cores.
 RESET threads;
 ```
 
+## The GPU on Macs
+
+On Macs with Apple silicon, PintailDB runs large aggregates over a table in a database file on the GPU where that is
+expected to be faster: `sum`, `count`, `avg`, `min` and `max`, with filters and `GROUP BY`, from a million rows on.
+The results are the same. The first runs of a query stay on the CPU, which reads the data into memory; meanwhile the
+GPU gets ready. `EXPLAIN` shows `Gpu Scan Aggregate` where the GPU is used. To turn it off:
+
+```sql
+SET gpu = 'off';
+```
+
+`RESET gpu` goes back to the default, `'auto'` on these Macs. On other machines the GPU is off.
+
 ## Memory limit
 
 `memory_limit` (alias `max_memory`) is the most memory PintailDB may use for the data it manages. By default it is

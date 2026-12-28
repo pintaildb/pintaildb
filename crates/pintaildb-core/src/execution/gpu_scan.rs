@@ -1757,8 +1757,8 @@ impl Scan {
     /// The GPU and what the scan starts from, where it is expected to be faster; `None` where it is not. Where only the
     /// kernel is missing, a thread compiles it meanwhile, for the next time: no query waits for that.
     fn where_faster(&self) -> Option<(&'static Gpu, Start)> {
-        // the GPUs that Vulkan ran on so far are slower than the CPU beside them (§12.11)
-        if !cfg!(target_os = "macos") {
+        // the GPUs that Vulkan ran on so far are slower than the CPU beside them (§12.11), and those of Intel Macs not measured
+        if !GpuMode::AUTO_BY_DEFAULT {
             return None;
         }
         if GPU_FAILED.load(Ordering::Relaxed) || self.table.row_count() < AUTO_MIN_SLOW_ROWS {
@@ -1926,7 +1926,8 @@ impl Scan {
         Ok(fits(&self.query, start.shape.groups(), self.table.row_count()).then_some(start))
     }
 
-    /// Opens the GPU and compiles the kernel for batches of `shape` on a thread of its own, one at a time.
+    /// Opens the GPU and compiles the kernel for batches of `shape` on a thread of its own, one at a time. Another GPU than an
+    /// Apple chip's, such as a virtual machine's, counts as one that failed.
     fn prepare(&self, shape: Shape) {
         if PREPARING.swap(true, Ordering::Acquire) {
             return;
@@ -1935,7 +1936,8 @@ impl Scan {
         let started = std::thread::Builder::new()
             .name("pintail-gpu-compile".into())
             .spawn(move || {
-                let compiled = Gpu::get().is_some_and(|gpu| gpu.scanner().compile(&query, &shape).is_ok());
+                let compiled = Gpu::get()
+                    .is_some_and(|gpu| gpu.is_apple_silicon() && gpu.scanner().compile(&query, &shape).is_ok());
                 if !compiled {
                     GPU_FAILED.store(true, Ordering::Relaxed);
                 }

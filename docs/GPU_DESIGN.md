@@ -1555,3 +1555,37 @@ in place now, and five cases of `OR` and `AND` are new:
 | 1M rows by 8 groups | 1 | 1 | 1 | CPU | 4 | 3 | 3 |
 | sum of DOUBLE | 36 | 25 | 28 | CPU | 48 | 39 | 35 |
 | join, then sum | 20 | 39 | 37 | CPU | 34 | 44 | 47 |
+
+### 12.32 `auto` is the default on Apple silicon (2026-12-28)
+
+`gpu` is now `'auto'` on Macs with an Apple chip and stays `'off'` elsewhere; there, and on Intel Macs, `auto` never uses the GPU. A GPU
+that Metal does not call an Apple one, such as a virtual machine's, counts as one that failed.
+
+**What was measured.** Off against `auto` on an Apple M1 Pro, 8 threads: 70 queries on tables of 1, 2, 5 and 30 million rows, and TPC-H at
+scale 10. Repeated runs took 0.64 of the time at 30M rows and 0.95 over TPC-H, where few queries have a scan for the GPU. Two kinds of
+query lost, which three new rules put right:
+
+- **Blocks that are not in memory:** `auto` read its sample and compiled a kernel all the same, so a process with one query paid for the
+  next one: Q6 6 ms, a sum by 5M groups 12. It now does neither before the sampled blocks are in memory. Twelve such processes then
+  took the same time with `auto` as without, within the noise.
+- **Cheap queries of few rows:** a run on the GPU costs 2 to 3 ms before it saves anything. With 5 threads or more, sums without
+  groups, and a shared table of fewer than 131,072 groups whose keys need no computing, are the GPU's from 20M rows on only. At 5M to
+  18M they lost 1 to 5 ms. A few gained (a `LIKE` 1.5, sums of `CASE` 2 to 5), which the rule gives up.
+- **Many groups, few rows:** with 3 threads or more and at least 131,072 groups, a filter has to leave 150,000 rows. With fewer the
+  GPU lost 2 ms; with 200,000 it takes 5 to 7 ms against 24 to 31.
+
+Two keys with fewer than 32,768 groups no longer count as slow for a CPU of 5 threads or more: 12,000 groups took 44 ms against 35.
+
+**With the new rules** (ms, repeated runs):
+
+| Query | Off | `auto` |
+|---|---:|---:|
+| 30M rows, by month | 61 | 8 |
+| 30M rows, sum by 5M groups | 148 | 39 |
+| 30M rows, 4 sums by 8 groups | 46 | 12 |
+| TPC-H Q1, scale 10 | 103 | 26 |
+| TPC-H Q6, scale 10 | 17 | 12 |
+| by month, four processes of 22 runs at once | 5518 | 838 |
+| sum by 8 groups, four processes of 22 runs at once | 1192 | 326 |
+
+**Still slower:** two keys with nearly a group a row at 30M rows, 258 ms against 248; queries of 1M to 5M rows by up to 0.5 ms.

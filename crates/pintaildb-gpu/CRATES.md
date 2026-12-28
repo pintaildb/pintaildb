@@ -6,14 +6,14 @@ inside your program, and a Rust port of [DuckDB](https://duckdb.org).
 
 ## Do I need it?
 
-Usually not. It is built into [`pintaildb`](https://crates.io/crates/pintaildb), where a setting turns it on:
+Usually not. It is built into [`pintaildb`](https://crates.io/crates/pintaildb). On Macs with Apple silicon, large
+aggregates over a table in a database file run on the GPU where that is expected to be faster. This turns it off:
 
 ```sql
-SET gpu = 'auto';
+SET gpu = 'off';
 ```
 
-On Apple silicon, large aggregates over a table in a database file then run on the GPU where that is expected to be
-faster. The default is `'off'`. On Linux and Windows, only `SET gpu = 'force'` uses the GPU, to try it out.
+On Linux and Windows it is off, and only `SET gpu = 'force'` uses the GPU, to try it out.
 
 This crate has the kernels and what runs them. Its interface is for PintailDB's engine and may change with every version.
 
