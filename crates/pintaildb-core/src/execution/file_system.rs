@@ -755,6 +755,10 @@ fn read_file_through(path: &str, compression: Compression, cached: bool) -> Resu
         let mut data = vec![0; usize::try_from(file.size).unwrap_or(usize::MAX)];
         let read = file.read_at(&mut data, 0)?;
         data.truncate(read);
+        // a file that the system makes as it is read (`/proc`) says that it has no bytes
+        if data.is_empty() && !pintaildb_common::file_system::is_remote(&expanded) {
+            data = std::fs::read(&expanded).unwrap_or_default();
+        }
         data
     } else {
         // a pipe or a device (`/dev/stdin`) has no size, and is read to its end as a stream; what is not there

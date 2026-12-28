@@ -10,8 +10,8 @@ use super::table_functions::{named_argument, parse_select};
 use super::{Binder, Binding, BoundStatement, StatementReturnType, binder_error};
 use crate::catalog::{ColumnDefinition, OnCreateConflict, TableCatalogEntry, TableOrView};
 use crate::execution::csv::{
-    CsvFile, CsvFiles, CsvReadOptions, CsvRejects, CsvScanData, CsvWriteOptions, hive_parts, new_line_identifier,
-    read_csv_file,
+    CsvFile, CsvFiles, CsvReadOptions, CsvRejects, CsvScanData, CsvWriteOptions, hive_parts, hive_unescape, hive_value,
+    new_line_identifier, read_csv_file,
 };
 use crate::execution::csv_sniffer::{Parsing, Sniffed, can_cast, sniff};
 use crate::execution::csv_state_machine::NewLine;
@@ -3578,9 +3578,17 @@ pub(super) fn hive_partition_columns(files: &FileList, options: &HiveOptions) ->
             let Some(Some(value)) = values.get(key) else {
                 continue;
             };
-            let ty = [LogicalType::DATE, LogicalType::TIMESTAMP, LogicalType::BIGINT]
+            // (what is read is the value without the escapes of its path)
+            let value = hive_unescape(value);
+            let candidates = [
+                LogicalType::DATE,
+                LogicalType::TIMESTAMP,
+                LogicalType::BIGINT,
+                LogicalType::TIME,
+            ];
+            let ty = candidates
                 .into_iter()
-                .find(|ty| can_cast(value, ty, &parsing))
+                .find(|ty| can_cast(&value, ty, &parsing))
                 .unwrap_or(LogicalType::VARCHAR);
             detected[i] = match detected[i].take() {
                 Some(previous) if previous != ty => Some(LogicalType::VARCHAR),
@@ -3718,17 +3726,8 @@ impl Binder<'_> {
         let mut rows = Vec::with_capacity(files.len());
         for file in files {
             let mut partitions = Vec::with_capacity(hive.len());
-            let parts = hive_parts(&file);
             for (key, ty) in &hive {
-                let value = parts
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                    .and_then(|(_, v)| v.clone());
-                let mut strings = pintaildb_common::vector::Vector::new(LogicalType::VARCHAR, 1);
-                strings.set_value(0, &value.map_or(Value::null(LogicalType::VARCHAR), Value::varchar))?;
-                let mut typed = pintaildb_common::vector::Vector::new(ty.clone(), 1);
-                crate::function::cast::cast_vector(&strings, &mut typed, 1, crate::function::cast::CastMode::Strict)?;
-                partitions.push(typed.get_value(0));
+                partitions.push(hive_value(&file, key, ty)?);
             }
             // `ReadFileExecute`: through the file system, so `http(s)://` and `s3://` files read as local ones do
             let bytes = file_system::read_file_cached(&file, Compression::Uncompressed)?;
@@ -3739,7 +3738,11 @@ impl Binder<'_> {
                 None => file_system::file_stats(&file).and_then(|stats| stats.last_modified),
             }
             .unwrap_or(0);
-            let size = bytes.len() as i64;
+            // (as a file of the system says that it is empty, `/proc/self/status` say)
+            let size = match file_system::file_size(&file) {
+                Some(0) => 0,
+                _ => bytes.len() as i64,
+            };
             let content = if text {
                 match String::from_utf8(bytes) {
                     Ok(content) => Value::varchar(content),

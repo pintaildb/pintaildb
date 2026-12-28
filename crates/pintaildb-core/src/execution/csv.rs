@@ -188,7 +188,7 @@ pub fn hive_parts(path: &str) -> Vec<(String, Option<String>)> {
 }
 
 /// `HivePartitioning::Unescape`: `%XX` escapes decoded.
-fn hive_unescape(text: &str) -> String {
+pub fn hive_unescape(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut result = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -2092,6 +2092,10 @@ fn read_rows(
             let ((row_start, row_end), prior) = match scanner.next_into(data, &mut fields) {
                 None => break,
                 Some(ScannedInto::Row { start, end }) => ((start, end), None),
+                Some(ScannedInto::Comment) => {
+                    state.line += scanner.machine.lines - lines_before;
+                    continue;
+                }
                 Some(ScannedInto::EmptyLine) => {
                     state.line += scanner.machine.lines - lines_before;
                     if file.columns == 1 && empty_is_null {

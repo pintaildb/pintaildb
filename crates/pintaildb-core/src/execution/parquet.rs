@@ -505,6 +505,7 @@ fn open_builder_on(input: &PrefetchFile, path: &str) -> Result<ParquetRecordBatc
         mark_footer_checked(path);
     }
     let builder = without_small_dictionary_offsets(input, path, builder?)?;
+    let builder = with_rows_of_groups(input, path, builder)?;
     check_schema_depth(builder.parquet_schema().root_schema(), path)?;
     check_variant_groups(builder.parquet_schema().root_schema(), path)?;
     Ok(builder)
@@ -554,6 +555,39 @@ fn without_small_dictionary_offsets(
         .map_err(|e| read_error(path, "Invalid Parquet file", e))?;
     let options = ArrowReaderOptions::new().with_schema(Arc::clone(builder.schema()));
     let metadata = ArrowReaderMetadata::try_new(Arc::new(fixed.set_row_groups(groups).build()), options)
+        .map_err(|e| read_error(path, "Invalid Parquet file", e))?;
+    Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
+        input.clone(),
+        metadata,
+    ))
+}
+
+/// The crate makes batches of no more rows than the footer says the file has. Where that is less than its row groups have
+/// ([`footer_rows`]), it is told theirs.
+fn with_rows_of_groups(
+    input: &PrefetchFile,
+    path: &str,
+    builder: ParquetRecordBatchReaderBuilder<PrefetchFile>,
+) -> Result<ParquetRecordBatchReaderBuilder<PrefetchFile>> {
+    use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+    use parquet::file::metadata::FileMetaData;
+    let metadata = builder.metadata();
+    let file = metadata.file_metadata();
+    let rows = footer_rows(metadata) as i64;
+    if file.num_rows() >= rows {
+        return Ok(builder);
+    }
+    let file = FileMetaData::new(
+        file.version(),
+        rows,
+        file.created_by().map(str::to_string),
+        file.key_value_metadata().cloned(),
+        file.schema_descr_ptr(),
+        file.column_orders().cloned(),
+    );
+    let fixed = ParquetMetaData::new(file, metadata.row_groups().to_vec());
+    let options = ArrowReaderOptions::new().with_schema(Arc::clone(builder.schema()));
+    let metadata = ArrowReaderMetadata::try_new(Arc::new(fixed), options)
         .map_err(|e| read_error(path, "Invalid Parquet file", e))?;
     Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
         input.clone(),
@@ -2494,6 +2528,13 @@ fn nested_bloom_target(
     (stored && ty.alias().is_none()).then_some((leaf, ty))
 }
 
+/// `ParquetColumnSchema::ValidateNullCount`: how many NULLs the statistics of a column count that has no definition
+/// levels, and so can't have any.
+fn impossible_nulls(chunk: &parquet::file::metadata::ColumnChunkMetaData) -> Option<u64> {
+    let nulls = chunk.statistics()?.null_count_opt()?;
+    (nulls > 0 && chunk.column_descr().max_def_level() == 0).then_some(nulls)
+}
+
 /// `ParquetColumnSchema::ValidateColumnMetadata` with `validate_row_count`, for the top-level columns
 /// `reads` says the scan reads: a column outside lists has one value per row of its row group.
 fn validate_column_metadata(
@@ -2522,6 +2563,16 @@ fn validate_column_metadata(
                     format!(
                         "Failed to read file \"{path}\": metadata is corrupt. Column has invalid number of values \
                          ({values})"
+                    ),
+                ));
+            }
+            if let Some(nulls) = impossible_nulls(chunk) {
+                return Err(Error::new(
+                    ErrorKind::Invalid,
+                    format!(
+                        "Failed to read file \"{path}\": metadata is corrupt. Column \"{}\" cannot hold NULL values \
+                         but its statistics count {nulls} NULL values",
+                        column.name()
                     ),
                 ));
             }
@@ -6208,6 +6259,10 @@ impl<W> Default for OutputFiles<W> {
     }
 }
 
+/// How many partitions are written at a time once all rows are there. Whatever `partitioned_write_max_open_files` says,
+/// there may be more of them than a process can have files open.
+pub(super) const LAST_DIRECTORIES: usize = 64;
+
 impl<W> OutputFiles<W> {
     /// Opens `writer` for `key`; with more than `limit` open, takes out those opened first, to be closed.
     pub fn insert_limited(&mut self, key: String, writer: W, limit: Option<usize>) -> Vec<W> {
@@ -6519,9 +6574,12 @@ fn file_partition_statistics(scan: &ParquetScanData, file: &str) -> Option<Vec<P
                     .filter(|z| !z.unknown)
                 })
                 .collect();
-            let exact = leaves.iter().all(|leaf| {
+            let exact = leaves.iter().zip(&scan.types).all(|(leaf, ty)| {
+                // (a max that is NaN only because the column may hold one is no value of it)
+                let open =
+                    scan.page_pruning.can_have_nan && matches!(ty.id(), LogicalTypeId::Float | LogicalTypeId::Double);
                 leaf.and_then(|leaf| group.column(leaf).statistics())
-                    .is_some_and(|s| s.min_is_exact() && s.max_is_exact())
+                    .is_some_and(|s| s.min_is_exact() && s.max_is_exact() && (!open || s.nan_count_opt().is_some()))
             });
             (group.num_rows().max(0) as u64, zones, exact)
         })
@@ -6548,6 +6606,12 @@ pub fn scan_max_cardinality(scan: &ParquetScanData) -> Option<u64> {
     })
 }
 
+/// The rows of a file as its footer says. Some writers say that the file has none, but give the rows of its row groups.
+fn footer_rows(metadata: &ParquetMetaData) -> u64 {
+    let of_groups = (metadata.row_groups().iter()).fold(0i64, |sum, group| sum.saturating_add(group.num_rows().max(0)));
+    metadata.file_metadata().num_rows().max(of_groups) as u64
+}
+
 /// `MultiFileCardinality`: the rows of the one file, or of all files when the bind opened them all; otherwise
 /// `ParquetMultiFileInfo::GetCardinality`, the rows of the first for each file, at least 1000 (there are no file
 /// sizes to tell more by).
@@ -6560,7 +6624,7 @@ pub fn scan_cardinality(scan: &ParquetScanData) -> Option<u64> {
         return Some(0);
     };
     let (metadata, _) = scan.footers.metadata(&first).ok()?;
-    let rows = metadata.file_metadata().num_rows().max(0) as u64;
+    let rows = footer_rows(&metadata);
     if matches!(scan.files.count(2), Ok((1, true))) {
         return Some(rows);
     }
@@ -6569,7 +6633,7 @@ pub fn scan_cardinality(scan: &ParquetScanData) -> Option<u64> {
         let mut total = 0u64;
         for file in &scan.files.all().ok()? {
             let (metadata, _) = scan.footers.metadata(file).ok()?;
-            total = total.checked_add(metadata.file_metadata().num_rows().max(0) as u64)?;
+            total = total.checked_add(footer_rows(&metadata))?;
         }
         return Some(total);
     }
@@ -7359,6 +7423,10 @@ fn group_zone_of(
 ) -> Option<crate::catalog::ColumnZone> {
     use parquet::basic::Type as Physical;
     let descriptor = metadata.file_metadata().schema_descr().column(leaf);
+    // (nothing is known then, and reading the column fails)
+    if impossible_nulls(group.column(leaf)).is_some() {
+        return None;
+    }
     let statistics = group.column(leaf).statistics()?;
     // of a leaf in a list, its values rather than the rows: some NULLs in each list can be more than the rows
     let values = group.column(leaf).num_values() as u64;
@@ -7458,6 +7526,10 @@ fn statistic_text(column: &parquet::schema::types::ColumnDescriptor, bytes: &[u8
     let blob = |b: &[u8]| Value::blob(b.to_vec()).try_to_string().ok();
     let logical = column.logical_type_ref();
     let converted = column.converted_type();
+    // INTERVALs have no order, and a column of the NULL type no values
+    if converted == ConvertedType::INTERVAL || matches!(logical, Some(Logical::Unknown)) {
+        return None;
+    }
     let is_decimal = matches!(logical, Some(Logical::Decimal(_))) || converted == ConvertedType::DECIMAL;
     let shown = |value: Value| value.try_to_string().ok();
     match column.physical_type() {
@@ -9412,6 +9484,10 @@ mod variant_stats {
     ) -> Option<crate::catalog::ColumnZone> {
         use parquet::basic::Type as Physical;
         let descriptor = metadata.file_metadata().schema_descr().column(leaf);
+        // (nothing is known then, and reading the column fails)
+        if impossible_nulls(group.column(leaf)).is_some() {
+            return None;
+        }
         let statistics = group.column(leaf).statistics()?;
         // (of a leaf in a list, its values rather than the rows)
         let rows = group.column(leaf).num_values() as u64;

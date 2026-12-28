@@ -47,6 +47,13 @@
 - `json_execute_serialized_sql` refuses ORDER BY, PIVOT and UNPIVOT clauses with missing parts instead of failing with an internal error ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
 - `max_execution_time` and interrupts end a MATCH_RECOGNIZE that searches for long ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
 - A filter or join over `ORDER BY ... LIMIT` or `DISTINCT ON` in a subquery no longer fails with "value is out of range for the destination type" ([#234](https://github.com/pintaildb/pintaildb/pull/234)).
+- A secret for one host or bucket is no longer used for others whose names start with the same text, such as `s3://bucket-other` for `s3://bucket`, and the options a secret is refreshed with are no longer shown ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
+- Parquet files whose statistics count NULLs in a column that can't have any, or with a VARIANT that lacks its keys, are refused instead of read with missing rows or as `NULL` ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
+- CSV files with mixed line ends, comments or empty lines no longer lose the first character of a line or a row, or get an extra empty row ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
+- Parquet files written with delta encoding can be read back when INTEGER values are far apart, and `max`, NaNs, lists read with `schema` and partitions by TIMESTAMP or TIME give the right values ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
+- A COPY to thousands of partitions no longer fails with "Too many open files" ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
+- `read_text` reads files of the system such as `/proc/self/status`, which came back empty ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
+- Parquet files whose footer says that they have no rows, though their row groups have some, give all rows also for lists, structs and maps ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
 - In the notebook, Explain analyze, export, and a chart or filter of the whole result no longer run a statement again
   when it writes after `WITH`, such as `WITH c AS (...) INSERT ...`: each repeated the write ([#225](https://github.com/pintaildb/pintaildb/pull/225)).
 - Generated columns read the right columns after an earlier column is dropped, UPDATE refuses values they cannot be computed from, and they match a GROUP BY of their expression ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
