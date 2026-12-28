@@ -72,7 +72,7 @@
 
 - On Macs with Apple silicon, large aggregates over a table in a database file now run on the GPU by default where that is
   faster: a sum by month over 30 million rows takes 8 instead of 61 ms once it has run a few times. `SET gpu = 'off'` turns
-  it off ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
+  it off ([#246](https://github.com/pintaildb/pintaildb/pull/246)).
 - `list` without `GROUP BY` runs on all threads and copies its values in blocks: up to 3 times as fast on one
   thread and mostly 2 to 7 times on 8 ([#231](https://github.com/pintaildb/pintaildb/pull/231)).
 - `CASE`, `if` and `coalesce` that give texts no longer copy them, and are mostly 2 to 4 times as fast on one thread
