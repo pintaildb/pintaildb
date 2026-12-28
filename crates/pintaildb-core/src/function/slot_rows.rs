@@ -1421,7 +1421,7 @@ impl KeyTable {
         if states.len() > Self::MAX_AGGREGATES {
             return None;
         }
-        let slots = (groups * 2).next_power_of_two().max(2 * BLOCK);
+        let slots = Self::slots_for(groups);
         Some(Self {
             rows: SlotRows::with_keys(functions, states, slots, shape.words)?,
             shape,
@@ -1470,6 +1470,22 @@ impl KeyTable {
 
     pub fn bytes(&self) -> usize {
         self.rows.words.len() * std::mem::size_of::<u64>() + self.bytes.capacity()
+    }
+
+    /// Makes room for `groups` groups, those it has among them. Packed ones make room as they come.
+    pub fn make_room(&mut self, groups: usize) {
+        if self.index.is_none() {
+            self.reserve(groups.saturating_sub(self.groups));
+        }
+    }
+
+    /// What it takes with room for `groups` groups, but for their texts.
+    pub fn bytes_with(&self, groups: usize) -> usize {
+        Self::slots_for(groups) * self.group_bytes()
+    }
+
+    fn slots_for(groups: usize) -> usize {
+        (groups * 2).next_power_of_two().max(2 * BLOCK)
     }
 
     /// How many groups it has.

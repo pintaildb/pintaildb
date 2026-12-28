@@ -63,6 +63,8 @@ pub(super) struct SharedGroups {
     pub closed: AtomicBool,
     /// whether the rows of a partition wait for the end ([`LATER_BLOCKS`]) until its groups are seen to come again
     later: bool,
+    /// how many groups a table gets room for once a full batch of rows goes into it
+    groups: usize,
 }
 
 #[derive(Debug)]
@@ -168,9 +170,14 @@ impl SharedRows {
 }
 
 impl SharedGroups {
-    /// Tables like `table`, whose rows wait for the end if `later`: where no group came twice so far, or so few that
-    /// there are too many for tables of them all.
-    pub fn new(table: KeyTable, later: bool) -> Self {
+    /// Tables like `table`, which is small, whose rows wait for the end if `later`: where no group came twice so far, or
+    /// so few that there are too many for tables of them all.
+    ///
+    /// Each is to have about `groups` groups, for which `reserved` bytes were taken from the memory limit in all. That is
+    /// how many the rows can be of, not how many come: a filter may leave few rows. So a table gets that room only once a
+    /// partition has a full batch of rows, and grows with its groups otherwise. (5 million slots for 100,000 rows of a
+    /// filter took ten times as long as the rows.)
+    pub fn new(table: KeyTable, later: bool, groups: usize, reserved: usize) -> Self {
         let bytes = table.bytes() * PARTITIONS;
         let partition = |table| Partition {
             waiting: Mutex::new(Waiting {
@@ -186,9 +193,10 @@ impl SharedGroups {
             partitions,
             turn: AtomicUsize::new(0),
             bytes: AtomicUsize::new(bytes),
-            reserved: Mutex::new(bytes),
+            reserved: Mutex::new(reserved.max(bytes)),
             closed: AtomicBool::new(false),
             later,
+            groups,
         }
     }
 
@@ -413,7 +421,8 @@ impl SharedGroups {
         if len == BLOCK_ROWS {
             rows.filled[partition] += 1;
             if rows.filled[partition] == BUSY_BLOCKS && rows.own[partition].is_none() {
-                let table = self.partitions[partition].table.lock().empty_like();
+                let mut table = self.partitions[partition].table.lock().empty_like();
+                table.make_room(self.groups);
                 self.bytes.fetch_add(table.bytes(), Ordering::Relaxed);
                 let own = OwnTable {
                     table,
@@ -459,6 +468,7 @@ impl SharedGroups {
                 std::mem::take(&mut waiting.blocks)
             };
             let before = table.bytes();
+            table.make_room(self.groups);
             table.add_many(&blocks);
             self.bytes.fetch_add(table.bytes() - before, Ordering::Relaxed);
             drop(table);
@@ -700,7 +710,7 @@ mod tests {
         }
         for times in [1, 4] {
             let table = KeyTable::new(std::iter::empty(), &[], shape.clone(), 0).unwrap();
-            let mut shared = SharedGroups::new(table, true);
+            let mut shared = SharedGroups::new(table, true, 0, 0);
             for partition in &mut shared.partitions {
                 partition.waiting.get_mut().most = WAITING_BLOCKS + 1;
             }
@@ -723,6 +733,41 @@ mod tests {
             assert_eq!(empty, times == 1);
             let found: usize = shared.into_partitions().map(|p| p.into_table().0.found().len()).sum();
             assert_eq!(found, groups, "{times}");
+        }
+    }
+
+    /// Tables get room for the groups there may be only once a partition has a full batch of rows, as a filter may leave
+    /// few rows of a large range; every group comes out once either way.
+    #[test]
+    fn tables_stay_small_for_few_rows() {
+        const ROWS: usize = 2048;
+        const EXPECTED: usize = 20_000;
+        let shape = KeyShape::new(&[LogicalType::BIGINT]).unwrap();
+        for full in [false, true] {
+            let table = KeyTable::new(std::iter::empty(), &[], shape.clone(), 0).unwrap();
+            let room = table.bytes_with(EXPECTED);
+            let small = table.bytes() * PARTITIONS;
+            let shared = SharedGroups::new(table, false, EXPECTED, room * PARTITIONS);
+            assert_eq!(shared.bytes.load(Ordering::Relaxed), small);
+            let mut rows = shared.start_rows();
+            // (a tenth more than a batch of each partition, as they don't get the same number)
+            let batches = WAITING_BLOCKS * BLOCK_ROWS * PARTITIONS / ROWS * 11 / 10;
+            let chunks = if full { batches } else { 50 };
+            for chunk in 0..chunks {
+                let key = |row: usize| (chunk * ROWS + row) as i64;
+                let keys = Vector::from_fn::<i64>(LogicalType::BIGINT, ROWS, key);
+                assert!(shared.add(&mut rows, [&keys].into_iter(), std::iter::empty(), ROWS));
+            }
+            shared.flush(&mut rows);
+            for partition in &shared.partitions {
+                let bytes = partition.table.lock().bytes();
+                match full {
+                    true => assert!(bytes >= room, "{bytes} of {room}"),
+                    false => assert_eq!(bytes * PARTITIONS, small),
+                }
+            }
+            let found: usize = shared.into_partitions().map(|p| p.into_table().0.found().len()).sum();
+            assert_eq!(found, chunks * ROWS);
         }
     }
 

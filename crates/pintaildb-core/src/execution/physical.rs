@@ -9823,12 +9823,13 @@ impl PhysicalAggregate {
                 };
                 let functions = self.aggregates.iter().map(slot_aggregate);
                 let lists: Vec<StateList> = self.aggregates.iter().map(state_list).collect();
-                let Some(table) = KeyTable::new(functions, &lists, shape, groups) else {
+                let Some(table) = KeyTable::new(functions, &lists, shape, 0) else {
                     return Ok(false);
                 };
                 let memory = super::temporary::current();
                 let waiting = SharedGroups::waiting_bytes(&table, 2 * self.aggregates.len(), memory.threads(), later);
-                let bytes = table.bytes() * super::shared_groups::PARTITIONS + waiting;
+                let tables = table.bytes_with(groups) * super::shared_groups::PARTITIONS;
+                let bytes = tables + waiting;
                 if bytes > memory.limit() / 4 {
                     return Ok(false);
                 }
@@ -9836,7 +9837,7 @@ impl PhysicalAggregate {
                     return Ok(false);
                 };
                 spill.reserved.fetch_add(taken, Ordering::Relaxed);
-                *shared = Some(Arc::new(SharedGroups::new(table, later)));
+                *shared = Some(Arc::new(SharedGroups::new(table, later, groups, tables)));
             }
             match &*shared {
                 Some(shared) if !shared.closed.load(Ordering::Relaxed) => Arc::clone(shared),
@@ -10146,6 +10147,15 @@ impl PhysicalAggregate {
                     spill.memory.release(*bytes);
                 }
             }
+        }
+        // room that was taken for groups that did not come goes back
+        if let Some(spill) = &self.spill {
+            let unused = shared
+                .reserved
+                .lock()
+                .saturating_sub(shared.bytes.load(Ordering::Relaxed));
+            spill.memory.release(unused);
+            spill.reserved.fetch_sub(unused, Ordering::Relaxed);
         }
         let left: Vec<FinishedPartition> = shared
             .into_partitions()
