@@ -36,6 +36,10 @@
 - `arg_min(v, k, n)` and `arg_max(v, k, n)` skip rows whose value is NULL, and `bitstring_agg(x)` with GROUP BY gives all groups strings over the same range ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
 - `invoke` computes an argument such as `nextval('s')` or `random()` once, and comparisons whose answer is known in advance still run such calls ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
 - Correlated subqueries and LATERAL joins on a VARIANT column see the value of each row, also where another row has an equal value of another type ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- `count(s.*)` of a STRUCT column counts the rows where it is NULL behind an outer join too ([#245](https://github.com/pintaildb/pintaildb/pull/245)).
+- A CTE or table macro used inside a recursive CTE can define a CTE of the same name, and is read in its place ([#245](https://github.com/pintaildb/pintaildb/pull/245)).
+- Saved states of different aggregates, decimal scales, collations or orders are refused in one column, CASE or list, where mixing them gave wrong results ([#245](https://github.com/pintaildb/pintaildb/pull/245)).
+- `count(t.*)` over an outer or positional join counts the rows of a subquery, VALUES list, CTE or table function whose columns are all NULL too, and a window over groups counts `count(s.*)` of a STRUCT column by its rows ([#245](https://github.com/pintaildb/pintaildb/pull/245)).
 - Parameters of macros can be used in NEAREST joins, PIVOT and MATCH_RECOGNIZE ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - ORDER BY of UNION, INTERSECT and EXCEPT sorts by the right column where the select lists have a star or an UNNEST of a struct before it ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - `COLUMNS` over `t.*` selects only columns of `t`, and a column alias that is also the name of a later column no longer makes both unreadable ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
