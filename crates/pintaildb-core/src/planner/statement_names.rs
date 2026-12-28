@@ -79,6 +79,7 @@ pub fn for_each_table_name(statement: &mut Statement, f: &mut impl FnMut(&mut Qu
         }
         Statement::Update(update) => in_table(&mut update.table, f),
         Statement::Delete(delete) => in_table(&mut delete.table, f),
+        Statement::Merge(merge) => in_table(&mut merge.target, f),
         Statement::CreateTable(info) => {
             f(&mut info.name);
             if let Some(query) = &mut info.query {
@@ -97,7 +98,27 @@ pub fn for_each_table_name(statement: &mut Statement, f: &mut impl FnMut(&mut Qu
             Some(query) => in_query(query, f),
             None => f(&mut info.table),
         },
-        _ => {}
+        // these name no table, or find the database themselves (written out, so that a new kind of statement has to be
+        // put somewhere: one that is not sent to the database it writes is neither saved nor rolled back)
+        Statement::Vacuum { table: None, .. }
+        | Statement::Transaction { .. }
+        | Statement::Call(_)
+        | Statement::SetVariable { .. }
+        | Statement::ResetVariable { .. }
+        | Statement::Pragma(_)
+        | Statement::Prepare { .. }
+        | Statement::Execute { .. }
+        | Statement::Deallocate(_)
+        | Statement::Detach { .. }
+        | Statement::CopyDatabase { .. }
+        | Statement::Export { .. }
+        | Statement::Attach(_)
+        | Statement::Load(_)
+        | Statement::ExternalResource(_)
+        | Statement::Connect(_)
+        | Statement::Disconnect
+        | Statement::UpdateExtensions(_)
+        | Statement::Multi(_) => {}
     }
 }
 
@@ -176,7 +197,6 @@ pub fn referenced_names(statement: &mut Statement) -> Vec<pintaildb_parser::ast:
             add(&mut select_of(TableRef::empty(), exprs));
         }
         Statement::Merge(merge) => {
-            add(&mut select_of((*merge.target).clone(), Vec::new()));
             add(&mut select_of((*merge.source).clone(), Vec::new()));
         }
         _ => {}
