@@ -1440,6 +1440,8 @@ struct Writer<'a> {
     /// Of each table whose statistics the file has less of than they are (before v2.0.0, strings to 8 bytes), the
     /// statistics of each column as v2.0.0 writes them: until the database opens again, they are what a table has.
     pub(super) memory_statistics: HashMap<(String, String), Vec<Vec<u8>>>,
+    /// The trees of indexes that were copied, for the next checkpoint once the header is written.
+    copied_trees: Vec<super::index_data::CopiedTree>,
     /// How many segments each block holds, which the C++ baseline has to know to free them one by one.
     segments_in_block: HashMap<u64, u32>,
     /// The block that segments go into now, with how much of it they fill.
@@ -1934,6 +1936,7 @@ impl<'a> Writer<'a> {
             counted_distinct: Vec::new(),
             loaded: HashMap::new(),
             memory_statistics: HashMap::new(),
+            copied_trees: Vec::new(),
             segments_in_block: HashMap::new(),
             partial: std::collections::BTreeMap::new(),
             partial_count: 0,
@@ -3827,10 +3830,12 @@ impl<'a> Writer<'a> {
             let (pointer, rows, next_row_id) = self.write_table_data(table, &mut indexes)?;
             let mut storage = Vec::with_capacity(indexes.len());
             for index in &mut indexes {
-                storage.push(index.storage_info(self.buffer, |data| {
+                let info = index.storage_info(self.buffer, |data| {
                     let (block_id, offset) = self.place(data)?;
                     Ok(g::BlockPointer { block_id, offset })
-                })?);
+                })?;
+                self.copied_trees.extend(index.copied_tree(&info));
+                storage.push(info);
             }
             let mut s = serializer(self.version);
             s.write_object_value(|s| {
@@ -3980,6 +3985,9 @@ impl<'a> Writer<'a> {
             storage_compatibility: self.version.database_header_number(),
             ..blocks.header()
         })?;
+        for tree in std::mem::take(&mut self.copied_trees) {
+            tree.use_from_now_on();
+        }
         blocks.checkpointed(
             end,
             free.into_iter().collect(),

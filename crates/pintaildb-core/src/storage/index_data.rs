@@ -78,6 +78,20 @@ impl SavedTree {
     }
 }
 
+/// A tree that a checkpoint copied: where the next one finds it. This holds only once the header of the checkpoint is
+/// written, as that frees the blocks the tree was in; if the checkpoint fails before, the blocks of the copy are free.
+pub(super) struct CopiedTree {
+    key: Arc<UnboundKey>,
+    tree: Arc<SavedTree>,
+}
+
+impl CopiedTree {
+    /// The header is written.
+    pub fn use_from_now_on(self) {
+        *self.key.tree.lock() = Some(self.tree);
+    }
+}
+
 /// An index of a table and the tree it has so far, for a file of `version`.
 pub(super) struct TableIndex {
     pub name: String,
@@ -250,14 +264,20 @@ impl TableIndex {
         buffer: &BufferManager,
         place: impl FnMut(&[u8]) -> Result<g::BlockPointer>,
     ) -> Result<g::IndexStorageInfo> {
-        if let Some((unbound, tree)) = &self.saved {
-            let info = tree.copy(buffer, place)?;
-            // where the next checkpoint finds it, as this one frees the blocks it was in
-            *unbound.tree.lock() = Some(Arc::new(SavedTree::new(info.clone(), None, tree.version)));
-            return Ok(info);
+        if let Some((_, tree)) = &self.saved {
+            return tree.copy(buffer, place);
         }
         self.prepare()?;
         self.info(place)
+    }
+
+    /// Of an index whose tree was copied to where `info` says.
+    pub fn copied_tree(&self, info: &g::IndexStorageInfo) -> Option<CopiedTree> {
+        let (key, tree) = self.saved.as_ref()?;
+        Some(CopiedTree {
+            key: key.clone(),
+            tree: Arc::new(SavedTree::new(info.clone(), None, tree.version)),
+        })
     }
 
     fn info(&self, mut place: impl FnMut(&[u8]) -> Result<g::BlockPointer>) -> Result<g::IndexStorageInfo> {
