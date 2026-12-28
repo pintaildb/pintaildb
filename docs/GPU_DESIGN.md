@@ -1588,4 +1588,19 @@ Two keys with fewer than 32,768 groups no longer count as slow for a CPU of 5 th
 | by month, four processes of 22 runs at once | 5518 | 838 |
 | sum by 8 groups, four processes of 22 runs at once | 1192 | 326 |
 
-**Still slower:** two keys with nearly a group a row at 30M rows, 258 ms against 248; queries of 1M to 5M rows by up to 0.5 ms.
+**With fewer threads** the GPU saves more (ms, repeated runs):
+
+| Query | 4 threads: off | `auto` | 2 threads: off | `auto` |
+|---|---:|---:|---:|---:|
+| 30M rows, by month | 96 | 7 | 189 | 7 |
+| 30M rows, 4 sums | 25 | 9 | 47 | 9 |
+| 30M rows, 12,000 groups of two keys, 2 sums | 58 | 45 | 108 | 45 |
+| TPC-H Q1, scale 10 | 169 | 25 | 328 | 25 |
+| TPC-H Q6, scale 10 | 25 | 12 | 44 | 13 |
+
+**What still gets slower:**
+
+- A query's second run in a process, as its kernel is compiled meanwhile: 5% over 16 queries (958 against 1001 ms), at most 22 ms, for a
+  sum by 5M groups. The first run in a fresh shell takes the same time (1147 against 1159 ms), as do processes with one query.
+- Two keys with nearly a group a row, 30M rows: 4 to 9% at 8 threads (262 against 286 ms, or 248 against 258); with fewer it gains.
+- Queries of 1M to 5M rows by up to 0.5 ms; a sum by 5M groups of 2% of 1M rows with 2 threads by 2.6 ms.
