@@ -3,9 +3,10 @@
 //! it again, of that group.
 
 use super::common_subplan::{max_table_index, visit_bindings};
+use crate::planner::domain_keys::equal_values_are_identical;
 use crate::planner::expression::{BoundExpr, BoundExprKind, ColumnBinding};
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind as K};
-use pintaildb_common::types::{LogicalType, LogicalTypeId};
+use pintaildb_common::types::LogicalType;
 use std::collections::{BTreeSet, HashMap};
 
 /// What to do with a group: drop it for the group at `target`, and if it is computed, compute it of that group.
@@ -39,18 +40,6 @@ fn rewrite(mut op: LogicalOperator, next: &mut usize, remaps: &mut Vec<Remap>) -
         return aggregate(op, next, remaps);
     }
     op
-}
-
-/// `BaseTypeAllowsCollapse`: of floats and intervals, values that are equal can still differ (`0e0` and `-0e0`
-/// by `signbit`, `1 day` and `24 hours` by `datepart`).
-fn allows_collapse(ty: &LogicalType) -> bool {
-    match ty.id() {
-        LogicalTypeId::Float | LogicalTypeId::Double | LogicalTypeId::Interval => false,
-        _ => {
-            ty.struct_children().iter().all(|(_, child)| allows_collapse(child))
-                && ty.child_type().is_none_or(allows_collapse)
-        }
-    }
 }
 
 /// `CollectColumnRefBindings`: the single column `expr` reads, if it reads one.
@@ -111,7 +100,7 @@ fn aggregate(mut op: LogicalOperator, next: &mut usize, remaps: &mut Vec<Remap>)
         let Some(&target) = single_column(group).and_then(|binding| first.get(&binding)) else {
             continue;
         };
-        if !allows_collapse(&groups[target].return_type) {
+        if !equal_values_are_identical(&groups[target].return_type) {
             continue;
         }
         removals.push(Removal {

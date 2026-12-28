@@ -191,6 +191,9 @@ impl Pass {
             lower_aggregates.push(lower);
             upper_aggregates.push(upper);
         }
+        if *join_type == JoinType::Inner && arguments_can_fail(aggregates, |_| &join.children[aggregate_side]) {
+            return false;
+        }
         // from here on the rewrite does not fail
         let upper_groups: Vec<BoundExpr> = groups
             .iter()
@@ -324,6 +327,11 @@ impl Pass {
         else {
             return false;
         };
+        if arguments_can_fail(aggregates, |child| {
+            &join.children[expression_side(child, &sides).unwrap_or(0)]
+        }) {
+            return false;
+        }
         let mut lower: Vec<LowerSide> = Vec::with_capacity(2);
         for (side, side_keys) in keys.iter().enumerate() {
             let group_index = self.fresh();
@@ -963,10 +971,23 @@ fn finalized_type(state: &LogicalType) -> Option<LogicalType> {
     resolve_state(state).ok().map(|(_, ty)| ty)
 }
 
+/// Whether the argument of an aggregate can fail for a row of `input`, the side it reads: below an inner join it would
+/// run for the rows that the join removes too.
+fn arguments_can_fail<'a>(aggregates: &[BoundAggregate], input: impl Fn(&BoundExpr) -> &'a LogicalOperator) -> bool {
+    aggregates
+        .iter()
+        .flat_map(|aggregate| &aggregate.children)
+        .any(|child| super::rewriter::can_throw(child) && !super::statistics::cannot_fail_over(input(child), &[child]))
+}
+
 /// `DECanRepeatAggregateState`: a sum of 128-bit integers repeated could overflow where the
 /// rows themselves do not.
 fn can_repeat_state(aggregate: &BoundAggregate) -> bool {
     let name = aggregate.function.name.as_str();
+    // the product of a part to the power of its multiplicity can be infinite where the whole is 0
+    if name == "product" {
+        return false;
+    }
     if (name != "sum" && name != "avg") || aggregate.children.is_empty() {
         return true;
     }

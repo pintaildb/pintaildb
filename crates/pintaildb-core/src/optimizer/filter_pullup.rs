@@ -150,6 +150,10 @@ impl FilterPullup {
 
     /// `PullupFilter`.
     fn pullup_filter(&mut self, mut op: LogicalOperator) -> LogicalOperator {
+        // a volatile filter runs once for each row here, and above a join for others
+        if matches!(&op.kind, K::Filter { expressions } if expressions.iter().any(BoundExpr::is_volatile)) {
+            return self.finish_pullup(op);
+        }
         let child = op.children.pop().expect("a filter has a child");
         if self.can_pullup {
             let child = self.rewrite(child);
@@ -218,6 +222,9 @@ impl FilterPullup {
 
     /// `PullupInnerJoin`: the join becomes a cross product, its conditions filters above it.
     fn pullup_inner_join(&mut self, op: LogicalOperator) -> LogicalOperator {
+        if super::filter_pushdown::joins_on_volatile(&op) {
+            return self.finish_pullup(op);
+        }
         let mut op = self.pullup_both_side(op);
         let (mut expressions, op) = if let K::Filter { expressions } = &mut op.kind {
             let expressions = std::mem::take(expressions);
@@ -246,6 +253,10 @@ impl FilterPullup {
 
     /// `PullupProjection`.
     fn pullup_projection(&mut self, mut op: LogicalOperator) -> LogicalOperator {
+        // above the projection, a filter would no longer keep rows from its volatile expressions
+        if matches!(&op.kind, K::Projection { expressions, .. } if expressions.iter().any(BoundExpr::is_volatile)) {
+            return self.finish_pullup(op);
+        }
         let child = op.children.pop().expect("a projection has a child");
         op.children.push(self.rewrite(child));
         if self.filters.is_empty() {

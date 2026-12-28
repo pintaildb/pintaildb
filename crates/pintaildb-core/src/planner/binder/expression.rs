@@ -2849,6 +2849,9 @@ impl Binder<'_> {
                             function.args.len() - 1
                         )));
                     }
+                    if let Some(bound) = self.bind_volatile_invoke(body, &parameters, &arguments) {
+                        return Ok(bound);
+                    }
                     let mut body = (**body).clone();
                     super::macros::replace_in_expr(&mut body, &parameters, &arguments);
                     body.alias = expr.alias.clone();
@@ -4673,6 +4676,66 @@ impl Binder<'_> {
             let list = FunctionExpr::new("list_value", vec![operand]).into();
             let lambda = Expr::lambda(&[name], body.into());
             let results = FunctionExpr::new("list_transform", vec![list, lambda]).into();
+            let first = Expr::constant(Literal::integer(1));
+            self.bind_expression(&FunctionExpr::new("list_extract", vec![results, first]).into())
+                .ok()
+        };
+        let bound = bind();
+        if bound.is_none() {
+            self.aggregates = aggregates;
+            self.lambda_scopes.truncate(scopes);
+        }
+        bound
+    }
+
+    /// `invoke(lambda x: ..., a)` of a volatile `a`, which runs once whatever the body reads of `x`:
+    /// `list_transform([{'x': a}], lambda v: ...)[1]`. None where no argument is volatile, and where a lambda can't hold
+    /// the body.
+    fn bind_volatile_invoke(&mut self, body: &Expr, parameters: &[String], arguments: &[Expr]) -> Option<BoundExpr> {
+        use super::pivot::{has_subquery, has_window};
+        let calls = |argument: &Expr| {
+            let (mut has_call, mut has_unnest) = (false, false);
+            visit_expr_mut(&mut argument.clone(), &mut |e| {
+                if let ExprKind::Function(function) = &e.kind {
+                    has_call = true;
+                    has_unnest |= function.name.name.eq_ignore_ascii_case("unnest");
+                }
+            });
+            has_call && !has_unnest && !has_window(argument)
+        };
+        if has_subquery(body) || has_window(body) || !arguments.iter().any(calls) {
+            return None;
+        }
+        let mut name = "__invoke_arguments".to_string();
+        while body.to_string().contains(&name) || arguments.iter().any(|a| a.to_string().contains(&name)) {
+            name.push('_');
+        }
+        // what is bound for nothing leaves no aggregates behind
+        let (aggregates, scopes) = (self.aggregates.clone(), self.lambda_scopes.len());
+        let mut bind = || {
+            let mut once = FunctionExpr::new("struct_pack", Vec::new());
+            let mut read = arguments.to_vec();
+            for (at, argument) in arguments.iter().enumerate().filter(|(_, argument)| calls(argument)) {
+                if !self.bind_expression(argument).ok()?.is_volatile() {
+                    continue;
+                }
+                let field = format!("v{at}");
+                once.args.push(ast::FunctionArgument {
+                    name: field.clone(),
+                    expr: argument.clone(),
+                });
+                let row = Expr::column(vec![name.clone()]);
+                let value: Expr =
+                    FunctionExpr::new("struct_extract", vec![row, Expr::constant(Literal::string(field))]).into();
+                read[at] = value.with_alias(parameters[at].clone());
+            }
+            if once.args.is_empty() {
+                return None;
+            }
+            let mut body = body.clone();
+            super::macros::replace_in_expr(&mut body, parameters, &read);
+            let list = FunctionExpr::new("list_value", vec![once.into()]).into();
+            let results = FunctionExpr::new("list_transform", vec![list, Expr::lambda(&[name.clone()], body)]).into();
             let first = Expr::constant(Literal::integer(1));
             self.bind_expression(&FunctionExpr::new("list_extract", vec![results, first]).into())
                 .ok()

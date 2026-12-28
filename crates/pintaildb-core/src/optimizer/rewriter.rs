@@ -208,6 +208,7 @@ fn apply_rules(expr: &mut BoundExpr, root: Root, preimage: bool) -> bool {
         || comparison_simplification(expr)
         || cast_comparison_simplification(expr)
         || not_comparison_simplification(expr)
+        || between_null_input(expr)
         || not_conjunction_simplification(expr)
         || (root != Root::None && join_dependent_filter(expr))
         || (in_filter && predicate_factoring(expr))
@@ -543,7 +544,11 @@ fn list_comprehension_rewrite(expr: &mut BoundExpr) -> bool {
     result
         .clone()
         .walk_mut(&mut |e| reads_index |= matches!(e.kind, BoundExprKind::Reference(1)));
-    if reads_index || result.is_volatile() {
+    // a field that nothing reads goes, and with it what it does for each element
+    let unread_volatile = children
+        .iter()
+        .any(|child| child.is_volatile() && !std::ptr::eq(child, filter));
+    if reads_index || unread_volatile {
         return false;
     }
     let filter = filter.clone().cast_to(&LogicalType::BOOLEAN, false);
@@ -573,9 +578,10 @@ fn list_comprehension_rewrite(expr: &mut BoundExpr) -> bool {
     true
 }
 
-/// `GetSingleColumnBinding`: the one column a non-volatile expression reads.
+/// `GetSingleColumnBinding`: the one column an expression reads that may run for the rows of another alternative too: it
+/// is not volatile and cannot fail.
 fn single_column_binding(expr: &BoundExpr) -> Option<ColumnBinding> {
-    if expr.is_volatile() {
+    if expr.is_volatile() || can_throw(expr) {
         return None;
     }
     let mut found: Option<ColumnBinding> = None;
@@ -1274,6 +1280,8 @@ fn conjunction_simplification(expr: &mut BoundExpr, in_filter: bool) -> bool {
         match value {
             // FALSE and NULL have the same effect in filters
             None if and || !in_filter => index += 1,
+            // what comes before the constant runs for every row, and a volatile call among it still has to
+            Some(v) if v != and && children[..index].iter().any(BoundExpr::is_volatile) => index += 1,
             Some(v) if v != and => {
                 *expr = BoundExpr::constant(Value::boolean(v));
                 return true;
@@ -1647,6 +1655,25 @@ fn not_comparison_simplification(expr: &mut BoundExpr) -> bool {
     true
 }
 
+/// `NULL BETWEEN lower AND upper` is NULL whatever its bounds are, so what they compute cannot fail.
+fn between_null_input(expr: &mut BoundExpr) -> bool {
+    let BoundExprKind::Between {
+        input, lower, upper, ..
+    } = &expr.kind
+    else {
+        return false;
+    };
+    let foldable = lower.is_foldable() && upper.is_foldable();
+    if foldable || lower.is_volatile() || upper.is_volatile() || !input.is_foldable() {
+        return false;
+    }
+    if !try_evaluate_scalar(input).is_some_and(|value| value.is_null()) {
+        return false;
+    }
+    expr.kind = BoundExprKind::Constant(Value::null(LogicalType::BOOLEAN));
+    true
+}
+
 /// `NotConjunctionSimplificationRule`.
 fn not_conjunction_simplification(expr: &mut BoundExpr) -> bool {
     let BoundExprKind::Operator {
@@ -1795,7 +1822,12 @@ pub(crate) fn expressions_equal(a: &BoundExpr, b: &BoundExpr) -> bool {
         return false;
     }
     match (&a.kind, &b.kind) {
-        (K::Constant(x), K::Constant(y)) => x == y,
+        // functions tell equal values of some types apart, such as 0e0 and -0e0
+        (K::Constant(x), K::Constant(y)) => {
+            x == y
+                && (crate::planner::domain_keys::equal_values_are_identical(&a.return_type)
+                    || format!("{x:?}") == format!("{y:?}"))
+        }
         (K::ColumnRef { binding: x, depth: d }, K::ColumnRef { binding: y, depth: e }) => x == y && d == e,
         (K::Reference(x), K::Reference(y)) => x == y,
         (

@@ -84,6 +84,10 @@ fn push_into_cte(plan: &mut LogicalOperator, cte: usize) {
     let Some(op) = find_cte(plan, cte) else {
         return;
     };
+    // the definition runs for all its rows, whatever is read of them, if a call in it counts them
+    if op.children[0].is_volatile() {
+        return;
+    }
     let mut info = Info {
         filters: Vec::new(),
         all_filtered: true,

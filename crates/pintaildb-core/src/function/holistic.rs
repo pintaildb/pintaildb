@@ -889,7 +889,10 @@ fn positive_n(value: &Value, name: &str) -> Result<usize> {
 
 /// `min(x, n)` and `arg_min(a, b, n)`: the `n` values with the smallest keys, smallest first.
 fn extremes(rows: &[Value], ty: &LogicalType, greatest: bool, value: usize, key: usize, count: usize) -> Result<Value> {
-    let chosen: Vec<&Value> = rows.iter().filter(|row| !fields(row)[key].is_null()).collect();
+    let chosen: Vec<&Value> = rows
+        .iter()
+        .filter(|row| !fields(row)[key].is_null() && !fields(row)[value].is_null())
+        .collect();
     let Some(first) = chosen.first() else {
         return Ok(Value::null(ty.clone()));
     };
@@ -989,9 +992,13 @@ fn bitstring(rows: &[Value], ty: &LogicalType) -> Result<Value> {
                 [_, low, high] => low.as_i128().zip(high.as_i128()),
                 _ => None,
             };
-            (parts[0].as_i128().unwrap_or(0), range)
+            let value = parts[0].as_i128().ok_or_else(|| {
+                let value = parts[0].try_to_string().unwrap_or_default();
+                out_of_range(format!("Value {value} is too large for bitstring_agg"))
+            })?;
+            Ok((value, range))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let Some((_, given)) = numbers.first() else {
         return Ok(Value::null(ty.clone()));
     };
@@ -1009,7 +1016,7 @@ fn bitstring(rows: &[Value], ty: &LogicalType) -> Result<Value> {
             numbers.iter().map(|n| n.0).max().unwrap_or(0),
         ),
     };
-    let size = high - low + 1;
+    let size = high.checked_sub(low).map_or(0, |range| range.saturating_add(1));
     if !(1..=100_000_000).contains(&size) {
         return Err(out_of_range(format!(
             "The range between min and max value ({low} <-> {high}) is too large for bitstring aggregation"
