@@ -317,16 +317,11 @@ pub fn truncate_instant(zone: &Zone, part: DatePart, instant: i64) -> Result<i64
             e
         }
     })?;
-    // a truncation within the day keeps the offset of the instant, as clearing the time fields does not move it
-    // across a transition
+    // a truncation within the hour keeps the offset of the instant (`PreserveOffsets`); an hour that repeats when the
+    // clocks go back starts where a local time that occurs twice is, at its later occurrence
     if matches!(
         part,
-        DatePart::Hour
-            | DatePart::Minute
-            | DatePart::Second
-            | DatePart::Epoch
-            | DatePart::Milliseconds
-            | DatePart::Microseconds
+        DatePart::Minute | DatePart::Second | DatePart::Epoch | DatePart::Milliseconds | DatePart::Microseconds
     ) {
         return instant
             .checked_sub(local - truncated)

@@ -41,6 +41,10 @@
 - INSERT, UPDATE, DELETE and COPY inside `WITH` beside a `MERGE` are no longer dropped without an error: their changes were lost. They also
   work beside `CREATE TABLE ... AS` now ([#233](https://github.com/pintaildb/pintaildb/pull/233)).
 - Deeply nested CTEs, subqueries and parenthesized joins no longer take exponential time to parse ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
+- `date_trunc`, `date_diff` and filters on `date_sub` are right around changes of the clocks, at the ends of months and in zones with half hours, and `TRY_CAST` of a TIMESTAMP WITH TIME ZONE gives NULL where the calendar has no such date ([#242](https://github.com/pintaildb/pintaildb/pull/242)).
+- `least` and `greatest` of TIME WITH TIME ZONE compare the times at UTC, time zone offsets over 23:59 are refused, casts of BIGNUM to DOUBLE give the nearest value, and the smallest HUGEINT no longer passes for a DECIMAL ([#242](https://github.com/pintaildb/pintaildb/pull/242)).
+- `fill` past the last known values gives exact results for large integers, and NULL where they do not fit the type ([#242](https://github.com/pintaildb/pintaildb/pull/242)).
+- Casts of a DECIMAL to a smaller scale, such as DECIMAL(38, 10) to DECIMAL(38, 0), no longer refuse some large values that fit ([#242](https://github.com/pintaildb/pintaildb/pull/242)).
 - INSERT, UPDATE and DELETE in a WITH clause can read the CTEs before them ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
 - `to_json` and JSON files write a DECIMAL such as `0.5::DECIMAL(18,18)` with its leading zero ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
 - `read_csv` accepts a JSON array for `names` ([#239](https://github.com/pintaildb/pintaildb/pull/239)).

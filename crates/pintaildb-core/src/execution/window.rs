@@ -2724,7 +2724,20 @@ impl<'a> Evaluation<'a> {
                 pintaildb_common::types::PhysicalType::Float | pintaildb_common::types::PhysicalType::Double
             );
             let hugeint = window.return_type.physical_type() == pintaildb_common::types::PhysicalType::Int128;
-            let value = if hugeint && (0.0..=1.0).contains(&along_line) {
+            // beyond the last known values, integers go on along the exact line (`TryExtrapolateInteger`)
+            let exact = exact_ratio(&along[*position], &along[p0], &along[p1])
+                .filter(|(n, d)| *n < 0 || n.unsigned_abs() > *d)
+                .or_else(|| ratio_of(along_line).filter(|_| !(0.0..=1.0).contains(&along_line)));
+            let beyond = exact.is_some() || !(0.0..=1.0).contains(&along_line);
+            let value = if let Some((low, high)) = ends_of_integers(&values[p0], &values[p1]).filter(|_| beyond) {
+                match extrapolated(low, high, exact) {
+                    Some(value) => evaluate_scalar(
+                        &BoundExpr::constant(Value::new(LogicalType::HUGEINT, ValueData::Int128(value))?)
+                            .cast_to(&window.return_type, true),
+                    )?,
+                    None => Value::null(window.return_type.clone()),
+                }
+            } else if hugeint && (0.0..=1.0).contains(&along_line) {
                 // `InterpolateOperator::Operation(hugeint_t)`: from the exact difference, which can overflow
                 let (Some(lo), Some(hi)) = (values[p0].as_i128(), values[p1].as_i128()) else {
                     continue;
@@ -2762,6 +2775,75 @@ impl<'a> Evaluation<'a> {
         }
         all.iter().try_for_each(|value| result.push(value))
     }
+}
+
+/// Two integers of at most 64 bits.
+fn ends_of_integers(low: &Value, high: &Value) -> Option<(i128, i128)> {
+    let of = |value: &Value| {
+        let narrow = value.logical_type().is_integral()
+            && !matches!(
+                value.logical_type().id(),
+                LogicalTypeId::HugeInt | LogicalTypeId::UHugeInt
+            );
+        value.as_i128().filter(|_| narrow)
+    };
+    Some((of(low)?, of(high)?))
+}
+
+/// How far `x` is along the way from `x0` to `x1`, as a numerator and a denominator above 0, for integers of at most 64
+/// bits, whose differences a double can round.
+fn exact_ratio(x: &Value, x0: &Value, x1: &Value) -> Option<(i128, u128)> {
+    let (start, end) = ends_of_integers(x0, x1)?;
+    let (at, _) = ends_of_integers(x, x)?;
+    let (n, d) = (at - start, end - start);
+    (d != 0).then(|| (n * d.signum(), d.unsigned_abs()))
+}
+
+/// The same for a finite double, to its last bit; none where its size is 2^64 or more.
+fn ratio_of(slope: f64) -> Option<(i128, u128)> {
+    if !slope.is_finite() || slope.abs() >= 2f64.powi(64) {
+        return None;
+    }
+    // so small that any distance times it rounds to 0
+    if slope.abs() <= 2f64.powi(-65) {
+        return Some((0, 1));
+    }
+    let bits = slope.abs().to_bits();
+    let mantissa = i128::from((bits & ((1 << 52) - 1)) | (1 << 52));
+    let exponent = (bits >> 52) as i32 - 1075;
+    let numerator = if slope < 0.0 { -mantissa } else { mantissa };
+    Some(match exponent {
+        0.. => (numerator << exponent, 1),
+        _ => (numerator, 1 << -exponent),
+    })
+}
+
+/// `TryExtrapolateInteger`: `low + (high - low) * ratio`, rounded once from the smaller of the two, to even in the middle;
+/// none for no ratio, and where the distance to the smaller one does not fit in 64 bits.
+fn extrapolated(low: i128, high: i128, ratio: Option<(i128, u128)>) -> Option<i128> {
+    let (numerator, denominator) = ratio?;
+    if numerator == 0 {
+        return Some(low);
+    }
+    let product = (high - low).unsigned_abs().checked_mul(numerator.unsigned_abs())?;
+    let negative = numerator < 0;
+    let (mut offset, rest) = (product / denominator, product % denominator);
+    let delta = (high - low).unsigned_abs();
+    let mut below = negative;
+    if low > high {
+        offset = if negative {
+            delta + offset
+        } else {
+            offset.checked_sub(delta)?
+        };
+        below = !negative;
+    }
+    if rest > denominator - rest || (rest == denominator - rest && offset % 2 == 1) {
+        offset += 1;
+    }
+    let offset = i128::from(u64::try_from(offset).ok()?);
+    let anchor = low.min(high);
+    Some(if below { anchor - offset } else { anchor + offset })
 }
 
 /// The number a value stands for, the unscaled one for DECIMAL.

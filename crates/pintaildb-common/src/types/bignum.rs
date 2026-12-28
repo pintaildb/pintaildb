@@ -186,14 +186,17 @@ pub fn to_string(bignum: &[u8]) -> String {
 
 /// `Bignum::BignumToDouble`: `None` if the value does not fit a double.
 pub fn to_f64(bignum: &[u8]) -> Option<f64> {
-    let mut result = 0.0;
-    for (position, byte) in magnitude(bignum).iter().rev().enumerate() {
-        result += f64::from(*byte) * 256f64.powi(position as i32);
-    }
-    if is_negative(bignum) {
-        result = -result;
-    }
-    result.is_finite().then_some(result)
+    let bytes = magnitude(bignum);
+    let bytes = trimmed(&bytes);
+    // the first 16 bytes hold more digits than a double: of the others, only whether there is anything matters for
+    // the nearest one
+    let (first, rest) = bytes.split_at(bytes.len().min(16));
+    let first = first.iter().fold(0u128, |acc, b| acc << 8 | u128::from(*b));
+    let sticky = u128::from(rest.iter().any(|b| *b != 0));
+    let result = (first | sticky) as f64 * 2f64.powi(8 * rest.len() as i32);
+    result
+        .is_finite()
+        .then_some(if is_negative(bignum) { -result } else { result })
 }
 
 /// The value's sign and magnitude, if the magnitude fits 128 bits.

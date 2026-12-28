@@ -356,17 +356,14 @@ pub(crate) fn is_consistent_within_query(
 /// year 0 and count down in era 0. What is left:
 /// - `epoch`, `epoch_ms`, `epoch_us` and `epoch_ns` read the instant
 /// - `date_trunc` to a second or less, as offsets are whole seconds
-/// - `date_diff` and `date_sub` in parts of elapsed time, which are taken between the instants, whichever comes first
+/// - `date_sub` in parts of elapsed time, which are taken between the instants, whichever comes first, and `date_diff` in
+///   those that do not depend on the offset
 /// - `time_bucket` of a width without months or days, also between the instants
 /// - `era` and `isoyear`, as no clock went back over the start of year 1, nor over that of an ISO year in any zone
 pub(crate) fn icu_monotone(name: &str, children: &[BoundExpr], types: &[LogicalType]) -> bool {
     let zoned = types
         .iter()
         .any(|t| matches!(t.id(), LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs));
-    // without ICU the parts of TIMESTAMPTZ are not used for pruning either way: the rule needs no session
-    if !zoned {
-        return true;
-    }
     let part = || match children.first().map(|c| &c.kind) {
         Some(BoundExprKind::Constant(value)) if !value.is_null() => value
             .try_to_string()
@@ -376,12 +373,27 @@ pub(crate) fn icu_monotone(name: &str, children: &[BoundExpr], types: &[LogicalT
     };
     use pintaildb_common::types::DatePart as P;
     let elapsed = |part| crate::function::icu::functions::is_elapsed(part);
+    // without ICU the parts of TIMESTAMPTZ are not used for pruning either way: the rule needs no session
+    if !zoned {
+        // whole months depend on the day of the month of both: a month from January 30 is over on February 28 or 29, but
+        // from February 29 back to January 29 it is not yet
+        return !matches!(name, "date_sub" | "datesub")
+            || part().is_some_and(|part| {
+                elapsed(part)
+                    || matches!(
+                        part,
+                        P::Week | P::YearWeek | P::Day | P::Dow | P::IsoDow | P::Doy | P::JulianDay
+                    )
+            });
+    }
     match name {
         "year" | "decade" | "century" | "millennium" | "yearweek" | "quarter" | "month" | "week" | "weekofyear"
         | "day" | "dayofmonth" | "dayofyear" | "doy" | "hour" | "minute" | "second" | "millisecond" | "microsecond"
         | "nanosecond" | "last_day" => false,
         "date_trunc" | "datetrunc" => matches!(part(), Some(P::Second | P::Epoch | P::Milliseconds | P::Microseconds)),
-        "date_diff" | "datediff" | "date_sub" | "datesub" => part().is_some_and(elapsed),
+        // the hours and minutes of `date_diff` are those of the local time
+        "date_diff" | "datediff" => matches!(part(), Some(P::Second | P::Epoch | P::Milliseconds | P::Microseconds)),
+        "date_sub" | "datesub" => part().is_some_and(elapsed),
         "time_bucket" => {
             let width = children.first().map(|c| &c.kind);
             children.len() == 2
