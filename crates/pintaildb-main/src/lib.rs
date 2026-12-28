@@ -1667,7 +1667,7 @@ impl DatabaseInstance {
             let has_tree = key.tree.lock().as_ref().is_some_and(|tree| tree.is_of(version));
             (!has_tree).then(|| {
                 format!(
-                    "The key of index \"{}\" of table \"{}\" can't be evaluated: {}",
+                    "The key of index \"{}\" of table \"{}\" can't be evaluated (dropping the index helps): {}",
                     index.name,
                     table.name,
                     key.reason()

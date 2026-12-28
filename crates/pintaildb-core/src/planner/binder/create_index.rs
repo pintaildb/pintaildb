@@ -305,7 +305,7 @@ impl Binder<'_> {
         Err(Error::new(
             ErrorKind::Catalog,
             format!(
-                "Cannot change table {}, as the key of its index {} can't be evaluated: {}",
+                "Cannot change table {}, as the key of its index {} can't be evaluated (dropping the index helps): {}",
                 sql_quoted_identifier(&table.name),
                 sql_quoted_identifier(&index.name),
                 key.reason()
