@@ -22,7 +22,7 @@ fn binder_error(message: impl Into<String>) -> Error {
 
 /// The error of a statement of a copied or imported database. Files of older versions can have an index whose key a new
 /// one is refused, and it says which of them has to go.
-fn of_copied_index(statement: &Statement, error: Error) -> Error {
+pub(super) fn of_copied_index(statement: &Statement, error: Error) -> Error {
     match statement {
         Statement::Create(info)
             if matches!(info.kind, CreateKind::Index { .. }) && error.message.starts_with("Index keys cannot") =>
@@ -625,9 +625,9 @@ impl ClientContext {
         Ok(result)
     }
 
-    /// `PragmaImportDatabase`: runs `schema.sql`, then the COPY statements of `load.sql` on the
+    /// `PragmaImportDatabase`: the statements of `schema.sql`, then the COPY statements of `load.sql` on the
     /// files next to it.
-    pub(super) fn import_database(&mut self, directory: &str) -> Result<MaterializedQueryResult> {
+    pub(super) fn import_statements(&self, directory: &str) -> Result<Vec<Statement>> {
         let access = self.file_access();
         let read = |name: &str| -> Result<String> {
             let path = join_path(directory, name);
@@ -656,13 +656,16 @@ impl ClientContext {
             copy.file_path = join_path(directory, &name);
             statements.push(Statement::Copy(copy));
         }
-        let mut result = Self::success();
-        for statement in &statements {
-            result = self
-                .execute_statement(statement)
-                .map_err(|e| of_copied_index(statement, e))?;
+        // they run as one, in one transaction, which a transaction statement would end or take over
+        if statements.len() > 1
+            && let Some(statement) = statements.iter().find(|s| matches!(s, Statement::Transaction { .. }))
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("A statement that expands into several cannot contain a transaction statement: {statement}"),
+            ));
         }
-        Ok(result)
+        Ok(statements)
     }
 }
 
