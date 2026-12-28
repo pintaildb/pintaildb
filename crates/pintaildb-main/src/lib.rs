@@ -2886,8 +2886,34 @@ fn written_name(statement: &Statement) -> Option<&QualifiedName> {
         Statement::Update(update) => in_table(&update.table),
         Statement::Delete(delete) => in_table(&delete.table),
         Statement::CreateTable(info) if !info.temporary => Some(&info.name),
+        Statement::Merge(merge) => in_table(&merge.target),
         Statement::Copy(info) if info.is_from => Some(&info.table),
-        _ => None,
+        Statement::Explain { statement, .. } => written_name(statement),
+        // the name they give first is that of what they write
+        Statement::Create(_) | Statement::Drop(_) | Statement::Alter(_) => None,
+        // these write no table, or find its database themselves
+        Statement::CreateTable(_)
+        | Statement::Copy(_)
+        | Statement::Select(_)
+        | Statement::Vacuum { .. }
+        | Statement::Transaction { .. }
+        | Statement::Call(_)
+        | Statement::SetVariable { .. }
+        | Statement::ResetVariable { .. }
+        | Statement::Pragma(_)
+        | Statement::Prepare { .. }
+        | Statement::Execute { .. }
+        | Statement::Deallocate(_)
+        | Statement::Detach { .. }
+        | Statement::CopyDatabase { .. }
+        | Statement::Export { .. }
+        | Statement::Attach(_)
+        | Statement::Load(_)
+        | Statement::ExternalResource(_)
+        | Statement::Connect(_)
+        | Statement::Disconnect
+        | Statement::UpdateExtensions(_)
+        | Statement::Multi(_) => None,
     }
 }
 
