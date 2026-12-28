@@ -266,6 +266,9 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     fn combine_local(&self, _local: LocalSinkState) -> Result<()> {
         unreachable!("{} is not a parallel sink", self.name())
     }
+    /// The thread of `local` is to sink the rows of a morsel, after which `left` are still to be taken by any thread: for a
+    /// sink that goes by how many rows are to come. Not told where that is not known.
+    fn morsel_taken_local(&self, _local: &mut LocalSinkState, _left: usize) {}
     /// The thread of `local` sank all of morsel `batch` (`PhysicalOperator::NextBatch`), which may have had no rows.
     fn batch_done_local(&self, _local: &mut LocalSinkState, _batch: usize) -> Result<()> {
         Ok(())
@@ -5769,6 +5772,8 @@ struct AggregateSinkState {
     entries_off: bool,
     /// how many times it was asked if its groups go to the shared tables before its own is full ([`SHARED_SURE`])
     asked_early: usize,
+    /// what the thread knows of how much input is left
+    morsels: Option<Morsels>,
     /// of a thread, what the values of the morsel take that it collects for each digest ([`PhysicalAggregate::digests`])
     collected: Vec<super::ordered_digests::Collected>,
 }
@@ -6005,6 +6010,7 @@ impl AggregateSinkState {
             entries: None,
             entries_off: false,
             asked_early: 0,
+            morsels: None,
             collected: Vec::new(),
         }
     }
@@ -6316,6 +6322,26 @@ impl FoldingRows {
 
 /// How much the states that keep a row per value are counted to take before it is looked up what they do take.
 const RECOUNT_BYTES: usize = 1 << 20;
+
+/// How far the input of an aggregate is, as one thread knows it when it takes a morsel of it.
+#[derive(Debug, Clone, Copy)]
+struct Morsels {
+    /// those no thread has taken yet
+    left: usize,
+    /// those this thread is done with, and the rows it got of them
+    done: usize,
+    done_rows: usize,
+}
+
+impl Morsels {
+    /// How many rows are about to come to a thread that got `rows`, one of `threads`: of the morsel it is at, and its part
+    /// of those left, if they have as many as those it is done with. Not known before it is done with one.
+    fn rows_to_come(&self, rows: usize, threads: usize) -> Option<usize> {
+        let each = self.done_rows.checked_div(self.done)?;
+        let here = each.saturating_sub(rows - self.done_rows);
+        Some(here + each * self.left / threads.max(1))
+    }
+}
 
 /// What the states that keep a row per value ([`crate::function::aggregates::AggregateFunction::condenses`]) were counted
 /// to take, by the rows they saw, since what they do take was last looked up.
@@ -8710,6 +8736,26 @@ impl PhysicalOperator for PhysicalAggregate {
         }
         Ok(())
     }
+    fn morsel_taken_local(&self, local: &mut LocalSinkState, left: usize) {
+        // (a sink that keeps rows by morsel has another state)
+        let Some(states) = local.downcast_mut::<Vec<AggregateSinkState>>() else {
+            return;
+        };
+        for state in states {
+            state.morsels = Some(match state.morsels {
+                None => Morsels {
+                    left,
+                    done: 0,
+                    done_rows: 0,
+                },
+                Some(before) => Morsels {
+                    left,
+                    done: before.done + 1,
+                    done_rows: state.sink_rows,
+                },
+            });
+        }
+    }
     fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
         if let Some(ordered) = &self.ordered {
             let morsel = std::mem::replace(morsel_of(local)?, ordered.collect());
@@ -9761,6 +9807,13 @@ impl PhysicalAggregate {
             return Ok(false);
         }
         state.asked_early = asks;
+        // adding the groups a thread has to the shared tables takes several times as long as its rows took, which fewer
+        // rows than those don't make up for
+        let to_come = (state.morsels)
+            .and_then(|morsels| morsels.rows_to_come(state.sink_rows, super::temporary::current().threads()));
+        if !full && to_come.is_some_and(|rows| rows < state.sink_rows) {
+            return Ok(false);
+        }
         let Some(spill) = self.spill.as_ref().filter(|_| !table.has_ordered()) else {
             return Ok(false);
         };
@@ -13952,6 +14005,16 @@ mod tests {
             assert!(chosen(name, LogicalType::DOUBLE, None, 8));
             assert!(chosen(name, LogicalType::BIGINT, few, 8));
         }
+    }
+
+    #[test]
+    fn rows_to_come_are_told_from_those_of_morsels_done() {
+        let morsels = |left, done, done_rows| Morsels { left, done, done_rows };
+        assert_eq!(morsels(40, 0, 0).rows_to_come(500, 8), None);
+        // 1000 rows a morsel: 700 of this one, and a fourth of the 8000 of the others
+        assert_eq!(morsels(8, 3, 3000).rows_to_come(3300, 4), Some(2700));
+        assert_eq!(morsels(0, 3, 3000).rows_to_come(4500, 4), Some(0));
+        assert_eq!(morsels(8, 3, 0).rows_to_come(0, 4), Some(0));
     }
 
     #[test]
