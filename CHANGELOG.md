@@ -57,6 +57,13 @@
 - In the notebook, Explain analyze, export, and a chart or filter of the whole result no longer run a statement again
   when it writes after `WITH`, such as `WITH c AS (...) INSERT ...`: each repeated the write ([#225](https://github.com/pintaildb/pintaildb/pull/225)).
 - Generated columns read the right columns after an earlier column is dropped, UPDATE refuses values they cannot be computed from, and they match a GROUP BY of their expression ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- A database opens again, with the same values, after a crash that follows an `ALTER TABLE ... TYPE ... USING` whose expression used `random()`, a temporary macro, a macro of another database or a setting of the connection ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
+- A database with an index whose key uses a temporary macro, or one of another database, can be written again after it is reopened; only the table of the index waits until the macro is there ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
+- Damaged database files give an error that names the damage in more cases, instead of an internal error, a wrong `NULL` or gigabytes of memory, and a committed change in the write-ahead log that can't be read is no longer dropped silently ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
+- A transaction can no longer commit duplicates into a UNIQUE index that another connection created while it was open ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
+- In a transaction that adds a PRIMARY KEY to a table it wrote to, `ORDER BY` and `rank()` give the right order, and a foreign key on that table works ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
+- What `COPY FROM DATABASE` copied is still there after a crash, and a ROLLBACK undoes it ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
+- CREATE INDEX refuses keys that depend on the day or the time zone, such as `age(t)` or `to_json` of a list of TIMESTAMPTZ ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
 - ALTER TABLE ... ALTER ... TYPE looks up types and macros in the schema of the table first, so it no longer depends on the current schema ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 - Views on a query with an ORDER BY or LIMIT around another one keep both in their text, and COMMENT reads the escapes of `E'...'` strings ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 - Fields can be added to structs that contain a struct without fields, and a struct is refused as the default of a new list or map field ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
