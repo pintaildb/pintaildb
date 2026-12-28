@@ -4449,6 +4449,7 @@ impl Binder<'_> {
             return Err(binder_error(error));
         };
         let table = table.clone();
+        self.check_index_keys(&table)?;
         let row_id = ColumnBinding::new(*table_index, table.columns.len());
         Ok((plan, table, row_id))
     }
@@ -4769,6 +4770,7 @@ impl Binder<'_> {
         let table = self
             .catalog
             .get_table(self.schema_of(&insert.table)?.as_deref(), &insert.table.name)?;
+        self.check_index_keys(&table)?;
         self.note_default_sequences(&table)?;
         // the defaults of a table of a nested schema are bound in that schema
         if table.schema.contains(crate::catalog::SCHEMA_PATH_SEPARATOR) && self.search_schema.is_none() {

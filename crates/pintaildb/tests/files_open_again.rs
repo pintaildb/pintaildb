@@ -193,7 +193,7 @@ fn entries_that_are_gone_do_not_close_the_file() {
     assert_eq!(ask(&mut c, "SELECT DISTINCT g FROM g"), "10");
 }
 
-/// Without the key of an index, neither its table nor a checkpoint can be written, so such a file can be read.
+/// Without the key of an index its table cannot be written, but everything else can.
 #[test]
 fn an_index_with_a_key_that_is_gone_leaves_the_file_readable() {
     let file = path("index.db");
@@ -209,18 +209,19 @@ fn an_index_with_a_key_that_is_gone_leaves_the_file_readable() {
     for _ in 0..2 {
         let mut c = open(&file);
         assert_eq!(ask(&mut c, "FROM i WHERE a > 1"), "2");
-        assert_eq!(ask(&mut c, "FROM other"), "3");
-        for sql in ["INSERT INTO other VALUES (4)", "DROP INDEX ix"] {
-            let error = error(&mut c, sql);
-            assert!(error.contains("can only be read"), "{sql}: {error}");
-            assert!(error.contains("Index \"ix\" of table \"i\""), "{sql}: {error}");
-            assert!(
-                error.contains("Function with name of_session does not exist"),
-                "{sql}: {error}"
-            );
-        }
-        ask(&mut c, "CHECKPOINT");
+        assert_eq!(ask(&mut c, "SELECT DISTINCT a FROM other"), "3");
+        let error = error(&mut c, "INSERT INTO i VALUES (4)");
+        assert!(
+            error.contains("Function with name of_session does not exist"),
+            "{error}"
+        );
+        ask(&mut c, "INSERT INTO other VALUES (3); CHECKPOINT");
     }
+    let mut c = open(&file);
+    assert_eq!(ask(&mut c, "SELECT count(*) FROM other"), "3");
+    ask(&mut c, "DROP INDEX ix; INSERT INTO i VALUES (4)");
+    drop(c);
+    assert_eq!(ask(&mut open(&file), "SELECT count(*) FROM i"), "3");
 }
 
 /// Views and macros with set operations, by name and what each gives.

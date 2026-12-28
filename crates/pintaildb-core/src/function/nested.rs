@@ -524,7 +524,10 @@ fn union_tag(args: &DataChunk, result: &mut Vector) -> Result<()> {
     row_wise(args, result, |row| {
         Ok(match row[0].data() {
             ValueData::Struct(fields) => match fields[0].as_i128() {
-                Some(tag) => Value::enum_value(&ty, tag as usize),
+                Some(tag) => match usize::try_from(tag) {
+                    Ok(tag) if tag < ty.enum_values().len() => Value::enum_value(&ty, tag),
+                    _ => return Err(pintaildb_common::value::union_tag_error(tag, ty.enum_values().len())),
+                },
                 None => Value::null(ty.clone()),
             },
             _ => Value::null(ty.clone()),

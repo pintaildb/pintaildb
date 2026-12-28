@@ -195,7 +195,7 @@ impl Binder<'_> {
                         ),
                     ));
                 };
-                let types: Vec<LogicalType> = index.expressions.iter().map(|e| e.return_type.clone()).collect();
+                let types: Vec<LogicalType> = index.key_expressions().iter().map(|e| e.return_type.clone()).collect();
                 (types, format!("index {}", sql_quoted_identifier(name)))
             }
             IndexChoice::Constraint { kind, columns } => {

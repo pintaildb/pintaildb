@@ -90,6 +90,8 @@ const SCALAR_TYPES: [LogicalTypeId; 30] = {
     ]
 };
 const DECIMAL_CODE: u8 = 255;
+/// The code of what is no value: the message of the error that reading it is.
+const DAMAGED_CODE: u8 = 254;
 
 impl VariantNode {
     /// `ConvertToVariant`.
@@ -232,6 +234,15 @@ impl VariantNode {
             Self::Scalar(value) if depth < 128 => Ok(escape_nested_string(&value.try_to_string()?, false)),
             other => other.render_at(depth),
         }
+    }
+
+    /// A value that a damaged file has nothing readable for: everything that decodes it fails with `message`, while the
+    /// rows around it can be read. It is never written.
+    pub fn encode_damaged(message: &str) -> Vec<u8> {
+        let mut out = vec![SCALAR_TAG, DAMAGED_CODE];
+        out.extend_from_slice(&(message.len() as u32).to_le_bytes());
+        out.extend_from_slice(message.as_bytes());
+        out
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -417,6 +428,11 @@ impl Reader<'_> {
         if code == DECIMAL_CODE {
             let [width, scale] = self.take::<2>()?;
             return Value::decimal(i128::from_le_bytes(self.take::<16>()?), width, scale);
+        }
+        if code == DAMAGED_CODE {
+            let length = self.length()?;
+            let message = String::from_utf8_lossy(self.slice(length)?).into_owned();
+            return Err(Error::new(ErrorKind::DataCorruption, message));
         }
         let id = SCALAR_TYPES[code as usize];
         let ty = LogicalType::new(id);
@@ -718,8 +734,14 @@ impl Physical {
                 }
             }
             physical_type::DECIMAL => {
-                let width = read_varint(data, &mut at)? as u8;
-                let scale = read_varint(data, &mut at)? as u8;
+                let (width, scale) = (read_varint(data, &mut at)?, read_varint(data, &mut at)?);
+                if !(1..=38).contains(&width) || scale > width {
+                    return Err(Error::new(
+                        ErrorKind::DataCorruption,
+                        format!("Variant DECIMAL value has an invalid width ({width}) and scale ({scale})"),
+                    ));
+                }
+                let (width, scale) = (width as u8, scale as u8);
                 let unscaled = match width {
                     0..=4 => i128::from(i16::from_le_bytes(take(&mut at, 2)?.try_into().expect("2 bytes"))),
                     5..=9 => i128::from(i32::from_le_bytes(take(&mut at, 4)?.try_into().expect("4 bytes"))),

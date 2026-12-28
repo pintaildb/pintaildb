@@ -592,7 +592,11 @@ pub(super) fn scan_table_column(
     ty: &LogicalType,
     rows: usize,
 ) -> Result<Vector> {
-    scan_column_as(buffer, column, ty, rows, true)
+    let vector = scan_column_as(buffer, column, ty, rows, true)?;
+    if super::checked_values::holds_enums(ty) {
+        super::checked_values::check_enums(&vector, rows)?;
+    }
+    Ok(vector)
 }
 
 fn scan_column_as(
@@ -655,10 +659,18 @@ fn scan_column_as(
                     &shredded.get_value(row),
                     shredded_type,
                     &stored.get_value(row),
-                )?,
-                None => pintaildb_common::variant::VariantNode::from_unshredded(&stored.get_value(row))?,
+                ),
+                None => pintaildb_common::variant::VariantNode::from_unshredded(&stored.get_value(row)),
             };
-            vector.set_value(row, &Value::new(ty.clone(), ValueData::Bytes(node.encode()))?)?;
+            // a value that can't be read fails what uses it, not the rows around it
+            let bytes = match node {
+                Ok(node) => node.encode(),
+                Err(error) if error.kind == pintaildb_common::ErrorKind::DataCorruption => {
+                    pintaildb_common::variant::VariantNode::encode_damaged(&error.message)
+                }
+                Err(error) => return Err(error),
+            };
+            vector.set_value(row, &Value::new(ty.clone(), ValueData::Bytes(bytes))?)?;
         }
         if shredded.is_some() {
             vector.set_shredded();
@@ -1384,6 +1396,9 @@ impl DiskTable {
                 }
             }
         }
+        if super::checked_values::holds_enums(ty) {
+            super::checked_values::check_enums(&vector, rows.len())?;
+        }
         Ok(Some(vector))
     }
 }
@@ -1987,6 +2002,25 @@ pub(super) fn column_blocks(column: &PersistentColumn, blocks: &mut Vec<u64>) {
     for child in &column.children {
         column_blocks(child, blocks);
     }
+}
+
+/// The blocks that a row group in a log says its columns are in, whatever they are.
+pub(super) fn named_blocks(column: &PersistentColumn, visit: &mut impl FnMut(i64) -> Result<()>) -> Result<()> {
+    for pointer in &column.pointers {
+        let overflow = pointer.overflow_blocks.iter().copied();
+        // a segment without a block has none (`INVALID_BLOCK`)
+        for block in std::iter::once(pointer.block_id)
+            .chain(overflow)
+            .filter(|block| *block != -1)
+        {
+            visit(block)?;
+        }
+    }
+    let parts = column.validity.as_deref().into_iter().chain(&column.children);
+    for part in parts {
+        named_blocks(part, visit)?;
+    }
+    Ok(())
 }
 
 /// `PersistentCollectionData::Deserialize`.

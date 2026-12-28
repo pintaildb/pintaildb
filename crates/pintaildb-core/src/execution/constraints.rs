@@ -360,6 +360,38 @@ pub(crate) fn check_all_keys(table: &TableCatalogEntry, rows: &ColumnDataCollect
     build_keys(table, rows, 0, true).map(drop)
 }
 
+/// Fails if `rows` of `table` can't be in `index`: a key repeats that has to be unique, or can't be computed.
+pub(crate) fn check_index(
+    table: &TableCatalogEntry,
+    index: &crate::catalog::IndexCatalogEntry,
+    rows: &ColumnDataCollection,
+) -> Result<()> {
+    if !index.unique && !index.key_expressions().iter().any(crate::optimizer::can_throw) {
+        return Ok(());
+    }
+    let key = TableKey {
+        columns: index.columns.clone(),
+        expressions: Some(index.key_expressions().to_vec()),
+        names: index.names.clone(),
+        primary_key: false,
+        deferred: false,
+    };
+    let mut found = new_keys(table, &key);
+    let mut position = 0;
+    for chunk in rows.chunks() {
+        for (row, row_key) in keys_of(&key, chunk)?.into_iter().enumerate() {
+            if index.unique
+                && let Some(row_key) = row_key
+                && found.insert(&row_key, position + row)?.is_some()
+            {
+                return Err(duplicate_key(&key, chunk, row, true)?);
+            }
+        }
+        position += chunk.len();
+    }
+    Ok(())
+}
+
 /// That the DEFERRED keys of `table` hold among `rows`, as a commit checks them, or among those
 /// whose position `among` takes.
 pub fn check_deferred_keys(
@@ -409,11 +441,13 @@ pub(crate) fn current_keys<'a>(
 
 /// Which of the indexes of [`build_keys`] holds exactly `columns`.
 pub(super) fn index_of(table: &TableCatalogEntry, columns: &[usize]) -> usize {
-    table
-        .keys()
-        .iter()
-        .position(|key| !key.deferred && key.columns == columns)
-        .expect("the binder found this key")
+    let keys = table.keys();
+    let with = |deferred: bool| {
+        keys.iter()
+            .position(|key| key.deferred == deferred && key.columns == columns)
+    };
+    // (a key added over rows of the transaction itself is checked at its commit, but can be referenced already)
+    with(false).or_else(|| with(true)).expect("the binder found this key")
 }
 
 /// That `chunk` finds the rows it references in the table `foreign_key` names.
@@ -477,7 +511,11 @@ pub fn verify_append(
     // `DataTable::AppendToIndexes`: every index takes the keys of the rows, which an expression of one can fail to
     // compute; C++ appends to them at the commit
     for index in table.indexes.read().iter().filter(|index| !index.unique) {
-        for expression in index.expressions.iter().filter(|e| crate::optimizer::can_throw(e)) {
+        for expression in index
+            .key_expressions()
+            .iter()
+            .filter(|e| crate::optimizer::can_throw(e))
+        {
             super::expression_executor::execute(expression, chunk)
                 .map_err(|error| Error::new(ErrorKind::Transaction, format!("Failed to commit: {}", error.message)))?;
         }

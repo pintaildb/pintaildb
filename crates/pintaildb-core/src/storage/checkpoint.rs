@@ -160,8 +160,12 @@ pub enum StoredEntry {
         ty: LogicalType,
         comment: Option<String>,
     },
-    /// With what `COMMENT ON INDEX` said.
-    Index(Box<ast::CreateInfo>, Option<String>),
+    /// With what `COMMENT ON INDEX` said, and its tree where a log has it.
+    Index(
+        Box<ast::CreateInfo>,
+        Option<String>,
+        Option<Box<super::index_data::SavedTree>>,
+    ),
     Trigger {
         schema: String,
         trigger: Box<crate::catalog::TriggerCatalogEntry>,
@@ -459,7 +463,7 @@ pub(super) fn convert_entry(info: g::CreateInfo, stand_ins: bool) -> Result<Conv
         g::CreateInfoKind::CreateIndexInfo(stored) => {
             let comment = comment.filter(|value| !value.is_null());
             let comment = comment.map(|value| value.try_to_string()).transpose()?;
-            StoredEntry::Index(Box::new(convert::create_index(&schema, stored)?), comment)
+            StoredEntry::Index(Box::new(convert::create_index(&schema, stored)?), comment, None)
         }
         g::CreateInfoKind::CreateViewInfo(stored) => {
             // `CreateViewInfo`: by name, or (before v1.5.0) in the order of the names

@@ -41,6 +41,7 @@ workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+flate2.workspace = true
 libc.workspace = true
 pintaildb-httpfs = { workspace = true, features = ["test-server"] }
 pintaildb-aws.workspace = true

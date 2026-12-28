@@ -190,7 +190,7 @@ pub fn execute_create_index(table: &Arc<TableCatalogEntry>, index: IndexCatalogE
     } else {
         let key = crate::catalog::TableKey {
             columns: index.columns.clone(),
-            expressions: Some(index.expressions.clone()),
+            expressions: Some(index.key_expressions().to_vec()),
             names: index.names.clone(),
             primary_key: false,
             deferred: false,
@@ -209,6 +209,38 @@ pub fn execute_create_index(table: &Arc<TableCatalogEntry>, index: IndexCatalogE
             error
         }
     })
+}
+
+/// The key of `index` of `table` is `expressions` from now on, which was not known as its file was opened: if it can be
+/// computed of all rows and is unique where it has to be, as a checkpoint needs it to be.
+pub fn bind_index_key(
+    table: &TableCatalogEntry,
+    index: &IndexCatalogEntry,
+    expressions: Vec<crate::planner::expression::BoundExpr>,
+) -> Result<()> {
+    if index.unique || expressions.iter().any(crate::optimizer::can_throw) {
+        let key = crate::catalog::TableKey {
+            columns: index.columns.clone(),
+            expressions: Some(expressions.clone()),
+            names: index.names.clone(),
+            primary_key: false,
+            deferred: false,
+        };
+        let mut found = std::collections::HashSet::new();
+        for chunk in table.rows()?.chunks() {
+            for key in constraints::keys_of(&key, chunk)?.into_iter().flatten() {
+                if index.unique && !found.insert(key) {
+                    return Err(Error::new(
+                        ErrorKind::Constraint,
+                        "Data contains duplicates on indexed column(s)",
+                    ));
+                }
+            }
+        }
+    }
+    index.bind_key(expressions);
+    *table.unique_keys.lock() = None;
+    Ok(())
 }
 
 /// `WriteAlter`: the log says an ALTER of a column as such, if it knows the table as it was and nothing of its rows
