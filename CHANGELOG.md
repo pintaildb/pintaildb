@@ -4,7 +4,7 @@
 
 ### Breaking changes
 
-- The crate `pintaildb-main` is now `pintaildb-database`. Rust programs that depend on it directly use the new name in `Cargo.toml` and in `use` lines; the `pintaildb` crate is unchanged.
+- The crate `pintaildb-main` is now `pintaildb-database`. Rust programs that depend on it directly use the new name in `Cargo.toml` and in `use` lines; the `pintaildb` crate is unchanged ([#259](https://github.com/pintaildb/pintaildb/pull/259)).
 
 ### Documentation
 
