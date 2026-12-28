@@ -5823,6 +5823,13 @@ impl ClientContext {
             self.db = previous;
             return result;
         }
+        // a trigger is made and dropped in the database of its table
+        if let Some((database, statement)) = self.route_trigger(statement) {
+            let previous = std::mem::replace(&mut self.db, database);
+            let result = self.run_statement(&statement);
+            self.db = previous;
+            return result;
+        }
         let _search_path = pintaildb_core::catalog::SearchPathGuard::set(self.search_path_for(&self.db.name.clone()));
         // the default database can be gone, as when its ATTACH was rolled back
         if (!Arc::ptr_eq(&self.db, &self.home) || self.home.is_detached())
