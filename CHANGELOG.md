@@ -24,6 +24,7 @@
 
 ### Fixes
 
+- With `temp_directory` set to `''`, a window function that needs more than `memory_limit` now fails with an out-of-memory error. Queries that ran past the limit before may now fail; set a `temp_directory` or raise `memory_limit` ([#290](https://github.com/pintaildb/pintaildb/pull/290)).
 - **A `DEFAULT` can't have a query in it any more,** such as `DEFAULT ((SELECT 1))`; `CREATE TABLE` and `ALTER TABLE` refuse it. After
   opening the file again, an `INSERT` could fail with such a default. Use a constant or a function such as `now()`, or give the value
   in the `INSERT`. Files that have one still open, and `ALTER TABLE t ALTER c DROP DEFAULT` removes it
