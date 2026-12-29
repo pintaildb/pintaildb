@@ -14,6 +14,7 @@ use super::{
     Fragment, Partitioning, run_fragments_in, skip::fragment_sink,
 };
 use crate::execution::file_system::{current_file_system, with_file_system};
+use crate::execution::file_versions::SeenVersion;
 use crate::execution::profiler::{OperatorProfiler, PlanReport, with_profiler};
 use crate::execution::temporary::{QueryMemory, with_memory};
 use crate::execution::{create_physical, execute_plan_with};
@@ -120,6 +121,9 @@ impl Work {
 pub struct WorkFragment {
     /// the files it scans, as the coordinator sees them ([`crate::planner::envelope::scanned_paths`])
     pub files: Vec<String>,
+    /// the versions of those that the plan was made with, where they are known
+    /// ([`crate::planner::envelope::planned_versions`]): a worker that opens another ends the query
+    pub planned: Vec<(String, SeenVersion)>,
     /// its envelope
     pub bytes: Vec<u8>,
     /// which of the copies of its fragment it is

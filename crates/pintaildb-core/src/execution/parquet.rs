@@ -6,6 +6,7 @@
 
 use super::physical::{PhysicalOperator, SourceState};
 use crate::execution::file_system::FileReader as File;
+use crate::execution::file_versions::{self, SeenVersion};
 use crate::execution::parquet_writer::Codec;
 use crate::function::cast::{CastMode, cast_vector};
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
@@ -5450,6 +5451,7 @@ impl PhysicalOperator for PhysicalParquetScan {
             Some(target) => crate::logging::with_file_logging(target, || self.read_morsel(shared, index, emit)),
             None => self.read_morsel(shared, index, emit),
         }
+        .map_err(|error| self.scan.footers.error_of_read(error))
     }
     fn parallel_chunks(
         &self,
@@ -5463,9 +5465,18 @@ impl PhysicalOperator for PhysicalParquetScan {
             None => self.read_morsel(shared, index, emit),
         }
         .map(|_| ())
+        .map_err(|error| self.scan.footers.error_of_read(error))
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let state: &mut ParquetScanState = state.downcast_mut().expect("parquet scan state");
+        self.next_chunk(state)
+            .map_err(|error| self.scan.footers.error_of_read(error))
+    }
+}
+
+impl PhysicalParquetScan {
+    /// The next chunk of a scan on one thread.
+    fn next_chunk(&self, state: &mut ParquetScanState) -> Result<Option<DataChunk>> {
         let read_ahead = state
             .read_ahead
             .get_or_insert_with(|| {
@@ -6363,13 +6374,20 @@ fn read_metadata(path: &str) -> Result<(ParquetMetaData, u64)> {
 }
 
 /// [`read_metadata`] without a copy of a footer from the cache.
-fn read_metadata_shared(path: &str) -> Result<(Arc<ParquetMetaData>, u64)> {
-    if let Some(metadata) = cached_metadata(path)
+/// With the version of the file it is of, if that is known.
+fn read_metadata_shared(path: &str) -> Result<(Arc<ParquetMetaData>, u64, Option<Arc<SeenVersion>>)> {
+    // seen before the footer is looked up: one kept of a file that is replaced in between is then found out
+    let kept = cached_metadata(path).is_some();
+    let version = kept.then(|| SeenVersion::at(path)).flatten();
+    if kept
+        && let Some(metadata) = cached_metadata(path)
         && let Some((len, _)) = file_version(path)
     {
-        return Ok((metadata, len));
+        return Ok((metadata, len, version.map(Arc::new)));
     }
-    parse_metadata(path).map(|(metadata, len)| (Arc::new(metadata), len))
+    let file = PrefetchFile::open(path)?;
+    let (metadata, len) = parse_metadata_on(&file, path)?;
+    Ok((Arc::new(metadata), len, file.version().cloned()))
 }
 
 /// The footers of the files of a scan, by path: each is parsed once for the query, and what binds, plans and reads
@@ -6413,6 +6431,8 @@ impl std::fmt::Debug for StatisticsMemo {
 #[derive(Clone)]
 struct Footer {
     len: u64,
+    /// which version of the file it is of, if that is known: every open of the file for the query has to find the same
+    version: Option<Arc<SeenVersion>>,
     metadata: Arc<ParquetMetaData>,
     reader: Option<parquet::arrow::arrow_reader::ArrowReaderMetadata>,
     blooms: BloomVerdicts,
@@ -6436,14 +6456,42 @@ impl Footers {
             return Ok((Arc::clone(&footer.metadata), footer.len));
         }
         // parsed outside the lock: threads that open other files at once don't wait for this one
-        let (metadata, len) = read_metadata_shared(path)?;
-        self.0.lock().entry(path.to_string()).or_insert_with(|| Footer {
+        let (metadata, len, version) = read_metadata_shared(path)?;
+        let mut footers = self.0.lock();
+        // another thread may have parsed it meanwhile
+        let footer = footers.entry(path.to_string()).or_insert_with(|| Footer {
             len,
-            metadata: Arc::clone(&metadata),
+            version: version.clone(),
+            metadata,
             reader: None,
             blooms: BloomVerdicts::default(),
         });
-        Ok((metadata, len))
+        file_versions::check(path, footer.version.as_deref(), version.as_deref())?;
+        Ok((Arc::clone(&footer.metadata), footer.len))
+    }
+
+    /// The files whose footers are here, with the version each is of, if that is known.
+    pub fn versions(&self) -> Vec<(String, SeenVersion)> {
+        let footers = self.0.lock();
+        footers
+            .iter()
+            .filter_map(|(path, footer)| Some((path.clone(), footer.version.as_deref()?.clone())))
+            .collect()
+    }
+
+    /// `error` of a read, or where it is of a local file that is no longer the one whose footer is here, what
+    /// became of that: what the read found instead of its pages says nothing to anyone.
+    fn error_of_read(&self, error: Error) -> Error {
+        let named: Vec<(String, SeenVersion)> = self
+            .versions()
+            .into_iter()
+            .filter(|(path, _)| error.message.contains(path.as_str()))
+            .collect();
+        let replaced = named.into_iter().find(|(path, version)| {
+            let now = SeenVersion::at(path);
+            file_versions::check(path, Some(version), now.as_ref()).is_err()
+        });
+        replaced.map_or(error, |(path, _)| file_versions::changed(&path))
     }
 
     /// What the bloom filters of the file at `path` said so far.
@@ -6458,7 +6506,14 @@ impl Footers {
     /// [`open_builder_on`] of the file at `path` through `input`: the first one parses and checks the footer, and
     /// those after start from it.
     fn builder_on(&self, input: &PrefetchFile, path: &str) -> Result<ParquetRecordBatchReaderBuilder<PrefetchFile>> {
-        let known = self.0.lock().get(path).and_then(|footer| footer.reader.clone());
+        let version = input.version();
+        let known = match self.0.lock().get(path) {
+            Some(footer) => {
+                file_versions::check(path, footer.version.as_deref(), version.map(|version| &**version))?;
+                footer.reader.clone()
+            }
+            None => None,
+        };
         if let Some(reader) = known {
             return Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
                 input.clone(),
@@ -6472,13 +6527,21 @@ impl Footers {
         )
         .ok();
         let len = parquet::file::reader::Length::len(input);
-        let footer = Footer {
+        let mut footer = Footer {
             len,
+            version: version.cloned(),
             metadata: Arc::clone(builder.metadata()),
             reader,
             blooms: self.blooms(path),
         };
-        self.0.lock().insert(path.to_string(), footer);
+        let mut footers = self.0.lock();
+        // another thread may have opened it meanwhile
+        if let Some(before) = footers.get(path) {
+            file_versions::check(path, before.version.as_deref(), footer.version.as_deref())?;
+            footer.version = footer.version.or_else(|| before.version.clone());
+        }
+        footers.insert(path.to_string(), footer);
+        drop(footers);
         Ok(builder)
     }
 }

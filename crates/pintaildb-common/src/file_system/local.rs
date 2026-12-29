@@ -92,6 +92,18 @@ impl FileHandle for LocalFile {
         Ok(epoch_micros(modified))
     }
 
+    /// The device, the inode and the modification time of the file that is open, whatever is at its path now.
+    #[cfg(unix)]
+    fn version_tag(&self) -> Result<String> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = self
+            .file
+            .metadata()
+            .map_err(|e| io_error(format!("Failed to get the version of file \"{}\": {e}", self.path)))?;
+        let modified = metadata.mtime().saturating_mul(1_000_000) + metadata.mtime_nsec() / 1000;
+        Ok(format!("{}:{}:{modified}", metadata.dev(), metadata.ino()))
+    }
+
     fn sync(&self) -> Result<()> {
         self.file
             .sync_all()

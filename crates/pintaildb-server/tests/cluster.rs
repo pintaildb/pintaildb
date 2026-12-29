@@ -312,6 +312,61 @@ fn workers_group_in_the_scans_of_files() {
     std::fs::remove_file(&file).ok();
 }
 
+/// Workers that opened different versions of a file, or another than the plan was made with, would read rows twice or
+/// not at all: the query fails, and says why. Here the file is replaced all the time, by the same rows.
+#[test]
+fn a_file_replaced_while_workers_read_it_ends_the_query() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (cluster, _processes) = cluster(2);
+    let mut connection = connection(&cluster);
+    let folder = Folder::new("replaced");
+    for format in ["parquet", "csv"] {
+        let file = folder.0.join(format!("t.{format}"));
+        let at = file.display();
+        connection
+            .query(&format!("COPY (SELECT i, i % 7 AS g FROM range(50000) r(i)) TO '{at}'"))
+            .unwrap();
+        let content = std::fs::read(&file).unwrap();
+        let sql = format!("SELECT g, count(*), sum(i) FROM '{at}' GROUP BY g");
+        let expected = run(&mut connection, &sql).unwrap();
+        assert_eq!(distributed(&mut connection, &sql).unwrap(), expected);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let next = folder.0.join("next");
+                while !stop.load(Ordering::Relaxed) {
+                    std::fs::write(&next, &content).unwrap();
+                    std::fs::rename(&next, &file).unwrap();
+                }
+            });
+            // how many of the queries met a replaced file; one that did not has the right rows
+            let mut refused = 0;
+            let mut wrong = None;
+            for _ in 0..200 {
+                match distributed(&mut connection, &sql) {
+                    Ok(rows) if rows == expected => {}
+                    Err(error)
+                        if error
+                            .message
+                            .contains("was changed or replaced while the query was reading it") =>
+                    {
+                        refused += 1;
+                    }
+                    other => wrong = Some(other),
+                }
+                if refused == 3 || wrong.is_some() {
+                    break;
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert!(wrong.is_none(), "{format}: {wrong:?}");
+            assert_eq!(refused, 3, "{format}");
+        });
+        assert_eq!(distributed(&mut connection, &sql).unwrap(), expected);
+    }
+    assert!(cluster.fragments_sent() > 0);
+}
+
 /// The operators and the rows of each in what `EXPLAIN ANALYZE` shows of `sql`, and the whole of it.
 fn analyzed(connection: &mut Connection, sql: &str) -> (Vec<String>, String) {
     let plan = connection.query(&format!("EXPLAIN ANALYZE {sql}")).unwrap();

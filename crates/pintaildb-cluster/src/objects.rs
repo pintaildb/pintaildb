@@ -10,6 +10,7 @@ use crate::wire::{Grant, Seen};
 use pintaildb_common::Result;
 use pintaildb_common::file_system::{FileSeen, FileSystem, ReadGrant, VirtualFileSystem, is_remote};
 use pintaildb_core::execution::file_system::{StatementFiles, file_system, opener};
+use pintaildb_core::execution::file_versions::SeenFiles;
 use pintaildb_httpfs::GrantedFiles;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -69,11 +70,17 @@ impl From<FileSeen> for Seen {
 }
 
 /// The files of a run on a worker: those of this machine, and the remote ones it was granted.
-pub(crate) fn granted_files(files: StatementFiles, granted: Arc<GrantedFiles>) -> Result<StatementFiles> {
+/// What they find of a file goes to `seen`.
+pub(crate) fn granted_files(
+    files: StatementFiles,
+    granted: Arc<GrantedFiles>,
+    seen: Arc<SeenFiles>,
+) -> Result<StatementFiles> {
     let file_system = VirtualFileSystem::new();
     file_system.register(granted)?;
     Ok(StatementFiles {
         file_system: Arc::new(file_system),
+        seen: Some(seen),
         ..files
     })
 }

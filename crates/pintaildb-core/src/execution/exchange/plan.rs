@@ -273,6 +273,11 @@ fn to_workers(workers: &dyn Workers, envelopes: &[FragmentEnvelope]) -> ToWorker
 fn work_fragments(envelopes: &[FragmentEnvelope], written: Vec<Vec<u8>>) -> Vec<WorkFragment> {
     let fragments = envelopes.iter().zip(written).map(|(envelope, bytes)| WorkFragment {
         files: crate::planner::envelope::scanned_paths(&envelope.plan),
+        // the copies of a fragment read the same files
+        planned: match envelope.copy {
+            0 => crate::planner::envelope::planned_versions(&envelope.plan),
+            _ => Vec::new(),
+        },
         bytes,
         copy: envelope.copy,
         writes: envelope.output.exchange,
