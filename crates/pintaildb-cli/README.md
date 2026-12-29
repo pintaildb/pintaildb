@@ -16,6 +16,13 @@ Or build it from this repository; the shell is then `target/release/pintaildb`:
 cargo build --release -p pintaildb-cli
 ```
 
+Or run it in Docker, on the files of the current folder
+([how to use the image](https://hub.docker.com/r/pintaildb/pintaildb-cli)):
+
+```bash
+docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD:/data" pintaildb/pintaildb-cli
+```
+
 ## Examples
 
 ### Work at the prompt
