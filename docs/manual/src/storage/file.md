@@ -156,6 +156,18 @@ after a checkpoint that failed. Everything confirmed before that is safe. Make r
 
 If the disk is still full when the database is opened, it can only be read, and what is in the log stays there.
 
+The same happens when the log has a value that can't be read, which a `VARIANT` can be: every row is there, only reading
+that value fails, and a write or `CHECKPOINT` fails with "This database can only be read", the table and the reason. Find
+the row, and copy the others to a new database:
+
+<!-- doccheck: sql CREATE TABLE events AS SELECT 1001 AS id, 5::VARIANT AS data; -->
+```sql
+SELECT id FROM events WHERE data IS NOT NULL AND TRY(data::VARCHAR) IS NULL;
+ATTACH 'new.db' AS new;
+CREATE TABLE new.events AS FROM events WHERE id <> 1001;
+```
+<!-- doccheck: sql DETACH new; DROP TABLE events; -->
+
 ## Inspect a database
 
 `pintaildb_databases()` lists the attached databases: the file of each, whether it is read-only or
