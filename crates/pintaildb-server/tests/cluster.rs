@@ -313,7 +313,7 @@ fn workers_group_in_the_scans_of_files() {
 }
 
 /// Workers that opened different versions of a file, or another than the plan was made with, would read rows twice or
-/// not at all: the query fails, and says why. Here the file is replaced all the time, by the same rows.
+/// not at all: the query fails, and says why. A file written again as it was is no error, whatever its time.
 #[test]
 fn a_file_replaced_while_workers_read_it_ends_the_query() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -327,24 +327,38 @@ fn a_file_replaced_while_workers_read_it_ends_the_query() {
             .query(&format!("COPY (SELECT i, i % 7 AS g FROM range(50000) r(i)) TO '{at}'"))
             .unwrap();
         let content = std::fs::read(&file).unwrap();
-        let sql = format!("SELECT g, count(*), sum(i) FROM '{at}' GROUP BY g");
+        // (twice: one worker reads a CSV file whole, and a small one with one open)
+        let sql = format!("SELECT a.g, count(*), sum(b.i) FROM '{at}' a JOIN '{at}' b USING (i) GROUP BY a.g");
         let expected = run(&mut connection, &sql).unwrap();
-        assert_eq!(distributed(&mut connection, &sql).unwrap(), expected);
+        connection
+            .query(&format!("COPY (SELECT i, i % 7 AS g FROM range(20000) r(i)) TO '{at}'"))
+            .unwrap();
+        let shorter = std::fs::read(&file).unwrap();
+        let of_shorter = run(&mut connection, &sql).unwrap();
+        std::fs::write(&file, &content).unwrap();
+        for _ in 0..5 {
+            std::fs::write(folder.0.join("next"), &content).unwrap();
+            std::fs::rename(folder.0.join("next"), &file).unwrap();
+            assert_eq!(distributed(&mut connection, &sql).unwrap(), expected);
+        }
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let next = folder.0.join("next");
-                while !stop.load(Ordering::Relaxed) {
-                    std::fs::write(&next, &content).unwrap();
+                for content in [&shorter, &content].into_iter().cycle() {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::fs::write(&next, content).unwrap();
                     std::fs::rename(&next, &file).unwrap();
                 }
             });
-            // how many of the queries met a replaced file; one that did not has the right rows
+            // how many of the queries met both files; one that did not has the rows of either
             let mut refused = 0;
             let mut wrong = None;
             for _ in 0..200 {
                 match distributed(&mut connection, &sql) {
-                    Ok(rows) if rows == expected => {}
+                    Ok(rows) if rows == expected || rows == of_shorter => {}
                     Err(error)
                         if error
                             .message
@@ -362,6 +376,7 @@ fn a_file_replaced_while_workers_read_it_ends_the_query() {
             assert!(wrong.is_none(), "{format}: {wrong:?}");
             assert_eq!(refused, 3, "{format}");
         });
+        std::fs::write(&file, &content).unwrap();
         assert_eq!(distributed(&mut connection, &sql).unwrap(), expected);
     }
     assert!(cluster.fragments_sent() > 0);

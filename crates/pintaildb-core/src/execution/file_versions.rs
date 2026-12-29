@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeenVersion {
     pub size: u64,
-    /// what its file system tells versions apart by: the device, inode and modification time of a local file, the ETag
-    /// of a remote one; "" if it has none
+    /// the ETag of a remote file, or what else its store tells versions apart by; "" if it has none, as a local file has:
+    /// not every file system gives a file the same inode each time, so that would tell of changes that never were
     pub tag: String,
     /// microseconds since 1970
     pub last_modified: Option<i64>,
@@ -40,16 +40,20 @@ impl SeenVersion {
         Some(Self::of(&*handle, size))
     }
 
-    /// Whether `self` and `other` may be the same version: false only where they surely are not.
+    /// Whether nothing tells `self` and `other` apart, their times included.
+    fn looks_like(&self, other: &Self) -> bool {
+        let known = |time: Option<i64>| time.filter(|time| *time != 0);
+        let times = known(self.last_modified).zip(known(other.last_modified));
+        let untagged = self.tag.is_empty() && other.tag.is_empty();
+        self.may_be(other) && (!untagged || times.is_none_or(|(one, other)| one == other))
+    }
+
+    /// Whether `self` and `other` may have the same content: false only where they surely do not. Times say nothing here:
+    /// a file may only have been touched, or be a copy that each machine has of its own.
     fn may_be(&self, other: &Self) -> bool {
         // GCS tells an object by its generation, or where a listing did not say that, by its ETag
         let generation = |tag: &str| tag.starts_with("gcs-generation:");
         match (self.tag.as_str(), other.tag.as_str()) {
-            ("", "") => {
-                let known = |time: Option<i64>| time.filter(|time| *time != 0);
-                let times = known(self.last_modified).zip(known(other.last_modified));
-                self.size == other.size && times.is_none_or(|(one, other)| one == other)
-            }
             (one, other) if !one.is_empty() && !other.is_empty() && generation(one) == generation(other) => {
                 unquoted(one) == unquoted(other)
             }
@@ -82,11 +86,19 @@ fn unchecked(path: &str) -> bool {
             .is_some_and(|value| value == "true")
 }
 
-/// Fails if the file at `path`, seen as `before` and `now`, surely changed in between; one of which nothing was seen
-/// passes.
-pub fn check(path: &str, before: Option<&SeenVersion>, now: Option<&SeenVersion>) -> Result<()> {
+/// Fails if the file at `path`, seen as `before` and `now`, does not look the same; one of which nothing was seen passes.
+/// It may only have been touched: whoever asks looks into the file before the query fails for it.
+pub(crate) fn check(path: &str, before: Option<&SeenVersion>, now: Option<&SeenVersion>) -> Result<()> {
     match before.zip(now) {
-        Some((before, now)) if !before.may_be(now) && !unchecked(path) => Err(changed(path)),
+        Some((before, now)) if !before.looks_like(now) && !unchecked(path) => Err(changed(path)),
+        _ => Ok(()),
+    }
+}
+
+/// Fails if the file at `path`, seen as `before` and `now`, maybe on two machines, surely has another content.
+pub fn check_content(path: &str, before: Option<&SeenVersion>, now: &SeenVersion) -> Result<()> {
+    match before {
+        Some(before) if !before.may_be(now) && !unchecked(path) => Err(changed(path)),
         _ => Ok(()),
     }
 }
@@ -100,7 +112,7 @@ impl SeenFiles {
     pub fn note(&self, path: &str, version: SeenVersion) -> Result<()> {
         let mut files = self.0.lock();
         if let Some(before) = files.get(path) {
-            return check(path, Some(before), Some(&version));
+            return check_content(path, Some(before), &version);
         }
         files.insert(path.to_string(), version);
         Ok(())
@@ -130,7 +142,7 @@ mod tests {
 
     #[test]
     fn versions_differ_where_what_both_know_does() {
-        let same = |one: &SeenVersion, other: &SeenVersion| one.may_be(other) && other.may_be(one);
+        let same = |one: &SeenVersion, other: &SeenVersion| one.looks_like(other) && other.looks_like(one);
         // a tag decides, with its quotes or without
         assert!(same(&seen(1, "\"a\"", Some(1)), &seen(1, "a", Some(2))));
         assert!(!same(&seen(1, "\"a\"", Some(1)), &seen(1, "\"b\"", Some(1))));
@@ -149,6 +161,13 @@ mod tests {
             &seen(1, "gcs-generation:7", None),
             &seen(1, "gcs-generation:8", None)
         ));
+    }
+
+    #[test]
+    fn a_time_alone_is_no_other_content() {
+        assert!(seen(1, "", Some(1)).may_be(&seen(1, "", Some(2))));
+        assert!(!seen(1, "", Some(1)).may_be(&seen(2, "", Some(1))));
+        assert!(!seen(1, "a", Some(1)).may_be(&seen(1, "b", Some(1))));
     }
 
     #[test]

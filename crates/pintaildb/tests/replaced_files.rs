@@ -108,6 +108,37 @@ fn a_file_replaced_while_a_query_reads_it_is_an_error() {
     }
 }
 
+/// A new time, or a new file with the same content, is no change: what the query knows of the file is still true.
+#[test]
+fn a_file_that_is_touched_or_written_again_as_it_was_is_no_error() {
+    let db = Database::open_in_memory().unwrap();
+    let mut conn = db.connect().unwrap();
+    conn.query("SET threads = 1").unwrap();
+    let folder = Folder::new("touched");
+    let file = folder.0.join("t.parquet");
+    write(
+        &mut conn,
+        &format!("SELECT i AS a, i % 100 AS b FROM range({ROWS}) r(i)"),
+        &file,
+    );
+    let all = (BETWEEN + 2) * ROWS;
+    for metadata_cache in [false, true] {
+        conn.query(&format!("SET parquet_metadata_cache = {metadata_cache}"))
+            .unwrap();
+        let touched = read_around(&mut conn, &folder, |_, file| {
+            let file = std::fs::File::options().write(true).open(file).unwrap();
+            file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+                .unwrap();
+        });
+        assert_eq!(touched.unwrap(), all, "touched, metadata cache: {metadata_cache}");
+        let copied = read_around(&mut conn, &folder, |next, file| {
+            std::fs::copy(file, next).unwrap();
+            std::fs::rename(next, file).unwrap();
+        });
+        assert_eq!(copied.unwrap(), all, "copied, metadata cache: {metadata_cache}");
+    }
+}
+
 /// A file that is damaged, but was not changed, keeps the error that says what is wrong with it.
 #[test]
 fn a_damaged_file_that_did_not_change_keeps_its_error() {

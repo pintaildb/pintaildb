@@ -640,7 +640,7 @@ impl Cluster {
                         .into_result()
                         .and_then(|(did, files)| {
                             for (path, version) in files {
-                                file_versions::check(&path, planned.get(path.as_str()).copied(), Some(&version))?;
+                                file_versions::check_content(&path, planned.get(path.as_str()).copied(), &version)?;
                                 seen.note(&path, version)?;
                             }
                             for (number, report) in did {

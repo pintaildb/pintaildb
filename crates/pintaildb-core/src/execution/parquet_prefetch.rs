@@ -951,6 +951,7 @@ impl PrefetchFile {
             heads: Arc::new(Mutex::new(heads)),
             file: Arc::clone(&self.file),
             len: self.len,
+            version: self.version.clone(),
             index: Arc::clone(&self.index),
             expected: Arc::clone(&self.expected),
             footer: Arc::default(),

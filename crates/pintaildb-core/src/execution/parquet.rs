@@ -6438,6 +6438,13 @@ struct Footer {
     blooms: BloomVerdicts,
 }
 
+impl Footer {
+    /// Whether `other` puts the same columns in the same places with the same statistics.
+    fn says_the_same(&self, other: &ParquetMetaData) -> bool {
+        *self.metadata == *other
+    }
+}
+
 /// By where a bloom filter is in its file and the hashes it was asked for, whether it has none of them: what the scan
 /// read is not read again for the profiler's count of the row groups.
 type BloomVerdicts = Arc<Mutex<HashMap<(u64, Vec<u64>), bool>>>;
@@ -6462,11 +6469,15 @@ impl Footers {
         let footer = footers.entry(path.to_string()).or_insert_with(|| Footer {
             len,
             version: version.clone(),
-            metadata,
+            metadata: Arc::clone(&metadata),
             reader: None,
             blooms: BloomVerdicts::default(),
         });
-        file_versions::check(path, footer.version.as_deref(), version.as_deref())?;
+        if let Err(changed) = file_versions::check(path, footer.version.as_deref(), version.as_deref())
+            && !footer.says_the_same(&metadata)
+        {
+            return Err(changed);
+        }
         Ok((Arc::clone(&footer.metadata), footer.len))
     }
 
@@ -6490,8 +6501,39 @@ impl Footers {
         let replaced = named.into_iter().find(|(path, version)| {
             let now = SeenVersion::at(path);
             file_versions::check(path, Some(version), now.as_ref()).is_err()
+                // (one that has no footer to read now is another)
+                && !PrefetchFile::open_unlogged(path).is_ok_and(|input| self.still_true(&input, path))
         });
         replaced.map_or(error, |(path, _)| file_versions::changed(&path))
+    }
+
+    /// Whether the footer that is here of the file at `path` is also that of `input`, another version of the file: one
+    /// that was only touched, or written again as it was. What the query knows of the file is then true of it too.
+    fn still_true(&self, input: &PrefetchFile, path: &str) -> bool {
+        let Some(footer) = self.0.lock().get(path).cloned() else {
+            return false;
+        };
+        // a footer here is as it was parsed, or as `open_builder_on` leaves it
+        parse_metadata_on(input, path).is_ok_and(|(metadata, _)| footer.says_the_same(&metadata))
+            || open_builder_on(input, path).is_ok_and(|builder| footer.says_the_same(builder.metadata()))
+    }
+
+    /// Fails if `input` has another file open than the one at `path` whose footer is here ([`Footers::still_true`]).
+    fn check_version(&self, input: &PrefetchFile, path: &str) -> Result<()> {
+        let now = input.version();
+        let before = match self.0.lock().get(path) {
+            Some(footer) => footer.version.clone(),
+            None => return Ok(()),
+        };
+        file_versions::check(path, before.as_deref(), now.map(|now| &**now)).or_else(|changed| {
+            if !self.still_true(input, path) {
+                return Err(changed);
+            }
+            if let Some(footer) = self.0.lock().get_mut(path) {
+                footer.version = now.cloned();
+            }
+            Ok(())
+        })
     }
 
     /// What the bloom filters of the file at `path` said so far.
@@ -6506,14 +6548,8 @@ impl Footers {
     /// [`open_builder_on`] of the file at `path` through `input`: the first one parses and checks the footer, and
     /// those after start from it.
     fn builder_on(&self, input: &PrefetchFile, path: &str) -> Result<ParquetRecordBatchReaderBuilder<PrefetchFile>> {
-        let version = input.version();
-        let known = match self.0.lock().get(path) {
-            Some(footer) => {
-                file_versions::check(path, footer.version.as_deref(), version.map(|version| &**version))?;
-                footer.reader.clone()
-            }
-            None => None,
-        };
+        self.check_version(input, path)?;
+        let known = self.0.lock().get(path).and_then(|footer| footer.reader.clone());
         if let Some(reader) = known {
             return Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
                 input.clone(),
@@ -6529,7 +6565,7 @@ impl Footers {
         let len = parquet::file::reader::Length::len(input);
         let mut footer = Footer {
             len,
-            version: version.cloned(),
+            version: input.version().cloned(),
             metadata: Arc::clone(builder.metadata()),
             reader,
             blooms: self.blooms(path),
@@ -6537,7 +6573,11 @@ impl Footers {
         let mut footers = self.0.lock();
         // another thread may have opened it meanwhile
         if let Some(before) = footers.get(path) {
-            file_versions::check(path, before.version.as_deref(), footer.version.as_deref())?;
+            if let Err(changed) = file_versions::check(path, before.version.as_deref(), footer.version.as_deref())
+                && !before.says_the_same(&footer.metadata)
+            {
+                return Err(changed);
+            }
             footer.version = footer.version.or_else(|| before.version.clone());
         }
         footers.insert(path.to_string(), footer);
