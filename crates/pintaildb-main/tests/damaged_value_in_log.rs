@@ -190,3 +190,45 @@ fn a_file_with_an_index_of_an_extension_keeps_its_reason() {
     let message = error(&mut connection, "INSERT INTO t VALUES (2)");
     assert!(message.contains("or it has an index of an extension"), "{message}");
 }
+
+/// The log of the new database refuses the damaged value: that database is closed with what it had before, and the one
+/// it is copied from goes on.
+#[test]
+fn a_copy_with_the_damaged_value_is_not_saved() {
+    let path = damaged_database("copied_whole");
+    for sql in ["CREATE TABLE new.t AS FROM t", "INSERT INTO new.e FROM t"] {
+        let new = file("copied_whole_to");
+        let attach = format!("ATTACH '{}' AS new", new.display());
+        let mut connection = open(&path);
+        run(&mut connection, &attach);
+        run(
+            &mut connection,
+            "CREATE TABLE new.u AS FROM u; CREATE TABLE new.e(id BIGINT, v VARIANT)",
+        );
+        let message = error(&mut connection, sql);
+        assert!(message.contains("This change is not confirmed"), "{sql}: {message}");
+        for later in [
+            "FROM new.u",
+            "INSERT INTO new.u VALUES (9)",
+            "CREATE TABLE new.w(i INTEGER)",
+        ] {
+            let message = error(&mut connection, later);
+            assert!(message.contains("invalidated"), "{sql}, {later}: {message}");
+        }
+        assert_eq!(value(&mut connection, "SELECT sum(a) FROM u"), "6");
+        run(&mut connection, "DETACH new");
+        run(&mut connection, &attach);
+        assert_eq!(value(&mut connection, "SELECT sum(a) FROM new.u"), "6");
+        assert_eq!(value(&mut connection, "SELECT count(*) FROM new.e"), "0");
+        run(&mut connection, "INSERT INTO new.e FROM t WHERE id <> 1001; DETACH new");
+        let mut connection = open(&new);
+        assert_eq!(value(&mut connection, "SELECT count(v::VARCHAR) FROM e"), "102");
+        assert_eq!(
+            value(
+                &mut connection,
+                "SELECT string_agg(table_name, ',' ORDER BY table_name) FROM pintaildb_tables()"
+            ),
+            "e,u"
+        );
+    }
+}
