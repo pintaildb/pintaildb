@@ -398,30 +398,31 @@ fn a_large_log_turns_into_a_checkpoint() {
     assert!(std::fs::metadata(&log).is_err());
 }
 
-/// A commit that can't be logged must not lose the commits around it.
+/// What can't be logged is refused before it is created, and must not lose the commits around it.
 #[test]
-fn a_commit_that_fails_loses_nothing_else() {
-    let file = path("failed_commit.db");
+fn an_entry_that_is_refused_loses_nothing_else() {
+    let file = path("refused_entry.db");
     let db = Database::open(&file, false).unwrap();
     let mut connection = db.connect().unwrap();
     run(&mut connection, "PRAGMA disable_checkpoint_on_shutdown");
     run(&mut connection, "CREATE TABLE kept (i INTEGER)");
-    run(&mut connection, "BEGIN");
     run(&mut connection, "INSERT INTO kept VALUES (1)");
     // a view that pintail can't write to the log yet (SHOW and DESCRIBE in a stored query)
-    run(
-        &mut connection,
-        "CREATE VIEW unstorable AS SELECT * FROM (DESCRIBE kept)",
-    );
-    assert!(connection.query("COMMIT").is_err());
-    run(&mut connection, "DROP VIEW IF EXISTS unstorable");
+    let unstorable = "CREATE VIEW unstorable AS SELECT * FROM (DESCRIBE kept)";
+    assert!(connection.query(unstorable).is_err());
+    assert!(connection.query("FROM unstorable").is_err());
     run(&mut connection, "INSERT INTO kept VALUES (2)");
+    run(&mut connection, "BEGIN");
+    run(&mut connection, "INSERT INTO kept VALUES (4)");
+    assert!(connection.query(unstorable).is_err());
+    run(&mut connection, "ROLLBACK");
+    run(&mut connection, "INSERT INTO kept VALUES (8)");
     drop(connection);
     drop(db);
     let db = Database::open(&file, true).unwrap();
     assert_eq!(
         rows(&mut db.connect().unwrap(), "SELECT count(*), sum(i) FROM kept"),
-        ["2|3"]
+        ["3|11"]
     );
 }
 
