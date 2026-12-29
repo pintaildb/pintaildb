@@ -5,13 +5,14 @@
 //! the metrics of the query it adds up to.
 
 use super::physical::PhysicalOperator;
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// `OperatorMetrics`: what an operator did.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct OperatorMetrics {
     pub time: Duration,
     /// the rows it gave on (`elements_returned`)
@@ -25,6 +26,53 @@ pub struct OperatorMetrics {
     /// the bytes of the frames an exchange sink sent, encoded, once for each partition that gets them
     pub bytes_sent: u64,
 }
+
+impl OperatorMetrics {
+    fn add(&mut self, more: &Self) {
+        self.time += more.time;
+        self.rows += more.rows;
+        self.rows_scanned += more.rows_scanned;
+        self.size_bytes += more.size_bytes;
+        self.bytes_scanned += more.bytes_scanned;
+        self.bytes_sent += more.bytes_sent;
+    }
+}
+
+/// What an operator and those below it did where another process ran them, such as a worker
+/// ([`OperatorProfiler::report`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OperatorReport {
+    name: String,
+    metrics: OperatorMetrics,
+    files: Option<Vec<u32>>,
+    ungrouped: u64,
+    children: Vec<OperatorReport>,
+}
+
+/// What a plan did where another process ran it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanReport {
+    root: OperatorReport,
+    /// the bytes and operations of its reads and writes, by metric name ([`IO_COUNTERS`])
+    counters: Vec<(String, u64)>,
+}
+
+/// What an operator did in other processes beside its metrics.
+#[derive(Debug, Default)]
+struct Elsewhere {
+    /// the files a scan opened, by their index
+    files: Option<BTreeSet<u32>>,
+    /// the rows that skipped the first step of an aggregate
+    ungrouped: u64,
+}
+
+/// The counters that a query's work in other processes adds to.
+const IO_COUNTERS: [&str; 4] = [
+    "io.total_bytes_read",
+    "io.total_read_operations",
+    "io.total_bytes_written",
+    "io.total_write_operations",
+];
 
 /// `Vector::GetDataSize`, near enough: the width of each row's slot (16 for strings, the
 /// `string_t`), and of the children of nested types.
@@ -58,6 +106,8 @@ pub struct OperatorProfiler {
     /// the copies of an operator that run as other fragments of a distributed plan (`exchange/plan.rs`), by the
     /// address of the one a plan shows: what it shows is the sum of all of them
     copies: parking_lot::Mutex<HashMap<usize, Vec<usize>>>,
+    /// what operators did in other processes, by their address
+    elsewhere: parking_lot::Mutex<HashMap<usize, Elsewhere>>,
     counters: parking_lot::Mutex<BTreeMap<&'static str, u64>>,
     timings: parking_lot::Mutex<BTreeMap<&'static str, Duration>>,
 }
@@ -154,6 +204,7 @@ impl OperatorProfiler {
     pub fn clear_operators(&self) {
         self.operators.lock().clear();
         self.copies.lock().clear();
+        self.elsewhere.lock().clear();
     }
 
     /// `copy`, and each operator below it, is a copy of `shown` and the one at its place below `shown`: they are
@@ -175,6 +226,82 @@ impl OperatorProfiler {
         pair(&mut self.copies.lock(), shown, copy);
     }
 
+    /// What the plan `root`, which ran here, did, for the process that shows it ([`Self::add_report`]).
+    pub fn report(&self, root: &dyn PhysicalOperator) -> PlanReport {
+        let counters = self.counters.lock();
+        PlanReport {
+            root: self.operator_report(root),
+            counters: IO_COUNTERS
+                .iter()
+                .filter_map(|&name| Some((name.to_string(), *counters.get(name)?)))
+                .collect(),
+        }
+    }
+
+    fn operator_report(&self, op: &dyn PhysicalOperator) -> OperatorReport {
+        OperatorReport {
+            name: op.name().to_string(),
+            metrics: self.metrics(op),
+            files: op.files_opened(),
+            ungrouped: op.rows_ungrouped(),
+            children: op
+                .children()
+                .iter()
+                .map(|child| self.operator_report(child.as_ref()))
+                .collect(),
+        }
+    }
+
+    /// `shown` also ran in another process, as a copy of the same plan, and did what `report` says. An operator that is
+    /// another one there is left out, with those below it.
+    pub fn add_report(&self, shown: &dyn PhysicalOperator, report: &PlanReport) {
+        fn add(
+            operators: &mut HashMap<usize, OperatorMetrics>,
+            elsewhere: &mut HashMap<usize, Elsewhere>,
+            shown: &dyn PhysicalOperator,
+            report: &OperatorReport,
+        ) {
+            if shown.name() != report.name {
+                return;
+            }
+            operators.entry(key(shown)).or_default().add(&report.metrics);
+            let more = elsewhere.entry(key(shown)).or_default();
+            more.ungrouped += report.ungrouped;
+            if let Some(files) = &report.files {
+                more.files.get_or_insert_default().extend(files);
+            }
+            for (shown, report) in shown.children().iter().zip(&report.children) {
+                add(operators, elsewhere, shown.as_ref(), report);
+            }
+        }
+        add(
+            &mut self.operators.lock(),
+            &mut self.elsewhere.lock(),
+            shown,
+            &report.root,
+        );
+        let mut counters = self.counters.lock();
+        for (name, amount) in &report.counters {
+            if let Some(&name) = IO_COUNTERS.iter().find(|&known| known == name) {
+                *counters.entry(name).or_default() += amount;
+            }
+        }
+    }
+
+    /// How many files the scan `op` opened, here and in other processes.
+    pub fn files_read(&self, op: &dyn PhysicalOperator) -> Option<usize> {
+        let mut files: BTreeSet<u32> = op.files_opened()?.into_iter().collect();
+        if let Some(more) = self.elsewhere.lock().get(&key(op)).and_then(|e| e.files.as_ref()) {
+            files.extend(more);
+        }
+        Some(files.len())
+    }
+
+    /// The rows that skipped the first step `op` of an aggregate in other processes.
+    pub fn ungrouped_elsewhere(&self, op: &dyn PhysicalOperator) -> u64 {
+        self.elsewhere.lock().get(&key(op)).map_or(0, |e| e.ungrouped)
+    }
+
     /// The counters and timings it gathered.
     pub fn gathered(&self) -> (BTreeMap<&'static str, u64>, BTreeMap<&'static str, Duration>) {
         (self.counters.lock().clone(), self.timings.lock().clone())
@@ -189,13 +316,7 @@ impl OperatorProfiler {
         ) -> OperatorMetrics {
             let mut metrics = operators.get(&at).copied().unwrap_or_default();
             for &copy in copies.get(&at).map_or(&[][..], Vec::as_slice) {
-                let more = sum(copy, operators, copies);
-                metrics.time += more.time;
-                metrics.rows += more.rows;
-                metrics.rows_scanned += more.rows_scanned;
-                metrics.size_bytes += more.size_bytes;
-                metrics.bytes_scanned += more.bytes_scanned;
-                metrics.bytes_sent += more.bytes_sent;
+                metrics.add(&sum(copy, operators, copies));
             }
             metrics
         }
