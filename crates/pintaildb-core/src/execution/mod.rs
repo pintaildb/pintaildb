@@ -1958,6 +1958,9 @@ impl Pipeline<'_> {
                 if index >= morsels || exhausted.load(Ordering::Relaxed) {
                     break;
                 }
+                if !open_ended {
+                    self.sink.morsel_taken_local(&mut local, morsels - index - 1);
+                }
                 let profiler = profiler::current();
                 let mut started = profiler.as_ref().map(|_| std::time::Instant::now());
                 let mut sink = |chunk: &DataChunk| -> Result<()> {

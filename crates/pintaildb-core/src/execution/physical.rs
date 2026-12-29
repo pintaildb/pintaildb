@@ -266,6 +266,9 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     fn combine_local(&self, _local: LocalSinkState) -> Result<()> {
         unreachable!("{} is not a parallel sink", self.name())
     }
+    /// The thread of `local` is to sink the rows of a morsel, after which `left` are still to be taken by any thread: for a
+    /// sink that goes by how many rows are to come. Not told where that is not known.
+    fn morsel_taken_local(&self, _local: &mut LocalSinkState, _left: usize) {}
     /// The thread of `local` sank all of morsel `batch` (`PhysicalOperator::NextBatch`), which may have had no rows.
     fn batch_done_local(&self, _local: &mut LocalSinkState, _batch: usize) -> Result<()> {
         Ok(())
@@ -5769,6 +5772,8 @@ struct AggregateSinkState {
     entries_off: bool,
     /// how many times it was asked if its groups go to the shared tables before its own is full ([`SHARED_SURE`])
     asked_early: usize,
+    /// what the thread knows of how much input is left
+    morsels: Option<Morsels>,
     /// of a thread, what the values of the morsel take that it collects for each digest ([`PhysicalAggregate::digests`])
     collected: Vec<super::ordered_digests::Collected>,
 }
@@ -6005,6 +6010,7 @@ impl AggregateSinkState {
             entries: None,
             entries_off: false,
             asked_early: 0,
+            morsels: None,
             collected: Vec::new(),
         }
     }
@@ -6316,6 +6322,26 @@ impl FoldingRows {
 
 /// How much the states that keep a row per value are counted to take before it is looked up what they do take.
 const RECOUNT_BYTES: usize = 1 << 20;
+
+/// How far the input of an aggregate is, as one thread knows it when it takes a morsel of it.
+#[derive(Debug, Clone, Copy)]
+struct Morsels {
+    /// those no thread has taken yet
+    left: usize,
+    /// those this thread is done with, and the rows it got of them
+    done: usize,
+    done_rows: usize,
+}
+
+impl Morsels {
+    /// How many rows are about to come to a thread that got `rows`, one of `threads`: of the morsel it is at, and its part
+    /// of those left, if they have as many as those it is done with. Not known before it is done with one.
+    fn rows_to_come(&self, rows: usize, threads: usize) -> Option<usize> {
+        let each = self.done_rows.checked_div(self.done)?;
+        let here = each.saturating_sub(rows - self.done_rows);
+        Some(here + each * self.left / threads.max(1))
+    }
+}
 
 /// What the states that keep a row per value ([`crate::function::aggregates::AggregateFunction::condenses`]) were counted
 /// to take, by the rows they saw, since what they do take was last looked up.
@@ -8710,6 +8736,26 @@ impl PhysicalOperator for PhysicalAggregate {
         }
         Ok(())
     }
+    fn morsel_taken_local(&self, local: &mut LocalSinkState, left: usize) {
+        // (a sink that keeps rows by morsel has another state)
+        let Some(states) = local.downcast_mut::<Vec<AggregateSinkState>>() else {
+            return;
+        };
+        for state in states {
+            state.morsels = Some(match state.morsels {
+                None => Morsels {
+                    left,
+                    done: 0,
+                    done_rows: 0,
+                },
+                Some(before) => Morsels {
+                    left,
+                    done: before.done + 1,
+                    done_rows: state.sink_rows,
+                },
+            });
+        }
+    }
     fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
         if let Some(ordered) = &self.ordered {
             let morsel = std::mem::replace(morsel_of(local)?, ordered.collect());
@@ -9761,6 +9807,13 @@ impl PhysicalAggregate {
             return Ok(false);
         }
         state.asked_early = asks;
+        // adding the groups a thread has to the shared tables takes several times as long as its rows took, which fewer
+        // rows than those don't make up for
+        let to_come = (state.morsels)
+            .and_then(|morsels| morsels.rows_to_come(state.sink_rows, super::temporary::current().threads()));
+        if !full && to_come.is_some_and(|rows| rows < state.sink_rows) {
+            return Ok(false);
+        }
         let Some(spill) = self.spill.as_ref().filter(|_| !table.has_ordered()) else {
             return Ok(false);
         };
@@ -9823,12 +9876,13 @@ impl PhysicalAggregate {
                 };
                 let functions = self.aggregates.iter().map(slot_aggregate);
                 let lists: Vec<StateList> = self.aggregates.iter().map(state_list).collect();
-                let Some(table) = KeyTable::new(functions, &lists, shape, groups) else {
+                let Some(table) = KeyTable::new(functions, &lists, shape, 0) else {
                     return Ok(false);
                 };
                 let memory = super::temporary::current();
                 let waiting = SharedGroups::waiting_bytes(&table, 2 * self.aggregates.len(), memory.threads(), later);
-                let bytes = table.bytes() * super::shared_groups::PARTITIONS + waiting;
+                let tables = table.bytes_with(groups) * super::shared_groups::PARTITIONS;
+                let bytes = tables + waiting;
                 if bytes > memory.limit() / 4 {
                     return Ok(false);
                 }
@@ -9836,7 +9890,7 @@ impl PhysicalAggregate {
                     return Ok(false);
                 };
                 spill.reserved.fetch_add(taken, Ordering::Relaxed);
-                *shared = Some(Arc::new(SharedGroups::new(table, later)));
+                *shared = Some(Arc::new(SharedGroups::new(table, later, groups, tables)));
             }
             match &*shared {
                 Some(shared) if !shared.closed.load(Ordering::Relaxed) => Arc::clone(shared),
@@ -10146,6 +10200,20 @@ impl PhysicalAggregate {
                     spill.memory.release(*bytes);
                 }
             }
+        }
+        // room that was taken for groups that did not come goes back
+        if let Some(spill) = &self.spill {
+            let unused = shared
+                .reserved
+                .lock()
+                .saturating_sub(shared.bytes.load(Ordering::Relaxed));
+            let before = spill
+                .reserved
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
+                    Some(reserved.saturating_sub(unused))
+                })
+                .expect("always some");
+            spill.memory.release(unused.min(before));
         }
         let left: Vec<FinishedPartition> = shared
             .into_partitions()
@@ -13945,6 +14013,16 @@ mod tests {
     }
 
     #[test]
+    fn rows_to_come_are_told_from_those_of_morsels_done() {
+        let morsels = |left, done, done_rows| Morsels { left, done, done_rows };
+        assert_eq!(morsels(40, 0, 0).rows_to_come(500, 8), None);
+        // 1000 rows a morsel: 700 of this one, and a fourth of the 8000 of the others
+        assert_eq!(morsels(8, 3, 3000).rows_to_come(3300, 4), Some(2700));
+        assert_eq!(morsels(0, 3, 3000).rows_to_come(4500, 4), Some(0));
+        assert_eq!(morsels(8, 3, 0).rows_to_come(0, 4), Some(0));
+    }
+
+    #[test]
     fn expected_groups_are_about_those_there_are() {
         for groups in [70_000.0f64, 1e6, 3e7] {
             for rows in [100_000.0f64, 1e6] {
@@ -14063,6 +14141,9 @@ mod tests {
             Room,
             NoRoom,
             Interrupted,
+            /// few rows in the shared tables, which don't use the room that was taken for them
+            Few,
+            FewInterrupted,
         }
         let number = |row: i64| (row * 7919 % 300_007) << 20;
         let keys_of: [(&str, Vec<LogicalType>); 3] = [
@@ -14129,8 +14210,11 @@ mod tests {
             let (mut first, mut other) = (aggregate.local_sink_state(), aggregate.local_sink_state());
             // (some rows twice, so that it is seen that groups come again)
             sink(&mut first, 0, 8 * STANDARD_VECTOR_SIZE as i64);
-            sink(&mut first, 0, ROWS);
-            assert!(state(&mut first).shared.is_some(), "{what}: it shares tables");
+            let few = matches!(case, Case::Few | Case::FewInterrupted);
+            sink(&mut first, 0, if few { ROWS / 5 } else { ROWS });
+            let shared = &state(&mut first).shared.as_ref().expect("it shares tables").0;
+            let (reserved, bytes) = (*shared.reserved.lock(), shared.bytes.load(Ordering::Relaxed));
+            assert!(!few || bytes < reserved, "{what}: {bytes} of {reserved}");
             sink(&mut other, 0, 3 * STANDARD_VECTOR_SIZE as i64);
             state(&mut other).full = true;
             sink(&mut other, ROWS / 2, ROWS);
@@ -14142,6 +14226,10 @@ mod tests {
             let pool = Arc::clone(temporary::current().pool());
             let taken = match case {
                 Case::NoRoom => {
+                    // (the room the tables did not use would go back, and there would be some)
+                    if let Some(shared) = &*aggregate.shared.lock() {
+                        *shared.reserved.lock() = 0;
+                    }
                     let mut taken = 0;
                     for step in [1 << 20, 1 << 10, 1] {
                         while pool.try_reserve(MemoryTag::OrderBy, step) {
@@ -14152,7 +14240,8 @@ mod tests {
                 }
                 _ => 0,
             };
-            if case == Case::Interrupted {
+            assert_eq!(spill.memory.held(), spill.reserved.load(Ordering::Relaxed), "{what}");
+            if matches!(case, Case::Interrupted | Case::FewInterrupted) {
                 let past = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
                 super::super::interrupt::with_deadline(past, || aggregate.finalize()).expect_err("interrupted");
                 // only what the partitions took before is still taken, and that goes with the aggregate
@@ -14162,9 +14251,11 @@ mod tests {
                 return;
             }
             aggregate.finalize().unwrap();
+            assert_eq!(spill.memory.held(), spill.reserved.load(Ordering::Relaxed), "{what}");
             pool.release(MemoryTag::OrderBy, taken);
             let (split, stopped) = (&spill.split.0, &spill.split.1);
-            assert!(split.load(Ordering::Relaxed) > 300_000, "{what}: groups split");
+            let groups = if few { 60_000 } else { 300_000 };
+            assert!(split.load(Ordering::Relaxed) > groups, "{what}: groups split");
             match case {
                 Case::NoRoom => assert_eq!(stopped.load(Ordering::Relaxed), threads - 1, "{what}"),
                 _ => assert_eq!(stopped.load(Ordering::Relaxed), 0, "{what}"),
@@ -14189,6 +14280,8 @@ mod tests {
                     (1, Case::Room),
                     (4, Case::NoRoom),
                     (4, Case::Interrupted),
+                    (4, Case::Few),
+                    (4, Case::FewInterrupted),
                 ] {
                     if *name != "two" && threads == 1 {
                         continue;

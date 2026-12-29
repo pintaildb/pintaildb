@@ -77,6 +77,8 @@
 
 ### Performance
 
+- `GROUP BY` over a large key range where a filter leaves few rows no longer takes up to ten times as long in some
+  runs as in others ([#248](https://github.com/pintaildb/pintaildb/pull/248)).
 - On Macs with Apple silicon, large aggregates over a table in a database file now run on the GPU by default where that is
   faster: a sum by month over 30 million rows takes 8 instead of 61 ms once it has run a few times. `SET gpu = 'off'` turns
   it off ([#246](https://github.com/pintaildb/pintaildb/pull/246)).
