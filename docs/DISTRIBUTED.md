@@ -763,8 +763,11 @@ which nobody else reads.
     second run signs the URLs of remote files anew and reads every file from its start.
     A file replaced while the query runs ends it with an error that says so: each worker notes the version of every file
     it opens (`execution/file_versions.rs`) and names them when its share ends, and the coordinator compares them with
-    each other and, for local files, with the version the plan was made with. A remote file replaced after the plan was
-    made and before any worker opened it is read as it is then.
+    each other and, for local Parquet files, with the version the plan was made with. Only what surely is another content
+    counts: another ETag, or without one another size. Times do not, as a file may only have been touched, or each
+    machine may have a copy of its own. Two gaps follow: a local file replaced by another of the same size is not noticed
+    between workers, and a remote file replaced after the plan was made and before any worker opened it is read as it is
+    then.
     `pintaildb_cluster_fragments_total` counts the fragments of both runs.
   - **What goes to workers**: cuts that read no tables, and only files the workers see as the coordinator does:
     objects of a store (next point), and regular files, by an absolute path or from the same working directory.
