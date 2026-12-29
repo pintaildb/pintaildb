@@ -310,6 +310,38 @@ pub(crate) fn check_all_keys(table: &TableCatalogEntry, rows: &ColumnDataCollect
     build_keys(table, rows, 0, true).map(drop)
 }
 
+/// Fails if `rows` of `table` can't be in `index`: a key repeats that has to be unique, or can't be computed.
+pub(crate) fn check_index(
+    table: &TableCatalogEntry,
+    index: &crate::catalog::IndexCatalogEntry,
+    rows: &ColumnDataCollection,
+) -> Result<()> {
+    if !index.unique && !index.expressions.iter().any(crate::optimizer::can_throw) {
+        return Ok(());
+    }
+    let key = TableKey {
+        columns: index.columns.clone(),
+        expressions: Some(index.expressions.clone()),
+        names: index.names.clone(),
+        primary_key: false,
+        deferred: false,
+    };
+    let mut found = new_keys(table, &key);
+    let mut position = 0;
+    for chunk in rows.chunks() {
+        for (row, row_key) in keys_of(&key, chunk)?.into_iter().enumerate() {
+            if index.unique
+                && let Some(row_key) = row_key
+                && found.insert(&row_key, position + row)?.is_some()
+            {
+                return Err(duplicate_key(&key, chunk, row, true)?);
+            }
+        }
+        position += chunk.len();
+    }
+    Ok(())
+}
+
 /// That the DEFERRED keys of `table` hold among `rows`, as a commit checks them, or among those
 /// whose position `among` takes.
 pub fn check_deferred_keys(
