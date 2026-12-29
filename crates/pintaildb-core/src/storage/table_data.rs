@@ -655,10 +655,23 @@ fn scan_column_as(
                     &shredded.get_value(row),
                     shredded_type,
                     &stored.get_value(row),
-                )?,
-                None => pintaildb_common::variant::VariantNode::from_unshredded(&stored.get_value(row))?,
+                ),
+                None => pintaildb_common::variant::VariantNode::from_unshredded(&stored.get_value(row)),
             };
-            vector.set_value(row, &Value::new(ty.clone(), ValueData::Bytes(node.encode()))?)?;
+            // a value that can't be read fails what uses it, not the rows around it
+            let bytes = match node {
+                Ok(node) => node.encode(),
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        pintaildb_common::ErrorKind::DataCorruption | pintaildb_common::ErrorKind::Serialization
+                    ) =>
+                {
+                    pintaildb_common::variant::VariantNode::encode_damaged(&error.message)
+                }
+                Err(error) => return Err(error),
+            };
+            vector.set_value(row, &Value::new(ty.clone(), ValueData::Bytes(bytes))?)?;
         }
         if shredded.is_some() {
             vector.set_shredded();
