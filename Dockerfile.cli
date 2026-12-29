@@ -1,0 +1,69 @@
+# syntax=docker/dockerfile:1
+# The pintaildb-cli image: the `pintaildb` shell, with the notebook in it. Build it from the repository root:
+#
+#   docker build -f Dockerfile.cli -t pintaildb-cli .
+#
+# (add --build-arg JOBS=2 to compile on fewer cores, --build-arg X86_64_V3=0 to leave out the x86-64-v3 build) and
+# see crates/pintaildb-cli/docker/DOCKERHUB.md for running it.
+
+# The notebook's web app, which the binary carries. It is the same files on every platform, so it is built once, on the
+# platform that builds the image.
+FROM --platform=$BUILDPLATFORM node:22-slim AS web
+WORKDIR /web
+COPY crates/pintaildb-notebook/web/package.json crates/pintaildb-notebook/web/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
+COPY crates/pintaildb-notebook/web/ ./
+RUN npm run build
+
+FROM rust:1.95-slim-trixie AS build
+# the platform the image is for, which buildx sets
+ARG TARGETARCH
+# the compile jobs: all cores when empty
+ARG JOBS=
+# On linux/amd64, a second build of the shell for x86-64-v3 processors (AVX2, BMI2, FMA: Intel since 2013, AMD since
+# 2015), which docker/pintaildb.sh runs where the processor has all of v3. 0 leaves it out.
+ARG X86_64_V3=1
+# The binary's debug information: none by default, which keeps a panic's function names but not its file lines.
+# --build-arg DEBUG=line-tables-only keeps the lines too.
+ARG DEBUG=none
+WORKDIR /src
+COPY . .
+COPY --from=web /web/dist crates/pintaildb-notebook/web/dist
+# the notebook's build fails without the web app rather than serve the page that says how to build it
+ENV PINTAILDB_NOTEBOOK_REQUIRE_WEB=1
+# the caches keep the crates downloaded and the build between image builds
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    CARGO_PROFILE_RELEASE_DEBUG=$DEBUG \
+    CARGO_PROFILE_RELEASE_STRIP=$([ "$DEBUG" = none ] && echo debuginfo || echo none) \
+    cargo build --release --locked -p pintaildb-cli ${JOBS:+-j $JOBS} \
+ && mkdir -p /usr/local/lib/pintaildb \
+ && cp target/release/pintaildb /usr/local/lib/pintaildb/pintaildb \
+ && if [ "$TARGETARCH" = amd64 ] && [ "$X86_64_V3" != 0 ]; then \
+        CARGO_PROFILE_RELEASE_DEBUG=$DEBUG \
+        CARGO_PROFILE_RELEASE_STRIP=$([ "$DEBUG" = none ] && echo debuginfo || echo none) \
+        RUSTFLAGS="-C target-cpu=x86-64-v3" CARGO_TARGET_DIR=target/x86-64-v3 \
+        cargo build --release --locked -p pintaildb-cli ${JOBS:+-j $JOBS} \
+     && cp target/x86-64-v3/release/pintaildb /usr/local/lib/pintaildb/pintaildb-x86-64-v3; \
+    fi
+
+FROM debian:13-slim
+# tini runs the shell as its child: the first process of a container ignores Ctrl+C and `docker stop` unless it handles
+# them, which the shell does not
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends tini \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --user-group --no-create-home pintaildb \
+ && mkdir /data \
+ && chown pintaildb:pintaildb /data
+COPY --from=build /usr/local/lib/pintaildb/ /usr/local/lib/pintaildb/
+# picks the x86-64-v3 build where it runs (docker/pintaildb.sh)
+COPY --chmod=755 crates/pintaildb-cli/docker/pintaildb.sh /usr/local/bin/pintaildb
+# a home that any user can write to, as with `docker run --user`: the history and the notebook's own files go there
+ENV HOME=/tmp
+USER pintaildb
+# mount your files here
+WORKDIR /data
+# the notebook, when started with `notebook --listen 0.0.0.0`
+EXPOSE 8765
+ENTRYPOINT ["tini", "--", "pintaildb"]

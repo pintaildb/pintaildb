@@ -6,9 +6,14 @@
 
 - Machine learning in the manual has a page for each algorithm, and pages for preparing inputs and for metrics ([#228](https://github.com/pintaildb/pintaildb/pull/228)).
 - A complete machine learning tutorial on the blog: from a raw table to a list of customers to call, all in SQL ([#236](https://github.com/pintaildb/pintaildb/pull/236)).
+- Two step-by-step guides to distributed queries in the manual: a server with workers on your own machines, and the same with Docker
+  ([#280](https://github.com/pintaildb/pintaildb/pull/280)).
 
 ### New features
 
+- **The shell as a Docker image:** releases publish `pintaildb/pintaildb-cli` beside the server's image, for linux/amd64 and
+  linux/arm64: `docker run --rm -it pintaildb/pintaildb-cli`
+  ([#274](https://github.com/pintaildb/pintaildb/pull/274)).
 - **Models from XGBoost:** `import_model(content)` turns a file that XGBoost saved (JSON or UBJSON) into a model, and `predict`,
   `predict_class` and `predict_proba` use it, with no Python needed ([#232](https://github.com/pintaildb/pintaildb/pull/232)).
 - **Linear discriminant analysis:** `lda(label, [a, b])` learns to tell classes apart whose inputs move together; `lda_predict` and
@@ -103,6 +108,12 @@
 - **A VARIANT of more than 1000 levels can be read again.** It was saved whole, and then its column could not be read, a
   checkpoint failed, or the database did not open; such files open now, with their values. Parquet files with such values are
   read, too ([#266](https://github.com/pintaildb/pintaildb/pull/266)).
+- A database whose write-ahead log has a damaged value can only be read, and a write or `CHECKPOINT` now names the table and the
+  reason. The manual says how to copy the other rows to a new database ([#276](https://github.com/pintaildb/pintaildb/pull/276)).
+- **A COMMIT that fails for want of memory leaves nothing behind.** With `CREATE INDEX` or an update of a table with a STRUCT column in
+  the transaction, it reported "Out of Memory", and yet the transaction was saved in part or whole. Rows changed after it could be
+  wrong after a crash. The database closes now until it is opened again (a server has to be restarted), with all that was
+  confirmed ([#277](https://github.com/pintaildb/pintaildb/pull/277)).
 - Queries that join about 75 or more tables on one key no longer take seconds to minutes to plan, twice as long with each further
   table ([#267](https://github.com/pintaildb/pintaildb/pull/267)).
 - **Very deeply nested JSON no longer ends the process.** `json_structure`, `json_contains`, `json_each`, `json_tree`, `json_extract`
