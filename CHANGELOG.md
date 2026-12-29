@@ -19,6 +19,9 @@
 
 ### Fixes
 
+- On a cluster, `EXPLAIN ANALYZE` and profiles show the rows, bytes and files of the parts that ran on workers, summed over all
+  of them; they showed 0 rows. The JSON form keeps all parts of such a plan, below a new `FRAGMENT_GATHER`
+  ([#271](https://github.com/pintaildb/pintaildb/pull/271)).
 - **DELETE, UPDATE and TRUNCATE no longer change a table of another database.** `DELETE FROM b.main.t`, where the attached
   database `b` has no table `t`, emptied the table `t` of the default database without an error, in all versions from 0.1.0
   to 0.3.0. It is an error now, and so is reading `b.main.t` ([#252](https://github.com/pintaildb/pintaildb/pull/252)).
