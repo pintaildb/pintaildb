@@ -278,3 +278,59 @@ fn a_table_keeps_the_values_of_a_type_that_an_alter_named() {
         }
     }
 }
+
+/// A column keeps the name of an alias, also inside another type.
+#[test]
+fn a_table_that_uses_an_alias_is_not_forgotten() {
+    for (alias, column, value) in [
+        ("VARCHAR", "name", "'a'"),
+        ("INTEGER", "name", "1"),
+        ("DECIMAL(9, 2)", "name", "1"),
+        ("VARCHAR", "STRUCT(a name)", "{'a': 'b'}"),
+        ("VARCHAR", "name[]", "['a']"),
+        ("VARCHAR", "MAP(name, INTEGER)", "MAP {'a': 1}"),
+    ] {
+        for schema in ["main", "s"] {
+            let setup = [
+                "CREATE SCHEMA s",
+                &format!("CREATE TYPE name AS {alias}"),
+                &format!("CREATE TABLE {schema}.t (n {column})"),
+                &format!("INSERT INTO {schema}.t VALUES ({value})"),
+            ];
+            let table = format!("{schema}.t");
+            for from in ALL {
+                let mut case = Case::new("alias", &setup, from);
+                if from == From::Memory || schema == "main" {
+                    case.fails("DROP TYPE name", "table \"t\" depends on type \"name\"");
+                    case.has(&table, "1");
+                    continue;
+                }
+                // a file does not say that it is the type of `main`
+                case.fails("DROP TYPE name", UNCLEAR);
+                case.fails("DROP TYPE name CASCADE", UNCLEAR);
+                case.has(&table, "1");
+            }
+        }
+    }
+}
+
+/// A file lists a type that no column of the table has: it was replaced, and the column kept what it was.
+#[test]
+fn a_type_that_no_column_shows_is_not_forgotten() {
+    let setup = [
+        "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+        "CREATE TABLE t (m mood)",
+        "INSERT INTO t VALUES ('ok')",
+        "CREATE OR REPLACE TYPE mood AS ENUM ('other')",
+    ];
+    let mut case = Case::new("unshown", &setup, From::File);
+    case.fails("DROP TYPE mood", UNCLEAR);
+    case.fails("DROP TYPE mood CASCADE", UNCLEAR);
+    case.has("t", "1");
+    case.run(&["DROP TABLE t", "DROP TYPE mood"]);
+
+    // the log has the type as it was when the table was made
+    let mut case = Case::new("unshown", &setup, From::Log);
+    case.fails("DROP TYPE mood", "table \"t\" depends on type \"mood\"");
+    case.has("t", "1");
+}
