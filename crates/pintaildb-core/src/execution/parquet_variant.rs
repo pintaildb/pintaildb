@@ -8,7 +8,7 @@ use arrow::array::{Array, AsArray, StructArray};
 use arrow::datatypes::{DataType, Field, TimeUnit};
 use pintaildb_common::types::{Date, LogicalType, LogicalTypeId, Time, Timestamp};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::variant::VariantNode;
+use pintaildb_common::variant::{Source, VariantNode};
 use pintaildb_common::{Error, ErrorKind, Result};
 
 fn io_error(message: impl Into<String>) -> Error {
@@ -211,35 +211,43 @@ impl Container {
 }
 
 /// Sorts the keys of an object, which may only be there once.
-fn finish_object(mut children: Vec<(String, VariantNode)>) -> Result<VariantNode> {
+fn sort_keys<T>(children: &mut [(String, T)]) -> Result<()> {
     children.sort_by(|a, b| a.0.cmp(&b.0));
-    if let Some(pair) = children.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-        return Err(invalid_input(format!(
+    match children.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        Some(pair) => Err(invalid_input(format!(
             "Invalid VARIANT: object contains the key \"{}\" more than once",
             pair[0].0
-        )));
+        ))),
+        None => Ok(()),
     }
-    Ok(VariantNode::Object(children))
 }
 
-const MAX_DEPTH: usize = 1000;
+/// How deeply the groups of a shredded VARIANT can nest, which is as deeply as the file's schema does.
+const MAX_GROUP_DEPTH: usize = 1000;
 
 /// The value in the binary encoding at `at` of `data`.
 pub fn decode_value(metadata: &Metadata, data: &[u8], at: usize) -> Result<VariantNode> {
-    decode_at(metadata, data, at, 0)
+    // a child comes after what it is in, so this ends. But a damaged value can have many parents, and then there can be
+    // more values to read than would ever end; otherwise each has a byte of its own
+    let mut left = data.len().saturating_mul(16).saturating_add(1 << 20);
+    VariantNode::build(at, |at, _| {
+        if left == 0 {
+            return Err(io_error("Corrupted VARIANT 'value' buffer"));
+        }
+        left -= 1;
+        source_at(metadata, data, at)
+    })
 }
 
-fn decode_at(metadata: &Metadata, data: &[u8], at: usize, depth: usize) -> Result<VariantNode> {
-    if depth > MAX_DEPTH {
-        return Err(invalid_input("VARIANT value is nested too deeply"));
-    }
+/// The value at `at` of `data`, or where the ones in it are.
+fn source_at(metadata: &Metadata, data: &[u8], at: usize) -> Result<Source<usize>> {
     let header = fixed::<1>(data, at)?[0];
     let value_header = header >> 2;
     let payload = at + 1;
-    Ok(match header & 0x3 {
+    Ok(Source::Value(match header & 0x3 {
         1 => {
             let size = usize::from(value_header);
-            return text(slice(data, payload, size)?, true);
+            text(slice(data, payload, size)?, true)?
         }
         2 => {
             let object = Container::read(data, at, true)?;
@@ -247,18 +255,18 @@ fn decode_at(metadata: &Metadata, data: &[u8], at: usize, depth: usize) -> Resul
             for i in 0..object.count {
                 let key = object.key(data, metadata, i)?.to_string();
                 let child = object.child(data, i)?;
-                children.push((key, decode_at(metadata, data, child, depth + 1)?));
+                children.push((key, child));
             }
-            return finish_object(children);
+            sort_keys(&mut children)?;
+            return Ok(Source::Object(children));
         }
         3 => {
             let array = Container::read(data, at, false)?;
             let mut items = Vec::with_capacity(array.count.min(data.len()));
             for i in 0..array.count {
-                let child = array.child(data, i)?;
-                items.push(decode_at(metadata, data, child, depth + 1)?);
+                items.push(array.child(data, i)?);
             }
-            VariantNode::Array(items)
+            return Ok(Source::Array(items));
         }
         _ => {
             let int64 = || -> Result<i64> { Ok(i64::from_le_bytes(fixed(data, payload)?)) };
@@ -290,7 +298,7 @@ fn decode_at(metadata: &Metadata, data: &[u8], at: usize, depth: usize) -> Resul
                     if value_header == 15 {
                         VariantNode::Scalar(Value::blob(bytes))
                     } else {
-                        return text(bytes, false);
+                        text(bytes, false)?
                     }
                 }
                 17 => {
@@ -315,7 +323,7 @@ fn decode_at(metadata: &Metadata, data: &[u8], at: usize, depth: usize) -> Resul
                 }
             }
         }
-    })
+    }))
 }
 
 /// The child of `group` named `name`.
@@ -352,7 +360,7 @@ fn is_basic_object(data: &[u8]) -> bool {
 
 /// `ResolveGroup`: the value of a group of `value` and maybe `typed_value`, or `None` if it is missing.
 fn resolve_group(metadata: &Metadata, group: &StructArray, row: usize, depth: usize) -> Result<Option<VariantNode>> {
-    if depth > MAX_DEPTH {
+    if depth > MAX_GROUP_DEPTH {
         return Err(invalid_input("VARIANT value is nested too deeply"));
     }
     for field in group.fields() {
@@ -425,10 +433,11 @@ fn typed_node(
                         continue;
                     }
                     let at = object.child(overlay, i)?;
-                    children.push((key.to_string(), decode_at(metadata, overlay, at, depth + 1)?));
+                    children.push((key.to_string(), decode_value(metadata, overlay, at)?));
                 }
             }
-            finish_object(children)
+            sort_keys(&mut children)?;
+            Ok(VariantNode::Object(children))
         }
         DataType::List(_) | DataType::LargeList(_) => {
             let elements = match typed.data_type() {
@@ -723,52 +732,84 @@ fn physical_name(id: LogicalTypeId) -> &'static str {
 }
 
 /// The value of `node`, without the keys of `omit` at its top.
-fn encode_node(node: &VariantNode, dictionary: &Dictionary, omit: &[&str], out: &mut Vec<u8>) -> Result<()> {
-    match node {
-        VariantNode::Null => out.push(primitive_header(0)),
-        VariantNode::Scalar(value) => encode_scalar(value, out)?,
-        VariantNode::Object(children) => {
-            let children: Vec<_> = children.iter().filter(|(k, _)| !omit.contains(&k.as_str())).collect();
-            let mut values = Vec::new();
-            let mut offsets = Vec::with_capacity(children.len() + 1);
-            let mut highest = 0;
-            for (key, child) in &children {
-                offsets.push(values.len());
-                highest = highest.max(dictionary.index[key.as_str()]);
-                encode_node(child, dictionary, &[], &mut values)?;
-            }
-            offsets.push(values.len());
-            let (id_size, offset_size) = (byte_length(highest), byte_length(values.len()));
-            let large = children.len() > 255;
-            out.push(2 | (u8::from(large) << 6) | ((id_size as u8 - 1) << 4) | ((offset_size as u8 - 1) << 2));
-            push_le(out, children.len(), if large { 4 } else { 1 });
-            for (key, _) in &children {
-                push_le(out, dictionary.index[key.as_str()], id_size);
-            }
-            for offset in offsets {
-                push_le(out, offset, offset_size);
-            }
-            out.extend_from_slice(&values);
-        }
-        VariantNode::Array(items) => {
-            let mut values = Vec::new();
-            let mut offsets = Vec::with_capacity(items.len() + 1);
-            for item in items {
-                offsets.push(values.len());
-                encode_node(item, dictionary, &[], &mut values)?;
-            }
-            offsets.push(values.len());
-            let offset_size = byte_length(values.len());
-            let large = items.len() > 255;
-            out.push(3 | (u8::from(large) << 4) | ((offset_size as u8 - 1) << 2));
-            push_le(out, items.len(), if large { 4 } else { 1 });
-            for offset in offsets {
-                push_le(out, offset, offset_size);
-            }
-            out.extend_from_slice(&values);
-        }
+///
+/// An array or object starts with where its children are, so with how long they are. The values are therefore written from
+/// the last byte to the first: the children of an array or object, the last one first, then what comes before them.
+fn encode_node(node: &VariantNode, dictionary: &Dictionary, omit: &[&str]) -> Result<Vec<u8>> {
+    enum Next<'a> {
+        Node(&'a VariantNode),
+        /// the start of a child is reached
+        Started,
+        /// all of an array or object but its first bytes: the ids of its keys, how many children it has, and the length
+        /// of `out` before them
+        Object(Vec<usize>, usize),
+        Array(usize, usize),
     }
-    Ok(())
+    let mut out: Vec<u8> = Vec::new();
+    // the lengths of `out` once each child of the open arrays and objects was written, the last child first
+    let mut starts: Vec<usize> = Vec::new();
+    let mut pending = Vec::new();
+    let mut bytes = Vec::new();
+    let mut next = Next::Node(node);
+    let mut omit = omit;
+    loop {
+        bytes.clear();
+        match next {
+            Next::Node(VariantNode::Null) => bytes.push(primitive_header(0)),
+            Next::Node(VariantNode::Scalar(value)) => encode_scalar(value, &mut bytes)?,
+            Next::Node(VariantNode::Object(children)) => {
+                let children: Vec<_> = children.iter().filter(|(k, _)| !omit.contains(&k.as_str())).collect();
+                let ids = children.iter().map(|(key, _)| dictionary.index[key.as_str()]).collect();
+                pending.push(Next::Object(ids, out.len()));
+                pending.extend(
+                    children
+                        .iter()
+                        .flat_map(|(_, child)| [Next::Started, Next::Node(child)]),
+                );
+            }
+            Next::Node(VariantNode::Array(items)) => {
+                pending.push(Next::Array(items.len(), out.len()));
+                pending.extend(items.iter().flat_map(|item| [Next::Started, Next::Node(item)]));
+            }
+            Next::Started => starts.push(out.len()),
+            Next::Object(ids, end) => {
+                let highest = ids.iter().copied().max().unwrap_or(0);
+                let (id_size, offset_size) = (byte_length(highest), byte_length(out.len() - end));
+                let large = ids.len() > 255;
+                bytes.push(2 | (u8::from(large) << 6) | ((id_size as u8 - 1) << 4) | ((offset_size as u8 - 1) << 2));
+                push_le(&mut bytes, ids.len(), if large { 4 } else { 1 });
+                for id in &ids {
+                    push_le(&mut bytes, *id, id_size);
+                }
+                push_offsets(&mut bytes, &mut starts, ids.len(), out.len(), end);
+            }
+            Next::Array(count, end) => {
+                let offset_size = byte_length(out.len() - end);
+                let large = count > 255;
+                bytes.push(3 | (u8::from(large) << 4) | ((offset_size as u8 - 1) << 2));
+                push_le(&mut bytes, count, if large { 4 } else { 1 });
+                push_offsets(&mut bytes, &mut starts, count, out.len(), end);
+            }
+        }
+        out.extend(bytes.iter().rev());
+        omit = &[];
+        next = match pending.pop() {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    out.reverse();
+    Ok(out)
+}
+
+/// Where each of the last `count` children of `starts` begins, and where the last one ends, for what was written from `end`
+/// to `length`.
+fn push_offsets(bytes: &mut Vec<u8>, starts: &mut Vec<usize>, count: usize, length: usize, end: usize) {
+    let size = byte_length(length - end);
+    for start in starts.drain(starts.len() - count..).rev() {
+        push_le(bytes, length - start, size);
+    }
+    push_le(bytes, length - end, size);
 }
 
 /// `TransformTypedValueRecursive`: of a shredding type, the type of its `typed_value`.
@@ -870,11 +911,7 @@ fn shred(
         .iter()
         .find(|(name, _)| name == "typed_value")
         .map(|(_, ty)| ty.clone());
-    let encode = |omit: &[&str]| -> Result<Value> {
-        let mut out = Vec::new();
-        encode_node(node, dictionary, omit, &mut out)?;
-        Ok(Value::blob(out))
-    };
+    let encode = |omit: &[&str]| -> Result<Value> { Ok(Value::blob(encode_node(node, dictionary, omit)?)) };
     let (value, typed) = match (shredding.filter(|s| s.id() != LogicalTypeId::Variant), &typed_type) {
         (Some(shredding), Some(typed_type)) => match (node, shredding.id()) {
             (VariantNode::Object(children), LogicalTypeId::Struct) => {
