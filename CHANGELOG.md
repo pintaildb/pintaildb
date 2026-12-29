@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+## 0.3.2
+
+This release fixes one security problem. Please update if you read files over the network with tokens, keys or headers of your own.
+The format of database files stays the same.
+
+### Security
+
+- **Credentials are no longer sent to another server after a redirect.** When a server answered a request with a redirect to
+  another server, PintailDB repeated the request there with everything it carried. All versions from 0.1.0 up to 0.3.1 and
+  0.2.6 are affected
+  ([#292](https://github.com/pintaildb/pintaildb/pull/292)). The other server could receive:
+  - the headers of `extra_http_headers` and of `http` secrets,
+  - access tokens for Google Cloud Storage and Azure, and the token of an AWS single sign-on,
+  - the client secret of an Azure service principal,
+  - the tokens used to get credentials: `IDENTITY_HEADER` of an Azure managed identity, `AWS_CONTAINER_AUTHORIZATION_TOKEN`, and
+    the web identity token of an AWS role,
+  - the encryption key of S3 files that are encrypted with a key of your own (SSE-C),
+  - the data of a file being written.
+
+  If the first address or the one it redirects to was `http://`, without encryption, others on the network could read this too.
+
+  Secret access keys of S3 and account keys of Azure were not sent, only signatures made with them, and the session token of
+  temporary S3 keys, which is of no use without the secret key.
+
+  Since 0.1.4, a server's own credentials are affected in the same way, for the folders it grants with `[[remote_files]]` and
+  for its databases on object storage: the `bearer_token` of `[gcs]`, and the access tokens and `client_secret` of `[azure]`.
+
+  Now a read goes on at the other server without any of these, and a request that sends data is refused.
+
+  **What to do:** update. If you read files with such headers or tokens from a server that redirects to one you don't trust, or
+  if you can't tell, replace these tokens, client secrets and headers. Reads from Amazon S3, Google Cloud Storage and Azure
+  themselves were at risk only if the store redirected to a server of someone else. We know of no case where that happened.
+
+  **What may stop working:**
+  - A server that redirects to another one which needs the same token or header now answers 401 or 403. The error names that
+    server: use its URL, and give it a secret of its own. This includes an `http://` URL that leads to `https://`: use the
+    `https://` URL.
+  - A `User-Agent` set in `extra_http_headers` isn't sent on either. If you use the other server's own URL, it is sent there, as a
+    second header after PintailDB's own `User-Agent`, as before.
+  - A store other than AWS that redirects signed requests to another server now gives an error. Set the server it names as the
+    `ENDPOINT` of the secret.
+  - Public files that are redirected, such as downloads of a release page, are read as before.
+
 ## 0.3.1
 
 This release has only fixes. Most of them are about lost or wrongly deleted data, so please update. The format of database files
