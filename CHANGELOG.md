@@ -95,7 +95,7 @@
 - Server: a query's turn is given back before its client has the result or the error, so with `queue_timeout_ms = 0` the client's next
   query is no longer refused because of the one that just ended ([#264](https://github.com/pintaildb/pintaildb/pull/264)).
 - Queries that join about 75 or more tables on one key no longer take seconds to minutes to plan, twice as long with each further
-  table ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+  table ([#267](https://github.com/pintaildb/pintaildb/pull/267)).
 
 ### Performance
 
