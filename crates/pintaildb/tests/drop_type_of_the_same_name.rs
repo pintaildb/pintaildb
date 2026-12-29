@@ -499,17 +499,26 @@ fn a_cascade_over_types_takes_no_table_on_a_guess() {
     }
 }
 
-/// A type that is replaced by one made of what it is in.
+/// A type can be replaced by one that is made of a type that uses it, or of itself.
 #[test]
 fn types_made_of_each_other() {
-    let setup = [
+    let circle = [
         "CREATE TYPE a AS ENUM ('x')",
         "CREATE TYPE b AS STRUCT(m a)",
         "CREATE OR REPLACE TYPE a AS b[]",
-        "CREATE OR REPLACE TYPE b AS b[]",
     ];
-    let mut case = Case::new("circle", &setup, From::Memory);
+    let mut case = Case::new("circle", &circle, From::Memory);
+    case.fails("DROP TYPE a", "type \"b\" depends on type \"a\"");
+    case.fails("DROP TYPE b", "type \"a\" depends on type \"b\"");
     case.run(&["CHECKPOINT", "DROP TYPE a CASCADE"]);
+    case.open();
+    case.fails("SELECT NULL::a", "does not exist");
+    case.fails("SELECT NULL::b", "does not exist");
+
+    let mut of_itself = circle.to_vec();
+    of_itself.push("CREATE OR REPLACE TYPE b AS b[]");
+    let mut case = Case::new("circle-of-one", &of_itself, From::Memory);
+    case.run(&["CHECKPOINT", "DROP TYPE a CASCADE", "SELECT NULL::b", "DROP TYPE b"]);
     case.open();
     case.fails("SELECT NULL::a", "does not exist");
     case.fails("SELECT NULL::b", "does not exist");
