@@ -203,6 +203,9 @@ fn listing(names: Vec<String>, types: Vec<LogicalType>, rows: &[Vec<Value>]) -> 
     })
 }
 
+/// What parse trees may take however low `memory_limit` is, so that the statement that raises it can be read.
+const MIN_PARSER_MEMORY: usize = 16 * 1024 * 1024;
+
 /// The file stays as it is, so that nothing more is lost, and no checkpoint writes the tables without the rows.
 const SKIP_NEEDS_READ_ONLY: &str = "SKIP_DAMAGED_ROWS leaves out rows that can't be read, so it needs READ_ONLY";
 
@@ -3727,22 +3730,32 @@ impl ClientContext {
         })
     }
 
+    /// `memory_limit` in bytes, as the setting stands now. The pool follows it only when a query runs.
+    fn memory_limit(&self) -> Result<usize> {
+        use pintaildb_core::execution::temporary::{default_memory_limit, format_bytes, parse_setting_bytes};
+        let shown = self
+            .setting("max_memory")
+            .filter(|v| !v.is_null())
+            .and_then(|v| v.try_to_string().ok());
+        // the default shows as its size rounded; its bytes are what the machine has
+        let default = format_bytes(default_memory_limit() as u64);
+        Ok(match &shown {
+            Some(limit) if *limit != default => parse_setting_bytes(limit)?.map_or(usize::MAX, |bytes| bytes as usize),
+            _ => default_memory_limit(),
+        })
+    }
+
     /// What spilling operators may hold, from `memory_limit`, and where they spill to, from
     /// `temp_directory` (by default `.tmp`, or next to the database file) and `max_temp_directory_size`.
     fn query_memory(&self) -> Result<Arc<pintaildb_core::execution::temporary::QueryMemory>> {
-        use pintaildb_core::execution::temporary::{QueryMemory, default_memory_limit, parse_setting_bytes};
+        use pintaildb_core::execution::temporary::{QueryMemory, parse_setting_bytes};
         let text = |name: &str| {
             self.setting(name)
                 .filter(|v| !v.is_null())
                 .and_then(|v| v.try_to_string().ok())
         };
         let shown = text("max_memory");
-        // the default shows as its size rounded; its bytes are what the machine has
-        let default = pintaildb_core::execution::temporary::format_bytes(default_memory_limit() as u64);
-        let limit = match &shown {
-            Some(limit) if *limit != default => parse_setting_bytes(limit)?.map_or(usize::MAX, |bytes| bytes as usize),
-            _ => default_memory_limit(),
-        };
+        let limit = self.memory_limit()?;
         // the database's default when nobody set one; empty is none (`use_temporary_directory`)
         let directory = text("temp_directory")
             .filter(|directory| !directory.is_empty())
@@ -4177,6 +4190,9 @@ impl ClientContext {
             "uppercase" => pintaildb_parser::matcher::IdentifierCase::Upper,
             _ => pintaildb_parser::matcher::IdentifierCase::Preserve,
         };
+        if let Ok(limit) = self.memory_limit() {
+            options.max_memory = limit.max(MIN_PARSER_MEMORY);
+        }
         options
     }
 

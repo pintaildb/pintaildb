@@ -60,6 +60,33 @@ thread_local! {
     static DROP_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// The bytes that the parse trees the current thread's matcher built take, less those it dropped again: nodes
+    /// that other threads drop or that outlive a match are left in, so only the change since a match started says
+    /// something.
+    static TREE_BYTES: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+fn count_tree_bytes(bytes: isize) {
+    TREE_BYTES.with(|total| total.set(total.get().wrapping_add(bytes)));
+}
+
+/// What a shared child takes: the node and the two counts of its `Arc`.
+const SHARED_NODE_BYTES: usize = std::mem::size_of::<ParseNode>() + 2 * std::mem::size_of::<usize>();
+
+/// The bytes a node has allocated itself, without what its children allocated. The text of a terminal is left out,
+/// as the statement already holds it.
+fn own_bytes(node: &ParseNode) -> usize {
+    match node {
+        ParseNode::Terminal { .. } | ParseNode::Optional(None) => 0,
+        ParseNode::List(items) | ParseNode::Repeat(items) => items.capacity() * std::mem::size_of::<ParseNode>(),
+        ParseNode::Choice { .. } | ParseNode::Optional(Some(_)) => std::mem::size_of::<ParseNode>(),
+        // the last owner frees the child
+        ParseNode::Rule { child, .. } if Arc::strong_count(child) == 1 => SHARED_NODE_BYTES,
+        ParseNode::Rule { .. } => 0,
+    }
+}
+
 /// Nesting up to which parse trees drop recursively; deeper subtrees drop iteratively, so
 /// dropping a deep tree on a small-stack thread cannot overflow it.
 const RECURSIVE_DROP_DEPTH: usize = 256;
@@ -80,6 +107,7 @@ fn take_child(node: &mut ParseNode) -> Option<ParseNode> {
 
 impl Drop for ParseNode {
     fn drop(&mut self) {
+        count_tree_bytes(-(own_bytes(self) as isize));
         let depth = DROP_DEPTH.with(|d| d.get());
         if depth < RECURSIVE_DROP_DEPTH {
             DROP_DEPTH.with(|d| d.set(depth + 1));
@@ -279,6 +307,12 @@ pub struct Matcher<'a> {
     pub max_position: usize,
     /// Set when the input nested deeper than the matcher's stack budget allows.
     pub depth_exceeded: bool,
+    /// How many bytes the parse trees of the match may take.
+    pub max_memory: usize,
+    /// Set, to what the trees took, once they took more than `max_memory`.
+    pub memory_exceeded: Option<usize>,
+    /// [`TREE_BYTES`] when the matcher was made.
+    tree_bytes_base: isize,
     /// `memoizable_suggestions` for syntax errors: a labelled rule is suggested as its label.
     pub use_labels: bool,
     /// `expand_labels`: the suggestions inside labelled rules are collected too.
@@ -317,6 +351,9 @@ impl<'a> Matcher<'a> {
             memo: Memo::default(),
             max_position: 0,
             depth_exceeded: false,
+            max_memory: usize::MAX,
+            memory_exceeded: None,
+            tree_bytes_base: TREE_BYTES.with(std::cell::Cell::get),
             use_labels: false,
             expand_labels: false,
             active_label: None,
@@ -338,6 +375,9 @@ impl<'a> Matcher<'a> {
         if memoized && let Some(cached) = self.memo.get(&(rule, pos)) {
             return cached.clone();
         }
+        if self.memory_exceeded.is_some() {
+            return None;
+        }
         // once it was too deep the whole match fails: trying the other ways to match every level above takes time that
         // doubles with each
         if self.depth_exceeded || self.stack_base.abs_diff(stack_position()) > self.stack_budget {
@@ -349,7 +389,15 @@ impl<'a> Matcher<'a> {
         } else {
             self.match_node(&grammar.rules[rule].node, pos)
         }
-        .map(|(end, child)| (end, Arc::new(child)));
+        .map(|(end, child)| {
+            count_tree_bytes(SHARED_NODE_BYTES as isize);
+            (end, Arc::new(child))
+        });
+        let held = TREE_BYTES.with(std::cell::Cell::get).wrapping_sub(self.tree_bytes_base);
+        if held > 0 && held as usize > self.max_memory {
+            self.memory_exceeded = Some(held as usize);
+            return None;
+        }
         if result.is_some()
             && let Some(annotations) = &mut self.annotations
             && let Node::Terminal(Terminal::Identifier { .. } | Terminal::ReservedIdentifier { .. }) =
@@ -365,6 +413,17 @@ impl<'a> Matcher<'a> {
     }
 
     fn match_node(&mut self, node: &Node, pos: usize) -> Option<(usize, ParseNode)> {
+        let result = self.build_node(node, pos);
+        // a `Rule` node holds what `match_rule_body` counted
+        if let Some((_, built)) = &result
+            && !matches!(built, ParseNode::Rule { .. })
+        {
+            count_tree_bytes(own_bytes(built) as isize);
+        }
+        result
+    }
+
+    fn build_node(&mut self, node: &Node, pos: usize) -> Option<(usize, ParseNode)> {
         match node {
             Node::Literal(lit) => self.match_literal(pos, |text| text.eq_ignore_ascii_case(lit)),
             Node::LiteralSet(_, set) => {
@@ -408,6 +467,8 @@ impl<'a> Matcher<'a> {
                 if matches!(node, Node::Plus(_)) && children.is_empty() {
                     return None;
                 }
+                // most repeats have no element or one, and a `Vec` that grew has room for four
+                children.shrink_to_fit();
                 Some((cur, ParseNode::Repeat(children)))
             }
             Node::Terminal(t) => self.match_terminal(*t, pos),
@@ -506,7 +567,8 @@ impl Matcher<'_> {
     /// adds its suggestions instead; the list goes on past optional ones and fails at the first
     /// one that is not. A list that suppresses suggestions fails at the cursor.
     fn match_list(&mut self, items: &[Node], pos: usize, suppressed: bool) -> Option<(usize, ParseNode)> {
-        let mut children = Vec::new();
+        // as many children as items: a growing `Vec` would keep room for four where most lists have two
+        let mut children = Vec::with_capacity(items.len());
         let mut cur = pos;
         let mut walked = HashSet::new();
         for item in items {

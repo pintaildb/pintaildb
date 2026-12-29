@@ -19,6 +19,7 @@
 
 ### Fixes
 
+- `memory_limit` now covers the parser: a statement whose parse tree would take more than the limit, such as a list of many thousand values, is refused with an out-of-memory error. It could take gigabytes before. A parse tree also takes about 30% less memory than it did. Trees of up to 16 MiB are always read ([#N](https://github.com/pintaildb/pintaildb/pull/N)).
 - **DELETE, UPDATE and TRUNCATE no longer change a table of another database.** `DELETE FROM b.main.t`, where the attached
   database `b` has no table `t`, emptied the table `t` of the default database without an error, in all versions from 0.1.0
   to 0.3.0. It is an error now, and so is reading `b.main.t` ([#252](https://github.com/pintaildb/pintaildb/pull/252)).
