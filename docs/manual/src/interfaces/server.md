@@ -417,7 +417,9 @@ From any other address the header is ignored, so a client can't name itself.
 
 ### Workers
 
-This is experimental. A server can send its large queries to worker processes, on its own machine or on others:
+This is experimental. A server can send its large queries to worker processes, on its own machine or on others. For a
+step-by-step guide with an example, see [Set up a cluster](cluster.md) or, in containers,
+[Set up a cluster with Docker](cluster-docker.md). The settings:
 
 ```toml
 external_access = true          # queries may read files; not needed for those of [[remote_files]]
@@ -445,7 +447,10 @@ PINTAILDB_CLUSTER_SECRET="$(cat cluster-secret)" pintaildb-server worker \
 ```
 
 - **What they run.** Queries of Parquet, CSV and JSON files on S3 and web servers, and of local files when every worker
-  is on the server's machine. A query that reads a table runs on the server. `EXPLAIN` shows which it is, and why.
+  is on the server's machine. A query that reads a table runs on the server. To see which it is, and why, run
+  `SET explain_output = 'all'` and then `EXPLAIN`: the optimized plan has a "Cost Model" box with the number of nodes
+  chosen and what each was estimated to take. The estimate can be far below the real time, as for a filter that computes
+  much for each row, and the query then stays on the server.
 - **When they help.** The server estimates how long a query takes with and without the workers, and what the workers
   would send each other. Set `network_gbps` to the speed of your network, or of its slowest link: at 1 Gbit/s most
   queries that one machine can run are faster there. With the default of 10 on such a network, the server can

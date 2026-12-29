@@ -6,6 +6,8 @@
 
 - Machine learning in the manual has a page for each algorithm, and pages for preparing inputs and for metrics ([#228](https://github.com/pintaildb/pintaildb/pull/228)).
 - A complete machine learning tutorial on the blog: from a raw table to a list of customers to call, all in SQL ([#236](https://github.com/pintaildb/pintaildb/pull/236)).
+- Two step-by-step guides to distributed queries in the manual: a server with workers on your own machines, and the same with Docker
+  ([#280](https://github.com/pintaildb/pintaildb/pull/280)).
 
 ### New features
 
@@ -23,28 +25,16 @@
 ### Fixes
 
 - With `temp_directory` set to `''`, a window function that needs more than `memory_limit` now fails with an out-of-memory error. Queries that ran past the limit before may now fail; set a `temp_directory` or raise `memory_limit`.
+- A query whose file is replaced or written over while it reads it now says so and asks to run it again. For Parquet files the
+  error was a confusing one such as `Unexpected PageType`, or the result mixed the old and the new file without an error. On a
+  cluster, workers that found different versions of a file (Parquet, CSV or JSON) are noticed too ([#287](https://github.com/pintaildb/pintaildb/pull/287)).
 - On a cluster, `EXPLAIN ANALYZE` and profiles show the rows, bytes and files of the parts that ran on workers, summed over all
   of them; they showed 0 rows. The JSON form keeps all parts of such a plan, below a new `FRAGMENT_GATHER`
   ([#271](https://github.com/pintaildb/pintaildb/pull/271)).
-- **DELETE, UPDATE and TRUNCATE no longer change a table of another database.** `DELETE FROM b.main.t`, where the attached
-  database `b` has no table `t`, emptied the table `t` of the default database without an error, in all versions from 0.1.0
-  to 0.3.0. It is an error now, and so is reading `b.main.t` ([#252](https://github.com/pintaildb/pintaildb/pull/252)).
-- **A MERGE into a table of an attached database is saved.** After `ATTACH 'b.db' AS b`, the changes of `MERGE INTO b.t` were
-  gone once the file was closed, unless the session read `b` again. A ROLLBACK did not undo them, and a database attached
-  read-only did not refuse them. The same held for CREATE TRIGGER and DROP TRIGGER
-  ([#260](https://github.com/pintaildb/pintaildb/pull/260)).
-- `nextval` of an attached database's sequence in a transaction no longer gives the same numbers again in the next session, and
-  EXPLAIN ANALYZE of a write is refused where the write is ([#260](https://github.com/pintaildb/pintaildb/pull/260)).
-- A trigger that runs a MERGE, and a view over DESCRIBE, are refused in a database file, which can't hold them yet. They gave an
-  error but stayed, and nothing that the session wrote after them was saved ([#260](https://github.com/pintaildb/pintaildb/pull/260)).
-- `DROP TYPE ... CASCADE` no longer deletes tables that use another type with the same values, or one of the same name in another
-  schema. Where a file does not say which type a table or another type uses, `DROP TYPE` is refused, with CASCADE too, and says
-  what to drop first ([#261](https://github.com/pintaildb/pintaildb/pull/261)).
 - `DROP TYPE a` is refused while another type is made of `a`, such as `b` as `STRUCT(x a)`. **`DROP TYPE a CASCADE` deletes `b` and
   the tables that use `b`, with their rows.** Tables stayed before if `a` was not an ENUM. CASCADE also deletes tables of other
   schemas that use the type, which stayed before. After the file was opened again, both kinds of tables still stay, as the file
   does not record these uses ([#261](https://github.com/pintaildb/pintaildb/pull/261)).
-- `DROP MACRO ... CASCADE` no longer deletes tables whose generated columns only call a built-in function, or a macro of another schema, with the same name ([#240](https://github.com/pintaildb/pintaildb/pull/240)).
 - Macros with parameter types can use an aggregate on a column, such as `CREATE MACRO total(x BIGINT) AS sum(x)`, instead of failing with a GROUP BY error ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - In lambdas, `x.f()` on the parameter `x` no longer uses a column or schema of that name, and window functions that read a lambda parameter are refused with a clear error ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - Scalar subqueries can read the alias of a GROUP BY expression, and GROUP BY ALL and USING KEY refuse the invalid cases they missed ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
@@ -63,8 +53,6 @@
 - `COLUMNS` over `t.*` selects only columns of `t`, and a column alias that is also the name of a later column no longer makes both unreadable ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - UNNEST works over aggregates in correlated subqueries ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - Joins, `IN` and `EXISTS` over UNION values no longer match two values whose member is NULL ([#235](https://github.com/pintaildb/pintaildb/pull/235)).
-- INSERT, UPDATE, DELETE and COPY inside `WITH` beside a `MERGE` are no longer dropped without an error: their changes were lost. They also
-  work beside `CREATE TABLE ... AS` now ([#233](https://github.com/pintaildb/pintaildb/pull/233)).
 - Deeply nested CTEs, subqueries and parenthesized joins no longer take exponential time to parse ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
 - `date_trunc`, `date_diff` and filters on `date_sub` are right around changes of the clocks, at the ends of months and in zones with half hours, and `TRY_CAST` of a TIMESTAMP WITH TIME ZONE gives NULL where the calendar has no such date ([#242](https://github.com/pintaildb/pintaildb/pull/242)).
 - `least` and `greatest` of TIME WITH TIME ZONE compare the times at UTC, time zone offsets over 23:59 are refused, casts of BIGNUM to DOUBLE give the nearest value, and the smallest HUGEINT no longer passes for a DECIMAL ([#242](https://github.com/pintaildb/pintaildb/pull/242)).
@@ -76,7 +64,6 @@
 - `json_execute_serialized_sql` refuses ORDER BY, PIVOT and UNPIVOT clauses with missing parts instead of failing with an internal error ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
 - `max_execution_time` and interrupts end a MATCH_RECOGNIZE that searches for long ([#239](https://github.com/pintaildb/pintaildb/pull/239)).
 - A filter or join over `ORDER BY ... LIMIT` or `DISTINCT ON` in a subquery no longer fails with "value is out of range for the destination type" ([#234](https://github.com/pintaildb/pintaildb/pull/234)).
-- A secret for one host or bucket is no longer used for others whose names start with the same text, such as `s3://bucket-other` for `s3://bucket`, and the options a secret is refreshed with are no longer shown ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
 - Parquet files whose statistics count NULLs in a column that can't have any, or with a VARIANT that lacks its keys, are refused instead of read with missing rows or as `NULL` ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
 - CSV files with mixed line ends, comments or empty lines no longer lose the first character of a line or a row, or get an extra empty row ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
 - Parquet files written with delta encoding can be read back when INTEGER values are far apart, and `max`, NaNs, lists read with `schema` and partitions by TIMESTAMP or TIME give the right values ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
@@ -86,12 +73,9 @@
 - In the notebook, Explain analyze, export, and a chart or filter of the whole result no longer run a statement again
   when it writes after `WITH`, such as `WITH c AS (...) INSERT ...`: each repeated the write ([#225](https://github.com/pintaildb/pintaildb/pull/225)).
 - Generated columns read the right columns after an earlier column is dropped, UPDATE refuses values they cannot be computed from, and they match a GROUP BY of their expression ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
-- A database opens again, with the same values, after a crash that follows an `ALTER TABLE ... TYPE ... USING` whose expression used `random()`, a temporary macro, a macro of another database or a setting of the connection ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
 - A database with an index whose key uses a temporary macro, or one of another database, can be written again after it is reopened; only the table of the index waits until the macro is there ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
 - Damaged database files give an error that names the damage in more cases, instead of an internal error, a wrong `NULL` or gigabytes of memory, and a committed change in the write-ahead log that can't be read is no longer dropped silently ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
-- A transaction can no longer commit duplicates into a UNIQUE index that another connection created while it was open ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
 - In a transaction that adds a PRIMARY KEY to a table it wrote to, `ORDER BY` and `rank()` give the right order, and a foreign key on that table works ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
-- What `COPY FROM DATABASE` copied is still there after a crash, and a ROLLBACK undoes it ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
 - CREATE INDEX refuses keys that depend on the day or the time zone, such as `age(t)` or `to_json` of a list of TIMESTAMPTZ ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
 - ALTER TABLE ... ALTER ... TYPE looks up types and macros in the schema of the table first, so it no longer depends on the current schema ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 - Views on a query with an ORDER BY or LIMIT around another one keep both in their text, and COMMENT reads the escapes of `E'...'` strings ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
@@ -101,26 +85,14 @@
 - A macro that a DEFAULT or CHECK of a table uses can no longer be dropped or replaced, which broke inserts once the database was opened again. `DROP MACRO ... CASCADE` drops the tables that use the macro, with their rows, but no longer those that only call another function of the same name ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 - Server: a query's turn is given back before its client has the result or the error, so with `queue_timeout_ms = 0` the client's next
   query is no longer refused because of the one that just ended ([#264](https://github.com/pintaildb/pintaildb/pull/264)).
-- **A VARIANT of more than 1000 levels can be read again.** It was saved whole, and then its column could not be read, a
-  checkpoint failed, or the database did not open; such files open now, with their values. Parquet files with such values are
-  read, too ([#266](https://github.com/pintaildb/pintaildb/pull/266)).
-- A database whose write-ahead log has a damaged value can only be read, and a write or `CHECKPOINT` now names the table and the
-  reason. The manual says how to copy the other rows to a new database ([#276](https://github.com/pintaildb/pintaildb/pull/276)).
-- **A COMMIT that fails for want of memory leaves nothing behind.** With `CREATE INDEX` or an update of a table with a STRUCT column in
-  the transaction, it reported "Out of Memory", and yet the transaction was saved in part or whole. Rows changed after it could be
-  wrong after a crash. The database closes now until it is opened again (a server has to be restarted), with all that was
-  confirmed ([#277](https://github.com/pintaildb/pintaildb/pull/277)).
 - Queries that join about 75 or more tables on one key no longer take seconds to minutes to plan, twice as long with each further
   table ([#267](https://github.com/pintaildb/pintaildb/pull/267)).
-- **Very deeply nested JSON no longer ends the process.** `json_structure`, `json_contains`, `json_each`, `json_tree`, `json_extract`
-  with wildcards, `json_transform` and `read_json` overflowed the stack, `read_json` in a server at 1000 levels. The first four now
-  take up to 100,000 levels (`json_contains` and `json_each` took about 177,000 before), and the structure of `json_transform` can
-  have 3000; more is an error. What `read_json` finds more than 128 levels deep now has the type `JSON`, also where it was a nested
-  type before (129 to about 4200 levels): a view, or an INSERT into a nested column, that expects that type sees `JSON` there
-  ([#268](https://github.com/pintaildb/pintaildb/pull/268)).
+- What `read_json` finds more than 128 levels deep has the type `JSON`; in 0.3.1 and 0.2.6 the limit is 200. A view, or an INSERT into a
+  nested column, that expects a nested type there sees `JSON` ([#268](https://github.com/pintaildb/pintaildb/pull/268)).
 
 ### Performance
 
+- Parsing takes about 30% less memory, which shows for statements with many values, such as a long list or a large `INSERT ... VALUES` ([#278](https://github.com/pintaildb/pintaildb/pull/278)).
 - On a cluster, a `GROUP BY` of texts that the Parquet scan adds up by itself is no longer sent to workers when one machine is
   fast enough: the planner expected about 10 s for a query that takes 0.8 s ([#265](https://github.com/pintaildb/pintaildb/pull/265)).
 - A cluster takes fewer workers for a query where fewer are fast enough: the planner expected most queries to take longer than
@@ -151,6 +123,128 @@
   back, and give it back to the system afterwards ([#221](https://github.com/pintaildb/pintaildb/pull/221)).
 - **Joining every row with one large value:** a query such as `FROM houses, models`, where the model is large (a random forest, say),
   no longer copies it for every 2048 rows ([#230](https://github.com/pintaildb/pintaildb/pull/230)).
+
+## 0.3.1
+
+This release has only fixes. Most of them are about lost or wrongly deleted data, so please update. The format of database files
+stays the same.
+
+### Changes that may need attention
+
+- **After a `COMMIT` that failed with `Out of Memory`, later changes could be lost in a crash, in 0.2.5 and 0.3.0, and probably in
+  earlier versions.** It took a transaction that created an index or updated a table with a `STRUCT` column, together with other
+  changes, and ran over `memory_limit` as it was committed. The error was shown, but the failed transaction was saved all the same,
+  in part or whole. If the program then ended before a checkpoint, rows inserted later into the same tables could be missing, and
+  deleted ones could be back.
+
+  **Now the database closes at such an error, for all connections.** Open it again, or detach and attach it; a server has to be
+  started again. It then has exactly what was confirmed.
+
+  **What to check:** no query finds the damage. If you had this error, then changed the same tables and had a crash, compare them
+  with a backup. **Until you can update,** run `CHECKPOINT` right after the error: nothing confirmed is lost then, but the failed
+  transaction is saved too, so undo its changes yourself ([#277](https://github.com/pintaildb/pintaildb/pull/277)).
+
+- **A `DELETE`, `UPDATE` or `TRUNCATE` of a table in an attached database could change another table instead, in all versions up to
+  0.3.0,** without an error. If the attached database `b` has no table `t`, `DELETE FROM b.main.t` emptied the table `t` of the
+  default database. `UPDATE` and `TRUNCATE` did the same, and reading `b.main.t` gave the rows of the wrong table. All of these are
+  errors now ([#252](https://github.com/pintaildb/pintaildb/pull/252)).
+
+  **What to check:** tables of your default database, if such a statement named a table that the attached database doesn't have.
+  Lost rows can only come back from a backup or their source. **Until you can update,** make sure that the table is there first.
+
+- **A `MERGE` into a table of an attached database was not saved, in all versions up to 0.3.0.** After `ATTACH 'b.db' AS b`, the
+  result of `MERGE INTO b.t ...` looked right, but was gone when the file was opened again. It was saved only if the session read or
+  changed `b` afterwards, and then also after a `ROLLBACK`. A database attached with `READ_ONLY` didn't refuse the `MERGE`.
+
+  The same is true, in 0.2.5 and 0.3.0, and probably in earlier versions, for:
+  - `CREATE TRIGGER` and `DROP TRIGGER` on a table of an attached database;
+  - `nextval` of a sequence of an attached database in a transaction: the next session got the same numbers again.
+
+  **What to check:** the tables that such a `MERGE` changed; run it again if its changes are missing. Look for numbers that a
+  sequence gave twice. **Until you can update,** make the attached database the default one: `USE b; MERGE INTO t USING ...`
+  ([#260](https://github.com/pintaildb/pintaildb/pull/260)).
+
+- **After a trigger that runs a `MERGE`, or a view over `DESCRIBE`, nothing more was saved, in 0.2.5 and 0.3.0, and probably in
+  earlier versions.** A database file can't hold these yet. Creating one gave an error, but it stayed in the session, and what
+  the session wrote from then on never reached the file. It is refused now, and everything else is saved. **Until you can
+  update,** remove it before the session ends, with `DROP TRIGGER` or `DROP VIEW`; then everything is saved
+  ([#260](https://github.com/pintaildb/pintaildb/pull/260)).
+
+- **`DROP TYPE ... CASCADE` could delete tables that don't use the type, with their rows, in all versions up to 0.3.0.** After
+  `CREATE TABLE t(m ENUM('sad', 'ok'))` and `CREATE TYPE mood AS ENUM ('sad', 'ok')`, `DROP TYPE mood CASCADE` deleted `t`, only
+  because its column has the same values. The same held for tables that use another type with the same values, or a type of the
+  same name in another schema. Without `CASCADE`, the statement was refused and named the tables.
+
+  Now only tables that use the type are deleted, also those that use it through another type made of it, and `CASCADE` deletes none
+  that stayed before. Where a database file doesn't say which type a table uses, `DROP TYPE` is refused, with `CASCADE` too, and
+  says what to drop first. After the file was opened again, `DROP TYPE` doesn't notice tables of other schemas that use the type, as
+  before: the type goes, and the tables stay with their rows ([#261](https://github.com/pintaildb/pintaildb/pull/261)).
+
+- **`DROP MACRO ... CASCADE` could delete tables that don't use the macro, with their rows, in all versions from 0.1.3 to 0.3.0.**
+  It affected tables with a generated column that calls a built-in function, or a macro of another schema, with the name of the
+  dropped macro. With a macro `s.lower`, `DROP MACRO s.lower CASCADE` deleted every table with a column such as
+  `g VARCHAR AS (lower(i))` ([#240](https://github.com/pintaildb/pintaildb/pull/240)).
+
+  **What to check for both:** whether tables are missing after such a statement. A deleted table can only come back from a backup
+  or its source. **Until you can update,** leave out `CASCADE`: the statement then deletes nothing and names what is in the way.
+
+- **An `INSERT`, `UPDATE`, `DELETE` or `COPY` inside `WITH` beside a `MERGE` did nothing, without an error, in all versions up to
+  0.3.0.** In `WITH new AS (INSERT INTO log VALUES (1) RETURNING *) MERGE INTO t ...`, only the `MERGE` ran. Such changes were
+  never made, so look for statements of this form and run their changes again. They also work beside `CREATE TABLE ... AS` now
+  ([#233](https://github.com/pintaildb/pintaildb/pull/233)).
+
+- **Three more faults could lose or change data, in 0.2.5 and 0.3.0, and probably in earlier versions** ([#244](https://github.com/pintaildb/pintaildb/pull/244)):
+  - `COPY FROM DATABASE a TO b` was lost if the program was killed before the next checkpoint, and a `ROLLBACK` didn't undo it. Until
+    you can update, run `CHECKPOINT b` right after the copy.
+  - `ALTER TABLE ... TYPE ... USING` could give other values, or a database that didn't open, after a crash before the next
+    checkpoint. It takes an expression that depends on the connection: a temporary macro or one of another database, a setting, or
+    `random()`. Until you can update, run `CHECKPOINT` right after it.
+  - A UNIQUE index could have duplicates: a transaction didn't notice an index that another one had created after it had started. To
+    check a table, group it by the columns of the index and look for groups with more than one row.
+
+- **JSON that is nested very deeply could end the whole program, in all versions up to 0.3.0.** On a server, one query could end
+  the sessions of all clients. In our tests, a table made from `read_json` did so from about 600 levels on, and `read_json` alone from
+  1,000. In the shell it took about 3,000 and 4,200 levels, and about 26,000 for `json_structure`. `json_transform`, `json_contains`,
+  `json_each`, `json_tree` and `json_extract` with wildcards were affected too. Rows that had been committed were all there
+  afterwards in our checks. What was running was lost, and `COPY ... TO` could leave a half-written file under its final name.
+
+  Such JSON is read now. Above 100,000 levels, `json_structure`, `json_contains`, `json_each` and `json_tree` give an error, and so
+  does `json_transform` for a structure of more than 3,000. `json_contains` and `json_each` took more before.
+
+  **`read_json` now gives what is nested deeper than 200 levels as `JSON`,** also with a higher `maximum_depth`. Before, it
+  became nested columns where the program didn't end. A query or saved view that reads a field below that depth now fails with
+  `Cannot extract field`. Give the type with `columns = ...` to keep it. Tables that were made from such files keep their types.
+
+  **Until you can update,** set `maximum_depth` for `read_json`, such as `maximum_depth = 20`. In the shell, that helped up to about
+  60,000 levels; on a server it is probably less. The functions have no such setting.
+  If you take JSON from people you don't know, refuse very deep documents before they reach the database.
+
+  Known limit: a column type nested some hundred levels deep, given in SQL or made by `json_transform`, can still end a server. Don't
+  run such statements from people you don't trust ([#268](https://github.com/pintaildb/pintaildb/pull/268)).
+
+- **`VARIANT` values nested deeper than 1,000 levels were saved, but could not be read again, in all versions up to 0.3.0.** If
+  the program ended before the next checkpoint, the database didn't open any more. After a checkpoint, the column could not be read,
+  and later checkpoints could fail. The same held for Parquet files with such values. They were saved whole, and this version reads them.
+
+  **If a database doesn't open because of this, keep its `.wal` file and open both with this version.** Without the `.wal` file the
+  database opens in older versions too, but everything that was only in that file is missing ([#266](https://github.com/pintaildb/pintaildb/pull/266)).
+
+- **A secret for one host or bucket was also used for others whose names start with the same text, in all versions up to 0.3.0.**
+  Requests to `s3://bucket-other` or `https://host.other.example` were made with the credentials of `s3://bucket` or
+  `https://host`. If you read from a host or bucket like that which isn't yours, change the credentials.
+
+  **A secret for `https://host` no longer covers `https://host:8443` either.** If you use a port, put it in the scope:
+  `SCOPE 'https://host:8443'`. Without it, the server gets no credentials and refuses the request.
+
+  `pintaildb_secrets()` also showed the options that a secret is refreshed with, which can contain its key. It now shows
+  `refresh_info` as `redacted` ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
+
+### Fixes
+
+- `EXPLAIN ANALYZE` of a statement that writes is refused where that statement would be: in a database attached with `READ_ONLY`, and
+  for a second database in one transaction ([#260](https://github.com/pintaildb/pintaildb/pull/260)).
+- If a database can only be read because its write-ahead log has a damaged value, a write or `CHECKPOINT` now names the table and
+  the reason. The manual says how to copy what can be read to a new database ([#276](https://github.com/pintaildb/pintaildb/pull/276)).
 
 ## 0.3.0
 
@@ -602,6 +696,149 @@
 - `GROUP BY` and `DISTINCT` of Parquet columns are planned with the counts of distinct values that the files store. Until now a
   text column was taken to have as many values as rows, so four groups of 60 million rows looked like 60 million
   ([#191](https://github.com/pintaildb/pintaildb/pull/191)).
+
+## 0.2.6
+
+This release has only fixes. Most of them are about lost or wrongly deleted data, so please update. The format of database files
+stays the same.
+
+### Changes that may need attention
+
+- **After a `COMMIT` that failed with `Out of Memory`, later changes could be lost in a crash, in 0.2.5 and 0.3.0, and probably in
+  earlier versions.** It took a transaction that created an index or updated a table with a `STRUCT` column, together with other
+  changes, and ran over `memory_limit` as it was committed. The error was shown, but the failed transaction was saved all the same,
+  in part or whole. If the program then ended before a checkpoint, rows inserted later into the same tables could be missing, and
+  deleted ones could be back.
+
+  **Now the database closes at such an error, for all connections.** Open it again, or detach and attach it; a server has to be
+  started again. It then has exactly what was confirmed.
+
+  **What to check:** no query finds the damage. If you had this error, then changed the same tables and had a crash, compare them
+  with a backup. **Until you can update,** run `CHECKPOINT` right after the error: nothing confirmed is lost then, but the failed
+  transaction is saved too, so undo its changes yourself ([#277](https://github.com/pintaildb/pintaildb/pull/277)).
+
+- **A `DELETE`, `UPDATE` or `TRUNCATE` of a table in an attached database could change another table instead, in all versions up to
+  0.2.5,** without an error. If the attached database `b` has no table `t`, `DELETE FROM b.main.t` emptied the table `t` of the
+  default database. `UPDATE` and `TRUNCATE` did the same, and reading `b.main.t` gave the rows of the wrong table. All of these are
+  errors now ([#252](https://github.com/pintaildb/pintaildb/pull/252)).
+
+  **What to check:** tables of your default database, if such a statement named a table that the attached database doesn't have.
+  Lost rows can only come back from a backup or their source. **Until you can update,** make sure that the table is there first.
+
+- **A `MERGE` into a table of an attached database was not saved, in all versions up to 0.2.5.** After `ATTACH 'b.db' AS b`, the
+  result of `MERGE INTO b.t ...` looked right, but was gone when the file was opened again. It was saved only if the session read or
+  changed `b` afterwards, and then also after a `ROLLBACK`. A database attached with `READ_ONLY` didn't refuse the `MERGE`.
+
+  The same is true, in 0.2.5 and probably in earlier versions, for:
+  - `CREATE TRIGGER` and `DROP TRIGGER` on a table of an attached database;
+  - `nextval` of a sequence of an attached database in a transaction: the next session got the same numbers again.
+
+  **What to check:** the tables that such a `MERGE` changed; run it again if its changes are missing. Look for numbers that a
+  sequence gave twice. **Until you can update,** make the attached database the default one: `USE b; MERGE INTO t USING ...`
+  ([#260](https://github.com/pintaildb/pintaildb/pull/260)).
+
+- **After a trigger that runs a `MERGE`, or a view over `DESCRIBE`, nothing more was saved, in 0.2.5 and probably in earlier
+  versions.** A database file can't hold these yet. Creating one gave an error, but it stayed in the session, and what the
+  session wrote from then on never reached the file. It is refused now, and everything else is saved. **Until you can update,**
+  remove it before the session ends, with `DROP TRIGGER` or `DROP VIEW`; then everything is saved
+  ([#260](https://github.com/pintaildb/pintaildb/pull/260)).
+
+- **`DROP TYPE ... CASCADE` could delete tables that don't use the type, with their rows, in all versions up to 0.2.5.** After
+  `CREATE TABLE t(m ENUM('sad', 'ok'))` and `CREATE TYPE mood AS ENUM ('sad', 'ok')`, `DROP TYPE mood CASCADE` deleted `t`, only
+  because its column has the same values. The same held for tables that use another type with the same values, or a type of the
+  same name in another schema. Without `CASCADE`, the statement was refused and named the tables.
+
+  Now only tables that use the type are deleted, also those that use it through another type made of it, and `CASCADE` deletes none
+  that stayed before. Where a database file doesn't say which type a table uses, `DROP TYPE` is refused, with `CASCADE` too, and
+  says what to drop first. After the file was opened again, `DROP TYPE` doesn't notice tables of other schemas that use the type, as
+  before: the type goes, and the tables stay with their rows ([#261](https://github.com/pintaildb/pintaildb/pull/261)).
+
+- **`DROP MACRO ... CASCADE` could delete tables that don't use the macro, with their rows, in all versions from 0.1.3 to 0.2.5.**
+  It affected tables with a generated column that calls a built-in function, or a macro of another schema, with the name of the
+  dropped macro. With a macro `s.lower`, `DROP MACRO s.lower CASCADE` deleted every table with a column such as
+  `g VARCHAR AS (lower(i))` ([#240](https://github.com/pintaildb/pintaildb/pull/240)).
+
+  **What to check for both:** whether tables are missing after such a statement. A deleted table can only come back from a backup
+  or its source. **Until you can update,** leave out `CASCADE`: the statement then deletes nothing and names what is in the way.
+
+- **An `INSERT`, `UPDATE`, `DELETE` or `COPY` inside `WITH` beside a `MERGE` did nothing, without an error, in all versions up to
+  0.2.5.** In `WITH new AS (INSERT INTO log VALUES (1) RETURNING *) MERGE INTO t ...`, only the `MERGE` ran. Such changes were
+  never made, so look for statements of this form and run their changes again. They also work beside `CREATE TABLE ... AS` now
+  ([#233](https://github.com/pintaildb/pintaildb/pull/233)).
+
+- **Committed rows could be lost if the program was killed, in versions up to 0.2.5,** without an error. It affects tables in a
+  database file, and it takes these steps while the database is open:
+  - a transaction (`BEGIN` ... `COMMIT`) changes a table with `ALTER TABLE` and deletes its last rows, also with `TRUNCATE`;
+  - rows had been added to the table since the last checkpoint, before the transaction or in it;
+  - the same transaction then adds new rows;
+  - the program ends before the next checkpoint, because it is killed or crashes.
+
+  When the database was opened again, the new rows could be missing and deleted ones back. Databases that were closed normally kept
+  all rows in our checks, as closing writes a checkpoint.
+
+  **What to check:** tables that such a transaction changed, if the program was killed or crashed soon after. Lost rows are not in
+  the file: add them again, and delete those that came back. **Until you can update,** run `CHECKPOINT` right after each
+  transaction that has an `ALTER TABLE` and deletes rows ([#193](https://github.com/pintaildb/pintaildb/pull/193)).
+
+- **Three more faults could lose or change data, in 0.2.5 and probably in earlier versions** ([#244](https://github.com/pintaildb/pintaildb/pull/244)):
+  - `COPY FROM DATABASE a TO b` was lost if the program was killed before the next checkpoint, and a `ROLLBACK` didn't undo it. Until
+    you can update, run `CHECKPOINT b` right after the copy.
+  - `ALTER TABLE ... TYPE ... USING` could give other values, or a database that didn't open, after a crash before the next
+    checkpoint. It takes an expression that depends on the connection: a temporary macro or one of another database, a setting, or
+    `random()`. Until you can update, run `CHECKPOINT` right after it.
+  - A UNIQUE index could have duplicates: a transaction didn't notice an index that another one had created after it had started. To
+    check a table, group it by the columns of the index and look for groups with more than one row.
+
+- **JSON that is nested very deeply could end the whole program, in all versions up to 0.2.5.** On a server, one query could end
+  the sessions of all clients. In our tests, a table made from `read_json` did so from about 600 levels on, and `read_json` alone from
+  1,000. In the shell it took about 3,000 and 4,200 levels, and about 26,000 for `json_structure`. `json_transform`, `json_contains`,
+  `json_each`, `json_tree` and `json_extract` with wildcards were affected too. Rows that had been committed were all there
+  afterwards in our checks. What was running was lost, and `COPY ... TO` could leave a half-written file under its final name.
+
+  Such JSON is read now. Above 100,000 levels, `json_structure`, `json_contains`, `json_each` and `json_tree` give an error, and so
+  does `json_transform` for a structure of more than 3,000. `json_contains` and `json_each` took more before.
+
+  **`read_json` now gives what is nested deeper than 200 levels as `JSON`,** also with a higher `maximum_depth`. Before, it
+  became nested columns where the program didn't end. A query or saved view that reads a field below that depth now fails with
+  `Cannot extract field`. Give the type with `columns = ...` to keep it. Tables that were made from such files keep their types.
+
+  **Until you can update,** set `maximum_depth` for `read_json`, such as `maximum_depth = 20`. In the shell, that helped up to about
+  60,000 levels; on a server it is probably less. The functions have no such setting.
+  If you take JSON from people you don't know, refuse very deep documents before they reach the database.
+
+  Known limit: a column type nested some hundred levels deep, given in SQL or made by `json_transform`, can still end a server. Don't
+  run such statements from people you don't trust ([#268](https://github.com/pintaildb/pintaildb/pull/268)).
+
+- **`VARIANT` values nested deeper than 1,000 levels were saved, but could not be read again, in all versions up to 0.2.5.** If
+  the program ended before the next checkpoint, the database didn't open any more. After a checkpoint, the column could not be read,
+  and later checkpoints could fail. The same held for Parquet files with such values. They were saved whole, and this version reads them.
+
+  **If a database doesn't open because of this, keep its `.wal` file and open both with this version.** Without the `.wal` file the
+  database opens in older versions too, but everything that was only in that file is missing ([#266](https://github.com/pintaildb/pintaildb/pull/266)).
+
+- **A secret for one host or bucket was also used for others whose names start with the same text, in all versions up to 0.2.5.**
+  Requests to `s3://bucket-other` or `https://host.other.example` were made with the credentials of `s3://bucket` or
+  `https://host`. If you read from a host or bucket like that which isn't yours, change the credentials.
+
+  **A secret for `https://host` no longer covers `https://host:8443` either.** If you use a port, put it in the scope:
+  `SCOPE 'https://host:8443'`. Without it, the server gets no credentials and refuses the request.
+
+  `pintaildb_secrets()` also showed the options that a secret is refreshed with, which can contain its key. It now shows
+  `refresh_info` as `redacted` ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
+
+- **Known faults that stay in this version** and are fixed in 0.3.0:
+  - An `INSERT` whose query reads its own table in a `LATERAL` that can't become a join, in the recursive part of a `WITH RECURSIVE`
+    or in a subquery that runs for each row can see rows it has just added, and store wrong values. Read from a copy of the table
+    instead ([#124](https://github.com/pintaildb/pintaildb/pull/124)).
+  - Processes on different machines or in containers that share a `temp_directory` can mix up each other's files. Give each its
+    own folder ([#55](https://github.com/pintaildb/pintaildb/pull/55)).
+
+### Fixes
+
+- `EXPLAIN ANALYZE` of a statement that writes is refused where that statement would be: in a database attached with `READ_ONLY`, and
+  for a second database in one transaction ([#260](https://github.com/pintaildb/pintaildb/pull/260)).
+- If a database can only be read because its write-ahead log has a damaged value, a write or `CHECKPOINT` now names the table and
+  the reason. The manual says how to copy what can be read to a new database ([#276](https://github.com/pintaildb/pintaildb/pull/276)).
 
 ## 0.2.5
 

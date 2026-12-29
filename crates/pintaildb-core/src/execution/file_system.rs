@@ -7,6 +7,7 @@
 //! settings) goes with every call, for the remote file systems (docs/OBJECT_STORAGE_DESIGN.md) to read theirs. A file
 //! compressed in a way nothing here reads fails instead of reading as garbage.
 
+use super::file_versions::{SeenFiles, SeenVersion};
 pub use pintaildb_common::file_system::FileStats;
 use pintaildb_common::file_system::{FileHandle, FileOpener, FileSystem, NoOpener, OpenFlags, VirtualFileSystem};
 pub use pintaildb_common::file_system::{glob_match, has_glob};
@@ -24,6 +25,8 @@ pub struct StatementFiles {
     pub home_directory: Option<String>,
     /// The directories of the `file_search_path` setting.
     pub search_path: Arc<[String]>,
+    /// On a worker, the files the fragments of the run opened: all have to find the same version of a file.
+    pub seen: Option<Arc<SeenFiles>>,
 }
 
 impl StatementFiles {
@@ -34,6 +37,7 @@ impl StatementFiles {
             opener,
             home_directory: None,
             search_path: Arc::from([]),
+            seen: None,
         }
     }
 
@@ -109,11 +113,21 @@ impl FileReader {
     pub fn open(path: &str) -> Result<Self> {
         let handle: Arc<dyn FileHandle> = Arc::from(file_system().open(path, OpenFlags::READ, &*opener())?);
         let size = handle.size()?;
-        Ok(Self {
+        let file = Self {
             handle,
             size,
             position: 0,
-        })
+        };
+        let seen = FILE_SYSTEM.with(|current| current.borrow().as_ref().and_then(|files| files.seen.clone()));
+        if let Some(seen) = seen {
+            seen.note(path, file.seen_version())?;
+        }
+        Ok(file)
+    }
+
+    /// Which version of the file is open.
+    pub fn seen_version(&self) -> SeenVersion {
+        SeenVersion::of(&*self.handle, self.size)
     }
 
     /// The size of the file when it was opened.

@@ -393,6 +393,10 @@ impl<'a> Matcher<'a> {
                 let mut children = Vec::new();
                 let mut cur = pos;
                 while let Some((end, child)) = self.match_node(inner, cur) {
+                    // most repeats have no element or one, and a growing `Vec` starts with room for four
+                    if children.is_empty() {
+                        children.reserve_exact(1);
+                    }
                     children.push(child);
                     if end == cur {
                         // An empty match would repeat forever.
@@ -408,6 +412,7 @@ impl<'a> Matcher<'a> {
                 if matches!(node, Node::Plus(_)) && children.is_empty() {
                     return None;
                 }
+                children.shrink_to_fit();
                 Some((cur, ParseNode::Repeat(children)))
             }
             Node::Terminal(t) => self.match_terminal(*t, pos),
@@ -518,6 +523,11 @@ impl Matcher<'_> {
                 continue;
             }
             let (end, child) = self.match_node(item, cur)?;
+            // room for one child for each item, as a growing `Vec` would keep room for four where most lists have
+            // two; only now, as most lists fail at their first item and should not allocate
+            if children.is_empty() {
+                children.reserve_exact(items.len());
+            }
             children.push(child);
             cur = end;
         }
