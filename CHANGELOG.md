@@ -6,7 +6,7 @@
 
 - **Rust, crate `pintaildb`:** the built-in extensions other than Excel (remote files, Iceberg, Avro, full-text search, machine learning,
   `inet`, encodings) are now behind the feature `extensions`, which is on by default. With `default-features = false`, add it to keep
-  them: `features = ["extensions"]`.
+  them: `features = ["extensions"]` ([#284](https://github.com/pintaildb/pintaildb/pull/284)).
 
 ### Documentation
 
@@ -17,7 +17,7 @@
 
 - **PintailDB in the browser (a trial):** the engine compiles to WebAssembly and has a JavaScript API that runs queries in a Web Worker,
   over CSV, Parquet and database files the page passes in. It is without the built-in extensions, TPC-H and TPC-DS,
-  and has to be built from source; `crates/pintaildb-wasm` says how.
+  and has to be built from source; `crates/pintaildb-wasm` says how ([#284](https://github.com/pintaildb/pintaildb/pull/284)).
 - **Models from XGBoost:** `import_model(content)` turns a file that XGBoost saved (JSON or UBJSON) into a model, and `predict`,
   `predict_class` and `predict_proba` use it, with no Python needed ([#232](https://github.com/pintaildb/pintaildb/pull/232)).
 - **Linear discriminant analysis:** `lda(label, [a, b])` learns to tell classes apart whose inputs move together; `lda_predict` and
