@@ -129,3 +129,65 @@ fn the_cost_model_chooses_the_nodes() {
     let physical = with_cluster_profile(Some(slow), || rows(&mut connection, &format!("EXPLAIN {AGGREGATE}")));
     assert!(physical.concat().join("\n").contains("Fragment Gather"), "{physical:?}");
 }
+
+/// A Parquet scan that works out a GROUP BY itself, by the entries of its dictionaries, takes neither the bytes nor the
+/// rows of the scan: such a query stays on one node where the same one over the rows does not.
+#[test]
+fn groups_that_a_parquet_scan_makes_itself_are_counted_at_their_own_rate() {
+    let folder = std::env::temp_dir().join(format!("pintaildb-cost-scan-groups-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("t.parquet").display().to_string();
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query("SET threads = 4").unwrap();
+    connection
+        .query(&format!(
+            "COPY (SELECT ['A', 'N', 'R'][1 + i % 3] AS few, 's' || i % 2 AS two, 'u' || i AS single, \
+             (i % 50)::INTEGER AS v FROM range(400000) t(i)) TO '{file}' (FORMAT parquet, ROW_GROUP_SIZE 50000)"
+        ))
+        .unwrap();
+    connection.query("SET explain_output = 'optimized_only'").unwrap();
+    // 400,000 rows take 0.4 s for each operator, and the scan's own groups almost nothing
+    let slow = ClusterProfile {
+        threads: 1,
+        threads_here: 1,
+        rows_per_second: 1e6,
+        target_seconds: 0.2,
+        ..ClusterProfile::default()
+    };
+    let one = |plan: &str| plan.contains("Nodes: 1 ") && !plan.contains("Exchange");
+    let grouped = format!("SELECT few, two, count(*), sum(v) FROM '{file}' GROUP BY few, two");
+    let plan = explain(&mut connection, slow, &grouped);
+    assert!(one(&plan) && plan.contains("one node meets the target"), "{plan}");
+
+    // at a rate of its own, which several nodes share as they do the rows
+    let slow_groups = ClusterProfile {
+        scan_grouped_values_per_second: 1e6,
+        ..slow
+    };
+    let plan = explain(&mut connection, slow_groups, &grouped);
+    assert!(!one(&plan) && plan.contains("Exchange"), "{plan}");
+
+    // what the scan gives as rows counts as rows: texts that are no dictionary, what it cannot add up, a filter
+    for sql in [
+        format!("SELECT single, count(*) FROM '{file}' GROUP BY single"),
+        format!("SELECT few, max(v) FROM '{file}' GROUP BY few"),
+        format!("SELECT few, count(*) FROM '{file}' WHERE v > 0 GROUP BY few"),
+    ] {
+        let plan = explain(&mut connection, slow, &sql);
+        assert!(!one(&plan) && plan.contains("Exchange"), "{sql}: {plan}");
+    }
+    // and all of it where the scan is not to group
+    connection.query("SET parquet_aggregate_in_scan = false").unwrap();
+    let plan = explain(&mut connection, slow, &grouped);
+    assert!(!one(&plan) && plan.contains("Exchange"), "{plan}");
+    connection.query("SET parquet_aggregate_in_scan = true").unwrap();
+
+    connection.query("SET explain_output = 'physical_only'").unwrap();
+    let single = rows(&mut connection, &grouped);
+    for profile in [slow, slow_groups] {
+        let distributed = with_cluster_profile(Some(profile), || rows(&mut connection, &grouped));
+        assert_eq!(distributed, single, "with {profile:?}");
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
