@@ -5373,7 +5373,8 @@ pub struct PhysicalAggregate {
     slot_choice: std::sync::atomic::AtomicU8,
     /// the groups of threads that found them to be many ([`Self::start_shared`])
     shared: Mutex<Option<Arc<SharedGroups>>>,
-    /// whether the first thread to ask for those found too few rows to come for them ([`SHARED_ROWS_EACH`])
+    /// whether the first thread to ask for those found that the rows to come are not for them ([`SHARED_ROWS_EACH`],
+    /// [`OWN_TEXTS_PART`])
     own_tables: std::sync::atomic::AtomicBool,
     /// `PhysicalPartitionedAggregate`, which C++ plans when every file of the scan below holds one value of the groups
     /// (hive partitions): each chunk the scan gives is of one group
@@ -5478,9 +5479,9 @@ const LATER_TEXTS_PART: f64 = 0.3;
 /// 50M possible groups took 12 ms so on 8 threads, and 30 ms with tables they share.
 const SHARED_ROWS_EACH: f64 = 200_000.0;
 
-/// [`SHARED_ROWS_EACH`] for groups of texts, which cost more to hand over: 3M rows took 60 ms on 8 threads with their own
-/// tables, and 82 ms with those they share.
-const SHARED_TEXT_ROWS_EACH: f64 = 450_000.0;
+/// With at least this part as many groups as rows, the threads keep texts in their own tables however many rows come: handing
+/// them over took up to 1.4 times as long as 2 to 8 threads took by themselves, for 1M to 12M rows, and more memory.
+const OWN_TEXTS_PART: f64 = 0.8;
 
 /// How many slots of a range the threads of the merge put together at once ([`PhysicalAggregate::merge_dense`]).
 const DENSE_MERGE_SLOTS: usize = 1 << 15;
@@ -9899,9 +9900,9 @@ impl PhysicalAggregate {
             .types()
             .iter()
             .any(|ty| ty.physical_type() == pintaildb_common::types::PhysicalType::Varchar);
-        let (from, later_part, rows_each) = match texts {
-            true => (SHARED_TEXTS_FROM, LATER_TEXTS_PART, SHARED_TEXT_ROWS_EACH),
-            false => (SHARED_GROUPS_FROM, LATER_GROUPS_PART, SHARED_ROWS_EACH),
+        let (from, later_part) = match texts {
+            true => (SHARED_TEXTS_FROM, LATER_TEXTS_PART),
+            false => (SHARED_GROUPS_FROM, LATER_GROUPS_PART),
         };
         // rows of many groups wait for the end, and what the tables then take is as if there were no more
         // (the range of the keys says little where few rows come: tables for all of 50M possible groups took 3.5 GB for 5M rows,
@@ -9918,8 +9919,11 @@ impl PhysicalAggregate {
             let mut shared = self.shared.lock();
             if shared.is_none() {
                 // (once for all threads: where some share and others don't, it takes two or three times as long as either)
-                let few = |rows| rows < rows_each * memory.threads() as f64 && come > rows / 2.0;
-                if self.own_tables.load(Ordering::Relaxed) || rows.is_some_and(few) {
+                let own = |rows| {
+                    let few = rows < SHARED_ROWS_EACH * memory.threads() as f64 && come > rows / 2.0;
+                    few || texts && come > rows * OWN_TEXTS_PART
+                };
+                if self.own_tables.load(Ordering::Relaxed) || rows.is_some_and(own) {
                     self.own_tables.store(true, Ordering::Relaxed);
                     return Ok(false);
                 }
