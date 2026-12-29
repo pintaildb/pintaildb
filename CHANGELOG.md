@@ -22,6 +22,7 @@
 
 ### Fixes
 
+- With `temp_directory` set to `''`, a window function that needs more than `memory_limit` now fails with an out-of-memory error instead of passing the limit.
 - On a cluster, `EXPLAIN ANALYZE` and profiles show the rows, bytes and files of the parts that ran on workers, summed over all
   of them; they showed 0 rows. The JSON form keeps all parts of such a plan, below a new `FRAGMENT_GATHER`
   ([#271](https://github.com/pintaildb/pintaildb/pull/271)).
