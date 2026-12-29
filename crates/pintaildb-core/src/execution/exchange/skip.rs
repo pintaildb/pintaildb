@@ -469,6 +469,9 @@ impl PhysicalOperator for PhysicalSkipAggregate {
         }
         details
     }
+    fn rows_ungrouped(&self) -> u64 {
+        self.skipped.load(Ordering::Relaxed)
+    }
     fn types(&self) -> &[LogicalType] {
         self.aggregate.types()
     }
