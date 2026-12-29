@@ -57,6 +57,9 @@ psql "host=localhost port=5432 user=alice dbname=sales sslmode=require"
 
 or open the notebook at `https://localhost:8766` and log in with the same name and password.
 
+The same image runs the server's workers (experimental): see
+[Set up a cluster with Docker](../../../docs/manual/src/interfaces/cluster-docker.md).
+
 What the image does:
 
 - It runs as user `pintaildb` (uid 10001), which owns `/var/lib/pintaildb`. A host directory mounted there must be

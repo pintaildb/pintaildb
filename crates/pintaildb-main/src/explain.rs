@@ -1358,8 +1358,14 @@ pub(super) fn physical_tree(
     if analyze && let Some((scanned, total)) = op.row_groups_scanned() {
         info.push(("Row Groups Scanned".to_string(), format!("{scanned} / {total}")));
     }
-    if analyze && let Some(files) = op.files_read() {
+    if analyze && let Some(files) = ANALYZED.with(|a| a.borrow().as_ref().and_then(|p| p.files_read(op))) {
         info.push(("Total Files Read".to_string(), files.to_string()));
+    }
+    // (of those that ran here the operator tells itself)
+    if let Some(rows) = ANALYZED.with(|a| a.borrow().as_ref().map(|p| p.ungrouped_elsewhere(op)))
+        && rows > 0
+    {
+        info.push(("Sent Ungrouped".to_string(), format!("{rows} rows")));
     }
     // of an exchange: what its frames took, encoded
     if analyze

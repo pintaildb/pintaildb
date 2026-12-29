@@ -9,6 +9,10 @@ time(N) = scanned / scan + rows / cpu + sent / (N * exchange) + overhead, where 
 serial + (1 - serial) / N of it, as in the cost model. Runs where the
 coordinator kept a part of the query (`kept`) are left out: they are not what the model describes. Then it says how
 far the fitted times are off, and what choosing the number of nodes by them costs against the best choice.
+
+First it says the same of the times that the model itself expected (`expected`), with its rule: the fewest nodes that meet a
+target, or, where none does, more while each speeds the query up by a tenth. Values that a Parquet scan groups and groups made of sent rows
+are not in the fit.
 """
 import csv
 import itertools
@@ -68,11 +72,45 @@ def fit(runs):
     return best[1]
 
 
+def choose(times, target):
+    """The number of nodes that the cost model's `choose` takes for `times` (by nodes) with `target` seconds."""
+    numbers = sorted(times)
+    if meet := [n for n in numbers if times[n] <= target]:
+        return meet[0]
+    at = numbers[0]
+    while more := [n for n in numbers if n > at and times[at] / times[n] - 1 >= 0.1 * (n - at)]:
+        at = more[0]
+    return at
+
+
+def report_model(rows, queries):
+    print("query      measured ms by nodes; expected by the model in brackets")
+    for query in queries:
+        runs = {k[2]: r for k, r in rows.items() if k[:2] == query}
+        measured = {n: r["seconds"] for n, r in runs.items()}
+        times = "  ".join(f"{n}: {measured[n] * 1e3:.0f} ({runs[n]['expected'] * 1e3:.0f})" for n in sorted(runs))
+        print(f"{query[0]:>5} {query[1]:2}  {times}")
+    for target in (0.25, 0.5, 1.0):
+        right, missed, node_seconds = 0, 0, []
+        for query in queries:
+            runs = {k[2]: r for k, r in rows.items() if k[:2] == query}
+            measured = {n: r["seconds"] for n, r in runs.items()}
+            chosen, best = choose({n: r["expected"] for n, r in runs.items()}, target), choose(measured, target)
+            right += chosen == best
+            missed += measured[chosen] > target >= measured[best]
+            node_seconds.append(chosen * measured[chosen] / (best * measured[best]))
+        print(f"target {target} s: takes the nodes that the measured times give for {right} of {len(queries)} queries, ", end="")
+        print(f"{np.mean(node_seconds):.2f}x their node-seconds; {missed} miss a target they could meet")
+    print()
+
+
 def main():
     threads, rows = int(sys.argv[1]), read(sys.argv[2:])
     whole = {k: r for k, r in rows.items() if k[2] == 1 or (r["fragments"] > 0 and r["kept"] == 0)}
     queries = sorted({k[:2] for k in whole if k[2] > 1})
     whole = {k: r for k, r in whole.items() if k[:2] in queries}
+    if all("expected" in r for r in whole.values()):
+        report_model(whole, [q for q in queries if q[1]])
     rates = fit(whole)
     print(f"{len(queries)} queries, {len(whole)} runs; a node has {threads} threads")
     for name, rate, unit in zip(("scan", "rows", "exchange"), rates, ("MB/s", "M/s", "MB/s")):

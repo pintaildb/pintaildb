@@ -14,6 +14,8 @@ use super::{
     Fragment, Partitioning, run_fragments_in, skip::fragment_sink,
 };
 use crate::execution::file_system::{current_file_system, with_file_system};
+use crate::execution::file_versions::SeenVersion;
+use crate::execution::profiler::{OperatorProfiler, PlanReport, with_profiler};
 use crate::execution::temporary::{QueryMemory, with_memory};
 use crate::execution::{create_physical, execute_plan_with};
 use crate::logging::{current_file_logger, with_file_logger};
@@ -21,6 +23,7 @@ use crate::optimizer::distribute_cost::ClusterProfile;
 use crate::planner::envelope::{Capabilities, bind_placeholders, envelope_session, read_envelope};
 use crate::planner::fragment::{TableLookup, without_verification};
 use crate::planner::logical::{ExchangePartitioning, LogicalOperator};
+use parking_lot::Mutex;
 use pintaildb_common::interrupt::{InterruptState, with_state};
 use pintaildb_common::{Error, ErrorKind, Result};
 use std::cell::RefCell;
@@ -58,7 +61,24 @@ pub trait Workers: Send + Sync + std::fmt::Debug {
     ///
     /// An error of the kind [`Connection`](pintaildb_common::ErrorKind::Connection) says that a worker was lost, not that
     /// the query is wrong: the same work, whose exchanges are opened anew, may then be run again on those left.
-    fn run(&self, work: &Work, interrupt: InterruptState) -> Result<Ran>;
+    ///
+    /// With `reports`, the query is profiled: the workers measure what the operators do, and a run to the end leaves there
+    /// what each fragment did.
+    fn run(&self, work: &Work, interrupt: InterruptState, reports: Option<&Reports>) -> Result<Ran>;
+}
+
+/// What the fragments of a [`Work`] did, by their place in it.
+#[derive(Debug, Default)]
+pub struct Reports(Mutex<Vec<(usize, PlanReport)>>);
+
+impl Reports {
+    pub fn add(&self, fragment: usize, report: PlanReport) {
+        self.0.lock().push((fragment, report));
+    }
+
+    pub(crate) fn into_inner(self) -> Vec<(usize, PlanReport)> {
+        self.0.into_inner()
+    }
 }
 
 /// What became of work given to [`Workers::run`].
@@ -101,6 +121,9 @@ impl Work {
 pub struct WorkFragment {
     /// the files it scans, as the coordinator sees them ([`crate::planner::envelope::scanned_paths`])
     pub files: Vec<String>,
+    /// the versions of those that the plan was made with, where they are known
+    /// ([`crate::planner::envelope::planned_versions`]): a worker that opens another ends the query
+    pub planned: Vec<(String, SeenVersion)>,
     /// its envelope
     pub bytes: Vec<u8>,
     /// which of the copies of its fragment it is
@@ -199,14 +222,16 @@ impl std::fmt::Debug for Worker {
 impl Worker {
     /// Runs the envelope `bytes` to its end: checks that this worker can, reads it in the session settings it
     /// carries (the functions of a time zone bind in it), and runs its plan, stopped by `interrupt`. Its placeholders
-    /// read exchanges of `input`, and its rows go to the exchange it writes on `output`.
+    /// read exchanges of `input`, and its rows go to the exchange it writes on `output`. With `profiled`, it says what its
+    /// operators did.
     pub fn run_envelope(
         &self,
         bytes: &[u8],
         input: &Arc<dyn ExchangeTransport>,
         output: &Arc<dyn ExchangeTransport>,
         interrupt: InterruptState,
-    ) -> Result<()> {
+        profiled: bool,
+    ) -> Result<Option<PlanReport>> {
         self.capabilities.check(bytes)?;
         let session = envelope_session(bytes)?;
         let zone = session.zone()?;
@@ -237,7 +262,9 @@ impl Worker {
                         partitioning_of(writes.partitioning),
                         writes.partitions,
                     );
-                    execute_plan_with(&sink, threads)
+                    let profiler = profiled.then(|| Arc::new(OperatorProfiler::default()));
+                    with_profiler(profiler.clone(), || execute_plan_with(&sink, threads))?;
+                    Ok(profiler.map(|profiler| profiler.report(&sink)))
                 })
             })
         })
@@ -250,6 +277,7 @@ fn run_in_process<'w>(
     work: &Work,
     transport: &Arc<dyn ExchangeTransport>,
     interrupt: &InterruptState,
+    reports: Option<&Reports>,
     worker: impl Fn(usize) -> &'w Worker,
 ) -> Result<()> {
     let exchanges: Vec<ExchangeId> = work.exchanges.iter().map(|(id, _)| *id).collect();
@@ -267,7 +295,12 @@ fn run_in_process<'w>(
             Box::new(move || {
                 let ran = with_file_system(files, || {
                     with_file_logger(logger, || {
-                        worker.run_envelope(&fragment.bytes, transport, transport, interrupt)
+                        let profiled = reports.is_some();
+                        let report = worker.run_envelope(&fragment.bytes, transport, transport, interrupt, profiled)?;
+                        if let (Some(reports), Some(report)) = (reports, report) {
+                            reports.add(at, report);
+                        }
+                        Ok(())
                     })
                 });
                 for &(exchange, partition) in &fragment.reads {
@@ -288,6 +321,7 @@ pub(crate) fn run_here(
     transport: &Arc<dyn ExchangeTransport>,
     memory: Arc<QueryMemory>,
     interrupt: &InterruptState,
+    reports: Option<&Reports>,
 ) -> Result<()> {
     let worker = Worker {
         capabilities: Capabilities::of_this_build(Vec::new()),
@@ -300,7 +334,7 @@ pub(crate) fn run_here(
         threads: memory.threads(),
         memory: Arc::new(move || Arc::clone(&memory)),
     };
-    run_in_process(work, transport, interrupt, |_| &worker)
+    run_in_process(work, transport, interrupt, reports, |_| &worker)
 }
 
 /// Workers in this process, each on threads of its own, which share one transport with the coordinator. Envelope
@@ -348,9 +382,9 @@ impl Workers for LocalWorkers {
         })
     }
 
-    fn run(&self, work: &Work, interrupt: InterruptState) -> Result<Ran> {
+    fn run(&self, work: &Work, interrupt: InterruptState, reports: Option<&Reports>) -> Result<Ran> {
         self.sent.fetch_add(work.fragments.len(), Ordering::Relaxed);
-        run_in_process(work, &self.transport, &interrupt, |at| {
+        run_in_process(work, &self.transport, &interrupt, reports, |at| {
             &self.workers[at % self.workers.len()]
         })?;
         Ok(Ran::OnWorkers)
