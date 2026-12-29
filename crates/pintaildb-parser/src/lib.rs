@@ -21,7 +21,7 @@ pub use grammar::Grammar;
 pub use matcher::{ParseNode, TerminalValue};
 
 use matcher::Matcher;
-use pintaildb_common::{Error, ErrorKind, Result, string_util::bytes_to_human_readable};
+use pintaildb_common::{Error, ErrorKind, Result};
 use std::sync::Arc;
 use tokenizer::{Token, TokenType};
 
@@ -62,8 +62,6 @@ pub struct ParserOptions {
     pub regex_full_match: bool,
     /// `preserve_identifier_case` (`IdentifierCaseMode`): how unquoted identifiers are folded.
     pub identifier_case: matcher::IdentifierCase,
-    /// `memory_limit`: how many bytes the parse trees of one call may take.
-    pub max_memory: usize,
 }
 
 impl Default for ParserOptions {
@@ -73,7 +71,6 @@ impl Default for ParserOptions {
             integer_division: false,
             regex_full_match: false,
             identifier_case: matcher::IdentifierCase::Preserve,
-            max_memory: usize::MAX,
         }
     }
 }
@@ -212,25 +209,12 @@ fn parse_statements(sql: &str, options: &ParserOptions) -> Result<ParsedStatemen
     let statement = grammar.rule("Statement").expect("the grammar has a Statement rule");
     let mut matcher = Matcher::new(grammar, &tokens);
     matcher.identifier_case = options.identifier_case;
-    matcher.max_memory = options.max_memory;
     let mut statements = Vec::new();
     let mut starts = Vec::new();
     let mut pos = 0;
     // Program <- TopLevelStatement*;  TopLevelStatement <- Statement? (';'+ / EndOfInput)
     loop {
         let matched = matcher.match_rule(statement, pos);
-        if let Some(held) = matcher.memory_exceeded {
-            return Err(Error::new(
-                ErrorKind::OutOfMemory,
-                format!(
-                    "While parsing SQL: failed to allocate data of size {} ({}/{} used)\n\nThe statement is too large for \
-                     memory_limit. Increase it (SET memory_limit='...GB') or split the statement.",
-                    bytes_to_human_readable(held as u64),
-                    bytes_to_human_readable(held.min(options.max_memory) as u64),
-                    bytes_to_human_readable(options.max_memory as u64),
-                ),
-            ));
-        }
         if matcher.depth_exceeded {
             return Err(Error::new(
                 ErrorKind::Parser,

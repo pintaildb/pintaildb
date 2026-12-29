@@ -19,7 +19,6 @@
 
 ### Fixes
 
-- `memory_limit` now covers the parser: a statement whose parse tree would take more than the limit, such as a list of many thousand values, is refused with an out-of-memory error. It could take gigabytes before. A parse tree also takes about 30% less memory than it did. Trees of up to 16 MiB are always read ([#278](https://github.com/pintaildb/pintaildb/pull/278)).
 - **DELETE, UPDATE and TRUNCATE no longer change a table of another database.** `DELETE FROM b.main.t`, where the attached
   database `b` has no table `t`, emptied the table `t` of the default database without an error, in all versions from 0.1.0
   to 0.3.0. It is an error now, and so is reading `b.main.t` ([#252](https://github.com/pintaildb/pintaildb/pull/252)).
@@ -105,6 +104,7 @@
 
 ### Performance
 
+- Parsing takes about 30% less memory, which shows for statements with many values, such as a long list or a large `INSERT ... VALUES` ([#278](https://github.com/pintaildb/pintaildb/pull/278)).
 - On a cluster, a `GROUP BY` of texts that the Parquet scan adds up by itself is no longer sent to workers when one machine is
   fast enough: the planner expected about 10 s for a query that takes 0.8 s ([#265](https://github.com/pintaildb/pintaildb/pull/265)).
 - `GROUP BY` over a large key range where a filter leaves few rows no longer takes up to ten times as long in some
