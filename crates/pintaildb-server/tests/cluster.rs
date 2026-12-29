@@ -378,7 +378,14 @@ fn explain_analyze_shows_what_the_workers_did() {
     let json = "EXPLAIN (ANALYZE, FORMAT JSON) SELECT g, count(*) FROM";
     let json = with_forced_partitions(Some(3), || run(&mut connection, &format!("{json} {t} GROUP BY g")));
     let json = json.unwrap().concat().join("\n");
-    assert!(json.contains("120000"), "{json}");
+    for part in [
+        "FRAGMENT_GATHER",
+        "\"total_rows_scanned\": 120000",
+        "\"intermediate_rows\": 120000",
+    ] {
+        assert!(json.contains(part), "no {part}: {json}");
+    }
+    assert!(!json.contains("\"total_bytes_scanned\": 0,"), "{json}");
     // a query that fails on a worker gives its error
     let wrong = format!("EXPLAIN ANALYZE SELECT g, sum(s::INTEGER) FROM {t} GROUP BY g");
     let error = with_forced_partitions(Some(3), || run(&mut connection, &wrong)).unwrap_err();

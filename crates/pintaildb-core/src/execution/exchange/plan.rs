@@ -385,6 +385,13 @@ enum SerialScanSplit {
 }
 
 impl PhysicalScanSplit {
+    /// A profile shows the split with what its scan tells of itself: the bytes it read.
+    fn show_scan(&self) {
+        if let Some(profiler) = crate::execution::profiler::current() {
+            profiler.add_copy(self, self.scan.as_ref());
+        }
+    }
+
     /// The runs of the scan's own morsels that are this copy's, where its morsels are the same whoever reads them.
     fn morsels(&self) -> Option<(SharedSourceState, usize)> {
         let (scan, count) = self.scan.parallel_source()?;
@@ -468,6 +475,7 @@ impl PhysicalOperator for PhysicalScanSplit {
         }
     }
     fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
+        self.show_scan();
         match self.scan.share_source(self.partition, self.partitions) {
             Ok(Some((scan, count))) => {
                 let morsels = (0..count).collect();

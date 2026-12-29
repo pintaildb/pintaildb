@@ -373,7 +373,8 @@ pub fn operator_name(op: &dyn PhysicalOperator) -> &'static str {
     }
 }
 
-/// `QueryProfiler::OperatorRequiresProfiling` with `profiling_coverage = 'SELECT'`.
+/// `QueryProfiler::OperatorRequiresProfiling` with `profiling_coverage = 'SELECT'`; and the gather of a distributed plan,
+/// whose fragments would have no one operator above them without it.
 pub fn select_operator(op_type: &str) -> bool {
     matches!(
         op_type,
@@ -412,6 +413,7 @@ pub fn select_operator(op_type: &str) -> bool {
             | "RECURSIVE_KEY_JOIN"
             | "EMPTY_RESULT"
             | "EXTENSION"
+            | "FRAGMENT_GATHER"
     )
 }
 
