@@ -53,9 +53,13 @@ impl Case {
         }
     }
 
-    fn fails(&mut self, sql: &str, message: &str) {
+    fn error(&mut self, sql: &str) -> String {
         let error = self.connection.as_mut().unwrap().query(sql).map(|_| ());
-        let error = error.expect_err(sql).to_string();
+        error.expect_err(sql).to_string()
+    }
+
+    fn fails(&mut self, sql: &str, message: &str) {
+        let error = self.error(sql);
         assert!(error.contains(message), "{sql}: {error}");
     }
 
@@ -241,7 +245,7 @@ fn temporary_tables_and_types_are_apart() {
     case.fails("DROP TYPE temp.size", "table \"u\" depends on type \"size\"");
 }
 
-/// In memory it is known which type of another schema a table uses, and CASCADE takes the table with it.
+/// In memory it is known which type of another schema a table uses. CASCADE takes no table of another schema.
 #[test]
 fn a_type_that_a_table_of_another_schema_uses_is_in_use() {
     let setup = [
@@ -252,8 +256,15 @@ fn a_type_that_a_table_of_another_schema_uses_is_in_use() {
     ];
     let mut case = Case::new("in-use", &setup, From::Memory);
     case.fails("DROP TYPE mood", "table \"t\" depends on type \"mood\"");
-    case.run(&["DROP TYPE mood CASCADE"]);
-    case.fails("FROM s.t", "does not exist");
+    assert!(!case.error("DROP TYPE mood").contains("CASCADE"));
+    case.run(&["CREATE TABLE own (m mood)"]);
+    assert!(!case.error("DROP TYPE mood").contains("CASCADE"));
+    case.run(&["DROP TABLE s.t"]);
+    case.fails("DROP TYPE mood", "Use DROP...CASCADE to drop all dependents.");
+    case.run(&["DROP TABLE own"]);
+    case.run(&setup[2..]);
+    case.run(&["DROP TYPE mood CASCADE", "INSERT INTO s.t FROM s.t"]);
+    case.has("s.t", "2");
 }
 
 /// A type that ALTER gave a column does not hold the table, which has the values without it.
@@ -355,8 +366,9 @@ const MADE_OF: [(&[&str], &str, bool); 9] = [
 /// The file does not say of what a type was made. Not that the type is in use either.
 const UNCLEAR_TYPE: &str = "the file does not tell whether type";
 
-/// It is known of a type that was made since the file was opened. A file shows an ENUM that is inside a type of a table;
-/// where it shows nothing, the types and tables do without the type that was dropped.
+/// A table that uses a type made of an ENUM holds the ENUM, and goes with it under CASCADE. It is known of a type that was
+/// made since the file was opened, and a file shows an ENUM that is inside a type of a table. Other types and tables do
+/// without the type that was dropped.
 #[test]
 fn a_type_that_another_is_made_of_is_in_use() {
     for a in ["ENUM ('x')", "VARCHAR"] {
@@ -369,17 +381,29 @@ fn a_type_that_another_is_made_of_is_in_use() {
             with_table.extend(["CREATE TABLE t (i b)", &insert, "CREATE TABLE other (i INTEGER)"]);
             let user = made[0].split(' ').next().unwrap();
             for (setup, table) in [(&alone, false), (&with_table, true)] {
-                let mut case = Case::new("made-of", setup, From::Memory);
-                case.fails("DROP TYPE a", &format!("type \"{user}\" depends on type \"a\""));
-                if table {
-                    case.fails("DROP TYPE a", "table \"t\" depends on type \"b\"");
-                }
-                case.run(&["DROP TYPE a CASCADE"]);
-                case.fails("SELECT NULL::a", "does not exist");
-                case.fails("SELECT NULL::b", "does not exist");
-                if table {
-                    case.fails("FROM t", "does not exist");
-                    case.has("other", "0");
+                for drop in ["DROP TYPE a", "DROP TYPE a CASCADE"] {
+                    let mut case = Case::new("made-of", setup, From::Memory);
+                    let holds = table && a != "VARCHAR";
+                    if holds {
+                        case.fails("DROP TYPE a", &format!("type \"{user}\" depends on type \"a\""));
+                        case.fails("DROP TYPE a", "table \"t\" depends on type \"b\"");
+                    }
+                    if !holds || drop.ends_with("CASCADE") {
+                        case.run(&[drop]);
+                        case.fails("SELECT NULL::a", "does not exist");
+                    }
+                    case.run(&["SELECT NULL::b"]);
+                    if holds && drop.ends_with("CASCADE") {
+                        case.fails("FROM t", "does not exist");
+                    } else if table {
+                        case.has("t", "1");
+                        case.run(&["INSERT INTO t FROM t", "CHECKPOINT"]);
+                        case.has("t", "2");
+                    }
+                    if table {
+                        case.has("other", "0");
+                    }
+                    case.run(&["SELECT NULL::b"]);
                 }
 
                 for from in [From::File, From::Log] {
@@ -494,7 +518,8 @@ fn a_cascade_over_types_takes_no_table_on_a_guess() {
         case.fails("DROP TYPE a CASCADE", UNCLEAR);
         case.fails("DROP TYPE a", UNCLEAR);
         case.run(&["SELECT NULL::b", "DROP TYPE z CASCADE"]);
-        case.fails("SELECT NULL::a2", "does not exist");
+        case.fails("SELECT NULL::z", "does not exist");
+        case.run(&["SELECT NULL::a2"]);
         case.has("s.t", "1");
     }
 }
@@ -502,24 +527,101 @@ fn a_cascade_over_types_takes_no_table_on_a_guess() {
 /// A type can be replaced by one that is made of a type that uses it, or of itself.
 #[test]
 fn types_made_of_each_other() {
-    let circle = [
-        "CREATE TYPE a AS ENUM ('x')",
-        "CREATE TYPE b AS STRUCT(m a)",
-        "CREATE OR REPLACE TYPE a AS b[]",
-    ];
-    let mut case = Case::new("circle", &circle, From::Memory);
-    case.fails("DROP TYPE a", "type \"b\" depends on type \"a\"");
-    case.fails("DROP TYPE b", "type \"a\" depends on type \"b\"");
-    case.run(&["CHECKPOINT", "DROP TYPE a CASCADE"]);
-    case.open();
-    case.fails("SELECT NULL::a", "does not exist");
-    case.fails("SELECT NULL::b", "does not exist");
+    for last in ["CREATE TYPE c AS INTEGER", "CREATE OR REPLACE TYPE b AS b[]"] {
+        let setup = [
+            "CREATE TYPE a AS ENUM ('x')",
+            "CREATE TYPE b AS STRUCT(m a)",
+            "CREATE OR REPLACE TYPE a AS b[]",
+            last,
+        ];
+        let mut case = Case::new("circle", &setup, From::Memory);
+        case.run(&["CHECKPOINT", "DROP TYPE a CASCADE"]);
+        case.open();
+        case.fails("SELECT NULL::a", "does not exist");
+        case.run(&["SELECT NULL::b", "DROP TYPE b"]);
+        case.open();
+        case.fails("SELECT NULL::b", "does not exist");
+    }
+}
 
-    let mut of_itself = circle.to_vec();
-    of_itself.push("CREATE OR REPLACE TYPE b AS b[]");
-    let mut case = Case::new("circle-of-one", &of_itself, From::Memory);
-    case.run(&["CHECKPOINT", "DROP TYPE a CASCADE", "SELECT NULL::b", "DROP TYPE b"]);
-    case.open();
-    case.fails("SELECT NULL::a", "does not exist");
-    case.fails("SELECT NULL::b", "does not exist");
+/// `fixtures/types_of_types.sql`, and the files that the C++ baseline wrote from it, which list what types were made of:
+/// the newer version with the schema of the types that tables use.
+#[test]
+fn a_cascade_takes_no_table_that_older_versions_kept() {
+    let files: [(&str, Option<&[u8]>); 3] = [
+        ("memory", None),
+        ("v1.5.0", Some(include_bytes!("fixtures/types_of_types_v1.5.0.db"))),
+        ("v2.0.0", Some(include_bytes!("fixtures/types_of_types_v2.0.0.db"))),
+    ];
+    let kinds = ["alias", "alias2", "struct", "list", "map", "union", "chain"];
+    let tables = |of: &str| (1..=kinds.len()).map(|n| format!("{of}_t{n}")).collect::<Vec<_>>();
+    let elsewhere = ["s.code_t", "s.size_t", "s.grade_t"].map(String::from);
+    for (version, file) in files {
+        for (ty, of_other_schema) in [
+            ("label", false),
+            ("mood", false),
+            ("alone", false),
+            ("code", true),
+            ("size", true),
+            ("grade", true),
+        ] {
+            for cascade in [false, true] {
+                let mut case = match file {
+                    None => {
+                        let sql = include_str!("fixtures/types_of_types.sql");
+                        let setup: Vec<&str> = sql.split(";\n").filter(|sql| !sql.is_empty()).collect();
+                        Case::new("kept", &setup, From::Memory)
+                    }
+                    Some(bytes) => {
+                        let mut case = Case::new("kept", &[], From::Memory);
+                        case.connection = None;
+                        case.remove();
+                        std::fs::write(&case.path, bytes).unwrap();
+                        case.open();
+                        case
+                    }
+                };
+                let drop = format!("DROP TYPE {ty}{}", if cascade { " CASCADE" } else { "" });
+                let goes = if of_other_schema && version == "v1.5.0" {
+                    case.fails(&drop, UNCLEAR);
+                    false
+                } else if !cascade && ty != "label" && ty != "alone" {
+                    case.fails(&drop, "because there are entries that depend on it");
+                    false
+                } else {
+                    case.run(&[&drop]);
+                    true
+                };
+                let mut kept = tables("label");
+                kept.extend(elsewhere.clone());
+                kept.push("other".to_string());
+                if ty == "mood" && goes {
+                    for table in tables("mood") {
+                        case.fails(&format!("FROM {table}"), "does not exist");
+                    }
+                } else {
+                    kept.extend(tables("mood"));
+                }
+                for (step, rows) in [("SELECT 1", "1"), ("CHECKPOINT", "2")] {
+                    case.run(&[step]);
+                    // (left in the log, and then read from it)
+                    case.open();
+                    for table in &kept {
+                        case.has(table, rows);
+                        case.run(&[&format!("INSERT INTO {table} FROM {table}")]);
+                    }
+                    let types = ["label", "mood"].into_iter();
+                    for made in types.flat_map(|of| kinds.map(|kind| format!("{of}_{kind}"))) {
+                        case.run(&[&format!("SELECT NULL::{made}")]);
+                    }
+                    case.run(&["SELECT NULL::alone_struct", "SELECT NULL::grade_struct"]);
+                    let gone = format!("SELECT NULL::{ty}");
+                    match goes {
+                        true => case.fails(&gone, "does not exist"),
+                        false => case.run(&[&gone]),
+                    }
+                }
+            }
+        }
+    }
 }

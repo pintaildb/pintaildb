@@ -142,13 +142,14 @@ impl Catalog {
         found
     }
 
-    /// `DROP TYPE` of `name` in `holder`: the types and tables that use it stop it, or go with it under CASCADE, and so
-    /// on for what uses those types. One that may use it stops it in both cases. Temporary entries are not of the
-    /// database, and stop only temporary types.
+    /// `DROP TYPE` of `name` in `holder`: the tables that use it stop it, and those that use a type made of it if it is an
+    /// ENUM. A table that may use it stops it also under CASCADE. Otherwise CASCADE takes the tables of its own schema
+    /// that have the type, and no other table or type: those do without it, as they always did in this version.
+    /// Temporary entries are not of the database, and stop only temporary types.
     pub fn drop_type_checked(&self, holder: &SchemaCatalogEntry, name: &str, cascade: bool) -> Result<bool> {
-        if holder.get_type(name).is_none() {
+        let Some(dropped) = holder.get_type(name) else {
             return Ok(false);
-        }
+        };
         let temporary = holder.key() == TEMP_SCHEMA;
         let mut schemas = self.schemas();
         schemas.retain(|schema| (schema.key() == TEMP_SCHEMA) == temporary);
@@ -175,7 +176,7 @@ impl Catalog {
                     TableOrView::View(_) => false,
                 })
         };
-        // the types that would go, each after the one it uses
+        // the type, and those made of it, each after the one it uses
         let mut going = vec![(holder.key(), key(name))];
         let mut lines = String::new();
         let mut at = 0;
@@ -184,7 +185,8 @@ impl Catalog {
                 let Some(used) = uses.iter().find(|used| used.is(&schema, &lower)) else {
                     continue;
                 };
-                if going.contains(&(of.key(), user.clone())) {
+                let has_it = || of.get_type(user).is_some_and(|ty| has_type(&ty, &dropped));
+                if dropped.id() != LogicalTypeId::Enum || !has_it() || going.contains(&(of.key(), user.clone())) {
                     continue;
                 }
                 // (a type does without the one it was made of, so without a table there is nothing to ask about)
@@ -203,6 +205,7 @@ impl Catalog {
             at += 1;
         }
         let mut users: Vec<(Arc<SchemaCatalogEntry>, String)> = Vec::new();
+        let mut taken: Vec<String> = Vec::new();
         for (schema, lower) in &going {
             for of in &schemas {
                 for entry in of.tables_and_views() {
@@ -230,28 +233,31 @@ impl Catalog {
                     if !users.iter().any(is) {
                         lines += &format!("table \"{}\" depends on type \"{lower}\".\n", table.name);
                         users.push((of.clone(), table.name.clone()));
+                        let named = going[0] == (schema.clone(), lower.clone());
+                        let has_it = || table.columns.iter().any(|column| has_type(&column.ty, &dropped));
+                        if of.key() == holder.key() && (named || has_it()) {
+                            taken.push(table.name.clone());
+                        }
                     }
                 }
             }
         }
-        if !lines.is_empty() && !cascade {
+        if !users.is_empty() && !cascade {
+            // (not where CASCADE keeps one of the tables)
+            let hint = match taken.len() == users.len() {
+                true => "\nUse DROP...CASCADE to drop all dependents.",
+                false => "",
+            };
+            let lines = lines.trim_end();
             return Err(Error::new(
                 ErrorKind::Dependency,
-                format!(
-                    "Cannot drop entry \"{name}\" because there are entries that depend on it.\n{lines}\
-                     Use DROP...CASCADE to drop all dependents."
-                ),
+                format!("Cannot drop entry \"{name}\" because there are entries that depend on it.\n{lines}{hint}"),
             ));
         }
-        for (of, table) in &users {
-            of.drop_entry(table, "Table")?;
+        for table in &taken {
+            holder.drop_entry(table, "Table")?;
         }
-        for (schema, lower) in going.iter().rev() {
-            if let Some(of) = self.get_schema(schema) {
-                of.drop_type(lower);
-            }
-        }
-        Ok(true)
+        Ok(holder.drop_type(name))
     }
 }
 
