@@ -22,6 +22,9 @@
 - **DELETE, UPDATE and TRUNCATE no longer change a table of another database.** `DELETE FROM b.main.t`, where the attached
   database `b` has no table `t`, emptied the table `t` of the default database without an error, in all versions from 0.1.0
   to 0.3.0. It is an error now, and so is reading `b.main.t` ([#252](https://github.com/pintaildb/pintaildb/pull/252)).
+- `DROP TYPE ... CASCADE` no longer deletes tables that use another type with the same values, or one of the same name in another
+  schema. Where a file does not say which of them a table uses, the type can't be dropped until the table is changed
+  ([#261](https://github.com/pintaildb/pintaildb/pull/261)).
 - `DROP MACRO ... CASCADE` no longer deletes tables whose generated columns only call a built-in function, or a macro of another schema, with the same name ([#240](https://github.com/pintaildb/pintaildb/pull/240)).
 - Macros with parameter types can use an aggregate on a column, such as `CREATE MACRO total(x BIGINT) AS sum(x)`, instead of failing with a GROUP BY error ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - In lambdas, `x.f()` on the parameter `x` no longer uses a column or schema of that name, and window functions that read a lambda parameter are refused with a clear error ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
