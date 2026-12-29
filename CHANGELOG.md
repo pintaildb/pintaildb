@@ -94,6 +94,9 @@
 - A macro that a DEFAULT or CHECK of a table uses can no longer be dropped or replaced, which broke inserts once the database was opened again. `DROP MACRO ... CASCADE` drops the tables that use the macro, with their rows, but no longer those that only call another function of the same name ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 - Server: a query's turn is given back before its client has the result or the error, so with `queue_timeout_ms = 0` the client's next
   query is no longer refused because of the one that just ended ([#264](https://github.com/pintaildb/pintaildb/pull/264)).
+- **A VARIANT of more than 1000 levels can be read again.** It was saved whole, and then its column could not be read, a
+  checkpoint failed, or the database did not open; such files open now, with their values. Parquet files with such values are
+  read, too ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
 
 ### Performance
 

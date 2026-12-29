@@ -512,31 +512,32 @@ pub(super) fn json_text_to_variant(text: &str) -> Result<pintaildb_common::varia
 
 /// `ConvertJSON` of `json_to_variant.hpp`: of a repeated key, the last value counts.
 fn json_to_variant(json: &Json) -> Result<pintaildb_common::variant::VariantNode> {
-    use pintaildb_common::variant::VariantNode;
-    Ok(match json {
-        Json::Null => VariantNode::Null,
-        Json::Bool(flag) => VariantNode::Scalar(Value::boolean(*flag)),
-        Json::UInt(x) => VariantNode::Scalar(Value::ubigint(*x)),
-        Json::Int(x) => VariantNode::Scalar(Value::bigint(*x)),
-        Json::Real(x) => VariantNode::Scalar(Value::double(*x)),
-        Json::Raw(text) => match text.parse::<f64>() {
-            Ok(x) => VariantNode::Scalar(Value::double(x)),
-            Err(_) => return Err(invalid(format!("Unable to cast '{text}' to VARIANT"))),
-        },
-        Json::Str(text) => VariantNode::Scalar(Value::varchar(text.as_str())),
-        Json::Array(items) => VariantNode::Array(items.iter().map(json_to_variant).collect::<Result<_>>()?),
-        Json::Object(items) => {
-            let mut children: Vec<(String, VariantNode)> = Vec::with_capacity(items.len());
-            for (key, item) in items {
-                let node = json_to_variant(item)?;
-                match children.iter_mut().find(|(k, _)| k == key) {
-                    Some(entry) => entry.1 = node,
-                    None => children.push((key.clone(), node)),
+    use pintaildb_common::variant::{Source, VariantNode};
+    VariantNode::build(json, |json, _| {
+        Ok(Source::Value(match json {
+            Json::Null => VariantNode::Null,
+            Json::Bool(flag) => VariantNode::Scalar(Value::boolean(*flag)),
+            Json::UInt(x) => VariantNode::Scalar(Value::ubigint(*x)),
+            Json::Int(x) => VariantNode::Scalar(Value::bigint(*x)),
+            Json::Real(x) => VariantNode::Scalar(Value::double(*x)),
+            Json::Raw(text) => match text.parse::<f64>() {
+                Ok(x) => VariantNode::Scalar(Value::double(x)),
+                Err(_) => return Err(invalid(format!("Unable to cast '{text}' to VARIANT"))),
+            },
+            Json::Str(text) => VariantNode::Scalar(Value::varchar(text.as_str())),
+            Json::Array(items) => return Ok(Source::Array(items.iter().collect())),
+            Json::Object(items) => {
+                let mut children: Vec<(String, &Json)> = Vec::with_capacity(items.len());
+                for (key, item) in items {
+                    match children.iter_mut().find(|(k, _)| k == key) {
+                        Some(entry) => entry.1 = item,
+                        None => children.push((key.clone(), item)),
+                    }
                 }
+                children.sort_by(|a, b| a.0.cmp(&b.0));
+                return Ok(Source::Object(children));
             }
-            children.sort_by(|a, b| a.0.cmp(&b.0));
-            VariantNode::Object(children)
-        }
+        }))
     })
 }
 

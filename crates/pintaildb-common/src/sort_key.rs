@@ -974,31 +974,39 @@ fn variant_key(bytes: &[u8], exponent: Exponent) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// `EncodeVariantValue`.
+/// `EncodeVariantValue`, the nested ones from a stack of their own rather than by recursion.
 fn encode_variant_node(node: &crate::variant::VariantNode, exponent: Exponent, out: &mut Vec<u8>) -> Result<()> {
     use crate::variant::VariantNode as N;
     const DELIMITER: u8 = 0;
-    match node {
-        N::Null => out.push(VariantRank::Null as u8),
-        N::Array(children) => {
-            out.push(VariantRank::Array as u8);
-            for child in children {
-                encode_variant_node(child, exponent, out)?;
+    enum Next<'a> {
+        Node(&'a N),
+        Key(&'a str),
+        End,
+    }
+    let mut pending = vec![Next::Node(node)];
+    while let Some(next) = pending.pop() {
+        match next {
+            Next::End => out.push(DELIMITER),
+            Next::Key(key) => encode_variant_string(key.as_bytes(), true, out),
+            Next::Node(N::Null) => out.push(VariantRank::Null as u8),
+            Next::Node(N::Array(children)) => {
+                out.push(VariantRank::Array as u8);
+                pending.push(Next::End);
+                pending.extend(children.iter().rev().map(Next::Node));
             }
-            out.push(DELIMITER);
-        }
-        N::Object(fields) => {
-            out.push(VariantRank::Object as u8);
-            // by key, so that the order objects were written in doesn't matter
-            let mut fields: Vec<_> = fields.iter().collect();
-            fields.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            for (key, value) in fields {
-                encode_variant_string(key.as_bytes(), true, out);
-                encode_variant_node(value, exponent, out)?;
+            Next::Node(N::Object(fields)) => {
+                out.push(VariantRank::Object as u8);
+                pending.push(Next::End);
+                // by key, so that the order objects were written in doesn't matter
+                let mut fields: Vec<_> = fields.iter().collect();
+                fields.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+                for (key, value) in fields.into_iter().rev() {
+                    pending.push(Next::Node(value));
+                    pending.push(Next::Key(key));
+                }
             }
-            out.push(DELIMITER);
+            Next::Node(N::Scalar(value)) => encode_variant_scalar(value, exponent, out)?,
         }
-        N::Scalar(value) => encode_variant_scalar(value, exponent, out)?,
     }
     Ok(())
 }
