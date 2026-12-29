@@ -358,6 +358,25 @@ async fn flight_takes_the_tls_of_the_server() {
 }
 
 /// A client that stops reading a result stops its query: the session is free for the next one at once.
+/// A client that has a query's result or its error can run the next one at once, where none may wait.
+#[tokio::test]
+async fn a_query_gives_its_turn_back_before_its_client_has_the_end() {
+    let mut config = config();
+    config.limits.max_running_queries = 1;
+    config.limits.queue_timeout_ms = 0;
+    let (_server, address) = start(config).await;
+    let mut client = logged_in(address).await;
+    for i in 0..20 {
+        let (_, batches) = query(&mut client, "SELECT i FROM range(3) t(i)").await.unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3, "{i}");
+        // it fails while it runs, not when it is planned
+        let error = query(&mut client, "SELECT error('no' || i) FROM range(3) t(i)")
+            .await
+            .unwrap_err();
+        assert!(!error.contains("too many queries"), "{i}: {error}");
+    }
+}
+
 #[tokio::test]
 async fn a_result_left_unread_stops_its_query() {
     let (server, address) = start(config()).await;

@@ -807,6 +807,28 @@ async fn a_query_past_max_running_queries_waits_its_turn() {
     assert_eq!(next.await.unwrap(), [[Some("2".to_string())]]);
 }
 
+/// A client that has a query's result or its error can run the next one at once, where none may wait.
+#[tokio::test]
+async fn a_query_gives_its_turn_back_before_its_client_has_the_end() {
+    let mut config = test_config();
+    config.limits.max_running_queries = 1;
+    config.limits.queue_timeout_ms = 0;
+    let client = connect(start_with(config).await).await;
+    for i in 0..100 {
+        assert_eq!(simple_rows(&client, "SELECT 1").await.len(), 1, "{i}");
+        for sql in [
+            "SELECT error('no')",
+            "SELECT * FROM missing",
+            "INSERT INTO missing VALUES (1)",
+        ] {
+            let error = client.simple_query(sql).await.unwrap_err();
+            assert_ne!(sqlstate(&error), "53000", "{i} {sql}: {error:?}");
+        }
+        let rows = client.query("SELECT i FROM range(3) t(i)", &[]).await.unwrap();
+        assert_eq!(rows.len(), 3, "{i}");
+    }
+}
+
 #[tokio::test]
 async fn a_client_past_max_connections_is_refused() {
     let mut config = test_config();
