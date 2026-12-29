@@ -1568,6 +1568,11 @@ impl DatabaseInstance {
             Ok(true) => {}
             Ok(false) => return Ok(None),
             Err(error) => {
+                // an entry that can't be stored, such as a macro whose type is gone, fails every commit until it is
+                // dropped; that is no reason to take the database from everyone
+                if !log.is_behind() {
+                    return Err(error);
+                }
                 // the change is in memory, where others may have read it, and not in the log: later ones can't follow.
                 // Nor can they after any other error than one of the disk, such as too little memory: the tables
                 // before the one that failed count as logged by then, so a replay would give later rows other ids
