@@ -23,7 +23,7 @@ use super::upsert::upsert;
 use super::zone_map::{SourceZones, groups_to_scan};
 use crate::catalog::{
     ColumnDefinition, ColumnStatistics, ColumnVectors, GeneratedColumn, OnCreateConflict, RowIds, ScanColumn,
-    SchemaCatalogEntry, TableCatalogEntry, TableConstraint, TableCursor, TableSource,
+    SchemaCatalogEntry, TableCatalogEntry, TableConstraint, TableCursor, TableSource, UsedType,
 };
 use crate::execution::external_sort::{LocalRows, MORSEL_ROWS, Merge, SortRows, SortedScan};
 use crate::execution::group_table::{GroupTable, partition_of_hash};
@@ -13164,7 +13164,7 @@ pub struct PhysicalCreateTable {
     pub generated: Vec<GeneratedColumn>,
     pub constraints: Vec<TableConstraint>,
     pub on_conflict: OnCreateConflict,
-    pub type_dependencies: Vec<(String, String)>,
+    pub type_dependencies: Vec<(String, UsedType)>,
 }
 
 impl PhysicalOperator for PhysicalCreateTable {

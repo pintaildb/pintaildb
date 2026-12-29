@@ -12,6 +12,7 @@ use super::serialization::convert;
 use super::serialization::generated::{self as g, enums::catalog_type};
 use super::serialization::{not_ported, read_type_expression};
 use super::statistics::{BaseStatistics, read_column_statistics, skip_table_sample};
+use crate::catalog::{UsedType, schema_key};
 use pintaildb_common::serializer::{BinaryDeserializer, Deserialize};
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::{Error, ErrorKind, Result};
@@ -110,8 +111,8 @@ pub struct StoredTable {
     /// What `COMMENT ON TABLE` and `COMMENT ON COLUMN` said, the columns by name.
     pub comment: Option<String>,
     pub column_comments: Vec<(String, String)>,
-    /// The user types it depends on, by name (the TYPE entries of its `dependencies`).
-    pub type_dependencies: Vec<String>,
+    /// The user types it depends on, by name and the path of their schema (the TYPE entries of its `dependencies`).
+    pub type_dependencies: Vec<(String, Vec<String>)>,
 }
 
 /// `CreateSequenceInfo`, which is what C++ checkpoints of a sequence.
@@ -159,6 +160,8 @@ pub enum StoredEntry {
         name: String,
         ty: LogicalType,
         comment: Option<String>,
+        /// the user types it was made of, where the file lists any
+        uses: Option<Vec<UsedType>>,
     },
     /// With what `COMMENT ON INDEX` said.
     Index(Box<ast::CreateInfo>, Option<String>),
@@ -420,13 +423,23 @@ pub(super) fn convert_entry(info: g::CreateInfo, stand_ins: bool) -> Result<Conv
         };
     }
     let schema = schema_of(&info)?;
-    let type_dependencies: Vec<String> = info
+    let type_dependencies: Vec<(String, Vec<String>)> = info
         .dependencies
         .iter()
         .flat_map(|list| list.set.iter())
         .filter(|dependency| dependency.entry.type_ == g::enums::catalog_type::TYPE_ENTRY)
-        .map(|dependency| dependency.entry.name.clone())
+        .map(|dependency| (dependency.entry.name.clone(), dependency.entry.schema_path.clone()))
         .collect();
+    // (a type of a version before v2.0.0 names the schema. That of a table was not always the right one)
+    let uses = info.dependencies.iter().flat_map(|list| list.set.iter());
+    let uses = uses.filter(|dependency| dependency.entry.type_ == g::enums::catalog_type::TYPE_ENTRY);
+    let uses: Vec<UsedType> = uses
+        .map(|dependency| match dependency.entry.schema_path.as_slice() {
+            [] => UsedType::named(&dependency.entry.schema, &dependency.entry.name),
+            path => UsedType::named(&schema_key(path), &dependency.entry.name),
+        })
+        .collect();
+    let uses = (!uses.is_empty()).then_some(uses);
     Ok(Converted::Entry(match info.kind {
         g::CreateInfoKind::CreateSchemaInfo(_) => unreachable!("returned above"),
         g::CreateInfoKind::CreateTableInfo(stored) => {
@@ -570,6 +583,7 @@ pub(super) fn convert_entry(info: g::CreateInfo, stand_ins: bool) -> Result<Conv
             name: stored.name,
             ty: stored.logical_type,
             comment: entry_comment,
+            uses,
         },
     }))
 }

@@ -6,7 +6,7 @@
 
 use super::constraints;
 use super::expression_executor::execute;
-use crate::catalog::{IndexCatalogEntry, RowIds, TableCatalogEntry, TableSource};
+use crate::catalog::{IndexCatalogEntry, RowIds, TableCatalogEntry, TableSource, UsedType};
 use crate::planner::binder::{BoundAlter, BoundTableAlter};
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::vector::DataChunk;
@@ -80,9 +80,9 @@ fn execute_table_alter(alter: BoundTableAlter) -> Result<()> {
             },
         }
     };
-    let kept: Vec<(String, String)> = {
+    let kept = {
         let before = old.type_dependencies.lock();
-        let mut kept: Vec<(String, String)> = before.iter().filter(|(column, _)| column.is_empty()).cloned().collect();
+        let mut kept: Vec<_> = before.iter().filter(|(column, _)| column.is_empty()).cloned().collect();
         for (index, column) in table.columns.iter().enumerate() {
             let Some(was) = old_name_of(index) else { continue };
             kept.extend(
@@ -92,6 +92,7 @@ fn execute_table_alter(alter: BoundTableAlter) -> Result<()> {
                     .map(|(_, t)| (column.name.clone(), t.clone())),
             );
         }
+        UsedType::after_alter(&before, &mut kept);
         kept
     };
     *table.type_dependencies.lock() = kept;
