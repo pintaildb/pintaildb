@@ -888,6 +888,7 @@ impl Fork {
         }
         let theirs_changed = origin.table.statistics.lock().version != origin.version;
         let claimed = origin.claimed.lock();
+        check_new_indexes(table, origin, &claimed, theirs_changed)?;
         if claimed.is_empty() {
             let rows = table.rows()?;
             let mut added = Vec::new();
@@ -1199,6 +1200,35 @@ fn check_appended(table: &Arc<TableCatalogEntry>, origin: &TableOrigin, added: &
         rows.append(chunk);
     }
     constraints::check_all_keys(table, &rows).map_err(failed_commit)
+}
+
+/// The indexes that others created since: the statements of this transaction didn't know them, so that its rows can have
+/// keys that repeat, or that can't be computed.
+fn check_new_indexes(
+    table: &TableCatalogEntry,
+    origin: &TableOrigin,
+    claimed: &HashSet<u64>,
+    theirs_changed: bool,
+) -> Result<()> {
+    let new: Vec<_> = {
+        let indexes = origin.table.indexes.read();
+        let known = |index: &Arc<IndexCatalogEntry>| origin.indexes.iter().any(|before| Arc::ptr_eq(before, index));
+        indexes.iter().filter(|index| !known(index)).cloned().collect()
+    };
+    if new.is_empty() {
+        return Ok(());
+    }
+    let rows = table.rows()?;
+    let merged = if theirs_changed {
+        let ids = table.row_ids(rows.len());
+        Some(merge(table, origin, claimed, &rows, &ids)?.0)
+    } else {
+        None
+    };
+    let rows = merged.as_ref().unwrap_or(&rows);
+    new.iter()
+        .try_for_each(|index| constraints::check_index(table, index, rows))
+        .map_err(failed_commit)
 }
 
 /// The rows of the database as they are now, with what this transaction did to them, and their ids.

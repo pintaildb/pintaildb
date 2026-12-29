@@ -2856,6 +2856,7 @@ fn is_write(statement: &Statement) -> bool {
         | Statement::Drop(_)
         | Statement::Alter(_) => true,
         Statement::Copy(info) => info.is_from,
+        Statement::CopyDatabase { .. } => true,
         // temporary objects are private to the connection
         Statement::CreateTable(info) => !info.temporary,
         Statement::Create(info) => !info.temporary,
@@ -5850,6 +5851,42 @@ impl ClientContext {
                 }
                 return result;
             }
+            // `PragmaCopyDatabase`
+            Statement::Pragma(pintaildb_parser::ast::PragmaInfo { name, parameters, .. })
+                if name.eq_ignore_ascii_case("copy_database") && parameters.len() == 2 =>
+            {
+                let name = |e: &Expr| {
+                    let text = pragma_argument(e);
+                    text[1..text.len() - 1].replace("''", "'")
+                };
+                let copy = |schema_only| Statement::CopyDatabase {
+                    from: name(&parameters[0]),
+                    to: name(&parameters[1]),
+                    schema_only,
+                };
+                return self.run_statement(&Statement::Multi(vec![copy(true), copy(false)]));
+            }
+            // it reads one database and writes another: a transaction has what both need, all or nothing of the copy
+            // is made, and the log of the target gets it
+            Statement::CopyDatabase { .. } if self.transaction.is_none() => {
+                self.run_transaction_statement(TransactionType::Begin, TransactionModifier::Default)?;
+                let result = self.run_statement(statement);
+                let end = if result.is_ok() {
+                    TransactionType::Commit
+                } else {
+                    TransactionType::Rollback
+                };
+                self.run_transaction_statement(end, TransactionModifier::Default)?;
+                return result;
+            }
+            Statement::CopyDatabase { to, .. }
+                if let Some(target) = self.find_database(to).filter(|target| !Arc::ptr_eq(target, &self.db)) =>
+            {
+                let previous = std::mem::replace(&mut self.db, target);
+                let result = self.run_statement(statement);
+                self.db = previous;
+                return result;
+            }
             Statement::Transaction {
                 transaction_type,
                 modifier,
@@ -8517,16 +8554,6 @@ impl ClientContext {
                          WHERE function_type IN ('scalar', 'aggregate') ORDER BY 1"
                             .to_string(),
                     ),
-                    // `PragmaCopyDatabase`
-                    ("copy_database", [from, to]) => {
-                        let name = |e: &Expr| {
-                            let text = pragma_argument(e);
-                            text[1..text.len() - 1].replace("''", "'")
-                        };
-                        let (from, to) = (name(from), name(to));
-                        self.copy_database(&from, &to, true)?;
-                        return self.copy_database(&from, &to, false);
-                    }
                     _ => None,
                 };
                 if let Some(sql) = sql {
