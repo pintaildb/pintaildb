@@ -23,7 +23,7 @@ use super::writer::{
 };
 use crate::catalog::{
     Catalog, IndexCatalogEntry, MacroCatalogEntry, RowIds, SchemaCatalogEntry, SequenceCatalogEntry, TEMP_SCHEMA,
-    TableCatalogEntry, TableConstraint, TableLog, TableOrView, ViewCatalogEntry,
+    TableCatalogEntry, TableConstraint, TableLog, TableOrView, UsedType, ViewCatalogEntry, used_first,
 };
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::serializer::{BinarySerializer, SerializationOptions, Serialize, StorageVersion};
@@ -77,6 +77,8 @@ struct Durable {
     sequences: BTreeMap<Key, (Key, Arc<SequenceCatalogEntry>, u64)>,
     /// with what `COMMENT ON TYPE` said, which a change of logs again
     types: BTreeMap<Key, (Key, (LogicalType, Option<String>))>,
+    /// the types that each of `types` was made of
+    types_in: BTreeMap<Key, Vec<UsedType>>,
     /// By the table they are on and their name, which is unique per table.
     triggers: BTreeMap<Key, (Key, Arc<crate::catalog::TriggerCatalogEntry>)>,
 }
@@ -123,6 +125,8 @@ impl Durable {
             }
             for (name, ty) in schema.type_entries() {
                 let comment = schema.type_comment(&name);
+                let uses = schema.types_in(&name).unwrap_or_default();
+                result.types_in.insert(key(&ident, &name), uses);
                 result.types.insert(key(&ident, &name), (named(&name), (ty, comment)));
             }
             for trigger in schema.trigger_entries() {
@@ -1030,7 +1034,11 @@ impl WriteAheadLog {
                 records.drop_entry(wal_type::DROP_SEQUENCE, original);
             }
         }
-        for (k, (original, ty)) in &self.durable.types {
+        // the C++ baseline drops no type that another is made of
+        let types: Vec<_> = self.durable.types.iter().collect();
+        let used = types.iter().map(|(k, _)| (&k.0, &k.1, self.durable.types_in.get(k)));
+        for position in used_first(&used.collect::<Vec<_>>()).into_iter().rev() {
+            let (k, (original, ty)) = types[position];
             if current.types.get(k).is_none_or(|(_, new)| new != ty) {
                 records.drop_entry(wal_type::DROP_TYPE, original);
             }
