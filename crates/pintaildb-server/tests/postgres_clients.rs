@@ -328,6 +328,53 @@ async fn deeply_nested_queries_run_or_fail_and_the_server_goes_on() {
     }
 }
 
+/// Deep JSON on the server's threads, which have a smaller stack than the main thread: `read_json` ended the server's
+/// process at 1000 levels there, and a table of what it read at 600.
+#[tokio::test]
+async fn deeply_nested_json_is_read_or_refused_and_the_server_goes_on() {
+    let folder = TempDir::new("deep-json");
+    let address = start_with(Config {
+        external_access: true,
+        ..test_config()
+    })
+    .await;
+    let client = connect(address).await;
+    let other = connect(address).await;
+    other
+        .simple_query("CREATE TEMP TABLE mine AS SELECT 7 AS a")
+        .await
+        .unwrap();
+    let nested = |depth: usize, inner: &str| format!("{}{inner}{}", r#"{"a":"#.repeat(depth), "}".repeat(depth));
+    for depth in [600, 1000, 3000, 100_000] {
+        let file = folder.0.join(format!("{depth}.json")).display().to_string();
+        std::fs::write(&file, nested(depth, "1")).unwrap();
+        let one = [[Some("1".to_string())]];
+        let read = format!("SELECT count(a) FROM (SELECT * FROM read_json('{file}'))");
+        assert_eq!(simple_rows(&client, &read).await, one, "{depth}");
+        let table = format!("CREATE OR REPLACE TABLE deep AS FROM read_json('{file}'); SELECT count(a) FROM deep");
+        assert_eq!(simple_rows(&client, &table).await, one, "{depth}");
+        let rows = simple_rows(&client, "SELECT * FROM deep").await;
+        assert!(rows[0][0].as_ref().unwrap().len() > depth, "{depth}");
+        let structure = format!("SELECT length(json_structure('{}'))", nested(depth, "1"));
+        let length = nested(depth, r#""UBIGINT""#).len().to_string();
+        assert_eq!(simple_rows(&client, &structure).await, [[Some(length)]], "{depth}");
+        assert_eq!(
+            simple_rows(&other, "SELECT a FROM mine").await,
+            [[Some("7".to_string())]]
+        );
+    }
+    let structure = format!("SELECT json_structure('{}')", nested(300_000, "1"));
+    let error = client.simple_query(&structure).await.unwrap_err();
+    let message = error.as_db_error().unwrap().message();
+    assert!(
+        message.contains("JSON exceeds the maximum depth of 250000"),
+        "{message}"
+    );
+    for client in [&client, &other] {
+        assert_eq!(simple_rows(client, "SELECT 1").await, [[Some("1".to_string())]]);
+    }
+}
+
 #[tokio::test]
 async fn prepared_statements_bind_parameters_and_return_binary_values() {
     let address = start().await;
