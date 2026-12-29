@@ -6376,14 +6376,16 @@ fn read_metadata(path: &str) -> Result<(ParquetMetaData, u64)> {
 /// [`read_metadata`] without a copy of a footer from the cache.
 /// With the version of the file it is of, if that is known.
 fn read_metadata_shared(path: &str) -> Result<(Arc<ParquetMetaData>, u64, Option<Arc<SeenVersion>>)> {
-    // seen before the footer is looked up: one kept of a file that is replaced in between is then found out
-    let kept = cached_metadata(path).is_some();
-    let version = kept.then(|| SeenVersion::at(path)).flatten();
-    if kept
-        && let Some(metadata) = cached_metadata(path)
-        && let Some((len, _)) = file_version(path)
-    {
-        return Ok((metadata, len, version.map(Arc::new)));
+    if let Some((len, modified, metadata)) = cached_footer(path) {
+        // (of a remote file the cache does not know the ETag)
+        let version = (!pintaildb_common::file_system::is_remote(path)).then(|| {
+            Arc::new(SeenVersion {
+                size: len,
+                tag: String::new(),
+                last_modified: modified,
+            })
+        });
+        return Ok((metadata, len, version));
     }
     let file = PrefetchFile::open(path)?;
     let (metadata, len) = parse_metadata_on(&file, path)?;
@@ -6812,10 +6814,15 @@ fn cache_key(path: &str) -> String {
 
 /// The footer kept of the file at `path`, if the file did not change since.
 fn cached_metadata(path: &str) -> Option<Arc<ParquetMetaData>> {
+    cached_footer(path).map(|(_, _, metadata)| metadata)
+}
+
+/// [`cached_metadata`], with the size and modification time of the file it is of.
+fn cached_footer(path: &str) -> Option<(u64, Option<i64>, Arc<ParquetMetaData>)> {
     let (len, modified) = file_version(path)?;
     let cache = METADATA_CACHE.lock();
     let (cached_len, cached_modified, metadata) = cache.get(&cache_key(path))?;
-    (*cached_len == len && *cached_modified == modified).then(|| Arc::clone(metadata))
+    (*cached_len == len && *cached_modified == modified).then(|| (len, modified, Arc::clone(metadata)))
 }
 
 /// Keeps the footer of the file at `path`.
