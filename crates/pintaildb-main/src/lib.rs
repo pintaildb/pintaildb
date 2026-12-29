@@ -10203,6 +10203,7 @@ impl ClientContext {
         let CreateKind::Type(kind) = &info.kind else {
             unreachable!("checked by the caller");
         };
+        let mut uses = Vec::new();
         let ty = match kind {
             CreateTypeKind::Enum(values) => enum_type_from(values.clone())?,
             CreateTypeKind::EnumQuery(query) => {
@@ -10228,7 +10229,9 @@ impl ClientContext {
             CreateTypeKind::Alias(target) => {
                 let catalog = self.catalog();
                 let binder = Binder::with_options(&catalog, self.bind_options());
-                binder.bind_type(target)?
+                let ty = binder.bind_type(target)?;
+                uses = binder.take_used_types();
+                ty
             }
         };
         let schema = self.catalog().schema_for(create_schema_of(info)?.as_deref())?;
@@ -10240,7 +10243,7 @@ impl ClientContext {
                 format!("Type with name \"{}\" already exists!", info.name.name),
             ));
         }
-        schema.create_type(&info.name.name, ty, on_create_conflict(info.on_conflict))
+        schema.create_type(&info.name.name, ty, Some(uses), on_create_conflict(info.on_conflict))
     }
 
     /// `CREATE SEQUENCE`.
@@ -10430,7 +10433,7 @@ impl ClientContext {
             "TYPE" => {
                 let schema = schema_of(&info.name).map_err(|_| pintaildb_core::unported("this form of DROP TYPE"))?;
                 let dropped = match catalog.schema_for(schema.as_deref()) {
-                    Ok(schema) => schema.drop_type_checked(&info.name.name, info.cascade)?,
+                    Ok(schema) => catalog.drop_type_checked(&schema, &info.name.name, info.cascade)?,
                     Err(_) if info.if_exists => false,
                     Err(error) => return Err(missing_schema(error, "Type", &info.name)),
                 };
