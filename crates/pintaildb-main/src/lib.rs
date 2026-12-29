@@ -420,6 +420,8 @@ enum FileAccess {
     WritesNotPorted,
     /// What its log has could not be written to it as it was opened, with why.
     NotWritten(String),
+    /// What its log has can't be written, not for want of room but as it can't be read or stored: this is why.
+    NotStored(String),
     /// The key of an index can't be evaluated, so neither its table nor a checkpoint can be written: this is why.
     UnresolvedIndex(String),
 }
@@ -1431,7 +1433,7 @@ impl DatabaseInstance {
                 db.changed.store(false, AtomicOrdering::SeqCst);
                 db.file_access = Some(match error.kind {
                     ErrorKind::Io => FileAccess::NotWritten(error.message),
-                    _ => FileAccess::WritesNotPorted,
+                    _ => FileAccess::NotStored(error.message),
                 });
             }
         }
@@ -2021,6 +2023,13 @@ impl DatabaseInstance {
                     "This database can only be read: it could not be written as it was opened, and the changes in its \
                      write-ahead log stay there. If the disk is full, make room, then open it again.\nOriginal error: \
                      \"{reason}\""
+                ),
+            ),
+            FileAccess::NotStored(reason) => Error::new(
+                ErrorKind::DataCorruption,
+                format!(
+                    "This database can only be read: the changes in its write-ahead log can't be written to it, and \
+                     stay there. To go on, copy what can be read to a new database.\nOriginal error: \"{reason}\""
                 ),
             ),
             FileAccess::UnresolvedIndex(reason) => Error::new(
@@ -8407,6 +8416,9 @@ impl ClientContext {
         }
         let database = target.unwrap_or_else(|| self.db.clone());
         self.check_valid(&database)?;
+        if matches!(database.file_access, Some(FileAccess::NotStored(_))) {
+            database.write_refusal("CHECKPOINT").map_or(Ok(()), Err)?;
+        }
         let abort = self.setting_text("debug_checkpoint_abort").to_lowercase();
         if database.has_unbound_indexes.load(AtomicOrdering::Relaxed) {
             let previous = std::mem::replace(&mut self.db, database.clone());

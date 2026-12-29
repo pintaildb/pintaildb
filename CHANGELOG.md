@@ -100,6 +100,8 @@
 - **A VARIANT of more than 1000 levels can be read again.** It was saved whole, and then its column could not be read, a
   checkpoint failed, or the database did not open; such files open now, with their values. Parquet files with such values are
   read, too ([#266](https://github.com/pintaildb/pintaildb/pull/266)).
+- A database whose write-ahead log has a damaged value can only be read, and a write or `CHECKPOINT` now names the table and the
+  reason. The manual says how to copy the other rows to a new database ([#276](https://github.com/pintaildb/pintaildb/pull/276)).
 - Queries that join about 75 or more tables on one key no longer take seconds to minutes to plan, twice as long with each further
   table ([#267](https://github.com/pintaildb/pintaildb/pull/267)).
 - **Very deeply nested JSON no longer ends the process.** `json_structure`, `json_contains`, `json_each`, `json_tree`, `json_extract`
