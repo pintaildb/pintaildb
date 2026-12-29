@@ -507,7 +507,8 @@ the backup over `<data_dir>/<name>.db`, remove `<name>.db.wal` beside it if ther
 If a commit can't be written, as on a full disk, that statement fails, and so does every later statement of every client
 on that database ("database has been invalidated"). Other databases of the server go on. Everything confirmed before
 that is safe. Make room on the disk, then restart the server: it opens the database again as it was after the last
-confirmed commit.
+confirmed commit. The same holds for a commit that runs out of memory (`memory_limit`) while it is written, whose error
+says "This change is not confirmed".
 
 ### Token logins (OpenID Connect)
 
