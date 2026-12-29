@@ -704,6 +704,35 @@ impl ClientContext {
         })
     }
 
+    /// The database that a CREATE or DROP TRIGGER changes, with the statement to run there, if it is another one than this.
+    /// What is wrong with the name is left to the statement to say.
+    pub(super) fn route_trigger(&self, statement: &Statement) -> Option<(Arc<DatabaseInstance>, Statement)> {
+        let mut routed = statement.clone();
+        let table = match &mut routed {
+            Statement::Create(info) => match &mut info.kind {
+                CreateKind::Trigger { table, .. } => table,
+                _ => return None,
+            },
+            Statement::Drop(info) => info.trigger_table.as_mut()?,
+            _ => return None,
+        };
+        let TableRefKind::BaseTable { name, .. } = &mut table.kind else {
+            return None;
+        };
+        let (database, rest) = self.trigger_database(name).ok()?;
+        let database = database.filter(|database| !Arc::ptr_eq(database, &self.db))?;
+        // there the name of the database would be taken for that of a schema
+        if let [one] = name.qualification.as_slice()
+            && self.catalog_in_transaction(&database).get_schema(one).is_some()
+        {
+            name.qualification = vec![
+                database.name.clone(),
+                rest.into_iter().next().unwrap_or_else(|| DEFAULT_SCHEMA.to_string()),
+            ];
+        }
+        Some((database, routed))
+    }
+
     /// Runs `body` in the database of the trigger's table, with the table's name in it.
     fn in_trigger_database<T>(
         &mut self,
@@ -1006,6 +1035,11 @@ impl ClientContext {
             dependencies,
             comment: None,
         };
+        if !temporary {
+            crate::check_storable_in(&catalog, self.db.file.is_some(), || {
+                pintaildb_core::storage::serialization::to_stored::query_node(&trigger.action).map(drop)
+            })?;
+        }
         schema
             .create_trigger(trigger, on_create_conflict(info.on_conflict))
             .map(drop)
