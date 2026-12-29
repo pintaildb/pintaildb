@@ -417,7 +417,9 @@ From any other address the header is ignored, so a client can't name itself.
 
 ### Workers
 
-This is experimental. A server can send its large queries to worker processes, on its own machine or on others:
+This is experimental. A server can send its large queries to worker processes, on its own machine or on others. For a
+step-by-step guide with an example, see [Set up a cluster](cluster.md) or, in containers,
+[Set up a cluster with Docker](cluster-docker.md). The settings:
 
 ```toml
 external_access = true          # queries may read files; not needed for those of [[remote_files]]

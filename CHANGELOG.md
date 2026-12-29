@@ -6,6 +6,8 @@
 
 - Machine learning in the manual has a page for each algorithm, and pages for preparing inputs and for metrics ([#228](https://github.com/pintaildb/pintaildb/pull/228)).
 - A complete machine learning tutorial on the blog: from a raw table to a list of customers to call, all in SQL ([#236](https://github.com/pintaildb/pintaildb/pull/236)).
+- Two step-by-step guides to distributed queries in the manual: a server with workers on your own machines, and the same with Docker
+  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
 
 ### New features
 
