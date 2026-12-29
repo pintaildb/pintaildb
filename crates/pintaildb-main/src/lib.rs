@@ -2990,8 +2990,34 @@ fn written_name(statement: &Statement) -> Option<&QualifiedName> {
         Statement::Update(update) => in_table(&update.table),
         Statement::Delete(delete) => in_table(&delete.table),
         Statement::CreateTable(info) if !info.temporary => Some(&info.name),
+        Statement::Merge(merge) => in_table(&merge.target),
         Statement::Copy(info) if info.is_from => Some(&info.table),
-        _ => None,
+        Statement::Explain { statement, .. } => written_name(statement),
+        // the name they give first is that of what they write
+        Statement::Create(_) | Statement::Drop(_) | Statement::Alter(_) => None,
+        // these write no table, or find its database themselves
+        Statement::CreateTable(_)
+        | Statement::Copy(_)
+        | Statement::Select(_)
+        | Statement::Vacuum { .. }
+        | Statement::Transaction { .. }
+        | Statement::Call(_)
+        | Statement::SetVariable { .. }
+        | Statement::ResetVariable { .. }
+        | Statement::Pragma(_)
+        | Statement::Prepare { .. }
+        | Statement::Execute { .. }
+        | Statement::Deallocate(_)
+        | Statement::Detach { .. }
+        | Statement::CopyDatabase { .. }
+        | Statement::Export { .. }
+        | Statement::Attach(_)
+        | Statement::Load(_)
+        | Statement::ExternalResource(_)
+        | Statement::Connect(_)
+        | Statement::Disconnect
+        | Statement::UpdateExtensions(_)
+        | Statement::Multi(_) => None,
     }
 }
 
@@ -6090,6 +6116,13 @@ impl ClientContext {
             self.db = previous;
             return result;
         }
+        // a trigger is made and dropped in the database of its table
+        if let Some((database, statement)) = self.route_trigger(statement) {
+            let previous = std::mem::replace(&mut self.db, database);
+            let result = self.run_statement(&statement);
+            self.db = previous;
+            return result;
+        }
         let _search_path = pintaildb_core::catalog::SearchPathGuard::set(self.search_path_for(&self.db.name.clone()));
         // the default database can be gone, as when its ATTACH was rolled back
         if (!Arc::ptr_eq(&self.db, &self.home) || self.home.is_detached())
@@ -6240,10 +6273,19 @@ impl ClientContext {
         if let Some(result) = self.run_with_triggers(statement)? {
             return Ok(result);
         }
-        let write = is_write(statement);
+        // EXPLAIN ANALYZE runs the statement it is about, which writes as it does without
+        let running = match statement {
+            Statement::Explain {
+                statement,
+                explain_type: ExplainType::Analyze,
+                ..
+            } => statement,
+            _ => statement,
+        };
+        let write = is_write(running);
         // (the transaction's fork of the database has its temporary entries)
         self.start_on_database();
-        let target = write.then(|| self.write_target(statement));
+        let target = write.then(|| self.write_target(running));
         let writes_database = target == Some(WriteTarget::Stored);
         if writes_database {
             self.db.check_writable(statement)?;
@@ -6251,7 +6293,7 @@ impl ClientContext {
             self.db.mark_changed();
         }
         if write {
-            self.check_table_conflict(statement)?;
+            self.check_table_conflict(running)?;
         }
         // `MetaTransaction::ModifyDatabase`: a transaction writes to one database (and the temporary one)
         if writes_database && let Some(transaction) = &mut self.transaction {
@@ -6273,7 +6315,7 @@ impl ClientContext {
         // what a failed statement outside of a transaction undoes: INSERT is the one that can
         // fail halfway through
         let mut appending = None;
-        let stops_checkpoints = match statement {
+        let stops_checkpoints = match running {
             Statement::Delete(_) => false,
             Statement::Insert(insert) => insert.on_conflict.as_ref().is_some_and(|c| c.set_info.is_some()),
             _ => true,
@@ -6297,7 +6339,7 @@ impl ClientContext {
                 }
                 None => {}
             }
-            if let Statement::Insert(insert) = statement
+            if let Statement::Insert(insert) = running
                 && let Ok(table) = self
                     .catalog()
                     .get_table(schema_of(&insert.table).ok().flatten().as_deref(), &insert.table.name)
@@ -6314,7 +6356,7 @@ impl ClientContext {
         // what isn't a change to rows can conflict with what transactions did to the catalog
         let changes_entries = write
             && !matches!(
-                statement,
+                running,
                 Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_)
             );
         // what a sequence of another database it uses is refused for (`NextValModifiedDatabases`)
@@ -6378,7 +6420,7 @@ impl ClientContext {
             {
                 Self::undo_append(&db, table, rows);
                 // (ON CONFLICT may have changed the rows before them)
-                if !matches!(statement, Statement::Insert(insert) if insert.on_conflict.is_some()) {
+                if !matches!(running, Statement::Insert(insert) if insert.on_conflict.is_some()) {
                     table.changes_undone(changes);
                 }
             }
@@ -6415,6 +6457,14 @@ impl ClientContext {
             && transaction.modified.is_none()
         {
             transaction.modified = Some(database.clone());
+        }
+        // COMMIT writes the logs of the databases that the transaction has started on
+        if let Some(database) = &sequence_database
+            && self.transaction.is_some()
+        {
+            let previous = std::mem::replace(&mut self.db, database.clone());
+            self.start_on_database();
+            self.db = previous;
         }
         if let Err(error) = &result {
             // a streaming SELECT whose reader closed its result wrote nothing: the transaction goes on
@@ -10035,8 +10085,8 @@ impl ClientContext {
         // without the name it keeps working when the database is attached under another one
         let mut query = (**query).clone();
         strip_view_catalog(&mut query, &self.db.name, &catalog);
-        if !info.temporary {
-            check_storable_in(&catalog, || {
+        if !(info.temporary || schema.key() == TEMP_SCHEMA || on_conflict == OnCreateConflict::Ignore && exists) {
+            check_storable_in(&catalog, self.db.file.is_some(), || {
                 pintaildb_core::storage::serialization::to_stored::select_statement(&query).map(drop)
             })?;
         }
@@ -10127,10 +10177,12 @@ impl ClientContext {
                 }
             }
         }
-        if !info.temporary {
+        let stays = on_create_conflict(info.on_conflict) == OnCreateConflict::Ignore
+            && schema.get_macro(&info.name.name, *table_macro).is_some();
+        if !(info.temporary || schema.key() == TEMP_SCHEMA || stays) {
             use pintaildb_core::storage::serialization::to_stored;
             let catalog = self.catalog();
-            check_storable_in(&catalog, || {
+            check_storable_in(&catalog, self.db.file.is_some(), || {
                 macros.iter().try_for_each(|function| match &function.body {
                     pintaildb_parser::ast::MacroBody::Scalar(body) => to_stored::expression(body).map(drop),
                     pintaildb_parser::ast::MacroBody::Table(body) => to_stored::query_node(body).map(drop),
@@ -15396,16 +15448,25 @@ fn configuring_select(statement: &Statement) -> Option<Expr> {
     (plain && configuring).then(|| (**function).clone())
 }
 
-/// What a file of an older storage version can't hold is refused before it is created, as the baseline's
-/// serializer refuses it (`JoinRef::SerializedRefType` of a NEAREST join before v2.0.0).
-fn check_storable_in(catalog: &pintaildb_core::catalog::Catalog, check: impl FnOnce() -> Result<()>) -> Result<()> {
-    match catalog.storage_version() {
-        Some(version) if version < pintaildb_common::serializer::StorageVersion::V2_0_0 => {
-            match pintaildb_core::storage::serialization::to_stored::for_version(version, check) {
-                Err(error) if error.kind == ErrorKind::Serialization => Err(error),
-                _ => Ok(()),
-            }
+/// What a database file can't hold is refused before it is created: the log is written from what the catalog has, so an
+/// entry that can't be written would keep everything after it out of the file too. An older storage version holds less,
+/// as the baseline's serializer has it (`JoinRef::SerializedRefType` of a NEAREST join before v2.0.0); a database in
+/// memory (`in_file` is false) refuses only that.
+pub(crate) fn check_storable_in(
+    catalog: &pintaildb_core::catalog::Catalog,
+    in_file: bool,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    use pintaildb_common::serializer::StorageVersion;
+    let checked = match catalog.storage_version() {
+        Some(version) if in_file || version < StorageVersion::V2_0_0 => {
+            pintaildb_core::storage::serialization::to_stored::for_version(version, check)
         }
-        _ => Ok(()),
+        None if in_file => check(),
+        _ => return Ok(()),
+    };
+    match checked {
+        Err(error) if !in_file && error.kind != ErrorKind::Serialization => Ok(()),
+        checked => checked,
     }
 }

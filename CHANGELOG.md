@@ -22,6 +22,14 @@
 - **DELETE, UPDATE and TRUNCATE no longer change a table of another database.** `DELETE FROM b.main.t`, where the attached
   database `b` has no table `t`, emptied the table `t` of the default database without an error, in all versions from 0.1.0
   to 0.3.0. It is an error now, and so is reading `b.main.t` ([#252](https://github.com/pintaildb/pintaildb/pull/252)).
+- **A MERGE into a table of an attached database is saved.** After `ATTACH 'b.db' AS b`, the changes of `MERGE INTO b.t` were
+  gone once the file was closed, unless the session read `b` again. A ROLLBACK did not undo them, and a database attached
+  read-only did not refuse them. The same held for CREATE TRIGGER and DROP TRIGGER
+  ([#260](https://github.com/pintaildb/pintaildb/pull/260)).
+- `nextval` of an attached database's sequence in a transaction no longer gives the same numbers again in the next session, and
+  EXPLAIN ANALYZE of a write is refused where the write is ([#260](https://github.com/pintaildb/pintaildb/pull/260)).
+- A trigger that runs a MERGE, and a view over DESCRIBE, are refused in a database file, which can't hold them yet. They gave an
+  error but stayed, and nothing that the session wrote after them was saved ([#260](https://github.com/pintaildb/pintaildb/pull/260)).
 - `DROP TYPE ... CASCADE` no longer deletes tables that use another type with the same values, or one of the same name in another
   schema. Where a file does not say which of them a table uses, the type can't be dropped until the table is changed
   ([#261](https://github.com/pintaildb/pintaildb/pull/261)).
