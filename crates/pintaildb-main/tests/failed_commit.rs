@@ -147,6 +147,13 @@ fn a_commit_without_memory_leaves_nothing_behind() {
                 }
                 let _ = connection.query("ROLLBACK");
             }
+            let files = || {
+                (
+                    std::fs::read(&path).unwrap(),
+                    std::fs::read(with(&path, ".wal")).unwrap(),
+                )
+            };
+            let before = files();
             let after_kill = killed(&path);
             assert_eq!(
                 contents(&mut connect(&after_kill, false), "d"),
@@ -157,10 +164,14 @@ fn a_commit_without_memory_leaves_nothing_behind() {
                 // the others go on, and it does once it is attached again
                 run(&mut connection, "INSERT INTO here VALUES (2)");
                 run(&mut connection, "DETACH d");
+                assert!(files() == before, "{context}: DETACH wrote something");
                 run(&mut connection, &format!("ATTACH '{}' AS d", path.display()));
                 assert_eq!(contents(&mut connection, "d"), confirmed, "{context}, attached again");
             }
             drop((connection, other, third, instance));
+            if !attached {
+                assert!(files() == before, "{context}: closing wrote something");
+            }
             let mut connection = connect(&path, attached);
             assert_eq!(contents(&mut connection, "d"), confirmed, "{context}, opened again");
             // and goes on as ever
