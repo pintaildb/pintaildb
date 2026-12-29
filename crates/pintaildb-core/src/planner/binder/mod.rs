@@ -76,7 +76,7 @@ pub use statements::schema_of;
 
 use super::expression::{BoundAggregate, BoundExpr, BoundExprKind, ColumnBinding};
 use super::logical::LogicalOperator;
-use crate::catalog::{Catalog, MacroCatalogEntry, ViewCatalogEntry};
+use crate::catalog::{Catalog, MacroCatalogEntry, UsedType, ViewCatalogEntry};
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType};
@@ -1309,7 +1309,7 @@ pub struct Binder<'a> {
     read_entries: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     /// the user types of this catalog that binding types found, by name: those a table's columns name are entries
     /// it depends on (`SetCatalogLookupCallback` of `BindCreateTableInfo`)
-    used_types: Arc<std::sync::Mutex<Vec<String>>>,
+    used_types: Arc<std::sync::Mutex<Vec<UsedType>>>,
     /// the table function whose arguments are being bound, for `TableFunctionBinder`'s errors
     table_function_name: String,
     /// `BindingMode::EXTRACT_NAMES`: the statement binds only for the names of its tables

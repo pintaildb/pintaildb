@@ -22,6 +22,21 @@
 - **DELETE, UPDATE and TRUNCATE no longer change a table of another database.** `DELETE FROM b.main.t`, where the attached
   database `b` has no table `t`, emptied the table `t` of the default database without an error, in all versions from 0.1.0
   to 0.3.0. It is an error now, and so is reading `b.main.t` ([#252](https://github.com/pintaildb/pintaildb/pull/252)).
+- **A MERGE into a table of an attached database is saved.** After `ATTACH 'b.db' AS b`, the changes of `MERGE INTO b.t` were
+  gone once the file was closed, unless the session read `b` again. A ROLLBACK did not undo them, and a database attached
+  read-only did not refuse them. The same held for CREATE TRIGGER and DROP TRIGGER
+  ([#260](https://github.com/pintaildb/pintaildb/pull/260)).
+- `nextval` of an attached database's sequence in a transaction no longer gives the same numbers again in the next session, and
+  EXPLAIN ANALYZE of a write is refused where the write is ([#260](https://github.com/pintaildb/pintaildb/pull/260)).
+- A trigger that runs a MERGE, and a view over DESCRIBE, are refused in a database file, which can't hold them yet. They gave an
+  error but stayed, and nothing that the session wrote after them was saved ([#260](https://github.com/pintaildb/pintaildb/pull/260)).
+- `DROP TYPE ... CASCADE` no longer deletes tables that use another type with the same values, or one of the same name in another
+  schema. Where a file does not say which type a table or another type uses, `DROP TYPE` is refused, with CASCADE too, and says
+  what to drop first ([#261](https://github.com/pintaildb/pintaildb/pull/261)).
+- `DROP TYPE a` is refused while another type is made of `a`, such as `b` as `STRUCT(x a)`. **`DROP TYPE a CASCADE` deletes `b` and
+  the tables that use `b`, with their rows.** Tables stayed before if `a` was not an ENUM. CASCADE also deletes tables of other
+  schemas that use the type, which stayed before. After the file was opened again, both kinds of tables still stay, as the file
+  does not record these uses ([#261](https://github.com/pintaildb/pintaildb/pull/261)).
 - `DROP MACRO ... CASCADE` no longer deletes tables whose generated columns only call a built-in function, or a macro of another schema, with the same name ([#240](https://github.com/pintaildb/pintaildb/pull/240)).
 - Macros with parameter types can use an aggregate on a column, such as `CREATE MACRO total(x BIGINT) AS sum(x)`, instead of failing with a GROUP BY error ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - In lambdas, `x.f()` on the parameter `x` no longer uses a column or schema of that name, and window functions that read a lambda parameter are refused with a clear error ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
@@ -81,6 +96,8 @@
 - Built-in types and the tables of foreign keys can be named with their database, as in `d.main.integer` and `REFERENCES d.parent(i)` ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 - With `show_behavior = 'setting'`, `SHOW main.t` no longer describes a table ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 - A macro that a DEFAULT or CHECK of a table uses can no longer be dropped or replaced, which broke inserts once the database was opened again. `DROP MACRO ... CASCADE` drops the tables that use the macro, with their rows, but no longer those that only call another function of the same name ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- Server: a query's turn is given back before its client has the result or the error, so with `queue_timeout_ms = 0` the client's next
+  query is no longer refused because of the one that just ended ([#264](https://github.com/pintaildb/pintaildb/pull/264)).
 
 ### Performance
 
