@@ -5478,6 +5478,10 @@ const LATER_TEXTS_PART: f64 = 0.3;
 /// 50M possible groups took 12 ms so on 8 threads, and 30 ms with tables they share.
 const SHARED_ROWS_EACH: f64 = 200_000.0;
 
+/// [`SHARED_ROWS_EACH`] for groups of texts, which cost more to hand over: 3M rows took 60 ms on 8 threads with their own
+/// tables, and 82 ms with those they share.
+const SHARED_TEXT_ROWS_EACH: f64 = 450_000.0;
+
 /// How many slots of a range the threads of the merge put together at once ([`PhysicalAggregate::merge_dense`]).
 const DENSE_MERGE_SLOTS: usize = 1 << 15;
 
@@ -9895,9 +9899,9 @@ impl PhysicalAggregate {
             .types()
             .iter()
             .any(|ty| ty.physical_type() == pintaildb_common::types::PhysicalType::Varchar);
-        let (from, later_part) = match texts {
-            true => (SHARED_TEXTS_FROM, LATER_TEXTS_PART),
-            false => (SHARED_GROUPS_FROM, LATER_GROUPS_PART),
+        let (from, later_part, rows_each) = match texts {
+            true => (SHARED_TEXTS_FROM, LATER_TEXTS_PART, SHARED_TEXT_ROWS_EACH),
+            false => (SHARED_GROUPS_FROM, LATER_GROUPS_PART, SHARED_ROWS_EACH),
         };
         // rows of many groups wait for the end, and what the tables then take is as if there were no more
         // (the range of the keys says little where few rows come: tables for all of 50M possible groups took 3.5 GB for 5M rows,
@@ -9914,7 +9918,7 @@ impl PhysicalAggregate {
             let mut shared = self.shared.lock();
             if shared.is_none() {
                 // (once for all threads: where some share and others don't, it takes two or three times as long as either)
-                let few = |rows| rows < SHARED_ROWS_EACH * memory.threads() as f64 && come > rows / 2.0;
+                let few = |rows| rows < rows_each * memory.threads() as f64 && come > rows / 2.0;
                 if self.own_tables.load(Ordering::Relaxed) || rows.is_some_and(few) {
                     self.own_tables.store(true, Ordering::Relaxed);
                     return Ok(false);
