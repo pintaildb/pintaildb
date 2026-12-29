@@ -174,6 +174,11 @@ volumes:
   pintaildb-data:
 ```
 
+## Workers (experimental)
+
+The same image can run workers that take parts of large queries of Parquet, CSV and JSON files. The
+[server manual](https://pintaildb.github.io/pintaildb/interfaces/server.html) has a Compose example.
+
 ## Let others connect: turn on TLS
 
 Without TLS, the notebook's passwords, queries and results cross the network readable. Before other machines connect:
