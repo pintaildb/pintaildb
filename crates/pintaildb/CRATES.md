@@ -120,9 +120,8 @@ fn main() -> Result<()> {
 | Feature | Default | What it adds |
 |---|---|---|
 | `linked-excel` | on | Reading and writing Excel files |
-| `extensions` | on | The other built-in extensions: remote files (HTTP, S3, Azure), Iceberg, Avro, full-text search, machine learning, `inet` and more encodings |
 
-Parquet, CSV and JSON are always built in.
+Everything else is always built in.
 
 ## Related packages
 

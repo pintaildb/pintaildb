@@ -2,12 +2,6 @@
 
 ## Unreleased
 
-### Breaking changes
-
-- **Rust, crate `pintaildb`:** the built-in extensions other than Excel (remote files, Iceberg, Avro, full-text search, machine learning,
-  `inet`, encodings) are now behind the feature `extensions`, which is on by default. With `default-features = false`, add it to keep
-  them: `features = ["extensions"]` ([#284](https://github.com/pintaildb/pintaildb/pull/284)).
-
 ### Documentation
 
 - Machine learning in the manual has a page for each algorithm, and pages for preparing inputs and for metrics ([#228](https://github.com/pintaildb/pintaildb/pull/228)).

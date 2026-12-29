@@ -131,7 +131,6 @@ match con.query("SELECT * FROM no_such_table") {
 | Feature | Default | What it adds |
 |---|---|---|
 | `linked-excel` | on | reading and writing Excel files |
-| `extensions` | on | the other built-in extensions: remote files (HTTP, S3, Azure), Iceberg, Avro, full-text search, machine learning, `inet` and more encodings |
 
 ## Learn more
 
