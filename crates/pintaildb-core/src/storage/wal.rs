@@ -1379,10 +1379,11 @@ impl<'a> Replay<'a> {
                 name,
                 ty,
                 comment,
+                uses,
             } => {
                 // `ReplayCreateType` takes IGNORE_ON_CONFLICT: a type can be logged twice
                 let schema = self.catalog.schema_for(Some(&schema))?;
-                schema.create_type(&name, ty, OnCreateConflict::Ignore)?;
+                schema.create_type(&name, ty, uses, OnCreateConflict::Ignore)?;
                 if comment.is_some() {
                     schema.set_type_comment(&name, comment);
                 }
