@@ -82,7 +82,9 @@ fn a_file_replaced_while_a_query_reads_it_is_an_error() {
         format!("SELECT i::VARCHAR AS a, i % 50 AS b FROM range({ROWS}) r(i)"),
         format!("SELECT i AS a, 99 - i % 100 AS b FROM range({ROWS}) r(i)"),
     ] {
-        for in_place in [false, true] {
+        for (in_place, metadata_cache) in [(false, false), (true, false), (false, true), (true, true)] {
+            conn.query(&format!("SET parquet_metadata_cache = {metadata_cache}"))
+                .unwrap();
             write(&mut conn, &original, &file);
             write(&mut conn, &other, &folder.0.join("next.parquet"));
             let error = read_around(&mut conn, &folder, |next, file| {
@@ -99,7 +101,7 @@ fn a_file_replaced_while_a_query_reads_it_is_an_error() {
                     "The file \"{}\" was changed or replaced while the query was reading it. Run the query again.",
                     file.display()
                 ),
-                "{other}, in place: {in_place}"
+                "{other}, in place: {in_place}, metadata cache: {metadata_cache}"
             );
             // the next query reads the file as it is
             conn.query(&format!("SELECT count(b) FROM '{}'", file.display()))
