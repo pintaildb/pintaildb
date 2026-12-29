@@ -335,7 +335,16 @@ The two queries of 4 groups are far faster than expected: the Parquet scan adds 
 their dictionaries (`aggregate_in_scan` in `execution/mod.rs`), and hands on a row for each group of a row group. The split
 scans of workers do so too (§4.2; the two rows were timed again with that). Before, they handed on all rows, and two workers
 took 0.79 s and twice the CPU time for the 20 files. They don't halve the time of one process, as they share the machine: one
-process on all of its 16 threads takes 0.54 s. The model does not know of this way of the scan.
+process on all of its 16 threads takes 0.54 s.
+
+The model knows of this way of the scan now: such an aggregate takes neither the bytes nor the rows of the scan, but the
+values of the columns it reads, at 500 million a second and thread (`scan_grouped_values_per_second`). It counts on it where
+the plan allows it (`planner/scan_groups.rs`, which the physical plan uses too) and the counts of distinct values in the
+first file's footer say that each row group has at most 65,536 combinations of its groups. Files without such counts, whose
+columns may have no dictionary, count as rows. The rate is a fixed number, so a query over the same files always gets the
+same plan. Measured on the build machine over 300 million rows with 8 threads on 4 cores, it is 550 to 820 million for one
+to four texts alone or with numbers of few different values, and 300 to 400 million with one of many (a price, a key); one
+thread by itself does 390 to 950 million. So a time can be off by about 1.7 times either way.
 
 ### 4.1 Pruning and runtime filters (the largest measured gains)
 
@@ -408,8 +417,8 @@ The first step is cheaper still where the Parquet scan can add up the groups its
 row group, with the totals attached. A split scan does so as a whole one does, since its share is whole row groups and no
 exchange lies between it and the first step, which takes the totals into the states it exports. With an exchange, or any
 operator but a projection of columns, between the two, the scan gives rows. Once a worker's first step has no room for more
-groups, its scan gives rows again from the next row group on, as totals can't spill. The cost model does not know of this
-way of the scan yet, neither for one node nor for more (§4).
+groups, its scan gives rows again from the next row group on, as totals can't spill. The cost model counts such a scan at a
+rate of its own (§4).
 
 ### 4.3 Join strategy and plan robustness
 

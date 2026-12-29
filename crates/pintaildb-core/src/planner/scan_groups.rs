@@ -3,6 +3,7 @@
 
 use super::expression::{BoundExpr, BoundExprKind};
 use super::logical::{LogicalOperator, LogicalOperatorKind as K};
+use crate::execution::parquet::ParquetScanData;
 use crate::function::aggregates::{AggregateKind, takes_totals};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 
@@ -15,6 +16,7 @@ pub(crate) struct ScanGroups<'a> {
     pub of_aggregate: Vec<Option<usize>>,
     /// the `ParquetScan`
     pub scan: &'a LogicalOperator,
+    pub data: &'a ParquetScanData,
 }
 
 /// What the Parquet scan below the aggregate `op` can work out of it by group: of an aggregate of one grouping set,
@@ -163,5 +165,6 @@ pub(crate) fn scan_groups(op: &LogicalOperator) -> Option<ScanGroups<'_>> {
         values,
         of_aggregate,
         scan: below,
+        data: scan,
     })
 }

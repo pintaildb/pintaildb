@@ -6871,6 +6871,40 @@ fn compute_distinct_counts(scan: &ParquetScanData, columns: &[usize]) -> Vec<Opt
         .collect()
 }
 
+/// Whether the scan is likely to work out groups of its columns `groups` itself, by the entries of their dictionaries
+/// ([`ScanAggregate`]): the counts of distinct values in the footer of its first file say that each row group has few
+/// enough combinations of them. Not where a row group of it has no such count, as then nothing says that a column has a
+/// dictionary.
+pub(crate) fn groups_by_dictionaries(scan: &ParquetScanData, groups: &[usize]) -> bool {
+    let Ok(Some(path)) = scan.files.first() else {
+        return false;
+    };
+    let Ok((metadata, _)) = scan.footers.metadata(&path) else {
+        return false;
+    };
+    let top = TopLeaves::of(&metadata);
+    let leaves: Option<Vec<usize>> = groups
+        .iter()
+        .map(|&column| statistics_leaf(scan, &metadata, &top, column, &path))
+        .collect();
+    let Some(leaves) = leaves else {
+        return false;
+    };
+    metadata.row_groups().iter().all(|group| {
+        let combinations = leaves.iter().try_fold(1usize, |combinations, &leaf| {
+            let statistics = group.column(leaf).statistics()?;
+            // NULL is one more entry; a row group of only NULLs has a dictionary of none
+            let entries = match statistics.distinct_count_opt() {
+                Some(distinct) if distinct > 0 => usize::try_from(distinct).ok()?,
+                _ if statistics.null_count_opt() == Some(group.num_rows().max(0) as u64) => 0,
+                _ => return None,
+            };
+            combinations.checked_mul(entries.checked_add(1)?)
+        });
+        combinations.is_some_and(|combinations| combinations <= super::parquet_native::MAX_COMBINATIONS)
+    })
+}
+
 /// The distinct values of a column over its row groups. Their sum is the most there can be. Row groups that begin and
 /// end with the same values are taken to have the same ones: a column of a few values has all of them in each, while
 /// those of one whose values change along the file differ in their bounds too.

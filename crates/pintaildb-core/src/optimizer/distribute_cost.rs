@@ -29,6 +29,7 @@
 //! fragment in one process.
 
 use super::distribute::{BROADCAST_CAP_BYTES, JoinStrategy, distribute_with, estimated_bytes};
+use crate::execution::parquet::groups_by_dictionaries;
 use crate::planner::envelope::scanned_paths;
 use crate::planner::logical::{ExchangePartitioning, LogicalOperator, LogicalOperatorKind as K};
 use crate::planner::scan_groups::{ScanGroups, scan_groups};
@@ -109,7 +110,8 @@ impl Default for ClusterProfile {
             // 10 Gbit/s
             storage_bytes_per_second: 1.25e9,
             rows_per_second: 40e6,
-            scan_grouped_values_per_second: 600e6,
+            // 300e6 for a column of many different numbers to 820e6 for texts, 8 threads on 4 cores (x86_64)
+            scan_grouped_values_per_second: 500e6,
             // sent rows have lost the order and the dense keys that make groups cheap where they are read: 60M groups took
             // two workers of 8 threads 3.9 s and one such process 1.0 s (scale factor 10). That is 0.7 µs of a thread each
             // beyond what the rest of the model counts
@@ -395,11 +397,6 @@ pub struct Work {
     pub spilled: f64,
 }
 
-/// The most groups with which a Parquet scan is taken to work out an aggregate itself: the most combinations of the
-/// entries of its dictionaries that it does so for. Files whose columns are no dictionaries have no counts of their
-/// values, so that the estimate is about as many groups as rows.
-const MOST_SCAN_GROUPS: f64 = 65536.0;
-
 fn rows(op: &LogicalOperator) -> f64 {
     op.estimate.unwrap_or(0) as f64
 }
@@ -407,10 +404,7 @@ fn rows(op: &LogicalOperator) -> f64 {
 /// Adds what `op` and the operators below it take to `work`, and returns whether `op` runs split, one copy on each of
 /// `nodes` nodes, which have `limit` bytes of memory each; `split_scan` says that `op` is the scan of a split scan.
 fn walk(op: &LogicalOperator, nodes: f64, split_scan: bool, limit: f64, work: &mut Work) -> bool {
-    let in_scan = scan_groups(op).filter(|_| {
-        op.estimate
-            .is_some_and(|groups| groups as f64 / nodes <= MOST_SCAN_GROUPS)
-    });
+    let in_scan = scan_groups(op).filter(|found| groups_by_dictionaries(found.data, &found.groups));
     if let Some(found) = in_scan {
         return walk_scan_groups(op, &found, work);
     }

@@ -160,6 +160,27 @@ fn groups_that_a_parquet_scan_makes_itself_are_counted_at_their_own_rate() {
     let plan = explain(&mut connection, slow, &grouped);
     assert!(one(&plan) && plan.contains("one node meets the target"), "{plan}");
 
+    // the groups of a row group count, not those of all files: each has the same ones
+    let many: Vec<String> = (0..40)
+        .map(|at| {
+            let copy = folder.join(format!("copy-{at}.parquet"));
+            std::fs::copy(&file, &copy).unwrap();
+            format!("'{}'", copy.display())
+        })
+        .collect();
+    let plan = explain(
+        &mut connection,
+        ClusterProfile {
+            rows_per_second: 100e6,
+            ..slow
+        },
+        &format!(
+            "SELECT few, two, few2, count(*) FROM (SELECT *, few AS few2 FROM read_parquet([{}])) GROUP BY ALL",
+            many.join(", ")
+        ),
+    );
+    assert!(one(&plan), "{plan}");
+
     // at a rate of its own, which several nodes share as they do the rows
     let slow_groups = ClusterProfile {
         scan_grouped_values_per_second: 1e6,
