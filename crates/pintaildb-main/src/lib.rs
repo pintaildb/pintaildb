@@ -5876,7 +5876,9 @@ impl ClientContext {
             | Statement::Copy(_)
             | Statement::Insert(_)
             | Statement::Update(_)
-            | Statement::Delete(_) => {
+            | Statement::Delete(_)
+            | Statement::Merge(_)
+            | Statement::CreateTable(_) => {
                 if let Some((ctes, rest)) = dml_cte::split(statement) {
                     return self.run_with_dml_ctes(&ctes, &rest);
                 }
