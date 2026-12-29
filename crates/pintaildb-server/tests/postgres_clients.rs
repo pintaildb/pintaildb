@@ -1187,6 +1187,48 @@ async fn a_restart_after_a_failed_commit_has_what_was_confirmed() {
     server.shutdown(Duration::from_millis(300)).await;
 }
 
+/// A client that drops a type which a macro uses does not keep the others from saving anything, nor a checkpoint.
+#[tokio::test]
+async fn a_dropped_type_of_a_macro_does_not_stop_other_clients() {
+    let dir = TempDir::new("macro-types");
+    let mut config = test_config();
+    config.data_dir = Some(dir.0.clone());
+    config.external_access = true;
+    let (server, address) = start_server(config.clone()).await;
+    let client = connect(address).await;
+    let second = connect(address).await;
+    client
+        .batch_execute(
+            "CREATE TABLE a(i INTEGER); CREATE TYPE e AS ENUM ('x', 'y'); \
+             BEGIN; CREATE MACRO m(p e) AS p; DROP TYPE e; COMMIT",
+        )
+        .await
+        .unwrap();
+    for sql in ["INSERT INTO a VALUES (1)", "CHECKPOINT", "INSERT INTO a VALUES (2)"] {
+        second
+            .batch_execute(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let error = client
+        .batch_execute("CREATE TABLE b(i INTEGER DEFAULT (SHOW TABLES))")
+        .await
+        .unwrap_err();
+    let message = error.as_db_error().unwrap().message().to_string();
+    assert!(message.contains("cannot contain subqueries"), "{message}");
+    second.batch_execute("INSERT INTO a VALUES (3)").await.unwrap();
+    drop((client, second));
+    server.shutdown(Duration::from_millis(300)).await;
+    drop(server);
+
+    let (server, address) = start_server(config).await;
+    let client = connect(address).await;
+    let rows = simple_rows(&client, "SELECT sum(i) || m('y'::ENUM ('x', 'y')) FROM a").await;
+    assert_eq!(rows, [[Some("6y".to_string())]]);
+    drop(client);
+    server.shutdown(Duration::from_millis(300)).await;
+}
+
 #[tokio::test]
 async fn shutdown_lets_sessions_that_end_in_the_grace_period_go_on_their_own() {
     let (server, address) = start_server(test_config()).await;

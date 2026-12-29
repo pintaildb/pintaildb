@@ -376,6 +376,9 @@ impl Binder<'_> {
             .compression
             .and_then(crate::storage::compression::compression_of_name);
         if let Some(default) = &column.default_value {
+            if !self.loading {
+                super::generated::no_subqueries_in_default(default)?;
+            }
             definition.default_value = Some(self.bind_default(default, &definition.ty)?);
             definition.default_text = Some(default.to_string());
         }
@@ -692,6 +695,9 @@ impl Binder<'_> {
                 let index = column_index(&table, &path[0])?;
                 let default = match expression {
                     Some(expression) => {
+                        if !self.loading {
+                            super::generated::no_subqueries_in_default(expression)?;
+                        }
                         let ty = &table.columns[index].ty;
                         let default = self.bind_default(expression, ty)?;
                         if !self.binds_alike_in_log(&default, |binder| binder.bind_default(expression, ty)) {

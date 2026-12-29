@@ -24,6 +24,12 @@
 
 ### Fixes
 
+- **A `DEFAULT` can't have a query in it any more,** such as `DEFAULT ((SELECT 1))`; `CREATE TABLE` and `ALTER TABLE` refuse it. After
+  opening the file again, an `INSERT` could fail with such a default. Use a constant or a function such as `now()`, or give the value
+  in the `INSERT`. Files that have one still open, and `ALTER TABLE t ALTER c DROP DEFAULT` removes it
+  ([#289](https://github.com/pintaildb/pintaildb/pull/289)).
+- A macro keeps the types of its parameters and of `RETURNS` when they are dropped. Before, every later commit or
+  checkpoint of the database failed until the macro was dropped ([#289](https://github.com/pintaildb/pintaildb/pull/289)).
 - A query whose file is replaced or written over while it reads it now says so and asks to run it again. For Parquet files the
   error was a confusing one such as `Unexpected PageType`, or the result mixed the old and the new file without an error. On a
   cluster, workers that found different versions of a file (Parquet, CSV or JSON) are noticed too ([#287](https://github.com/pintaildb/pintaildb/pull/287)).

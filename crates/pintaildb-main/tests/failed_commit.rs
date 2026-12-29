@@ -3,6 +3,7 @@
 //! Up to 0.3.0 the session went on with the change in memory. It was saved by the next commit or checkpoint, and rows
 //! that were confirmed after it could be lost, or come back once deleted, if the process ended before a checkpoint.
 
+use pintaildb_core::catalog::OnCreateConflict;
 use pintaildb_main::{ClientContext, DatabaseInstance};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -193,48 +194,61 @@ fn a_commit_without_memory_leaves_nothing_behind() {
 }
 
 /// An entry that can't be stored is found before anything counts as logged. It fails the commits, and the database stays
-/// open, so that it can be dropped; then what was changed meanwhile is saved.
+/// open, so that it can be dropped; then what was changed meanwhile is saved. No statement makes such an entry, so the
+/// test puts it into the catalog itself.
 #[test]
 fn an_entry_that_cannot_be_stored_leaves_the_database_open() {
-    let entries = [
-        (
-            "CREATE TYPE e AS ENUM('a'); BEGIN; CREATE MACRO m(p e) AS p; DROP TYPE e; COMMIT",
-            "DROP MACRO m",
-        ),
-        ("CREATE TABLE bad(i INTEGER DEFAULT (SHOW TABLES))", "DROP TABLE bad"),
-    ];
-    for (at, (create, drop_it)) in entries.into_iter().enumerate() {
-        for attached in [false, true] {
-            let context = format!("{create}, attached: {attached}");
-            let path = make(&format!("stored_{at}_{attached}"));
-            let instance = open(&path, attached);
-            let mut connection = ClientContext::new(instance.clone());
-            let mut other = ClientContext::new(instance.clone());
-            run(&mut connection, "USE d; SET checkpoint_threshold = '1TB'");
-            run(&mut connection, "INSERT INTO d.a VALUES (100, 'before')");
-            let message = error(&mut connection, create);
+    use pintaildb_parser::ast::Statement;
+    for attached in [false, true] {
+        let context = format!("attached: {attached}");
+        let path = make(&format!("stored_{attached}"));
+        let instance = open(&path, attached);
+        let mut connection = ClientContext::new(instance.clone());
+        let mut other = ClientContext::new(instance.clone());
+        run(&mut connection, "USE d; SET checkpoint_threshold = '1TB'");
+        run(&mut connection, "INSERT INTO d.a VALUES (100, 'before')");
+        let statements = pintaildb_parser::parse_ast("FROM (DESCRIBE a)").unwrap();
+        let [Statement::Select(query)] = statements.as_slice() else {
+            panic!("one SELECT")
+        };
+        let catalog = instance.catalog_named("d").unwrap();
+        let schema = catalog.schema_for(Some("main")).unwrap();
+        schema
+            .create_view(
+                "bad",
+                query.clone(),
+                Vec::new(),
+                OnCreateConflict::Error,
+                Vec::new(),
+                false,
+            )
+            .unwrap();
+        for (client, sql) in [
+            (&mut connection, "INSERT INTO d.a VALUES (101, 'refused')"),
+            (&mut other, "DELETE FROM d.a WHERE id = 3"),
+        ] {
+            let message = error(client, sql);
+            assert!(message.contains("SHOW and DESCRIBE"), "{context}: {message}");
             assert!(!message.contains("not confirmed"), "{context}: {message}");
-            let message = error(&mut other, "INSERT INTO d.a VALUES (101, 'refused')");
-            assert!(!message.contains("invalidated"), "{context}: {message}");
-            run(&mut connection, drop_it);
-            run(
-                &mut other,
-                "INSERT INTO d.a VALUES (-5, 'five'), (-6, 'six'); DELETE FROM d.a WHERE id = -5",
-            );
-            let confirmed = contents(&mut other, "d");
-            assert!(confirmed.starts_with("-6,0,1,"), "{context}: {confirmed}");
-            let after_kill = killed(&path);
-            assert_eq!(
-                contents(&mut connect(&after_kill, false), "d"),
-                confirmed,
-                "{context}, killed"
-            );
-            drop((connection, other, instance));
-            assert_eq!(
-                contents(&mut connect(&path, attached), "d"),
-                confirmed,
-                "{context}, opened again"
-            );
         }
+        run(&mut connection, "DROP VIEW d.bad");
+        run(
+            &mut other,
+            "INSERT INTO d.a VALUES (-5, 'five'), (-6, 'six'); DELETE FROM d.a WHERE id = -5",
+        );
+        let confirmed = contents(&mut other, "d");
+        assert!(confirmed.starts_with("-6,0,1,"), "{context}: {confirmed}");
+        let after_kill = killed(&path);
+        assert_eq!(
+            contents(&mut connect(&after_kill, false), "d"),
+            confirmed,
+            "{context}, killed"
+        );
+        drop((schema, catalog, connection, other, instance));
+        assert_eq!(
+            contents(&mut connect(&path, attached), "d"),
+            confirmed,
+            "{context}, opened again"
+        );
     }
 }
