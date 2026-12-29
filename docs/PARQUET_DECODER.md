@@ -41,7 +41,8 @@ problem in it.
 A GROUP BY over a Parquet scan can be worked out by the scan, one row group at a time, so that the rows of a row
 group never leave the decoder. The setting `parquet_aggregate_in_scan` (default `true`) allows it.
 
-- **When** (`aggregate_in_scan` in `execution/mod.rs`, as the physical plan is made): an aggregate of one grouping
+- **When** (`planner/scan_groups.rs`; `aggregate_in_scan` in `execution/mod.rs` sets it as the physical plan is made, and
+  the distributed planner's cost model counts on it): an aggregate of one grouping
   set, grouped by VARCHAR columns of the scan, of `count(*)`, `count`, `sum` and `avg` of integer or decimal
   columns of the scan stored in at most 64 bits (or such a column cast to a wider integer), with no DISTINCT,
   FILTER or ORDER BY; the first step of a distributed aggregate too, which exports its states. Between the aggregate and

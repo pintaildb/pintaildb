@@ -30,6 +30,13 @@
   EXPLAIN ANALYZE of a write is refused where the write is ([#260](https://github.com/pintaildb/pintaildb/pull/260)).
 - A trigger that runs a MERGE, and a view over DESCRIBE, are refused in a database file, which can't hold them yet. They gave an
   error but stayed, and nothing that the session wrote after them was saved ([#260](https://github.com/pintaildb/pintaildb/pull/260)).
+- `DROP TYPE ... CASCADE` no longer deletes tables that use another type with the same values, or one of the same name in another
+  schema. Where a file does not say which type a table or another type uses, `DROP TYPE` is refused, with CASCADE too, and says
+  what to drop first ([#261](https://github.com/pintaildb/pintaildb/pull/261)).
+- `DROP TYPE a` is refused while another type is made of `a`, such as `b` as `STRUCT(x a)`. **`DROP TYPE a CASCADE` deletes `b` and
+  the tables that use `b`, with their rows.** Tables stayed before if `a` was not an ENUM. CASCADE also deletes tables of other
+  schemas that use the type, which stayed before. After the file was opened again, both kinds of tables still stay, as the file
+  does not record these uses ([#261](https://github.com/pintaildb/pintaildb/pull/261)).
 - `DROP MACRO ... CASCADE` no longer deletes tables whose generated columns only call a built-in function, or a macro of another schema, with the same name ([#240](https://github.com/pintaildb/pintaildb/pull/240)).
 - Macros with parameter types can use an aggregate on a column, such as `CREATE MACRO total(x BIGINT) AS sum(x)`, instead of failing with a GROUP BY error ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - In lambdas, `x.f()` on the parameter `x` no longer uses a column or schema of that name, and window functions that read a lambda parameter are refused with a clear error ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
@@ -85,9 +92,18 @@
 - Built-in types and the tables of foreign keys can be named with their database, as in `d.main.integer` and `REFERENCES d.parent(i)` ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 - With `show_behavior = 'setting'`, `SHOW main.t` no longer describes a table ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 - A macro that a DEFAULT or CHECK of a table uses can no longer be dropped or replaced, which broke inserts once the database was opened again. `DROP MACRO ... CASCADE` drops the tables that use the macro, with their rows, but no longer those that only call another function of the same name ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- Server: a query's turn is given back before its client has the result or the error, so with `queue_timeout_ms = 0` the client's next
+  query is no longer refused because of the one that just ended ([#264](https://github.com/pintaildb/pintaildb/pull/264)).
+- **Very deeply nested JSON no longer ends the process.** `json_structure`, `json_contains`, `json_each`, `json_tree`, `json_extract`
+  with wildcards, `json_transform` and `read_json` overflowed the stack, `read_json` in a server at 1000 levels. The first four now
+  take up to 100,000 levels, and the structure of `json_transform` can have 3000; more is an error. What `read_json` finds more than
+  128 levels deep now has the type `JSON`, also where it was a nested type before (129 to about 4200 levels): a view, or an INSERT into
+  a nested column, that expects that type sees `JSON` there ([#268](https://github.com/pintaildb/pintaildb/pull/268)).
 
 ### Performance
 
+- On a cluster, a `GROUP BY` of texts that the Parquet scan adds up by itself is no longer sent to workers when one machine is
+  fast enough: the planner expected about 10 s for a query that takes 0.8 s ([#265](https://github.com/pintaildb/pintaildb/pull/265)).
 - `GROUP BY` over a large key range where a filter leaves few rows no longer takes up to ten times as long in some
   runs as in others ([#248](https://github.com/pintaildb/pintaildb/pull/248)).
 - On Macs with Apple silicon, large aggregates over a table in a database file now run on the GPU by default where that is

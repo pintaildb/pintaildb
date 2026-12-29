@@ -465,11 +465,14 @@ async fn run_blocking(
     let connection = open.connection.clone();
     let server = open.server.clone();
     tokio::task::spawn_blocking(move || {
-        let _permit = permit;
         let mut connection = lock(&connection);
         let started = Instant::now();
         let error = connection.with_interrupt(&run.interrupt, |connection| job(connection, &sender));
         server.metrics().query(QueryOutcome::of(error), Some(started.elapsed()));
+        drop(connection);
+        drop(permit);
+        // last: the client learns of the end when this closes (`closed`), and its next query finds the turn free
+        drop(sender);
     });
     Ok(receiver)
 }
@@ -497,6 +500,11 @@ fn stream_to(
     log_statement(who, sql, started, rows, error);
     let _ = sender.blocking_send(Message::End(result));
     error
+}
+
+/// Waits until the job that sends to `receiver` has given its turn back, after its last message.
+async fn closed(receiver: &mut mpsc::Receiver<Message>) {
+    while receiver.recv().await.is_some() {}
 }
 
 /// The rows of a statement's outcome, for its log line: those it gave back or changed.
@@ -530,6 +538,7 @@ async fn responses(
                 let failed = matches!(outcome, Outcome::Failed(_));
                 responses.push(response(&open.server, outcome, format)?);
                 if failed {
+                    closed(&mut receiver).await;
                     break;
                 }
             }
@@ -542,8 +551,12 @@ async fn responses(
                 break;
             }
             Message::Item(StreamItem::Chunk(_)) => unreachable!("a stream gives its columns first"),
-            Message::End(Ok(())) => break,
+            Message::End(Ok(())) => {
+                closed(&mut receiver).await;
+                break;
+            }
             Message::End(Err(error)) => {
+                closed(&mut receiver).await;
                 responses.push(Response::Error(Box::new(encode::error_info(&error))));
                 break;
             }
@@ -578,7 +591,13 @@ fn rows(
         async move {
             let slot = slot?;
             let message = match slot.receiver.lock().await.as_mut() {
-                Some(receiver) => receiver.recv().await,
+                Some(receiver) => {
+                    let message = receiver.recv().await;
+                    if matches!(message, Some(Message::End(_))) {
+                        closed(receiver).await;
+                    }
+                    message
+                }
                 None => return Some((vec![Err(closed_error())], None)),
             };
             match message {

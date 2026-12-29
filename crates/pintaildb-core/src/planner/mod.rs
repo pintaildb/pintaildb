@@ -10,6 +10,7 @@ pub mod envelope;
 pub mod expression;
 pub mod fragment;
 pub mod logical;
+pub(crate) mod scan_groups;
 pub mod sql_export;
 pub mod statement_names;
 pub mod subquery;
