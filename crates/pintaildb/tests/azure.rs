@@ -1014,3 +1014,57 @@ fn a_partition_filter_lists_only_the_directories_it_allows() {
     assert_eq!(result, "300 1500 1799");
     assert!(lists <= 9, "{lists}");
 }
+
+/// What a request of an account is signed with, or the secret a token is asked for with, is not sent to another server
+/// that a redirect names; a public blob is read from there.
+#[test]
+fn a_redirect_to_another_server_gets_no_credentials() {
+    use pintaildb_azure::credentials::{CachedToken, Credential, StaticToken};
+    use pintaildb_httpfs::client::{HttpParams, Method};
+    use pintaildb_httpfs::test_server::TestServer;
+    let (server, other) = (TestServer::start(), TestServer::start());
+    other.put("account/c/f", b"hello".to_vec());
+    let redirects = &server.behaviour.redirects;
+    redirects
+        .lock()
+        .unwrap()
+        .insert("/account/c/f".into(), other.url("account/c/f"));
+    let send = |method, body: &'static [u8], credential: &Credential| {
+        pintaildb_azure::rest::send(
+            method,
+            &server.url("account/c/f"),
+            &[],
+            bytes::Bytes::from_static(body),
+            credential,
+            &HttpParams::default(),
+        )
+    };
+    let token = CachedToken::shared(
+        format!("test-redirect-{}", server.port),
+        Box::new(StaticToken("the-token".into())),
+    );
+    for credential in [
+        Credential::Token(token),
+        Credential::SharedKey {
+            account: "account".into(),
+            key: b"the-key".to_vec(),
+        },
+        Credential::Anonymous,
+    ] {
+        let signed = credential != Credential::Anonymous;
+        let answer = send(Method::Get, b"", &credential).unwrap();
+        assert_eq!(&answer.body[..], b"hello");
+        let first = std::mem::take(&mut *server.behaviour.requests.lock().unwrap());
+        let there = std::mem::take(&mut *other.behaviour.requests.lock().unwrap());
+        let authorized = |requests: &[(String, Vec<(String, String)>)]| {
+            let mut headers = requests.iter().flat_map(|(_, headers)| headers);
+            headers.any(|(name, _)| name == "authorization")
+        };
+        assert_eq!((first.len(), there.len()), (1, 1));
+        assert_eq!((authorized(&first), authorized(&there)), (signed, false));
+        // what is written is for the account alone
+        assert!(send(Method::Put, b"data", &credential).is_err());
+        assert!(other.behaviour.requests.lock().unwrap().is_empty());
+        server.behaviour.requests.lock().unwrap().clear();
+    }
+}

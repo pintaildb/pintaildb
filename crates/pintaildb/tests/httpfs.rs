@@ -925,3 +925,114 @@ fn a_stuck_read_does_not_hold_up_a_query() {
         "2"
     );
 }
+
+/// What a request says of the client, configured headers too, is for the server it names; one it redirects to gets
+/// what it needs to answer (the range), and the query reads the file from there.
+#[test]
+fn a_redirect_to_another_server_takes_no_configured_headers_along() {
+    let (server, other) = (TestServer::start(), TestServer::start());
+    for server in [&server, &other] {
+        server.put("t.csv", b"i\n1\n2\n".to_vec());
+    }
+    {
+        let mut redirects = server.behaviour.redirects.lock().unwrap();
+        redirects.insert("/moved.csv".into(), other.url("t.csv"));
+        redirects.insert("/here.csv".into(), "/t.csv".into());
+    }
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(
+            "LOAD httpfs; SET enable_external_file_cache = false; \
+             SET extra_http_headers = MAP {'X-Api-Key': 'the-key', 'Authorization': 'Bearer the-key', \
+             'Cookie': 'id=the-key'}",
+        )
+        .unwrap();
+    let sum = |file: &str| format!("SELECT sum(i) FROM read_csv('{}')", server.url(file));
+    // within the server they stay
+    assert_eq!(text(&mut connection, &sum("here.csv")), "3");
+    let here = [take_requests(&server, "HEAD"), take_requests(&server, "GET")].concat();
+    assert!(!here.is_empty());
+    for request in &here {
+        assert_eq!(header(request, "x-api-key"), Some("the-key"));
+        assert_eq!(header(request, "authorization"), Some("Bearer the-key"));
+    }
+    assert_eq!(text(&mut connection, &sum("moved.csv")), "3");
+    let requests = std::mem::take(&mut *other.behaviour.requests.lock().unwrap());
+    assert!(!requests.is_empty());
+    for (method, headers) in &requests {
+        assert!(
+            headers.iter().all(|(_, value)| !value.contains("the-key")),
+            "{method}: {headers:?}"
+        );
+    }
+    // one that wants them there says so, and which server it is
+    *other.behaviour.credentials.lock().unwrap() = Some(pintaildb_httpfs::test_server::S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    let refused = error(&mut connection, &sum("moved.csv"));
+    let there = format!(
+        "(HTTP 403 Forbidden) The request was redirected to http://127.0.0.1:{}, and",
+        other.port
+    );
+    assert!(refused.contains(&there), "{refused}");
+    assert!(!refused.contains("the-key"), "{refused}");
+    // no such advice where nothing was redirected
+    let refused = error(
+        &mut connection,
+        &format!("SELECT * FROM read_csv('{}')", other.url("t.csv")),
+    );
+    assert!(refused.contains("403") && !refused.contains("redirected"), "{refused}");
+}
+
+/// As a release page does it: the file is at another server, under a signed URL. Its size (HEAD) and its parts (ranges)
+/// are read from there, without what is configured for the first.
+#[test]
+fn a_download_that_another_server_has_is_read_in_parts() {
+    let local = std::env::temp_dir().join(format!("pintail-httpfs-moved-{}.parquet", std::process::id()));
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "COPY (SELECT range AS i, repeat('x', 50) || range AS pad FROM range(200000)) TO '{}' \
+             (ROW_GROUP_SIZE 20000)",
+            local.display()
+        ))
+        .unwrap();
+    let (server, other) = (TestServer::start(), TestServer::start());
+    other.put("t.parquet", std::fs::read(&local).unwrap());
+    let _ = std::fs::remove_file(&local);
+    let query = "se=2030-01-01&sig=a%2Fb%3D";
+    let redirects = &server.behaviour.redirects;
+    redirects
+        .lock()
+        .unwrap()
+        .insert("/download/t.parquet".into(), other.url(&format!("t.parquet?{query}")));
+    connection
+        .query("SET enable_external_file_cache = false; SET extra_http_headers = MAP {'X-Api-Key': 'the-key'}")
+        .unwrap();
+    let url = server.url("download/t.parquet");
+    assert_eq!(
+        text(&mut connection, &format!("SELECT sum(i) FROM '{url}'")),
+        "19999900000"
+    );
+    let targets = other.behaviour.targets.lock().unwrap().clone();
+    assert!(
+        targets.iter().all(|target| *target == format!("/t.parquet?{query}")),
+        "{targets:?}"
+    );
+    let first = std::mem::take(&mut *server.behaviour.requests.lock().unwrap());
+    let there = std::mem::take(&mut *other.behaviour.requests.lock().unwrap());
+    assert_eq!(first.len(), there.len());
+    assert!(there.iter().any(|(method, _)| method == "HEAD"));
+    assert!(there.iter().any(|(method, _)| method == "GET"));
+    for (method, headers) in &first {
+        assert_eq!(header(headers, "x-api-key"), Some("the-key"), "{method}");
+    }
+    for (method, headers) in &there {
+        assert_eq!(header(headers, "x-api-key"), None, "{method}");
+        assert_eq!(header(headers, "range").is_some(), method == "GET", "{headers:?}");
+    }
+}

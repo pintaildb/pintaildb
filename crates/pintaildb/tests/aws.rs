@@ -422,3 +422,26 @@ fn refreshes_a_secret_s3_refuses() {
         "{message}"
     );
 }
+
+/// The token of a single sign-on, and the body and signature of a request for a role's keys, are not sent to another
+/// server that a redirect names.
+#[test]
+fn a_redirect_to_another_server_gets_no_sign_in_token() {
+    let (server, other) = (TestServer::start(), TestServer::start());
+    other.put("keys", b"{}".to_vec());
+    let redirects = &server.behaviour.redirects;
+    redirects.lock().unwrap().insert("/keys".into(), other.url("keys"));
+    let url = server.url("keys");
+    let answer = pintaildb_aws::http_get(&url, &[("x-amz-sso_bearer_token", "the-token")], 5).unwrap();
+    assert_eq!(answer, (200, b"{}".to_vec()));
+    let sent = |server: &TestServer| {
+        let requests = std::mem::take(&mut *server.behaviour.requests.lock().unwrap());
+        let mut headers = requests.iter().flat_map(|(_, headers)| headers);
+        (requests.len(), headers.any(|(_, value)| value.contains("the-token")))
+    };
+    assert_eq!((sent(&server), sent(&other)), ((1, true), (1, false)));
+    let form = [("WebIdentityToken", "the-token".to_string())];
+    let refused = pintaildb_aws::http_post_form(&url, &form, None, 5).unwrap_err();
+    assert!(refused.starts_with("Refused redirect to another server"), "{refused}");
+    assert_eq!(sent(&other).0, 0);
+}
