@@ -97,6 +97,8 @@
 - **A VARIANT of more than 1000 levels can be read again.** It was saved whole, and then its column could not be read, a
   checkpoint failed, or the database did not open; such files open now, with their values. Parquet files with such values are
   read, too ([#266](https://github.com/pintaildb/pintaildb/pull/266)).
+- A database whose write-ahead log has a damaged value can only be read, and a write or `CHECKPOINT` now names the table and the
+  reason. The manual says how to copy the other rows to a new database ([#276](https://github.com/pintaildb/pintaildb/pull/276)).
 - **Very deeply nested JSON no longer ends the process.** `json_structure`, `json_contains`, `json_each`, `json_tree`, `json_extract`
   with wildcards, `json_transform` and `read_json` overflowed the stack, `read_json` in a server at 1000 levels. The first four now
   take up to 100,000 levels (`json_contains` and `json_each` took about 177,000 before), and the structure of `json_transform` can
