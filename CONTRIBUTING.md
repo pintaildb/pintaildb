@@ -36,6 +36,8 @@ for bug fixes, named after its first two numbers: 0.3.0, 0.3.1 and 0.3.2 are tag
 - A bug that `main` doesn't have is fixed on the release branch directly; the pull request says why `main` doesn't need it.
 - `main` is never merged into a release branch, nor a release branch into `main`. After a fix release, its changelog
   section is copied to `main`.
+- The lines `release/0.3` and `release/0.2` keep the crate name `pintaildb-main`, which `main` renamed to `pintaildb-database`.
+  When you cherry-pick a fix to them, check that its changes landed under `crates/pintaildb-main`.
 - A release branch stays when its line ends, and takes no more fixes.
 
 ## The changelog
