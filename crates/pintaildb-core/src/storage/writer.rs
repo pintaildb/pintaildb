@@ -3621,7 +3621,14 @@ impl<'a> Writer<'a> {
         let mut all_whole = existing.is_some();
         for group in plan_groups(&ids, size, self.vacuum_tasks, dense, keep_ids) {
             let start = std::time::Instant::now();
-            let (written, end, whole) = self.write_group(table, &group, &ids, &mut rows, indexes, &mut statistics)?;
+            let (written, end, whole) = self
+                .write_group(table, &group, &ids, &mut rows, indexes, &mut statistics)
+                .map_err(|mut error| {
+                    if error.kind == ErrorKind::DataCorruption {
+                        error.message = format!("Table \"{}\": {}", table.name, error.message);
+                    }
+                    error
+                })?;
             all_whole &= whole;
             if group.merged {
                 vacuum_time += start.elapsed();
