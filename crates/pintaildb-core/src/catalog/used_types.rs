@@ -1,14 +1,15 @@
 //! Which user types a table uses, and what `DROP TYPE` does with the tables that use the type.
 //!
 //! A table remembers the types that its columns named when they were bound. That a column looks like a type says nothing:
-//! two types can have the same values, and a column can have them without naming a type.
+//! two types can have the same values, and a column can have them without naming a type. A type remembers the types it was
+//! made of in the same way.
 
 use super::{Catalog, SchemaCatalogEntry, TEMP_SCHEMA, TableCatalogEntry, TableOrView, key, schema_key};
-use pintaildb_common::types::LogicalType;
+use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::{Error, ErrorKind, Result};
 use std::sync::Arc;
 
-/// A user type that a column of a table names.
+/// A user type that a column of a table names, or that another type was made of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsedType {
     pub name: String,
@@ -117,57 +118,162 @@ impl Catalog {
         *table.type_dependencies.lock() = found;
     }
 
-    /// `DROP TYPE` of `name` in `holder`: the tables that use it stop it, or go with it under CASCADE. One that may use
-    /// it stops it in both cases. Temporary tables are not of the database, and stop only temporary types.
+    /// The type that `name` of `holder` was made of, by the types that are there now. An older file did not list them:
+    /// there it may be an ENUM that is somewhere inside it. One that is as a whole the values of an ENUM says nothing.
+    fn types_in(&self, holder: &SchemaCatalogEntry, name: &str) -> Vec<UsedType> {
+        if let Some(uses) = holder.types_in(name) {
+            return uses;
+        }
+        let Some(ty) = holder.get_type(name) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for schema in self.schemas() {
+            for (other, candidate) in schema.type_entries() {
+                if candidate.id() == LogicalTypeId::Enum && ty != candidate && has_type(&ty, &candidate) {
+                    let known = Known::Maybe;
+                    found.push(UsedType {
+                        known,
+                        ..UsedType::named(&schema.key(), &other)
+                    });
+                }
+            }
+        }
+        found
+    }
+
+    /// `DROP TYPE` of `name` in `holder`: the types and tables that use it stop it, or go with it under CASCADE, and so
+    /// on for what uses those types. One that may use it stops it in both cases. Temporary entries are not of the
+    /// database, and stop only temporary types.
     pub fn drop_type_checked(&self, holder: &SchemaCatalogEntry, name: &str, cascade: bool) -> Result<bool> {
         if holder.get_type(name).is_none() {
             return Ok(false);
         }
-        let (schema, lower) = (holder.key(), key(name));
-        let mut users = Vec::new();
-        for of in self.schemas() {
-            if (of.key() == TEMP_SCHEMA) != (schema == TEMP_SCHEMA) {
-                continue;
-            }
-            for entry in of.tables_and_views() {
-                let TableOrView::Table(table) = entry else { continue };
-                let uses = table.type_dependencies.lock();
-                let mut uses = uses.iter().filter(|(_, used)| used.is(&schema, &lower)).peekable();
-                if uses.peek().is_none() {
+        let temporary = holder.key() == TEMP_SCHEMA;
+        let mut schemas = self.schemas();
+        schemas.retain(|schema| (schema.key() == TEMP_SCHEMA) == temporary);
+        let types: Vec<_> = schemas
+            .iter()
+            .flat_map(|of| {
+                let entries = of.type_entries().into_iter();
+                entries.map(move |(name, _)| (of, key(&name), self.types_in(of, &name)))
+            })
+            .collect();
+        let refused = |name: &str, why: String| {
+            let message = format!("Cannot drop entry \"{name}\" because the file does not tell {why}");
+            Err(Error::new(ErrorKind::Dependency, message))
+        };
+        let has_table = |schema: &str, name: &str| {
+            schemas
+                .iter()
+                .flat_map(|of| of.tables_and_views())
+                .any(|entry| match entry {
+                    TableOrView::Table(table) => {
+                        let uses = table.type_dependencies.lock();
+                        uses.iter().any(|(_, used)| used.is(schema, name))
+                    }
+                    TableOrView::View(_) => false,
+                })
+        };
+        // the types that would go, each after the one it uses
+        let mut going = vec![(holder.key(), key(name))];
+        let mut lines = String::new();
+        let mut at = 0;
+        while let Some((schema, lower)) = going.get(at).cloned() {
+            for (of, user, uses) in &types {
+                let Some(used) = uses.iter().find(|used| used.is(&schema, &lower)) else {
+                    continue;
+                };
+                if going.contains(&(of.key(), user.clone())) {
                     continue;
                 }
-                let mut in_a_column = false;
-                if uses.all(|(column, used)| {
-                    in_a_column |= !column.is_empty();
-                    used.known == Known::Maybe
-                }) {
-                    let table = &table.name;
-                    let first = match in_a_column {
-                        true => "Give the columns of the table another type, or drop the table, first.",
-                        false => "Drop the table first.",
-                    };
-                    return Err(Error::new(
-                        ErrorKind::Dependency,
-                        format!(
-                            "Cannot drop entry \"{name}\" because the file does not tell which type of that name \
-                             table \"{table}\" uses.\n{first}"
-                        ),
-                    ));
+                // (a type does without the one it was made of, so without a table there is nothing to ask about)
+                if used.known == Known::Maybe && !has_table(&of.key(), user) {
+                    continue;
                 }
-                users.push((of.clone(), table.name.clone()));
+                if used.known == Known::Maybe {
+                    let why = format!(
+                        "whether type \"{user}\" uses it.\nDrop type \"{user}\", and the tables that use it, first."
+                    );
+                    return refused(&lower, why);
+                }
+                lines += &format!("type \"{user}\" depends on type \"{lower}\".\n");
+                going.push((of.key(), user.clone()));
+            }
+            at += 1;
+        }
+        let mut users: Vec<(Arc<SchemaCatalogEntry>, String)> = Vec::new();
+        for (schema, lower) in &going {
+            for of in &schemas {
+                for entry in of.tables_and_views() {
+                    let TableOrView::Table(table) = entry else { continue };
+                    let uses = table.type_dependencies.lock();
+                    let mut uses = uses.iter().filter(|(_, used)| used.is(schema, lower)).peekable();
+                    if uses.peek().is_none() {
+                        continue;
+                    }
+                    let mut in_a_column = false;
+                    if uses.all(|(column, used)| {
+                        in_a_column |= !column.is_empty();
+                        used.known == Known::Maybe
+                    }) {
+                        let first = match in_a_column {
+                            true => "Give the columns of the table another type, or drop the table, first.",
+                            false => "Drop the table first.",
+                        };
+                        let why = format!("which type of that name table \"{}\" uses.\n{first}", table.name);
+                        return refused(lower, why);
+                    }
+                    let is = |(schema, name): &(Arc<SchemaCatalogEntry>, String)| {
+                        schema.key() == of.key() && *name == table.name
+                    };
+                    if !users.iter().any(is) {
+                        lines += &format!("table \"{}\" depends on type \"{lower}\".\n", table.name);
+                        users.push((of.clone(), table.name.clone()));
+                    }
+                }
             }
         }
-        if !users.is_empty() && !cascade {
-            let mut message = format!("Cannot drop entry \"{name}\" because there are entries that depend on it.\n");
-            for (_, table) in &users {
-                message += &format!("table \"{table}\" depends on type \"{name}\".\n");
-            }
-            message += "Use DROP...CASCADE to drop all dependents.";
-            return Err(Error::new(ErrorKind::Dependency, message));
+        if !lines.is_empty() && !cascade {
+            return Err(Error::new(
+                ErrorKind::Dependency,
+                format!(
+                    "Cannot drop entry \"{name}\" because there are entries that depend on it.\n{lines}\
+                     Use DROP...CASCADE to drop all dependents."
+                ),
+            ));
         }
         for (of, table) in &users {
             of.drop_entry(table, "Table")?;
         }
-        Ok(holder.drop_type(name))
+        for (schema, lower) in going.iter().rev() {
+            if let Some(of) = self.get_schema(schema) {
+                of.drop_type(lower);
+            }
+        }
+        Ok(true)
     }
+}
+
+/// The positions of types, by schema, name and the types they were made of, in an order in which each comes after those,
+/// except where a type was replaced by one that was made of what it is in.
+pub(crate) fn used_first(types: &[(&String, &String, Option<&Vec<UsedType>>)]) -> Vec<usize> {
+    let mut order: Vec<usize> = Vec::with_capacity(types.len());
+    let mut left: Vec<usize> = (0..types.len()).collect();
+    while !left.is_empty() {
+        let waits = |at: usize| {
+            let uses = types[at].2.into_iter().flatten();
+            uses.into_iter().any(|used| {
+                let of = |&other: &usize| other != at && used.is(types[other].0, types[other].1);
+                left.iter().any(of)
+            })
+        };
+        let (later, now): (Vec<usize>, Vec<usize>) = left.iter().copied().partition(|&at| waits(at));
+        // (in a circle there is no order)
+        let now = if now.is_empty() { later.clone() } else { now };
+        left = later;
+        left.retain(|at| !now.contains(at));
+        order.extend(now);
+    }
+    order
 }
