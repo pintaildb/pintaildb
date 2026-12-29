@@ -67,7 +67,8 @@ impl UsedType {
 impl Catalog {
     /// What `table` uses of the types that a file or a log lists by name and by the path of their schema. Older versions
     /// wrote no path: then it is the type of that name that a column has, if that is only one and in the schema of the
-    /// table. One of another schema may have been made after the type that the table uses was dropped.
+    /// table. One of another schema may have been made after the type that the table uses was dropped. Where no column has
+    /// a type of that name (a CHECK or a DEFAULT may name it), it may be any of them.
     pub fn attach_used_types(&self, table: &TableCatalogEntry, listed: &[(String, Vec<String>)]) {
         let mut found = Vec::new();
         for (name, path) in listed {
@@ -87,14 +88,16 @@ impl Catalog {
                 None => {
                     let schemas = self.schemas().into_iter().filter(|schema| schema.key() != TEMP_SCHEMA);
                     let named = schemas.filter_map(|schema| has_it(&schema));
+                    let mut named: Vec<_> = named.map(|(schema, ty)| (schema, columns(&ty))).collect();
+                    if named.iter().any(|(_, columns)| !columns.is_empty()) {
+                        named.retain(|(_, columns)| !columns.is_empty());
+                    }
                     named
-                        .map(|(schema, ty)| (schema, columns(&ty)))
-                        .filter(|(_, columns)| !columns.is_empty())
-                        .collect()
                 }
             };
             let own = key(&table.schema);
-            let sure = path_found || matches!(candidates.as_slice(), [(schema, _)] if *schema == own);
+            let sure = path_found
+                || matches!(candidates.as_slice(), [(schema, columns)] if *schema == own && !columns.is_empty());
             for (schema, mut columns) in candidates {
                 let known = match columns.len() {
                     _ if !sure => Known::Maybe,
@@ -133,14 +136,21 @@ impl Catalog {
                 if uses.peek().is_none() {
                     continue;
                 }
-                if uses.all(|(_, used)| used.known == Known::Maybe) {
+                let mut in_a_column = false;
+                if uses.all(|(column, used)| {
+                    in_a_column |= !column.is_empty();
+                    used.known == Known::Maybe
+                }) {
                     let table = &table.name;
+                    let first = match in_a_column {
+                        true => "Give the columns of the table another type, or drop the table, first.",
+                        false => "Drop the table first.",
+                    };
                     return Err(Error::new(
                         ErrorKind::Dependency,
                         format!(
                             "Cannot drop entry \"{name}\" because the file does not tell which type of that name \
-                             table \"{table}\" uses.\nGive the columns of the table another type, or drop the table, \
-                             first."
+                             table \"{table}\" uses.\n{first}"
                         ),
                     ));
                 }
