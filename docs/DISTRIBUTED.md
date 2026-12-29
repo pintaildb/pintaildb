@@ -309,7 +309,7 @@ network's rate is still the assumed 10 Gbit/s, and neither S3, larger data nor T
 
 With the memory limits (above) the model was timed at scale factor 10, from Parquet files on the build machine: one
 process on 8 threads and their cores, or two workers with 8 threads and cores each, all with the same limit; median of 3
-fresh runs, no network between them. "Expected" is what the model takes now:
+fresh runs, no network between them. "Expected" is what the model took then, before the rates of 2026-12-29 (below):
 
 | | limit | one process | expected | two workers | expected |
 |---|---|---|---|---|---|
@@ -350,6 +350,29 @@ For the 20 files the model now expects 0.90 s of one node, which meets the targe
 5.9 s when it counted the rows; the 13.5 s above are of the same query within another). Two workers are a little faster there,
 but take more CPU time. Grouped by four texts, the same rows count as 1.64 s and take 0.96 s. The plans of the 22 TPC-H queries
 at SF10 stay the same.
+
+**The rates of scans and rows, 2026-12-29.** The engine has become faster since phase 779, so the model expected most queries
+to take too long, and took too many nodes. All 22 queries were timed again, from Parquet on the build machine: scale
+factors 1 and 10 on 1 to 4 nodes of 2 threads with a core each, twice, and scale factor 10 on 1 and 2 nodes of 8 threads on 4
+cores. Queries 17, 20 and 21 don't count, as the coordinator keeps parts of them. A thread now counts for 60 M rows/s and 1.5
+GB/s of scan, instead of 40 M and 1 GB/s. "Right" is the N that the model's rule gives with the measured times:
+
+| scale factor 10 | target | right, before | now | node-seconds against the right N, before | now | miss a target they could meet, before | now |
+|---|---|---|---|---|---|---|---|
+| 2 threads | 1 s | 12 of 19 | 15 | 1.14 to 1.15× | 1.07× | 0 | 0 |
+| 2 threads | 0.5 s | 5 | 10 | 1.31 to 1.36× | 1.10 to 1.12× | 1 to 2 | 2 |
+| 2 threads | 0.25 s | 4 to 5 | 4 to 5 | 1.53 to 1.62× | 1.33 to 1.39× | 0 | 1 |
+| 8 threads | 1 s | 18 | 19 | 1.07× | 1.00× | 0 | 0 |
+| 8 threads | 0.5 s | 16 | 18 | 1.16× | 1.07× | 0 | 0 |
+| 8 threads | 0.25 s | 12 | 15 | 1.45× | 1.23× | 2 | 1 |
+
+At scale factor 1 one node meets the targets of 0.5 and 1 s for every query, before and now. So the goal of 1.25× holds on average
+at 0.5 and 1 s, but not at 0.25 s, nor for each query: at 1 s the worst takes 1.5×. The rates are a compromise. A thread with a
+core to itself does more, one of two on a core less: the median of expected over measured time is 1.26 for 2 threads and 0.62
+for 8. Higher rates save more node-seconds and miss more targets. What is left is mostly in the estimated rows: query
+18 is expected to take 5.8 s on one node and takes 0.85 s, as its groups are estimated at 4 times their number, and a range of
+dates counts as 20 % of the rows, whatever it leaves. All nodes shared one machine, its memory and its disk, so none of this
+says anything about a network, and 2 nodes of 8 threads gain less there than on two machines.
 
 ### 4.1 Pruning and runtime filters (the largest measured gains)
 
@@ -940,7 +963,7 @@ its own yet:
 | 0 | started | the client is a crate of its own, `pintaildb-main` | the other crates, whose cycles need a design first; process-wide state (`RANDOM_STATE`) |
 | 1 | done | fragment format, envelope, round-trip check, capability check | a few plans have no form and run in the coordinator's process (§14, item 7) |
 | 2 | built | exchanges, pausable pipelines, codec, LZ4 per stream, forced modes in CI | the replay window |
-| 3 | mostly built | the planner's pass, scan splits, two-phase aggregates, broadcast joins, Top-N, `EXPLAIN`, cost model | LIMIT pushdown into scans, co-partition awareness, estimated against actual rows by fingerprint; the chosen N is within 1.25× of the best on average only |
+| 3 | mostly built | the planner's pass, scan splits, two-phase aggregates, broadcast joins, Top-N, `EXPLAIN`, cost model | LIMIT pushdown into scans, co-partition awareness, estimated against actual rows by fingerprint; the chosen N is within 1.25× of the best on average only, and not at short targets (0.25 s) |
 | 4 | **in progress** | worker processes, TLS, reads from object stores, `[cluster]` in the server, a retry when a worker is lost | file assignment by consistent hashing, stealing, cache by owner, runtime filters, the switch to a broadcast at run time, cloning of slow tasks, OpenTelemetry, the simulation suite; a run on several machines, and one on S3 past a node's memory |
 | 5 | in part | partitioned hash joins; 19 of the 22 queries of TPC-H run whole on workers (17, 20 and 21 in part) | distributed sort (range partitioning is built, but no plan uses it), windows, set operations, holistic aggregates, skew, a memory pool per node |
 | 6 | not started | nothing | all of it: a lost worker repeats all fragments of a cut, not only the lost tasks |

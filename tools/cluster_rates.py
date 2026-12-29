@@ -10,8 +10,8 @@ serial + (1 - serial) / N of it, as in the cost model. Runs where the
 coordinator kept a part of the query (`kept`) are left out: they are not what the model describes. Then it says how
 far the fitted times are off, and what choosing the number of nodes by them costs against the best choice.
 
-First it says the same of the times that the model itself expected (`expected`), with its rule for a target that is out of
-reach: more nodes while each speeds the query up by a tenth. Values that a Parquet scan groups and groups made of sent rows
+First it says the same of the times that the model itself expected (`expected`), with its rule: the fewest nodes that meet a
+target, or, where none does, more while each speeds the query up by a tenth. Values that a Parquet scan groups and groups made of sent rows
 are not in the fit.
 """
 import csv
@@ -72,9 +72,11 @@ def fit(runs):
     return best[1]
 
 
-def pays(times):
-    """The number of nodes that the cost model's `choose` takes for `times` (by nodes) that all miss the target."""
+def choose(times, target):
+    """The number of nodes that the cost model's `choose` takes for `times` (by nodes) with `target` seconds."""
     numbers = sorted(times)
+    if meet := [n for n in numbers if times[n] <= target]:
+        return meet[0]
     at = numbers[0]
     while more := [n for n in numbers if n > at and times[at] / times[n] - 1 >= 0.1 * (n - at)]:
         at = more[0]
@@ -83,17 +85,23 @@ def pays(times):
 
 def report_model(rows, queries):
     print("query      measured ms by nodes; expected by the model in brackets")
-    lost, node_seconds = [], []
     for query in queries:
         runs = {k[2]: r for k, r in rows.items() if k[:2] == query}
         measured = {n: r["seconds"] for n, r in runs.items()}
-        chosen, best = pays({n: r["expected"] for n, r in runs.items()}), pays(measured)
-        lost.append(measured[chosen] / min(measured.values()))
-        node_seconds.append(chosen * measured[chosen] / (best * measured[best]))
         times = "  ".join(f"{n}: {measured[n] * 1e3:.0f} ({runs[n]['expected'] * 1e3:.0f})" for n in sorted(runs))
-        print(f"{query[0]:>5} {query[1]:2}  {times}  takes {chosen}, by the measured times {best}, {lost[-1]:.2f}x the fastest")
-    print(f"the model's choice: {np.mean(lost):.2f}x the fastest on average, {max(lost):.2f}x at worst; ", end="")
-    print(f"{np.mean(node_seconds):.2f}x the node-seconds of the choice by the measured times\n")
+        print(f"{query[0]:>5} {query[1]:2}  {times}")
+    for target in (0.25, 0.5, 1.0):
+        right, missed, node_seconds = 0, 0, []
+        for query in queries:
+            runs = {k[2]: r for k, r in rows.items() if k[:2] == query}
+            measured = {n: r["seconds"] for n, r in runs.items()}
+            chosen, best = choose({n: r["expected"] for n, r in runs.items()}, target), choose(measured, target)
+            right += chosen == best
+            missed += measured[chosen] > target >= measured[best]
+            node_seconds.append(chosen * measured[chosen] / (best * measured[best]))
+        print(f"target {target} s: takes the nodes that the measured times give for {right} of {len(queries)} queries, ", end="")
+        print(f"{np.mean(node_seconds):.2f}x their node-seconds; {missed} miss a target they could meet")
+    print()
 
 
 def main():
