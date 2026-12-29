@@ -367,6 +367,8 @@ impl PhysicalWindow {
             };
             crate::execution::interrupt::check()?;
             let inputs = Inputs::new(window, &chunks, count, threads)?;
+            // the arguments and the frames' index go once the window is done
+            let kept = work.as_ref().map(temporary::Held::bytes);
             hold(&mut work, inputs.memory_bytes(count))?;
             // a part with more rows than a thread's share has one partition, or few: the threads work on it together,
             // and on the others each on its own
@@ -392,6 +394,10 @@ impl PhysicalWindow {
             }
             let parts: Pieces = parts.into_iter().flatten().collect();
             results.push((sorted.clone(), parts));
+            drop(inputs);
+            if let (Some(held), Some(kept)) = (&mut work, kept) {
+                held.set(kept, String::new)?;
+            }
             if at == most_orders {
                 first_order = Some(sorted);
             }
