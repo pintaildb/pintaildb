@@ -378,6 +378,8 @@ enum FileAccess {
     WritesNotPorted,
     /// What its log has could not be written to it as it was opened, with why.
     NotWritten(String),
+    /// What its log has can't be written, not for want of room but as it can't be read or stored: this is why.
+    NotStored(String),
     /// The key of an index can't be evaluated, so neither its table nor a checkpoint can be written: this is why.
     UnresolvedIndex(String),
 }
@@ -1371,7 +1373,7 @@ impl DatabaseInstance {
                 db.changed.store(false, AtomicOrdering::SeqCst);
                 db.file_access = Some(match error.kind {
                     ErrorKind::Io => FileAccess::NotWritten(error.message),
-                    _ => FileAccess::WritesNotPorted,
+                    _ => FileAccess::NotStored(error.message),
                 });
             }
         }
@@ -1897,6 +1899,17 @@ impl DatabaseInstance {
         }
     }
 
+    /// What a write or a CHECKPOINT gets of a database that is [`FileAccess::NotStored`].
+    fn not_stored(reason: &str) -> Error {
+        Error::new(
+            ErrorKind::DataCorruption,
+            format!(
+                "This database can only be read: the changes in its write-ahead log can't be written to it, and stay \
+                 there. To go on, copy what can be read to a new database.\nOriginal error: \"{reason}\""
+            ),
+        )
+    }
+
     /// Fails if this database takes no writes.
     fn check_writable(&self, statement: &Statement) -> Result<()> {
         match &self.file_access {
@@ -1921,6 +1934,7 @@ impl DatabaseInstance {
                      \"{reason}\""
                 ),
             )),
+            Some(FileAccess::NotStored(reason)) => Err(Self::not_stored(reason)),
             Some(FileAccess::UnresolvedIndex(reason)) => Err(Error::new(
                 ErrorKind::Catalog,
                 format!("This database can only be read, as the key of an index can't be evaluated.\n{reason}"),
@@ -7989,6 +8003,9 @@ impl ClientContext {
         }
         let database = target.unwrap_or_else(|| self.db.clone());
         self.check_valid(&database)?;
+        if let Some(FileAccess::NotStored(reason)) = &database.file_access {
+            return Err(DatabaseInstance::not_stored(reason));
+        }
         let abort = self.setting_text("debug_checkpoint_abort").to_lowercase();
         let mut writing = database.statements.write();
         while database.catalog.has_writers() {
