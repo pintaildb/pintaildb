@@ -3013,6 +3013,33 @@ pub fn estimated_cardinality(op: &LogicalOperator) -> u64 {
     if rows > 0.0 { rows.floor().max(1.0) as u64 } else { 0 }
 }
 
+/// The [`estimated_cardinality`] of the first child of each join of `plan`, in pre-order. Each is the estimate of that
+/// child alone, but what the children below it gave is kept, where asking one by one works out the statistics of a
+/// chain of joins again for each of them.
+pub(crate) fn probe_cardinalities(plan: &LogicalOperator) -> Vec<u64> {
+    fn collect(op: &LogicalOperator, optimizer: &JoinOrderOptimizer, out: &mut Vec<u64>) {
+        let join = matches!(op.kind, K::Join { .. });
+        let at = out.len();
+        if join {
+            out.push(0);
+        }
+        for child in &op.children {
+            collect(child, optimizer, out);
+        }
+        if join {
+            let rows = optimizer.plan_stats(&op.children[0]).cardinality.max(0.0);
+            out[at] = if rows > 0.0 { rows.floor().max(1.0) as u64 } else { 0 };
+        }
+    }
+    let optimizer = JoinOrderOptimizer {
+        memo: Some(Default::default()),
+        ..Default::default()
+    };
+    let mut cardinalities = Vec::new();
+    collect(plan, &optimizer, &mut cardinalities);
+    cardinalities
+}
+
 /// `RelationStatsExtractor::Extract`: the statistics of the rows of `op`.
 pub(super) fn relation_stats(op: &LogicalOperator) -> RelationStats {
     JoinOrderOptimizer::default().stats(op)
