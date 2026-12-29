@@ -430,8 +430,16 @@ fn status_error(response: &Response, method: Method, url: &str) -> Error {
     let details = if response.status == 416 {
         " This could mean the file was changed. Try disabling the pintaildb http metadata cache if enabled, and confirm \
          the server supports range requests."
+            .to_string()
+    } else if matches!(response.status, 401 | 403)
+        && let Some(server) = client::redirected_from(url, response)
+    {
+        format!(
+            " The request was redirected to {server}, and tokens and configured headers are not sent on to another server. \
+             If the file is there, use its URL on that server, with a secret for it if it needs one."
+        )
     } else {
-        retry::throttled_hint(response)
+        retry::throttled_hint(response).to_string()
     };
     Error::new(
         ErrorKind::Http,

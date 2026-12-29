@@ -56,7 +56,9 @@ Not implemented Error: Writing to HTTP files not implemented
 ```
 
 A server that needs a token or a header gets it from an `http` secret (see [Secrets](#secrets)) or from the
-`extra_http_headers` setting.
+`extra_http_headers` setting. These headers are for the server in the URL: where it redirects a request to another
+host, port or scheme, the file is read from there without them. If an `http://` URL leads to an `https://` one, use the
+`https://` URL.
 
 ### HTTP settings
 
@@ -150,6 +152,10 @@ With no credentials at all, requests are sent unsigned, which works for public b
 
 A request that S3 answers with "this bucket is in another region" is sent again to that region, so a wrong or
 missing region costs one extra request rather than an error.
+
+If S3 redirects a signed request to another of its own servers, the request is signed again for that one. Any other
+redirect of a signed request is an error, so stores other than AWS can't redirect to another server. The error names that
+server: if the bucket is there, set it as the secret's `ENDPOINT`.
 
 ### Globs
 
