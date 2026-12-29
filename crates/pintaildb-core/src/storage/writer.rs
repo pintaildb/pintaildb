@@ -1235,11 +1235,13 @@ pub(super) fn table_info(
         kind,
     );
     info.comment = table.comment.lock().clone().map(Value::varchar);
-    // `LogicalDependencyList`: the user types its columns name
+    // `LogicalDependencyList`: the user types its columns name. They are listed with the schema of the table, and the C++
+    // baseline opens no file with one that isn't there
     let mut types: Vec<String> = Vec::new();
-    for (_, name) in table.type_dependencies.lock().iter() {
-        if !types.contains(name) {
-            types.push(name.clone());
+    for (_, used) in table.type_dependencies.lock().iter() {
+        let there = used.schema == schema.key() && schema.get_type(&used.name).is_some();
+        if there && !types.contains(&used.name) {
+            types.push(used.name.clone());
         }
     }
     if !types.is_empty() {
