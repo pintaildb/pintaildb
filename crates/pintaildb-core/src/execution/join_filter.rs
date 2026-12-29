@@ -13,6 +13,8 @@ use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalTy
 use pintaildb_common::value::Value;
 use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector};
 use pintaildb_parser::ast::JoinType;
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1821,16 +1823,7 @@ thread_local! {
 /// Keeps the estimates of the probe sides of the joins of `plan`, which has its column bindings
 /// still, for the next [`push_join_filters`].
 pub fn note_probe_estimates(plan: &LogicalOperator) {
-    fn collect(op: &LogicalOperator, out: &mut Vec<u64>) {
-        if matches!(op.kind, LogicalOperatorKind::Join { .. }) {
-            out.push(crate::optimizer::join_order::estimated_cardinality(&op.children[0]));
-        }
-        for child in &op.children {
-            collect(child, out);
-        }
-    }
-    let mut estimates = Vec::new();
-    collect(plan, &mut estimates);
+    let estimates = crate::optimizer::join_order::probe_cardinalities(plan);
     PROBE_ESTIMATES.with(|e| *e.borrow_mut() = Some(estimates));
 }
 
@@ -1843,10 +1836,102 @@ pub fn push_join_filters(op: &mut LogicalOperator) {
     if !ENABLED.with(std::cell::Cell::get) {
         return;
     }
-    push_join_filters_with(op, estimates.as_deref(), &mut 0);
+    let shape = Shape::of(op, &mut 0);
+    push_join_filters_with(op, &shape, estimates.as_deref(), &mut 0);
 }
 
-fn push_join_filters_with(op: &mut LogicalOperator, estimates: Option<&[u64]>, next: &mut usize) {
+/// What [`push_into`] asks of an operator, found once for all the filters that come by. None of it changes as the
+/// scans get their filters, and it holds for a copy of the plan too.
+struct Shape {
+    /// the operator's number in the plan
+    id: usize,
+    volatile: OnceCell<bool>,
+    skippable: OnceCell<bool>,
+    left_columns: OnceCell<usize>,
+    equal: OnceCell<HashMap<usize, Vec<(usize, usize)>>>,
+    children: Vec<Shape>,
+}
+
+impl Shape {
+    fn of(op: &LogicalOperator, next: &mut usize) -> Self {
+        let id = *next;
+        *next += 1;
+        Self {
+            id,
+            volatile: OnceCell::new(),
+            skippable: OnceCell::new(),
+            left_columns: OnceCell::new(),
+            equal: OnceCell::new(),
+            children: op.children.iter().map(|child| Self::of(child, next)).collect(),
+        }
+    }
+
+    /// `OperatorHasVolatileExpressions`.
+    fn is_volatile(&self, op: &mut LogicalOperator) -> bool {
+        *self
+            .volatile
+            .get_or_init(|| op.expressions_mut().iter().any(|e| e.is_volatile()))
+    }
+
+    /// How many columns the first child has.
+    fn left_columns(&self, op: &LogicalOperator) -> usize {
+        *self
+            .left_columns
+            .get_or_init(|| op.children.first().map_or(0, |c| c.types().len()))
+    }
+
+    /// For the output columns of a join, those its equalities make equal to them: the child and the column of it.
+    fn equal(&self, op: &LogicalOperator, left_columns: usize) -> &HashMap<usize, Vec<(usize, usize)>> {
+        self.equal.get_or_init(|| {
+            let mut equal: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+            if let LogicalOperatorKind::Join { conditions, .. } = &op.kind {
+                for condition in conditions {
+                    if condition.comparison == pintaildb_parser::ast::ComparisonOp::Equal
+                        && condition.left.return_type == condition.right.return_type
+                        && let (BoundExprKind::Reference(l), BoundExprKind::Reference(r)) =
+                            (&condition.left.kind, &condition.right.kind)
+                    {
+                        equal.entry(*l).or_default().push((1, *r));
+                        equal.entry(left_columns + *r).or_default().push((0, *l));
+                    }
+                }
+            }
+            equal
+        })
+    }
+}
+
+/// One filter on its way into the scans.
+struct Push<'a> {
+    filter: &'a Pushed<'a>,
+    /// The columns of the operators, by their number, that the filter has been to, with the casts it came through and
+    /// whether it went anywhere from there. The columns that joins make equal lead to the same ones again and again:
+    /// without this, twice as often with each join of a chain on one key.
+    seen: Seen,
+}
+
+type Seen = HashMap<(usize, usize), Vec<(Vec<(LogicalType, bool)>, bool)>>;
+
+/// The filter of a build key of a join, for all its conditions on that key.
+struct Given {
+    /// the key's column and whether NULLs match, or `None` for a computed key, whose filter is for one condition
+    key: Option<(usize, bool)>,
+    filter: std::sync::Arc<JoinFilter>,
+    seen: Seen,
+    /// whether a condition has it
+    set: bool,
+}
+
+impl<'a> Push<'a> {
+    fn new(filter: &'a Pushed<'a>) -> Self {
+        Self {
+            filter,
+            seen: HashMap::new(),
+        }
+    }
+}
+
+fn push_join_filters_with(op: &mut LogicalOperator, shape: &Shape, estimates: Option<&[u64]>, next: &mut usize) {
     let noted = if matches!(op.kind, LogicalOperatorKind::Join { .. }) {
         *next += 1;
         estimates.and_then(|e| e.get(*next - 1).copied())
@@ -1854,11 +1939,11 @@ fn push_join_filters_with(op: &mut LogicalOperator, estimates: Option<&[u64]>, n
         None
     };
     // the recursive part runs again for each round: only the anchor (`VisitOperator`)
-    for child in &mut op.children {
-        push_join_filters_with(child, estimates, next);
+    for (child, shape) in op.children.iter_mut().zip(&shape.children) {
+        push_join_filters_with(child, shape, estimates, next);
     }
     if let LogicalOperatorKind::TopN { .. } = op.kind {
-        push_top_n_filter(op);
+        push_top_n_filter(op, shape);
         return;
     }
     let LogicalOperatorKind::Join {
@@ -1895,11 +1980,19 @@ fn push_join_filters_with(op: &mut LogicalOperator, estimates: Option<&[u64]>, n
         let filter = std::sync::Arc::new(TopNFilter::join_bound(condition.left.return_type.clone(), lower));
         let ok = std::cell::Cell::new(true);
         let mut probe = op.children[0].clone();
-        if push_into(&mut probe, column, &casts, &Pushed::TopN(&filter, &ok)) && ok.get() {
+        if push_into(
+            &mut probe,
+            &shape.children[0],
+            column,
+            &casts,
+            &mut Push::new(&Pushed::TopN(&filter, &ok)),
+        ) && ok.get()
+        {
             op.children[0] = probe;
             condition.bound = Some(filter);
         }
     }
+    let mut given: Vec<Given> = Vec::new();
     for condition in conditions.iter_mut() {
         let Some((column, casts)) = peel_casts(&condition.left) else {
             continue;
@@ -1911,25 +2004,51 @@ fn push_join_filters_with(op: &mut LogicalOperator, estimates: Option<&[u64]>, n
         {
             continue;
         }
-        let filter = std::sync::Arc::new(JoinFilter::new(
-            condition.null_safe(),
-            condition.left.return_type.clone(),
-            JoinShape {
-                equalities,
-                probe_estimate,
-                build_filtered,
-                key_name: condition.right.to_string(),
-            },
-        ));
-        if push_into(&mut op.children[0], column, &casts, &Pushed::Join(&filter)) {
-            condition.filter = Some(filter);
+        // the conditions that compare one build key with several columns share its filter, which holds the same keys
+        // for each of them: a chain on one key has an equality with every table before
+        let key = match condition.right.kind {
+            BoundExprKind::Reference(key) => Some((key, condition.null_safe())),
+            _ => None,
+        };
+        let known = given.iter().position(|other| key.is_some() && other.key == key);
+        let at = known.unwrap_or_else(|| {
+            let filter = std::sync::Arc::new(JoinFilter::new(
+                condition.null_safe(),
+                condition.left.return_type.clone(),
+                JoinShape {
+                    equalities,
+                    probe_estimate,
+                    build_filtered,
+                    key_name: condition.right.to_string(),
+                },
+            ));
+            given.push(Given {
+                key,
+                filter,
+                seen: Seen::new(),
+                set: false,
+            });
+            given.len() - 1
+        });
+        let given = &mut given[at];
+        let pushed = Pushed::Join(&given.filter);
+        let mut push = Push {
+            filter: &pushed,
+            seen: std::mem::take(&mut given.seen),
+        };
+        let went = push_into(&mut op.children[0], &shape.children[0], column, &casts, &mut push);
+        given.seen = push.seen;
+        // one condition fills it
+        if went && !given.set {
+            given.set = true;
+            condition.filter = Some(given.filter.clone());
         }
     }
 }
 
 /// `TopN::PushdownDynamicFilters`: a Top-N on a column of numbers or strings gives the scans its values come from
 /// a filter of its boundary, where each of them can rebuild the sort key on its column.
-fn push_top_n_filter(op: &mut LogicalOperator) {
+fn push_top_n_filter(op: &mut LogicalOperator, shape: &Shape) {
     let LogicalOperatorKind::TopN { orders, dynamic, .. } = &op.kind else {
         return;
     };
@@ -1972,7 +2091,14 @@ fn push_top_n_filter(op: &mut LogicalOperator) {
     // all scans or none
     let ok = std::cell::Cell::new(true);
     let mut child = op.children[0].clone();
-    if !push_into(&mut child, column, &[], &Pushed::TopN(&filter, &ok)) || !ok.get() {
+    if !push_into(
+        &mut child,
+        &shape.children[0],
+        column,
+        &[],
+        &mut Push::new(&Pushed::TopN(&filter, &ok)),
+    ) || !ok.get()
+    {
         return;
     }
     op.children[0] = child;
@@ -1991,14 +2117,13 @@ fn is_filtering(op: &LogicalOperator) -> bool {
     }
 }
 
-fn has_volatile_expressions(op: &mut LogicalOperator) -> bool {
-    op.expressions_mut().iter().any(|e| e.is_volatile())
-}
-
 /// `CanSkipSubtree`: what an empty build side lets the join skip.
-fn can_skip(op: &mut LogicalOperator) -> bool {
+fn can_skip(op: &mut LogicalOperator, shape: &Shape) -> bool {
     use LogicalOperatorKind as K;
-    if matches!(
+    if let Some(known) = shape.skippable.get() {
+        return *known;
+    }
+    let own = !matches!(
         op.kind,
         K::Insert { .. }
             | K::Update { .. }
@@ -2009,11 +2134,14 @@ fn can_skip(op: &mut LogicalOperator) -> bool {
             | K::UserCopyTo { .. }
             | K::CteRef { .. }
             | K::RecursiveCte { .. }
-    ) || has_volatile_expressions(op)
-    {
-        return false;
-    }
-    op.children.iter_mut().all(can_skip)
+    ) && !shape.is_volatile(op);
+    let skippable = own
+        && op
+            .children
+            .iter_mut()
+            .zip(&shape.children)
+            .all(|(child, shape)| can_skip(child, shape));
+    *shape.skippable.get_or_init(|| skippable)
 }
 
 /// `CreateRuntimeFilterInputExpression`: what a join filter on the scan's column at `position`, of type `ty`, reads
@@ -2057,12 +2185,37 @@ fn filter_input(
 /// `FindFilterTargets`: puts `filter` on output column `column` of `op` into the scans its values
 /// come from, where the way there keeps them as they are and drops no row that a row of the scan
 /// would make. Gives whether it went anywhere.
-fn push_into(op: &mut LogicalOperator, column: usize, casts: &[(LogicalType, bool)], filter: &Pushed) -> bool {
+fn push_into(
+    op: &mut LogicalOperator,
+    shape: &Shape,
+    column: usize,
+    casts: &[(LogicalType, bool)],
+    push: &mut Push<'_>,
+) -> bool {
+    let place = (shape.id, column);
+    if let Some(visits) = push.seen.get(&place)
+        && let Some((_, went)) = visits.iter().find(|(through, _)| through == casts)
+    {
+        return *went;
+    }
+    let went = push_into_new(op, shape, column, casts, push);
+    push.seen.entry(place).or_default().push((casts.to_vec(), went));
+    went
+}
+
+/// [`push_into`] where the filter has not been yet.
+fn push_into_new(
+    op: &mut LogicalOperator,
+    shape: &Shape,
+    column: usize,
+    casts: &[(LogicalType, bool)],
+    push: &mut Push<'_>,
+) -> bool {
     use LogicalOperatorKind as K;
-    if has_volatile_expressions(op) {
+    if shape.is_volatile(op) {
         return false;
     }
-    let left_columns = op.children.first().map_or(0, |c| c.types().len());
+    let filter = push.filter;
     match &mut op.kind {
         // `FindScanFilterTargets`
         K::Get {
@@ -2138,7 +2291,7 @@ fn push_into(op: &mut LogicalOperator, column: usize, casts: &[(LogicalType, boo
         }
         // a SECURE VIEW takes a join filter as it takes a pushed WHERE filter: it cannot fail
         K::Filter { .. } | K::Order { .. } | K::Distinct { on: false, .. } | K::SecureView { .. } => {
-            push_into(&mut op.children[0], column, casts, filter)
+            push_into(&mut op.children[0], &shape.children[0], column, casts, push)
         }
         K::ColumnSelect { keep } => {
             let Some(kept) = keep.get(column).copied() else {
@@ -2149,7 +2302,7 @@ fn push_into(op: &mut LogicalOperator, column: usize, casts: &[(LogicalType, boo
                 .iter()
                 .position(|binding| *binding == kept)
             {
-                Some(child_column) => push_into(&mut op.children[0], child_column, casts, filter),
+                Some(child_column) => push_into(&mut op.children[0], &shape.children[0], child_column, casts, push),
                 None => false,
             }
         }
@@ -2157,7 +2310,7 @@ fn push_into(op: &mut LogicalOperator, column: usize, casts: &[(LogicalType, boo
         K::Projection { expressions, .. } => match expressions.get(column).and_then(peel_casts) {
             Some((child_column, mut inner)) => {
                 inner.extend_from_slice(casts);
-                push_into(&mut op.children[0], child_column, &inner, filter)
+                push_into(&mut op.children[0], &shape.children[0], child_column, &inner, push)
             }
             None => false,
         },
@@ -2171,13 +2324,17 @@ fn push_into(op: &mut LogicalOperator, column: usize, casts: &[(LogicalType, boo
             match groups.get(column).and_then(peel_casts) {
                 Some((child_column, mut inner)) => {
                     inner.extend_from_slice(casts);
-                    push_into(&mut op.children[0], child_column, &inner, filter)
+                    push_into(&mut op.children[0], &shape.children[0], child_column, &inner, push)
                 }
                 None => false,
             }
         }
         // `FindWindowFilterTargets`: a column all windows partition by
-        K::Window { windows, .. } => {
+        K::Window { .. } => {
+            let left_columns = shape.left_columns(op);
+            let K::Window { windows, .. } = &op.kind else {
+                return false;
+            };
             let shared = column < left_columns
                 && windows.iter().all(|window| {
                     window
@@ -2185,21 +2342,26 @@ fn push_into(op: &mut LogicalOperator, column: usize, casts: &[(LogicalType, boo
                         .iter()
                         .any(|p| matches!(p.kind, BoundExprKind::Reference(c) if c == column))
                 });
-            shared && push_into(&mut op.children[0], column, casts, filter)
+            shared && push_into(&mut op.children[0], &shape.children[0], column, casts, push)
         }
         // `FindSetOperationFilterTargets`: EXCEPT keeps the rows of its first child
         K::Union { .. } | K::ExceptIntersect { except: false, .. } => {
             let mut any = false;
-            for child in &mut op.children {
-                any |= push_into(child, column, casts, filter);
+            for (child, shape) in op.children.iter_mut().zip(&shape.children) {
+                any |= push_into(child, shape, column, casts, push);
             }
             any
         }
-        K::ExceptIntersect { except: true, .. } => push_into(&mut op.children[0], column, casts, filter),
+        K::ExceptIntersect { except: true, .. } => {
+            push_into(&mut op.children[0], &shape.children[0], column, casts, push)
+        }
         // the columns of its input, not those it unnests
-        K::Unnest { .. } => column < left_columns && push_into(&mut op.children[0], column, casts, filter),
+        K::Unnest { .. } => {
+            column < shape.left_columns(op) && push_into(&mut op.children[0], &shape.children[0], column, casts, push)
+        }
         K::MaterializedCte { .. } => {
-            can_skip(&mut op.children[0]) && push_into(&mut op.children[1], column, casts, filter)
+            can_skip(&mut op.children[0], &shape.children[0])
+                && push_into(&mut op.children[1], &shape.children[1], column, casts, push)
         }
         // `FindJoinFilterTargets`: an INNER join takes the filter on either side, and to the columns
         // its equalities make equal; a filtered build side makes the probe side's rows go
@@ -2208,39 +2370,20 @@ fn push_into(op: &mut LogicalOperator, column: usize, casts: &[(LogicalType, boo
             join_type: JoinType::Inner,
             ..
         } => {
-            let mut equal = Vec::new();
-            if let K::Join { conditions, .. } = &op.kind {
-                for condition in conditions {
-                    if condition.comparison != pintaildb_parser::ast::ComparisonOp::Equal
-                        || condition.left.return_type != condition.right.return_type
-                    {
-                        continue;
-                    }
-                    if let (BoundExprKind::Reference(l), BoundExprKind::Reference(r)) =
-                        (&condition.left.kind, &condition.right.kind)
-                    {
-                        if column < left_columns && *l == column {
-                            equal.push((1, *r));
-                        } else if column >= left_columns && *r == column - left_columns {
-                            equal.push((0, *l));
-                        }
-                    }
-                }
-            }
+            let left_columns = shape.left_columns(op);
             let own = if column < left_columns {
                 (0, column)
             } else {
                 (1, column - left_columns)
             };
-            let mut targets = vec![own];
-            targets.extend(equal);
-            let left_skippable = can_skip(&mut op.children[0]);
+            let equal = shape.equal(op, left_columns).get(&column);
+            let left_skippable = can_skip(&mut op.children[0], &shape.children[0]);
             let mut any = false;
-            for (side, at) in targets {
+            for &(side, at) in std::iter::once(&own).chain(equal.into_iter().flatten()) {
                 if side == 1 && !left_skippable {
                     continue;
                 }
-                any |= push_into(&mut op.children[side], at, casts, filter);
+                any |= push_into(&mut op.children[side], &shape.children[side], at, casts, push);
             }
             any
         }
@@ -2249,7 +2392,9 @@ fn push_into(op: &mut LogicalOperator, column: usize, casts: &[(LogicalType, boo
             join_type: JoinType::Left | JoinType::Semi | JoinType::Anti | JoinType::Single,
             ..
         }
-        | K::MarkJoin { .. } => column < left_columns && push_into(&mut op.children[0], column, casts, filter),
+        | K::MarkJoin { .. } => {
+            column < shape.left_columns(op) && push_into(&mut op.children[0], &shape.children[0], column, casts, push)
+        }
         _ => false,
     }
 }
