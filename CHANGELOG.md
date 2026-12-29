@@ -94,6 +94,11 @@
 - A macro that a DEFAULT or CHECK of a table uses can no longer be dropped or replaced, which broke inserts once the database was opened again. `DROP MACRO ... CASCADE` drops the tables that use the macro, with their rows, but no longer those that only call another function of the same name ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 - Server: a query's turn is given back before its client has the result or the error, so with `queue_timeout_ms = 0` the client's next
   query is no longer refused because of the one that just ended ([#264](https://github.com/pintaildb/pintaildb/pull/264)).
+- **Very deeply nested JSON no longer ends the process.** `json_structure`, `json_contains`, `json_each`, `json_tree`, `json_extract`
+  with wildcards, `json_transform` and `read_json` overflowed the stack, `read_json` in a server at 1000 levels. The first four now
+  take up to 100,000 levels, and the structure of `json_transform` can have 3000; more is an error. What `read_json` finds more than
+  128 levels deep now has the type `JSON`, also where it was a nested type before (129 to about 4200 levels): a view, or an INSERT into
+  a nested column, that expects that type sees `JSON` there ([#268](https://github.com/pintaildb/pintaildb/pull/268)).
 
 ### Performance
 
