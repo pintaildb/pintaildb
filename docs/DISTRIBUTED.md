@@ -346,6 +346,11 @@ same plan. Measured on the build machine over 300 million rows with 8 threads on
 to four texts alone or with numbers of few different values, and 300 to 400 million with one of many (a price, a key); one
 thread by itself does 390 to 950 million. So a time can be off by about 1.7 times either way.
 
+For the 20 files the model now expects 0.90 s of one node, which meets the target, so it takes one instead of two (9.7 s and
+5.9 s when it counted the rows; the 13.5 s above are of the same query within another). Two workers are a little faster there,
+but take more CPU time. Grouped by four texts, the same rows count as 1.64 s and take 0.96 s. The plans of the 22 TPC-H queries
+at SF10 stay the same.
+
 ### 4.1 Pruning and runtime filters (the largest measured gains)
 
 Bytes never read beat every network optimization. Snowflake's min/max metadata skips 99.4% of
