@@ -92,6 +92,8 @@
 - Built-in types and the tables of foreign keys can be named with their database, as in `d.main.integer` and `REFERENCES d.parent(i)` ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 - With `show_behavior = 'setting'`, `SHOW main.t` no longer describes a table ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 - A macro that a DEFAULT or CHECK of a table uses can no longer be dropped or replaced, which broke inserts once the database was opened again. `DROP MACRO ... CASCADE` drops the tables that use the macro, with their rows, but no longer those that only call another function of the same name ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- Server: a query's turn is given back before its client has the result or the error, so with `queue_timeout_ms = 0` the client's next
+  query is no longer refused because of the one that just ended ([#264](https://github.com/pintaildb/pintaildb/pull/264)).
 
 ### Performance
 
