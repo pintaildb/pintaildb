@@ -96,7 +96,7 @@
   query is no longer refused because of the one that just ended ([#264](https://github.com/pintaildb/pintaildb/pull/264)).
 - **A VARIANT of more than 1000 levels can be read again.** It was saved whole, and then its column could not be read, a
   checkpoint failed, or the database did not open; such files open now, with their values. Parquet files with such values are
-  read, too ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
+  read, too ([#266](https://github.com/pintaildb/pintaildb/pull/266)).
 
 ### Performance
 
