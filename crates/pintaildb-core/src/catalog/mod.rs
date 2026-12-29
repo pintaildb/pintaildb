@@ -31,6 +31,7 @@ pub use fork::{CatalogVersions, Fork, RowVersions, TableOrigin, tick};
 pub use row_ids::{IdSet, MAX_ROW_ID, RowIds};
 pub use trigger::{TriggerCatalogEntry, TriggerEvent, TriggerForEach, TriggerTiming};
 pub use used_types::UsedType;
+pub(crate) use used_types::used_first;
 
 /// The name of the in-memory database's catalog.
 pub const DEFAULT_CATALOG: &str = "memory";
@@ -2775,7 +2776,7 @@ pub struct SchemaCatalogEntry {
 }
 
 /// A type of CREATE TYPE, and its comment.
-pub(crate) type TypeEntry = (LogicalType, Option<String>);
+pub(crate) type TypeEntry = (LogicalType, Option<String>, Option<Vec<UsedType>>);
 
 /// What to do when an entry being created already exists (`OnCreateConflict`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2845,7 +2846,7 @@ impl SchemaCatalogEntry {
     }
 
     pub fn get_type(&self, name: &str) -> Option<LogicalType> {
-        self.types.read().get(&key(name)).map(|(ty, _)| ty.clone())
+        self.types.read().get(&key(name)).map(|(ty, ..)| ty.clone())
     }
 
     /// How an entry names the schema it is in: a nested one by its path, which looks it up as
@@ -2912,7 +2913,14 @@ impl SchemaCatalogEntry {
     }
 
     /// `DuckSchemaEntry::CreateType`.
-    pub fn create_type(&self, name: &str, ty: LogicalType, on_conflict: OnCreateConflict) -> Result<()> {
+    /// `uses` are the user types it was made of, if that is known.
+    pub fn create_type(
+        &self,
+        name: &str,
+        ty: LogicalType,
+        uses: Option<Vec<UsedType>>,
+        on_conflict: OnCreateConflict,
+    ) -> Result<()> {
         let mut types = self.types.write();
         if types.contains_key(&key(name)) {
             match on_conflict {
@@ -2926,7 +2934,7 @@ impl SchemaCatalogEntry {
                 OnCreateConflict::Replace => {}
             }
         }
-        types.insert(key(name), (ty, None));
+        types.insert(key(name), (ty, None, uses));
         Ok(())
     }
 
@@ -2935,7 +2943,7 @@ impl SchemaCatalogEntry {
         self.types
             .read()
             .get(&key(name))
-            .and_then(|(_, comment)| comment.clone())
+            .and_then(|(_, comment, _)| comment.clone())
     }
 
     /// `COMMENT ON TYPE`: false if there is no such type.
@@ -2949,12 +2957,17 @@ impl SchemaCatalogEntry {
         }
     }
 
+    /// The user types that the type `name` was made of, or `None` where a file did not say it.
+    pub(crate) fn types_in(&self, name: &str) -> Option<Vec<UsedType>> {
+        self.types.read().get(&key(name)).and_then(|(.., uses)| uses.clone())
+    }
+
     /// The custom types, by name.
     pub fn type_entries(&self) -> Vec<(String, LogicalType)> {
         self.types
             .read()
             .iter()
-            .map(|(n, (t, _))| (n.clone(), t.clone()))
+            .map(|(n, (t, ..))| (n.clone(), t.clone()))
             .collect()
     }
 

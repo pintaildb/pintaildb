@@ -405,7 +405,7 @@ impl Binder<'_> {
     }
 
     /// The user types of this catalog that binding types found since the last call.
-    pub(crate) fn take_used_types(&self) -> Vec<UsedType> {
+    pub fn take_used_types(&self) -> Vec<UsedType> {
         std::mem::take(&mut *self.used_types.lock().expect("not poisoned"))
     }
 
