@@ -154,6 +154,9 @@ no more statements: "Database ... has been invalidated because writing its write
 after a checkpoint that failed. Everything confirmed before that is safe. Make room, then open the database again, or
 `DETACH` it and `ATTACH` it again if it was attached. A [server](../interfaces/server.md) has to be restarted.
 
+The same happens when a commit runs out of memory (`memory_limit`) while it is written to the log, or has a value that
+can't be written. Its error says "This change is not confirmed", and nothing of it is saved.
+
 If the disk is still full when the database is opened, it can only be read, and what is in the log stays there.
 
 The same happens when the log has a value that can't be read, which a `VARIANT` can be: every row is there, only reading
