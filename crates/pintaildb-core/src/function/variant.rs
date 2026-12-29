@@ -8,6 +8,7 @@ use super::cast::{CastMode, conversion_error};
 use super::nested::{bound_function, row_wise};
 use super::nested_casts::cast_value;
 use crate::planner::expression::{BoundExpr, BoundExprKind};
+use crate::stack;
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::variant::VariantNode;
@@ -808,7 +809,7 @@ fn contains_equal(haystack: &VariantNode, needle: &VariantNode) -> Result<bool> 
             for item in items {
                 let mut found = false;
                 for candidate in hay {
-                    if contains_equal(candidate, item)? {
+                    if stack::ensure(|| contains_equal(candidate, item))? {
                         found = true;
                         break;
                     }
@@ -823,7 +824,7 @@ fn contains_equal(haystack: &VariantNode, needle: &VariantNode) -> Result<bool> 
             for (key, item) in entries {
                 let mut found = false;
                 for (candidate_key, candidate) in hay {
-                    if candidate_key == key && contains_equal(candidate, item)? {
+                    if candidate_key == key && stack::ensure(|| contains_equal(candidate, item))? {
                         found = true;
                         break;
                     }
@@ -838,30 +839,20 @@ fn contains_equal(haystack: &VariantNode, needle: &VariantNode) -> Result<bool> 
     }
 }
 
-/// `RecursiveHaystackWalk`
+/// `RecursiveHaystackWalk`: whether the needle is anywhere in the haystack.
 fn haystack_walk(haystack: &VariantNode, needle: &VariantNode) -> Result<bool> {
-    if contains_equal(haystack, needle)? {
-        return Ok(true);
-    }
-    match haystack {
-        VariantNode::Array(items) => {
-            for item in items {
-                if haystack_walk(item, needle)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+    let mut pending = vec![haystack];
+    while let Some(node) = pending.pop() {
+        if contains_equal(node, needle)? {
+            return Ok(true);
         }
-        VariantNode::Object(children) => {
-            for (_, child) in children {
-                if haystack_walk(child, needle)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+        match node {
+            VariantNode::Array(items) => pending.extend(items.iter().rev()),
+            VariantNode::Object(children) => pending.extend(children.iter().rev().map(|(_, child)| child)),
+            _ => {}
         }
-        _ => Ok(false),
     }
+    Ok(false)
 }
 
 fn variant_contains(args: &DataChunk, result: &mut Vector) -> Result<()> {
