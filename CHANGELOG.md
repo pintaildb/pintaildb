@@ -34,9 +34,9 @@
   schema. Where a file does not say which type a table or another type uses, `DROP TYPE` is refused, with CASCADE too, and says
   what to drop first ([#261](https://github.com/pintaildb/pintaildb/pull/261)).
 - `DROP TYPE a` is refused while another type is made of `a`, such as `b` as `STRUCT(x a)`. **`DROP TYPE a CASCADE` deletes `b` and
-  the tables that use `b`, with their rows.** Tables stayed before if `a` was not an ENUM. After the file was opened again, they
-  still stay then, as the file does not record what `b` was made of. CASCADE also deletes tables of other schemas that use the
-  type, which stayed before ([#261](https://github.com/pintaildb/pintaildb/pull/261)).
+  the tables that use `b`, with their rows.** Tables stayed before if `a` was not an ENUM. CASCADE also deletes tables of other
+  schemas that use the type, which stayed before. After the file was opened again, both kinds of tables still stay, as the file
+  does not record these uses ([#261](https://github.com/pintaildb/pintaildb/pull/261)).
 - `DROP MACRO ... CASCADE` no longer deletes tables whose generated columns only call a built-in function, or a macro of another schema, with the same name ([#240](https://github.com/pintaildb/pintaildb/pull/240)).
 - Macros with parameter types can use an aggregate on a column, such as `CREATE MACRO total(x BIGINT) AS sum(x)`, instead of failing with a GROUP BY error ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - In lambdas, `x.f()` on the parameter `x` no longer uses a column or schema of that name, and window functions that read a lambda parameter are refused with a clear error ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
