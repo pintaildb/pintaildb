@@ -91,6 +91,27 @@ Or build it from the repository root with its `Dockerfile`:
 docker build -t pintaildb-server .
 ```
 
+## Shell with Docker
+
+Each release after 0.3 also publishes an image of the shell, `pintaildb`:
+
+```bash
+docker run --rm -it pintaildb/pintaildb-cli
+```
+
+To work on files of your own, mount their folder at `/data`, where the shell starts:
+
+```bash
+docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD:/data" pintaildb/pintaildb-cli shop.db
+```
+
+Its [page on Docker Hub](https://hub.docker.com/r/pintaildb/pintaildb-cli) shows how to run a script, use a pipe and open
+the notebook. To build it from the repository root:
+
+```bash
+docker build -f Dockerfile.cli -t pintaildb-cli .
+```
+
 ## Check that it works
 
 ```bash

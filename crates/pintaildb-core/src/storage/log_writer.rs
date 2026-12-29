@@ -697,6 +697,8 @@ pub struct WriteAheadLog {
     last_commit_updates: bool,
     /// of an encrypted file, whose log is encrypted as well
     encryption: Option<super::encryption::FileEncryption>,
+    /// see [`Self::is_behind`]
+    behind: bool,
     /// see [`Self::leave_room`]
     room: Option<usize>,
     keep_part: bool,
@@ -1189,9 +1191,11 @@ impl WriteAheadLog {
         flush: bool,
         before_write: &mut dyn FnMut(bool) -> Result<()>,
     ) -> Result<bool> {
+        self.behind = false;
         let current = Durable::of(catalog);
         let version = self.version;
         super::serialization::to_stored::for_version(version, || self.check_storable(catalog, name, &current))?;
+        self.behind = true;
         let mut records = crate::execution::profiler::time_metric("storage.commit_local_storage_latency", || {
             self.differences(catalog, name, &current, block_size, ahead)
         })?;
@@ -1209,6 +1213,12 @@ impl WriteAheadLog {
         self.append(path, &records.0)?;
         self.entries += records.2;
         Ok(true)
+    }
+
+    /// Whether the last [`Self::commit`], which failed, may have counted changes as logged that aren't in the file. It
+    /// has not if it failed as something can't be stored: then all of it is logged by the next commit that succeeds.
+    pub fn is_behind(&self) -> bool {
+        self.behind
     }
 
     /// A commit of a database that writes no log (`RECOVERY_MODE NO_WAL_WRITES`): what is durable moves on, and the

@@ -1,8 +1,9 @@
 name: Docker Hub page
 
-# Puts the description of the server's image on Docker Hub, from crates/pintaildb-server/docker/DOCKERHUB.md. Every
-# release calls it once its image is published (release.yml). Run by hand on main, it changes the page without a release.
-# A pull request that changes the page only checks it against Docker Hub's limits.
+# Puts the descriptions of the two images on Docker Hub: the server's from crates/pintaildb-server/docker/DOCKERHUB.md,
+# the shell's from crates/pintaildb-cli/docker/DOCKERHUB.md. Every release calls it once its images are published
+# (release.yml). Run by hand on main, it changes the pages without a release. A pull request that changes a page only
+# checks it against Docker Hub's limits.
 #
 # It needs the repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN; the token's scope must be "Read, Write, Delete".
 on:
@@ -13,6 +14,7 @@ on:
       - crates/pintaildb-server/docker/DOCKERHUB.md
       - crates/pintaildb-server/docker/default.toml
       - crates/pintaildb-server/docker/publish-page.sh
+      - crates/pintaildb-cli/docker/DOCKERHUB.md
       - .github/workflows/dockerhub-page.yml
 
 permissions:
@@ -20,15 +22,22 @@ permissions:
 
 jobs:
   page:
+    name: ${{ matrix.kind }} page
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [server, cli]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Check the page
-        run: crates/pintaildb-server/docker/publish-page.sh --check
+        run: crates/pintaildb-server/docker/publish-page.sh --check ${{ matrix.kind }}
       - name: Publish the page
         if: github.event_name != 'pull_request'
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          IMAGE: ${{ vars.DOCKERHUB_IMAGE || 'pintaildb/pintaildb-server' }}
-        run: crates/pintaildb-server/docker/publish-page.sh "$IMAGE"
+          IMAGE: >-
+            ${{ matrix.kind == 'server' && (vars.DOCKERHUB_IMAGE || 'pintaildb/pintaildb-server')
+            || (vars.DOCKERHUB_CLI_IMAGE || 'pintaildb/pintaildb-cli') }}
+        run: crates/pintaildb-server/docker/publish-page.sh "$IMAGE" ${{ matrix.kind }}

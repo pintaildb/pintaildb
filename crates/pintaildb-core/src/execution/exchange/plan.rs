@@ -12,7 +12,7 @@
 
 use super::forced::{FORCED_BYTE_CAP, forced_encoding};
 use super::skip::fragment_sink;
-use super::workers::{Ran, Work, WorkFragment, Workers, partitioning_of, run_here};
+use super::workers::{Ran, Reports, Work, WorkFragment, Workers, partitioning_of, run_here};
 use super::{
     ExchangeId, ExchangeLocation, ExchangeSpec, ExchangeTransport, Fragment, FragmentContext, InMemoryTransport,
     PhysicalExchangeSource, run_fragments,
@@ -204,6 +204,7 @@ pub(crate) fn create_exchange(
         types,
         transport,
         shown: shown_count,
+        shown_writes: Arc::new(shown_writes),
         copy_of,
         fragments: Arc::new(all),
         reads: Arc::new(reads),
@@ -219,6 +220,7 @@ pub(crate) fn create_exchange(
         }),
         exchanges,
         running: Arc::new(AtomicBool::new(false)),
+        uncounted: Arc::default(),
     })
 }
 
@@ -383,6 +385,13 @@ enum SerialScanSplit {
 }
 
 impl PhysicalScanSplit {
+    /// A profile shows the split with what its scan tells of itself: the bytes it read.
+    fn show_scan(&self) {
+        if let Some(profiler) = crate::execution::profiler::current() {
+            profiler.add_copy(self, self.scan.as_ref());
+        }
+    }
+
     /// The runs of the scan's own morsels that are this copy's, where its morsels are the same whoever reads them.
     fn morsels(&self) -> Option<(SharedSourceState, usize)> {
         let (scan, count) = self.scan.parallel_source()?;
@@ -466,6 +475,7 @@ impl PhysicalOperator for PhysicalScanSplit {
         }
     }
     fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
+        self.show_scan();
         match self.scan.share_source(self.partition, self.partitions) {
             Ok(Some((scan, count))) => {
                 let morsels = (0..count).collect();
@@ -495,8 +505,8 @@ impl PhysicalOperator for PhysicalScanSplit {
     fn row_groups_scanned(&self) -> Option<(usize, usize)> {
         self.scan.row_groups_scanned()
     }
-    fn files_read(&self) -> Option<usize> {
-        self.scan.files_read()
+    fn files_opened(&self) -> Option<Vec<u32>> {
+        self.scan.files_opened()
     }
     fn dynamic_filters(&self) -> Option<String> {
         self.scan.dynamic_filters()
@@ -524,6 +534,8 @@ pub struct PhysicalFragmentGather {
     /// the partitions of exchanges that each fragment reads, which nobody reads once it has ended
     reads: Arc<Vec<Vec<(ExchangeId, usize)>>>,
     shown: usize,
+    /// the exchange that each shown fragment writes, which says what the work of workers is a copy of
+    shown_writes: Arc<Vec<u32>>,
     /// of each fragment after the first `shown`, the one of those it is a copy of: a profile shows the shown one with
     /// what all of its copies did
     copy_of: Vec<usize>,
@@ -535,7 +547,10 @@ pub struct PhysicalFragmentGather {
     reader: PhysicalExchangeSource,
     /// whether a run has the exchanges open: they are opened by one at a time
     running: Arc<AtomicBool>,
+    /// whether the last run of a profiled query stopped before its workers said what they did
+    uncounted: Arc<AtomicBool>,
 }
+
 /// One run of a [`PhysicalFragmentGather`]'s fragments. Dropped before they are done (the query stopped reading, or
 /// failed), it fails the exchanges so that the fragments stop, and waits for them; then it closes the exchanges.
 struct GatherRun {
@@ -654,22 +669,38 @@ impl PhysicalFragmentGather {
         let reads = Arc::clone(&self.reads);
         let interrupt = pintaildb_common::interrupt::state();
         let own = workers::for_fragments();
+        let (shown_writes, uncounted) = (Arc::clone(&self.shown_writes), Arc::clone(&self.uncounted));
+        uncounted.store(false, Ordering::Relaxed);
         let handle = std::thread::Builder::new()
             .name("pintaildb-fragments".into())
             .spawn(move || {
                 let run = || {
                     if let Some((workers, work)) = remote {
                         // workers in this process read files as the statement does, and log that where it does
-                        return with_file_system(context.file_system.clone(), || {
+                        let profiler = &context.profiler;
+                        let reports = profiler.is_some().then(Reports::default);
+                        let ran = with_file_system(context.file_system.clone(), || {
                             with_file_logger(context.file_logger.clone(), || {
-                                match workers.run(&work, interrupt.clone())? {
+                                match workers.run(&work, interrupt.clone(), reports.as_ref())? {
                                     Ran::OnWorkers => Ok(()),
                                     Ran::Nowhere => {
-                                        run_here(&work, &transport, Arc::clone(&context.memory), &interrupt)
+                                        let memory = Arc::clone(&context.memory);
+                                        run_here(&work, &transport, memory, &interrupt, reports.as_ref())
                                     }
                                 }
                             })
                         });
+                        if let (Some(profiler), Some(reports)) = (profiler, reports) {
+                            // a run that failed may be run again, and would count twice
+                            uncounted.store(ran.is_err(), Ordering::Relaxed);
+                            for (at, report) in reports.into_inner().iter().filter(|_| ran.is_ok()) {
+                                let writes = work.fragments[*at].writes;
+                                if let Some(shown) = shown_writes.iter().position(|&shown| shown == writes) {
+                                    profiler.add_report(fragments[shown].as_ref(), report);
+                                }
+                            }
+                        }
+                        return ran;
                     }
                     context.enter(|| {
                         let fragments: Vec<Fragment<'_>> = fragments
@@ -707,10 +738,14 @@ impl PhysicalOperator for PhysicalFragmentGather {
         "FRAGMENT_GATHER"
     }
     fn explain_details(&self) -> Vec<String> {
-        vec![
+        let mut details = vec![
             format!("Exchanges: {}", self.exchanges.len()),
             format!("Fragments: {}", self.fragments.len()),
-        ]
+        ];
+        if self.uncounted.load(Ordering::Relaxed) {
+            details.push("Rows Below: not counted, the query ended before the workers".to_string());
+        }
+        details
     }
     fn children(&self) -> &[Box<dyn PhysicalOperator>] {
         &self.fragments[..self.shown]

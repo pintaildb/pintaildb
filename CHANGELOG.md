@@ -11,6 +11,9 @@
 
 ### New features
 
+- **The shell as a Docker image:** releases publish `pintaildb/pintaildb-cli` beside the server's image, for linux/amd64 and
+  linux/arm64: `docker run --rm -it pintaildb/pintaildb-cli`
+  ([#274](https://github.com/pintaildb/pintaildb/pull/274)).
 - **Models from XGBoost:** `import_model(content)` turns a file that XGBoost saved (JSON or UBJSON) into a model, and `predict`,
   `predict_class` and `predict_proba` use it, with no Python needed ([#232](https://github.com/pintaildb/pintaildb/pull/232)).
 - **Linear discriminant analysis:** `lda(label, [a, b])` learns to tell classes apart whose inputs move together; `lda_predict` and
@@ -21,6 +24,9 @@
 
 ### Fixes
 
+- On a cluster, `EXPLAIN ANALYZE` and profiles show the rows, bytes and files of the parts that ran on workers, summed over all
+  of them; they showed 0 rows. The JSON form keeps all parts of such a plan, below a new `FRAGMENT_GATHER`
+  ([#271](https://github.com/pintaildb/pintaildb/pull/271)).
 - **DELETE, UPDATE and TRUNCATE no longer change a table of another database.** `DELETE FROM b.main.t`, where the attached
   database `b` has no table `t`, emptied the table `t` of the default database without an error, in all versions from 0.1.0
   to 0.3.0. It is an error now, and so is reading `b.main.t` ([#252](https://github.com/pintaildb/pintaildb/pull/252)).
@@ -96,18 +102,30 @@
 - A macro that a DEFAULT or CHECK of a table uses can no longer be dropped or replaced, which broke inserts once the database was opened again. `DROP MACRO ... CASCADE` drops the tables that use the macro, with their rows, but no longer those that only call another function of the same name ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 - Server: a query's turn is given back before its client has the result or the error, so with `queue_timeout_ms = 0` the client's next
   query is no longer refused because of the one that just ended ([#264](https://github.com/pintaildb/pintaildb/pull/264)).
+- **A VARIANT of more than 1000 levels can be read again.** It was saved whole, and then its column could not be read, a
+  checkpoint failed, or the database did not open; such files open now, with their values. Parquet files with such values are
+  read, too ([#266](https://github.com/pintaildb/pintaildb/pull/266)).
+- A database whose write-ahead log has a damaged value can only be read, and a write or `CHECKPOINT` now names the table and the
+  reason. The manual says how to copy the other rows to a new database ([#276](https://github.com/pintaildb/pintaildb/pull/276)).
+- **A COMMIT that fails for want of memory leaves nothing behind.** With `CREATE INDEX` or an update of a table with a STRUCT column in
+  the transaction, it reported "Out of Memory", and yet the transaction was saved in part or whole. Rows changed after it could be
+  wrong after a crash. The database closes now until it is opened again (a server has to be restarted), with all that was
+  confirmed ([#277](https://github.com/pintaildb/pintaildb/pull/277)).
 - Queries that join about 75 or more tables on one key no longer take seconds to minutes to plan, twice as long with each further
   table ([#267](https://github.com/pintaildb/pintaildb/pull/267)).
 - **Very deeply nested JSON no longer ends the process.** `json_structure`, `json_contains`, `json_each`, `json_tree`, `json_extract`
   with wildcards, `json_transform` and `read_json` overflowed the stack, `read_json` in a server at 1000 levels. The first four now
-  take up to 100,000 levels, and the structure of `json_transform` can have 3000; more is an error. What `read_json` finds more than
-  128 levels deep now has the type `JSON`, also where it was a nested type before (129 to about 4200 levels): a view, or an INSERT into
-  a nested column, that expects that type sees `JSON` there ([#268](https://github.com/pintaildb/pintaildb/pull/268)).
+  take up to 100,000 levels (`json_contains` and `json_each` took about 177,000 before), and the structure of `json_transform` can
+  have 3000; more is an error. What `read_json` finds more than 128 levels deep now has the type `JSON`, also where it was a nested
+  type before (129 to about 4200 levels): a view, or an INSERT into a nested column, that expects that type sees `JSON` there
+  ([#268](https://github.com/pintaildb/pintaildb/pull/268)).
 
 ### Performance
 
 - On a cluster, a `GROUP BY` of texts that the Parquet scan adds up by itself is no longer sent to workers when one machine is
   fast enough: the planner expected about 10 s for a query that takes 0.8 s ([#265](https://github.com/pintaildb/pintaildb/pull/265)).
+- A cluster takes fewer workers for a query where fewer are fast enough: the planner expected most queries to take longer than
+  they do now ([#279](https://github.com/pintaildb/pintaildb/pull/279)).
 - `GROUP BY` over a large key range where a filter leaves few rows no longer takes up to ten times as long in some
   runs as in others ([#248](https://github.com/pintaildb/pintaildb/pull/248)).
 - On Macs with Apple silicon, large aggregates over a table in a database file now run on the GPU by default where that is

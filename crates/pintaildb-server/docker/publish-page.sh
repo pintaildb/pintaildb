@@ -1,16 +1,28 @@
 #!/usr/bin/env bash
-# Puts the image's page on Docker Hub: the short description below and DOCKERHUB.md as the overview.
+# Puts an image's page on Docker Hub: a short description from below and a DOCKERHUB.md as the overview. The image is
+# the server's (server, the default) or the shell's (cli).
 #
-#   crates/pintaildb-server/docker/publish-page.sh --check                      only checks Docker Hub's limits
-#   crates/pintaildb-server/docker/publish-page.sh pintaildb/pintaildb-server   publishes the page
+#   crates/pintaildb-server/docker/publish-page.sh --check [server|cli]                only checks Docker Hub's limits
+#   crates/pintaildb-server/docker/publish-page.sh pintaildb/pintaildb-server          publishes the server's page
+#   crates/pintaildb-server/docker/publish-page.sh pintaildb/pintaildb-cli cli         publishes the shell's page
 #
 # Publishing needs DOCKERHUB_USERNAME and DOCKERHUB_TOKEN in the environment; the token must have the scope
 # "Read, Write, Delete", as Docker Hub lets no smaller one change a page. .github/workflows/dockerhub-page.yml runs this.
 set -euo pipefail
 
-target=${1:?usage: publish-page.sh --check | <namespace>/<image>}
-short='Fast analytical SQL database: Postgres protocol, a notebook in the browser, TLS and backups'
-page=$(dirname "$0")/DOCKERHUB.md
+target=${1:?usage: publish-page.sh --check|<namespace>/<image> [server|cli]}
+kind=${2:-server}
+case $kind in
+    server)
+        short='Fast analytical SQL database: Postgres protocol, a notebook in the browser, TLS and backups'
+        page=$(dirname "$0")/DOCKERHUB.md ;;
+    cli)
+        short='The PintailDB shell: fast analytical SQL on CSV, Parquet, JSON and database files'
+        page=$(dirname "$0")/../../pintaildb-cli/docker/DOCKERHUB.md ;;
+    *)
+        echo "Docker Hub page: the image is server or cli, not $kind" >&2
+        exit 1 ;;
+esac
 api=${DOCKERHUB_API:-https://hub.docker.com/v2}
 
 fail() {
@@ -27,7 +39,8 @@ if grep -nE '\]\(' "$page" | grep -vE '\]\((https://|#)'; then
     fail "the links above are not https:// addresses"
 fi
 # the page shows the default configuration, which must be the image's
-[[ "$(<"$page")" == *"$(<"$(dirname "$0")/default.toml")"* ]] || fail "$page does not show default.toml as it is"
+[ "$kind" != server ] || [[ "$(<"$page")" == *"$(<"$(dirname "$0")/default.toml")"* ]] \
+    || fail "$page does not show default.toml as it is"
 if [ "$target" = --check ]; then
     echo "Docker Hub page: ok"
     exit 0
