@@ -309,6 +309,13 @@ docker compose down -v
 This removes the containers, the network, and the volume with the server's databases. The folder with your
 files stays.
 
+## A shorter setup for local files
+
+To try workers on local files, without TLS or a web server, let all containers share one network. A small idle
+container, for example `net`, publishes the ports, and the server and the workers use
+`network_mode: "service:net"`. They then reach each other at `127.0.0.1`, and each needs the data folder
+mounted at the same path. This works on one machine only.
+
 ## Common problems
 
 | What you see | What to do |
