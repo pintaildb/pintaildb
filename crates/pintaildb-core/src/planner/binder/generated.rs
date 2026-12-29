@@ -54,6 +54,19 @@ pub(super) fn no_positions(expr: &Expr, message: &str) -> Result<()> {
     }
 }
 
+/// `ConstantBinder` for the clause "DEFAULT value": a DEFAULT has no subquery. One that reads a table finds it no more once
+/// the database is opened again, and a file can't hold all of them, such as `SHOW TABLES`.
+pub(super) fn no_subqueries_in_default(default: &Expr) -> Result<()> {
+    let mut found = false;
+    visit_expr_mut(&mut default.clone(), &mut |e| {
+        found |= matches!(e.kind, ExprKind::Subquery { .. })
+    });
+    match found {
+        true => Err(binder_error("DEFAULT value cannot contain subqueries")),
+        false => Ok(()),
+    }
+}
+
 /// Starts the name of a column that is referred to by its position in the table.
 pub(super) const POSITIONAL_COLUMN: &str = "\u{1}#";
 

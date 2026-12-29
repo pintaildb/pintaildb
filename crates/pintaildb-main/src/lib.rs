@@ -10190,6 +10190,12 @@ impl ClientContext {
             })
         };
         for function in &mut macros {
+            // `BindCreateFunctionInfo` keeps the types, not their names: the macro stays as it is when one of them is
+            // dropped or made anew, and it can be saved without what only this session knows
+            let types = function.parameters.iter_mut().map(|p| &mut p.parameter_type);
+            for ty in types.chain([&mut function.return_type]).flatten() {
+                *ty = pintaildb_parser::ast::CastType::Resolved(binder.bind_type(ty)?);
+            }
             match &mut function.body {
                 pintaildb_parser::ast::MacroBody::Scalar(body) => to_keyword(body),
                 pintaildb_parser::ast::MacroBody::Table(body) => {
