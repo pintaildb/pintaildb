@@ -96,6 +96,9 @@ pub struct Behaviour {
     pub most_lists_in_flight: AtomicUsize,
     /// every request for one of these paths (`/name`) gets this status, or no answer where that is empty
     pub refuse_paths: Mutex<HashMap<String, &'static str>>,
+    /// a request for one of these paths (`/name`), or with one of these methods for one (`PUT /name`), gets a 307 to the
+    /// URL
+    pub redirects: Mutex<HashMap<String, String>>,
     /// a file is only given where what follows its name is this (`token=...`), otherwise 401
     pub token: Mutex<Option<&'static str>>,
     /// HEAD is answered with 405
@@ -340,8 +343,19 @@ impl TestServer {
                     .is_ok()
             };
             let completion = method == "POST" && path.contains("uploadId=");
+            let redirect = {
+                let redirects = self.behaviour.redirects.lock().unwrap();
+                let name = path.split('?').next().unwrap_or_default();
+                let location = redirects
+                    .get(name)
+                    .or_else(|| redirects.get(&format!("{method} {name}")));
+                location.map(|location| {
+                    format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
+                })
+            };
             let response = match self.check_signature(&method, &path, &headers, &body) {
                 Some(refusal) => refusal,
+                None if redirect.is_some() => redirect.unwrap_or_default().into_bytes(),
                 None if taken(&self.behaviour.time_out_next) => {
                     Self::s3_error("400 Bad Request", "RequestTimeout", "", "")
                 }
