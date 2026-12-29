@@ -97,11 +97,14 @@
 - **A VARIANT of more than 1000 levels can be read again.** It was saved whole, and then its column could not be read, a
   checkpoint failed, or the database did not open; such files open now, with their values. Parquet files with such values are
   read, too ([#266](https://github.com/pintaildb/pintaildb/pull/266)).
+- Queries that join about 75 or more tables on one key no longer take seconds to minutes to plan, twice as long with each further
+  table ([#267](https://github.com/pintaildb/pintaildb/pull/267)).
 - **Very deeply nested JSON no longer ends the process.** `json_structure`, `json_contains`, `json_each`, `json_tree`, `json_extract`
   with wildcards, `json_transform` and `read_json` overflowed the stack, `read_json` in a server at 1000 levels. The first four now
   take up to 100,000 levels (`json_contains` and `json_each` took about 177,000 before), and the structure of `json_transform` can
-  have 3000; more is an error. What `read_json` finds more than 128 levels deep now has the type `JSON`, also where it was a nested type before (129 to about 4200 levels): a view, or an INSERT into
-  a nested column, that expects that type sees `JSON` there ([#268](https://github.com/pintaildb/pintaildb/pull/268)).
+  have 3000; more is an error. What `read_json` finds more than 128 levels deep now has the type `JSON`, also where it was a nested
+  type before (129 to about 4200 levels): a view, or an INSERT into a nested column, that expects that type sees `JSON` there
+  ([#268](https://github.com/pintaildb/pintaildb/pull/268)).
 
 ### Performance
 
