@@ -24,7 +24,7 @@
 
 ### Fixes
 
-- With `temp_directory` set to `''`, a window function that needs more than `memory_limit` now fails with an out-of-memory error. Queries that ran past the limit before may now fail; set a `temp_directory` or raise `memory_limit`.
+- With `temp_directory` set to `''`, a window function that needs more than `memory_limit` now fails with an out-of-memory error. Queries that ran past the limit before may now fail; set a `temp_directory` or raise `memory_limit` ([#290](https://github.com/pintaildb/pintaildb/pull/290)).
 - A query whose file is replaced or written over while it reads it now says so and asks to run it again. For Parquet files the
   error was a confusing one such as `Unexpected PageType`, or the result mixed the old and the new file without an error. On a
   cluster, workers that found different versions of a file (Parquet, CSV or JSON) are noticed too ([#287](https://github.com/pintaildb/pintaildb/pull/287)).
