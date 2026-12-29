@@ -8,6 +8,7 @@ use super::nested::{bound_function, row_wise};
 use crate::execution::expression_executor::evaluate_scalar;
 use crate::execution::json_scan::{Formats, formatted_value};
 use crate::planner::expression::BoundExpr;
+use crate::stack;
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, Vector};
@@ -289,63 +290,36 @@ fn collect_key<'a>(value: &'a Json, key: &str, rest: &[Step], out: &mut Vec<&'a 
     }
 }
 
-fn walk<'a>(value: &'a Json, steps: &[Step], out: &mut Vec<&'a Json>) {
-    let Some((step, rest)) = steps.split_first() else {
-        out.push(value);
-        return;
-    };
-    match step {
-        Step::Key(key) => {
-            if let Json::Object(items) = value
-                && let Some((_, found)) = items.iter().find(|(k, _)| k == key)
-            {
-                walk(found, rest, out);
-            }
-        }
-        Step::Index(index) => match value {
-            Json::Array(items) => {
-                if let Some(item) = items.get(*index) {
-                    walk(item, rest, out);
-                }
-            }
-            Json::Object(items) => {
+fn walk<'a>(mut value: &'a Json, mut steps: &[Step], out: &mut Vec<&'a Json>) {
+    // a path can be longer than a stack is deep: only the steps with many values recurse
+    while let Some((step, rest)) = steps.split_first() {
+        let found = match (step, value) {
+            (Step::Key(key), Json::Object(items)) => items.iter().find(|(k, _)| k == key).map(|(_, found)| found),
+            (Step::Index(index), Json::Array(items)) => items.get(*index),
+            (Step::Index(index), Json::Object(items)) => {
                 let key = index.to_string();
-                if let Some((_, found)) = items.iter().find(|(k, _)| *k == key) {
-                    walk(found, rest, out);
-                }
+                items.iter().find(|(k, _)| *k == key).map(|(_, found)| found)
             }
-            _ => {}
-        },
-        Step::ReverseIndex(index) => {
-            if let Json::Array(items) = value {
-                let position = if *index == 0 {
-                    Some(0)
-                } else {
-                    items.len().checked_sub(*index)
-                };
-                if let Some(item) = position.and_then(|p| items.get(p)) {
-                    walk(item, rest, out);
-                }
+            (Step::ReverseIndex(0), Json::Array(items)) => items.first(),
+            (Step::ReverseIndex(index), Json::Array(items)) => {
+                items.len().checked_sub(*index).and_then(|position| items.get(position))
             }
-        }
-        Step::Append => {}
-        Step::AllKeys => {
-            if let Json::Object(items) = value {
-                for (_, item) in items {
-                    walk(item, rest, out);
-                }
+            (Step::AllKeys, Json::Object(items)) => {
+                return stack::ensure(|| items.iter().for_each(|(_, item)| walk(item, rest, out)));
             }
-        }
-        Step::AllItems => {
-            if let Json::Array(items) = value {
-                for item in items {
-                    walk(item, rest, out);
-                }
+            (Step::AllItems, Json::Array(items)) => {
+                return stack::ensure(|| items.iter().for_each(|item| walk(item, rest, out)));
             }
-        }
-        Step::RecursiveWildcard => collect_recursive(value, rest, out),
-        Step::RecursiveKey(key) => collect_key(value, key, rest, out),
+            (Step::RecursiveWildcard, _) => return stack::ensure(|| collect_recursive(value, rest, out)),
+            (Step::RecursiveKey(key), _) => return stack::ensure(|| collect_key(value, key, rest, out)),
+            _ => None,
+        };
+        let Some(found) = found else {
+            return;
+        };
+        (value, steps) = (found, rest);
     }
+    out.push(value);
 }
 
 fn single<'a>(value: &'a Json, path: &Path) -> Option<&'a Json> {
@@ -1129,7 +1103,8 @@ pub(crate) fn with_stack_for<T: Send>(text: &str, work: impl FnOnce() -> Result<
     })
 }
 
-/// `json_structure`, and what `read_json` infers.
+/// `json_structure`, and what `read_json` infers. A document can nest deeper than a stack goes, so what recurses here
+/// makes room for itself.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Structure {
     Null,
@@ -1170,25 +1145,25 @@ impl Structure {
             Json::Int(_) => Structure::Scalar("BIGINT"),
             Json::Real(_) | Json::Raw(_) => Structure::Scalar("DOUBLE"),
             Json::Str(_) => Structure::Scalar("VARCHAR"),
-            Json::Array(items) => {
+            Json::Array(items) => stack::ensure(|| {
                 let mut element = Structure::Null;
                 for item in items {
                     element =
                         element.merge_with(Structure::of_options(item, case_insensitive, geojson), case_insensitive);
                 }
                 Structure::List(Box::new(element))
-            }
-            Json::Object(items) => {
+            }),
+            Json::Object(items) => stack::ensure(|| {
                 let mut fields: Vec<(String, Structure)> = Vec::with_capacity(items.len());
                 for (key, value) in items {
                     let structure = Structure::of_options(value, case_insensitive, geojson);
                     match fields.iter_mut().find(|(k, _)| same(k, key)) {
-                        Some((_, existing)) => *existing = existing.clone().merge_with(structure, case_insensitive),
+                        Some((_, existing)) => existing.merge_in(structure, case_insensitive),
                         None => fields.push((key.clone(), structure)),
                     }
                 }
                 Structure::Object(fields)
-            }
+            }),
         }
     }
 
@@ -1196,7 +1171,13 @@ impl Structure {
         self.merge_with(other, false)
     }
 
-    pub fn merge_with(self, other: Structure, case_insensitive: bool) -> Structure {
+    pub fn merge_with(mut self, other: Structure, case_insensitive: bool) -> Structure {
+        self.merge_in(other, case_insensitive);
+        self
+    }
+
+    /// Makes this the structure of its own values and those of `other`.
+    fn merge_in(&mut self, mut other: Structure, case_insensitive: bool) {
         let same = |a: &str, b: &str| {
             if case_insensitive {
                 a.eq_ignore_ascii_case(b)
@@ -1204,29 +1185,32 @@ impl Structure {
                 a == b
             }
         };
-        match (self, other) {
-            (Structure::Null, other) | (other, Structure::Null) => other,
+        match (&mut *self, &mut other) {
+            (_, Structure::Null) => {}
+            (Structure::Null, _) => *self = other,
             (Structure::Scalar(a), Structure::Scalar(b)) => {
                 if a == b {
-                    return Structure::Scalar(a);
+                    return;
                 }
-                match (a, b) {
+                *self = match (*a, *b) {
                     ("UBIGINT", "BIGINT") | ("BIGINT", "UBIGINT") => Structure::Scalar("BIGINT"),
                     ("UBIGINT" | "BIGINT", "DOUBLE") | ("DOUBLE", "UBIGINT" | "BIGINT") => Structure::Scalar("DOUBLE"),
                     _ => Structure::Mixed,
-                }
+                };
             }
-            (Structure::List(a), Structure::List(b)) => Structure::List(Box::new(a.merge_with(*b, case_insensitive))),
-            (Structure::Object(mut a), Structure::Object(b)) => {
-                for (key, value) in b {
+            (Structure::List(a), Structure::List(b)) => {
+                let b = std::mem::replace(&mut **b, Structure::Null);
+                stack::ensure(|| a.merge_in(b, case_insensitive));
+            }
+            (Structure::Object(a), Structure::Object(b)) => stack::ensure(|| {
+                for (key, value) in std::mem::take(b) {
                     match a.iter_mut().find(|(k, _)| same(k, &key)) {
-                        Some((_, existing)) => *existing = existing.clone().merge_with(value, case_insensitive),
+                        Some((_, existing)) => existing.merge_in(value, case_insensitive),
                         None => a.push((key, value)),
                     }
                 }
-                Structure::Object(a)
-            }
-            _ => Structure::Mixed,
+            }),
+            _ => *self = Structure::Mixed,
         }
     }
 
@@ -1234,10 +1218,12 @@ impl Structure {
         match self {
             Structure::Null => Json::Str("NULL".to_string()),
             Structure::Scalar(name) => Json::Str((*name).to_string()),
-            Structure::List(element) => Json::Array(vec![element.to_json()]),
+            Structure::List(element) => stack::ensure(|| Json::Array(vec![element.to_json()])),
             // an empty object has no structure of its own
             Structure::Object(fields) if fields.is_empty() => Json::Str("JSON".to_string()),
-            Structure::Object(fields) => Json::Object(fields.iter().map(|(k, v)| (k.clone(), v.to_json())).collect()),
+            Structure::Object(fields) => {
+                stack::ensure(|| Json::Object(fields.iter().map(|(k, v)| (k.clone(), v.to_json())).collect()))
+            }
             Structure::Mixed => Json::Str("JSON".to_string()),
         }
     }
@@ -1278,12 +1264,44 @@ impl Structure {
     }
 }
 
-/// Types in a `json_transform` structure.
-fn structure_type(json: &Json, parse_type: &dyn Fn(&str) -> Result<LogicalType>) -> Result<LogicalType> {
+/// Takes the lists and objects apart one at a time, as the drop of a [`Json`] does.
+impl Drop for Structure {
+    fn drop(&mut self) {
+        fn take(structure: &mut Structure, nested: &mut Vec<Structure>) {
+            let mut keep = |child: &mut Structure| {
+                if matches!(child, Structure::List(_) | Structure::Object(_)) {
+                    nested.push(std::mem::replace(child, Structure::Null));
+                }
+            };
+            match structure {
+                Structure::List(element) => keep(element),
+                Structure::Object(fields) => fields.iter_mut().for_each(|(_, field)| keep(field)),
+                _ => {}
+            }
+        }
+        let mut nested = Vec::new();
+        take(self, &mut nested);
+        while let Some(mut structure) = nested.pop() {
+            take(&mut structure, &mut nested);
+        }
+    }
+}
+
+/// How deep the structure of `json_transform` goes at most: what plans, runs and copies the type made of it recurses over
+/// it, also in worker threads, where a type of some 4000 levels does not fit.
+const MAX_TYPE_DEPTH: usize = 3000;
+
+/// Types in a `json_transform` structure, `depth` levels into it.
+fn structure_type(json: &Json, depth: usize, parse_type: &dyn Fn(&str) -> Result<LogicalType>) -> Result<LogicalType> {
+    if depth > MAX_TYPE_DEPTH {
+        return Err(binder_error(format!(
+            "JSON structure exceeds the maximum depth of {MAX_TYPE_DEPTH}"
+        )));
+    }
     match json {
         Json::Str(name) => parse_type(name),
         Json::Array(items) => match items.as_slice() {
-            [item] => Ok(LogicalType::list(structure_type(item, parse_type)?)),
+            [item] => stack::ensure(|| structure_type(item, depth + 1, parse_type)).map(LogicalType::list),
             _ => Err(binder_error("Too many values in array of JSON structure")),
         },
         Json::Object(items) if !items.is_empty() => {
@@ -1299,7 +1317,8 @@ fn structure_type(json: &Json, parse_type: &dyn Fn(&str) -> Result<LogicalType>)
                         format!("Duplicate keys in object in JSON structure: {}", value.text()),
                     ));
                 }
-                fields.push((key.clone(), structure_type(value, parse_type)?));
+                let ty = stack::ensure(|| structure_type(value, depth + 1, parse_type))?;
+                fields.push((key.clone(), ty));
             }
             Ok(LogicalType::struct_type(fields))
         }
@@ -1386,6 +1405,36 @@ fn document(value: &Value) -> Result<Option<Json>> {
         return value_to_json(value).map(Some);
     }
     parsed(&value.try_to_string()?).map(Some)
+}
+
+/// How deep a document nests at most for the functions that recurse over it. Each level takes some hundred bytes of
+/// stack, which `memory_limit` doesn't count, in every thread that works on such a document; and a document can have
+/// millions of levels.
+const MAX_DOCUMENT_DEPTH: usize = 100_000;
+
+/// [`document`], for a function that recurses over it.
+fn walked_document(value: &Value) -> Result<Option<Json>> {
+    // a level takes two characters or more, so most texts are too short to be too deep
+    if let (LogicalTypeId::Varchar, ValueData::Bytes(text)) = (value.logical_type().id(), value.data())
+        && text.len() <= 2 * MAX_DOCUMENT_DEPTH
+    {
+        return document(value);
+    }
+    let json = document(value)?;
+    let mut open: Vec<(&Json, usize)> = json.iter().map(|json| (json, 0)).collect();
+    while let Some((json, depth)) = open.pop() {
+        if depth > MAX_DOCUMENT_DEPTH {
+            return Err(invalid(format!(
+                "JSON exceeds the maximum depth of {MAX_DOCUMENT_DEPTH}"
+            )));
+        }
+        match json {
+            Json::Array(items) => open.extend(items.iter().map(|item| (item, depth + 1))),
+            Json::Object(items) => open.extend(items.iter().map(|(_, item)| (item, depth + 1))),
+            _ => {}
+        }
+    }
+    Ok(json)
 }
 
 /// A value to put in a document: text that is JSON is that JSON.
@@ -1621,11 +1670,13 @@ fn json_valid(args: &DataChunk, result: &mut Vector) -> Result<()> {
 fn contains(haystack: &Json, needle: &Json) -> bool {
     fn subset(haystack: &Json, needle: &Json) -> bool {
         match (haystack, needle) {
-            (Json::Object(items), Json::Object(wanted)) => wanted
-                .iter()
-                .all(|(key, value)| items.iter().any(|(k, v)| k == key && subset(v, value))),
+            (Json::Object(items), Json::Object(wanted)) => stack::ensure(|| {
+                wanted
+                    .iter()
+                    .all(|(key, value)| items.iter().any(|(k, v)| k == key && subset(v, value)))
+            }),
             (Json::Array(items), Json::Array(wanted)) => {
-                wanted.iter().all(|value| items.iter().any(|item| subset(item, value)))
+                stack::ensure(|| wanted.iter().all(|value| items.iter().any(|item| subset(item, value))))
             }
             (a, b) => equal_scalars(a, b),
         }
@@ -1634,8 +1685,8 @@ fn contains(haystack: &Json, needle: &Json) -> bool {
         return true;
     }
     match haystack {
-        Json::Array(items) => items.iter().any(|item| contains(item, needle)),
-        Json::Object(items) => items.iter().any(|(_, item)| contains(item, needle)),
+        Json::Array(items) => stack::ensure(|| items.iter().any(|item| contains(item, needle))),
+        Json::Object(items) => stack::ensure(|| items.iter().any(|(_, item)| contains(item, needle))),
         _ => false,
     }
 }
@@ -1649,7 +1700,7 @@ fn equal_scalars(a: &Json, b: &Json) -> bool {
 
 fn json_contains(args: &DataChunk, result: &mut Vector) -> Result<()> {
     row_wise(args, result, |row| {
-        let (Some(haystack), Some(needle)) = (document(&row[0])?, document(&row[1])?) else {
+        let (Some(haystack), Some(needle)) = (walked_document(&row[0])?, walked_document(&row[1])?) else {
             return Ok(nothing(&LogicalType::BOOLEAN));
         };
         Ok(Value::boolean(contains(&haystack, &needle)))
@@ -1658,7 +1709,7 @@ fn json_contains(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 fn json_structure(args: &DataChunk, result: &mut Vector) -> Result<()> {
     row_wise(args, result, |row| {
-        let Some(json) = document(&row[0])? else {
+        let Some(json) = walked_document(&row[0])? else {
             return Ok(nothing(&json_type()));
         };
         Value::varchar(Structure::of(&json).to_json().text()).reinterpret(&json_type())
@@ -1951,36 +2002,38 @@ fn json_strip_nulls(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
-fn remove_path(json: &mut Json, steps: &[Step]) {
-    let Some((step, rest)) = steps.split_first() else {
-        return;
-    };
-    let last = rest.is_empty();
-    match (json, step) {
-        (Json::Object(items), Step::Key(key)) => {
-            if let Some(position) = items.iter().position(|(k, _)| k == key) {
-                if last {
+fn remove_path(mut json: &mut Json, mut steps: &[Step]) {
+    // a loop, as a path can be longer than a stack is deep
+    while let Some((step, rest)) = steps.split_first() {
+        json = match (json, step) {
+            (Json::Object(items), Step::Key(key)) => {
+                let Some(position) = items.iter().position(|(k, _)| k == key) else {
+                    return;
+                };
+                if rest.is_empty() {
                     items.remove(position);
-                } else {
-                    remove_path(&mut items[position].1, rest);
+                    return;
                 }
+                &mut items[position].1
             }
-        }
-        (Json::Array(items), Step::Index(_) | Step::ReverseIndex(_)) => {
-            let position = match step {
-                Step::Index(index) => Some(*index),
-                Step::ReverseIndex(index) => items.len().checked_sub(*index),
-                _ => None,
-            };
-            if let Some(position) = position.filter(|p| *p < items.len()) {
-                if last {
+            (Json::Array(items), Step::Index(_) | Step::ReverseIndex(_)) => {
+                let position = match step {
+                    Step::Index(index) => Some(*index),
+                    Step::ReverseIndex(index) => items.len().checked_sub(*index),
+                    _ => None,
+                };
+                let Some(position) = position.filter(|p| *p < items.len()) else {
+                    return;
+                };
+                if rest.is_empty() {
                     items.remove(position);
-                } else {
-                    remove_path(&mut items[position], rest);
+                    return;
                 }
+                &mut items[position]
             }
-        }
-        _ => {}
+            _ => return,
+        };
+        steps = rest;
     }
 }
 
@@ -2491,7 +2544,7 @@ pub fn bind_function(
             }
             let text = structure.try_to_string()?;
             let json = parse(&text).map_err(|e| binder_error(parse_error_text(&text, &e)))?;
-            let ty = structure_type(&json, parse_type)?;
+            let ty = structure_type(&json, 0, parse_type)?;
             let strict = lower.ends_with("strict");
             let callback: super::ScalarCallback = if strict { json_transform_strict } else { json_transform };
             Ok(bound_function(&lower, children, ty, callback))
@@ -2504,8 +2557,8 @@ pub fn bind_function(
 /// `json_each` and `json_tree` count.
 fn value_count(json: &Json) -> u64 {
     match json {
-        Json::Array(items) => 1 + items.iter().map(value_count).sum::<u64>(),
-        Json::Object(items) => 1 + items.iter().map(|(_, value)| 1 + value_count(value)).sum::<u64>(),
+        Json::Array(items) => stack::ensure(|| 1 + items.iter().map(value_count).sum::<u64>()),
+        Json::Object(items) => stack::ensure(|| 1 + items.iter().map(|(_, value)| 1 + value_count(value)).sum::<u64>()),
         _ => 1,
     }
 }
@@ -2531,38 +2584,33 @@ fn append_path_key(path: &mut String, key: &str) {
 }
 
 /// The value at `steps` under `json` whose id is `id`, with its id.
-fn find_with_id<'a>(json: &'a Json, id: u64, steps: &[Step]) -> Option<(&'a Json, u64)> {
-    let Some((step, rest)) = steps.split_first() else {
-        return Some((json, id));
-    };
-    match (step, json) {
-        (Step::Key(key), Json::Object(items)) => {
-            let mut at = id + 1;
-            for (k, value) in items {
-                if k == key {
-                    return find_with_id(value, at + 1, rest);
-                }
-                at += 1 + value_count(value);
+fn find_with_id<'a>(mut json: &'a Json, mut id: u64, steps: &[Step]) -> Option<(&'a Json, u64)> {
+    for step in steps {
+        id += 1;
+        json = match (step, json) {
+            (Step::Key(key), Json::Object(items)) => {
+                let position = items.iter().position(|(k, _)| k == key)?;
+                id += items[..position]
+                    .iter()
+                    .map(|(_, value)| 1 + value_count(value))
+                    .sum::<u64>()
+                    + 1;
+                &items[position].1
             }
-            None
-        }
-        (Step::Index(_) | Step::ReverseIndex(_), Json::Array(items)) => {
-            let index = match step {
-                Step::Index(index) => *index,
-                Step::ReverseIndex(back) => items.len().checked_sub(*back)?,
-                _ => unreachable!("an index"),
-            };
-            let mut at = id + 1;
-            for (i, item) in items.iter().enumerate() {
-                if i == index {
-                    return find_with_id(item, at, rest);
-                }
-                at += value_count(item);
+            (Step::Index(_) | Step::ReverseIndex(_), Json::Array(items)) => {
+                let index = match step {
+                    Step::Index(index) => *index,
+                    Step::ReverseIndex(back) => items.len().checked_sub(*back)?,
+                    _ => unreachable!("an index"),
+                };
+                let found = items.get(index)?;
+                id += items[..index].iter().map(value_count).sum::<u64>();
+                found
             }
-            None
-        }
-        _ => None,
+            _ => return None,
+        };
     }
+    Some((json, id))
 }
 
 /// The rows `json_each` (or with `tree`, `json_tree`) makes of a document (`JSONTableInOutFunction`): `key`, `value`,
@@ -2581,7 +2629,7 @@ pub fn table_in_out_rows(document_value: &Value, path_value: Option<&Value>, tre
     if !root_path.starts_with('$') {
         return Err(binder("JSON path must start with '$' for json_each/json_tree"));
     }
-    let Some(json) = document(document_value)? else {
+    let Some(json) = walked_document(document_value)? else {
         return Ok(Vec::new());
     };
     let text = if document_value.logical_type().id() == LogicalTypeId::Varchar {
@@ -2661,7 +2709,7 @@ fn table_in_out_subtree(parent: &Json, parent_id: u64, parent_path: &str, tree: 
             Value::varchar(parent_path),
         ]);
         if tree && matches!(value, Json::Array(_) | Json::Object(_)) {
-            rows.extend(table_in_out_subtree(value, id, &fullkey, true)?);
+            rows.extend(stack::ensure(|| table_in_out_subtree(value, id, &fullkey, true))?);
         }
     }
     Ok(rows)

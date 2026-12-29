@@ -293,3 +293,217 @@ fn explained_and_prepared() {
         }
     });
 }
+
+/// A document has no limit of its own, so its depth is the value's, not the query's.
+#[test]
+fn json_structure_of_deep_documents() {
+    /// one of the documents has two levels for each
+    const LEVELS: usize = 49_000;
+    const LIMIT: usize = 100_000;
+    on_a_small_stack(|connection| {
+        for sql in [
+            "json_structure($$)",
+            "json_contains($$, '1')",
+            "(SELECT count(*) FROM json_each($$))",
+        ] {
+            let select = |levels| {
+                format!(
+                    "SELECT {}",
+                    sql.replace("$$", &format!("'{}'", nest(levels, "[", "1", "]")))
+                )
+            };
+            value(connection, &select(LIMIT));
+            for levels in [LIMIT + 1, 1_000_000] {
+                let message = error(connection, &select(levels));
+                assert!(
+                    message.contains("JSON exceeds the maximum depth of 100000"),
+                    "{message}"
+                );
+            }
+        }
+        let mut structure = |json: &str| value(connection, &format!("SELECT json_structure('{json}')"));
+        for (before, after) in [("[", "]"), (r#"{"a":"#, "}"), (r#"[{"a":"#, "}]")] {
+            let deep = |inner: &str| nest(LEVELS, before, inner, after);
+            assert!(structure(&deep("1")) == deep(r#""UBIGINT""#), "{before}");
+            // two of them are merged level by level
+            let two = format!("[{},{}]", deep("1"), deep("-1"));
+            assert!(
+                structure(&two) == format!("[{}]", deep(r#""BIGINT""#)),
+                "{before}, merged"
+            );
+            // and nothing is left of one that has nothing in common with its neighbour
+            let mixed = format!("[{},1]", deep("1"));
+            assert_eq!(structure(&mixed), r#"["JSON"]"#);
+        }
+        let twice = format!(
+            r#"{{"b":{},"b":{}}}"#,
+            nest(LEVELS, "[", "1", "]"),
+            nest(LEVELS, "[", "0.5", "]")
+        );
+        let expected = format!(r#"{{"b":{}}}"#, nest(LEVELS, "[", r#""DOUBLE""#, "]"));
+        assert!(structure(&twice) == expected, "one key twice");
+    });
+}
+
+/// The type `read_json` infers ends at 128 levels: what is deeper is JSON.
+#[test]
+fn read_json_of_deep_records() {
+    let path = std::env::temp_dir().join(format!("pintail-deep-json-{}.json", std::process::id()));
+    let file = path.display().to_string();
+    on_a_small_stack(move |connection| {
+        for levels in [127, 128, 129, 1000, 100_000] {
+            // records of a list each: the outer brackets are the file's
+            let list = nest(levels, "[", "1", "]");
+            std::fs::write(&file, format!("[{list},{list}]")).unwrap();
+            let sql = format!("SELECT any_value(typeof(json)) FROM read_json('{file}')");
+            let inner = if levels < 128 { "BIGINT" } else { "JSON" };
+            assert_eq!(value(connection, &sql), nest(levels.min(128), "", inner, "[]"));
+            let sql = format!("SELECT min(length(json::VARCHAR)) FROM read_json('{file}')");
+            assert_eq!(value(connection, &sql), (2 * levels + 1).to_string());
+
+            std::fs::write(&file, nest(levels, r#"{"a":"#, "1", "}")).unwrap();
+            for options in ["", ", maximum_depth = 3", ", records = false"] {
+                let sql = format!("SELECT count(*) FROM (SELECT * FROM read_json('{file}'{options}))");
+                assert_eq!(value(connection, &sql), "1", "{levels} levels{options}");
+                let sql = format!("SELECT length(COLUMNS(*)::VARCHAR) > {levels} FROM read_json('{file}'{options})");
+                assert_eq!(value(connection, &sql), "true", "{levels} levels{options}");
+            }
+        }
+    });
+    std::fs::remove_file(path).unwrap();
+}
+
+/// The other functions that walk a document, a path or the structure of `json_transform`.
+#[test]
+fn json_functions_on_deep_documents() {
+    const LEVELS: usize = 100_000;
+    /// a debug build takes more stack for each level
+    const TRANSFORM: usize = if cfg!(debug_assertions) { 100 } else { 3000 };
+    on_a_small_stack(|connection| {
+        for (before, after, step) in [("[", "]", "[0]"), (r#"{"a":"#, "}", ".a")] {
+            let deep = |levels, inner| nest(levels, before, inner, after);
+            let document = deep(LEVELS, "1");
+            let path = format!("${}", step.repeat(LEVELS));
+            for (sql, expected) in [
+                (format!("json_contains('{document}', '1')"), "true"),
+                (format!("json_contains('{document}', '{document}')"), "true"),
+                (format!("json_contains('{document}', '2')"), "false"),
+                (format!("json_extract('{document}', '{path}')"), "1"),
+                (format!("json_exists('{document}', '{path}')"), "true"),
+                (format!("json_exists('{document}', '{path}{step}')"), "false"),
+                (
+                    format!("json_exists(json_remove('{document}', '{path}'), '{path}')"),
+                    "false",
+                ),
+                (
+                    format!("json_merge_patch('{document}', '{document}') = '{document}'"),
+                    "true",
+                ),
+                // each of the values it finds has the text of all below it
+                (format!("len(json_extract('{}', '$..*'))", deep(3000, "1")), "3000"),
+                (format!("(SELECT count(*) FROM json_each('{document}'))"), "1"),
+                (
+                    format!("(SELECT any_value(value) FROM json_each('{document}', '{path}'))"),
+                    "1",
+                ),
+            ] {
+                let context = format!("{}...{}", &sql[..20], &sql[sql.len() - 20..]);
+                assert_eq!(value(connection, &format!("SELECT {sql}")), expected, "{context}");
+            }
+            // each row of json_tree has the text of its value and its path
+            let sql = format!("SELECT count(*) FROM json_tree('{}')", deep(3000, "1"));
+            assert_eq!(value(connection, &sql), "3001");
+
+            let transform = |levels| {
+                let (document, structure) = (deep(levels, "1"), deep(levels, r#""INTEGER""#));
+                format!("SELECT to_json(json_transform('{document}', '{structure}')) = '{document}'")
+            };
+            assert_eq!(value(connection, &transform(TRANSFORM)), "true");
+            for levels in [3001, LEVELS] {
+                let message = error(connection, &transform(levels));
+                assert!(message.contains("exceeds the maximum depth of 3000"), "{message}");
+            }
+            assert_eq!(value(connection, "SELECT 1"), "1");
+        }
+    });
+}
+
+/// The same in the threads of a query over many rows, of which some are deep and some wide.
+#[test]
+fn deep_json_in_worker_threads() {
+    let path = std::env::temp_dir().join(format!("pintail-deep-rows-{}.json", std::process::id()));
+    let file = path.display().to_string();
+    on_a_small_stack(move |connection| {
+        connection.query("SET threads = 4").unwrap();
+        connection
+            .query(
+                "CREATE TABLE documents AS SELECT i, CASE WHEN i % 20000 = 7 THEN repeat('[{\"a\":', 20000) || i || \
+                 repeat('}]', 20000) WHEN i % 20000 = 8 THEN to_json(range(50000)) ELSE '{\"a\": [1]}' END::JSON AS j \
+                 FROM range(200000) t(i)",
+            )
+            .unwrap();
+        let sql = "SELECT count(*) FROM documents WHERE length(json_structure(j)) > 1000";
+        assert_eq!(value(connection, sql), "10");
+        let sql = "SELECT count(*) FROM documents WHERE json_contains(j, '1')";
+        // the short ones, and the wide ones
+        assert_eq!(value(connection, sql), (200_000 - 10).to_string());
+        connection
+            .query(&format!(
+                "COPY (SELECT j FROM documents WHERE i < 40000) TO '{file}' (FORMAT json)"
+            ))
+            .unwrap();
+        for function in ["read_json", "read_json_auto", "read_ndjson", "read_ndjson_auto"] {
+            let sql = format!("SELECT count(j) FROM {function}('{file}')");
+            assert_eq!(value(connection, &sql), "40000", "{function}");
+        }
+    });
+    std::fs::remove_file(path).unwrap();
+}
+
+/// A type that is deep because the JSON was: a table of it is made, saved, read by a new connection and copied.
+#[test]
+fn tables_of_deep_json() {
+    let directory = std::env::temp_dir().join(format!("pintail-deep-types-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let json = directory.join("deep.json");
+    std::fs::write(&json, nest(1000, r#"{"a":"#, "1", "}")).unwrap();
+    let database = directory.join("deep.db");
+    // a checkpoint of a debug build takes 17 KiB of stack for each level, a release build's holds 300 levels in 2 MiB
+    let stack = if cfg!(debug_assertions) { 8 << 20 } else { 2 << 20 };
+    let run = |work: fn(&mut Connection, &str)| {
+        let (database, json) = (database.clone(), json.display().to_string());
+        std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn(move || work(&mut Database::open(&database, false).unwrap().connect().unwrap(), &json))
+            .unwrap()
+            .join()
+            .unwrap();
+    };
+    run(|connection, json| {
+        connection
+            .query(&format!("CREATE TABLE deep AS FROM read_json('{json}')"))
+            .unwrap();
+        connection.query("INSERT INTO deep SELECT a FROM deep").unwrap();
+        connection.query("CHECKPOINT").unwrap();
+        // this one stays in the log
+        connection.query("INSERT INTO deep SELECT a FROM deep LIMIT 1").unwrap();
+    });
+    run(|connection, _| {
+        assert_eq!(value(connection, "SELECT count(a) FROM deep"), "3");
+        assert_eq!(
+            value(connection, "SELECT count(*) FROM deep WHERE a.a.a IS NOT NULL"),
+            "3"
+        );
+        assert_eq!(
+            value(connection, "SELECT count(*) FROM (SELECT a FROM deep GROUP BY a)"),
+            "1"
+        );
+        assert_eq!(
+            value(connection, "SELECT min(length(to_json(a))) FROM deep"),
+            (999 * 6 + 1).to_string()
+        );
+        connection.query("DELETE FROM deep").unwrap();
+        connection.query("DROP TABLE deep").unwrap();
+    });
+    std::fs::remove_dir_all(directory).unwrap();
+}
