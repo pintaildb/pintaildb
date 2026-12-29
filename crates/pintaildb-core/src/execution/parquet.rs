@@ -5330,8 +5330,14 @@ impl PhysicalOperator for PhysicalParquetScan {
     fn reports_bytes_scanned(&self) -> bool {
         true
     }
-    fn files_read(&self) -> Option<usize> {
-        Some(self.opened.lock().iter().filter(|opened| **opened).count())
+    fn files_opened(&self) -> Option<Vec<u32>> {
+        let opened = self.opened.lock();
+        Some(
+            (0..)
+                .zip(opened.iter())
+                .filter_map(|(file, &opened)| opened.then_some(file))
+                .collect(),
+        )
     }
     fn row_groups_scanned(&self) -> Option<(usize, usize)> {
         let (mut scanned, mut total) = (0, 0);

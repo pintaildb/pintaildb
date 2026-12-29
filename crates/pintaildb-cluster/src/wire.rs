@@ -3,6 +3,7 @@
 //! build writes it.
 
 use pintaildb_common::{Error, ErrorKind};
+use pintaildb_core::execution::profiler::PlanReport;
 use prost::Message;
 
 /// The action that registers a worker with the coordinator: [`Register`], answered by [`Registered`].
@@ -142,6 +143,9 @@ pub struct Run {
     /// the rights to the remote files those fragments read
     #[prost(message, repeated, tag = "6")]
     pub grants: Vec<Grant>,
+    /// whether the worker is to say what the operators of the fragments did
+    #[prost(bool, tag = "7")]
+    pub profiled: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -150,6 +154,20 @@ pub struct RunFragment {
     pub envelope: Vec<u8>,
     #[prost(message, repeated, tag = "2")]
     pub inputs: Vec<Input>,
+    /// its place in the cut
+    #[prost(uint64, tag = "3")]
+    pub number: u64,
+}
+
+/// What the operators of a fragment did.
+#[derive(Clone, PartialEq, Message)]
+pub struct FragmentReport {
+    /// the [`RunFragment::number`] of the fragment
+    #[prost(uint64, tag = "1")]
+    pub number: u64,
+    /// a [`PlanReport`], in postcard
+    #[prost(bytes = "vec", tag = "2")]
+    pub report: Vec<u8>,
 }
 
 /// A partition of an exchange that a fragment reads.
@@ -188,20 +206,40 @@ pub struct Outcome {
     /// its error, in postcard; none when it went well
     #[prost(bytes = "vec", optional, tag = "1")]
     pub error: Option<Vec<u8>>,
+    /// of a profiled run that went well, what each fragment did
+    #[prost(message, repeated, tag = "2")]
+    pub reports: Vec<FragmentReport>,
 }
 
 impl Outcome {
-    pub fn of(result: pintaildb_common::Result<()>) -> Self {
-        Self {
-            error: result
-                .err()
-                .map(|error| postcard::to_stdvec(&error).expect("an error is written")),
+    /// Of a run that ended with `result`: what its fragments did, by their number.
+    pub fn of(result: pintaildb_common::Result<Vec<(u64, PlanReport)>>) -> Self {
+        match result {
+            Ok(reports) => Self {
+                error: None,
+                reports: reports
+                    .into_iter()
+                    .map(|(number, report)| FragmentReport {
+                        number,
+                        report: postcard::to_stdvec(&report).expect("a report is written"),
+                    })
+                    .collect(),
+            },
+            Err(error) => Self {
+                error: Some(postcard::to_stdvec(&error).expect("an error is written")),
+                reports: Vec::new(),
+            },
         }
     }
 
-    pub fn into_result(self) -> pintaildb_common::Result<()> {
+    pub fn into_result(self) -> pintaildb_common::Result<Vec<(u64, PlanReport)>> {
         match self.error {
-            None => Ok(()),
+            // (a report only feeds what a profile shows: one that can't be read fails no query)
+            None => Ok(self
+                .reports
+                .into_iter()
+                .filter_map(|report| Some((report.number, postcard::from_bytes(&report.report).ok()?)))
+                .collect()),
             Some(bytes) => Err(postcard::from_bytes(&bytes)
                 .unwrap_or_else(|_| Error::new(ErrorKind::Serialization, "a worker failed with an unreadable error"))),
         }
@@ -227,7 +265,8 @@ mod tests {
 
     #[test]
     fn an_outcome_keeps_its_error() {
-        assert_eq!(Outcome::of(Ok(())).into_result(), Ok(()));
+        let reports = vec![(3, PlanReport::default())];
+        assert_eq!(Outcome::of(Ok(reports.clone())).into_result(), Ok(reports));
         let error = Error::new(ErrorKind::Conversion, "no number");
         let bytes = Outcome::of(Err(error.clone())).encode_to_vec();
         assert_eq!(Outcome::decode(bytes.as_slice()).unwrap().into_result(), Err(error));

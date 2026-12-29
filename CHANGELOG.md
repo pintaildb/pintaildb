@@ -19,6 +19,9 @@
 
 ### Fixes
 
+- On a cluster, `EXPLAIN ANALYZE` and profiles show the rows, bytes and files of the parts that ran on workers, summed over all
+  of them; they showed 0 rows. The JSON form keeps all parts of such a plan, below a new `FRAGMENT_GATHER`
+  ([#271](https://github.com/pintaildb/pintaildb/pull/271)).
 - **DELETE, UPDATE and TRUNCATE no longer change a table of another database.** `DELETE FROM b.main.t`, where the attached
   database `b` has no table `t`, emptied the table `t` of the default database without an error, in all versions from 0.1.0
   to 0.3.0. It is an error now, and so is reading `b.main.t` ([#252](https://github.com/pintaildb/pintaildb/pull/252)).
@@ -112,6 +115,8 @@
 
 - On a cluster, a `GROUP BY` of texts that the Parquet scan adds up by itself is no longer sent to workers when one machine is
   fast enough: the planner expected about 10 s for a query that takes 0.8 s ([#265](https://github.com/pintaildb/pintaildb/pull/265)).
+- A cluster takes fewer workers for a query where fewer are fast enough: the planner expected most queries to take longer than
+  they do now ([#279](https://github.com/pintaildb/pintaildb/pull/279)).
 - `GROUP BY` over a large key range where a filter leaves few rows no longer takes up to ten times as long in some
   runs as in others ([#248](https://github.com/pintaildb/pintaildb/pull/248)).
 - On Macs with Apple silicon, large aggregates over a table in a database file now run on the GPU by default where that is

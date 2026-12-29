@@ -21,8 +21,9 @@
 //! that, from the smallest N that can run it, it adds nodes, one or several at once, while they still speed it up by at
 //! least `alpha` each.
 //!
-//! The default rates were fitted to TPC-H at scale factors 0.3 and 1 on up to 5 worker processes of 2 threads, on one
-//! machine (phase 779, `tools/cluster_rates.py`); the network's is an assumption. Files of a remote store are scanned at a
+//! The default rates were chosen by the numbers of nodes they give for TPC-H at scale factors 1 and 10, against the best
+//! ones measured on up to 4 worker processes of 2 threads and 2 of 8, on one machine (`tools/cluster_rates.py`,
+//! `docs/DISTRIBUTED.md` §4); the network's is an assumption. Files of a remote store are scanned at a
 //! rate of their own, up to what the store sends one node; it was measured on a store with the delays of S3
 //! (`docs/DISTRIBUTED.md` §14). The model is on where a connection's workers come with a profile (`Workers::profile`), as those of
 //! a server's cluster do, and where a test or `PINTAILDB_COST_MODEL` asks for it: there "nodes" are the copies of each
@@ -104,12 +105,13 @@ impl Default for ClusterProfile {
             nodes: 8,
             threads: 8,
             threads_here: 8,
-            scan_bytes_per_second: 1e9,
+            // and the rows below: a thread that has a core to itself does more, one of two on a core less
+            scan_bytes_per_second: 1.5e9,
             // 100 to 260 MB/s with 8 threads on a store with the delays of S3; a single thread gets 350 to 600
             remote_scan_bytes_per_second: 200e6,
             // 10 Gbit/s
             storage_bytes_per_second: 1.25e9,
-            rows_per_second: 40e6,
+            rows_per_second: 60e6,
             // 300e6 for a column of many different numbers to 820e6 for texts, 8 threads on 4 cores (x86_64)
             scan_grouped_values_per_second: 500e6,
             // sent rows have lost the order and the dense keys that make groups cheap where they are read: 60M groups took

@@ -21,6 +21,7 @@ use pintaildb_core::execution::exchange::{
     ExchangeId, ExchangeSpec, ExchangeTransport, FRAME_TARGET_BYTES, FrameEncoding, InMemoryTransport, is_echo,
 };
 use pintaildb_core::execution::file_system::{StatementFiles, with_file_system};
+use pintaildb_core::execution::profiler::PlanReport;
 use pintaildb_httpfs::GrantedFiles;
 use pintaildb_main::{ClientContext, DatabaseInstance};
 use prost::Message;
@@ -450,17 +451,19 @@ impl Shared {
     }
 
     /// Runs the fragments of `run` at once, and waits until what they wrote was taken.
-    fn run(&self, running: &Arc<Running>, run: Run) -> Result<()> {
+    /// Of a profiled run, it says what each did, by its number.
+    fn run(&self, running: &Arc<Running>, run: Run) -> Result<Vec<(u64, PlanReport)>> {
         let runtime = tokio::runtime::Handle::current();
+        let reports = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
             for fragment in &run.fragments {
-                let (run, runtime) = (&run, &runtime);
+                let (run, runtime, reports) = (&run, &runtime, &reports);
                 scope.spawn(move || {
                     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         self.run_fragment(running, run, fragment, runtime)
                     }));
                     match ran {
-                        Ok(Ok(())) => {}
+                        Ok(Ok(report)) => reports.lock().extend(report.map(|report| (fragment.number, report))),
                         Ok(Err(error)) => running.fail(error),
                         Err(_) => running.fail(Error::new(ErrorKind::Internal, "a query fragment panicked")),
                     }
@@ -477,7 +480,7 @@ impl Shared {
             }
             running.taken.wait_for(&mut untaken, WAIT_SLICE);
         }
-        Ok(())
+        Ok(reports.into_inner())
     }
 
     /// Runs one fragment, with the exchanges it reads taken from the workers that write them.
@@ -487,7 +490,7 @@ impl Shared {
         run: &Run,
         fragment: &RunFragment,
         runtime: &tokio::runtime::Handle,
-    ) -> Result<()> {
+    ) -> Result<Option<PlanReport>> {
         // the streams end with the fragment, however it ends
         struct Streams(Vec<tokio::task::JoinHandle<Result<()>>>);
         impl Drop for Streams {
@@ -535,8 +538,13 @@ impl Shared {
         }
         let files = objects::granted_files(self.files.clone(), Arc::clone(&running.granted))?;
         with_file_system(Some(files), || {
-            self.worker
-                .run_envelope(&fragment.envelope, &read, &running.written, running.state())
+            self.worker.run_envelope(
+                &fragment.envelope,
+                &read,
+                &running.written,
+                running.state(),
+                run.profiled,
+            )
         })
     }
 }

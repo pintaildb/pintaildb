@@ -339,9 +339,14 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
         None
     }
 
-    /// `Total Files Read`: how many files a scan of files opened.
-    fn files_read(&self) -> Option<usize> {
+    /// The files a scan of files opened, by their index, which `Total Files Read` counts.
+    fn files_opened(&self) -> Option<Vec<u32>> {
         None
+    }
+
+    /// The rows that skipped this first step of an aggregate, which goes on in other fragments.
+    fn rows_ungrouped(&self) -> u64 {
+        0
     }
 
     /// `Dynamic Filters`: what the joins above gave a table scan, once they did.
