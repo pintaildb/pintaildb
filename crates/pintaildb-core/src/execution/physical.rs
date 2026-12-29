@@ -5373,6 +5373,8 @@ pub struct PhysicalAggregate {
     slot_choice: std::sync::atomic::AtomicU8,
     /// the groups of threads that found them to be many ([`Self::start_shared`])
     shared: Mutex<Option<Arc<SharedGroups>>>,
+    /// whether the first thread to ask for those found too few rows to come for them ([`SHARED_ROWS_EACH`])
+    own_tables: std::sync::atomic::AtomicBool,
     /// `PhysicalPartitionedAggregate`, which C++ plans when every file of the scan below holds one value of the groups
     /// (hive partitions): each chunk the scan gives is of one group
     pub partitioned: bool,
@@ -5465,8 +5467,16 @@ const MOST_OF_ONE_GROUP: f64 = 0.7;
 const SHARED_GROUPS_TO: f64 = 64_000_000.0;
 
 /// They wait too where the rows there are to come have at least this part as many groups. With 20M rows of 1M to 30M groups,
-/// waiting took 0.6 to 0.9 times as long from 2M groups on, and as long below or with one thread.
-const LATER_GROUPS_PART: f64 = 0.1;
+/// waiting took 0.5 to 0.8 times as long from 4M groups on, and with fewer up to 1.4 times the memory for less gain.
+const LATER_GROUPS_PART: f64 = 0.18;
+
+/// [`LATER_GROUPS_PART`] for groups of texts, which rows take more memory with while they wait: four rows a group took half
+/// as much again as their tables.
+const LATER_TEXTS_PART: f64 = 0.3;
+
+/// With fewer rows for each thread, most of them of groups of their own, the threads keep to their own tables: 1M rows of
+/// 50M possible groups took 12 ms so on 8 threads, and 30 ms with tables they share.
+const SHARED_ROWS_EACH: f64 = 200_000.0;
 
 /// How many slots of a range the threads of the merge put together at once ([`PhysicalAggregate::merge_dense`]).
 const DENSE_MERGE_SLOTS: usize = 1 << 15;
@@ -6495,6 +6505,7 @@ impl PhysicalAggregate {
             most_rows: None,
             slot_choice: std::sync::atomic::AtomicU8::new(SLOTS_UNDECIDED),
             shared: Mutex::new(None),
+            own_tables: std::sync::atomic::AtomicBool::new(false),
             partitioned: false,
             grouping_sets: sets,
             state: Mutex::new(state),
@@ -9819,6 +9830,9 @@ impl PhysicalAggregate {
         };
         // asked a few times before the table is full
         let full = table.len() >= state.sink_groups;
+        if self.own_tables.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         let asks = SHARED_SURE
             .iter()
             .filter(|(part, _)| table.len() >= state.sink_groups / part)
@@ -9881,7 +9895,10 @@ impl PhysicalAggregate {
             .types()
             .iter()
             .any(|ty| ty.physical_type() == pintaildb_common::types::PhysicalType::Varchar);
-        let from = if texts { SHARED_TEXTS_FROM } else { SHARED_GROUPS_FROM };
+        let (from, later_part) = match texts {
+            true => (SHARED_TEXTS_FROM, LATER_TEXTS_PART),
+            false => (SHARED_GROUPS_FROM, LATER_GROUPS_PART),
+        };
         // rows of many groups wait for the end, and what the tables then take is as if there were no more
         // (the range of the keys says little where few rows come: tables for all of 50M possible groups took 3.5 GB for 5M rows,
         // and several times as long as letting those wait)
@@ -9896,16 +9913,23 @@ impl PhysicalAggregate {
         let shared = {
             let mut shared = self.shared.lock();
             if shared.is_none() {
+                // (once for all threads: where some share and others don't, it takes two or three times as long as either)
+                let few = |rows| rows < SHARED_ROWS_EACH * memory.threads() as f64 && come > rows / 2.0;
+                if self.own_tables.load(Ordering::Relaxed) || rows.is_some_and(few) {
+                    self.own_tables.store(true, Ordering::Relaxed);
+                    return Ok(false);
+                }
                 let functions = self.aggregates.iter().map(slot_aggregate);
                 let lists: Vec<StateList> = self.aggregates.iter().map(state_list).collect();
                 let Some(table) = KeyTable::new(functions, &lists, shape, 0) else {
                     return Ok(false);
                 };
-                // (rows that have no room to wait would go to files in the end, and those had better go at once)
+                // (rows that have no room to wait, and then for their tables, would go to files in the end, and those had better go
+                // at once)
                 let later = expected > SHARED_GROUPS_TO
                     || rows.is_some_and(|rows| {
                         let bytes = rows * SharedGroups::row_bytes(&table, table.row_values().width()) as f64;
-                        come > rows * LATER_GROUPS_PART && bytes < (memory.limit() / 4) as f64
+                        come > rows * later_part && bytes < (memory.limit() / 8) as f64
                     });
                 let groups = match later {
                     true => 0,
@@ -14093,6 +14117,8 @@ mod tests {
             /// the rows wait as not many more are to come, or do not, as many are
             FewMorsels,
             ManyMorsels,
+            /// few rows are to come, hardly any of the same group, so that each thread keeps its table
+            OwnTables,
         }
         for case in [
             Case::Shared,
@@ -14104,7 +14130,10 @@ mod tests {
             Case::LaterClosed,
             Case::FewMorsels,
             Case::ManyMorsels,
+            Case::OwnTables,
         ] {
+            let own = case == Case::OwnTables;
+            let in_all = if own { 10 * GROUPS } else { GROUPS };
             let types = vec![LogicalType::BIGINT, LogicalType::BIGINT];
             let column = |i: usize| BoundExpr::new(BoundExprKind::Reference(i), LogicalType::BIGINT);
             let count = crate::function::BuiltinFunctions::get()
@@ -14119,7 +14148,7 @@ mod tests {
                     let key = |i: usize| match case {
                         // (what a NULL has in a key)
                         Case::TakenKey if chunk % 50 == 49 && i == 0 => 0x93c4_67e3_7db0_c7a4u64 as i64,
-                        _ => ((chunk * STANDARD_VECTOR_SIZE as i64 + i as i64) * 7919 % GROUPS) << 20,
+                        _ => ((chunk * STANDARD_VECTOR_SIZE as i64 + i as i64) * 7919 % in_all) << 20,
                     };
                     let keys = Vector::from_fn::<i64>(LogicalType::BIGINT, STANDARD_VECTOR_SIZE, key);
                     let chunk = DataChunk::from_columns(vec![keys.clone(), keys], STANDARD_VECTOR_SIZE);
@@ -14135,10 +14164,11 @@ mod tests {
             // rows that repeat none of their groups say nothing of how many there are, so some come twice
             let later = matches!(case, Case::Later | Case::LaterClosed);
             if !later {
-                sink(&mut first, 0, 8);
+                sink(&mut first, 0, if own { 1 } else { 8 });
             }
             let left = match case {
-                Case::FewMorsels => Some(1),
+                Case::OwnTables => Some(0),
+                Case::FewMorsels => Some(2),
                 Case::ManyMorsels => Some(1000),
                 _ => None,
             };
@@ -14149,15 +14179,19 @@ mod tests {
             });
             let later = later || case == Case::FewMorsels;
             sink(&mut first, 0, 200);
-            let shared = state(&mut first).shared.as_ref().expect("it shares tables").0.clone();
-            assert_eq!(shared.later(), later, "{case:?}");
             let closed = matches!(case, Case::Closed | Case::LaterClosed);
-            if closed {
-                shared.closed.store(true, Ordering::Relaxed);
+            if !own {
+                let (shared, _) = state(&mut first)
+                    .shared
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{case:?}: no shared tables"));
+                assert_eq!(shared.later(), later, "{case:?}");
+                if closed {
+                    shared.closed.store(true, Ordering::Relaxed);
+                }
             }
             sink(&mut first, 200, 100);
-            assert_eq!(state(&mut first).shared.is_some(), !closed, "{case:?}");
-            drop(shared);
+            assert_eq!(state(&mut first).shared.is_some(), !closed && !own, "{case:?}");
             match case {
                 Case::Few => sink(&mut other, 0, 3),
                 Case::Spilled => {
@@ -14169,6 +14203,12 @@ mod tests {
                     sink(&mut other, 100, 8);
                     sink(&mut other, 100, 200);
                 }
+            }
+            if own {
+                assert!(
+                    state(&mut other).shared.is_none(),
+                    "one thread shares tables, the other does not"
+                );
             }
             aggregate.combine_local(first).unwrap();
             aggregate.combine_local(other).unwrap();
@@ -14183,7 +14223,7 @@ mod tests {
                 }
             }
             assert_eq!(total as usize, sunk, "{case:?}");
-            assert!(groups.len() as i64 >= GROUPS - 1, "{case:?}: {}", groups.len());
+            assert!(own || groups.len() as i64 >= GROUPS - 1, "{case:?}: {}", groups.len());
         }
     }
 

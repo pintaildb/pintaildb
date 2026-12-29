@@ -293,6 +293,7 @@ fn groups_of_a_wide_range() {
             (&["CASE WHEN v < 600 THEN 7 ELSE k END"], "w"),
             (&["k + x * 60000000"], ten),
             (&["k"], ten),
+            (&["k"], "w WHERE v < -100"),
             (&["k"], "w SEMI JOIN (SELECT range::INTEGER v FROM range(30)) USING (v)"),
         ] {
             same(&mut c, keys, aggregates, from);
