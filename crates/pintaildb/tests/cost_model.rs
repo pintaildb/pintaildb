@@ -147,7 +147,7 @@ fn groups_that_a_parquet_scan_makes_itself_are_counted_at_their_own_rate() {
         ))
         .unwrap();
     connection.query("SET explain_output = 'optimized_only'").unwrap();
-    // 400,000 rows take 0.4 s for each operator, and the scan's own groups almost nothing
+    // 400,000 rows take 0.4 s (a fifth of them, as a filter is guessed to leave, 0.08 s), and the groups the scan makes itself almost nothing
     let slow = ClusterProfile {
         threads: 1,
         threads_here: 1,
@@ -156,9 +156,19 @@ fn groups_that_a_parquet_scan_makes_itself_are_counted_at_their_own_rate() {
         ..ClusterProfile::default()
     };
     let one = |plan: &str| plan.contains("Nodes: 1 ") && !plan.contains("Exchange");
+    // the seconds expected of one node
+    let alone = |plan: &str| -> f64 {
+        let after = plan
+            .split("On 1:")
+            .nth(1)
+            .unwrap_or_else(|| panic!("no time in {plan}"));
+        let time = after.split_whitespace().find_map(|word| word.parse().ok());
+        time.unwrap_or_else(|| panic!("no time in {plan}"))
+    };
     let grouped = format!("SELECT few, two, count(*), sum(v) FROM '{file}' GROUP BY few, two");
     let plan = explain(&mut connection, slow, &grouped);
     assert!(one(&plan) && plan.contains("one node meets the target"), "{plan}");
+    assert!(alone(&plan) < 0.01, "{plan}");
 
     // the groups of a row group count, not those of all files: each has the same ones
     let many: Vec<String> = (0..40)
@@ -196,7 +206,7 @@ fn groups_that_a_parquet_scan_makes_itself_are_counted_at_their_own_rate() {
         format!("SELECT few, count(*) FROM '{file}' WHERE v > 0 GROUP BY few"),
     ] {
         let plan = explain(&mut connection, slow, &sql);
-        assert!(!one(&plan) && plan.contains("Exchange"), "{sql}: {plan}");
+        assert!(alone(&plan) > 0.05, "{sql}: {plan}");
     }
     // and all of it where the scan is not to group
     connection.query("SET parquet_aggregate_in_scan = false").unwrap();

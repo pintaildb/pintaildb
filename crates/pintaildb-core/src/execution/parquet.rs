@@ -6901,7 +6901,7 @@ pub(crate) fn groups_by_dictionaries(scan: &ParquetScanData, groups: &[usize]) -
             };
             combinations.checked_mul(entries.checked_add(1)?)
         });
-        combinations.is_some_and(|combinations| combinations <= super::parquet_native::MAX_COMBINATIONS)
+        combinations.is_some_and(|combinations| combinations <= native::MAX_COMBINATIONS)
     })
 }
 
