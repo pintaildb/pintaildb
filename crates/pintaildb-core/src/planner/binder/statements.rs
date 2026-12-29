@@ -351,20 +351,27 @@ impl Binder<'_> {
         schema_of(name)
     }
 
-    /// A table or view of a schema (a nested one too) of the connection's default database, when this binder binds in
-    /// another one.
+    /// The table or view `name` in `schema` of the connection's default database, when this binder binds in another one
+    /// and `name` does not say which. A name written with a database is looked up in that one and nowhere else. The
+    /// target of a statement (`is_target`) was written with this database, and lost it when the statement was sent here.
     fn default_database_entry(
         &self,
         schema: Option<&str>,
-        name: &str,
+        name: &QualifiedName,
+        is_target: bool,
     ) -> Option<(TableOrView, Arc<crate::catalog::Catalog>, String)> {
         let session = self.session.as_ref()?;
         let schema = schema?;
+        let names_this_database = matches!(name.qualification.as_slice(), [first, _, ..]
+            if self.database().is_some_and(|own| own.eq_ignore_ascii_case(first)));
+        if is_target || names_this_database {
+            return None;
+        }
         if self.database()?.eq_ignore_ascii_case(&session.default_database) {
             return None;
         }
         let catalog = (session.attached_catalog)(&session.default_database)?;
-        let entry = catalog.get_entry(Some(schema), None, name).ok()?;
+        let entry = catalog.get_entry(Some(schema), None, &name.name).ok()?;
         Some((entry, catalog, session.default_database.clone()))
     }
 
@@ -3350,7 +3357,7 @@ impl Binder<'_> {
                         };
                         match entry {
                             // a schema path is looked for in the default database too
-                            Err(error) => match self.default_database_entry(schema.as_deref(), &name.name) {
+                            Err(error) => match self.default_database_entry(schema.as_deref(), name, is_target) {
                                 Some((entry, catalog, database)) => {
                                     found_in = Some((catalog, database));
                                     Ok(entry)
