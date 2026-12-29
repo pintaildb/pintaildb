@@ -19,6 +19,7 @@ use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_core::execution::exchange::workers::{Ran, Reports, Work, Workers};
 use pintaildb_core::execution::exchange::{ExchangeId, ExchangeTransport, InMemoryTransport, is_echo};
 use pintaildb_core::execution::file_system::{StatementFiles, current_file_system, with_file_system};
+use pintaildb_core::execution::file_versions::{self, SeenFiles, SeenVersion};
 use pintaildb_core::optimizer::distribute_cost::ClusterProfile;
 use pintaildb_core::planner::envelope::{build_id, find_files, scanned_paths};
 use pintaildb_core::planner::logical::LogicalOperator;
@@ -602,6 +603,14 @@ impl Cluster {
         if !granted.is_empty() {
             renewals.spawn(Self::keep_granted(granted, current_file_system(), self.granted_for()));
         }
+        // every worker has to find the same version of a file, and of a local one that which the plan was made with
+        let seen = &SeenFiles::default();
+        let planned = &work
+            .fragments
+            .iter()
+            .flat_map(|fragment| &fragment.planned)
+            .map(|(path, version)| (path.as_str(), version))
+            .collect::<BTreeMap<&str, &SeenVersion>>();
         let mut parts: FuturesUnordered<BoxFuture<'_, std::result::Result<(), Failed>>> = FuturesUnordered::new();
         for (address, share) in shares {
             let peer = members[&address].peer.clone();
@@ -629,13 +638,18 @@ impl Cluster {
                 match peer.act::<Outcome>(RUN, &share).await {
                     Ok(outcome) => outcome
                         .into_result()
-                        .map(|did| {
+                        .and_then(|(did, files)| {
+                            for (path, version) in files {
+                                file_versions::check_content(&path, planned.get(path.as_str()).copied(), &version)?;
+                                seen.note(&path, version)?;
+                            }
                             for (number, report) in did {
                                 let number = usize::try_from(number).unwrap_or(usize::MAX);
                                 if let Some(reports) = reports.filter(|_| number < work.fragments.len()) {
                                     reports.add(number, report);
                                 }
                             }
+                            Ok(())
                         })
                         .map_err(|error| {
                             // a worker that could not read from another says less than what became of that one

@@ -22,6 +22,7 @@ pub mod exchange;
 pub mod expression_executor;
 pub mod external_sort;
 pub mod file_system;
+pub mod file_versions;
 pub mod glob_scan;
 pub mod gpu_aggregate;
 pub mod gpu_scan;
