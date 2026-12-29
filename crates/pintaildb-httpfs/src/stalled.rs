@@ -753,6 +753,36 @@ mod tests {
         assert_eq!(asked(&server)[3..], ["", "bytes=1000-39999"]);
     }
 
+    /// Each of them starts at the URL the client named, and has its credentials there alone.
+    #[test]
+    fn what_is_sent_again_takes_no_credentials_to_another_server() {
+        let (first, other) = (server(), server());
+        let redirects = &first.behaviour.redirects;
+        redirects.lock().unwrap().insert("/moved".into(), other.url("f"));
+        let mut headers = range("5000-19999");
+        for name in ["Authorization", "X-Api-Key"] {
+            headers.push((name.to_string(), "secret".to_string()));
+        }
+        for (after, ranges) in [
+            (None, ["bytes=5000-19999", "bytes=5000-19999"]),
+            (Some(1000), ["bytes=5000-19999", "bytes=6000-19999"]),
+        ] {
+            hang(&other, after, 1);
+            let response = request(Method::Get, &first.url("moved"), &headers, &params()).unwrap();
+            assert_eq!((response.status, &response.body[..]), (206, &data(0)[5000..20_000]));
+            assert_eq!(
+                (asked(&first), asked(&other)),
+                (ranges.map(String::from).to_vec(), ranges.map(String::from).to_vec())
+            );
+            for (server, secrets) in [(&first, 2), (&other, 0)] {
+                for (_, headers) in std::mem::take(&mut *server.behaviour.requests.lock().unwrap()) {
+                    let sent = headers.iter().filter(|(_, value)| value == "secret").count();
+                    assert_eq!(sent, secrets, "{headers:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn all_is_asked_for_again_where_the_rest_may_not_fit() {
         let server = server();
