@@ -59,7 +59,7 @@ way for large results. `db.close()` ends the database, and `db.terminate()` stop
 ## Limits
 
 - One thread, and `memory_limit` is 2 GB; there are no temporary files.
-- No remote files and none of the other built-in extensions. Fetch a file in the page and register it.
+- No remote files and none of the other built-in extensions, and no data generators of TPC-H and TPC-DS. Fetch a file in the page and register it.
 - How deep a query can nest depends on the stack the browser gives a worker: about 30 function calls or brackets in one
   another, 150 `WITH` queries that each read the one before, or 300 joins in Chromium. Deeper ones give an error.
   `max_expression_depth` is 250.

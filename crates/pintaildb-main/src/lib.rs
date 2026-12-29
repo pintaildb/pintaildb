@@ -9273,8 +9273,13 @@ impl ClientContext {
                 if matches!(
                     info.load_type,
                     pintaildb_parser::ast::LoadType::Load | pintaildb_parser::ast::LoadType::Install
-                ) && ["parquet", "json", "tpch", "tpcds"]
+                ) && ["parquet", "json"]
                     .iter()
+                    .chain(if pintaildb_common::platform::TPC {
+                        &["tpch", "tpcds"][..]
+                    } else {
+                        &[]
+                    })
                     .chain(cfg!(feature = "excel").then_some(&"excel"))
                     .chain(cfg!(feature = "encodings").then_some(&"encodings"))
                     .chain(cfg!(feature = "inet").then_some(&"inet"))

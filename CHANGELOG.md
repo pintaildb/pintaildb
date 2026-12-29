@@ -16,7 +16,8 @@
 ### New features
 
 - **PintailDB in the browser (a trial):** the engine compiles to WebAssembly and has a JavaScript API that runs queries in a Web Worker,
-  over CSV, Parquet and database files the page passes in. It has to be built from source; `crates/pintaildb-wasm` says how.
+  over CSV, Parquet and database files the page passes in. It is without the built-in extensions, TPC-H and TPC-DS,
+  and has to be built from source; `crates/pintaildb-wasm` says how.
 - **Models from XGBoost:** `import_model(content)` turns a file that XGBoost saved (JSON or UBJSON) into a model, and `predict`,
   `predict_class` and `predict_proba` use it, with no Python needed ([#232](https://github.com/pintaildb/pintaildb/pull/232)).
 - **Linear discriminant analysis:** `lda(label, [a, b])` learns to tell classes apart whose inputs move together; `lda_predict` and

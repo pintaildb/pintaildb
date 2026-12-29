@@ -30,6 +30,7 @@ const cases = [
     ['random', ['SELECT length(uuid()::VARCHAR), random() < 1'], '36 | true'],
     ['transaction', ['CREATE TABLE a(x INT)', 'BEGIN', 'INSERT INTO a VALUES (1)', 'ROLLBACK', 'SELECT count(*) FROM a'], '0'],
     ['threads', ['SET threads = 4', rows, 'SELECT count(DISTINCT k) FROM t'], '100000'],
+    ['no tpc', ['CALL dbgen(sf = 0.01)'], 'Not implemented Error: This build does not have the data and queries of TPC-H and TPC-DS'],
     ['deep', [`SELECT ${'('.repeat(45)}1${')'.repeat(45)}`], '1'],
     ['csv', ["COPY (SELECT range AS a, 'x' || range AS b FROM range(1000)) TO '/data/a.csv'", "SELECT count(*), sum(a), max(b) FROM '/data/a.csv'"], '1000 | 499500 | x999'],
     ['parquet', ["COPY (SELECT range AS a, 'x' || range AS b FROM range(100000)) TO '/data/a.parquet'", "SELECT count(*), sum(a), max(b) FROM '/data/a.parquet'"], '100000 | 4999950000 | x99999'],

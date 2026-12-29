@@ -22,6 +22,7 @@ use crate::rnd::{dss_random, row_start, row_stop_h};
 use crate::rng64::dss_random64;
 use crate::speed_seed::{sd_cust, sd_line, sd_nation, sd_order, sd_part, sd_psupp, sd_region, sd_supp};
 use crate::text::TextPool;
+use pintaildb_common::platform::{TPC, needs_tpc};
 use pintaildb_common::types::{Date, LogicalType};
 use pintaildb_common::vector::DataChunk;
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
@@ -1012,6 +1013,7 @@ impl DBGenGenerator {
     /// without a `step`, a NaN scale factor, or one above 100000. A scale factor of 0 or less, or a
     /// `step` of `children` or more, generates nothing (the tables stay empty).
     pub fn new(sf: f64, children: u32, step: Option<u32>) -> Result<Self> {
+        needs_tpc()?;
         // DbgenBind
         if children != 1 && step.is_none() {
             return Err(Error::new(
@@ -1099,6 +1101,9 @@ impl DBGenGenerator {
 
     /// The next chunk of generated rows and its table, or `None` once every table is generated.
     pub fn next_chunk(&mut self) -> Option<(TpchTable, DataChunk)> {
+        if !TPC {
+            return None;
+        }
         loop {
             if let Some(chunk) = self.output.pop_front() {
                 return Some(chunk);
@@ -1310,6 +1315,7 @@ fn check_query_number(query: i32) -> Result<usize> {
 
 /// `DBGenWrapper::GetQuery(query)`: TPC-H query `query` (1 to 22), with the substitution parameters of SF 1.
 pub fn get_query(query: i32) -> Result<&'static str> {
+    needs_tpc()?;
     Ok(TPCH_QUERIES[check_query_number(query)?])
 }
 
@@ -1344,6 +1350,7 @@ pub const TPCH_ANSWER_SCALE_FACTORS: [f64; 3] = [0.01, 0.1, 1.0];
 /// `DBGenWrapper::GetAnswer`: the answer of query `query` at scale factor `sf` (0.01, 0.1 or 1), as
 /// pipe-separated CSV with a header line.
 pub fn get_answer(sf: f64, query: i32) -> Result<&'static str> {
+    needs_tpc()?;
     let index = check_query_number(query)?;
     let answers = if sf == 0.01 {
         &TPCH_ANSWERS_SF0_01

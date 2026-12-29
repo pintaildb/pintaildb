@@ -10,6 +10,7 @@ use crate::dsdgen_c::tables::DBGEN_VERSION;
 use crate::dsdgen_c::tdef_functions::{BuilderFn, builder};
 use crate::dsdgen_c::tdefs::{FL_CHILD, column_tables, initial_w_tdefs};
 use crate::queries::MAX_SCALE_FACTOR;
+use pintaildb_common::platform::{TPC, needs_tpc};
 use pintaildb_common::vector::DataChunk;
 use pintaildb_common::{Error, ErrorKind, Result};
 
@@ -44,6 +45,7 @@ pub struct DsdGen {
 /// returns table along with it, so the chunks of the two are interleaved; the chunks of each
 /// table are in row order. A scale factor of 0 or less generates nothing, as in C++.
 pub fn dsdgen(sf: f64) -> Result<DsdGen> {
+    needs_tpc()?;
     if sf.is_nan() {
         return Err(Error::new(
             ErrorKind::InvalidInput,
@@ -135,6 +137,9 @@ impl Iterator for DsdGen {
     type Item = (Table, DataChunk);
 
     fn next(&mut self) -> Option<(Table, DataChunk)> {
+        if !TPC {
+            return None;
+        }
         loop {
             if let Some(chunk) = self.out.ready.pop_front() {
                 return Some(chunk);

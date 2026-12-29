@@ -251,12 +251,6 @@ impl TextPool {
     /// it, by the thread that needs it; but from SF 0.01 up nearly every chunk is read, and the
     /// generator here runs on one thread.
     fn generate_all(&self) {
-        if pintaildb_common::platform::ONE_THREAD {
-            (0..TEXT_POOL_CHUNK_COUNT).for_each(|chunk| {
-                self.chunk(chunk);
-            });
-            return;
-        }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
