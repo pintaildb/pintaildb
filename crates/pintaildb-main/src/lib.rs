@@ -1568,17 +1568,25 @@ impl DatabaseInstance {
             Ok(true) => {}
             Ok(false) => return Ok(None),
             Err(error) => {
-                // the change is in memory, where others may have read it, and not in the log: later ones can't follow
-                if error.kind != ErrorKind::Io {
+                // an entry that can't be stored, such as a macro whose type is gone, fails every commit until it is
+                // dropped; that is no reason to take the database from everyone
+                if !log.is_behind() {
                     return Err(error);
                 }
+                // the change is in memory, where others may have read it, and not in the log: later ones can't follow.
+                // Nor can they after any other error than one of the disk, such as too little memory: the tables
+                // before the one that failed count as logged by then, so a replay would give later rows other ids
                 self.invalidate(&format!("{LOG_FAILED}: {}", error.message));
+                let room = match error.kind {
+                    ErrorKind::Io => " If the disk is full, make room first.",
+                    _ => "",
+                };
                 return Err(Error::new(
-                    ErrorKind::Io,
+                    error.kind,
                     format!(
                         "{LOG_FAILED}: {}\nThis change is not confirmed; all that was confirmed before is safe. The \
                          database takes no more statements until it is opened again, or detached and attached (a server \
-                         has to be restarted). If the disk is full, make room first.",
+                         has to be restarted).{room}",
                         error.message
                     ),
                 ));

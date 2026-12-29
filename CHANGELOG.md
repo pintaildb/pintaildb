@@ -102,6 +102,10 @@
   read, too ([#266](https://github.com/pintaildb/pintaildb/pull/266)).
 - A database whose write-ahead log has a damaged value can only be read, and a write or `CHECKPOINT` now names the table and the
   reason. The manual says how to copy the other rows to a new database ([#276](https://github.com/pintaildb/pintaildb/pull/276)).
+- **A COMMIT that fails for want of memory leaves nothing behind.** With `CREATE INDEX` or an update of a table with a STRUCT column in
+  the transaction, it reported "Out of Memory", and yet the transaction was saved in part or whole. Rows changed after it could be
+  wrong after a crash. The database closes now until it is opened again (a server has to be restarted), with all that was
+  confirmed ([#277](https://github.com/pintaildb/pintaildb/pull/277)).
 - Queries that join about 75 or more tables on one key no longer take seconds to minutes to plan, twice as long with each further
   table ([#267](https://github.com/pintaildb/pintaildb/pull/267)).
 - **Very deeply nested JSON no longer ends the process.** `json_structure`, `json_contains`, `json_each`, `json_tree`, `json_extract`
