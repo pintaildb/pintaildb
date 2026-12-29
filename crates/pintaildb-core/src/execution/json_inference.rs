@@ -4,8 +4,14 @@
 
 use super::json_scan::{Formats, refine_type};
 use crate::function::json::json_type;
+use crate::stack;
 use pintaildb_common::json::Json;
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
+
+/// How deep the type of a record goes at most; what is deeper is JSON. All that plans, runs, saves and copies a type
+/// recurses over it, also on the 2 MiB stack of a server's thread, where a table of 600 levels did not fit. (C++ refuses
+/// a record of 128 levels.)
+const MAX_RECORD_DEPTH: usize = 128;
 
 /// What [`infer`] infers with.
 pub struct InferOptions {
@@ -150,9 +156,16 @@ impl Node {
         }
     }
 
-    /// `JSONStructure::ExtractStructure`
-    fn extract(&mut self, json: &Json, options: &InferOptions) {
+    /// `JSONStructure::ExtractStructure`, of a value `depth` levels into its record. Nodes that are merged later are
+    /// all of one depth, so none of them has a description where the depth ends: they are JSON.
+    fn extract(&mut self, json: &Json, options: &InferOptions, depth: usize) {
         self.count += 1;
+        if depth >= options.max_depth.min(MAX_RECORD_DEPTH) {
+            if matches!(json, Json::Null) {
+                self.null_count += 1;
+            }
+            return;
+        }
         match json {
             Json::Null => {
                 self.null_count += 1;
@@ -176,18 +189,24 @@ impl Node {
             Json::Str(_) => self.description(Kind::Varchar).strings.push(json.clone()),
             Json::Array(items) => {
                 let element = self.description(Kind::List).element();
-                for item in items {
-                    element.extract(item, options);
-                }
+                stack::ensure(|| {
+                    for item in items {
+                        element.extract(item, options, depth + 1);
+                    }
+                });
             }
             Json::Object(_) if options.geojson && pintaildb_common::geojson::is_geojson_geometry(json) => {
                 self.description(Kind::Geometry);
             }
             Json::Object(items) => {
                 let description = self.description(Kind::Struct);
-                for (key, value) in items {
-                    description.field(key, options.case_insensitive).extract(value, options);
-                }
+                stack::ensure(|| {
+                    for (key, value) in items {
+                        description
+                            .field(key, options.case_insensitive)
+                            .extract(value, options, depth + 1);
+                    }
+                });
             }
         }
     }
@@ -227,7 +246,7 @@ impl Node {
 pub fn infer(records: &[&Json], options: &InferOptions, formats: &Formats) -> LogicalType {
     let mut node = Node::default();
     for record in records {
-        node.extract(record, options);
+        node.extract(record, options, 0);
     }
     to_type(&node, options, formats, 0, &json_type())
 }
@@ -248,14 +267,10 @@ fn to_type(
         return json_type();
     };
     match description.kind {
-        Kind::List => LogicalType::list(to_type(
-            &description.children[0],
-            options,
-            formats,
-            depth + 1,
-            null_type,
-        )),
-        Kind::Struct => object_type(node, description, options, formats, depth, null_type),
+        Kind::List => LogicalType::list(stack::ensure(|| {
+            to_type(&description.children[0], options, formats, depth + 1, null_type)
+        })),
+        Kind::Struct => stack::ensure(|| object_type(node, description, options, formats, depth, null_type)),
         Kind::Varchar => {
             let strings: Vec<&Json> = description.strings.iter().collect();
             refine_type(LogicalType::VARCHAR, &strings, formats)
