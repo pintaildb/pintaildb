@@ -5,9 +5,10 @@
 //! `cluster_rates SERVER ROUNDS THREADS NODES CPUS FOLDER...`: SERVER is the `pintaildb-server` program, NODES the numbers
 //! to time (`1,2,4,7`), CPUS the CPU list of each worker, separated by `/` (`1,9/2,10/...`), and each FOLDER holds the
 //! TPC-H tables as Parquet files. Prints a line for each folder, query and number of nodes, separated by
-//! tabs; `fragments` is what the workers ran, and `kept` is above 0 where this process ran
-//! parts of the query itself, as they could not. On Linux a run counts only if the machine did nothing else just before
-//! and after it, unless `CLUSTER_RATES_BUSY` is set. `CLUSTER_RATES_QUERIES` (`0,1,6`) times only these.
+//! tabs; `fragments` is what the workers ran, `kept` is above 0 where this process ran parts of the query itself, as
+//! they could not, and `expected` is the time that the model takes the query to need. On Linux a run counts only if the
+//! machine did nothing else just before and after it, unless `CLUSTER_RATES_BUSY` is set. `CLUSTER_RATES_QUERIES`
+//! (`0,1,6`) times only these.
 
 use pintaildb::{Connection, Database};
 use pintaildb_cluster::{Cluster, SecurityOptions};
@@ -95,6 +96,7 @@ fn main() {
         std::process::exit(2);
     };
     let rounds: usize = rounds.parse().expect("ROUNDS is a number");
+    let threads: usize = threads.parse().expect("THREADS is a number");
     let nodes: Vec<usize> = nodes
         .split(',')
         .map(|n| n.parse().expect("NODES are numbers"))
@@ -109,7 +111,15 @@ fn main() {
         .split('/')
         .map(|cpus| {
             let child = Command::new("taskset")
-                .args(["-c", cpus, server, "worker", "--threads", threads, "--coordinator"])
+                .args([
+                    "-c",
+                    cpus,
+                    server,
+                    "worker",
+                    "--threads",
+                    &threads.to_string(),
+                    "--coordinator",
+                ])
                 .arg(cluster.address().to_string())
                 .env("PINTAILDB_CLUSTER_SECRET", &security.secret)
                 .stdin(Stdio::null())
@@ -126,7 +136,7 @@ fn main() {
         "the workers registered"
     );
     println!(
-        "folder\tquery\tnodes\tfragments\tkept\tseconds\tserial_scan\tsplit_scan\tserial_rows\tsplit_rows\texchanged\tmemory"
+        "folder\tquery\tnodes\tfragments\tkept\tseconds\tserial_scan\tsplit_scan\tserial_rows\tsplit_rows\texchanged\tmemory\tserial_grouped\tsplit_grouped\tsent_groups\texpected"
     );
     for folder in folders {
         let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
@@ -152,6 +162,8 @@ fn main() {
             // every number of nodes misses a target of 0, so all of them are estimated
             let every = ClusterProfile {
                 nodes: most,
+                threads,
+                threads_here: threads,
                 target_seconds: 0.0,
                 ..ClusterProfile::default()
             };
@@ -180,13 +192,13 @@ fn main() {
                 }
             }
             for (at, &nodes) in nodes.iter().enumerate() {
-                let work = estimates
+                let estimate = estimates
                     .iter()
                     .find(|estimate| estimate.nodes == nodes)
-                    .unwrap_or_else(|| panic!("query {number} has an estimate for {nodes} nodes"))
-                    .work;
+                    .unwrap_or_else(|| panic!("query {number} has an estimate for {nodes} nodes"));
+                let work = estimate.work;
                 println!(
-                    "{folder}\t{number}\t{nodes}\t{}\t{}\t{:.5}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.0}",
+                    "{folder}\t{number}\t{nodes}\t{}\t{}\t{:.5}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.5}",
                     fragments[at],
                     kept[at],
                     best[at],
@@ -195,7 +207,11 @@ fn main() {
                     work.serial_rows,
                     work.split_rows,
                     work.exchanged,
-                    work.memory
+                    work.memory,
+                    work.serial_grouped,
+                    work.split_grouped,
+                    work.sent_groups,
+                    estimate.seconds
                 );
             }
         }
