@@ -65,11 +65,11 @@ fn a_file_lists_no_type_that_is_not_there() {
             "CREATE TYPE a AS ENUM ('x')",
             "CREATE TYPE b AS STRUCT(m a)",
             "CREATE TYPE name AS VARCHAR",
-            "CREATE TYPE both AS ENUM ('y')",
-            "CREATE TABLE s.other (i a, j b, k name, l both)",
-            "CREATE TYPE s.both AS ENUM ('y')",
+            "CREATE TYPE mood AS ENUM ('y')",
+            "CREATE TABLE s.other (i a, j b, k name, l mood)",
+            "CREATE TYPE s.mood AS ENUM ('y')",
             "CREATE TYPE s.own AS VARCHAR",
-            "CREATE TABLE s.t (i s.own, j a, k s.both)",
+            "CREATE TABLE s.t (i s.own, j a, k s.mood)",
             "CREATE TABLE t (i b, j s.own, k name)",
             "CREATE TABLE gone (i a)",
             "CREATE TABLE s.gone (i s.own)",
@@ -88,7 +88,7 @@ fn a_file_lists_no_type_that_is_not_there() {
             }
             let types = listed(&file);
             assert_eq!(types["s.other"], [""; 0], "{version}, {step}");
-            assert_eq!(types["s.t"], ["both", "own"], "{version}, {step}");
+            assert_eq!(types["s.t"], ["mood", "own"], "{version}, {step}");
             assert_eq!(types["main.t"], ["b", "name"], "{version}, {step}");
             attach(&mut connection);
         }
