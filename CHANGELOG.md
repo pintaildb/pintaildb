@@ -91,6 +91,7 @@
 
 ### Performance
 
+- Parsing takes about 30% less memory, which shows for statements with many values, such as a long list or a large `INSERT ... VALUES` ([#278](https://github.com/pintaildb/pintaildb/pull/278)).
 - On a cluster, a `GROUP BY` of texts that the Parquet scan adds up by itself is no longer sent to workers when one machine is
   fast enough: the planner expected about 10 s for a query that takes 0.8 s ([#265](https://github.com/pintaildb/pintaildb/pull/265)).
 - A cluster takes fewer workers for a query where fewer are fast enough: the planner expected most queries to take longer than
