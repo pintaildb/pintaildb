@@ -367,7 +367,7 @@ async fn deeply_nested_json_is_read_or_refused_and_the_server_goes_on() {
     let error = client.simple_query(&structure).await.unwrap_err();
     let message = error.as_db_error().unwrap().message();
     assert!(
-        message.contains("JSON exceeds the maximum depth of 250000"),
+        message.contains("JSON exceeds the maximum depth of 100000"),
         "{message}"
     );
     for client in [&client, &other] {

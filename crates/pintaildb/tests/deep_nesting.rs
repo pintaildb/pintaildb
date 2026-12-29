@@ -297,19 +297,29 @@ fn explained_and_prepared() {
 /// A document has no limit of its own, so its depth is the value's, not the query's.
 #[test]
 fn json_structure_of_deep_documents() {
-    const LEVELS: usize = 100_000;
+    /// one of the documents has two levels for each
+    const LEVELS: usize = 49_000;
+    const LIMIT: usize = 100_000;
     on_a_small_stack(|connection| {
         for sql in [
             "json_structure($$)",
             "json_contains($$, '1')",
             "(SELECT count(*) FROM json_each($$))",
         ] {
-            let sql = sql.replace("$$", &format!("'{}'", nest(1_000_000, "[", "1", "]")));
-            let message = error(connection, &format!("SELECT {sql}"));
-            assert!(
-                message.contains("JSON exceeds the maximum depth of 250000"),
-                "{message}"
-            );
+            let select = |levels| {
+                format!(
+                    "SELECT {}",
+                    sql.replace("$$", &format!("'{}'", nest(levels, "[", "1", "]")))
+                )
+            };
+            value(connection, &select(LIMIT));
+            for levels in [LIMIT + 1, 1_000_000] {
+                let message = error(connection, &select(levels));
+                assert!(
+                    message.contains("JSON exceeds the maximum depth of 100000"),
+                    "{message}"
+                );
+            }
         }
         let mut structure = |json: &str| value(connection, &format!("SELECT json_structure('{json}')"));
         for (before, after) in [("[", "]"), (r#"{"a":"#, "}"), (r#"[{"a":"#, "}]")] {

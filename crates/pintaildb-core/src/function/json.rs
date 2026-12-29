@@ -1403,9 +1403,10 @@ fn document(value: &Value) -> Result<Option<Json>> {
     parsed(&value.try_to_string()?).map(Some)
 }
 
-/// How deep a document nests at most for the functions that recurse over it: each level takes some hundred bytes of
-/// stack, and a document can have millions. None this deep fitted the stack before there was a limit.
-const MAX_DOCUMENT_DEPTH: usize = 250_000;
+/// How deep a document nests at most for the functions that recurse over it. Each level takes some hundred bytes of
+/// stack, which `memory_limit` doesn't count, in every thread that works on such a document; and a document can have
+/// millions of levels.
+const MAX_DOCUMENT_DEPTH: usize = 100_000;
 
 /// [`document`], for a function that recurses over it.
 fn walked_document(value: &Value) -> Result<Option<Json>> {

@@ -96,7 +96,7 @@
   query is no longer refused because of the one that just ended ([#264](https://github.com/pintaildb/pintaildb/pull/264)).
 - **Very deeply nested JSON no longer ends the process.** `json_structure`, `json_contains`, `json_each`, `json_tree`, `json_extract`
   with wildcards, `json_transform` and `read_json` overflowed the stack, `read_json` in a server at 1000 levels. The first four now
-  take up to 250,000 levels, and the structure of `json_transform` can have 3000; more is an error. What `read_json` finds more than
+  take up to 100,000 levels, and the structure of `json_transform` can have 3000; more is an error. What `read_json` finds more than
   128 levels deep now has the type `JSON`, also where it was a nested type before (129 to about 4200 levels): a view, or an INSERT into
   a nested column, that expects that type sees `JSON` there ([#268](https://github.com/pintaildb/pintaildb/pull/268)).
 
