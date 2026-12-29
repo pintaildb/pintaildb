@@ -472,8 +472,14 @@ rate of its own (§4).
   nodes: a heavy-hitter sketch per partition at shuffle write, and skew splitting at stage boundaries (§7);
   Flow-Join reports 6.8× on skewed input with no cost otherwise *(unverified)*.
 - **Distribute or not, and on how many nodes:** the cost model of §1.1.
-- `EXPLAIN` shows fragments, exchanges and their contracts; `EXPLAIN ANALYZE` shows per-node timings and
-  estimated vs actual rows and bytes.
+- `EXPLAIN` shows fragments, exchanges and their contracts; `EXPLAIN ANALYZE` shows estimated vs actual rows and bytes, also
+  of what ran on workers. The coordinator tells the workers that a query is profiled (`Run.profiled`); each measures its
+  fragments and sends what every operator did with the answer that its run has ended (`Outcome.reports`, a `PlanReport` for each
+  fragment). The coordinator plans one copy of each fragment to show, and adds the reports of all copies to its operators
+  (`OperatorProfiler::add_report`): rows, bytes, the files and bytes read. The times of the JSON profile are sums too, over the
+  threads of all workers, as they are over the threads of one process. Only a run that went well is counted, so a cut that ran
+  again after a lost worker counts once. A query that ends before its workers do (a LIMIT) shows `Rows Below: not counted`
+  at the gather. A query that is not profiled measures and sends nothing. Per-node numbers are not shown yet.
 
 ## 5. Exchange operators (execution)
 

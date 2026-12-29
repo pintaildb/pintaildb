@@ -333,11 +333,17 @@ fn has_type(node: &VariantNode, ty: &LogicalType) -> bool {
 /// The values one row of a shredded column takes in the unshredded part: `VariantNormalizer` writes
 /// one per value, nested ones included.
 fn value_count(node: &VariantNode) -> u32 {
-    match node {
-        VariantNode::Object(entries) => 1 + entries.iter().map(|(_, child)| value_count(child)).sum::<u32>(),
-        VariantNode::Array(items) => 1 + items.iter().map(value_count).sum::<u32>(),
-        _ => 1,
+    let mut count = 0;
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        count += 1;
+        match node {
+            VariantNode::Object(entries) => pending.extend(entries.iter().map(|(_, child)| child)),
+            VariantNode::Array(items) => pending.extend(items),
+            _ => {}
+        }
     }
+    count
 }
 
 /// `VariantColumnData::ShredVariantData` of one row: the value of the shredded column, of `ty`, and
@@ -475,7 +481,7 @@ struct Unshredder {
 impl Unshredder {
     /// A value of the unshredded part, by its 0-based index there.
     fn unshredded(&self, index: u32) -> Result<VariantNode> {
-        self.physical.as_ref().ok_or_else(corrupt_variant)?.node(index, 0)
+        self.physical.as_ref().ok_or_else(corrupt_variant)?.node(index)
     }
 
     /// `VariantNode::ResolveShredded`: `None` for a missing object field.
