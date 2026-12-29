@@ -177,7 +177,8 @@ volumes:
 ## Workers (experimental)
 
 The same image can run workers that take parts of large queries of Parquet, CSV and JSON files. The
-[server manual](https://pintaildb.github.io/pintaildb/interfaces/server.html) has a Compose example.
+manual shows how to
+[set up a cluster with Docker](https://pintaildb.github.io/pintaildb/interfaces/cluster-docker.html).
 
 ## Let others connect: turn on TLS
 

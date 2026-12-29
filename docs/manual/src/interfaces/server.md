@@ -445,10 +445,10 @@ PINTAILDB_CLUSTER_SECRET="$(cat cluster-secret)" pintaildb-server worker \
 ```
 
 - **What they run.** Queries of Parquet, CSV and JSON files on S3 and web servers, and of local files when every worker
-  is on the server's machine. A query that reads a table runs on the server. To see which it is, and why, run `SET explain_output = 'all'` and then
-  `EXPLAIN`: the optimized plan has a "Cost Model" box with the number of nodes chosen and what each was estimated to
-  take. The estimate can be far below the real time, as for a filter that computes much for each row, and the query then
-  stays on the server.
+  is on the server's machine. A query that reads a table runs on the server. To see which it is, and why, run
+  `SET explain_output = 'all'` and then `EXPLAIN`: the optimized plan has a "Cost Model" box with the number of nodes
+  chosen and what each was estimated to take. The estimate can be far below the real time, as for a filter that computes
+  much for each row, and the query then stays on the server.
 - **When they help.** The server estimates how long a query takes with and without the workers, and what the workers
   would send each other. Set `network_gbps` to the speed of your network, or of its slowest link: at 1 Gbit/s most
   queries that one machine can run are faster there. With the default of 10 on such a network, the server can
@@ -480,75 +480,6 @@ PINTAILDB_CLUSTER_SECRET="$(cat cluster-secret)" pintaildb-server worker \
   itself, within its own limits. The query fails if rows of that part were already passed on (as in a query that only
   filters a large file), or if a worker dies in the second run too. The next queries run on the workers left, or on the
   server when fewer than two are.
-
-#### Workers in Docker Compose
-
-The image runs a worker too: give it the command `worker ...`. This example runs a server and two workers on one
-machine, with no TLS, so every process has to reach the others at a loopback address. A small container, `net`, owns the
-network that all of them share. It also publishes the server's port, so a restart of the server leaves the workers
-connected.
-
-```yaml
-services:
-  net:
-    image: pintaildb/pintaildb-server
-    entrypoint: ["sleep", "infinity"]
-    init: true
-    healthcheck: { disable: true }
-    restart: unless-stopped
-    ports: ["127.0.0.1:5432:5432"]
-
-  server:
-    image: pintaildb/pintaildb-server
-    network_mode: "service:net"
-    restart: unless-stopped
-    environment:
-      PINTAILDB_CLUSTER_SECRET: ${PINTAILDB_CLUSTER_SECRET:?set it to 16 characters or more}
-    volumes:
-      - ./pintaildb-server.toml:/etc/pintaildb/pintaildb-server.toml:ro
-      - pintaildb-data:/var/lib/pintaildb
-      - ./files:/data:ro
-
-  worker1: &worker
-    image: pintaildb/pintaildb-server
-    network_mode: "service:net"
-    restart: unless-stopped
-    command: worker --coordinator 127.0.0.1:31338 --memory-limit 2GB --threads 4
-    environment:
-      PINTAILDB_CLUSTER_SECRET: ${PINTAILDB_CLUSTER_SECRET:?}
-    volumes: ["./files:/data:ro"]
-    healthcheck: { disable: true }   # the image's check asks the server
-
-  worker2: *worker
-
-volumes:
-  pintaildb-data:
-```
-
-`pintaildb-server.toml`, followed by the `[[users]]` entry that `hash-password` prints:
-
-```toml
-listen = "0.0.0.0:5432"
-data_dir = "/var/lib/pintaildb"
-plaintext = true            # no TLS for clients: the port is published to this machine only
-external_access = true      # any user's SQL may read any file the server can, this one included
-
-[limits]
-memory_limit = "2GB"
-
-[http]
-listen = "0.0.0.0:9187"
-
-[cluster]
-```
-
-Put the Parquet, CSV or JSON files in `files/`, set `PINTAILDB_CLUSTER_SECRET`, run `docker compose up -d` and query
-them, as in `SELECT count(*) FROM '/data/*.parquet'`. The workers and the server read the same files at the same paths.
-Set the memory limits and `--threads` to fit your machine. If you recreate `net`, recreate the other containers too.
-
-On one machine the workers share the cores the server would use, so queries are seldom faster: use this to try the
-feature. On several machines, each worker needs TLS, `--listen 0.0.0.0:31339`, `--advertise` with an address the others
-can reach and that port published, and files on S3 or a web server.
 
 `/metrics` has the workers (`pintaildb_cluster_workers`) and the query parts sent to them
 (`pintaildb_cluster_fragments_total`).

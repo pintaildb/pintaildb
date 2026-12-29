@@ -58,7 +58,7 @@ psql "host=localhost port=5432 user=alice dbname=sales sslmode=require"
 or open the notebook at `https://localhost:8766` and log in with the same name and password.
 
 The same image runs the server's workers (experimental): see
-[Workers in Docker Compose](../../../docs/manual/src/interfaces/server.md#workers-in-docker-compose).
+[Set up a cluster with Docker](../../../docs/manual/src/interfaces/cluster-docker.md).
 
 What the image does:
 
