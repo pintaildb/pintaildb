@@ -11,7 +11,7 @@ use crate::value::{Value, ValueData};
 use crate::{Error, ErrorKind, Result};
 
 /// A VARIANT value, decoded.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum VariantNode {
     Null,
     Scalar(Value),
@@ -41,7 +41,83 @@ impl Drop for VariantNode {
     }
 }
 
+/// What a source of [`VariantNode::build`] is: a value, or the sources of the children of an array or object.
+pub enum Source<S> {
+    Value(VariantNode),
+    Array(Vec<S>),
+    /// sorted by key
+    Object(Vec<(String, S)>),
+}
+
+/// Copies one level at a time, as [`Drop`] does.
+impl Clone for VariantNode {
+    fn clone(&self) -> Self {
+        Self::build(self, |node, _| {
+            Ok(match node {
+                Self::Null => Source::Value(Self::Null),
+                Self::Scalar(value) => Source::Value(Self::Scalar(value.clone())),
+                Self::Array(items) => Source::Array(items.iter().collect()),
+                Self::Object(children) => Source::Object(children.iter().map(|(k, c)| (k.clone(), c)).collect()),
+            })
+        })
+        .expect("copying a value can't fail")
+    }
+}
+
 impl VariantNode {
+    /// The value of `root`. `read` says what a source is, given how many arrays and objects it is in. The ones being
+    /// read are on a stack of their own, not on the thread's, so that a value can nest as deeply as memory allows.
+    pub fn build<S>(root: S, mut read: impl FnMut(S, usize) -> Result<Source<S>>) -> Result<Self> {
+        enum Open<S> {
+            Array(std::vec::IntoIter<S>, Vec<VariantNode>),
+            Object(std::vec::IntoIter<(String, S)>, String, Vec<(String, VariantNode)>),
+        }
+        let mut open: Vec<Open<S>> = Vec::new();
+        let mut source = root;
+        loop {
+            let mut done = match read(source, open.len())? {
+                Source::Value(node) => Some(node),
+                Source::Array(items) => {
+                    let done = Vec::with_capacity(items.len());
+                    open.push(Open::Array(items.into_iter(), done));
+                    None
+                }
+                Source::Object(children) => {
+                    let done = Vec::with_capacity(children.len());
+                    open.push(Open::Object(children.into_iter(), String::new(), done));
+                    None
+                }
+            };
+            // hand a finished value to its parent, and close every parent that has no more children
+            source = loop {
+                let node = match open.last_mut() {
+                    None => return Ok(done.expect("a value was read")),
+                    Some(Open::Array(sources, items)) => {
+                        items.extend(done.take());
+                        match sources.next() {
+                            Some(next) => break next,
+                            None => Self::Array(std::mem::take(items)),
+                        }
+                    }
+                    Some(Open::Object(sources, key, children)) => {
+                        if let Some(node) = done.take() {
+                            children.push((std::mem::take(key), node));
+                        }
+                        match sources.next() {
+                            Some((name, next)) => {
+                                *key = name;
+                                break next;
+                            }
+                            None => Self::Object(std::mem::take(children)),
+                        }
+                    }
+                };
+                open.pop();
+                done = Some(node);
+            };
+        }
+    }
+
     fn is_nested(&self) -> bool {
         matches!(self, Self::Object(_) | Self::Array(_))
     }
@@ -90,6 +166,8 @@ const SCALAR_TYPES: [LogicalTypeId; 30] = {
     ]
 };
 const DECIMAL_CODE: u8 = 255;
+/// The code of what is no value: the message of the error that reading it is.
+const DAMAGED_CODE: u8 = 254;
 
 impl VariantNode {
     /// `ConvertToVariant`.
@@ -232,6 +310,15 @@ impl VariantNode {
             Self::Scalar(value) if depth < 128 => Ok(escape_nested_string(&value.try_to_string()?, false)),
             other => other.render_at(depth),
         }
+    }
+
+    /// A value that a damaged file has nothing readable for: everything that decodes it fails with `message`, while the
+    /// rows around it can be read. It is never written.
+    pub fn encode_damaged(message: &str) -> Vec<u8> {
+        let mut out = vec![SCALAR_TAG, DAMAGED_CODE];
+        out.extend_from_slice(&(message.len() as u32).to_le_bytes());
+        out.extend_from_slice(message.as_bytes());
+        out
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -418,6 +505,11 @@ impl Reader<'_> {
             let [width, scale] = self.take::<2>()?;
             return Value::decimal(i128::from_le_bytes(self.take::<16>()?), width, scale);
         }
+        if code == DAMAGED_CODE {
+            let length = self.length()?;
+            let message = String::from_utf8_lossy(self.slice(length)?).into_owned();
+            return Err(Error::new(ErrorKind::DataCorruption, message));
+        }
         let id = SCALAR_TYPES[code as usize];
         let ty = LogicalType::new(id);
         let data = match ty.physical_type() {
@@ -574,44 +666,47 @@ struct Physical {
 }
 
 impl Physical {
-    fn emit(&mut self, node: &VariantNode) -> Result<u32> {
-        let index = self.values.len() as u32;
-        self.values.push((physical_type::NULL, self.data.len() as u32));
-        let offset = self.data.len() as u32;
-        let tag = match node {
-            VariantNode::Null => physical_type::NULL,
-            VariantNode::Array(items) => {
-                self.container(items.iter().map(|item| (None, item)).collect())?;
-                physical_type::ARRAY
+    /// Writes `root` and what is in it, each array or object before its children.
+    fn emit(&mut self, root: &VariantNode) -> Result<()> {
+        // the values to write, and which child each is
+        let mut pending: Vec<(&VariantNode, Option<usize>)> = vec![(root, None)];
+        while let Some((node, child)) = pending.pop() {
+            if let Some(child) = child {
+                self.children[child].1 = self.values.len() as u32;
             }
-            VariantNode::Object(entries) => {
-                let mut children = Vec::with_capacity(entries.len());
-                for (key, child) in entries {
-                    let key_index = self.keys.binary_search(key).map_err(|_| corrupt_variant())? as u32;
-                    children.push((Some(key_index), child));
+            let offset = self.data.len() as u32;
+            let start = self.children.len();
+            let tag = match node {
+                VariantNode::Null => physical_type::NULL,
+                VariantNode::Array(items) => {
+                    self.container(items.len());
+                    self.children.resize(start + items.len(), (None, 0));
+                    pending.extend(items.iter().enumerate().rev().map(|(i, item)| (item, Some(start + i))));
+                    physical_type::ARRAY
                 }
-                self.container(children)?;
-                physical_type::OBJECT
-            }
-            VariantNode::Scalar(value) => self.scalar(value)?,
-        };
-        self.values[index as usize] = (tag, offset);
-        Ok(index)
-    }
-
-    /// `WriteContainerData`: how many children, and where they start.
-    fn container(&mut self, children: Vec<(Option<u32>, &VariantNode)>) -> Result<()> {
-        let start = self.children.len();
-        varint(&mut self.data, children.len() as u64);
-        if !children.is_empty() {
-            varint(&mut self.data, start as u64);
-        }
-        self.children.extend(children.iter().map(|(key, _)| (*key, 0)));
-        for (i, (_, child)) in children.into_iter().enumerate() {
-            let value = self.emit(child)?;
-            self.children[start + i].1 = value;
+                VariantNode::Object(entries) => {
+                    self.container(entries.len());
+                    for (key, _) in entries {
+                        let key = self.keys.binary_search(key).map_err(|_| corrupt_variant())? as u32;
+                        self.children.push((Some(key), 0));
+                    }
+                    let entries = entries.iter().enumerate().rev();
+                    pending.extend(entries.map(|(i, (_, child))| (child, Some(start + i))));
+                    physical_type::OBJECT
+                }
+                VariantNode::Scalar(value) => self.scalar(value)?,
+            };
+            self.values.push((tag, offset));
         }
         Ok(())
+    }
+
+    /// `WriteContainerData`: how many children come next, and where they start.
+    fn container(&mut self, count: usize) {
+        varint(&mut self.data, count as u64);
+        if count > 0 {
+            varint(&mut self.data, self.children.len() as u64);
+        }
     }
 
     fn scalar(&mut self, value: &Value) -> Result<u8> {
@@ -670,22 +765,34 @@ impl Physical {
         Ok(tag)
     }
 
-    fn node(&self, value: u32, depth: usize) -> Result<VariantNode> {
-        if depth > 1000 {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "VARIANT value is nested too deeply",
-            ));
-        }
+    /// The value at `root` of the values.
+    fn node(&self, root: u32) -> Result<VariantNode> {
+        // each value has one parent. In a damaged row one can be in itself, or in so many others that reading them all
+        // would not end; how deeply a whole one can nest has no limit but the number of values
+        let mut left = self.values.len().saturating_mul(16).saturating_add(1 << 20);
+        VariantNode::build(root, |value, depth| {
+            if depth > self.values.len() || left == 0 {
+                return Err(corrupt_variant());
+            }
+            left -= 1;
+            self.source(value)
+        })
+    }
+
+    /// One value, or which ones are in it.
+    fn source(&self, value: u32) -> Result<Source<u32>> {
         let &(tag, offset) = self.values.get(value as usize).ok_or_else(corrupt_variant)?;
         let mut at = offset as usize;
         let data = &self.data;
         let take = |at: &mut usize, size: usize| -> Result<&[u8]> {
-            let slice = data.get(*at..*at + size).ok_or_else(corrupt_variant)?;
+            let slice = at
+                .checked_add(size)
+                .and_then(|end| data.get(*at..end))
+                .ok_or_else(corrupt_variant)?;
             *at += size;
             Ok(slice)
         };
-        Ok(match tag {
+        Ok(Source::Value(match tag {
             physical_type::NULL => VariantNode::Null,
             physical_type::BOOL_TRUE => VariantNode::Scalar(Value::boolean(true)),
             physical_type::BOOL_FALSE => VariantNode::Scalar(Value::boolean(false)),
@@ -696,26 +803,22 @@ impl Physical {
                 } else {
                     0
                 };
-                let mut array = Vec::new();
-                let mut object = Vec::new();
-                for i in 0..count {
-                    let &(key, child) = self.children.get(start + i).ok_or_else(corrupt_variant)?;
-                    let child = self.node(child, depth + 1)?;
-                    if tag == physical_type::ARRAY {
-                        array.push(child);
-                    } else {
-                        let key = key
-                            .and_then(|key| self.keys.get(key as usize))
-                            .ok_or_else(corrupt_variant)?;
-                        object.push((key.clone(), child));
-                    }
-                }
+                let children = start
+                    .checked_add(count)
+                    .and_then(|end| self.children.get(start..end))
+                    .ok_or_else(corrupt_variant)?;
                 if tag == physical_type::ARRAY {
-                    VariantNode::Array(array)
-                } else {
-                    object.sort_by(|a, b| a.0.cmp(&b.0));
-                    VariantNode::Object(object)
+                    return Ok(Source::Array(children.iter().map(|(_, child)| *child).collect()));
                 }
+                let mut object = Vec::with_capacity(count);
+                for &(key, child) in children {
+                    let key = key
+                        .and_then(|key| self.keys.get(key as usize))
+                        .ok_or_else(corrupt_variant)?;
+                    object.push((key.clone(), child));
+                }
+                object.sort_by(|a, b| a.0.cmp(&b.0));
+                return Ok(Source::Object(object));
             }
             physical_type::DECIMAL => {
                 let width = read_varint(data, &mut at)? as u8;
@@ -764,21 +867,22 @@ impl Physical {
                 };
                 VariantNode::Scalar(Value::new(ty, data)?)
             }
-        })
+        }))
     }
 }
 
 impl VariantNode {
     fn collect_keys(&self, keys: &mut std::collections::BTreeSet<String>) {
-        match self {
-            Self::Object(entries) => {
-                for (key, child) in entries {
-                    keys.insert(key.clone());
-                    child.collect_keys(keys);
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            match node {
+                Self::Object(entries) => {
+                    keys.extend(entries.iter().map(|(key, _)| key.clone()));
+                    pending.extend(entries.iter().map(|(_, child)| child));
                 }
+                Self::Array(items) => pending.extend(items),
+                _ => {}
             }
-            Self::Array(items) => items.iter().for_each(|item| item.collect_keys(keys)),
-            _ => {}
         }
     }
 
@@ -793,7 +897,7 @@ impl VariantNode {
     /// A row of [`unshredded_type`] back as a value; a NULL row is a NULL.
     pub fn from_unshredded(row: &Value) -> Result<Self> {
         match Physical::of_row(row)? {
-            Some(physical) if !physical.values.is_empty() => physical.node(0, 0),
+            Some(physical) if !physical.values.is_empty() => physical.node(0),
             _ => Ok(Self::Null),
         }
     }
@@ -802,7 +906,6 @@ impl VariantNode {
 /// A row of [`unshredded_type`] holding `roots` one after another, as the unshredded part of a shredded
 /// VARIANT does: the values of a root start where those of the one before end.
 pub(crate) fn unshredded_row(roots: &[&VariantNode]) -> Result<Value> {
-    let ty = unshredded_type();
     let mut keys = std::collections::BTreeSet::new();
     for root in roots {
         root.collect_keys(&mut keys);
@@ -814,6 +917,12 @@ pub(crate) fn unshredded_row(roots: &[&VariantNode]) -> Result<Value> {
     for root in roots {
         physical.emit(root)?;
     }
+    row_of(&physical)
+}
+
+/// The row of [`unshredded_type`] with the parts of `physical`.
+fn row_of(physical: &Physical) -> Result<Value> {
+    let ty = unshredded_type();
     let fields = ty.struct_children();
     let child_of = |at: usize| fields[at].1.child_type().cloned().expect("a list");
     let keys = Value::list(
@@ -907,7 +1016,8 @@ pub fn to_unshredded_vector(vector: &crate::vector::Vector, count: usize) -> Res
     Ok(result)
 }
 
-/// The VARIANT vector of `ty` that the unshredded struct rows of [`to_unshredded_vector`] stand for.
+/// The VARIANT vector of `ty` that the unshredded struct rows of [`to_unshredded_vector`] stand for. A row that can't be
+/// read fails what uses it, not the ones around it: the log it may be in has to be replayed for the database to open.
 pub fn from_unshredded_vector(
     stored: &crate::vector::Vector,
     ty: &LogicalType,
@@ -919,11 +1029,11 @@ pub fn from_unshredded_vector(
             result.set_null(row, true);
             continue;
         }
-        let node = VariantNode::from_unshredded(&stored.get_value(row))?;
-        result.set_value(
-            row,
-            &Value::new(ty.clone(), crate::value::ValueData::Bytes(node.encode()))?,
-        )?;
+        let bytes = match VariantNode::from_unshredded(&stored.get_value(row)) {
+            Ok(node) => node.encode(),
+            Err(error) => VariantNode::encode_damaged(&error.message),
+        };
+        result.set_value(row, &Value::new(ty.clone(), crate::value::ValueData::Bytes(bytes))?)?;
     }
     Ok(result)
 }
@@ -958,5 +1068,87 @@ mod tests {
             VariantNode::from_unshredded(&nested.to_unshredded().unwrap()).unwrap(),
             nested
         );
+    }
+
+    /// `depth` arrays and objects in turns, with a number innermost.
+    fn deep(depth: usize) -> VariantNode {
+        let mut node = VariantNode::Scalar(Value::integer(7));
+        for level in 0..depth {
+            node = if level % 2 == 0 {
+                VariantNode::Array(vec![node, VariantNode::Null])
+            } else {
+                VariantNode::Object(vec![("a".to_string(), VariantNode::Null), ("b".to_string(), node)])
+            };
+        }
+        node
+    }
+
+    #[test]
+    fn deep_values_round_trip() {
+        for depth in [999, 1000, 1001, 3000, if cfg!(miri) { 4000 } else { 200_000 }] {
+            let node = deep(depth);
+            // comparing the nodes themselves would recurse
+            let bytes = node.encode();
+            assert!(node.clone().encode() == bytes);
+            let stored = node.to_unshredded().unwrap();
+            assert!(
+                VariantNode::from_unshredded(&stored).unwrap().encode() == bytes,
+                "{depth}"
+            );
+        }
+    }
+
+    #[test]
+    fn damaged_values_are_errors() {
+        let array = |children: Vec<u32>, data: Vec<u8>| Physical {
+            children: children.into_iter().map(|child| (None, child)).collect(),
+            values: vec![(physical_type::ARRAY, 0)],
+            data,
+            ..Physical::default()
+        };
+        // in itself once, and twice
+        assert!(array(vec![0], vec![1, 0]).node(0).is_err());
+        assert!(array(vec![0, 0], vec![2, 0]).node(0).is_err());
+        // a value, children and data that are not there
+        assert!(array(vec![9], vec![1, 0]).node(0).is_err());
+        assert!(array(vec![0], vec![5, 0]).node(0).is_err());
+        assert!(array(vec![0], vec![1, 5]).node(0).is_err());
+        assert!(array(vec![0], vec![1]).node(0).is_err());
+        let huge = [255, 255, 255, 255, 255, 255, 255, 255, 255, 1];
+        assert!(array(vec![0], [huge, huge].concat()).node(0).is_err());
+        let text = Physical {
+            values: vec![(16, 0)],
+            data: huge.to_vec(),
+            ..Physical::default()
+        };
+        assert!(text.node(0).is_err());
+        // one in the log leaves the rows around it readable
+        let whole = deep(3);
+        let ty = LogicalType::new(LogicalTypeId::Variant);
+        let mut stored = crate::vector::Vector::new(unshredded_type(), 3);
+        stored.set_value(0, &whole.to_unshredded().unwrap()).unwrap();
+        stored
+            .set_value(1, &row_of(&array(vec![0], vec![1, 0])).unwrap())
+            .unwrap();
+        stored.set_value(2, &whole.to_unshredded().unwrap()).unwrap();
+        let read = from_unshredded_vector(&stored, &ty, 3).unwrap();
+        let nodes = [0, 1, 2].map(|row| match read.get_value(row).data() {
+            ValueData::Bytes(bytes) => VariantNode::decode(bytes),
+            _ => panic!("a NULL"),
+        });
+        assert_eq!(nodes[0].as_ref().unwrap(), &whole);
+        assert_eq!(nodes[1].as_ref().unwrap_err().kind, ErrorKind::DataCorruption);
+        assert_eq!(nodes[2].as_ref().unwrap(), &whole);
+        // 60 arrays that each hold the next one twice: 2^60 values to read
+        let mut shared = Physical::default();
+        for level in 0..60u32 {
+            shared.values.push((physical_type::ARRAY, shared.data.len() as u32));
+            shared.container(2);
+            shared.children.extend([(None, level + 1); 2]);
+        }
+        shared.values.push((physical_type::NULL, 0));
+        if !cfg!(miri) {
+            assert!(shared.node(0).is_err());
+        }
     }
 }

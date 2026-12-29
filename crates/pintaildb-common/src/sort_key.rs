@@ -948,35 +948,76 @@ enum VariantRank {
 pub fn variant_comparator_key(bytes: &[u8]) -> Result<Vec<u8>> {
     let node = crate::variant::VariantNode::decode(bytes)?;
     let mut out = Vec::new();
-    encode_variant_node(&node, &mut out)?;
+    encode_variant_node(&node, 0, &mut out)?;
     Ok(out)
 }
 
-/// `EncodeVariantValue`.
-fn encode_variant_node(node: &crate::variant::VariantNode, out: &mut Vec<u8>) -> Result<()> {
+const VARIANT_DELIMITER: u8 = 0;
+
+/// `EncodeVariantValue`. It recurses, as that is fastest, for the first levels only: a value can nest deeper than a
+/// thread's stack goes.
+fn encode_variant_node(node: &crate::variant::VariantNode, depth: usize, out: &mut Vec<u8>) -> Result<()> {
     use crate::variant::VariantNode as N;
-    const DELIMITER: u8 = 0;
+    const RECURSED: usize = 64;
     match node {
         N::Null => out.push(VariantRank::Null as u8),
+        N::Array(_) | N::Object(_) if depth == RECURSED => encode_deep_variant_node(node, out)?,
         N::Array(children) => {
             out.push(VariantRank::Array as u8);
             for child in children {
-                encode_variant_node(child, out)?;
+                encode_variant_node(child, depth + 1, out)?;
             }
-            out.push(DELIMITER);
+            out.push(VARIANT_DELIMITER);
         }
         N::Object(fields) => {
             out.push(VariantRank::Object as u8);
-            // by key, so that the order objects were written in doesn't matter
-            let mut fields: Vec<_> = fields.iter().collect();
-            fields.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            for (key, value) in fields {
+            for (key, value) in by_key(fields) {
                 encode_variant_string(key.as_bytes(), true, out);
-                encode_variant_node(value, out)?;
+                encode_variant_node(value, depth + 1, out)?;
             }
-            out.push(DELIMITER);
+            out.push(VARIANT_DELIMITER);
         }
         N::Scalar(value) => encode_variant_scalar(value, out)?,
+    }
+    Ok(())
+}
+
+/// The fields by key, so that the order objects were written in doesn't matter.
+fn by_key(fields: &[(String, crate::variant::VariantNode)]) -> Vec<&(String, crate::variant::VariantNode)> {
+    let mut fields: Vec<_> = fields.iter().collect();
+    fields.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    fields
+}
+
+/// [`encode_variant_node`] with what is open on a stack of its own instead of the thread's.
+fn encode_deep_variant_node(node: &crate::variant::VariantNode, out: &mut Vec<u8>) -> Result<()> {
+    use crate::variant::VariantNode as N;
+    enum Next<'a> {
+        Node(&'a N),
+        Key(&'a str),
+        End,
+    }
+    let mut pending = vec![Next::Node(node)];
+    while let Some(next) = pending.pop() {
+        match next {
+            Next::End => out.push(VARIANT_DELIMITER),
+            Next::Key(key) => encode_variant_string(key.as_bytes(), true, out),
+            Next::Node(N::Null) => out.push(VariantRank::Null as u8),
+            Next::Node(N::Array(children)) => {
+                out.push(VariantRank::Array as u8);
+                pending.push(Next::End);
+                pending.extend(children.iter().rev().map(Next::Node));
+            }
+            Next::Node(N::Object(fields)) => {
+                out.push(VariantRank::Object as u8);
+                pending.push(Next::End);
+                for (key, value) in by_key(fields).into_iter().rev() {
+                    pending.push(Next::Node(value));
+                    pending.push(Next::Key(key));
+                }
+            }
+            Next::Node(N::Scalar(value)) => encode_variant_scalar(value, out)?,
+        }
     }
     Ok(())
 }

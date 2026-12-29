@@ -553,3 +553,26 @@ fn concatenated_keys_are_those_of_the_parts() {
     assert_eq!(part(&["ab", "cd"]).fixed_length(), Some(part(&["ab"])[0].len()));
     assert_eq!(SortKeys::empty(3).fixed_length(), Some(0));
 }
+
+/// A VARIANT's key is the same whether its levels are recursed over or not.
+#[test]
+fn variant_keys_of_deep_values() {
+    use crate::variant::VariantNode as N;
+    let number = |i: i32| N::Scalar(crate::value::Value::integer(i));
+    let mut node = number(7);
+    for level in 0..200 {
+        node = match level % 3 {
+            0 => N::Array(vec![number(level), node, N::Null]),
+            1 => N::Object(vec![
+                ("b".to_string(), node),
+                ("a".to_string(), N::Array(vec![])),
+                ("c".to_string(), number(level)),
+            ]),
+            _ => N::Object(vec![("".to_string(), node)]),
+        };
+        let (mut key, mut deep) = (Vec::new(), Vec::new());
+        super::encode_variant_node(&node, 0, &mut key).unwrap();
+        super::encode_deep_variant_node(&node, &mut deep).unwrap();
+        assert_eq!(key, deep, "{level}");
+    }
+}

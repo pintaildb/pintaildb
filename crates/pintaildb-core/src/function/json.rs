@@ -481,7 +481,8 @@ pub(super) fn json_text_to_variant(text: &str) -> Result<pintaildb_common::varia
     json_to_variant(&parsed(text)?)
 }
 
-/// `ConvertJSON` of `json_to_variant.hpp`: of a repeated key, the last value counts.
+/// `ConvertJSON` of `json_to_variant.hpp`: of a repeated key, the last value counts. It recurses once a
+/// level and makes room on the stack for it.
 fn json_to_variant(json: &Json) -> Result<pintaildb_common::variant::VariantNode> {
     use pintaildb_common::variant::VariantNode;
     Ok(match json {
@@ -495,8 +496,11 @@ fn json_to_variant(json: &Json) -> Result<pintaildb_common::variant::VariantNode
             Err(_) => return Err(invalid(format!("Unable to cast '{text}' to VARIANT"))),
         },
         Json::Str(text) => VariantNode::Scalar(Value::varchar(text.as_str())),
-        Json::Array(items) => VariantNode::Array(items.iter().map(json_to_variant).collect::<Result<_>>()?),
-        Json::Object(items) => {
+        Json::Array(items) => crate::stack::ensure(|| {
+            let items = items.iter().map(json_to_variant).collect::<Result<_>>()?;
+            Ok(VariantNode::Array(items))
+        })?,
+        Json::Object(items) => crate::stack::ensure(|| {
             let mut children: Vec<(String, VariantNode)> = Vec::with_capacity(items.len());
             for (key, item) in items {
                 let node = json_to_variant(item)?;
@@ -506,8 +510,8 @@ fn json_to_variant(json: &Json) -> Result<pintaildb_common::variant::VariantNode
                 }
             }
             children.sort_by(|a, b| a.0.cmp(&b.0));
-            VariantNode::Object(children)
-        }
+            Ok(VariantNode::Object(children))
+        })?,
     })
 }
 
