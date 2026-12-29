@@ -96,9 +96,16 @@
   query is no longer refused because of the one that just ended ([#264](https://github.com/pintaildb/pintaildb/pull/264)).
 - Queries that join about 75 or more tables on one key no longer take seconds to minutes to plan, twice as long with each further
   table ([#267](https://github.com/pintaildb/pintaildb/pull/267)).
+- **Very deeply nested JSON no longer ends the process.** `json_structure`, `json_contains`, `json_each`, `json_tree`, `json_extract`
+  with wildcards, `json_transform` and `read_json` overflowed the stack, `read_json` in a server at 1000 levels. The first four now
+  take up to 100,000 levels, and the structure of `json_transform` can have 3000; more is an error. What `read_json` finds more than
+  128 levels deep now has the type `JSON`, also where it was a nested type before (129 to about 4200 levels): a view, or an INSERT into
+  a nested column, that expects that type sees `JSON` there ([#268](https://github.com/pintaildb/pintaildb/pull/268)).
 
 ### Performance
 
+- On a cluster, a `GROUP BY` of texts that the Parquet scan adds up by itself is no longer sent to workers when one machine is
+  fast enough: the planner expected about 10 s for a query that takes 0.8 s ([#265](https://github.com/pintaildb/pintaildb/pull/265)).
 - `GROUP BY` over a large key range where a filter leaves few rows no longer takes up to ten times as long in some
   runs as in others ([#248](https://github.com/pintaildb/pintaildb/pull/248)).
 - On Macs with Apple silicon, large aggregates over a table in a database file now run on the GPU by default where that is

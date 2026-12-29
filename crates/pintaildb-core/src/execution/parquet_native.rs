@@ -1749,7 +1749,7 @@ pub(super) struct NativeAggregate {
 }
 
 /// The most combinations of the dictionaries' entries a row group is worked out by; one of more is read as rows.
-const MAX_COMBINATIONS: usize = 1 << 16;
+pub(super) const MAX_COMBINATIONS: usize = 1 << 16;
 
 /// The totals of a row group by the combination of the entries of its group columns' dictionaries, of those
 /// combinations its rows have.
