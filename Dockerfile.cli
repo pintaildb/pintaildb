@@ -65,5 +65,5 @@ USER pintaildb
 # mount your files here
 WORKDIR /data
 # the notebook, when started with `notebook --listen 0.0.0.0`
-EXPOSE 8766
+EXPOSE 8765
 ENTRYPOINT ["tini", "--", "pintaildb"]

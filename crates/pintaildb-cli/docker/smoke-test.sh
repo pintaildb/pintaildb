@@ -45,8 +45,8 @@ if docker run --rm --entrypoint test "$image" -x /usr/local/lib/pintaildb/pintai
     echo "the plain x86-64 build runs too"
 fi
 
-docker run -d --name "$name" -p 127.0.0.1::8766 "$image" notebook --listen 0.0.0.0 --no-browser >/dev/null
-notebook="http://$(docker port "$name" 8766/tcp | head -n1)"
+docker run -d --name "$name" -p 127.0.0.1::8765 "$image" notebook --listen 0.0.0.0 --no-browser >/dev/null
+notebook="http://$(docker port "$name" 8765/tcp | head -n1)"
 for _ in $(seq 60); do
     page=$(curl -fsS "$notebook/index.html" 2>/dev/null) && break
     sleep 0.5

@@ -65,7 +65,7 @@ The exit code is 1 when a statement failed, and 0 otherwise.
 SQL in cells in your browser, with each result as a table or a chart:
 
 ```bash
-docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD:/data" -p 127.0.0.1:8766:8766 \
+docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD:/data" -p 127.0.0.1:8765:8765 \
   pintaildb/pintaildb-cli notebook --listen 0.0.0.0 --no-browser shop.db
 ```
 
