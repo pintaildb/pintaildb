@@ -69,7 +69,7 @@ mod window;
 use crate::optimizer::OptimizerOptions;
 use crate::stack;
 pub use alter::{BoundAlter, BoundTableAlter};
-pub use expression::{enum_type_from, is_builtin_type};
+pub use expression::{enum_type_from, is_builtin_type, is_system_function};
 pub(crate) use statements::range_parameters;
 pub use statements::schema_of;
 

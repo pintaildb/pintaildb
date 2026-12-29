@@ -3305,7 +3305,7 @@ impl Binder<'_> {
 
 /// Whether `name` is a function of the system catalog: one of the built-ins, however pintail binds
 /// it, or a system macro.
-pub(super) fn is_system_function(name: &str) -> bool {
+pub fn is_system_function(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let functions = BuiltinFunctions::get();
     functions.scalar(name).is_some()
