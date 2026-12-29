@@ -702,7 +702,7 @@ impl Flight {
         transaction: Option<Bytes>,
         execute: Execute,
     ) -> Result<Response<DoGetStream>, Status> {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel::<Item>(2);
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Item>(2);
         let server = self.server.clone();
         let running = session.clone();
         // the blocking side runs until the query ends; the stream below reads what it sends
@@ -739,22 +739,26 @@ impl Flight {
             *crate::lock(&running.running) = None;
             let _ = sender.blocking_send(Item::End(result.map_err(|error| status(&error))));
         });
-        tokio::spawn(async move {
+        let run = tokio::spawn(async move {
             if let Err(error) = run.await {
                 tracing::warn!(target: "pintaildb_server::statement", %error, "flight query not run");
             }
         });
-        let schema = match receiver.recv().await {
+        let mut results = Results {
+            receiver,
+            run: Some(run),
+        };
+        let schema = match results.next().await {
             Some(Item::Schema(schema)) => schema,
             Some(Item::End(Err(error))) => return Err(error),
             Some(Item::End(Ok(()))) => Arc::new(Schema::empty()),
             Some(Item::Batch(_)) => return Err(Status::internal("rows came before their schema")),
             None => return Err(Status::resource_exhausted("the query did not get its turn")),
         };
-        let batches = futures::stream::unfold(receiver, |mut receiver| async move {
-            match receiver.recv().await? {
-                Item::Batch(batch) => Some((Ok(batch), receiver)),
-                Item::End(Err(error)) => Some((Err(FlightError::Tonic(Box::new(error))), receiver)),
+        let batches = futures::stream::unfold(results, |mut results| async move {
+            match results.next().await? {
+                Item::Batch(batch) => Some((Ok(batch), results)),
+                Item::End(Err(error)) => Some((Err(FlightError::Tonic(Box::new(error))), results)),
                 Item::End(Ok(())) | Item::Schema(_) => None,
             }
         });
@@ -1164,6 +1168,25 @@ async fn parameter_rows(stream: PeekableFlightDataStream, count: usize) -> Resul
         }
     }
     Ok(rows)
+}
+
+/// What a streaming query sends, and the task it runs in.
+struct Results {
+    receiver: tokio::sync::mpsc::Receiver<Item>,
+    run: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Results {
+    /// The next item. The end comes once the query has given its turn back, so the client's next query finds it free.
+    async fn next(&mut self) -> Option<Item> {
+        let item = self.receiver.recv().await;
+        if matches!(item, Some(Item::End(_)))
+            && let Some(run) = self.run.take()
+        {
+            let _ = run.await;
+        }
+        item
+    }
 }
 
 /// Runs `work` on the session's connection on a blocking thread, once its turn under `max_running_queries` came.
