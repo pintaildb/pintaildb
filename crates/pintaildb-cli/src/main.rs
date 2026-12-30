@@ -5,6 +5,7 @@
 mod box_renderer;
 mod commands;
 mod completion;
+mod context_completion;
 mod highlight;
 mod renderers;
 mod shortcuts;
@@ -219,6 +220,9 @@ pub const SEP_SPACE: &str = " ";
 pub const SEP_COMMA: &str = ",";
 pub const SEP_CRLF: &str = "\r\n";
 pub const SEP_UNIT: &str = "\x1F";
+/// The names `.mode` takes.
+pub const OUTPUT_MODES: &str =
+    "ascii box column csv duckbox html insert json jsonlines latex line list markdown quote table tabs tcl trash";
 pub const SEP_RECORD: &str = "\x1E";
 
 impl Shell {
@@ -478,11 +482,9 @@ impl Shell {
         } else if c2 == 'j' && prefix_of("jsonlines") {
             self.mode = RenderMode::JsonLines;
         } else {
-            const MODES: &str = "ascii box column csv duckbox html insert json jsonlines latex line list markdown \
-                                 quote table tabs tcl trash";
-            let names: Vec<String> = MODES.split(' ').map(String::from).collect();
+            let names: Vec<String> = OUTPUT_MODES.split(' ').map(String::from).collect();
             let candidates = pintaildb_common::string_util::candidates_error_message(&names, mode_name, "Did you mean");
-            self.eprint(&format!("Error: mode should be one of: {MODES} {candidates}\n"));
+            self.eprint(&format!("Error: mode should be one of: {OUTPUT_MODES} {candidates}\n"));
             return false;
         }
         true

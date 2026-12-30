@@ -536,7 +536,14 @@ completes keywords, table and column names, functions, and file names inside quo
 `FROM 'cities.csv'`). When one choice is clearly best, Tab takes it. When several tie, Tab fills in what they have in
 common, and a second Tab lists them.
 
-The same suggestions come from the `sql_auto_complete` table function, which you can call yourself:
+The shell also completes:
+
+- after a dot command, its argument: file names for `.read`, `.import`, `.open` and the like, table names for
+  `.schema`, and mode names for `.mode`;
+- after `table.` or an alias and a dot, that table's columns;
+- the columns of the local files a query reads, as in `FROM 'trips.parquet' WHERE fa`.
+
+The SQL suggestions come from the `sql_auto_complete` table function, which you can call yourself:
 
 ```sql
 SELECT suggestion FROM sql_auto_complete('SELECT * FROM ''ci') LIMIT 3;

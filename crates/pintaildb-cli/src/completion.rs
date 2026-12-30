@@ -29,6 +29,9 @@ pub struct Completion {
 /// `linenoise_completion`: the completions for `line`, the input up to the cursor, best first.
 pub fn completions(conn: Option<&mut Connection>, line: &str) -> Vec<Completion> {
     if line.starts_with('.') {
+        if line.contains(' ') {
+            return crate::context_completion::command_arguments(conn, line);
+        }
         return crate::commands::metadata_completions(line)
             .into_iter()
             .map(|text| Completion {
@@ -45,6 +48,10 @@ pub fn completions(conn: Option<&mut Connection>, line: &str) -> Vec<Completion>
     let Some(conn) = conn else {
         return Vec::new();
     };
+    let columns = crate::context_completion::columns_of_context(conn, line);
+    if !columns.is_empty() {
+        return columns;
+    }
     let Ok(result) = conn.query(&format!("CALL sql_auto_complete({})", quoted_string(line))) else {
         return Vec::new();
     };

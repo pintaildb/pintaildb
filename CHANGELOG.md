@@ -22,6 +22,8 @@
 
 ### New features
 
+- Tab in the shell completes the arguments of dot commands, the columns after `table.` and the columns of the
+  files a query reads.
 - **The shell as a Docker image:** releases publish `pintaildb/pintaildb-cli` beside the server's image, for linux/amd64 and
   linux/arm64: `docker run --rm -it pintaildb/pintaildb-cli`
   ([#274](https://github.com/pintaildb/pintaildb/pull/274)).
