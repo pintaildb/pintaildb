@@ -3749,9 +3749,9 @@ fn cast_error(
         format!(
             "In file \"{path}\" the column \"{name}\" has type {from}, but we are trying to read it as type {to}.\nThis \
              can happen when reading multiple Parquet files. The schema information is taken from the first Parquet file \
-             by default. Possible solutions:\n* Enable the union_by_name=True option to combine the schema of all \
-             Parquet files (https://duckdb.org/docs/current/data/multiple_files/combining_schemas)\n* Use a COPY \
-             statement to automatically derive types from an existing table."
+             by default. Possible solutions:\n* Enable the union_by_name=True option to combine the schema of all Parquet \
+             files\n* Use a COPY statement to \
+             automatically derive types from an existing table."
         )
     } else {
         let target = scan
