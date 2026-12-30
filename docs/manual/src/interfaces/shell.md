@@ -219,6 +219,8 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 | `.indexes ?TABLE?` | list the indexes |
 | `.import FILE TABLE` | load a CSV, JSON or Parquet file into TABLE, creating it if needed |
 | `.dump ?TABLE?` | print the database (or a table) as SQL |
+| `.summary TABLE\|FILE` | show each column's type, share of NULLs, minimum and maximum |
+| `.files PATTERN` | show in which columns the files matching PATTERN differ |
 
 ### Scripts and the system
 
@@ -292,6 +294,18 @@ CREATE TABLE cities(
 
 `.import` picks the reader from the file's extension. `--csv`, `--json` or `--parquet` chooses it, and other
 `--name value` pairs are passed to the reader, as in `read_csv`.
+
+`.summary` takes a table, a file or a pattern of files, and reads Parquet files by column name. It is a short form of
+`SUMMARIZE`.
+
+`.files` helps when reading several files fails because their columns differ. It counts the matching files and lists
+each column that is missing from some of them or has more than one type, with the first and last file of each:
+
+```text
+.files 'trips/*.parquet'
+```
+
+For Parquet files it then prints the `read_parquet(..., union_by_name = true)` query that reads them together.
 
 ## Output modes
 

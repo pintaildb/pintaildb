@@ -22,6 +22,8 @@
 
 ### New features
 
+- The shell has two new commands: `.files PATTERN` shows in which columns the matching files differ, and
+  `.summary TABLE|FILE` shows the type, share of NULLs, minimum and maximum of each column.
 - **The shell as a Docker image:** releases publish `pintaildb/pintaildb-cli` beside the server's image, for linux/amd64 and
   linux/arm64: `docker run --rm -it pintaildb/pintaildb-cli`
   ([#274](https://github.com/pintaildb/pintaildb/pull/274)).
