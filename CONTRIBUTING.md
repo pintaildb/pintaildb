@@ -48,6 +48,17 @@ A change that users notice adds an entry to `## Unreleased` in [`CHANGELOG.md`](
 
 A release renames the section to its version and starts it with three to five highlights.
 
+## The benchmark in the README
+
+Every release, also one of an older line, measures the TPC-H table in the [`README.md`](README.md) again, at scale factors
+1 and 10. Do it before the tag, with a release build of the version's own commit, and put the table into the version's
+pull request:
+
+- Use the machine, the database files and the settings that the text above the table names, on mains power and with
+  nothing else running. Repeat what was disturbed.
+- Check first that all 22 queries give the same answers as the other program.
+- Look for queries that are slower than in the last release, and name them in the pull request.
+
 ## Version numbers
 
 All crates, the Python package and the Docker image share one version, `first.second.third`. The entries under
