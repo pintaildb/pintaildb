@@ -58,7 +58,8 @@ way for large results. `db.close()` ends the database, and `db.terminate()` stop
 
 ## Limits
 
-- One thread, and `memory_limit` is 2 GB; there are no temporary files.
+- One thread, and `memory_limit` is 2 GB; there are no temporary files. A query that needs more than about 512 MB above
+  what is in use already gets slower, as the module's memory then grows in small steps.
 - No remote files and none of the other built-in extensions, and no data generators of TPC-H and TPC-DS. Fetch a file in the page and register it.
 - How deep a query can nest depends on the stack the browser gives a worker: about 30 function calls or brackets in one
   another, 120 `WITH` queries that each read the one before, or 260 joins in Chromium. Deeper ones give an error.

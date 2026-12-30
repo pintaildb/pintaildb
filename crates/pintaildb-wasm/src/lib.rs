@@ -56,6 +56,25 @@ pub extern "C" fn pintaildb_call() -> i32 {
     status
 }
 
+/// Sees to it that a large block of memory is free before a query. The allocator asks the browser for more in steps of
+/// 64 KiB, and each step takes up to a millisecond: a query that needed 600 MB more spent seconds on them. It keeps what is
+/// given back, so a block that is reserved and freed at once gets the memory in one step. Memory that nothing was written to
+/// takes up no room in the machine. Where the browser refuses, a smaller block has to do, or none.
+#[cfg(target_family = "wasm")]
+fn free_memory_ahead() {
+    for megabytes in [512, 256, 128, 64] {
+        let mut block = Vec::<u8>::new();
+        if block.try_reserve_exact(megabytes << 20).is_ok() {
+            // without this the compiler may leave out a block that nothing uses
+            std::hint::black_box(&mut block);
+            return;
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn free_memory_ahead() {}
+
 fn error_json(error: &Error) -> Vec<u8> {
     json!({ "message": error.to_string() }).to_string().into_bytes()
 }
@@ -75,7 +94,10 @@ impl Session {
                 self.connections.remove(&connection_id(&request)?);
                 Ok(b"{}".to_vec())
             }
-            Some("query") => self.query(&request),
+            Some("query") => {
+                free_memory_ahead();
+                self.query(&request)
+            }
             Some("close") => {
                 self.connections.clear();
                 self.database = None;
