@@ -308,6 +308,14 @@ impl Source {
         match self {
             #[cfg(unix)]
             Self::Local(file) => std::os::unix::fs::FileExt::read_exact_at(file, buffer, location),
+            // as in `LocalFileSystem`: a WASM build has one thread
+            #[cfg(not(any(unix, windows)))]
+            Self::Local(file) => {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut file: &std::fs::File = file;
+                file.seek(SeekFrom::Start(location))?;
+                file.read_exact(buffer)
+            }
             #[cfg(windows)]
             Self::Local(file) => {
                 let mut done = 0;
@@ -568,7 +576,13 @@ impl SingleFileBlockManager {
                 .write(!read_only)
                 .open(path)
                 .map_err(|e| io_error(path, e))?;
-            let reader = Source::Local(file.try_clone().map_err(|e| io_error(path, e))?);
+            // WASI cannot give out a file twice, so there it is opened again
+            let copy = if cfg!(target_family = "wasm") {
+                std::fs::File::open(path)
+            } else {
+                file.try_clone()
+            };
+            let reader = Source::Local(copy.map_err(|e| io_error(path, e))?);
             (Some(Mutex::new(file)), reader, Some(lock))
         };
         let size = reader.len().map_err(|e| io_error(path, e))?;
@@ -1499,7 +1513,12 @@ fn new_db_identifier(path: &Path) -> [u8; DB_IDENTIFIER_LEN] {
     let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_nanos());
     let mut result = [0; DB_IDENTIFIER_LEN];
     for (part, bytes) in result.chunks_exact_mut(8).enumerate() {
-        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one((part, time, std::process::id(), path));
+        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one((
+            part,
+            time,
+            pintaildb_common::platform::process_id(),
+            path,
+        ));
         bytes.copy_from_slice(&hash.to_le_bytes());
     }
     result

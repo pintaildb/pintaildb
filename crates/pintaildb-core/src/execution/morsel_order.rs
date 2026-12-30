@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 
-/// What the bits of a batch index above the morsels of a pipeline are: which pipeline it is of.
-pub(super) const PIPELINE_SHIFT: usize = 40;
+/// What the bits of a batch index above the morsels of a pipeline are: which pipeline it is of. Where an index has 32
+/// bits (WASM), 4 million morsels of a pipeline and 1024 pipelines have to do.
+pub(super) const PIPELINE_SHIFT: usize = if usize::BITS == 64 { 40 } else { 22 };
 
 #[derive(Debug)]
 pub(crate) struct MorselOrder<T> {

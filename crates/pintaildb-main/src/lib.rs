@@ -3803,6 +3803,10 @@ impl ClientContext {
 
     /// The `threads` setting: all the machine has, unless someone said otherwise.
     fn thread_count(&self) -> usize {
+        // tasks for more threads than there are could wait for each other
+        if pintaildb_common::platform::ONE_THREAD {
+            return 1;
+        }
         self.setting("threads").and_then(|value| value.as_i128()).map_or_else(
             || std::thread::available_parallelism().map_or(1, usize::from),
             |threads| threads.max(1) as usize,
@@ -6580,7 +6584,7 @@ impl ClientContext {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let name = format!(
                 "__connect_{}_{}",
-                std::process::id(),
+                pintaildb_common::platform::process_id(),
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             );
             let attach = pintaildb_parser::ast::AttachInfo {
@@ -9299,8 +9303,13 @@ impl ClientContext {
                 if matches!(
                     info.load_type,
                     pintaildb_parser::ast::LoadType::Load | pintaildb_parser::ast::LoadType::Install
-                ) && ["parquet", "json", "tpch", "tpcds"]
+                ) && ["parquet", "json"]
                     .iter()
+                    .chain(if pintaildb_common::platform::TPC {
+                        &["tpch", "tpcds"][..]
+                    } else {
+                        &[]
+                    })
                     .chain(cfg!(feature = "excel").then_some(&"excel"))
                     .chain(cfg!(feature = "encodings").then_some(&"encodings"))
                     .chain(cfg!(feature = "inet").then_some(&"inet"))

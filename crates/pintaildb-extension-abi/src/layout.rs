@@ -66,7 +66,10 @@ impl StringT {
 
     /// The pointer to a string that is not inline.
     pub fn pointer(&self) -> *const u8 {
-        usize::from_ne_bytes(self.tail) as *const u8
+        // where pointers have 4 bytes, the first 4
+        let mut address = [0; size_of::<usize>()];
+        address.copy_from_slice(&self.tail[..size_of::<usize>()]);
+        usize::from_ne_bytes(address) as *const u8
     }
 }
 

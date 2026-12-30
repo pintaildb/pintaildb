@@ -92,8 +92,14 @@ impl Drop for FileLock {
     }
 }
 
+#[cfg(target_family = "wasm")]
+fn try_lock(_file: &File, _shared: bool) -> std::result::Result<(), std::fs::TryLockError> {
+    // no file locks there, and no other process to keep out
+    Ok(())
+}
+
 /// [`File::try_lock_shared`] when `shared`, else [`File::try_lock`].
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_family = "wasm")))]
 fn try_lock(file: &File, shared: bool) -> std::result::Result<(), std::fs::TryLockError> {
     if shared {
         file.try_lock_shared()

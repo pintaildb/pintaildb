@@ -8,6 +8,11 @@
 
 ### New features
 
+- **PintailDB in the browser (a trial, tried in Chromium on a computer only):** the engine compiles to WebAssembly and has a
+  JavaScript API that runs queries in a Web Worker, over CSV, Parquet and database files the page passes in. It is without
+  the built-in extensions, TPC-H and TPC-DS, and has to be built from source; the manual's new page "Browser (WebAssembly)"
+  says how
+  ([#284](https://github.com/pintaildb/pintaildb/pull/284)).
 - Tab in the shell completes the arguments of dot commands, the columns after `table.` and the columns of the
   files a query reads
   ([#312](https://github.com/pintaildb/pintaildb/pull/312)).
