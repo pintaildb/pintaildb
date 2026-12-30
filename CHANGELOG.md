@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Changes that may need attention
+
+- **A `COMMIT` that failed with `Out of Memory` could save a part of its transaction, in versions up to 0.2.7 (seen in 0.2.2
+  and 0.2.6).** It took a transaction that inserted into several tables, one of them with a `PRIMARY KEY`, `UNIQUE`,
+  `FOREIGN KEY` or index and not read into memory yet, and no memory left at the `COMMIT`. The other tables were new or changed
+  since the last checkpoint. The tables before that one kept their new rows: others saw them, and the next commit saved them. Now
+  such a `COMMIT` changes nothing.
+
+  **What to check:** if you had this error at a `COMMIT`, see whether some of its tables have the transaction's rows and others
+  don't. Delete these rows, or insert the missing ones. If you ran the transaction again, look for rows that are there twice.
+  **Until you can update,** check the same right after such an error ([#291](https://github.com/pintaildb/pintaildb/pull/291)).
+
 ## 0.2.7
 
 This release fixes one security problem. Please update if you read files over the network with tokens, keys or headers of your own.
