@@ -33,6 +33,12 @@ with or endorsed by DuckDB Labs or the DuckDB Foundation.
   dictionaries, FSST and more), or an in-memory database.
 - **Interfaces:** the `pintaildb` shell, a notebook in the browser, Rust, Python, a C API, and a server that
   speaks the Postgres wire protocol and Arrow Flight SQL.
+- **Distributed queries (experimental):** the server can send large queries over Parquet, CSV and JSON files to
+  worker processes, on its own machine or on others, with TLS between them. Local files go to workers only when every
+  worker is on the server's machine; otherwise the files must be on S3 or a web server. Queries that read database
+  tables run on the server. Two guides set up a cluster step by step: [on your machines](docs/manual/src/interfaces/cluster.md)
+  and [with Docker](docs/manual/src/interfaces/cluster-docker.md). The reference is
+  [Workers](https://pintaildb.github.io/pintaildb/interfaces/server/#workers) in the manual.
 - **Benchmarks built in:** TPC-H and TPC-DS data generators, queries and answers
   (`CALL dbgen(sf = 1)`, `CALL dsdgen(sf = 1)`, `tpch_queries()`, ...).
 
