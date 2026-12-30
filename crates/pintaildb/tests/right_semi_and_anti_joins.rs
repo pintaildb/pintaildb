@@ -1,5 +1,5 @@
-//! Joins that give the rows of the build side by whether a probe row matched them, on integer keys: those of unique
-//! keys mark them in a loop of their own, and give what the same query without the join does.
+//! Joins that give the rows of the build side by whether a probe row matched them, on integer keys: a probe
+//! row only marks its key, and the rows are those the same query without such a join gives.
 
 use pintaildb::{Connection, Database};
 
@@ -18,12 +18,14 @@ fn rows(connection: &mut Connection, sql: &str) -> Vec<Vec<String>> {
 fn unique_and_repeated_integer_keys() {
     let database = Database::open_in_memory().unwrap();
     let mut connection = database.connect().unwrap();
-    for ty in ["TINYINT", "INTEGER", "BIGINT", "UBIGINT"] {
-        let (low, span) = match ty {
-            "TINYINT" => (-100, 200),
-            "UBIGINT" => (0, 5000),
-            _ => (-2000, 5000),
-        };
+    // the last build has enough rows for threads to flag them
+    for (ty, low, span) in [
+        ("TINYINT", -100, 200),
+        ("INTEGER", -2000, 5000),
+        ("BIGINT", -2000, 5000),
+        ("UBIGINT", 0, 5000),
+        ("INTEGER", -2000, 90_000),
+    ] {
         for repeats in [1, 3] {
             // the probe has keys below, above and between those of the build, and both have NULLs
             rows(

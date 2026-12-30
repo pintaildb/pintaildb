@@ -630,7 +630,7 @@ fn sources(op: &dyn PhysicalOperator) -> usize {
     if op.is_source() || op.children().is_empty() {
         return 1;
     }
-    sources(op.children()[0].as_ref())
+    sources(op.children()[op.streamed_child()].as_ref())
 }
 
 /// `PhysicalPlanGenerator::CreatePlan(LogicalWindow &)`: the windows that share their partitions
