@@ -11,7 +11,7 @@ import { base } from '$app/paths';
 const SOURCE = path.resolve(process.cwd(), '../manual/src');
 const ROOT = path.resolve(process.cwd(), '../..');
 const REPOSITORY = 'https://github.com/pintaildb/pintaildb';
-const LANGUAGES = ['sql', 'bash', 'rust', 'toml', 'python', 'c', 'json'];
+const LANGUAGES = ['sql', 'bash', 'rust', 'toml', 'python', 'c', 'json', 'yaml'];
 
 const highlighter = await createHighlighter({ themes: ['github-light', 'github-dark'], langs: LANGUAGES });
 
@@ -83,7 +83,7 @@ function markdown(fromFile, toc) {
 		const token = tokens[i];
 		const lang = token.info.trim().split(/[\s,]/)[0] || 'text';
 		const code = token.content.replace(/\n$/, '');
-		const label = { sql: 'SQL', bash: 'Shell', rust: 'Rust', toml: 'TOML', python: 'Python', c: 'C', json: 'JSON' }[lang];
+		const label = { sql: 'SQL', bash: 'Shell', rust: 'Rust', toml: 'TOML', python: 'Python', c: 'C', json: 'JSON', yaml: 'YAML' }[lang];
 		if (!LANGUAGES.includes(lang)) {
 			// output of the example above it, or plain text
 			return `<div class="code result" data-pagefind-ignore><pre><code>${escape(code)}</code></pre></div>\n`;

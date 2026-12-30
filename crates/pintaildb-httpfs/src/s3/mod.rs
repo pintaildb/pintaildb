@@ -8,6 +8,8 @@
 //! (a ranged GET where HEAD fails other than with 404) and read with range requests. A glob lists the bucket from the
 //! pattern's prefix up to its first wildcard (`ListObjectsV2`) and matches the keys a path segment at a time, `**`
 //! spanning segments. A request S3 answers with another region (301 or 400 naming it) is sent once more there.
+//! One it redirects to another server is signed anew for that, where it is S3's own ([`RedirectTarget`]), and refused
+//! elsewhere.
 //! A file opened for writing is uploaded as it is written ([`upload`]): one PUT, or a multipart upload that closing
 //! the file completes and dropping it unclosed aborts. `remove_file` is a DELETE, and `remove_files` bulk deletes
 //! (`POST ?delete`, a bucket and its credentials at a time).
@@ -34,7 +36,7 @@ pub mod url;
 mod version;
 pub mod xml;
 
-use crate::client::{self, HttpParams, Method, RequestError, Response};
+use crate::client::{self, HttpParams, Method, Redirects, RequestError, Response};
 use crate::retry::{self, Retries};
 use crate::{
     FileInfo, HttpFileSystem, ReadCheck, file_info_through_cache, open_file_info, opener_flag, status_message,
@@ -48,7 +50,7 @@ use pintaildb_common::file_system::{
 };
 use pintaildb_common::{Error, ErrorKind, Result, interrupt};
 use std::time::Instant;
-use url::ParsedUrl;
+use url::{ParsedUrl, RedirectTarget};
 
 /// `S3RequestTarget`: what a request is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +173,9 @@ fn region_redirect(response: &Response, params: &AuthParams) -> Option<String> {
     };
     (!region.is_empty() && region != params.region).then_some(region)
 }
+
+/// How often a request is signed anew for where S3 redirects it.
+const MAX_REDIRECTS: usize = 5;
 
 /// Where a page of a listing starts: where the page that gave the token ended (the start for an empty one), or after a
 /// key.
@@ -439,6 +444,9 @@ impl Requester {
         };
         let mut corrected = false;
         let mut refreshed = false;
+        // where S3 redirected the request to, and how often it did
+        let mut moved: Option<RedirectTarget> = None;
+        let mut moves = 0;
         loop {
             let params = self.params();
             let parsed = ParsedUrl::parse(url, &params)?;
@@ -462,6 +470,10 @@ impl Requester {
                 Operation::List | Operation::DeleteObjects => (parsed.bucket_url(&query), &parsed.encoded_bucket_path),
                 _ => (parsed.object_url(&query), &parsed.encoded_path),
             };
+            let (http_url, host, path, query) = match &moved {
+                Some(target) => (target.url(), &target.host, &target.path, &target.query),
+                None => (http_url, &parsed.host, path, &query),
+            };
             let mut headers = auth::create_headers(
                 &params,
                 &auth::Request {
@@ -471,17 +483,48 @@ impl Requester {
                     kms: operation.uses_kms(),
                     sse_customer: operation.uses_sse_customer(),
                     configured: &self.http.extra_headers,
-                    ..auth::Request::new(method.name(), &parsed.host, path, &query)
+                    ..auth::Request::new(method.name(), host, path, query)
                 },
             );
             headers.extend_from_slice(extra);
-            let response = match client::request_with_body(method, &http_url, &headers, body.clone(), &self.http) {
+            // what is signed, or has a token, goes nowhere that this did not check
+            let http = HttpParams {
+                redirects: if params.sends_credentials() {
+                    Redirects::Return
+                } else {
+                    Redirects::Follow
+                },
+                ..self.http.clone()
+            };
+            let response = match client::request_with_body(method, &http_url, &headers, body.clone(), &http) {
                 Ok(response) => response,
                 Err(error) => return Ok(Err(error)),
             };
             if !corrected && let Some(region) = region_redirect(&response, &params) {
                 self.correct_region(url, operation, &region)?;
                 corrected = true;
+                moved = None;
+                continue;
+            }
+            if http.redirects == Redirects::Return
+                && let Some(location) = client::redirected_to(&response)
+            {
+                let target = RedirectTarget::of(location, &parsed.bucket, &params).filter(|_| moves < MAX_REDIRECTS);
+                let Some(target) = target else {
+                    return Err(Error::new(
+                        ErrorKind::Http,
+                        format!(
+                            "The store redirected HTTP {} of '{}' to {}, and the credentials for the store are not sent \
+                             there. If the bucket is there, name that server as the ENDPOINT of the secret",
+                            method.name(),
+                            url::display_url(url, &params),
+                            client::origin(location)
+                        ),
+                    )
+                    .with_status(response.status));
+                };
+                moved = Some(target);
+                moves += 1;
                 continue;
             }
             let keep_region = corrected || self.redirected.load(std::sync::atomic::Ordering::Relaxed);
@@ -491,6 +534,7 @@ impl Requester {
             {
                 *self.params.lock() = params;
                 refreshed = true;
+                moved = None;
                 continue;
             }
             return Ok(Ok(response));

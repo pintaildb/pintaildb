@@ -3,6 +3,7 @@
 //! build writes it.
 
 use pintaildb_common::{Error, ErrorKind};
+use pintaildb_core::execution::file_versions::SeenVersion;
 use pintaildb_core::execution::profiler::PlanReport;
 use prost::Message;
 
@@ -209,13 +210,32 @@ pub struct Outcome {
     /// of a profiled run that went well, what each fragment did
     #[prost(message, repeated, tag = "2")]
     pub reports: Vec<FragmentReport>,
+    /// of a run that went well, the files its fragments opened
+    #[prost(message, repeated, tag = "3")]
+    pub files: Vec<OpenedFile>,
 }
 
+/// A file that a worker opened, and which version of it that was.
+#[derive(Clone, PartialEq, Message)]
+pub struct OpenedFile {
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(uint64, tag = "2")]
+    pub size: u64,
+    #[prost(string, tag = "3")]
+    pub tag: String,
+    #[prost(int64, optional, tag = "4")]
+    pub last_modified: Option<i64>,
+}
+
+/// What the fragments of a worker's share did, by their number, and the files they opened.
+pub type Did = (Vec<(u64, PlanReport)>, Vec<(String, SeenVersion)>);
+
 impl Outcome {
-    /// Of a run that ended with `result`: what its fragments did, by their number.
-    pub fn of(result: pintaildb_common::Result<Vec<(u64, PlanReport)>>) -> Self {
+    /// Of a run that ended with `result`.
+    pub fn of(result: pintaildb_common::Result<Did>) -> Self {
         match result {
-            Ok(reports) => Self {
+            Ok((reports, files)) => Self {
                 error: None,
                 reports: reports
                     .into_iter()
@@ -224,22 +244,42 @@ impl Outcome {
                         report: postcard::to_stdvec(&report).expect("a report is written"),
                     })
                     .collect(),
+                files: files
+                    .into_iter()
+                    .map(|(path, version)| OpenedFile {
+                        path,
+                        size: version.size,
+                        tag: version.tag,
+                        last_modified: version.last_modified,
+                    })
+                    .collect(),
             },
             Err(error) => Self {
                 error: Some(postcard::to_stdvec(&error).expect("an error is written")),
                 reports: Vec::new(),
+                files: Vec::new(),
             },
         }
     }
 
-    pub fn into_result(self) -> pintaildb_common::Result<Vec<(u64, PlanReport)>> {
+    pub fn into_result(self) -> pintaildb_common::Result<Did> {
         match self.error {
             // (a report only feeds what a profile shows: one that can't be read fails no query)
-            None => Ok(self
-                .reports
-                .into_iter()
-                .filter_map(|report| Some((report.number, postcard::from_bytes(&report.report).ok()?)))
-                .collect()),
+            None => {
+                let reports = self.reports.into_iter();
+                let reports = reports
+                    .filter_map(|report| Some((report.number, postcard::from_bytes(&report.report).ok()?)))
+                    .collect();
+                let files = self.files.into_iter().map(|file| {
+                    let version = SeenVersion {
+                        size: file.size,
+                        tag: file.tag,
+                        last_modified: file.last_modified,
+                    };
+                    (file.path, version)
+                });
+                Ok((reports, files.collect()))
+            }
             Some(bytes) => Err(postcard::from_bytes(&bytes)
                 .unwrap_or_else(|_| Error::new(ErrorKind::Serialization, "a worker failed with an unreadable error"))),
         }
@@ -266,7 +306,13 @@ mod tests {
     #[test]
     fn an_outcome_keeps_its_error() {
         let reports = vec![(3, PlanReport::default())];
-        assert_eq!(Outcome::of(Ok(reports.clone())).into_result(), Ok(reports));
+        let version = SeenVersion {
+            size: 7,
+            tag: "\"tag\"".into(),
+            last_modified: Some(8),
+        };
+        let did = (reports, vec![("s3://bucket/file".to_string(), version)]);
+        assert_eq!(Outcome::of(Ok(did.clone())).into_result(), Ok(did));
         let error = Error::new(ErrorKind::Conversion, "no number");
         let bytes = Outcome::of(Err(error.clone())).encode_to_vec();
         assert_eq!(Outcome::decode(bytes.as_slice()).unwrap().into_result(), Err(error));

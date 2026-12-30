@@ -21,6 +21,7 @@ use pintaildb_core::execution::exchange::{
     ExchangeId, ExchangeSpec, ExchangeTransport, FRAME_TARGET_BYTES, FrameEncoding, InMemoryTransport, is_echo,
 };
 use pintaildb_core::execution::file_system::{StatementFiles, with_file_system};
+use pintaildb_core::execution::file_versions::SeenFiles;
 use pintaildb_core::execution::profiler::PlanReport;
 use pintaildb_httpfs::GrantedFiles;
 use pintaildb_main::{ClientContext, DatabaseInstance};
@@ -235,6 +236,8 @@ struct Running {
     query: u64,
     /// the remote files its fragments may read
     granted: Arc<GrantedFiles>,
+    /// the files its fragments opened
+    seen: Arc<SeenFiles>,
     written: Arc<dyn ExchangeTransport>,
     outputs: Vec<(ExchangeId, ExchangeSpec)>,
     interrupt: InterruptHandle,
@@ -355,11 +358,12 @@ impl Answers for WorkerAnswers {
         };
         self.0.arrived.notify_waiters();
         let shared = Arc::clone(&self.0);
+        let seen = Arc::clone(&running.seen);
         let result = tokio::task::spawn_blocking(move || shared.run(&running, run))
             .await
             .unwrap_or_else(|_| Err(Error::new(ErrorKind::Internal, "a worker's run panicked")));
         drop(ends);
-        Ok(Outcome::of(result).encode_to_vec())
+        Ok(Outcome::of(result.map(|reports| (reports, seen.files()))).encode_to_vec())
     }
 
     async fn frames(&self, ticket: Bytes) -> std::result::Result<FrameStream, Status> {
@@ -417,6 +421,7 @@ impl Shared {
         Ok(Running {
             query: run.query,
             granted: Arc::new(GrantedFiles::new(run.grants.iter().cloned().map(ReadGrant::from))),
+            seen: Arc::default(),
             written,
             untaken: Mutex::new(outputs.iter().map(|(_, spec)| spec.partitions).sum()),
             outputs,
@@ -536,7 +541,11 @@ impl Shared {
                 streams.0.push(runtime.spawn(stream));
             }
         }
-        let files = objects::granted_files(self.files.clone(), Arc::clone(&running.granted))?;
+        let files = objects::granted_files(
+            self.files.clone(),
+            Arc::clone(&running.granted),
+            Arc::clone(&running.seen),
+        )?;
         with_file_system(Some(files), || {
             self.worker.run_envelope(
                 &fragment.envelope,

@@ -3549,3 +3549,102 @@ fn a_stuck_read_whose_key_expires_is_signed_anew() {
     });
     assert!(start.elapsed().as_secs() < 25, "{:?}", start.elapsed());
 }
+
+/// What is signed, or has a token, is for the store the secret names: a redirect to another server is an error that
+/// names it, for reads and writes, and nothing is sent there. Without credentials a read follows it.
+#[test]
+fn a_store_s_redirect_to_another_server_gets_no_credentials() {
+    let (server, other) = (TestServer::start(), TestServer::start());
+    other.put("bucket/t.csv", b"i\n1\n2\n".to_vec());
+    for name in ["t.csv", "out.csv"] {
+        let path = format!("bucket/{name}");
+        let mut redirects = server.behaviour.redirects.lock().unwrap();
+        redirects.insert(format!("/{path}"), other.url(&path));
+    }
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query("SET enable_external_file_cache = false; SET enable_http_metadata_cache = false")
+        .unwrap();
+    let there = format!("http://127.0.0.1:{}", other.port);
+    for (kind, scheme, credentials) in [
+        ("s3", "s3", "KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', "),
+        ("gcs", "gs", "BEARER_TOKEN 'token', "),
+        ("s3", "s3", ""),
+    ] {
+        connection
+            .query(&format!(
+                "CREATE OR REPLACE SECRET s (TYPE {kind}, {credentials}ENDPOINT '127.0.0.1:{}', USE_SSL false, \
+                 URL_STYLE 'path')",
+                server.port
+            ))
+            .unwrap();
+        let read = format!("SELECT sum(i) FROM '{scheme}://bucket/t.csv'");
+        let write = format!("COPY (SELECT 1 AS i) TO '{scheme}://bucket/out.csv'");
+        if credentials.is_empty() {
+            assert_eq!(text(&mut connection, &read), "3");
+            assert!(!other.behaviour.requests.lock().unwrap().is_empty());
+            continue;
+        }
+        for sql in [&read, &write] {
+            let message = error(&mut connection, sql);
+            assert!(
+                !message.contains("token") && message.contains("The store redirected") && message.contains(&there),
+                "{kind}, {sql}: {message}"
+            );
+        }
+        assert!(other.behaviour.requests.lock().unwrap().is_empty(), "{kind}");
+        connection.query("DROP SECRET s").unwrap();
+    }
+}
+
+/// A write that the store redirects elsewhere ends at once: each of its requests is sent once, to the store alone. In one
+/// PUT, and in a multipart upload where the first request or a part is redirected.
+#[test]
+fn a_write_that_is_redirected_is_not_tried_again() {
+    let (server, other) = (TestServer::start(), TestServer::start());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path')",
+            server.port
+        ))
+        .unwrap();
+    // 12 MB are more than one part
+    for (name, redirected, rows, posts) in [
+        ("small.csv", "PUT ", 1, 0),
+        ("first.csv", "", 120_000, 1),
+        ("part.csv", "PUT ", 120_000, 1),
+    ] {
+        let path = format!("bucket/{name}");
+        let redirects = &server.behaviour.redirects;
+        redirects
+            .lock()
+            .unwrap()
+            .insert(format!("{redirected}/{path}"), other.url(&path));
+        let message = error(
+            &mut connection,
+            &format!("COPY (SELECT repeat('x', 100) AS s FROM range({rows})) TO 's3://{path}'"),
+        );
+        assert!(message.contains("The store redirected"), "{name}: {message}");
+        let requests = std::mem::take(&mut *server.behaviour.requests.lock().unwrap());
+        let targets = std::mem::take(&mut *server.behaviour.targets.lock().unwrap());
+        let of = |method: &str| {
+            let mut sent: Vec<&String> = requests
+                .iter()
+                .zip(&targets)
+                .filter(|((sent, _), _)| sent == method)
+                .map(|(_, target)| target)
+                .collect();
+            sent.sort_unstable();
+            sent
+        };
+        assert_eq!(of("POST").len(), posts, "{name}: {targets:?}");
+        let puts = of("PUT");
+        assert_eq!(puts.is_empty(), redirected.is_empty(), "{name}: {targets:?}");
+        assert!(puts.windows(2).all(|two| two[0] != two[1]), "{name}: {puts:?}");
+        assert!(other.behaviour.requests.lock().unwrap().is_empty(), "{name}");
+    }
+}

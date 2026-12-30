@@ -17,6 +17,7 @@
 //! the fragment around one holds an exchange that is no placeholder and is not written, and stays with the
 //! coordinator, while the workers may run those below it.
 
+use crate::execution::file_versions::SeenVersion;
 use crate::execution::multi_file::FileList;
 use crate::planner::fragment::{self, RoundTrip, TableLookup};
 use crate::planner::logical::{ExchangePartitioning, ExchangeSource, LogicalOperator, LogicalOperatorKind};
@@ -444,6 +445,18 @@ pub fn scanned_paths(plan: &LogicalOperator) -> Vec<String> {
     let mut lists = Vec::new();
     file_lists(plan, &mut lists);
     lists.into_iter().flat_map(FileList::paths).collect()
+}
+
+/// The versions of the local files whose footers the planner read for the scans of `plan`. (A worker names the version
+/// of a remote file in another way.)
+pub fn planned_versions(plan: &LogicalOperator) -> Vec<(String, SeenVersion)> {
+    let mut versions = match &plan.kind {
+        LogicalOperatorKind::ParquetScan { scan, .. } => scan.footers.versions(),
+        _ => Vec::new(),
+    };
+    versions.retain(|(path, _)| !pintaildb_common::file_system::is_remote(path));
+    versions.extend(plan.children.iter().flat_map(planned_versions));
+    versions
 }
 
 /// Finds the rest of the files of the remote patterns that the scans of `plan` read. The copies of a split scan count

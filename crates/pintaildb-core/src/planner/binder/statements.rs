@@ -5166,6 +5166,7 @@ impl Binder<'_> {
                 }
                 if !self.loading {
                     super::generated::no_positions(default, "DEFAULT value cannot contain positional references")?;
+                    super::generated::no_subqueries_in_default(default)?;
                 }
                 let mut binder = Binder::new(self.catalog);
                 binder.aggregate_error = "DEFAULT value cannot contain aggregates!";
