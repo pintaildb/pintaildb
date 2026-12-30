@@ -94,7 +94,7 @@ to the first that `can_handle` it, or to the local one when none does. The local
 client.
 
 **What a lower crate needs from a higher one is passed in.** `types::set_keyword_check` takes the parser's
-keyword test, which `pintaildb-database` installs at start-up, so `sql_identifier` can quote keywords without this
+keyword test, which `pintaildb-main` installs at start-up, so `sql_identifier` can quote keywords without this
 crate using the parser. `interrupt` holds the interrupt flag and deadline of the running query here, so that the
 binder and the pipelines can both poll it without one using the other.
 
