@@ -672,13 +672,15 @@ impl Flight<'_> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::client::{Counters, request, request_here, request_with_body};
+    use crate::client::{Counters, request, request_here};
     use crate::test_server::TestServer;
     use parking_lot::MutexGuard;
     use pintaildb_common::file_system::HttpCounters;
     use std::cell::RefCell;
+    use std::io::{Read, Write};
     use std::sync::atomic::Ordering::SeqCst;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
+    use tokio::task::JoinHandle;
 
     const STALLED_AFTER: u64 = 300;
 
@@ -713,6 +715,206 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// A clock that stands still while there is something to do, for requests over connections in memory.
+    ///
+    /// The requests go through the client as all do. But how long an answer takes is what the test says, however busy the
+    /// machine is.
+    struct Clock {
+        runtime: tokio::runtime::Runtime,
+        world: World,
+    }
+
+    /// What requests on this thread use in place of the network and of [`SERVERS`].
+    #[derive(Clone)]
+    struct World {
+        servers: &'static Servers,
+        /// takes a connection to a port
+        accept: Arc<dyn Fn(u16, DuplexStream)>,
+    }
+
+    thread_local! {
+        static WORLD: RefCell<Option<World>> = const { RefCell::new(None) };
+    }
+
+    /// [`SERVERS`], and in its place those of the [`World`] on a thread that has one.
+    #[derive(Default)]
+    pub(super) struct Servers(pub Mutex<BTreeMap<String, Server>>);
+
+    impl Servers {
+        pub fn lock(&'static self) -> MutexGuard<'static, BTreeMap<String, Server>> {
+            let own = WORLD.with_borrow(|world| world.as_ref().map(|world| world.servers));
+            own.unwrap_or(self).0.lock()
+        }
+    }
+
+    /// A connection to `port` in the [`World`] of this thread, if it has one.
+    pub(crate) fn connect(port: u16) -> Option<DuplexStream> {
+        let world = WORLD.with_borrow(Clone::clone)?;
+        let (client, server) = tokio::io::duplex(1 << 20);
+        (world.accept)(port, server);
+        Some(client)
+    }
+
+    impl Clock {
+        fn new(accept: impl Fn(u16, DuplexStream) + 'static) -> Self {
+            Self {
+                // one thread, which is the test's: `WORLD` is known there alone
+                runtime: tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .start_paused(true)
+                    .build()
+                    .unwrap(),
+                world: World {
+                    servers: Box::leak(Box::default()),
+                    accept: Arc::new(accept),
+                },
+            }
+        }
+
+        /// The clock of requests to `servers`.
+        fn of(servers: &[&TestServer]) -> Self {
+            let servers: Vec<TestServer> = servers.iter().map(|server| (*server).clone()).collect();
+            Self::new(move |port, stream| {
+                let server = servers.iter().find(|server| server.port == port).unwrap().clone();
+                tokio::spawn(async move { serve(&server, stream).await });
+            })
+        }
+
+        /// What `requests` gives, with all requests in it by this clock. It may take ten minutes, which are over at once.
+        fn run<T>(&self, requests: impl Future<Output = T>) -> T {
+            WORLD.set(Some(self.world.clone()));
+            let limited = async { tokio::time::timeout(Duration::from_secs(600), requests).await };
+            let result = self
+                .runtime
+                .block_on(limited)
+                .expect("the requests end within ten minutes");
+            WORLD.set(None);
+            result
+        }
+
+        /// What `requests` gives, while `other` goes on beside it and ends too.
+        fn run_beside<T>(
+            &self,
+            other: impl Future<Output = ()> + Send + 'static,
+            requests: impl Future<Output = T>,
+        ) -> T {
+            self.run(async {
+                let other = tokio::spawn(other);
+                let result = requests.await;
+                other.await.unwrap();
+                result
+            })
+        }
+
+        /// [`crate::client::request`] by this clock.
+        fn request(
+            &self,
+            method: Method,
+            url: &str,
+            headers: &[(String, String)],
+            params: &HttpParams,
+        ) -> Result<Response, RequestError> {
+            self.run(request_here(
+                method,
+                url.into(),
+                headers.to_vec(),
+                Bytes::new(),
+                params.clone(),
+            ))
+        }
+    }
+
+    /// Waits for `what` to be there, by the [`Clock`].
+    async fn until(what: &str, there: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !there() {
+            assert!(start.elapsed() < Duration::from_secs(60), "waited for {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Answers the requests that come over `stream` as `server` does, except that what its [`Behaviour`] says of time
+    /// (`hang_next`, `trickle` and `get_delay_ms`) is by the [`Clock`].
+    ///
+    /// [`Behaviour`]: crate::test_server::Behaviour
+    async fn serve(server: &TestServer, stream: DuplexStream) -> std::io::Result<()> {
+        /// A connection with one request, which takes the answer.
+        struct One<'a>(&'a [u8], &'a mut Vec<u8>);
+        impl Read for One<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                Read::read(&mut self.0, buffer)
+            }
+        }
+        impl Write for One<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                Write::write(&mut self.1, bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let behaviour = &server.behaviour;
+        let mut stream = BufReader::new(stream);
+        loop {
+            let (mut request, mut length) = (String::new(), 0);
+            while !request.ends_with("\r\n\r\n") {
+                let start = request.len();
+                if stream.read_line(&mut request).await? == 0 {
+                    return Ok(());
+                }
+                if let Some(value) = request[start..].to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let (get, mut request) = (request.starts_with("GET "), request.into_bytes());
+            let body = request.len();
+            request.resize(body + length, 0);
+            stream.read_exact(&mut request[body..]).await?;
+
+            let delay = behaviour.get_delay_ms.load(SeqCst);
+            // nothing else runs on this thread meanwhile
+            let hang = behaviour.hang_next.lock().unwrap().take();
+            let trickle = behaviour.trickle.lock().unwrap().take();
+            behaviour.get_delay_ms.store(0, SeqCst);
+            let mut answer = Vec::new();
+            server.serve(One(&request, &mut answer));
+            behaviour.get_delay_ms.store(delay, SeqCst);
+            *behaviour.trickle.lock().unwrap() = trickle;
+            let body = answer.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap() + 4;
+            // an answer to HEAD has no body to stop in
+            let head = request.starts_with(b"HEAD ");
+            let (hang, stops) = match hang {
+                Some((after, left)) if left > 0 && !(head && after.is_some()) => (
+                    Some((after, left - 1)),
+                    Some(after.map_or(0, |bytes| (body + bytes).min(answer.len()))),
+                ),
+                hang => (hang, None),
+            };
+            *behaviour.hang_next.lock().unwrap() = hang;
+            if get && delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+            }
+            if let Some(sent) = stops {
+                stream.write_all(&answer[..sent]).await?;
+                behaviour.hanging.fetch_add(1, SeqCst);
+                // until the client closes the connection
+                let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+                behaviour.hanging.fetch_sub(1, SeqCst);
+                return Ok(());
+            }
+            let Some((piece, wait)) = trickle else {
+                stream.write_all(&answer).await?;
+                continue;
+            };
+            stream.write_all(&answer[..body]).await?;
+            for bytes in answer[body..].chunks(piece) {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                stream.write_all(bytes).await?;
+            }
+        }
+    }
+
     fn hang(server: &TestServer, after: Option<usize>, times: usize) {
         *server.behaviour.hang_next.lock().unwrap() = Some((after, times));
     }
@@ -720,14 +922,17 @@ pub(crate) mod tests {
     #[test]
     fn a_request_that_gets_no_answer_is_sent_again() {
         let server = server();
+        let clock = Clock::of(&[&server]);
         let counters = Arc::new(HttpCounters::default());
         let params = HttpParams {
             counters: Counters(Some(Arc::clone(&counters))),
             ..params()
         };
-        let start = std::time::Instant::now();
+        let start = clock.run(async { Instant::now() });
         hang(&server, None, 1);
-        let response = request(Method::Get, &server.url("f"), &range("100-199"), &params).unwrap();
+        let response = clock
+            .request(Method::Get, &server.url("f"), &range("100-199"), &params)
+            .unwrap();
         assert_eq!((response.status, &response.body[..]), (206, &data(0)[100..200]));
         assert_eq!(asked(&server), ["bytes=100-199", "bytes=100-199"]);
         assert_eq!(
@@ -735,18 +940,37 @@ pub(crate) mod tests {
             (2, 100)
         );
         hang(&server, None, 1);
-        let response = request(Method::Head, &server.url("f"), &[], &params).unwrap();
+        let response = clock.request(Method::Head, &server.url("f"), &[], &params).unwrap();
         assert_eq!(response.header("content-length"), Some("40000"));
         assert_eq!(server.behaviour.heads.load(SeqCst), 2);
-        assert!(start.elapsed() < Duration::from_secs(20), "waited for http_timeout");
+        assert!(
+            clock.run(async { start.elapsed() }) < Duration::from_secs(20),
+            "waited for http_timeout"
+        );
+    }
+
+    /// Most of these tests are by a [`Clock`], this one is not. A busy machine may need more repeats, and only that.
+    #[test]
+    fn over_the_network_too() {
+        let server = server();
+        for after in [None, Some(1000)] {
+            let before = asked(&server).len();
+            hang(&server, after, 1);
+            let response = request(Method::Get, &server.url("f"), &range("5000-19999"), &params()).unwrap();
+            assert_eq!((response.status, &response.body[..]), (206, &data(0)[5000..20_000]));
+            assert!(asked(&server).len() >= before + 2);
+        }
     }
 
     #[test]
     fn only_what_did_not_arrive_is_asked_for_again() {
         let server = server();
+        let clock = Clock::of(&[&server]);
         // twice stuck after 1000 bytes
         hang(&server, Some(1000), 2);
-        let response = request(Method::Get, &server.url("f"), &range("5000-19999"), &params()).unwrap();
+        let response = clock
+            .request(Method::Get, &server.url("f"), &range("5000-19999"), &params())
+            .unwrap();
         assert_eq!((response.status, &response.body[..]), (206, &data(0)[5000..20_000]));
         assert_eq!(response.header("content-range"), Some("bytes 5000-19999/40000"));
         assert_eq!(
@@ -755,7 +979,7 @@ pub(crate) mod tests {
         );
         // a request for the whole file
         hang(&server, Some(1000), 1);
-        let response = request(Method::Get, &server.url("f"), &[], &params()).unwrap();
+        let response = clock.request(Method::Get, &server.url("f"), &[], &params()).unwrap();
         assert_eq!((response.status, &response.body[..]), (200, &data(0)[..]));
         assert_eq!(asked(&server)[3..], ["", "bytes=1000-39999"]);
     }
@@ -764,6 +988,7 @@ pub(crate) mod tests {
     #[test]
     fn what_is_sent_again_takes_no_credentials_to_another_server() {
         let (first, other) = (server(), server());
+        let clock = Clock::of(&[&first, &other]);
         let redirects = &first.behaviour.redirects;
         redirects.lock().unwrap().insert("/moved".into(), other.url("f"));
         let mut headers = range("5000-19999");
@@ -775,7 +1000,9 @@ pub(crate) mod tests {
             (Some(1000), ["bytes=5000-19999", "bytes=6000-19999"]),
         ] {
             hang(&other, after, 1);
-            let response = request(Method::Get, &first.url("moved"), &headers, &params()).unwrap();
+            let response = clock
+                .request(Method::Get, &first.url("moved"), &headers, &params())
+                .unwrap();
             assert_eq!((response.status, &response.body[..]), (206, &data(0)[5000..20_000]));
             assert_eq!(
                 (asked(&first), asked(&other)),
@@ -793,6 +1020,7 @@ pub(crate) mod tests {
     #[test]
     fn all_is_asked_for_again_where_the_rest_may_not_fit() {
         let server = server();
+        let clock = Clock::of(&[&server]);
         // a signature that names the range
         let mut signed = range("5000-19999");
         for authorization in [
@@ -801,7 +1029,9 @@ pub(crate) mod tests {
         ] {
             signed.push(("Authorization".to_string(), authorization.to_string()));
             hang(&server, Some(1000), 1);
-            let response = request(Method::Get, &server.url("f"), &signed, &params()).unwrap();
+            let response = clock
+                .request(Method::Get, &server.url("f"), &signed, &params())
+                .unwrap();
             assert_eq!(response.body[..], data(0)[5000..20_000]);
             signed.pop();
         }
@@ -811,41 +1041,44 @@ pub(crate) mod tests {
             "a=b&X-Goog-SignedHeaders=host;range",
         ] {
             hang(&server, Some(1000), 1);
-            let response = request(Method::Get, &server.url(&format!("f?{query}")), &signed, &params()).unwrap();
+            let response = clock
+                .request(Method::Get, &server.url(&format!("f?{query}")), &signed, &params())
+                .unwrap();
             assert_eq!(response.body[..], data(0)[5000..20_000]);
         }
         // no ETag
         server.behaviour.no_validators.store(true, SeqCst);
         hang(&server, Some(1000), 1);
-        let response = request(Method::Get, &server.url("f"), &signed, &params()).unwrap();
+        let response = clock
+            .request(Method::Get, &server.url("f"), &signed, &params())
+            .unwrap();
         assert_eq!(response.body[..], data(0)[5000..20_000]);
         assert_eq!(asked(&server), ["bytes=5000-19999"; 10]);
         server.behaviour.no_validators.store(false, SeqCst);
         // a server that takes no notice of ranges sends all, which is taken
         server.behaviour.ignore_ranges.store(true, SeqCst);
         hang(&server, Some(1000), 1);
-        let response = request(Method::Get, &server.url("f"), &[], &params()).unwrap();
+        let response = clock.request(Method::Get, &server.url("f"), &[], &params()).unwrap();
         assert_eq!((response.status, &response.body[..]), (200, &data(0)[..]));
     }
 
     #[test]
     fn two_versions_of_a_file_are_not_joined() {
         let server = server();
+        let clock = Clock::of(&[&server]);
         hang(&server, Some(1000), 1);
-        let change = std::thread::spawn({
+        let change = {
             let server = server.clone();
-            move || {
-                while server.behaviour.gets.load(SeqCst) == 0 {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+            async move {
+                until("a request", || server.behaviour.gets.load(SeqCst) > 0).await;
                 let mut etags = server.behaviour.etags.lock().unwrap();
                 server.put("f", data(99));
                 etags.insert("/f".to_string(), "\"v2\"".to_string());
             }
-        });
+        };
         let params = HttpParams { timeout: 2, ..params() };
-        let response = request(Method::Get, &server.url("f"), &range("5000-19999"), &params).unwrap();
-        change.join().unwrap();
+        let request = request_here(Method::Get, server.url("f"), range("5000-19999"), Bytes::new(), params);
+        let response = clock.run_beside(change, request).unwrap();
         assert_eq!(response.header("etag"), Some("\"v2\""));
         assert_eq!(response.body[..], data(99)[5000..20_000]);
     }
@@ -853,56 +1086,54 @@ pub(crate) mod tests {
     #[test]
     fn what_is_merely_slow_is_waited_for() {
         let server = server();
+        let clock = Clock::of(&[&server]);
         // steady, for four times as long as a request may be silent
         *server.behaviour.trickle.lock().unwrap() = Some((1000, 30));
-        let response = request(Method::Get, &server.url("f"), &[], &params()).unwrap();
+        let response = clock.request(Method::Get, &server.url("f"), &[], &params()).unwrap();
         assert_eq!(response.body[..], data(0)[..]);
         assert_eq!(asked(&server).len(), 1);
         // a server that takes long to answer each request is asked once more, not again and again, and the first
         // answer is taken
         *server.behaviour.trickle.lock().unwrap() = None;
         server.behaviour.get_delay_ms.store(4 * STALLED_AFTER as usize, SeqCst);
-        let start = std::time::Instant::now();
-        let response = request(Method::Get, &server.url("f"), &[], &params()).unwrap();
+        let start = clock.run(async { Instant::now() });
+        let response = clock.request(Method::Get, &server.url("f"), &[], &params()).unwrap();
         assert_eq!(response.body[..], data(0)[..]);
-        assert!(
-            start.elapsed() < Duration::from_millis(5 * STALLED_AFTER),
-            "{:?}",
-            start.elapsed()
-        );
+        let took = clock.run(async { start.elapsed() });
+        assert!(took < Duration::from_millis(5 * STALLED_AFTER), "{took:?}");
         assert_eq!(asked(&server).len(), 3);
     }
 
     /// The first request is slow to be answered, and each repeat gets `answer` at once (none: the connection is
     /// closed). The first one's answer is the result; how many repeats there were.
     fn repeats_that_get(answer: Option<&'static str>) -> usize {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/f", listener.local_addr().unwrap());
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        std::thread::spawn({
+        let accept = {
             let asked = Arc::clone(&asked);
-            move || {
-                for stream in listener.incoming() {
-                    let (mut stream, first) = (stream.unwrap(), asked.fetch_add(1, SeqCst) == 0);
-                    std::thread::spawn(move || {
-                        use std::io::{BufRead, BufReader, Write};
-                        let mut line = String::new();
-                        let mut reader = BufReader::new(stream.try_clone().unwrap());
-                        while reader.read_line(&mut line).unwrap() > 2 {}
-                        let answer = if first {
-                            std::thread::sleep(Duration::from_millis(3 * STALLED_AFTER + STALLED_AFTER / 2));
-                            Some("200 OK\r\nContent-Length: 5\r\n\r\nfirst")
-                        } else {
-                            answer
-                        };
-                        if let Some(answer) = answer {
-                            let _ = stream.write_all(format!("HTTP/1.1 {answer}").as_bytes());
-                        }
-                    });
-                }
+            move |_, stream| {
+                let first = asked.fetch_add(1, SeqCst) == 0;
+                tokio::spawn(async move {
+                    let (mut stream, mut line) = (BufReader::new(stream), String::new());
+                    while stream.read_line(&mut line).await.unwrap() > 2 {}
+                    let answer = if first {
+                        tokio::time::sleep(Duration::from_millis(3 * STALLED_AFTER + STALLED_AFTER / 2)).await;
+                        Some("200 OK\r\nContent-Length: 5\r\n\r\nfirst")
+                    } else {
+                        answer
+                    };
+                    if let Some(answer) = answer {
+                        let _ = stream.write_all(format!("HTTP/1.1 {answer}").as_bytes()).await;
+                    }
+                });
             }
-        });
-        let response = request(Method::Get, &url, &[], &params()).unwrap();
+        };
+        let params = HttpParams {
+            // not to the idle connections, which other servers of this name would share
+            keep_alive: false,
+            ..params()
+        };
+        let clock = Clock::new(accept);
+        let response = clock.request(Method::Get, "http://slow.test/f", &[], &params).unwrap();
         assert_eq!(
             (response.status, &response.body[..]),
             (200, &b"first"[..]),
@@ -937,18 +1168,17 @@ pub(crate) mod tests {
     fn a_refusal_of_the_repeat_is_the_answer() {
         // credentials that expired meanwhile: who signs the requests has to know, and signs it anew
         let server = server();
+        let clock = Clock::of(&[&server]);
         hang(&server, Some(1000), 1);
-        let refuse = std::thread::spawn({
+        let refuse = {
             let server = server.clone();
-            move || {
-                while server.behaviour.hanging.load(SeqCst) == 0 {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+            async move {
+                until("a stuck answer", || server.behaviour.hanging.load(SeqCst) > 0).await;
                 *server.behaviour.credentials.lock().unwrap() = Some(crate::test_server::S3Credentials::default());
             }
-        });
-        let response = request(Method::Get, &server.url("f"), &range("0-9999"), &params()).unwrap();
-        refuse.join().unwrap();
+        };
+        let request = request_here(Method::Get, server.url("f"), range("0-9999"), Bytes::new(), params());
+        let response = clock.run_beside(refuse, request).unwrap();
         assert_eq!(response.status, 403);
         assert_eq!(asked(&server), ["bytes=0-9999", "bytes=1000-9999"]);
     }
@@ -956,33 +1186,40 @@ pub(crate) mod tests {
     #[test]
     fn an_answer_of_unknown_length_is_asked_for_whole() {
         let server = server();
+        let clock = Clock::of(&[&server]);
         server.behaviour.chunked.store(true, SeqCst);
         // the file changes while the first answer is stuck: nothing of that is in the result
         hang(&server, Some(5000), 1);
-        let change = std::thread::spawn({
+        let change = {
             let server = server.clone();
-            move || {
-                while server.behaviour.hanging.load(SeqCst) == 0 {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+            async move {
+                until("a stuck answer", || server.behaviour.hanging.load(SeqCst) > 0).await;
                 server.put("f", data(99));
             }
-        });
-        let response = request(Method::Get, &server.url("f"), &[], &params()).unwrap();
-        change.join().unwrap();
+        };
+        let request = request_here(Method::Get, server.url("f"), Vec::new(), Bytes::new(), params());
+        let response = clock.run_beside(change, request).unwrap();
         assert_eq!(response.header("content-length"), None);
         assert_eq!(response.body[..], data(99)[..]);
         assert_eq!(asked(&server), ["", ""]);
     }
 
-    /// The answers to `count` requests at once.
-    fn at_once(server: &TestServer, params: &HttpParams, count: usize) -> Vec<Result<Response, RequestError>> {
-        std::thread::scope(|scope| {
-            let threads: Vec<_> = (0..count)
-                .map(|_| scope.spawn(|| request(Method::Get, &server.url("f"), &range("0-99"), params)))
-                .collect();
-            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
-        })
+    /// Asks for `count` answers at once.
+    fn at_once(
+        server: &TestServer,
+        params: &HttpParams,
+        count: usize,
+    ) -> Vec<JoinHandle<Result<Response, RequestError>>> {
+        let request = |_| {
+            request_here(
+                Method::Get,
+                server.url("f"),
+                range("0-99"),
+                Bytes::new(),
+                params.clone(),
+            )
+        };
+        (0..count).map(|index| tokio::spawn(request(index))).collect()
     }
 
     #[test]
@@ -990,40 +1227,34 @@ pub(crate) mod tests {
         const COUNT: usize = 30;
         let server = server();
         let params = HttpParams { timeout: 3, ..params() };
-        hang(&server, None, usize::MAX);
-        let answers = std::thread::scope(|scope| {
-            let answers = scope.spawn(|| at_once(&server, &params, COUNT));
+        Clock::of(&[&server]).run(async {
+            hang(&server, None, usize::MAX);
+            let answers = at_once(&server, &params, COUNT);
             // all are long stuck, and not yet given up
-            std::thread::sleep(Duration::from_millis(2000));
+            tokio::time::sleep(Duration::from_millis(2000)).await;
             assert_eq!(server.behaviour.hanging.load(SeqCst), COUNT + MOST_EXTRA);
             assert_eq!(asked(&server).len(), COUNT + MOST_EXTRA);
             // the line is back
             *server.behaviour.hang_next.lock().unwrap() = None;
-            answers.join().unwrap()
+            for answer in answers {
+                assert_eq!(answer.await.unwrap().unwrap().body[..], data(0)[..100]);
+            }
+            // where only the requests are stuck and not the line, all take their turn
+            let start = Instant::now();
+            let before = asked(&server).len();
+            hang(&server, None, COUNT);
+            for answer in at_once(&server, &params, COUNT) {
+                assert_eq!(answer.await.unwrap().unwrap().body[..], data(0)[..100]);
+            }
+            assert_eq!(asked(&server).len() - before, 2 * COUNT);
+            assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+            let servers = SERVERS.lock();
+            assert!(
+                servers
+                    .get(server.url("").trim_end_matches('/'))
+                    .is_none_or(|known| known.extra == 0)
+            );
         });
-        assert!(
-            answers
-                .iter()
-                .all(|answer| answer.as_ref().unwrap().body[..] == data(0)[..100])
-        );
-        // where only the requests are stuck and not the line, all take their turn
-        let start = std::time::Instant::now();
-        let before = asked(&server).len();
-        hang(&server, None, COUNT);
-        let answers = at_once(&server, &params, COUNT);
-        assert!(
-            answers
-                .iter()
-                .all(|answer| answer.as_ref().unwrap().body[..] == data(0)[..100])
-        );
-        assert_eq!(asked(&server).len() - before, 2 * COUNT);
-        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
-        let servers = SERVERS.lock();
-        assert!(
-            servers
-                .get(server.url("").trim_end_matches('/'))
-                .is_none_or(|known| known.extra == 0)
-        );
     }
 
     #[test]
@@ -1035,7 +1266,11 @@ pub(crate) mod tests {
         let waiting = |count: usize| {
             let start = std::time::Instant::now();
             while server.behaviour.hanging.load(SeqCst) != count {
-                assert!(start.elapsed() < Duration::from_secs(5), "{count} requests");
+                if start.elapsed() > Duration::from_secs(25) {
+                    // or the query would go on, and the test with it
+                    handle.interrupt();
+                    panic!("waited for {count} stuck requests");
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
@@ -1058,23 +1293,25 @@ pub(crate) mod tests {
     #[test]
     fn repeats_have_a_limit() {
         let server = server();
+        let clock = Clock::of(&[&server]);
         hang(&server, None, 1);
         let none = HttpParams {
             retries: 0,
             timeout: 1,
             ..params()
         };
-        let error = request(Method::Get, &server.url("f"), &[], &none).unwrap_err();
+        let error = clock.request(Method::Get, &server.url("f"), &[], &none).unwrap_err();
         assert_eq!((error.0.as_str(), asked(&server).len()), ("Timeout", 1));
         // each time stuck a little later: three more, and then what http_timeout says
         let server = self::server();
+        let clock = Clock::of(&[&server]);
         hang(&server, Some(10), usize::MAX);
         let some = HttpParams {
             retries: 3,
             timeout: 1,
             ..params()
         };
-        assert!(request(Method::Get, &server.url("f"), &[], &some).is_err());
+        assert!(clock.request(Method::Get, &server.url("f"), &[], &some).is_err());
         assert_eq!(asked(&server).len(), 1 + 3 + 3);
     }
 
@@ -1088,55 +1325,22 @@ pub(crate) mod tests {
                 timeout: 1,
                 ..params()
             };
-            let error = request_with_body(method, &server.url("g"), &[], Bytes::from_static(b"x"), &params);
+            let body = Bytes::from_static(b"x");
+            let error = Clock::of(&[&server]).run(request_here(method, server.url("g"), Vec::new(), body, params));
             assert_eq!(error.unwrap_err().0, "Timeout");
             // a PUT once more after http_timeout, as ever
             assert_eq!(asked(&server).len(), sent, "{method:?}");
         }
     }
 
-    /// A server whose answers come at a pace of their own.
-    ///
-    /// Its requests go through the client as all do, but over connections in memory and by a clock that stands still
-    /// while there is something to do. So how long an answer takes is what the test says, however busy the machine is.
+    /// A server whose answers come at a pace of their own, by a [`Clock`].
     struct Paced {
-        runtime: tokio::runtime::Runtime,
-        world: World,
+        clock: Clock,
         /// the path and range of each request
         asked: Asked,
     }
 
     type Asked = Arc<Mutex<Vec<(String, String)>>>;
-
-    /// What requests on this thread use in place of the network and of [`SERVERS`].
-    #[derive(Clone)]
-    struct World {
-        servers: &'static Servers,
-        accept: Arc<dyn Fn(DuplexStream)>,
-    }
-
-    thread_local! {
-        static WORLD: RefCell<Option<World>> = const { RefCell::new(None) };
-    }
-
-    /// [`SERVERS`], and in its place those of the [`World`] on a thread that has one.
-    #[derive(Default)]
-    pub(super) struct Servers(pub Mutex<BTreeMap<String, Server>>);
-
-    impl Servers {
-        pub fn lock(&'static self) -> MutexGuard<'static, BTreeMap<String, Server>> {
-            let own = WORLD.with_borrow(|world| world.as_ref().map(|world| world.servers));
-            own.unwrap_or(self).0.lock()
-        }
-    }
-
-    /// A connection to the [`Paced`] server that the requests on this thread are for, if there is one.
-    pub(crate) fn connect() -> Option<DuplexStream> {
-        let world = WORLD.with_borrow(Clone::clone)?;
-        let (client, server) = tokio::io::duplex(1 << 20);
-        (world.accept)(server);
-        Some(client)
-    }
 
     impl Paced {
         /// `pace` says, of the request to a path that came as its `n`th (from 0), what is sent `after` that many
@@ -1145,23 +1349,14 @@ pub(crate) mod tests {
             let (pace, asked) = (Arc::new(pace), Asked::default());
             let accept = {
                 let asked = Arc::clone(&asked);
-                move |stream| {
+                move |_, stream| {
                     let (pace, asked) = (Arc::clone(&pace), Arc::clone(&asked));
                     // it ends with an error when the client drops the connection
                     tokio::spawn(async move { Self::answer(stream, size, &*pace, &asked).await });
                 }
             };
             Self {
-                // one thread, which is the test's: `WORLD` is known there alone
-                runtime: tokio::runtime::Builder::new_current_thread()
-                    .enable_time()
-                    .start_paused(true)
-                    .build()
-                    .unwrap(),
-                world: World {
-                    servers: Box::leak(Box::default()),
-                    accept: Arc::new(accept),
-                },
+                clock: Clock::new(accept),
                 asked,
             }
         }
@@ -1222,14 +1417,6 @@ pub(crate) mod tests {
             }
         }
 
-        /// What `requests` gives, whose requests all go to this server.
-        fn run<T>(&self, requests: impl Future<Output = T>) -> T {
-            WORLD.set(Some(self.world.clone()));
-            let result = self.runtime.block_on(requests);
-            WORLD.set(None);
-            result
-        }
-
         /// The first `bytes` bytes of a file.
         async fn get(path: String, bytes: usize) -> Bytes {
             let (url, range) = (format!("http://paced.test/{path}"), range(&format!("0-{}", bytes - 1)));
@@ -1238,13 +1425,13 @@ pub(crate) mod tests {
                 keep_alive: false,
                 ..params()
             };
-            let request = request_here(Method::Get, url, range, params);
+            let request = request_here(Method::Get, url, range, Bytes::new(), params);
             request.await.unwrap().body
         }
 
         /// Reads the files at once; how long each took.
         fn read(&self, size: usize, paths: &[&str]) -> Vec<Duration> {
-            self.run(async {
+            self.clock.run(async {
                 let reads: Vec<_> = (paths.iter())
                     .map(|path| {
                         let path = path.to_string();
@@ -1367,7 +1554,7 @@ pub(crate) mod tests {
     #[test]
     fn a_large_read_beside_small_ones_is_left_alone() {
         let server = Paced::start(100_000, |_, _, _| (5000, 50));
-        server.run(async {
+        server.clock.run(async {
             let large = tokio::spawn(Paced::get("large".to_string(), 100_000));
             while !large.is_finished() {
                 assert_eq!(Paced::get("small".to_string(), 1000).await.len(), 1000);

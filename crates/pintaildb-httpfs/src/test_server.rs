@@ -277,7 +277,7 @@ impl TestServer {
         history.len()
     }
 
-    fn serve(&self, stream: impl std::io::Read + Write) {
+    pub(crate) fn serve(&self, stream: impl std::io::Read + Write) {
         let mut reader = BufReader::new(stream);
         loop {
             let mut line = String::new();
