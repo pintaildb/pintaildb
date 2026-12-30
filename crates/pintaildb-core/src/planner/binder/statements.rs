@@ -319,7 +319,7 @@ fn union_by_name_columns(
         for child in children {
             if let Some(i) = position(child, name) {
                 ty = Some(match ty {
-                    Some(ty) => force_max_logical_type(&ty, &child.types[i]),
+                    Some(ty) => set_operation_type(&ty, &child.types[i])?,
                     None => child.types[i].clone(),
                 });
             }
@@ -787,7 +787,7 @@ impl Binder<'_> {
             rows: working.clone(),
             recurring: recurring.clone(),
             used: used.clone(),
-            transition: false,
+            ctes: self.ctes.len(),
         });
         let recursive = binder.bind_query_node(&node.right)?;
         self.next_table_index = binder.next_table_index;
@@ -795,6 +795,11 @@ impl Binder<'_> {
             return Err(binder_error(
                 "Set operations can only apply to expressions with the same number of result columns",
             ));
+        }
+        for (from, to) in recursive.types.iter().zip(&types) {
+            if !crate::function::aggregates::is_state_cast(from, to) {
+                return Err(states_error(from, to));
+            }
         }
         let columns = (0..types.len()).map(Some).collect();
         let recursive = self.cast_plan(recursive, &types, columns);
@@ -1156,11 +1161,13 @@ impl Binder<'_> {
             }
             let types = (0..columns)
                 .map(|i| {
-                    children[1..].iter().fold(children[0].types[i].clone(), |ty, child| {
-                        force_max_logical_type(&ty, &child.types[i])
-                    })
+                    children[1..]
+                        .iter()
+                        .try_fold(children[0].types[i].clone(), |ty, child| {
+                            set_operation_type(&ty, &child.types[i])
+                        })
                 })
-                .collect::<Vec<_>>();
+                .collect::<Result<Vec<_>>>()?;
             let sources = children.iter().map(|_| (0..columns).map(Some).collect()).collect();
             (children[0].names.clone(), types, sources)
         };
@@ -1670,9 +1677,13 @@ impl Binder<'_> {
             _ => None,
         };
         let outer_hint = std::mem::replace(&mut self.where_hint, hint);
+        let marks = self.row_marks_of(node, modifiers);
+        let outer_marks = std::mem::replace(&mut self.row_marks, marks);
         let plan = self.bind_table_ref(&node.from_table);
+        self.row_marks = outer_marks;
         self.where_hint = outer_hint;
         let mut plan = plan?;
+        self.grouped = !node.groups.grouping_sets.is_empty() || !node.groups.group_expressions.is_empty();
         let mut select_list = Vec::new();
         // the columns of a struct UNNEST, whose names are its fields' rather than aliases of the select list
         let mut unnested_fields = Vec::new();
@@ -2196,7 +2207,8 @@ impl Binder<'_> {
                 return;
             }
             if let ExprKind::ColumnRef(names) = &e.kind
-                && parameters.contains(&names[0].to_lowercase())
+                && (parameters.contains(&names[0].to_lowercase())
+                    || names.last().is_some_and(|name| name == super::star::ROW_MARK))
             {
                 return;
             }
@@ -3069,9 +3081,13 @@ impl Binder<'_> {
         let before = self.bind_context.bindings.len();
         let plan = self.nested(|binder| binder.bind_unsampled_table_ref(table_ref))?;
         self.apply_setof_alias(table_ref, before);
-        match &table_ref.sample {
-            Some(options) => bind_sample(options, plan),
-            None => Ok(plan),
+        let plan = match &table_ref.sample {
+            Some(options) => bind_sample(options, plan)?,
+            None => plan,
+        };
+        match &table_ref.kind {
+            TableRefKind::Join(_) => Ok(plan),
+            _ => Ok(self.mark_rows(plan, before)),
         }
     }
 
@@ -3383,7 +3399,10 @@ impl Binder<'_> {
                         .working_tables
                         .iter()
                         .rev()
-                        .filter(|w| !(w.transition && self.ctes.iter().any(|(n, ..)| n.eq_ignore_ascii_case(&w.name))))
+                        .filter(|w| {
+                            let mut inner = self.ctes.iter().skip(w.ctes);
+                            !inner.any(|(n, ..)| n.eq_ignore_ascii_case(&w.name))
+                        })
                         .find(|w| w.name.eq_ignore_ascii_case(&name.name))
                 {
                     let mut working = working.clone();
@@ -3600,7 +3619,8 @@ impl Binder<'_> {
                             &*crate::execution::file_system::opener(),
                         )?
                     } else {
-                        std::path::Path::new(&name.name).is_file()
+                        // (a session that may not see the file is not told that it is there)
+                        self.check_file_access(&name.name).is_ok() && std::path::Path::new(&name.name).is_file()
                     }
                 {
                     return Err(binder_error(format!(
@@ -3609,6 +3629,24 @@ impl Binder<'_> {
                          read_json or read_parquet",
                         name.name
                     )));
+                }
+                // a folder is not read by its name alone: say which pattern reads it
+                if entry.is_err()
+                    && name.qualification.is_empty()
+                    && name.name.contains(['.', '/', '\\'])
+                    && !pintaildb_common::file_system::is_remote(&name.name)
+                    && self.check_file_access(&name.name).is_ok()
+                    && std::path::Path::new(&name.name).is_dir()
+                {
+                    let folder = name.name.trim_end_matches(['/', '\\']).replace('\'', "''");
+                    return Err(Error::new(
+                        ErrorKind::Catalog,
+                        format!(
+                            "Table with name {} does not exist!\nIt is a folder. To read the files in it, give a \
+                             pattern such as FROM '{folder}/*.parquet'",
+                            name.name
+                        ),
+                    ));
                 }
                 // the `pintaildb_logs` view of `default_views.cpp`
                 if entry.is_err()
@@ -5336,7 +5374,40 @@ fn bind_sample(options: &ast::SampleOptions, plan: LogicalOperator) -> Result<Lo
     ))
 }
 
+/// The type of a column of a set operation whose children give it `left` and `right`.
+fn set_operation_type(left: &LogicalType, right: &LogicalType) -> Result<LogicalType> {
+    if crate::function::aggregates::states_conflict(left, right) {
+        return Err(states_error(left, right));
+    }
+    Ok(force_max_logical_type(left, right))
+}
+
+/// The error of `TryCombineStateTypes` for states that don't go together.
+fn states_error(left: &LogicalType, right: &LogicalType) -> pintaildb_common::Error {
+    use pintaildb_common::{Error, ErrorKind};
+    if let (Some((name, _, arguments, _)), Some((of, _, others, _))) =
+        (left.aggregate_state_info(), right.aggregate_state_info())
+        && name == of
+        && left.aggregate_state_orders() == right.aggregate_state_orders()
+        // (types that differ in their collations are equal)
+        && arguments == others
+    {
+        return Error::new(
+            ErrorKind::MismatchType,
+            "Cannot cast an aggregate state to a state of the same aggregate that was created with different collations",
+        );
+    }
+    crate::function::aggregates::other_aggregate()
+}
+
 fn check_cast(from: &LogicalType, to: &LogicalType) -> Result<()> {
+    if !crate::function::aggregates::is_state_cast(from, to) {
+        // (states that earlier versions saved have an error of their own)
+        return Err(match crate::function::aggregates::check_state_cast(from, to) {
+            Err(error) if error.kind == pintaildb_common::ErrorKind::Conversion => error,
+            _ => states_error(from, to),
+        });
+    }
     if crate::function::cast::has_cast(from, to) {
         Ok(())
     } else {

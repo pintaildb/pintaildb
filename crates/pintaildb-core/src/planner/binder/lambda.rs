@@ -16,8 +16,7 @@ use pintaildb_parser::ast::{Expr, ExprKind, FunctionExpr, LambdaSyntax};
 
 pub(super) const DEPRECATED_ARROW: &str = "Deprecated lambda arrow (->) detected. Please transition to the new lambda syntax, \
                                 i.e.., lambda x, i: x + i, before PintailDB's next release.\nUse SET \
-                                lambda_syntax='ENABLE_SINGLE_ARROW' to revert to the deprecated behavior.\nFor more \
-                                information, see https://duckdb.org/docs/current/sql/functions/lambda.html.";
+                                lambda_syntax='ENABLE_SINGLE_ARROW' to revert to the deprecated behavior.";
 
 /// The parameters of a lambda in scope, innermost last.
 #[derive(Debug)]

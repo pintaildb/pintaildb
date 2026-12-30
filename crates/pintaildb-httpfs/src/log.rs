@@ -11,7 +11,7 @@ use pintaildb_common::value::{Value, ValueData};
 use std::time::{Duration, SystemTime};
 
 /// `HTTPLogType::REDACTED_VALUE`.
-const REDACTED: &str = "redacted";
+pub(crate) const REDACTED: &str = "redacted";
 
 /// `HTTPRequestHeaderAllowList`: the request headers whose values are logged when logs are redacted.
 const REQUEST_HEADERS: &[&str] = &[

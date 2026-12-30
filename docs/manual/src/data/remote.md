@@ -540,7 +540,9 @@ The options of the `config` provider of `s3`, `r2` and `gcs`:
 | `USER_PROJECT` | VARCHAR | `gcs` only: the project billed for requester-pays buckets |
 
 The `http` secret takes `BEARER_TOKEN` (sent as `Authorization: Bearer ...`), `EXTRA_HTTP_HEADERS`, `HTTP_PROXY`,
-`HTTP_PROXY_USERNAME` and `HTTP_PROXY_PASSWORD`. Give it a scope, so the token goes only to the server it is for:
+`HTTP_PROXY_USERNAME` and `HTTP_PROXY_PASSWORD`. Give it a scope, so the token goes only to the server it is for. A
+redirect to another server does not take the token along, and an `Authorization` in `EXTRA_HTTP_HEADERS` or in the
+setting `extra_http_headers` is sent in its place. Use `https://`: over `http://` the token can be read on the way.
 
 ```sql
 CREATE SECRET api (

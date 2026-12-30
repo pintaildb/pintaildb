@@ -58,8 +58,7 @@ pub fn lock(path: &Path, read_only: bool) -> Result<FileLock> {
             return Err(Error::new(
                 ErrorKind::Io,
                 format!(
-                    "Could not set lock on file \"{}\": Conflicting lock is held by another process. See also \
-                     https://duckdb.org/docs/stable/connect/concurrency",
+                    "Could not set lock on file \"{}\": Conflicting lock is held by another process.",
                     path.display()
                 ),
             ));

@@ -2,6 +2,7 @@
 //
 //! The dot commands (`MetadataCommand`): `.mode`, `.headers`, `.read`, `.import`, ...
 
+use crate::file_columns;
 use crate::highlight::HighlightElementType;
 use crate::renderers::{escape_c_string, quoted_string};
 use crate::table_metadata::{ColumnInfo, TableInfo};
@@ -243,6 +244,15 @@ const COMMANDS: &[Command] = &[
         Some(exit_process),
         "?CODE?",
         "Exit this program with return-code CODE",
+        0,
+        Some(""),
+    ),
+    cmd(
+        "files",
+        2,
+        Some(show_files),
+        "PATTERN",
+        "List how the files matching PATTERN differ in their columns",
         0,
         Some(""),
     ),
@@ -676,6 +686,15 @@ const COMMANDS: &[Command] = &[
         Some(""),
     ),
     cmd(
+        "summary",
+        2,
+        Some(show_summary),
+        "TABLE|FILE",
+        "Show the types, NULLs, minimum and maximum of each column",
+        0,
+        Some(""),
+    ),
+    cmd(
         "system",
         0,
         Some(run_shell_command),
@@ -898,9 +917,8 @@ fn show_about(shell: &mut Shell, _: &[String]) -> CommandResult {
     let text = format!(
         "PintailDB is an in-process analytical database management system designed for fast execution of complex SQL \
          queries. It runs embedded within its host process with no external dependencies, and is optimized for \
-         OLAP workloads using a columnar, vectorized execution engine.\n\npintail v{} is a port of PintailDB to Rust. \
-         PintailDB is developed and maintained by the PintailDB Foundation, available under the MIT License.\nFor more \
-         information, visit https://duckdb.org or https://github.com/duckdb/duckdb.\n\n",
+         OLAP workloads using a columnar, vectorized execution engine.\n\nPintailDB v{}, \
+         available under the MIT License.\nhttps://github.com/pintaildb/pintaildb\n\n",
         env!("CARGO_PKG_VERSION")
     );
     shell.print(&text);
@@ -1257,13 +1275,14 @@ fn show_help(shell: &mut Shell, args: &[String]) -> CommandResult {
     if args.get(1).is_some_and(|arg| arg.eq_ignore_ascii_case("shortcuts")) {
         let mut text = String::new();
         let mut current_category: Option<&str> = None;
+        let highlighter = shell.help_highlighter();
         for entry in crate::shortcuts::SHELL_SHORTCUTS {
             if current_category != Some(entry.category) {
                 if current_category.is_some() {
                     text.push('\n');
                 }
                 current_category = Some(entry.category);
-                text += &shell.highlighter.text(entry.category, HighlightElementType::Keyword);
+                text += &highlighter.text(entry.category, HighlightElementType::Keyword);
                 text.push('\n');
             }
             text += &format!("  {:<24} {}\n", entry.key_name, entry.description);
@@ -1369,14 +1388,13 @@ pub(crate) fn print_help(shell: &mut Shell, pattern: Option<&str>) -> usize {
         .max()
         .unwrap_or(0);
     let mut text = String::new();
+    let highlighter = shell.help_highlighter();
     for info in &print_info_list {
         if !info.command_name.is_empty() {
-            text += &shell
-                .highlighter
-                .text(&info.command_name, HighlightElementType::Keyword);
+            text += &highlighter.text(&info.command_name, HighlightElementType::Keyword);
         }
         let highlight = info.first_part_highlight.unwrap_or(HighlightElementType::None);
-        text += &shell.highlighter.text(&info.first_part, highlight);
+        text += &highlighter.text(&info.first_part, highlight);
         if !info.second_part.is_empty() {
             let lhs_size = info.command_name.len() + info.first_part.len();
             text += &" ".repeat(max_lhs_size - lhs_size);
@@ -1518,6 +1536,122 @@ fn show_indexes(shell: &mut Shell, args: &[String]) -> CommandResult {
     }
     query += " ORDER BY 1";
     run_list_query(shell, &query)
+}
+
+/// `.summary TABLE|FILE`: `SUMMARIZE`, the columns of it that fit a screen. Parquet files are read by name, so
+/// that files whose columns differ can be summarized.
+fn show_summary(shell: &mut Shell, args: &[String]) -> CommandResult {
+    let source = &args[1];
+    let lower = source.to_ascii_lowercase();
+    let name = lower
+        .strip_suffix(".gz")
+        .or_else(|| lower.strip_suffix(".zst"))
+        .unwrap_or(&lower);
+    let is_file = source.contains(['/', '\\', '*', '?'])
+        || [".parquet", ".csv", ".tsv", ".json", ".jsonl", ".ndjson"]
+            .iter()
+            .any(|end| name.ends_with(end));
+    let from = if name.ends_with(".parquet") {
+        format!("read_parquet({}, union_by_name = true)", quoted_string(source))
+    } else if is_file {
+        quoted_string(source)
+    } else {
+        source.clone()
+    };
+    let query =
+        format!("SELECT column_name, column_type, count, null_percentage, min, max FROM (SUMMARIZE FROM {from});");
+    if shell.execute_sql(&query) {
+        CommandResult::Success
+    } else {
+        CommandResult::Fail
+    }
+}
+
+/// `.files PATTERN`: how many files there are, and each column that not all of them have with the same type.
+fn show_files(shell: &mut Shell, args: &[String]) -> CommandResult {
+    let pattern = &args[1];
+    let mut first_column = |query: String| -> Result<Vec<(String, String)>, String> {
+        let result = shell.conn().query(&query).map_err(|error| error.to_string())?;
+        let text = |column: usize, row: usize| result.value(column, row).try_to_string().unwrap_or_default();
+        Ok((0..result.row_count())
+            .map(|row| {
+                (
+                    text(0, row),
+                    if result.column_count() > 1 {
+                        text(1, row)
+                    } else {
+                        String::new()
+                    },
+                )
+            })
+            .collect())
+    };
+    let listed = first_column(format!(
+        "SELECT file FROM glob({}) ORDER BY file",
+        quoted_string(pattern)
+    ))
+    .and_then(|files| {
+        let paths: Vec<String> = files.into_iter().map(|(path, _)| path).collect();
+        let columns = paths
+            .iter()
+            .map(|path| first_column(format!("DESCRIBE FROM {}", quoted_string(path))))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((paths, columns))
+    });
+    let (paths, columns) = match listed {
+        Ok(listed) => listed,
+        Err(error) => {
+            shell.print_error(&error);
+            return CommandResult::Fail;
+        }
+    };
+    if paths.is_empty() {
+        shell.print_error(&format!("No files match '{pattern}'"));
+        return CommandResult::Fail;
+    }
+    let count = if paths.len() == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{} files", paths.len())
+    };
+    let differences = file_columns::differences(&columns);
+    if differences.is_empty() {
+        let same = match columns[0].len() {
+            1 => "1 column".to_string(),
+            columns => format!("{columns} columns"),
+        };
+        shell.print(&format!("{count}, all with the same {same}\n"));
+        return CommandResult::Success;
+    }
+    shell.print(&format!("{count}\n"));
+    let folder = file_columns::shared_folder(&paths);
+    let rows: Vec<String> = differences
+        .iter()
+        .map(|variant| {
+            format!(
+                "({}, {}, {}, {}, {})",
+                quoted_string(&variant.column),
+                quoted_string(variant.ty.as_deref().unwrap_or("(missing)")),
+                variant.files,
+                quoted_string(&paths[variant.first][folder..]),
+                quoted_string(&paths[variant.last][folder..]),
+            )
+        })
+        .collect();
+    let query = format!(
+        "SELECT * FROM (VALUES {}) t(column_name, column_type, files, first_file, last_file);",
+        rows.join(", ")
+    );
+    if !shell.execute_sql(&query) {
+        return CommandResult::Fail;
+    }
+    if pattern.to_ascii_lowercase().ends_with(".parquet") {
+        shell.print(&format!(
+            "To read them together: FROM read_parquet({}, union_by_name = true);\n",
+            quoted_string(pattern)
+        ));
+    }
+    CommandResult::Success
 }
 
 /// Prints the first column of each row of `query`.

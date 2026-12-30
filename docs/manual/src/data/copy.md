@@ -406,7 +406,9 @@ IMPORT DATABASE 'folder';
 
 `IMPORT DATABASE` runs the `schema.sql` and then the `load.sql` of a folder written by `EXPORT DATABASE`, which
 recreates the database's objects and loads their data. Import into an empty database: a table that already
-exists is an error.
+exists is an error. The import is one statement: if anything in the two files fails, nothing of the import stays, and
+between `BEGIN` and `COMMIT` it is part of that transaction. The files cannot have a `BEGIN`, `COMMIT` or
+`ROLLBACK` of their own.
 
 ```sql
 IMPORT DATABASE 'backup';

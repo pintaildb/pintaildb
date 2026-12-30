@@ -770,7 +770,7 @@ impl AuthParams {
                 } else {
                     text += "\n* Credentials are provided, but they did not work.";
                 }
-                text + "\n* See https://duckdb.org/docs/stable/extensions/httpfs/s3api.html"
+                text
             }
         }
     }

@@ -11,7 +11,7 @@ use pintaildb_common::types::{LogicalType, LogicalTypeId};
 /// How deep the type of a record goes at most; what is deeper is JSON. All that plans, runs, saves and copies a type
 /// recurses over it, also on the 2 MiB stack of a server's thread, where a table of 600 levels did not fit. (C++ refuses
 /// a record of 128 levels.)
-const MAX_RECORD_DEPTH: usize = 128;
+const MAX_RECORD_DEPTH: usize = 200;
 
 /// What [`infer`] infers with.
 pub struct InferOptions {

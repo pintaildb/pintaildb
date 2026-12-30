@@ -3732,6 +3732,17 @@ fn geometry_vector(wkb: &arrow::array::BinaryArray, ty: &LogicalType, count: usi
     Ok(vector)
 }
 
+/// A call to copy that reads `paths` with `union_by_name`, on a line of its own; nothing for a long list.
+fn union_by_name_example(paths: &[String]) -> String {
+    let quoted = |path: &String| format!("'{}'", path.replace('\'', "''"));
+    let files = match paths {
+        [path] => quoted(path),
+        [_, _, ..] if paths.len() <= 4 => format!("[{}]", paths.iter().map(quoted).collect::<Vec<_>>().join(", ")),
+        _ => return String::new(),
+    };
+    format!("\nFor example: FROM read_parquet({files}, union_by_name = true);")
+}
+
 /// `GetExtendedMultiFileError`: a value of a file that does not cast to the type the scan reads.
 fn cast_error(
     scan: &ParquetScanData,
@@ -3749,9 +3760,9 @@ fn cast_error(
         format!(
             "In file \"{path}\" the column \"{name}\" has type {from}, but we are trying to read it as type {to}.\nThis \
              can happen when reading multiple Parquet files. The schema information is taken from the first Parquet file \
-             by default. Possible solutions:\n* Enable the union_by_name=True option to combine the schema of all \
-             Parquet files (https://duckdb.org/docs/current/data/multiple_files/combining_schemas)\n* Use a COPY \
-             statement to automatically derive types from an existing table."
+             by default. Possible solutions:\n* Enable the union_by_name=True option to combine the schema of all Parquet \
+             files{}",
+            union_by_name_example(&scan.files.given_paths())
         )
     } else {
         let target = scan

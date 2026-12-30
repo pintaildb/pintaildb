@@ -25,6 +25,7 @@ pub use pintaildb_core::planner::binder::SettingRow;
 pub use pintaildb_parser::ast::SetScope;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 /// Where a setting may be set (`SettingScopeTarget`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,11 +203,25 @@ const fn extension_setting(
 
 /// `DBConfig::GetOptionByName`: a setting by its name or an alias, case-insensitively.
 pub fn find_setting(name: &str) -> Option<(usize, &'static SettingDefinition)> {
-    SETTINGS
-        .iter()
-        .chain(&EXTENSION_SETTINGS)
-        .enumerate()
-        .find(|(_, s)| s.name.eq_ignore_ascii_case(name) || s.aliases.iter().any(|a| a.eq_ignore_ascii_case(name)))
+    // every statement asks for dozens of them
+    static BY_NAME: LazyLock<HashMap<String, usize>> = LazyLock::new(|| {
+        let mut by_name = HashMap::new();
+        for (index, setting) in all_settings().enumerate() {
+            for name in std::iter::once(&setting.name).chain(setting.aliases) {
+                by_name.entry(name.to_ascii_lowercase()).or_insert(index);
+            }
+        }
+        by_name
+    });
+    let index = match BY_NAME.get(name) {
+        Some(index) => *index,
+        None => *BY_NAME.get(&name.to_ascii_lowercase())?,
+    };
+    let setting = match index.checked_sub(SETTINGS.len()) {
+        Some(extension) => &EXTENSION_SETTINGS[extension],
+        None => &SETTINGS[index],
+    };
+    Some((index, setting))
 }
 
 /// `DBConfig::GetOptionByIndex`: every setting, those of the compiled-in extensions last.
@@ -1780,6 +1795,34 @@ fn read_only(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_setting_is_found_by_every_name() {
+        // the first one with the name, as going through all of them finds it
+        let first = |name: &str| {
+            let is_named = |s: &SettingDefinition| s.name == name || s.aliases.contains(&name);
+            all_settings().position(is_named)
+        };
+        let mut names = 0;
+        for setting in all_settings() {
+            for name in std::iter::once(setting.name).chain(setting.aliases.iter().copied()) {
+                let mixed = name[..1].to_uppercase() + &name[1..];
+                for written in [name, &name.to_uppercase(), &mixed] {
+                    let (index, found) = find_setting(written).unwrap_or_else(|| panic!("{written}"));
+                    assert_eq!(Some(index), first(name), "{written}");
+                    assert!(std::ptr::eq(found, all_settings().nth(index).unwrap()), "{written}");
+                }
+                names += 1;
+            }
+        }
+        assert!(names > all_settings().count());
+        for unknown in ["", "no_such_setting", "threads "] {
+            assert!(find_setting(unknown).is_none(), "{unknown}");
+        }
+        // which one was meant is still found by going through all of them
+        let error = unrecognized("max_memry");
+        assert!(error.message.contains("max_memory"), "{}", error.message);
+    }
 
     #[test]
     fn list_settings_rows() {

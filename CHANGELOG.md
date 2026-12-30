@@ -26,6 +26,9 @@
   runs queries in a Web Worker, over CSV, Parquet and database files the page passes in. It is without the built-in extensions,
   TPC-H and TPC-DS, and has to be built from source; the manual's new page "Browser (WebAssembly)" says how
   ([#284](https://github.com/pintaildb/pintaildb/pull/284)).
+- The shell has two new commands: `.files PATTERN` shows in which columns the matching files differ, and
+  `.summary TABLE|FILE` shows the type, share of NULLs, minimum and maximum of each column
+  ([#311](https://github.com/pintaildb/pintaildb/pull/311)).
 - **The shell as a Docker image:** releases publish `pintaildb/pintaildb-cli` beside the server's image, for linux/amd64 and
   linux/arm64: `docker run --rm -it pintaildb/pintaildb-cli`
   ([#274](https://github.com/pintaildb/pintaildb/pull/274)).
@@ -37,46 +40,34 @@
   is; `logistic_predict(model, [a, b])` gives the most likely one and `logistic_proba` a map with the probability of each. Whole numbers
   need a cast: `logistic_regression(grade::VARCHAR, [a, b])` ([#212](https://github.com/pintaildb/pintaildb/pull/212)).
 
-### Security
-
-- **Credentials are no longer sent to another server after a redirect.** When a server answered a request with a redirect to
-  another server, PintailDB repeated the request there with everything it carried. All versions from 0.1.0 up to 0.3.1 and
-  0.2.6 are affected. The other server could receive:
-  - the headers of `extra_http_headers` and of `http` secrets,
-  - access tokens for Google Cloud Storage and Azure, and the token of an AWS single sign-on,
-  - the client secret of an Azure service principal,
-  - the tokens used to get credentials: `IDENTITY_HEADER` of an Azure managed identity, `AWS_CONTAINER_AUTHORIZATION_TOKEN`, and
-    the web identity token of an AWS role,
-  - the encryption key of S3 files that are encrypted with a key of your own (SSE-C),
-  - the data of a file being written.
-
-  If the first address or the one it redirects to was `http://`, without encryption, others on the network could read this too.
-
-  Secret access keys of S3 and account keys of Azure were not sent, only signatures made with them, and the session token of
-  temporary S3 keys, which is of no use without the secret key.
-
-  Since 0.1.4, a server's own credentials are affected in the same way, for the folders it grants with `[[remote_files]]` and
-  for its databases on object storage: the `bearer_token` of `[gcs]`, and the access tokens and `client_secret` of `[azure]`.
-
-  Now a read goes on at the other server without any of these, and a request that sends data is refused
-  ([#292](https://github.com/pintaildb/pintaildb/pull/292)).
-
-  **What to do:** update. If you read files with such headers or tokens from a server that redirects to one you don't trust, or
-  if you can't tell, replace these tokens, client secrets and headers. Reads from Amazon S3, Google Cloud Storage and Azure
-  themselves were at risk only if the store redirected to a server of someone else. We know of no case where that happened.
-
-  **What may stop working:**
-  - A server that redirects to another one which needs the same token or header now answers 401 or 403. The error names that
-    server: use its URL, and give it a secret of its own. This includes an `http://` URL that leads to `https://`: use the
-    `https://` URL.
-  - A `User-Agent` set in `extra_http_headers` isn't sent on either. If you use the other server's own URL, it is sent there, as a
-    second header after PintailDB's own `User-Agent`, as before.
-  - A store other than AWS that redirects signed requests to another server now gives an error. Set the server it names as the
-    `ENDPOINT` of the secret.
-  - Public files that are redirected, such as downloads of a release page, are read as before.
-
 ### Fixes
 
+- **An `IMPORT DATABASE` that fails leaves nothing behind.** The schemas, tables and rows made before the failure stayed, so that a
+  second try failed on them. The import is one transaction now, also inside `BEGIN` and `COMMIT`
+  ([#309](https://github.com/pintaildb/pintaildb/pull/309)).
+- In the shell, `help`, `exit` and `quit` typed alone work without the dot, `.help` sent to a pipe or a file has no colour
+  codes, a mistyped `.mode` suggests the closest one, and two typos in `--help` are fixed
+  ([#296](https://github.com/pintaildb/pintaildb/pull/296)).
+- The errors for Parquet files whose column types differ, and for a folder given as a table, now show a query to type. With file access
+  restricted, errors no longer tell whether a local file is there
+  ([#305](https://github.com/pintaildb/pintaildb/pull/305)).
+- Error messages, warnings and the shell's `.about` text no longer link to DuckDB's website. `.about` now gives
+  PintailDB's own address and no longer names a foundation
+  ([#295](https://github.com/pintaildb/pintaildb/pull/295)).
+- **The `BEARER_TOKEN` of an `http` secret is sent now,** as `Authorization: Bearer ...`. All versions from 0.1.0 on accepted it but
+  ignored it. Requests that went without the token carry it after the update, to every `http://` and `https://` address if the secret
+  has no `SCOPE`: give it one for the server that the token is for. An `Authorization` in `extra_http_headers` is sent in its place
+  ([#307](https://github.com/pintaildb/pintaildb/pull/307)).
+- A redirect to a relative address with a URL in its query, such as `/login?next=https://example.com/`, is followed. It was an error
+  ([#307](https://github.com/pintaildb/pintaildb/pull/307)).
+- A redirect to a relative address without a leading `/` is followed to the right folder where the requested URL has a `/` in its
+  query
+  ([#307](https://github.com/pintaildb/pintaildb/pull/307)).
+- A redirect to a path of the same server works for a server whose URL has an IPv6 address. It was an error
+  ([#307](https://github.com/pintaildb/pintaildb/pull/307)).
+- A redirect to `//other.example/path` goes to that server, with the scheme of the request and without credentials. It was taken for a
+  path of the first server, so a read of `//folder/file` that worked by accident can fail now
+  ([#307](https://github.com/pintaildb/pintaildb/pull/307)).
 - With `temp_directory` set to `''`, a window function that needs more than `memory_limit` now fails with an out-of-memory error. Queries that ran past the limit before may now fail; set a `temp_directory` or raise `memory_limit` ([#290](https://github.com/pintaildb/pintaildb/pull/290)).
 - **A `DEFAULT` can't have a query in it any more,** such as `DEFAULT ((SELECT 1))`; `CREATE TABLE` and `ALTER TABLE` refuse it. After
   opening the file again, an `INSERT` could fail with such a default. Use a constant or a function such as `now()`, or give the value
@@ -107,6 +98,10 @@
 - `arg_min(v, k, n)` and `arg_max(v, k, n)` skip rows whose value is NULL, and `bitstring_agg(x)` with GROUP BY gives all groups strings over the same range ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
 - `invoke` computes an argument such as `nextval('s')` or `random()` once, and comparisons whose answer is known in advance still run such calls ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
 - Correlated subqueries and LATERAL joins on a VARIANT column see the value of each row, also where another row has an equal value of another type ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- `count(s.*)` of a STRUCT column counts the rows where it is NULL behind an outer join too ([#245](https://github.com/pintaildb/pintaildb/pull/245)).
+- A CTE or table macro used inside a recursive CTE can define a CTE of the same name, and is read in its place ([#245](https://github.com/pintaildb/pintaildb/pull/245)).
+- `UNION ALL`, `CASE`, `COALESCE` and lists refuse to mix saved states of different aggregates, decimal scales, collations or orders, where they gave wrong numbers; an index that does so in an older file has to be dropped before its table is written ([#245](https://github.com/pintaildb/pintaildb/pull/245)).
+- `count(t.*)` over an outer or positional join counts the rows of a subquery, VALUES list, CTE or table function whose columns are all NULL too, and a window over groups counts `count(s.*)` of a STRUCT column by its rows ([#245](https://github.com/pintaildb/pintaildb/pull/245)).
 - Parameters of macros can be used in NEAREST joins, PIVOT and MATCH_RECOGNIZE ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - ORDER BY of UNION, INTERSECT and EXCEPT sorts by the right column where the select lists have a star or an UNNEST of a struct before it ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - `COLUMNS` over `t.*` selects only columns of `t`, and a column alias that is also the name of a later column no longer makes both unreadable ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
@@ -146,11 +141,15 @@
   query is no longer refused because of the one that just ended ([#264](https://github.com/pintaildb/pintaildb/pull/264)).
 - Queries that join about 75 or more tables on one key no longer take seconds to minutes to plan, twice as long with each further
   table ([#267](https://github.com/pintaildb/pintaildb/pull/267)).
-- What `read_json` finds more than 128 levels deep has the type `JSON`; in 0.3.1 and 0.2.6 the limit is 200. A view, or an INSERT into a
-  nested column, that expects a nested type there sees `JSON` ([#268](https://github.com/pintaildb/pintaildb/pull/268)).
+- What `read_json` finds more than 200 levels deep has the type `JSON`, as in 0.3.1 and 0.2.6. A view, or an INSERT into a
+  nested column, that expects a nested type there sees `JSON` ([#268](https://github.com/pintaildb/pintaildb/pull/268),
+  [#304](https://github.com/pintaildb/pintaildb/pull/304)).
 
 ### Performance
 
+- Short statements take less time, as settings are now found in a table of their names instead of by going through all of them for
+  each one: a one-row `INSERT` into a database file about 10%, measured on Linux with the file on an SSD
+  ([#302](https://github.com/pintaildb/pintaildb/pull/302)).
 - Parsing takes about 30% less memory, which shows for statements with many values, such as a long list or a large `INSERT ... VALUES` ([#278](https://github.com/pintaildb/pintaildb/pull/278)).
 - On a cluster, a `GROUP BY` of texts that the Parquet scan adds up by itself is no longer sent to workers when one machine is
   fast enough: the planner expected about 10 s for a query that takes 0.8 s ([#265](https://github.com/pintaildb/pintaildb/pull/265)).
@@ -158,6 +157,13 @@
   they do now ([#279](https://github.com/pintaildb/pintaildb/pull/279)).
 - `GROUP BY` over a large key range where a filter leaves few rows no longer takes up to ten times as long in some
   runs as in others ([#248](https://github.com/pintaildb/pintaildb/pull/248)).
+- `GROUP BY` over keys that can have many millions of values is often 1.5 to 7 times as fast with several threads, and often
+  takes less than half the memory. A few cases are slower with 8 or more threads or take more memory: 5M
+  texts, nearly every one different, took 111 instead of 92 ms and 1.1 instead of 0.8 GB with 8 threads on an Apple M1 Pro
+  ([#281](https://github.com/pintaildb/pintaildb/pull/281)).
+- On Macs with Apple silicon, `gpu = 'auto'` chooses better between CPU and GPU for `GROUP BY` with many groups: it goes by how
+  many groups the table's statistics let it expect. Such queries over 20M rows often take about half the time
+  ([#308](https://github.com/pintaildb/pintaildb/pull/308)).
 - On Macs with Apple silicon, large aggregates over a table in a database file now run on the GPU by default where that is
   faster: a sum by month over 30 million rows takes 8 instead of 61 ms once it has run a few times. `SET gpu = 'off'` turns
   it off ([#246](https://github.com/pintaildb/pintaildb/pull/246)).
@@ -182,6 +188,49 @@
   back, and give it back to the system afterwards ([#221](https://github.com/pintaildb/pintaildb/pull/221)).
 - **Joining every row with one large value:** a query such as `FROM houses, models`, where the model is large (a random forest, say),
   no longer copies it for every 2048 rows ([#230](https://github.com/pintaildb/pintaildb/pull/230)).
+
+## 0.3.2
+
+This release fixes one security problem. Please update if you read files over the network with tokens, keys or headers of your own.
+The format of database files stays the same.
+
+### Security
+
+- **Credentials are no longer sent to another server after a redirect.** When a server answered a request with a redirect to
+  another server, PintailDB repeated the request there with everything it carried. All versions from 0.1.0 up to 0.3.1 and
+  0.2.6 are affected
+  ([#292](https://github.com/pintaildb/pintaildb/pull/292)). The other server could receive:
+  - the headers of `extra_http_headers` and of `http` secrets,
+  - access tokens for Google Cloud Storage and Azure, and the token of an AWS single sign-on,
+  - the client secret of an Azure service principal,
+  - the tokens used to get credentials: `IDENTITY_HEADER` of an Azure managed identity, `AWS_CONTAINER_AUTHORIZATION_TOKEN`, and
+    the web identity token of an AWS role,
+  - the encryption key of S3 files that are encrypted with a key of your own (SSE-C),
+  - the data of a file being written.
+
+  If the first address or the one it redirects to was `http://`, without encryption, others on the network could read this too.
+
+  Secret access keys of S3 and account keys of Azure were not sent, only signatures made with them, and the session token of
+  temporary S3 keys, which is of no use without the secret key.
+
+  Since 0.1.4, a server's own credentials are affected in the same way, for the folders it grants with `[[remote_files]]` and
+  for its databases on object storage: the `bearer_token` of `[gcs]`, and the access tokens and `client_secret` of `[azure]`.
+
+  Now a read goes on at the other server without any of these, and a request that sends data is refused.
+
+  **What to do:** update. If you read files with such headers or tokens from a server that redirects to one you don't trust, or
+  if you can't tell, replace these tokens, client secrets and headers. Reads from Amazon S3, Google Cloud Storage and Azure
+  themselves were at risk only if the store redirected to a server of someone else. We know of no case where that happened.
+
+  **What may stop working:**
+  - A server that redirects to another one which needs the same token or header now answers 401 or 403. The error names that
+    server: use its URL, and give it a secret of its own. This includes an `http://` URL that leads to `https://`: use the
+    `https://` URL.
+  - A `User-Agent` set in `extra_http_headers` isn't sent on either. If you use the other server's own URL, it is sent there, as a
+    second header after PintailDB's own `User-Agent`, as before.
+  - A store other than AWS that redirects signed requests to another server now gives an error. Set the server it names as the
+    `ENDPOINT` of the secret.
+  - Public files that are redirected, such as downloads of a release page, are read as before.
 
 ## 0.3.1
 
@@ -755,6 +804,49 @@ stays the same.
 - `GROUP BY` and `DISTINCT` of Parquet columns are planned with the counts of distinct values that the files store. Until now a
   text column was taken to have as many values as rows, so four groups of 60 million rows looked like 60 million
   ([#191](https://github.com/pintaildb/pintaildb/pull/191)).
+
+## 0.2.7
+
+This release fixes one security problem. Please update if you read files over the network with tokens, keys or headers of your own.
+The format of database files stays the same.
+
+### Security
+
+- **Credentials are no longer sent to another server after a redirect.** When a server answered a request with a redirect to
+  another server, PintailDB repeated the request there with everything it carried. All versions from 0.1.0 up to 0.2.6 are
+  affected, and 0.3.0 and 0.3.1
+  ([#292](https://github.com/pintaildb/pintaildb/pull/292)). The other server could receive:
+  - the headers of `extra_http_headers` and of `http` secrets,
+  - access tokens for Google Cloud Storage and Azure, and the token of an AWS single sign-on,
+  - the client secret of an Azure service principal,
+  - the tokens used to get credentials: `IDENTITY_HEADER` of an Azure managed identity, `AWS_CONTAINER_AUTHORIZATION_TOKEN`, and
+    the web identity token of an AWS role,
+  - the encryption key of S3 files that are encrypted with a key of your own (SSE-C),
+  - the data of a file being written.
+
+  If the first address or the one it redirects to was `http://`, without encryption, others on the network could read this too.
+
+  Secret access keys of S3 and account keys of Azure were not sent, only signatures made with them, and the session token of
+  temporary S3 keys, which is of no use without the secret key.
+
+  Since 0.1.4, a server's own credentials are affected in the same way, for the folders it grants with `[[remote_files]]` and
+  for its databases on object storage: the `bearer_token` of `[gcs]`, and the access tokens and `client_secret` of `[azure]`.
+
+  Now a read goes on at the other server without any of these, and a request that sends data is refused.
+
+  **What to do:** update. If you read files with such headers or tokens from a server that redirects to one you don't trust, or
+  if you can't tell, replace these tokens, client secrets and headers. Reads from Amazon S3, Google Cloud Storage and Azure
+  themselves were at risk only if the store redirected to a server of someone else. We know of no case where that happened.
+
+  **What may stop working:**
+  - A server that redirects to another one which needs the same token or header now answers 401 or 403. The error names that
+    server: use its URL, and give it a secret of its own. This includes an `http://` URL that leads to `https://`: use the
+    `https://` URL.
+  - A `User-Agent` set in `extra_http_headers` isn't sent on either. If you use the other server's own URL, it is sent there, as a
+    second header after PintailDB's own `User-Agent`, as before.
+  - A store other than AWS that redirects signed requests to another server now gives an error. Set the server it names as the
+    `ENDPOINT` of the secret.
+  - Public files that are redirected, such as downloads of a release page, are read as before.
 
 ## 0.2.6
 
