@@ -216,6 +216,9 @@ fn parse_statements(sql: &str, options: &ParserOptions) -> Result<ParsedStatemen
     loop {
         let matched = matcher.match_rule(statement, pos);
         if matcher.depth_exceeded {
+            if cfg!(target_family = "wasm") {
+                return Err(Error::new(ErrorKind::Parser, stack::TOO_DEEP));
+            }
             return Err(Error::new(
                 ErrorKind::Parser,
                 format!(

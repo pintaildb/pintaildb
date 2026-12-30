@@ -293,7 +293,11 @@ const EXTENSION_ALIASES: [(&str, &str); 10] = [
 ];
 
 /// The extensions pintail has compiled in, as C++'s `linked_extensions` of a build with them.
-const LINKED_EXTENSIONS: [&str; 5] = ["core_functions", "json", "parquet", "tpcds", "tpch"];
+const LINKED_EXTENSIONS: &[&str] = if pintaildb_common::platform::TPC {
+    &["core_functions", "json", "parquet", "tpcds", "tpch"]
+} else {
+    &["core_functions", "json", "parquet"]
+};
 
 const DESCRIBE_NAMES: [&str; 6] = ["column_name", "column_type", "null", "key", "default", "extra"];
 
@@ -2733,7 +2737,7 @@ impl Binder<'_> {
                     .iter()
                     .map(|(name, description)| (*name, (*description, false)))
                     .collect();
-                for name in LINKED_EXTENSIONS {
+                for &name in LINKED_EXTENSIONS {
                     entries.entry(name).or_insert(("", true)).1 = true;
                 }
                 let rows = entries

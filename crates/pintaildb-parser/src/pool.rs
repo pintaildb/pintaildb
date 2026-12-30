@@ -33,6 +33,10 @@ fn start_worker() -> Result<Sender<Job>> {
 
 /// Runs `f` on a parser thread and returns its result.
 pub(crate) fn run<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    if pintaildb_common::platform::ONE_THREAD {
+        // on the stack there is, which a WASM module is linked with
+        return Ok(f());
+    }
     let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).pop();
     let worker = match idle {
         Some(worker) => worker,

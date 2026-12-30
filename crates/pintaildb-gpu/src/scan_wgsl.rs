@@ -666,7 +666,7 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
 /// of a workgroup are always at the same vector, whose tiles they all read (of the two of a `DOUBLE` column, each in a branch
 /// of its own). naga cannot see that, as the loop over
 /// vectors is a variable, so what it says of it is taken out again.
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(any(test, not(any(target_os = "macos", target_family = "wasm"))))]
 pub fn spirv(source: &str) -> Result<Vec<u32>, String> {
     use naga::valid::{Capabilities, ValidationFlags, Validator};
     let wrong = |what: String| format!("a generated kernel: {what}\n{source}");
@@ -698,8 +698,14 @@ pub fn spirv(source: &str) -> Result<Vec<u32>, String> {
     Ok(without_non_uniform(&words))
 }
 
+/// A WASM build has no Vulkan to run a kernel, so it goes without the compiler.
+#[cfg(target_family = "wasm")]
+pub fn spirv(_source: &str) -> Result<Vec<u32>, String> {
+    Err("no Vulkan in a WASM build".to_string())
+}
+
 /// SPIR-V without its `NonUniform` decorations and the capabilities they need.
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(any(test, not(any(target_os = "macos", target_family = "wasm"))))]
 fn without_non_uniform(words: &[u32]) -> Vec<u32> {
     const HEADER: usize = 5;
     const OP_CAPABILITY: u32 = 17;

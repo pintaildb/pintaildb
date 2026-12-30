@@ -28,6 +28,7 @@ pub struct CreateSecretInput {
     /// by the lower-case option name
     pub options: Vec<(String, Value)>,
     /// what of the connection the provider may read (the `ClientContext` C++ passes)
+    #[cfg_attr(not(feature = "aws"), allow(dead_code, reason = "only the aws secrets read it"))]
     pub settings: super::SecretSettings,
 }
 

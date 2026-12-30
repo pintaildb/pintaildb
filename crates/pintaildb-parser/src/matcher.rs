@@ -287,7 +287,14 @@ pub struct Matcher<'a> {
     /// Where the stack was when matching started, and how much of it matching may use.
     stack_base: usize,
     stack_budget: usize,
+    /// How many rules are being matched, one in another, and up to how many the stack is known to reach
+    /// ([`crate::stack::is_full`]).
+    depth: usize,
+    known_depth: usize,
 }
+
+/// How many rules deeper the matcher goes before it looks again whether the stack is full.
+const DEPTH_STEP: usize = 16;
 
 /// The stack the matcher may use by default: deep nesting fails cleanly instead of overflowing.
 /// Input that deep (thousands of levels) is far past any expression depth limit.
@@ -322,6 +329,8 @@ impl<'a> Matcher<'a> {
             active_label: None,
             stack_base: stack_position(),
             stack_budget,
+            depth: 0,
+            known_depth: 0,
         }
     }
 
@@ -344,12 +353,21 @@ impl<'a> Matcher<'a> {
             self.depth_exceeded = true;
             return None;
         }
+        if self.depth > self.known_depth {
+            if crate::stack::is_full() {
+                self.depth_exceeded = true;
+                return None;
+            }
+            self.known_depth += DEPTH_STEP;
+        }
+        self.depth += 1;
         let result = if self.cursor.is_some() {
             self.match_rule_at_cursor(rule, pos)
         } else {
-            self.match_node(&grammar.rules[rule].node, pos)
-        }
-        .map(|(end, child)| (end, Arc::new(child)));
+            self.match_part(&grammar.rules[rule].node, pos)
+        };
+        self.depth -= 1;
+        let result = result.map(|(end, child)| (end, Arc::new(child)));
         if result.is_some()
             && let Some(annotations) = &mut self.annotations
             && let Node::Terminal(Terminal::Identifier { .. } | Terminal::ReservedIdentifier { .. }) =
@@ -364,18 +382,27 @@ impl<'a> Matcher<'a> {
         result
     }
 
+    /// [`Self::match_node`] without its place on the stack for the two kinds that most levels of nesting are made of.
+    #[inline(always)]
+    fn match_part(&mut self, node: &Node, pos: usize) -> Option<(usize, ParseNode)> {
+        match node {
+            Node::Rule(id) => self
+                .match_rule_body(*id, pos)
+                .map(|(end, child)| (end, ParseNode::Rule { rule: *id, child })),
+            Node::Seq(items) => self.match_list(items, pos, false),
+            _ => self.match_node(node, pos),
+        }
+    }
+
     fn match_node(&mut self, node: &Node, pos: usize) -> Option<(usize, ParseNode)> {
         match node {
             Node::Literal(lit) => self.match_literal(pos, |text| text.eq_ignore_ascii_case(lit)),
             Node::LiteralSet(_, set) => {
                 self.match_literal(pos, |text| text.len() <= 64 && set.contains(&text.to_ascii_lowercase()))
             }
-            Node::Rule(id) => self
-                .match_rule_body(*id, pos)
-                .map(|(end, child)| (end, ParseNode::Rule { rule: *id, child })),
-            Node::Seq(items) => self.match_list(items, pos, false),
+            Node::Rule(_) | Node::Seq(_) => self.match_part(node, pos),
             Node::Choice(alternatives) => alternatives.iter().enumerate().find_map(|(i, alt)| {
-                self.match_node(alt, pos).map(|(end, child)| {
+                self.match_part(alt, pos).map(|(end, child)| {
                     (
                         end,
                         ParseNode::Choice {
@@ -385,14 +412,14 @@ impl<'a> Matcher<'a> {
                     )
                 })
             }),
-            Node::Optional(inner) => Some(match self.match_node(inner, pos) {
+            Node::Optional(inner) => Some(match self.match_part(inner, pos) {
                 Some((end, child)) => (end, ParseNode::Optional(Some(Box::new(child)))),
                 None => (pos, ParseNode::Optional(None)),
             }),
             Node::Star(inner) | Node::Plus(inner) => {
                 let mut children = Vec::new();
                 let mut cur = pos;
-                while let Some((end, child)) = self.match_node(inner, cur) {
+                while let Some((end, child)) = self.match_part(inner, cur) {
                     // most repeats have no element or one, and a growing `Vec` starts with room for four
                     if children.is_empty() {
                         children.reserve_exact(1);
@@ -522,7 +549,7 @@ impl Matcher<'_> {
                 children.push(ParseNode::Optional(None));
                 continue;
             }
-            let (end, child) = self.match_node(item, cur)?;
+            let (end, child) = self.match_part(item, cur)?;
             // room for one child for each item, as a growing `Vec` would keep room for four where most lists have
             // two; only now, as most lists fail at their first item and should not allocate
             if children.is_empty() {

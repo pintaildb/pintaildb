@@ -142,6 +142,7 @@ pub struct SecretSettings {
     /// `disabled_filesystems` has `LocalFileSystem`
     pub local_file_system_disabled: bool,
     /// the settings of [`PROVIDER_SETTINGS`] the connection has, which providers and storages read
+    #[cfg_attr(not(feature = "aws"), allow(dead_code, reason = "only the aws secrets read it"))]
     pub values: Vec<(String, Value)>,
     /// the connection's logger, for the warnings a provider logs (`DUCKDB_LOG_WARNING(context)`)
     pub log: Option<Arc<pintaildb_core::logging::LogTarget>>,
@@ -1062,7 +1063,7 @@ fn temporary_suffix() -> String {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos()),
     );
-    hasher.write_u32(std::process::id());
+    hasher.write_u32(pintaildb_common::platform::process_id());
     let high = hasher.finish();
     hasher.write_u64(high);
     let low = hasher.finish();
