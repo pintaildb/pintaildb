@@ -123,8 +123,7 @@ fn reads_s3_files_with_signed_requests() {
         error(&mut connection, "SELECT count(*) FROM 's3://bucket/dir/a.csv'"),
         "HTTP Error: HTTP GET error reading 's3://bucket/dir/a.csv' (HTTP 403 Forbidden)\n\nSignatureDoesNotMatch: \
          SignatureDoesNotMatch & more\n\nAuthentication Failure - this is usually caused by invalid or missing \
-         credentials.\n* Credentials are provided, but they did not work.\n* See \
-         https://duckdb.org/docs/stable/extensions/httpfs/s3api.html"
+         credentials.\n* Credentials are provided, but they did not work."
     );
 
     // a secret whose scope is another bucket's is not used: the settings are

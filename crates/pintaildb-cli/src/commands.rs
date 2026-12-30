@@ -899,8 +899,7 @@ fn show_about(shell: &mut Shell, _: &[String]) -> CommandResult {
         "PintailDB is an in-process analytical database management system designed for fast execution of complex SQL \
          queries. It runs embedded within its host process with no external dependencies, and is optimized for \
          OLAP workloads using a columnar, vectorized execution engine.\n\npintail v{} is a port of PintailDB to Rust. \
-         PintailDB is developed and maintained by the PintailDB Foundation, available under the MIT License.\nFor more \
-         information, visit https://duckdb.org or https://github.com/duckdb/duckdb.\n\n",
+         PintailDB is developed and maintained by the PintailDB Foundation, available under the MIT License.\n\n",
         env!("CARGO_PKG_VERSION")
     );
     shell.print(&text);
