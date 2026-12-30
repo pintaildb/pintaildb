@@ -61,10 +61,12 @@ way for large results. `db.close()` ends the database, and `db.terminate()` stop
 - One thread, and `memory_limit` is 2 GB; there are no temporary files.
 - No remote files and none of the other built-in extensions, and no data generators of TPC-H and TPC-DS. Fetch a file in the page and register it.
 - How deep a query can nest depends on the stack the browser gives a worker: about 30 function calls or brackets in one
-  another, 150 `WITH` queries that each read the one before, or 300 joins in Chromium. Deeper ones give an error.
+  another, 120 `WITH` queries that each read the one before, or 260 joins in Chromium. Deeper ones give an error.
   `max_expression_depth` is 250.
-- Values that nest several hundred levels, such as `json_structure` of JSON 2,000 levels deep, can still end the module;
-  the database then has to be opened again.
+- Values that nest very deep, such as `json_structure` of JSON 3,000 levels deep, can still end the module; the database
+  then has to be opened again.
+- Tables with structs about 200 levels deep can be made and read, but `IMPORT DATABASE`, `COPY FROM DATABASE` and
+  `COPY FROM` a CSV or JSON file give an error for them.
 - Files are in memory: they are gone when the page is closed.
 
 ## Build and test

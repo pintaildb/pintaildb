@@ -94,4 +94,4 @@ parameters, database files, reading back files that a query wrote, and results i
   extensions, such as Excel, Iceberg, full-text search and machine learning, are left out too, and so are the data
   generators of TPC-H and TPC-DS.
 - Queries can nest less deep than elsewhere: about 30 function calls or brackets in one another in Chromium. Deeper ones
-  give an error.
+  give an error. So do `IMPORT DATABASE` and `COPY FROM` for tables with structs about 200 levels deep.
