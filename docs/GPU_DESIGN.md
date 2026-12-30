@@ -1603,4 +1603,44 @@ Two keys with fewer than 32,768 groups no longer count as slow for a CPU of 5 th
 - A query's second run in a process, as its kernel is compiled meanwhile: 5% over 16 queries (958 against 1001 ms), at most 22 ms, for a
   sum by 5M groups. The first run in a fresh shell takes the same time (1147 against 1159 ms), as do processes with one query.
 - Two keys with nearly a group a row, 30M rows: 4 to 9% at 8 threads (262 against 286 ms, or 248 against 258); with fewer it gains.
+  §12.33 leaves these to the CPU.
 - Queries of 1M to 5M rows by up to 0.5 ms; a sum by 5M groups of 2% of 1M rows with 2 threads by 2.6 ms.
+
+### 12.33 `auto` goes by the groups to expect (2026-12-30)
+
+Once the CPU grouped wide ranges of keys faster, `auto` was wrong in both directions: by two columns, 20M rows took up to 1.5 times as
+long as on the CPU alone, and with a filter 2 times, while 20M rows by 16M keys stayed on the CPU though the GPU takes half the time.
+It counted the places the keys could have, or learned from the query's last run in the process. It now works out before
+the query how many groups there will be:
+
+- **Groups:** the table's stored statistics say about how many values each key has. Their product (for a single key, the number itself)
+  is what the rows that the filter leaves are drawn from. Keys count as independent, so two that belong together, such as a city and its
+  country, look like more groups than there are, and such a query may stay on the CPU. Without statistics the key's range counts.
+- **A place for each possible key:** at most 2.5 places for each row that the filter leaves, and 10 with one thread. More than half as
+  many groups as rows is no obstacle any more, unless a key is stored in order, such as an ID: the CPU is quick there.
+- **Hash table:** with one thread from 2M rows, of which 800,000 are left. With two, 3 rows a group and 4M rows left; with more, 3 rows
+  a group (4.5 from 2.5M groups on) and 5.5M rows left. Few groups (350,000 with two threads, 150,000 with more) need no such number of
+  rows. As before, at most two sums with three threads or more.
+
+**Measured** on an Apple M1 Pro only, `gpu` off against `auto`, repeated runs, 1 to 20 million rows, 100,000 to 20 million groups,
+filters that leave 5, 30 and 100%, one and five aggregates. Over about 100 cases for each number of threads, `auto` is never
+slower by more than about 1 ms, and TPC-H at scale 1 takes the same time or less. In ms:
+
+| 20M rows, one sum | 8 threads: off | `auto` | 4: off | `auto` | 1: off | `auto` |
+|---|---:|---:|---:|---:|---:|---:|
+| by 16M possible keys | 123 | 67 | 154 | 88 | 966 | 243 |
+| by 1M keys spread widely | 69 | 43 | 99 | 45 | 431 | 74 |
+| by 2M keys spread widely | 82 | 49 | 114 | 52 | 554 | 99 |
+
+The limits were found before the CPU's last change to many groups (#281), and the last one, from 2.5M groups on, after the rest.
+Repeated on top of that change, 51 cases for each number of threads, `auto` is level with the CPU or faster, except for a
+sum by 300,000 groups of 30% of 5M rows with two threads, which takes about 1 ms longer (22 to 23 ms).
+
+These are repeated runs. The first two of a query in a process take as long as on the CPU (it reads the blocks, then the kernel is
+compiled); the GPU helps from about the third on.
+
+**What it costs:** a table with a place for each possible key is kept until all groups are read. Where such a query is new to the GPU,
+peak memory at 8 threads went from about 360 to 420 MB (5M rows by 8M keys) and from about 1,030 to 1,130 MB (20M rows by 16M keys).
+
+**Left to the CPU though the GPU may be faster:** integer columns that are stored uncompressed, as values of about 31 bits are; and
+some queries of a few million rows that would save 3 to 10 ms, as others like them would lose that.

@@ -864,7 +864,7 @@ fn compute_distinct_counts(table: &Arc<TableCatalogEntry>) -> Option<TableDistin
 }
 
 /// `compute_distinct_counts`, once per state of the rows.
-pub(super) fn table_distinct_counts(table: &Arc<TableCatalogEntry>) -> Option<Arc<TableDistinctCounts>> {
+pub(crate) fn table_distinct_counts(table: &Arc<TableCatalogEntry>) -> Option<Arc<TableDistinctCounts>> {
     let version = {
         let cached = table.statistics.lock();
         if let Some(distinct) = &cached.distinct {
