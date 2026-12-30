@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "benchmark"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "pintaildb",
  "regex",
@@ -2111,7 +2111,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pintaildb"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "arrow",
  "bytes",
@@ -2130,7 +2130,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-avro"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "bytes",
  "bzip2",
@@ -2144,7 +2144,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-aws"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "pintaildb-common",
  "pintaildb-core",
@@ -2156,7 +2156,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-azure"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2171,7 +2171,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-capi"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "arrow",
  "libc",
@@ -2182,7 +2182,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-cli"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "libc",
  "pintaildb",
@@ -2195,7 +2195,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-cluster"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "arrow-flight",
  "bytes",
@@ -2214,7 +2214,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-common"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "bytes",
  "criterion",
@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-core"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "arrow",
  "brotli",
@@ -2272,7 +2272,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-encodings"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "pintaildb-common",
  "pintaildb-core",
@@ -2281,7 +2281,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-excel"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "flate2",
  "pintaildb-common",
@@ -2293,14 +2293,14 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-ext-demo"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "pintaildb-extension",
 ]
 
 [[package]]
 name = "pintaildb-ext-excel"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "pintaildb-excel",
  "pintaildb-extension",
@@ -2308,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-ext-host"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "libloading",
  "parking_lot 0.13.0",
@@ -2322,7 +2322,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-extension"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "pintaildb-common",
  "pintaildb-extension-abi",
@@ -2330,11 +2330,11 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-extension-abi"
-version = "0.2.7"
+version = "0.2.8"
 
 [[package]]
 name = "pintaildb-fts"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "pintaildb-common",
  "pintaildb-core",
@@ -2343,7 +2343,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-httpfs"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -2362,7 +2362,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-iceberg"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -2373,7 +2373,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-inet"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "pintaildb-common",
  "pintaildb-core",
@@ -2381,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-main"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "parking_lot 0.13.0",
  "pintaildb-avro",
@@ -2405,7 +2405,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-notebook"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "arrow-ipc",
  "axum",
@@ -2432,7 +2432,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-parser"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "pintaildb-common",
  "proptest",
@@ -2443,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-python"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "pintaildb",
  "pintaildb-notebook",
@@ -2453,7 +2453,7 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-server"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "arrow-flight",
  "arrow-ipc",
@@ -2494,14 +2494,14 @@ dependencies = [
 
 [[package]]
 name = "pintaildb-tpcds"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "pintaildb-common",
 ]
 
 [[package]]
 name = "pintaildb-tpch"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "pintaildb-common",
 ]
@@ -3271,7 +3271,7 @@ dependencies = [
 
 [[package]]
 name = "sqllogictest"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "clap",
  "libc",
