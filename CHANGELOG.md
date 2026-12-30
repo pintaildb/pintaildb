@@ -2,30 +2,20 @@
 
 ## Unreleased
 
-### Changes that may need attention
-
-- **A `COMMIT` that failed with `Out of Memory` could save a part of its transaction, in 0.3.0 and 0.3.1, and probably in all
-  earlier versions.** It took a transaction that inserted into several tables, one of them with a `PRIMARY KEY`, `UNIQUE`,
-  `FOREIGN KEY` or index and not read into memory yet, and no memory left at the `COMMIT`. The tables before that one kept their
-  new rows: others saw them, and the next commit saved them. Now such a `COMMIT` changes nothing.
-
-  **What to check:** if you had this error at a `COMMIT`, see whether some of its tables have the transaction's rows and others
-  don't. Delete these rows, or insert the missing ones. If you ran the transaction again, look for rows that are there twice.
-  **Until you can update,** check the same right after such an error ([#291](https://github.com/pintaildb/pintaildb/pull/291)).
-
 ### Documentation
 
 - Machine learning in the manual has a page for each algorithm, and pages for preparing inputs and for metrics ([#228](https://github.com/pintaildb/pintaildb/pull/228)).
-- A complete machine learning tutorial on the blog: from a raw table to a list of customers to call, all in SQL ([#236](https://github.com/pintaildb/pintaildb/pull/236)).
-- Two step-by-step guides to distributed queries in the manual: a server with workers on your own machines, and the same with Docker
-  ([#280](https://github.com/pintaildb/pintaildb/pull/280)).
 
 ### New features
 
-- **PintailDB in the browser (a trial, tried in Chromium on a computer only):** the engine compiles to WebAssembly and has a JavaScript API that
-  runs queries in a Web Worker, over CSV, Parquet and database files the page passes in. It is without the built-in extensions,
-  TPC-H and TPC-DS, and has to be built from source; the manual's new page "Browser (WebAssembly)" says how
+- **PintailDB in the browser (a trial, tried in Chromium on a computer only):** the engine compiles to WebAssembly and has a
+  JavaScript API that runs queries in a Web Worker, over CSV, Parquet and database files the page passes in. It is without
+  the built-in extensions, TPC-H and TPC-DS, and has to be built from source; the manual's new page "Browser (WebAssembly)"
+  says how
   ([#284](https://github.com/pintaildb/pintaildb/pull/284)).
+- Tab in the shell completes the arguments of dot commands, the columns after `table.` and the columns of the
+  files a query reads
+  ([#312](https://github.com/pintaildb/pintaildb/pull/312)).
 - The shell has two new commands: `.files PATTERN` shows in which columns the matching files differ, and
   `.summary TABLE|FILE` shows the type, share of NULLs, minimum and maximum of each column
   ([#311](https://github.com/pintaildb/pintaildb/pull/311)).
@@ -189,6 +179,29 @@
   back, and give it back to the system afterwards ([#221](https://github.com/pintaildb/pintaildb/pull/221)).
 - **Joining every row with one large value:** a query such as `FROM houses, models`, where the model is large (a random forest, say),
   no longer copies it for every 2048 rows ([#230](https://github.com/pintaildb/pintaildb/pull/230)).
+
+## 0.3.3
+
+This release fixes a problem that could save a part of a failed transaction, so please update. The format of database files stays the
+same.
+
+### Changes that may need attention
+
+- **A `COMMIT` that failed with `Out of Memory` could save a part of its transaction, in versions up to 0.3.2 (seen in 0.2.2,
+  0.2.6, 0.3.0 and 0.3.1).** It took a transaction that inserted into several tables, one of them with a `PRIMARY KEY`, `UNIQUE`,
+  `FOREIGN KEY` or index and not read into memory yet, and no memory left at the `COMMIT`. The tables before that one kept their
+  new rows: others saw them, and the next commit saved them. Now such a `COMMIT` changes nothing.
+
+  **What to check:** if you had this error at a `COMMIT`, see whether some of its tables have the transaction's rows and others
+  don't. Delete these rows, or insert the missing ones. If you ran the transaction again, look for rows that are there twice.
+  **Until you can update,** check the same right after such an error ([#291](https://github.com/pintaildb/pintaildb/pull/291)).
+
+### Documentation
+
+- The website has its blog again, with a complete machine learning tutorial: from a raw table to a list of customers to call, all in SQL
+  ([#236](https://github.com/pintaildb/pintaildb/pull/236)).
+- Two step-by-step guides to distributed queries in the manual: a server with workers on your own machines, and the same with Docker
+  ([#280](https://github.com/pintaildb/pintaildb/pull/280)).
 
 ## 0.3.2
 
@@ -805,6 +818,23 @@ stays the same.
 - `GROUP BY` and `DISTINCT` of Parquet columns are planned with the counts of distinct values that the files store. Until now a
   text column was taken to have as many values as rows, so four groups of 60 million rows looked like 60 million
   ([#191](https://github.com/pintaildb/pintaildb/pull/191)).
+
+## 0.2.8
+
+This release fixes a problem that could save a part of a failed transaction, so please update. The format of database files stays the
+same.
+
+### Changes that may need attention
+
+- **A `COMMIT` that failed with `Out of Memory` could save a part of its transaction, in versions up to 0.2.7 (seen in 0.2.2 and
+  0.2.6).** It took a transaction that inserted into several tables, one of them with a `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`
+  or index and not read into memory yet, and no memory left at the `COMMIT`. The other tables were new since the last
+  checkpoint, or their rows were in memory too, for example after an `UPDATE` or a query that read them. The tables before that
+  one kept their new rows: others saw them, and the next commit saved them. Now such a `COMMIT` changes nothing.
+
+  **What to check:** if you had this error at a `COMMIT`, see whether some of its tables have the transaction's rows and others
+  don't. Delete these rows, or insert the missing ones. If you ran the transaction again, look for rows that are there twice.
+  **Until you can update,** check the same right after such an error ([#291](https://github.com/pintaildb/pintaildb/pull/291)).
 
 ## 0.2.7
 

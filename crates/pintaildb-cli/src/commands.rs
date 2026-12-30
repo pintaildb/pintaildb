@@ -846,6 +846,11 @@ pub fn metadata_completions(line: &str) -> Vec<String> {
         .collect()
 }
 
+/// The command `prefix` names, without the `.`.
+pub fn command_name(prefix: &str) -> Option<&'static str> {
+    find_command(prefix).ok().map(|command| command.name)
+}
+
 /// `ShellState::FindMetadataCommand`.
 fn find_command(name: &str) -> Result<&'static Command, String> {
     let n = name.len();

@@ -23,12 +23,12 @@ Areas are the parts of PintailDB: `storage`, `sql`, `optimizer`, `execution`, `p
 ## Release branches
 
 New features and everything else go to `main`, which becomes the next version. Each release line has a branch of its own
-for bug fixes, named after its first two numbers: 0.3.0, 0.3.1 and 0.3.2 are tags on `release/0.3`.
+for bug fixes, named after its first two numbers: 0.3.0 to 0.3.3 are tags on `release/0.3`.
 
 | Branch | Takes | Becomes |
 |---|---|---|
 | `main` | features, speedups, fixes, documentation | the next version, such as 0.4.0 |
-| `release/0.3` | only fixes | 0.3.1, 0.3.2 |
+| `release/0.3` | only fixes | 0.3.1 to 0.3.3 |
 
 - The branch starts at the line's first tag: `git push origin 'v0.3.0^{commit}:refs/heads/release/0.3'`.
 - A fix goes to `main` first. Then copy its commit to each line that needs it, in a pull request whose base is that release
@@ -47,6 +47,17 @@ A change that users notice adds an entry to `## Unreleased` in [`CHANGELOG.md`](
 - End it with the pull request's link, once it has a number: `([#12](https://github.com/pintaildb/pintaildb/pull/12))`.
 
 A release renames the section to its version and starts it with three to five highlights.
+
+## The benchmark in the README
+
+Every release, also one of an older line, measures the TPC-H table in the [`README.md`](README.md) again, at scale factors
+1 and 10. Do it before the tag, with a release build of the version's own commit, and put the table into the version's
+pull request:
+
+- Use the machine, the database files and the settings that the text above the table names, on mains power and with
+  nothing else running. Repeat what was disturbed.
+- Check first that all 22 queries give the same answers as the other program.
+- Look for queries that are slower than in the last release, and name them in the pull request.
 
 ## Version numbers
 
