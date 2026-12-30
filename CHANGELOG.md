@@ -129,6 +129,8 @@
   takes less than half the memory. A few cases are slower with 8 or more threads or take more memory: 5M
   texts, nearly every one different, took 111 instead of 92 ms and 1.1 instead of 0.8 GB with 8 threads on an Apple M1 Pro
   ([#281](https://github.com/pintaildb/pintaildb/pull/281)).
+- On Macs with Apple silicon, `gpu = 'auto'` chooses better between CPU and GPU for `GROUP BY` with many groups: it goes by how
+  many groups the table's statistics let it expect. Such queries over 20M rows often take about half the time.
 - On Macs with Apple silicon, large aggregates over a table in a database file now run on the GPU by default where that is
   faster: a sum by month over 30 million rows takes 8 instead of 61 ms once it has run a few times. `SET gpu = 'off'` turns
   it off ([#246](https://github.com/pintaildb/pintaildb/pull/246)).
