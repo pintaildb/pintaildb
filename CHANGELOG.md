@@ -148,7 +148,8 @@
 ### Performance
 
 - Short statements take less time, as settings are now found in a table of their names instead of by going through all of them for
-  each one: a one-row `INSERT` into a database file about 10%, measured on Linux with the file on an SSD.
+  each one: a one-row `INSERT` into a database file about 10%, measured on Linux with the file on an SSD
+  ([#302](https://github.com/pintaildb/pintaildb/pull/302)).
 - Parsing takes about 30% less memory, which shows for statements with many values, such as a long list or a large `INSERT ... VALUES` ([#278](https://github.com/pintaildb/pintaildb/pull/278)).
 - On a cluster, a `GROUP BY` of texts that the Parquet scan adds up by itself is no longer sent to workers when one machine is
   fast enough: the planner expected about 10 s for a query that takes 0.8 s ([#265](https://github.com/pintaildb/pintaildb/pull/265)).
