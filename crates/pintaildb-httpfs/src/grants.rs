@@ -296,7 +296,11 @@ pub fn object(url: &str) -> &str {
 /// Whether another process can be given what `params` ask for: a proxy, certificates or headers of the client, which
 /// may hold secrets, stay with it.
 pub(crate) fn grantable(params: &HttpParams) -> bool {
-    params.proxy.is_none() && params.extra_headers.is_empty() && params.ca_cert_file.is_empty() && params.verify_ssl
+    params.proxy.is_none()
+        && params.extra_headers.is_empty()
+        && params.bearer_token.is_empty()
+        && params.ca_cert_file.is_empty()
+        && params.verify_ssl
 }
 
 impl HttpFileSystem {

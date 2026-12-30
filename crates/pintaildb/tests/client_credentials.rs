@@ -222,6 +222,43 @@ fn stored_secrets_are_not_used() {
     assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 1, "it is still there");
 }
 
+/// The `Authorization` headers `store` got since the last call, of at least one request.
+fn authorizations(store: &TestServer) -> Vec<String> {
+    let requests = std::mem::take(&mut *store.behaviour.requests.lock().unwrap());
+    assert!(!requests.is_empty());
+    let headers = requests.into_iter().flat_map(|(_, headers)| headers);
+    headers
+        .filter(|(name, _)| name == "authorization")
+        .map(|(_, value)| value)
+        .collect()
+}
+
+#[test]
+fn a_stored_token_for_web_files_is_not_used() {
+    let (_private, public) = stores();
+    let folder = Folder::new("stored-token");
+    let directory = format!("SET secret_directory = '{}'", folder.0.display());
+    let read = format!("SELECT sum(i) FROM '{}'", public.url("public/t.csv"));
+    let (_database, mut connection) = embedded();
+    connection.query(&directory).unwrap();
+    connection
+        .query("CREATE PERSISTENT SECRET h (TYPE http, BEARER_TOKEN 'the-secret-key')")
+        .unwrap();
+    // as another embedded database finds it
+    let (_database, mut connection) = embedded();
+    connection.query(&directory).unwrap();
+    assert_eq!(text(&mut connection, &read), "3");
+    let sent = authorizations(&public);
+    assert!(
+        !sent.is_empty() && sent.iter().all(|value| value == "Bearer the-secret-key"),
+        "{sent:?}"
+    );
+    let (_database, mut connection) = server();
+    connection.query(&directory).unwrap();
+    assert_eq!(text(&mut connection, &read), "3");
+    assert_eq!(authorizations(&public), Vec::<String>::new());
+}
+
 /// With external access off, a remote file whose address is allowed needs the folder of the stored secrets too, or none
 /// of them: the error says so.
 #[test]

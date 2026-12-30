@@ -1026,6 +1026,10 @@ fn workers_read_an_object_store_with_the_rights_of_the_session() {
     let (cluster, _processes) = cluster(2);
     let mut connection = connection(&cluster);
     connection.query(&s3_secret("s", &server, "")).unwrap();
+    // a token for web files, wherever they are, is not for the signed URLs of these
+    connection
+        .query("CREATE SECRET web (TYPE http, BEARER_TOKEN 'web-token')")
+        .unwrap();
     let grouped = "SELECT g, count(*), sum(i) FROM 's3://bucket/t/*.parquet' GROUP BY g";
     for sql in [
         grouped,
@@ -1059,6 +1063,10 @@ fn workers_read_an_object_store_with_the_rights_of_the_session() {
         let signed = headers.iter().any(|(name, _)| name == "authorization");
         assert!(signed != target.contains("X-Amz-Signature="), "{target}");
         assert!(!target.contains("the-secret-key"));
+        assert!(
+            headers.iter().all(|(_, value)| !value.contains("web-token")),
+            "{target}"
+        );
     }
 }
 

@@ -3560,6 +3560,11 @@ fn a_store_s_redirect_to_another_server_gets_no_credentials() {
         let mut redirects = server.behaviour.redirects.lock().unwrap();
         redirects.insert(format!("/{path}"), other.url(&path));
     }
+    // one that names the server without a scheme
+    server.behaviour.redirects.lock().unwrap().insert(
+        "/bucket/bare.csv".into(),
+        format!("//127.0.0.1:{}/bucket/t.csv", other.port),
+    );
     let database = Database::open_in_memory().unwrap();
     let mut connection = database.connect().unwrap();
     connection
@@ -3580,12 +3585,14 @@ fn a_store_s_redirect_to_another_server_gets_no_credentials() {
             .unwrap();
         let read = format!("SELECT sum(i) FROM '{scheme}://bucket/t.csv'");
         let write = format!("COPY (SELECT 1 AS i) TO '{scheme}://bucket/out.csv'");
+        let bare = read.replace("t.csv", "bare.csv");
         if credentials.is_empty() {
             assert_eq!(text(&mut connection, &read), "3");
+            assert_eq!(text(&mut connection, &bare), "3");
             assert!(!other.behaviour.requests.lock().unwrap().is_empty());
             continue;
         }
-        for sql in [&read, &write] {
+        for sql in [&read, &write, &bare] {
             let message = error(&mut connection, sql);
             assert!(
                 !message.contains("token") && message.contains("The store redirected") && message.contains(&there),

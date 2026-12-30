@@ -44,6 +44,20 @@
 - Error messages, warnings and the shell's `.about` text no longer link to DuckDB's website. `.about` now gives
   PintailDB's own address and no longer names a foundation
   ([#295](https://github.com/pintaildb/pintaildb/pull/295)).
+- **The `BEARER_TOKEN` of an `http` secret is sent now,** as `Authorization: Bearer ...`. All versions from 0.1.0 on accepted it but
+  ignored it. Requests that went without the token carry it after the update, to every `http://` and `https://` address if the secret
+  has no `SCOPE`: give it one for the server that the token is for. An `Authorization` in `extra_http_headers` is sent in its place
+  ([#307](https://github.com/pintaildb/pintaildb/pull/307)).
+- A redirect to a relative address with a URL in its query, such as `/login?next=https://example.com/`, is followed. It was an error
+  ([#307](https://github.com/pintaildb/pintaildb/pull/307)).
+- A redirect to a relative address without a leading `/` is followed to the right folder where the requested URL has a `/` in its
+  query
+  ([#307](https://github.com/pintaildb/pintaildb/pull/307)).
+- A redirect to a path of the same server works for a server whose URL has an IPv6 address. It was an error
+  ([#307](https://github.com/pintaildb/pintaildb/pull/307)).
+- A redirect to `//other.example/path` goes to that server, with the scheme of the request and without credentials. It was taken for a
+  path of the first server, so a read of `//folder/file` that worked by accident can fail now
+  ([#307](https://github.com/pintaildb/pintaildb/pull/307)).
 - With `temp_directory` set to `''`, a window function that needs more than `memory_limit` now fails with an out-of-memory error. Queries that ran past the limit before may now fail; set a `temp_directory` or raise `memory_limit` ([#290](https://github.com/pintaildb/pintaildb/pull/290)).
 - **A `DEFAULT` can't have a query in it any more,** such as `DEFAULT ((SELECT 1))`; `CREATE TABLE` and `ALTER TABLE` refuse it. After
   opening the file again, an `INSERT` could fail with such a default. Use a constant or a function such as `now()`, or give the value
