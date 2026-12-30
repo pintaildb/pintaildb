@@ -1023,6 +1023,11 @@ impl Fork {
                 }
             }
         }
+        for PreparedTable { fork, change } in &prepared {
+            let origin = fork.origin.as_ref().expect("only tables of the database get here");
+            origin.load_for(change.as_ref().expect("only changes get here"))?;
+        }
+        // from here on nothing fails: what is applied is seen by all, and the next commit would save it
         let now = tick();
         self.apply_entries(&entries, now);
         for PreparedTable { fork, change } in prepared {
@@ -1302,7 +1307,21 @@ fn merge(
 }
 
 impl TableOrigin {
-    /// Installs what was prepared. All that can fail here is reading what was read before.
+    /// Reads the rows of the table that [`Self::apply`] needs in memory, for that not to fail: there may be no memory for
+    /// their blocks, or the disk may not give them.
+    fn load_for(&self, change: &TableChange) -> Result<()> {
+        let needed = match change {
+            TableChange::Append(_) => !self.table.appends_after_source(),
+            TableChange::Replace(..) => true,
+            TableChange::ReplaceSource(..) => false,
+        };
+        if needed {
+            drop(self.table.rows()?);
+        }
+        Ok(())
+    }
+
+    /// Installs what was prepared. Nothing fails here once [`Self::load_for`] has read the rows.
     fn apply(&self, fork: &TableCatalogEntry, change: TableChange, now: u64) -> Result<()> {
         let table = &self.table;
         let claimed = self.claimed.lock();
