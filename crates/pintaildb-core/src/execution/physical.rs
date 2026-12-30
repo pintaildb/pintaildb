@@ -5379,7 +5379,7 @@ pub struct PhysicalAggregate {
     /// the groups of threads that found them to be many ([`Self::start_shared`])
     shared: Mutex<Option<Arc<SharedGroups>>>,
     /// whether the first thread to ask for those found that the rows to come are not for them ([`SHARED_ROWS_EACH`],
-    /// [`OWN_TEXTS_PART`])
+    /// [`OWN_GROUPS_PART`])
     own_tables: std::sync::atomic::AtomicBool,
     /// `PhysicalPartitionedAggregate`, which C++ plans when every file of the scan below holds one value of the groups
     /// (hive partitions): each chunk the scan gives is of one group
@@ -5484,18 +5484,10 @@ const LATER_TEXTS_PART: f64 = 0.3;
 /// tables: 1M rows of 50M possible groups took 15 ms so on 16 threads, and 33 ms with tables they share.
 const SHARED_ROWS_EACH: f64 = 200_000.0;
 
-/// That is with some 12 times as many possible groups as rows. With 5 or 8 times as many, tables they share took 11 ms for 1M
-/// rows on 16 threads, and their own 15 ms.
-const OWN_GROUPS_PART: f64 = 0.96;
-
-/// With at least this part as many groups as rows, and [`OWN_TEXTS_FROM`] rows, the threads keep texts in their own tables
-/// however many threads there are: handing them over took up to 1.4 times as long as 2 to 8 threads took by themselves, for up
-/// to 12M rows, and more memory.
-const OWN_TEXTS_PART: f64 = 0.8;
-
-/// With fewer rows that depends on the machine: on one, 1M and 2M rows took up to 1.3 times as long with tables of each thread,
-/// on another the same time.
-const OWN_TEXTS_FROM: f64 = 3_000_000.0;
+/// With more than this part as many groups as rows, so that hardly a row is of a group that came before, tables of each thread
+/// do as well as shared ones or better: for few rows, and for texts, which take long to hand over. 1M to 3M texts of 50M took up
+/// to 1.5 times as long with shared tables on 2 and 4 threads; of 12M, 2.5M to 5M took up to 1.4 times as long without.
+const OWN_GROUPS_PART: f64 = 0.94;
 
 /// How many slots of a range the threads of the merge put together at once ([`PhysicalAggregate::merge_dense`]).
 const DENSE_MERGE_SLOTS: usize = 1 << 15;
@@ -9934,8 +9926,8 @@ impl PhysicalAggregate {
             if shared.is_none() {
                 // (once for all threads: where some share and others don't, it takes two or three times as long as either)
                 let own = |rows| {
-                    let few = rows < SHARED_ROWS_EACH * memory.threads() as f64 && come > rows * OWN_GROUPS_PART;
-                    few || texts && rows >= OWN_TEXTS_FROM && come > rows * OWN_TEXTS_PART
+                    let few = rows < SHARED_ROWS_EACH * memory.threads() as f64;
+                    (few || texts) && come > rows * OWN_GROUPS_PART
                 };
                 if self.own_tables.load(Ordering::Relaxed) || rows.is_some_and(own) {
                     self.own_tables.store(true, Ordering::Relaxed);
