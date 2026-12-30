@@ -192,3 +192,30 @@ fn a_table_that_is_written() {
     assert_eq!(after[0], after[1]);
     assert_ne!(after[0], before);
 }
+
+/// Others can change the tables of another database while the query runs, which has the lock of its own alone: then the
+/// nations that it read a second time could be others than those it joins with.
+#[test]
+fn tables_of_another_database_are_read_once() {
+    let database = Database::open_in_memory().unwrap();
+    let connection = &mut database.connect().unwrap();
+    fill(connection);
+    connection.query("ATTACH ':memory:' AS second").unwrap();
+    for table in ["region", "nation", "supplier", "customer", "orders", "lineitem"] {
+        connection
+            .query(&format!("CREATE TABLE second.{table} AS FROM {table}"))
+            .unwrap();
+    }
+    let expected = rows(connection, Q5);
+    assert_eq!(semi_joins(connection, Q5), 1);
+    for table in ["supplier, nation, region", "orders, lineitem", "customer, orders"] {
+        let sql = Q5.replace(table, &format!("second.{table}"));
+        assert_ne!(sql, Q5);
+        assert_eq!(semi_joins(connection, &sql), 0, "{sql}");
+        assert_eq!(rows(connection, &sql), expected, "{sql}");
+    }
+    // the database in use is the statement's own
+    connection.query("USE second").unwrap();
+    assert_eq!(semi_joins(connection, Q5), 1);
+    assert_eq!(rows(connection, Q5), expected);
+}

@@ -141,6 +141,9 @@ pub struct OptimizerOptions {
     pub topn_window_elimination: bool,
     /// `late_materialization_max_rows` and `preserve_insertion_order`
     pub late_materialization_options: late_materialization::LateMaterializationOptions,
+    /// Others may change tables of the statement while it runs, those of a database other than its own: a table that a
+    /// rewrite made it read twice could have other rows the second time.
+    pub tables_may_change: bool,
     /// `scalar_aggregate_merge_threshold`
     pub scalar_aggregate_merge_threshold: u64,
     /// `index_scan_percentage`
@@ -212,6 +215,7 @@ impl Default for OptimizerOptions {
                 max_rows: 50,
                 preserve_insertion_order: true,
             },
+            tables_may_change: false,
             scalar_aggregate_merge_threshold: 0,
             index_scan_percentage: 0.001,
             index_scan_max_count: 2048,
@@ -278,6 +282,7 @@ impl OptimizerOptions {
                 max_rows: 50,
                 preserve_insertion_order: true,
             },
+            tables_may_change: false,
             scalar_aggregate_merge_threshold: 0,
             index_scan_percentage: 0.001,
             index_scan_max_count: 2048,
@@ -343,6 +348,7 @@ impl OptimizerOptions {
                 max_rows: 50,
                 preserve_insertion_order: true,
             },
+            tables_may_change: false,
             scalar_aggregate_merge_threshold: 0,
             index_scan_percentage: 0.001,
             index_scan_max_count: 2048,
@@ -519,7 +525,7 @@ pub fn optimize_timed(
     if options.redundant_order_keys {
         plan = run("redundant_order_keys", plan, &mut redundant_order_keys::remove);
     }
-    if options.join_filter_pushdown {
+    if options.join_filter_pushdown && !options.tables_may_change {
         plan = run("join_filter_pushdown", plan, &mut |mut plan| {
             transitive_semi_join::optimize(&mut plan);
             plan

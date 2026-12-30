@@ -9,6 +9,9 @@
 //! supplier's key: a supplier of another nation finds nothing. With a semi join of the suppliers with a copy of those
 //! nations, the join builds from a fifth of them, and the filter of their keys that it gives the scan of its probe side
 //! drops four fifths of the lines before their other columns are read.
+//!
+//! The copy reads its tables again, which must have the same rows then: tables of another database than the statement's
+//! own may be changed in between, so this is not done where it reads any (`OptimizerOptions::tables_may_change`).
 
 use super::common_subplan::max_table_index;
 use super::cte_inlining::{can_copy, deep_copy};

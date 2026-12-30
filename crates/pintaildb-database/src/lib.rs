@@ -4120,6 +4120,9 @@ impl ClientContext {
         if let Ok(rows) = self.setting_text("late_materialization_max_rows").parse() {
             options.late_materialization_options.max_rows = rows;
         }
+        // the statement has the lock of its database alone: others may change tables of another as it runs
+        options.tables_may_change = self.used.lock().iter().any(|used| !Arc::ptr_eq(used, &self.db))
+            || (self.used_home.load(AtomicOrdering::Relaxed) && !Arc::ptr_eq(&self.home, &self.db));
         options.late_materialization_options.preserve_insertion_order =
             self.setting_text("preserve_insertion_order") != "false";
         if let Ok(threshold) = self.setting_text("scalar_aggregate_merge_threshold").parse() {
