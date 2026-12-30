@@ -1167,20 +1167,23 @@ pub(crate) mod tests {
     #[test]
     fn a_refusal_of_the_repeat_is_the_answer() {
         // credentials that expired meanwhile: who signs the requests has to know, and signs it anew
-        let server = server();
-        let clock = Clock::of(&[&server]);
-        hang(&server, Some(1000), 1);
-        let refuse = {
-            let server = server.clone();
-            async move {
-                until("a stuck answer", || server.behaviour.hanging.load(SeqCst) > 0).await;
-                *server.behaviour.credentials.lock().unwrap() = Some(crate::test_server::S3Credentials::default());
-            }
-        };
-        let request = request_here(Method::Get, server.url("f"), range("0-9999"), Bytes::new(), params());
-        let response = clock.run_beside(refuse, request).unwrap();
-        assert_eq!(response.status, 403);
-        assert_eq!(asked(&server), ["bytes=0-9999", "bytes=1000-9999"]);
+        for (after, repeat) in [(None, "bytes=0-9999"), (Some(1000), "bytes=1000-9999")] {
+            let server = server();
+            let clock = Clock::of(&[&server]);
+            hang(&server, after, 1);
+            let refuse = {
+                let server = server.clone();
+                async move {
+                    until("a stuck answer", || server.behaviour.hanging.load(SeqCst) > 0).await;
+                    *server.behaviour.credentials.lock().unwrap() = Some(crate::test_server::S3Credentials::default());
+                }
+            };
+            let request = request_here(Method::Get, server.url("f"), range("0-9999"), Bytes::new(), params());
+            let response = clock.run_beside(refuse, request).unwrap();
+            assert_eq!(response.status, 403, "{after:?}");
+            // at once, not when the first has failed too
+            assert_eq!(asked(&server), ["bytes=0-9999", repeat]);
+        }
     }
 
     #[test]
