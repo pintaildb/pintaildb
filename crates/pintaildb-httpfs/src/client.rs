@@ -644,6 +644,10 @@ async fn connect(target: &Target, params: &HttpParams, new_connection: bool) -> 
         Some(proxy) => (proxy.host.as_str(), proxy.port),
         None => (target.host.as_str(), target.port),
     };
+    #[cfg(test)]
+    if let Some(stream) = crate::stalled::tests::connect() {
+        return handshake(hyper_util::rt::TokioIo::new(stream)).await;
+    }
     let mut tcp = crate::connect::connect(host, port)
         .await
         .map_err(|error| RequestError(format!("Could not establish connection ({error})")))?;
@@ -863,6 +867,17 @@ pub fn request_with_body(
 /// How often a thread that waits for an answer, or a request that waits to be sent again, checks whether its query
 /// was stopped.
 pub(crate) const STOP_CHECK: Duration = Duration::from_millis(50);
+
+/// [`request`] on the runtime of the caller.
+#[cfg(test)]
+pub(crate) async fn request_here(
+    method: Method,
+    url: String,
+    headers: Vec<(String, String)>,
+    params: HttpParams,
+) -> Result<Response, RequestError> {
+    request_with_retries(method, url, headers, Bytes::new(), params, &AtomicBool::new(false)).await
+}
 
 async fn request_with_retries(
     method: Method,

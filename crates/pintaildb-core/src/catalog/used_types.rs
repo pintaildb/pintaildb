@@ -70,9 +70,13 @@ impl Catalog {
     /// wrote no path: then it is the type of that name that a column has, if that is only one and in the schema of the
     /// table. One of another schema may have been made after the type that the table uses was dropped. Where no column has
     /// a type of that name (a CHECK or a DEFAULT may name it), it may be any of them.
-    pub fn attach_used_types(&self, table: &TableCatalogEntry, listed: &[(String, Vec<String>)]) {
-        let mut found = Vec::new();
-        for (name, path) in listed {
+    ///
+    /// `unclear` are the names of which such a file had said no more (`unclear_types`): they stay so, whatever types
+    /// there are now.
+    pub fn attach_used_types(&self, table: &TableCatalogEntry, listed: &[(String, Vec<String>)], unclear: &[String]) {
+        let mut found: Vec<(String, UsedType)> = Vec::new();
+        let listed = listed.iter().map(|(name, path)| (name, path.as_slice(), false));
+        for (name, path, unclear) in listed.chain(unclear.iter().map(|name| (name, &[][..], true))) {
             let has_it = |schema: &Arc<SchemaCatalogEntry>| Some((schema.key(), schema.get_type(name)?));
             let columns = |ty: &LogicalType| -> Vec<String> {
                 let of_type = table.columns.iter().filter(|column| has_type(&column.ty, ty));
@@ -98,7 +102,8 @@ impl Catalog {
             };
             let own = key(&table.schema);
             let sure = path_found
-                || matches!(candidates.as_slice(), [(schema, columns)] if *schema == own && !columns.is_empty());
+                || !unclear
+                    && matches!(candidates.as_slice(), [(schema, columns)] if *schema == own && !columns.is_empty());
             for (schema, mut columns) in candidates {
                 let known = match columns.len() {
                     _ if !sure => Known::Maybe,
@@ -138,6 +143,34 @@ impl Catalog {
                     });
                 }
             }
+        }
+        found
+    }
+
+    /// The names of the types that a table of `uses` may use, each once.
+    pub(crate) fn unclear_types(&self, uses: &[(String, UsedType)]) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        for (_, used) in uses.iter().filter(|(_, used)| used.known == Known::Maybe) {
+            let holder = self.get_schema(&used.schema);
+            if !found.contains(&used.name) && holder.is_some_and(|holder| holder.get_type(&used.name).is_some()) {
+                found.push(used.name.clone());
+            }
+        }
+        found
+    }
+
+    /// The types of `uses` that a file lists, each once with its schema. One that is only maybe used is not listed: with
+    /// a schema it would be certain once the file is read, and without one the C++ baseline doesn't open the file.
+    pub(crate) fn stored_types(&self, uses: &[(String, UsedType)]) -> Vec<(Arc<SchemaCatalogEntry>, String)> {
+        let mut found: Vec<(Arc<SchemaCatalogEntry>, String)> = Vec::new();
+        for (_, used) in uses.iter().filter(|(_, used)| used.known != Known::Maybe) {
+            let holder = self.get_schema(&used.schema).filter(|holder| {
+                let listed = |(schema, name): &(Arc<SchemaCatalogEntry>, String)| {
+                    schema.key() == used.schema && *name == used.name
+                };
+                used.schema != TEMP_SCHEMA && holder.get_type(&used.name).is_some() && !found.iter().any(listed)
+            });
+            found.extend(holder.map(|holder| (holder, used.name.clone())));
         }
         found
     }
@@ -276,4 +309,44 @@ pub(crate) fn used_first(types: &[(&String, &String, Option<&Vec<UsedType>>)]) -
         order.extend(now);
     }
     order
+}
+
+/// A type with its schema and name, and the types it was made of, of those that come before it.
+type OrderedType = (
+    Arc<SchemaCatalogEntry>,
+    String,
+    LogicalType,
+    Vec<(Arc<SchemaCatalogEntry>, String)>,
+);
+
+/// The types of `schemas`, each after those that it was made of.
+pub(crate) fn types_after_used(schemas: &[Arc<SchemaCatalogEntry>]) -> Vec<OrderedType> {
+    let mut types = Vec::new();
+    for schema in schemas {
+        for (name, ty) in schema.type_entries() {
+            types.push((
+                schema,
+                schema.key(),
+                key(&name),
+                name.clone(),
+                ty,
+                schema.types_in(&name),
+            ));
+        }
+    }
+    let keys: Vec<_> = types
+        .iter()
+        .map(|(_, schema, lower, .., uses)| (schema, lower, uses.as_ref()))
+        .collect();
+    let mut found: Vec<OrderedType> = Vec::with_capacity(types.len());
+    for at in used_first(&keys) {
+        let (schema, .., name, ty, uses) = &types[at];
+        let before = |used: &UsedType| {
+            let of = |(of, name, ..): &&OrderedType| used.is(&of.key(), &key(name));
+            found.iter().find(of).map(|(of, name, ..)| (of.clone(), name.clone()))
+        };
+        let uses = uses.iter().flatten().filter_map(before).collect();
+        found.push(((*schema).clone(), name.clone(), ty.clone(), uses));
+    }
+    found
 }

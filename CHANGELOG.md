@@ -83,8 +83,9 @@
   ([#271](https://github.com/pintaildb/pintaildb/pull/271)).
 - `DROP TYPE a` is refused while another type is made of `a`, such as `b` as `STRUCT(x a)`. **`DROP TYPE a CASCADE` deletes `b` and
   the tables that use `b`, with their rows.** Tables stayed before if `a` was not an ENUM. CASCADE also deletes tables of other
-  schemas that use the type, which stayed before. After the file was opened again, both kinds of tables still stay, as the file
-  does not record these uses ([#261](https://github.com/pintaildb/pintaildb/pull/261)).
+  schemas that use the type, which stayed before. The file records these uses, so this also holds after it was opened again. For
+  tables and types that an earlier version wrote, it may not say what they use: those stay
+  ([#261](https://github.com/pintaildb/pintaildb/pull/261), [#310](https://github.com/pintaildb/pintaildb/pull/310)).
 - Macros with parameter types can use an aggregate on a column, such as `CREATE MACRO total(x BIGINT) AS sum(x)`, instead of failing with a GROUP BY error ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - In lambdas, `x.f()` on the parameter `x` no longer uses a column or schema of that name, and window functions that read a lambda parameter are refused with a clear error ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - Scalar subqueries can read the alias of a GROUP BY expression, and GROUP BY ALL and USING KEY refuse the invalid cases they missed ([#237](https://github.com/pintaildb/pintaildb/pull/237)).

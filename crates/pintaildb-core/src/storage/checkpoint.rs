@@ -113,6 +113,8 @@ pub struct StoredTable {
     pub column_comments: Vec<(String, String)>,
     /// The user types it depends on, by name and the path of their schema (the TYPE entries of its `dependencies`).
     pub type_dependencies: Vec<(String, Vec<String>)>,
+    /// The names of the types that it may use, of which an older file did not say whose they are.
+    pub unclear_types: Vec<String>,
 }
 
 /// `CreateSequenceInfo`, which is what C++ checkpoints of a sequence.
@@ -432,7 +434,18 @@ pub(super) fn convert_entry(info: g::CreateInfo, stand_ins: bool) -> Result<Conv
         .iter()
         .flat_map(|list| list.set.iter())
         .filter(|dependency| dependency.entry.type_ == g::enums::catalog_type::TYPE_ENTRY)
-        .map(|dependency| (dependency.entry.name.clone(), dependency.entry.schema_path.clone()))
+        .map(|dependency| {
+            let entry = &dependency.entry;
+            // before v2.0.0 there is only the name of the schema. Older versions always wrote the one of the table, whatever
+            // the type's was: one that is another is the type's
+            let other = !entry.schema.is_empty() && schema_key(&[&entry.schema]) != schema_key(&[&schema]);
+            let path = if entry.schema_path.is_empty() && other {
+                vec![entry.schema.clone()]
+            } else {
+                entry.schema_path.clone()
+            };
+            (entry.name.clone(), path)
+        })
         .collect();
     // (a type of a version before v2.0.0 names the schema. That of a table was not always the right one)
     let uses = info.dependencies.iter().flat_map(|list| list.set.iter());
@@ -444,6 +457,11 @@ pub(super) fn convert_entry(info: g::CreateInfo, stand_ins: bool) -> Result<Conv
         })
         .collect();
     let uses = (!uses.is_empty()).then_some(uses);
+    let unclear = info
+        .tags
+        .iter()
+        .filter_map(|(tag, _)| tag.strip_prefix(super::writer::UNCLEAR_TYPE_TAG));
+    let unclear_types: Vec<String> = unclear.map(str::to_string).collect();
     Ok(Converted::Entry(match info.kind {
         g::CreateInfoKind::CreateSchemaInfo(_) => unreachable!("returned above"),
         g::CreateInfoKind::CreateTableInfo(stored) => {
@@ -471,6 +489,7 @@ pub(super) fn convert_entry(info: g::CreateInfo, stand_ins: bool) -> Result<Conv
                 comment: entry_comment,
                 column_comments,
                 type_dependencies,
+                unclear_types,
             })));
         }
         g::CreateInfoKind::CreateIndexInfo(stored) => {

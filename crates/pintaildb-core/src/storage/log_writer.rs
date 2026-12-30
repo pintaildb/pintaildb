@@ -23,7 +23,8 @@ use super::writer::{
 };
 use crate::catalog::{
     Catalog, IndexCatalogEntry, MacroCatalogEntry, RowIds, SchemaCatalogEntry, SequenceCatalogEntry, TEMP_SCHEMA,
-    TableCatalogEntry, TableConstraint, TableLog, TableOrView, UsedType, ViewCatalogEntry, used_first,
+    TableCatalogEntry, TableConstraint, TableLog, TableOrView, TypeEntry, ViewCatalogEntry, types_after_used,
+    used_first,
 };
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::serializer::{BinarySerializer, SerializationOptions, Serialize, StorageVersion};
@@ -75,10 +76,8 @@ struct Durable {
     views: BTreeMap<Key, (Key, Arc<ViewCatalogEntry>)>,
     macros: [BTreeMap<Key, (Key, Arc<MacroCatalogEntry>)>; 2],
     sequences: BTreeMap<Key, (Key, Arc<SequenceCatalogEntry>, u64)>,
-    /// with what `COMMENT ON TYPE` said, which a change of logs again
-    types: BTreeMap<Key, (Key, (LogicalType, Option<String>))>,
-    /// the types that each of `types` was made of
-    types_in: BTreeMap<Key, Vec<UsedType>>,
+    /// with what `COMMENT ON TYPE` said, which a change of logs again, and the types it was made of
+    types: BTreeMap<Key, (Key, TypeEntry)>,
     /// By the table they are on and their name, which is unique per table.
     triggers: BTreeMap<Key, (Key, Arc<crate::catalog::TriggerCatalogEntry>)>,
 }
@@ -125,9 +124,10 @@ impl Durable {
             }
             for (name, ty) in schema.type_entries() {
                 let comment = schema.type_comment(&name);
-                let uses = schema.types_in(&name).unwrap_or_default();
-                result.types_in.insert(key(&ident, &name), uses);
-                result.types.insert(key(&ident, &name), (named(&name), (ty, comment)));
+                result.types.insert(
+                    key(&ident, &name),
+                    (named(&name), (ty, comment, schema.types_in(&name))),
+                );
             }
             for trigger in schema.trigger_entries() {
                 let on = format!("{}{SCHEMA_PATH_SEPARATOR}{}", trigger.table, trigger.name);
@@ -883,7 +883,7 @@ impl WriteAheadLog {
                 .get(k)
                 .is_some_and(|(_, old)| Arc::ptr_eq(old, table))
             {
-                table_info(name, &*catalog.schema_for(Some(&original.0))?, table)?;
+                table_info(name, &*catalog.schema_for(Some(&original.0))?, table, Some(catalog))?;
             }
         }
         for (k, (original, view)) in &current.views {
@@ -1038,7 +1038,7 @@ impl WriteAheadLog {
         }
         // the C++ baseline drops no type that another is made of
         let types: Vec<_> = self.durable.types.iter().collect();
-        let used = types.iter().map(|(k, _)| (&k.0, &k.1, self.durable.types_in.get(k)));
+        let used = types.iter().map(|(k, (_, (.., uses)))| (&k.0, &k.1, uses.as_ref()));
         for position in used_first(&used.collect::<Vec<_>>()).into_iter().rev() {
             let (k, (original, ty)) = types[position];
             if current.types.get(k).is_none_or(|(_, new)| new != ty) {
@@ -1056,9 +1056,15 @@ impl WriteAheadLog {
                 records.schema_entry(wal_type::CREATE_SCHEMA, original);
             }
         }
-        for (k, (original, ty)) in &current.types {
+        let mut schemas = catalog.schemas();
+        schemas.retain(|schema| !schema.name.eq_ignore_ascii_case(TEMP_SCHEMA));
+        for (schema, type_name, _, uses) in types_after_used(&schemas) {
+            let k = &key(&schema_ident(&schema), &type_name);
+            let Some((original, ty)) = current.types.get(k) else {
+                continue;
+            };
             if self.durable.types.get(k).is_none_or(|(_, old)| old != ty) {
-                let info = type_info(name, &*schema_of(original)?, original.1.clone(), ty.0.clone());
+                let info = type_info(name, &*schema_of(original)?, original.1.clone(), ty.0.clone(), uses);
                 let entry = g::WALCreateType {
                     type_: Some(Box::new(info)),
                 };
@@ -1126,7 +1132,7 @@ impl WriteAheadLog {
                     // its rows go in again, under the ids of a new table
                     *table.log.lock() = TableLog::default();
                 }
-                let info = table_info(name, &*schema_of(original)?, table)?;
+                let info = table_info(name, &*schema_of(original)?, table, Some(catalog))?;
                 let entry = g::WALCreateTable {
                     table: Some(Box::new(info)),
                 };

@@ -52,7 +52,11 @@ const AHEAD: u64 = 256 << 10;
 const FASTER: u64 = 2;
 
 /// What is known of the servers requests go to.
+#[cfg(not(test))]
 static SERVERS: Mutex<BTreeMap<String, Server>> = Mutex::new(BTreeMap::new());
+/// A test with a clock of its own has a map of its own, as it can't share times with the others.
+#[cfg(test)]
+static SERVERS: tests::Servers = tests::Servers(Mutex::new(BTreeMap::new()));
 
 #[derive(Default)]
 struct Server {
@@ -666,12 +670,15 @@ impl Flight<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::client::{Counters, request, request_with_body};
+    use crate::client::{Counters, request, request_here, request_with_body};
     use crate::test_server::TestServer;
+    use parking_lot::MutexGuard;
     use pintaildb_common::file_system::HttpCounters;
+    use std::cell::RefCell;
     use std::sync::atomic::Ordering::SeqCst;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
     const STALLED_AFTER: u64 = 300;
 
@@ -1089,95 +1096,171 @@ mod tests {
     }
 
     /// A server whose answers come at a pace of their own.
+    ///
+    /// Its requests go through the client as all do, but over connections in memory and by a clock that stands still
+    /// while there is something to do. So how long an answer takes is what the test says, however busy the machine is.
     struct Paced {
-        url: String,
+        runtime: tokio::runtime::Runtime,
+        world: World,
         /// the path and range of each request
-        asked: Arc<Mutex<Vec<(String, String)>>>,
+        asked: Asked,
+    }
+
+    type Asked = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// What requests on this thread use in place of the network and of [`SERVERS`].
+    #[derive(Clone)]
+    struct World {
+        servers: &'static Servers,
+        accept: Arc<dyn Fn(DuplexStream)>,
+    }
+
+    thread_local! {
+        static WORLD: RefCell<Option<World>> = const { RefCell::new(None) };
+    }
+
+    /// [`SERVERS`], and in its place those of the [`World`] on a thread that has one.
+    #[derive(Default)]
+    pub(super) struct Servers(pub Mutex<BTreeMap<String, Server>>);
+
+    impl Servers {
+        pub fn lock(&'static self) -> MutexGuard<'static, BTreeMap<String, Server>> {
+            let own = WORLD.with_borrow(|world| world.as_ref().map(|world| world.servers));
+            own.unwrap_or(self).0.lock()
+        }
+    }
+
+    /// A connection to the [`Paced`] server that the requests on this thread are for, if there is one.
+    pub(crate) fn connect() -> Option<DuplexStream> {
+        let world = WORLD.with_borrow(Clone::clone)?;
+        let (client, server) = tokio::io::duplex(1 << 20);
+        (world.accept)(server);
+        Some(client)
     }
 
     impl Paced {
         /// `pace` says, of the request to a path that came as its `n`th (from 0), what is sent `after` that many
         /// milliseconds: how many bytes, and how long to wait after them. Files are `size` bytes long.
         fn start(size: usize, pace: impl Fn(&str, usize, u128) -> (usize, u64) + Send + Sync + 'static) -> Self {
-            use std::io::{BufRead, BufReader, Write};
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let asked = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
-            let (pace, seen) = (Arc::new(pace), Arc::clone(&asked));
-            let answer = move |mut stream: std::net::TcpStream| -> std::io::Result<()> {
-                let mut reader = BufReader::new(stream.try_clone()?);
-                loop {
-                    let (mut path, mut range) = (String::new(), None);
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line)? == 0 {
-                            return Ok(());
-                        }
-                        let line = line.trim().to_ascii_lowercase();
-                        if path.is_empty() {
-                            path = line.split(' ').nth(1).unwrap().trim_start_matches('/').to_string();
-                        } else if let Some(bytes) = line.strip_prefix("range: bytes=") {
-                            range = Some(bytes.to_string());
-                        } else if line.is_empty() {
-                            break;
-                        }
-                    }
-                    let n = {
-                        let mut seen = seen.lock();
-                        seen.push((path.clone(), range.clone().unwrap_or_default()));
-                        seen.iter().filter(|(other, _)| *other == path).count() - 1
-                    };
-                    let (from, to) = range.as_deref().map_or((0, size), |range| {
-                        let (from, to) = range.split_once('-').unwrap();
-                        (from.parse().unwrap(), to.parse::<usize>().unwrap() + 1)
-                    });
-                    let status = if range.is_some() {
-                        "206 Partial Content"
-                    } else {
-                        "200 OK"
-                    };
-                    write!(
-                        stream,
-                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{size}\r\n\
-                         ETag: \"a\"\r\n\r\n",
-                        to - from,
-                        to - 1
-                    )?;
-                    let (body, start, mut at) = (paced_body(size), std::time::Instant::now(), from);
-                    while at < to {
-                        let (bytes, wait) = pace(&path, n, start.elapsed().as_millis());
-                        let end = (at + bytes).min(to);
-                        stream.write_all(&body[at..end])?;
-                        at = end;
-                        std::thread::sleep(Duration::from_millis(wait));
-                    }
+            let (pace, asked) = (Arc::new(pace), Asked::default());
+            let accept = {
+                let asked = Arc::clone(&asked);
+                move |stream| {
+                    let (pace, asked) = (Arc::clone(&pace), Arc::clone(&asked));
+                    // it ends with an error when the client drops the connection
+                    tokio::spawn(async move { Self::answer(stream, size, &*pace, &asked).await });
                 }
             };
-            std::thread::spawn(move || {
-                for stream in listener.incoming().map_while(Result::ok) {
-                    let answer = answer.clone();
-                    std::thread::spawn(move || answer(stream));
+            Self {
+                // one thread, which is the test's: `WORLD` is known there alone
+                runtime: tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .start_paused(true)
+                    .build()
+                    .unwrap(),
+                world: World {
+                    servers: Box::leak(Box::default()),
+                    accept: Arc::new(accept),
+                },
+                asked,
+            }
+        }
+
+        /// The answers to the requests that come over `stream`.
+        async fn answer(
+            stream: DuplexStream,
+            size: usize,
+            pace: &(impl Fn(&str, usize, u128) -> (usize, u64) + Sync),
+            asked: &Asked,
+        ) -> std::io::Result<()> {
+            let mut stream = BufReader::new(stream);
+            loop {
+                let (mut path, mut range) = (String::new(), None);
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await? == 0 {
+                        return Ok(());
+                    }
+                    let line = line.trim().to_ascii_lowercase();
+                    if path.is_empty() {
+                        path = line.split(' ').nth(1).unwrap().trim_start_matches('/').to_string();
+                    } else if let Some(bytes) = line.strip_prefix("range: bytes=") {
+                        range = Some(bytes.to_string());
+                    } else if line.is_empty() {
+                        break;
+                    }
                 }
-            });
-            Self { url, asked }
+                let n = {
+                    let mut asked = asked.lock();
+                    asked.push((path.clone(), range.clone().unwrap_or_default()));
+                    asked.iter().filter(|(other, _)| *other == path).count() - 1
+                };
+                let (from, to) = range.as_deref().map_or((0, size), |range| {
+                    let (from, to) = range.split_once('-').unwrap();
+                    (from.parse().unwrap(), to.parse::<usize>().unwrap() + 1)
+                });
+                let status = if range.is_some() {
+                    "206 Partial Content"
+                } else {
+                    "200 OK"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{size}\r\n\
+                     ETag: \"a\"\r\n\r\n",
+                    to - from,
+                    to - 1
+                );
+                stream.write_all(head.as_bytes()).await?;
+                let (body, start, mut at) = (paced_body(size), Instant::now(), from);
+                while at < to {
+                    let (bytes, wait) = pace(&path, n, start.elapsed().as_millis());
+                    let end = (at + bytes).min(to);
+                    stream.write_all(&body[at..end]).await?;
+                    at = end;
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                }
+            }
+        }
+
+        /// What `requests` gives, whose requests all go to this server.
+        fn run<T>(&self, requests: impl Future<Output = T>) -> T {
+            WORLD.set(Some(self.world.clone()));
+            let result = self.runtime.block_on(requests);
+            WORLD.set(None);
+            result
+        }
+
+        /// The first `bytes` bytes of a file.
+        async fn get(path: String, bytes: usize) -> Bytes {
+            let (url, range) = (format!("http://paced.test/{path}"), range(&format!("0-{}", bytes - 1)));
+            let params = HttpParams {
+                // not to the idle connections, which other servers of this name would share
+                keep_alive: false,
+                ..params()
+            };
+            let request = request_here(Method::Get, url, range, params);
+            request.await.unwrap().body
         }
 
         /// Reads the files at once; how long each took.
         fn read(&self, size: usize, paths: &[&str]) -> Vec<Duration> {
-            std::thread::scope(|scope| {
+            self.run(async {
                 let reads: Vec<_> = (paths.iter())
                     .map(|path| {
-                        scope.spawn(move || {
-                            let start = std::time::Instant::now();
-                            let url = format!("{}/{path}", self.url);
-                            let whole = range(&format!("0-{}", size - 1));
-                            let response = request(Method::Get, &url, &whole, &params()).unwrap();
-                            assert!(response.body[..] == paced_body(size)[..], "the bytes of {path}");
+                        let path = path.to_string();
+                        tokio::spawn(async move {
+                            let start = Instant::now();
+                            let body = Self::get(path.clone(), size).await;
+                            assert!(body[..] == paced_body(size)[..], "the bytes of {path}");
                             start.elapsed()
                         })
                     })
                     .collect();
-                reads.into_iter().map(|read| read.join().unwrap()).collect()
+                let mut took = Vec::new();
+                for read in reads {
+                    took.push(read.await.unwrap());
+                }
+                took
             })
         }
 
@@ -1242,10 +1325,10 @@ mod tests {
         let server = Paced::start(400_000, move |_, _, after| slow_start(after, STEADY));
         server.read(400_000, &SIX);
         assert_eq!(server.asked.lock().len(), SIX.len());
-        // one does, and is asked for once more at most; the first goes on meanwhile
+        // one does, and is asked for once more at most; the first goes on meanwhile, though the repeat gets a little more
         let server = Paced::start(400_000, move |path, n, after| match (path, n) {
             ("a", 0) => slow_start(after, FAST),
-            ("a", _) => NEXT_TO_NOTHING,
+            ("a", _) => (1100, 50),
             _ => FAST,
         });
         let took = server.read(400_000, &SIX);
@@ -1284,18 +1367,13 @@ mod tests {
     #[test]
     fn a_large_read_beside_small_ones_is_left_alone() {
         let server = Paced::start(100_000, |_, _, _| (5000, 50));
-        std::thread::scope(|scope| {
-            let large = scope.spawn(|| server.read(100_000, &["large"]));
+        server.run(async {
+            let large = tokio::spawn(Paced::get("large".to_string(), 100_000));
             while !large.is_finished() {
-                let small = request(
-                    Method::Get,
-                    &format!("{}/small", server.url),
-                    &range("0-999"),
-                    &params(),
-                );
-                assert_eq!(small.unwrap().body.len(), 1000);
+                assert_eq!(Paced::get("small".to_string(), 1000).await.len(), 1000);
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            large.join().unwrap();
+            assert!(large.await.unwrap()[..] == paced_body(100_000)[..]);
         });
         assert_eq!(server.ranges("large").len(), 1);
     }
