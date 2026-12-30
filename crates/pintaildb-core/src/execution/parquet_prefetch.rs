@@ -11,6 +11,7 @@
 
 use super::page_index::ExpectedPage;
 use crate::execution::file_system::FileReader as File;
+use crate::execution::file_versions::SeenVersion;
 use crate::storage::external_file_cache::{CachedFile, ExternalFileCache};
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -647,6 +648,8 @@ const MAX_FOOTER_PREFETCH: u64 = 262144;
 pub struct PrefetchFile {
     file: Arc<ScanHandle>,
     len: u64,
+    /// which version of the file is open; none where the external file cache gives it without opening it
+    version: Option<Arc<SeenVersion>>,
     pub heads: Arc<Mutex<ReadAhead>>,
     /// the page index as it was read, shared by the readers of the file
     index: Arc<Mutex<IndexBuffers>>,
@@ -822,6 +825,7 @@ impl PrefetchFile {
                 (file, len, cached)
             }
         };
+        let version = file.file.get().map(|file| Arc::new(file.seen_version()));
         let file = Arc::new(file);
         let mut heads = ReadAhead::new(path, Arc::clone(&file), len, logger);
         heads.cache = cached.map(|cached| (cache, cached));
@@ -839,11 +843,17 @@ impl PrefetchFile {
             heads: Arc::new(Mutex::new(heads)),
             file,
             len,
+            version,
             index: Arc::default(),
             expected: Arc::default(),
             footer: Arc::default(),
             blooms: Arc::default(),
         })
+    }
+
+    /// Which version of the file is open, if that is known.
+    pub fn version(&self) -> Option<&Arc<SeenVersion>> {
+        self.version.as_ref()
     }
 
     /// `[pos, pos + len)` of the file, as the reader reads it; `None` where it cannot be read.
@@ -941,6 +951,7 @@ impl PrefetchFile {
             heads: Arc::new(Mutex::new(heads)),
             file: Arc::clone(&self.file),
             len: self.len,
+            version: self.version.clone(),
             index: Arc::clone(&self.index),
             expected: Arc::clone(&self.expected),
             footer: Arc::default(),

@@ -328,6 +328,53 @@ async fn deeply_nested_queries_run_or_fail_and_the_server_goes_on() {
     }
 }
 
+/// Deep JSON on the server's threads, which have a smaller stack than the main thread: `read_json` ended the server's
+/// process at 1000 levels there, and a table of what it read at 600.
+#[tokio::test]
+async fn deeply_nested_json_is_read_or_refused_and_the_server_goes_on() {
+    let folder = TempDir::new("deep-json");
+    let address = start_with(Config {
+        external_access: true,
+        ..test_config()
+    })
+    .await;
+    let client = connect(address).await;
+    let other = connect(address).await;
+    other
+        .simple_query("CREATE TEMP TABLE mine AS SELECT 7 AS a")
+        .await
+        .unwrap();
+    let nested = |depth: usize, inner: &str| format!("{}{inner}{}", r#"{"a":"#.repeat(depth), "}".repeat(depth));
+    for depth in [600, 1000, 3000, 100_000] {
+        let file = folder.0.join(format!("{depth}.json")).display().to_string();
+        std::fs::write(&file, nested(depth, "1")).unwrap();
+        let one = [[Some("1".to_string())]];
+        let read = format!("SELECT count(a) FROM (SELECT * FROM read_json('{file}'))");
+        assert_eq!(simple_rows(&client, &read).await, one, "{depth}");
+        let table = format!("CREATE OR REPLACE TABLE deep AS FROM read_json('{file}'); SELECT count(a) FROM deep");
+        assert_eq!(simple_rows(&client, &table).await, one, "{depth}");
+        let rows = simple_rows(&client, "SELECT * FROM deep").await;
+        assert!(rows[0][0].as_ref().unwrap().len() > depth, "{depth}");
+        let structure = format!("SELECT length(json_structure('{}'))", nested(depth, "1"));
+        let length = nested(depth, r#""UBIGINT""#).len().to_string();
+        assert_eq!(simple_rows(&client, &structure).await, [[Some(length)]], "{depth}");
+        assert_eq!(
+            simple_rows(&other, "SELECT a FROM mine").await,
+            [[Some("7".to_string())]]
+        );
+    }
+    let structure = format!("SELECT json_structure('{}')", nested(300_000, "1"));
+    let error = client.simple_query(&structure).await.unwrap_err();
+    let message = error.as_db_error().unwrap().message();
+    assert!(
+        message.contains("JSON exceeds the maximum depth of 100000"),
+        "{message}"
+    );
+    for client in [&client, &other] {
+        assert_eq!(simple_rows(client, "SELECT 1").await, [[Some("1".to_string())]]);
+    }
+}
+
 #[tokio::test]
 async fn prepared_statements_bind_parameters_and_return_binary_values() {
     let address = start().await;
@@ -1074,6 +1121,112 @@ async fn shutdown_closes_the_sessions_left_and_checkpoints_the_databases() {
         rows_in_file(&file, "SELECT count(*) || ' ' || min(i) || ' ' || max(i) FROM t"),
         ["1001 0 1000"]
     );
+}
+
+/// A commit that runs out of memory while it is written to the log closes the database for every client. The server and
+/// its other databases go on, and a restart brings back all that was confirmed, and nothing else.
+#[tokio::test]
+async fn a_restart_after_a_failed_commit_has_what_was_confirmed() {
+    let dir = TempDir::new("failed-commit");
+    let mut config = test_config();
+    config.data_dir = Some(dir.0.clone());
+    config.external_access = true;
+    config.users[0].databases.push("other".into());
+    let (server, address) = start_server(config.clone()).await;
+    let client = connect(address).await;
+    let second = connect(address).await;
+    let elsewhere = connect_as(address, "alice", PASSWORD, "other").await.unwrap();
+    client
+        .batch_execute(
+            "CREATE TABLE a AS SELECT i AS id FROM range(12) r(i); \
+             CREATE TABLE b AS SELECT i AS id, md5(i::VARCHAR) AS s FROM range(20000) r(i); CHECKPOINT; \
+             INSERT INTO a VALUES (100)",
+        )
+        .await
+        .unwrap();
+    client
+        .batch_execute(
+            "BEGIN; DELETE FROM a WHERE id < 10; INSERT INTO a VALUES (-1); CREATE INDEX x ON b(id); \
+             SET memory_limit = '1KB'",
+        )
+        .await
+        .unwrap();
+    let error = client.batch_execute("COMMIT").await.unwrap_err();
+    let message = error.as_db_error().unwrap().message().to_string();
+    assert!(message.contains("This change is not confirmed"), "{message}");
+    let late = connect_as(address, "alice", PASSWORD, "sales").await.ok();
+    for client in [Some(&client), Some(&second), late.as_ref()].into_iter().flatten() {
+        for sql in ["SELECT count(*) FROM a", "INSERT INTO a VALUES (-5)", "CHECKPOINT"] {
+            let error = client.simple_query(sql).await.unwrap_err();
+            let message = error.as_db_error().unwrap().message().to_string();
+            assert!(message.contains("invalidated"), "{sql}: {message}");
+        }
+    }
+    elsewhere
+        .batch_execute("CREATE TABLE t(i INTEGER); INSERT INTO t VALUES (1)")
+        .await
+        .unwrap();
+    drop((client, second, late, elsewhere));
+    server.shutdown(Duration::from_millis(300)).await;
+    drop(server);
+
+    let (server, address) = start_server(config).await;
+    let client = connect(address).await;
+    let rows = "SELECT string_agg(id, ' ' ORDER BY id) || ', ' || (SELECT count(*) FROM pintaildb_indexes()) FROM a";
+    assert_eq!(
+        simple_rows(&client, rows).await,
+        [[Some("0 1 2 3 4 5 6 7 8 9 10 11 100, 0".to_string())]]
+    );
+    client.batch_execute("INSERT INTO a VALUES (-5)").await.unwrap();
+    let elsewhere = connect_as(address, "alice", PASSWORD, "other").await.unwrap();
+    assert_eq!(
+        simple_rows(&elsewhere, "SELECT i FROM t").await,
+        [[Some("1".to_string())]]
+    );
+    drop((client, elsewhere));
+    server.shutdown(Duration::from_millis(300)).await;
+}
+
+/// A client that drops a type which a macro uses does not keep the others from saving anything, nor a checkpoint.
+#[tokio::test]
+async fn a_dropped_type_of_a_macro_does_not_stop_other_clients() {
+    let dir = TempDir::new("macro-types");
+    let mut config = test_config();
+    config.data_dir = Some(dir.0.clone());
+    config.external_access = true;
+    let (server, address) = start_server(config.clone()).await;
+    let client = connect(address).await;
+    let second = connect(address).await;
+    client
+        .batch_execute(
+            "CREATE TABLE a(i INTEGER); CREATE TYPE e AS ENUM ('x', 'y'); \
+             BEGIN; CREATE MACRO m(p e) AS p; DROP TYPE e; COMMIT",
+        )
+        .await
+        .unwrap();
+    for sql in ["INSERT INTO a VALUES (1)", "CHECKPOINT", "INSERT INTO a VALUES (2)"] {
+        second
+            .batch_execute(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let error = client
+        .batch_execute("CREATE TABLE b(i INTEGER DEFAULT (SHOW TABLES))")
+        .await
+        .unwrap_err();
+    let message = error.as_db_error().unwrap().message().to_string();
+    assert!(message.contains("cannot contain subqueries"), "{message}");
+    second.batch_execute("INSERT INTO a VALUES (3)").await.unwrap();
+    drop((client, second));
+    server.shutdown(Duration::from_millis(300)).await;
+    drop(server);
+
+    let (server, address) = start_server(config).await;
+    let client = connect(address).await;
+    let rows = simple_rows(&client, "SELECT sum(i) || m('y'::ENUM ('x', 'y')) FROM a").await;
+    assert_eq!(rows, [[Some("6y".to_string())]]);
+    drop(client);
+    server.shutdown(Duration::from_millis(300)).await;
 }
 
 #[tokio::test]

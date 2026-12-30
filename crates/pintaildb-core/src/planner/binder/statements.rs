@@ -3619,7 +3619,8 @@ impl Binder<'_> {
                             &*crate::execution::file_system::opener(),
                         )?
                     } else {
-                        std::path::Path::new(&name.name).is_file()
+                        // (a session that may not see the file is not told that it is there)
+                        self.check_file_access(&name.name).is_ok() && std::path::Path::new(&name.name).is_file()
                     }
                 {
                     return Err(binder_error(format!(
@@ -3628,6 +3629,24 @@ impl Binder<'_> {
                          read_json or read_parquet",
                         name.name
                     )));
+                }
+                // a folder is not read by its name alone: say which pattern reads it
+                if entry.is_err()
+                    && name.qualification.is_empty()
+                    && name.name.contains(['.', '/', '\\'])
+                    && !pintaildb_common::file_system::is_remote(&name.name)
+                    && self.check_file_access(&name.name).is_ok()
+                    && std::path::Path::new(&name.name).is_dir()
+                {
+                    let folder = name.name.trim_end_matches(['/', '\\']).replace('\'', "''");
+                    return Err(Error::new(
+                        ErrorKind::Catalog,
+                        format!(
+                            "Table with name {} does not exist!\nIt is a folder. To read the files in it, give a \
+                             pattern such as FROM '{folder}/*.parquet'",
+                            name.name
+                        ),
+                    ));
                 }
                 // the `pintaildb_logs` view of `default_views.cpp`
                 if entry.is_err()
@@ -5185,6 +5204,7 @@ impl Binder<'_> {
                 }
                 if !self.loading {
                     super::generated::no_positions(default, "DEFAULT value cannot contain positional references")?;
+                    super::generated::no_subqueries_in_default(default)?;
                 }
                 let mut binder = Binder::new(self.catalog);
                 binder.aggregate_error = "DEFAULT value cannot contain aggregates!";

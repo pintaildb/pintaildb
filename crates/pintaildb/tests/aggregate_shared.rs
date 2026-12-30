@@ -268,3 +268,35 @@ fn shared_groups_within_a_memory_limit() {
     run(&mut c, "RESET memory_limit");
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+/// Keys that can be of far more values than there are rows: hardly two rows a group, few after many and many after few,
+/// rows that a join makes ten of or leaves few of, and little memory.
+#[test]
+fn groups_of_a_wide_range() {
+    let mut c = database();
+    run(
+        &mut c,
+        "CREATE TABLE w AS SELECT big AS i, (hash(big) % 50000000)::INTEGER AS k, v, s FROM t",
+    );
+    let aggregates = "a: count(*), b: sum(v), c: min(v), d: max(v), e: avg(v)";
+    let ten = "w, (SELECT range x FROM range(10)) WHERE i < 200000";
+    for limit in ["4GB", "200MB"] {
+        run(&mut c, &format!("SET memory_limit = '{limit}'"));
+        for (keys, from) in [
+            (&["k"][..], "w"),
+            (&["-k"], "w"),
+            (&["k", "v"], "w"),
+            (&["k", "s"], "w"),
+            (&["'the key of number ' || k"], "w"),
+            (&["CASE WHEN i < 1200000 THEN i ELSE i % 1000 END"], "w"),
+            (&["CASE WHEN i < 800000 THEN i % 1000 ELSE k END"], "w"),
+            (&["CASE WHEN v < 600 THEN 7 ELSE k END"], "w"),
+            (&["k + x * 60000000"], ten),
+            (&["k"], ten),
+            (&["k"], "w WHERE v < -100"),
+            (&["k"], "w SEMI JOIN (SELECT range::INTEGER v FROM range(30)) USING (v)"),
+        ] {
+            same(&mut c, keys, aggregates, from);
+        }
+    }
+}

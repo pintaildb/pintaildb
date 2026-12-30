@@ -482,6 +482,16 @@ impl Default for FileList {
 }
 
 impl FileList {
+    /// What the list was made of, as given: the patterns, or the files of a list given as such.
+    pub fn given_paths(&self) -> Vec<String> {
+        let state = self.0.lock();
+        if state.given.is_empty() {
+            state.files.clone()
+        } else {
+            state.given.iter().map(|(path, _)| path.clone()).collect()
+        }
+    }
+
     /// The files given, all known.
     pub fn new(files: Vec<String>) -> Self {
         Self::with_state(FileListState {

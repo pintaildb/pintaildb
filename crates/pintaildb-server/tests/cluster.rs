@@ -286,8 +286,7 @@ fn worker_processes_run_the_fragments_of_scans_of_files() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
-/// The Parquet scans of workers add up the groups of their row groups. (How many rows they then give, the `pintaildb` test
-/// `copies_group_in_the_scan_of_a_parquet_file` checks: workers don't send back what their operators did.)
+/// The Parquet scans of workers add up the groups of their row groups.
 #[test]
 fn workers_group_in_the_scans_of_files() {
     let (cluster, _processes) = cluster(2);
@@ -311,6 +310,157 @@ fn workers_group_in_the_scans_of_files() {
         assert!(cluster.fragments_sent() > sent);
     }
     std::fs::remove_file(&file).ok();
+}
+
+/// Workers that opened different versions of a file, or another than the plan was made with, would read rows twice or
+/// not at all: the query fails, and says why. A file written again as it was is no error, whatever its time.
+#[test]
+fn a_file_replaced_while_workers_read_it_ends_the_query() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (cluster, _processes) = cluster(2);
+    let mut connection = connection(&cluster);
+    let folder = Folder::new("replaced");
+    for format in ["parquet", "csv"] {
+        let file = folder.0.join(format!("t.{format}"));
+        let at = file.display();
+        connection
+            .query(&format!("COPY (SELECT i, i % 7 AS g FROM range(50000) r(i)) TO '{at}'"))
+            .unwrap();
+        let content = std::fs::read(&file).unwrap();
+        // (twice: one worker reads a CSV file whole, and a small one with one open)
+        let sql = format!("SELECT a.g, count(*), sum(b.i) FROM '{at}' a JOIN '{at}' b USING (i) GROUP BY a.g");
+        let expected = run(&mut connection, &sql).unwrap();
+        connection
+            .query(&format!("COPY (SELECT i, i % 7 AS g FROM range(20000) r(i)) TO '{at}'"))
+            .unwrap();
+        let shorter = std::fs::read(&file).unwrap();
+        let of_shorter = run(&mut connection, &sql).unwrap();
+        std::fs::write(&file, &content).unwrap();
+        for _ in 0..5 {
+            std::fs::write(folder.0.join("next"), &content).unwrap();
+            std::fs::rename(folder.0.join("next"), &file).unwrap();
+            assert_eq!(distributed(&mut connection, &sql).unwrap(), expected);
+        }
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let next = folder.0.join("next");
+                for content in [&shorter, &content].into_iter().cycle() {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::fs::write(&next, content).unwrap();
+                    std::fs::rename(&next, &file).unwrap();
+                }
+            });
+            // how many of the queries met both files; one that did not has the rows of either
+            let mut refused = 0;
+            let mut wrong = None;
+            for _ in 0..200 {
+                match distributed(&mut connection, &sql) {
+                    Ok(rows) if rows == expected || rows == of_shorter => {}
+                    Err(error)
+                        if error
+                            .message
+                            .contains("was changed or replaced while the query was reading it") =>
+                    {
+                        refused += 1;
+                    }
+                    other => wrong = Some(other),
+                }
+                if refused == 3 || wrong.is_some() {
+                    break;
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert!(wrong.is_none(), "{format}: {wrong:?}");
+            assert_eq!(refused, 3, "{format}");
+        });
+        std::fs::write(&file, &content).unwrap();
+        assert_eq!(distributed(&mut connection, &sql).unwrap(), expected);
+    }
+    assert!(cluster.fragments_sent() > 0);
+}
+
+/// The operators and the rows of each in what `EXPLAIN ANALYZE` shows of `sql`, and the whole of it.
+fn analyzed(connection: &mut Connection, sql: &str) -> (Vec<String>, String) {
+    let plan = connection.query(&format!("EXPLAIN ANALYZE {sql}")).unwrap();
+    let plan = (0..plan.row_count())
+        .map(|row| plan.value(plan.column_count() - 1, row).try_to_string().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lines = plan
+        .lines()
+        .map(|line| line.trim_matches(|c: char| !c.is_alphanumeric()));
+    let rows = lines
+        .filter(|line| line.ends_with(" rows"))
+        .map(str::to_string)
+        .collect();
+    (rows, plan)
+}
+
+/// `EXPLAIN ANALYZE` shows the rows that the operators on the workers gave on: those the same plan gives on when its
+/// fragments run in this process.
+#[test]
+fn explain_analyze_shows_what_the_workers_did() {
+    let (cluster, _processes) = cluster(2);
+    let mut here = Database::open_in_memory().unwrap().connect().unwrap();
+    let mut connection = connection(&cluster);
+    let folder = std::env::temp_dir().join(format!("pintaildb-cluster-analyze-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let at = folder.display();
+    for file in 0..2 {
+        here.query(&format!(
+            "COPY (SELECT i AS id, i % 7 AS g, 'name ' || i % 11 AS s FROM range({file} * 60000, ({file} + 1) * 60000) \
+             r(i)) TO '{at}/t{file}.parquet' (ROW_GROUP_SIZE 5000)"
+        ))
+        .unwrap();
+    }
+    let t = format!("'{at}/t*.parquet'");
+    for sql in [
+        format!("SELECT g, count(*), min(id) FROM {t} GROUP BY g"),
+        format!("SELECT s, count(*) FROM {t} WHERE id % 3 = 0 GROUP BY s"),
+        format!("SELECT a.s, count(*) FROM {t} a JOIN {t} b ON a.id = b.id WHERE b.g < 3 GROUP BY a.s"),
+        // the scan adds up the groups itself
+        format!("SELECT s, count(*) FROM {t} GROUP BY s"),
+    ] {
+        let sent = cluster.fragments_sent();
+        let (on_workers, plan) = with_forced_partitions(Some(3), || analyzed(&mut connection, &sql));
+        assert!(cluster.fragments_sent() > sent, "{sql}");
+        let (in_process, expected) = with_forced_partitions(Some(3), || analyzed(&mut here, &sql));
+        assert!(!on_workers.is_empty(), "{plan}");
+        assert_eq!(on_workers, in_process, "{sql}\n{plan}\n{expected}");
+        assert!(!on_workers.iter().any(|rows| rows == "0 rows"), "{sql}\n{plan}");
+        assert!(plan.contains("Bytes Sent: "), "{plan}");
+        assert!(plan.contains("Total Files Read: 2"), "{plan}");
+        assert!(!plan.contains("not counted"), "{plan}");
+    }
+    // a query that has all it needs may end before its workers say what they did: then the plan says so
+    for sql in [
+        format!("SELECT id, s, count(*) FROM {t} GROUP BY id, s LIMIT 5"),
+        format!("SELECT * FROM (SELECT id, s, count(*) AS c FROM {t} GROUP BY id, s) WHERE c = 1 LIMIT 5"),
+    ] {
+        let (rows, plan) = with_forced_partitions(Some(3), || analyzed(&mut connection, &sql));
+        let counted = !rows.iter().any(|rows| rows == "0 rows");
+        assert!(counted || plan.contains("not counted"), "{sql}\n{plan}");
+    }
+    // the profile in JSON has the same numbers
+    let json = "EXPLAIN (ANALYZE, FORMAT JSON) SELECT g, count(*) FROM";
+    let json = with_forced_partitions(Some(3), || run(&mut connection, &format!("{json} {t} GROUP BY g")));
+    let json = json.unwrap().concat().join("\n");
+    for part in [
+        "FRAGMENT_GATHER",
+        "\"total_rows_scanned\": 120000",
+        "\"intermediate_rows\": 120000",
+    ] {
+        assert!(json.contains(part), "no {part}: {json}");
+    }
+    assert!(!json.contains("\"total_bytes_scanned\": 0,"), "{json}");
+    // a query that fails on a worker gives its error
+    let wrong = format!("EXPLAIN ANALYZE SELECT g, sum(s::INTEGER) FROM {t} GROUP BY g");
+    let error = with_forced_partitions(Some(3), || run(&mut connection, &wrong)).unwrap_err();
+    assert_eq!(error.kind, pintaildb::ErrorKind::Conversion, "{error}");
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]

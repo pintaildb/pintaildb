@@ -420,6 +420,8 @@ enum FileAccess {
     WritesNotPorted,
     /// What its log has could not be written to it as it was opened, with why.
     NotWritten(String),
+    /// What its log has can't be written, not for want of room but as it can't be read or stored: this is why.
+    NotStored(String),
     /// The key of an index can't be evaluated, so neither its table nor a checkpoint can be written: this is why.
     UnresolvedIndex(String),
 }
@@ -1431,7 +1433,7 @@ impl DatabaseInstance {
                 db.changed.store(false, AtomicOrdering::SeqCst);
                 db.file_access = Some(match error.kind {
                     ErrorKind::Io => FileAccess::NotWritten(error.message),
-                    _ => FileAccess::WritesNotPorted,
+                    _ => FileAccess::NotStored(error.message),
                 });
             }
         }
@@ -1566,17 +1568,25 @@ impl DatabaseInstance {
             Ok(true) => {}
             Ok(false) => return Ok(None),
             Err(error) => {
-                // the change is in memory, where others may have read it, and not in the log: later ones can't follow
-                if error.kind != ErrorKind::Io {
+                // an entry that can't be stored, such as a macro whose type is gone, fails every commit until it is
+                // dropped; that is no reason to take the database from everyone
+                if !log.is_behind() {
                     return Err(error);
                 }
+                // the change is in memory, where others may have read it, and not in the log: later ones can't follow.
+                // Nor can they after any other error than one of the disk, such as too little memory: the tables
+                // before the one that failed count as logged by then, so a replay would give later rows other ids
                 self.invalidate(&format!("{LOG_FAILED}: {}", error.message));
+                let room = match error.kind {
+                    ErrorKind::Io => " If the disk is full, make room first.",
+                    _ => "",
+                };
                 return Err(Error::new(
-                    ErrorKind::Io,
+                    error.kind,
                     format!(
                         "{LOG_FAILED}: {}\nThis change is not confirmed; all that was confirmed before is safe. The \
                          database takes no more statements until it is opened again, or detached and attached (a server \
-                         has to be restarted). If the disk is full, make room first.",
+                         has to be restarted).{room}",
                         error.message
                     ),
                 ));
@@ -2021,6 +2031,13 @@ impl DatabaseInstance {
                     "This database can only be read: it could not be written as it was opened, and the changes in its \
                      write-ahead log stay there. If the disk is full, make room, then open it again.\nOriginal error: \
                      \"{reason}\""
+                ),
+            ),
+            FileAccess::NotStored(reason) => Error::new(
+                ErrorKind::DataCorruption,
+                format!(
+                    "This database can only be read: the changes in its write-ahead log can't be written to it, and \
+                     stay there. To go on, copy what can be read to a new database.\nOriginal error: \"{reason}\""
                 ),
             ),
             FileAccess::UnresolvedIndex(reason) => Error::new(
@@ -8407,6 +8424,9 @@ impl ClientContext {
         }
         let database = target.unwrap_or_else(|| self.db.clone());
         self.check_valid(&database)?;
+        if matches!(database.file_access, Some(FileAccess::NotStored(_))) {
+            database.write_refusal("CHECKPOINT").map_or(Ok(()), Err)?;
+        }
         let abort = self.setting_text("debug_checkpoint_abort").to_lowercase();
         if database.has_unbound_indexes.load(AtomicOrdering::Relaxed) {
             let previous = std::mem::replace(&mut self.db, database.clone());
@@ -10170,6 +10190,12 @@ impl ClientContext {
             })
         };
         for function in &mut macros {
+            // `BindCreateFunctionInfo` keeps the types, not their names: the macro stays as it is when one of them is
+            // dropped or made anew, and it can be saved without what only this session knows
+            let types = function.parameters.iter_mut().map(|p| &mut p.parameter_type);
+            for ty in types.chain([&mut function.return_type]).flatten() {
+                *ty = pintaildb_parser::ast::CastType::Resolved(binder.bind_type(ty)?);
+            }
             match &mut function.body {
                 pintaildb_parser::ast::MacroBody::Scalar(body) => to_keyword(body),
                 pintaildb_parser::ast::MacroBody::Table(body) => {

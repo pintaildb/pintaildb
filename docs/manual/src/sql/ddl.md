@@ -36,7 +36,7 @@ A column definition can carry these constraints:
 | `NOT NULL` | the column is never NULL |
 | `CHECK (condition)` | every row must meet the condition |
 | `REFERENCES table (column)` | a foreign key: every value must exist in the other table's column |
-| `DEFAULT expr` | the value used when an insert gives none |
+| `DEFAULT expr` | the value used when an insert gives none: a constant or a call such as `now()`, not a query |
 
 ```sql
 CREATE TABLE orders (
@@ -254,7 +254,8 @@ SELECT * FROM people;
 
 ### Defaults and NOT NULL
 
-`SET DEFAULT` and `DROP DEFAULT` change the value new rows get when an insert gives none. `SET NOT NULL`
+`SET DEFAULT` and `DROP DEFAULT` change the value new rows get when an insert gives none. A default can call functions,
+such as `now()` or `nextval('ids')`, but can't have a query in it; give such a value in the `INSERT`. `SET NOT NULL`
 and `DROP NOT NULL` add and remove the `NOT NULL` constraint; `SET NOT NULL` fails if the column holds a
 NULL:
 

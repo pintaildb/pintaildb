@@ -205,12 +205,17 @@ impl SharedGroups {
         self.later
     }
 
+    /// What a row with `values` values takes while it waits. (Texts are of 32 bytes, if any: more take no more than the
+    /// bounds for them.)
+    pub fn row_bytes(table: &KeyTable, values: usize) -> usize {
+        let texts = if table.shape().texts() { 4 } else { 0 };
+        (table.shape().words() + texts + values) * std::mem::size_of::<u64>()
+    }
+
     /// What the rows on their way take at most, of `values` values each, with those `threads` threads have. Those that
     /// wait for the end are counted as they come ([`Self::bytes`]).
     pub fn waiting_bytes(table: &KeyTable, values: usize, threads: usize, later: bool) -> usize {
-        // (texts of 32 bytes, if any: more take no more than the bounds for them)
-        let texts = if table.shape().texts() { 4 } else { 0 };
-        let block = BLOCK_ROWS * (table.shape().words() + texts + values + 1) * std::mem::size_of::<u64>();
+        let block = BLOCK_ROWS * Self::row_bytes(table, values + 1);
         // (twice as many wait for a few partitions at a time, and half as many for most)
         block * PARTITIONS * (threads + if later { 0 } else { WAITING_BLOCKS })
     }
