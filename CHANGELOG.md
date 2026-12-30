@@ -139,6 +139,9 @@
 
 ### Performance
 
+- A query that filters a table by the same long `IN` list twice, once with more conditions, reads the table once. With faster
+  `substring(x, 1, 2)`, semi and anti joins and reading of compressed texts, TPC-H Q22 takes about half the time on one thread
+  ([#313](https://github.com/pintaildb/pintaildb/pull/313)).
 - Short statements take less time, as settings are now found in a table of their names instead of by going through all of them for
   each one: a one-row `INSERT` into a database file about 10%, measured on Linux with the file on an SSD
   ([#302](https://github.com/pintaildb/pintaildb/pull/302)).
