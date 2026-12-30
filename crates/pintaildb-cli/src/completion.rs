@@ -27,8 +27,11 @@ pub struct Completion {
 }
 
 /// `linenoise_completion`: the completions for `line`, the input up to the cursor, best first.
-pub fn completions(conn: Option<&mut Connection>, line: &str) -> Vec<Completion> {
+pub fn completions(conn: Option<&mut Connection>, reader: Option<&mut Connection>, line: &str) -> Vec<Completion> {
     if line.starts_with('.') {
+        if line.contains(' ') {
+            return crate::context_completion::command_arguments(conn, line);
+        }
         return crate::commands::metadata_completions(line)
             .into_iter()
             .map(|text| Completion {
@@ -45,6 +48,10 @@ pub fn completions(conn: Option<&mut Connection>, line: &str) -> Vec<Completion>
     let Some(conn) = conn else {
         return Vec::new();
     };
+    let columns = crate::context_completion::columns_of_context(conn, reader, line);
+    if !columns.is_empty() {
+        return columns;
+    }
     let Ok(result) = conn.query(&format!("CALL sql_auto_complete({})", quoted_string(line))) else {
         return Vec::new();
     };
@@ -164,10 +171,10 @@ mod tests {
 
     #[test]
     fn dot_commands_complete_from_the_command_table() {
-        let found = completions(None, ".sh");
+        let found = completions(None, None, ".sh");
         let texts: Vec<_> = found.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, [".shell", ".show"]);
-        assert!(completions(None, "# comment").is_empty());
+        assert!(completions(None, None, "# comment").is_empty());
     }
 
     fn connection() -> pintaildb::Connection {
@@ -180,12 +187,12 @@ mod tests {
 
     /// What one Tab inserts: the offered completions with their replacement range.
     fn tab(conn: &mut pintaildb::Connection, line: &str) -> (usize, Vec<Completion>) {
-        offered(completions(Some(conn), line), line)
+        offered(completions(Some(conn), None, line), line)
     }
 
     #[test]
     fn sql_without_a_connection_completes_nothing() {
-        assert!(completions(None, "SEL").is_empty());
+        assert!(completions(None, None, "SEL").is_empty());
     }
 
     #[test]
@@ -212,7 +219,7 @@ mod tests {
     #[test]
     fn columns_complete_after_select() {
         let mut conn = connection();
-        let found = completions(Some(&mut conn), "SELECT my_col");
+        let found = completions(Some(&mut conn), None, "SELECT my_col");
         assert_eq!(found[0].text, "my_column");
         assert_eq!(found[0].start, "SELECT ".len());
     }
@@ -240,7 +247,7 @@ mod tests {
         assert_eq!(found[0].text, "lineitem.parquet'");
         assert_eq!(found[0].extra_char, Some('\''));
         // a directory ends in a separator, so the next Tab goes on inside it
-        let found = completions(Some(&mut conn), &format!("{prefix}nes"));
+        let found = completions(Some(&mut conn), None, &format!("{prefix}nes"));
         assert_eq!(found[0].text, "nested/");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -249,7 +256,7 @@ mod tests {
     fn quotes_in_the_line_reach_sql_auto_complete_intact() {
         let mut conn = connection();
         // the line is passed as a SQL string literal: its own quote must not end that literal
-        let found = completions(Some(&mut conn), "SELECT 'it''s', my_col");
+        let found = completions(Some(&mut conn), None, "SELECT 'it''s', my_col");
         assert_eq!(found[0].text, "my_column");
         assert_eq!(found[0].start, "SELECT 'it''s', ".len());
     }
@@ -258,7 +265,7 @@ mod tests {
     fn completion_starts_after_multibyte_characters() {
         let mut conn = connection();
         let line = "SELECT 'é', my_col";
-        let found = completions(Some(&mut conn), line);
+        let found = completions(Some(&mut conn), None, line);
         assert_eq!(found[0].text, "my_column");
         assert!(line.is_char_boundary(found[0].start));
         assert_eq!(&line[found[0].start..], "my_col");

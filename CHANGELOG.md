@@ -22,6 +22,9 @@
 
 ### New features
 
+- Tab in the shell completes the arguments of dot commands, the columns after `table.` and the columns of the
+  files a query reads
+  ([#312](https://github.com/pintaildb/pintaildb/pull/312)).
 - The shell has two new commands: `.files PATTERN` shows in which columns the matching files differ, and
   `.summary TABLE|FILE` shows the type, share of NULLs, minimum and maximum of each column
   ([#311](https://github.com/pintaildb/pintaildb/pull/311)).
