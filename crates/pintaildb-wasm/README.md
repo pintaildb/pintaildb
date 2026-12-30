@@ -69,15 +69,11 @@ way for large results. `db.close()` ends the database, and `db.terminate()` stop
 
 ## Build and test
 
-It needs Rust's target `wasm32-wasip1` and the [WASI SDK](https://github.com/WebAssembly/wasi-sdk) for the C code of zstd
-and ring:
+The manual has [every step](../../docs/manual/src/interfaces/browser.md#build), from a fresh checkout to a page. The build
+needs Rust's target `wasm32-wasip1` and the [WASI SDK](https://github.com/WebAssembly/wasi-sdk) 35 for the C code of zstd
+and ring. Its result is `js/pintaildb.wasm`.
 
-```bash
-export CC_wasm32_wasip1=$WASI_SDK_PATH/bin/clang AR_wasm32_wasip1=$WASI_SDK_PATH/bin/llvm-ar
-export CFLAGS_wasm32_wasip1="--sysroot=$WASI_SDK_PATH/share/wasi-sysroot"
-CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release --target wasm32-wasip1 -p pintaildb-wasm
-$WASI_SDK_PATH/bin/llvm-strip -o crates/pintaildb-wasm/js/pintaildb.wasm target/wasm32-wasip1/release/pintaildb_wasm.wasm
-```
-
-`python3 -m http.server` in this folder and `test/browser.html` test the API in a browser. `smoke.mjs` runs the program
-`pintaildb-wasm.wasm`, which the same build makes, on queries in node.
+- `test/browser.html` tests the API in a browser: `python3 -m http.server` in this folder serves it.
+- `node test/engine.mjs js/pintaildb.wasm` tests the same module in node, without a worker.
+- `node smoke.mjs ../../target/wasm32-wasip1/release/pintaildb-wasm.wasm` compares the answers of queries with those of a
+  native build. That program is made by the same build.
