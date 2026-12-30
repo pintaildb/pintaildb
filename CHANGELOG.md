@@ -73,6 +73,8 @@
 
 ### Fixes
 
+- In the shell, `help`, `exit` and `quit` typed alone work without the dot, `.help` sent to a pipe or a file has no colour
+  codes, a mistyped `.mode` suggests the closest one, and two typos in `--help` are fixed.
 - With `temp_directory` set to `''`, a window function that needs more than `memory_limit` now fails with an out-of-memory error. Queries that ran past the limit before may now fail; set a `temp_directory` or raise `memory_limit` ([#290](https://github.com/pintaildb/pintaildb/pull/290)).
 - **A `DEFAULT` can't have a query in it any more,** such as `DEFAULT ((SELECT 1))`; `CREATE TABLE` and `ALTER TABLE` refuse it. After
   opening the file again, an `INSERT` could fail with such a default. Use a constant or a function such as `now()`, or give the value

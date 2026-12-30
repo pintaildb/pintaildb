@@ -23,16 +23,14 @@ fn run(input: &str, no_color: bool) -> String {
 }
 
 #[test]
-fn help_for_one_command_lists_its_options_in_color() {
-    // the command name is a keyword (green), the usage and the options string constants (yellow),
-    // even when stdout is not a terminal
+fn help_piped_has_no_colors() {
     assert_eq!(
         run(".help once\n", false),
-        "\x1b[32m.once\x1b[00m\x1b[33m ?FILE?\x1b[00m    Output for the next SQL command only to FILE\n\
+        ".once ?FILE?    Output for the next SQL command only to FILE\n\
          \x20 If FILE begins with '|' then open as a pipe\n\
-         \x1b[33m    --bom\x1b[00m       Put a UTF8 byte-order mark at the beginning\n\
-         \x1b[33m    -e\x1b[00m          Send output to the system text editor\n\
-         \x1b[33m    -x\x1b[00m          Send output as CSV to a spreadsheet (same as \".excel\")\n"
+             --bom       Put a UTF8 byte-order mark at the beginning\n\
+             -e          Send output to the system text editor\n\
+             -x          Send output as CSV to a spreadsheet (same as \".excel\")\n"
     );
 }
 
@@ -105,6 +103,6 @@ fn help_shortcuts_lists_the_keys_by_category() {
         ),
         "{shortcuts}"
     );
-    // the category is a keyword (green)
-    assert!(run(".help SHORTCUTS\n", false).starts_with("\x1b[32mControl\x1b[00m\n"));
+    // no color codes in a pipe
+    assert!(run(".help SHORTCUTS\n", false).starts_with("Control\n"));
 }
