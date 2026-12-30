@@ -141,7 +141,7 @@
 
 - The rows of a query over a materialized CTE go straight on to the join, aggregate or table that reads them, where they were
   stored first and then read by one thread. TPC-H Q22 takes less time on several threads
-  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+  ([#318](https://github.com/pintaildb/pintaildb/pull/318)).
 - A query that filters a table by the same long `IN` list twice, once with more conditions, reads the table once. With faster
   `substring(x, 1, 2)`, semi and anti joins and reading of compressed texts, TPC-H Q22 takes about half the time on one thread
   ([#313](https://github.com/pintaildb/pintaildb/pull/313)).
