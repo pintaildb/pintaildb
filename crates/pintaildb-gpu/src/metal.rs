@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
@@ -27,7 +28,7 @@ use objc2_metal::{
 use crate::PAGE;
 use crate::query::{self, Plan};
 
-/// The kernels, compiled when the device is opened.
+/// The kernels, compiled the first time one of them runs.
 const KERNELS: &str = include_str!("kernels.metal");
 
 /// Names of the kernels in [`KERNELS`].
@@ -195,15 +196,35 @@ pub struct Grid {
 pub struct Device {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    pipelines: HashMap<&'static str, Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
+    /// of [`KERNELS`]: a scan of storage blocks, which generates its own, does without them
+    pipelines: OnceLock<Result<Pipelines>>,
 }
 
+type Pipelines = HashMap<&'static str, Retained<ProtocolObject<dyn MTLComputePipelineState>>>;
+
 impl Device {
-    /// The system's default GPU, with the kernels compiled. An error where there is none.
+    /// The system's default GPU. An error where there is none.
     pub fn open() -> Result<Self> {
         let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
         let queue = device.newCommandQueue().ok_or("no Metal command queue")?;
-        let library = device
+        Ok(Self {
+            device,
+            queue,
+            pipelines: OnceLock::new(),
+        })
+    }
+
+    /// The kernels, ready to run.
+    fn pipelines(&self) -> Result<&Pipelines> {
+        self.pipelines
+            .get_or_init(|| self.compile())
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn compile(&self) -> Result<Pipelines> {
+        let library = self
+            .device
             .newLibraryWithSource_options_error(&NSString::from_str(KERNELS), None)
             .map_err(|e| format!("the kernels did not compile: {}", e.localizedDescription()))?;
         let mut pipelines = HashMap::new();
@@ -211,16 +232,13 @@ impl Device {
             let function = library
                 .newFunctionWithName(&NSString::from_str(name))
                 .ok_or_else(|| format!("no kernel {name}"))?;
-            let pipeline = device
+            let pipeline = self
+                .device
                 .newComputePipelineStateWithFunction_error(&function)
                 .map_err(|e| format!("kernel {name}: {}", e.localizedDescription()))?;
             pipelines.insert(name, pipeline);
         }
-        Ok(Self {
-            device,
-            queue,
-            pipelines,
-        })
+        Ok(pipelines)
     }
 
     /// What runs the generated kernels of [`crate::scan`], on this device's queue.
@@ -248,8 +266,9 @@ impl Device {
 
     /// The most threads a threadgroup of kernel `name` may have.
     pub fn max_threads(&self, name: &str) -> usize {
-        self.pipelines
-            .get(name)
+        self.pipelines()
+            .ok()
+            .and_then(|pipelines| pipelines.get(name))
             .map_or(0, |p| p.maxTotalThreadsPerThreadgroup())
     }
 
@@ -300,6 +319,7 @@ impl Device {
         writes: &mut [&mut Shared],
         resident: &[&dyn GpuBuffer],
     ) -> Result<Timing> {
+        let pipelines = self.pipelines()?;
         let commands = self.queue.commandBuffer().ok_or("no command buffer")?;
         let encoder = commands.computeCommandEncoder().ok_or("no compute encoder")?;
         for buffer in resident {
@@ -312,8 +332,7 @@ impl Device {
             depth: 1,
         };
         for step in steps {
-            let pipeline = self
-                .pipelines
+            let pipeline = pipelines
                 .get(step.kernel)
                 .ok_or_else(|| format!("no kernel {}", step.kernel))?;
             encoder.setComputePipelineState(pipeline);

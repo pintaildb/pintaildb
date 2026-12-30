@@ -57,8 +57,9 @@ RESET threads;
 On Macs with Apple silicon, PintailDB runs large aggregates over a table in a database file on the GPU where that is
 expected to be faster: `sum`, `count`, `avg`, `min` and `max`, with filters and `GROUP BY`, from a million rows on.
 The results are the same as on the CPU. Sums and averages of `DOUBLE` columns always stay on the CPU, as the GPU could
-round them differently. The first runs of a query stay on the CPU too: it reads the data into memory, and the GPU gets
-ready. `EXPLAIN` shows `Gpu Scan Aggregate` where the GPU is used. To turn it off:
+round them differently. A query's first run uses the GPU only if
+it is large enough to make up for starting it, and `memory_limit` is at least 1 GB; others get it from about their third
+run on. `EXPLAIN` shows `Gpu Scan Aggregate` where the GPU is used. To turn it off:
 
 ```sql
 SET gpu = 'off';

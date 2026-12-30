@@ -8270,10 +8270,12 @@ impl ClientContext {
                 logical_optimized = explain::cost_model_node(&choice, logical_optimized);
             }
         }
-        let physical_plan =
-            pintaildb_core::execution::temporary::with_gpu(self.gpu_mode(), self.thread_count(), || {
-                pintaildb_core::execution::create_prepared_plan(plan)
-            });
+        let physical_plan = pintaildb_core::execution::temporary::with_gpu(
+            self.gpu_mode(),
+            self.thread_count(),
+            self.home.buffer_pool.max_memory(),
+            || pintaildb_core::execution::create_prepared_plan(plan),
+        );
         let physical = explain::physical_tree(physical_plan.as_ref(), Some(&optimized), Some(&estimate), analyze);
         Ok(([logical, logical_optimized, physical], names, types))
     }
@@ -9575,9 +9577,12 @@ impl ClientContext {
         let creating = profiling.map(|_| std::time::Instant::now());
         let snapshot = self.snapshot.clone();
         let plan = pintaildb_core::execution::snapshot::planning_with(snapshot.clone(), || {
-            pintaildb_core::execution::temporary::with_gpu(self.gpu_mode(), self.thread_count(), || {
-                pintaildb_core::execution::exchange::workers::with_workers(workers, here, || create_plan(plan))
-            })
+            pintaildb_core::execution::temporary::with_gpu(
+                self.gpu_mode(),
+                self.thread_count(),
+                self.home.buffer_pool.max_memory(),
+                || pintaildb_core::execution::exchange::workers::with_workers(workers, here, || create_plan(plan)),
+            )
         });
         let physical = profiling.map(|_| std::time::Instant::now());
         // `PhysicalPlanGenerator::Plan`: the column bindings resolved, the plan created and its types resolved

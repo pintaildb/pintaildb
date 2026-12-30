@@ -1644,3 +1644,46 @@ peak memory at 8 threads went from about 360 to 420 MB (5M rows by 8M keys) and 
 
 **Left to the CPU though the GPU may be faster:** integer columns that are stored uncompressed, as values of about 31 bits are; and
 some queries of a few million rows that would save 3 to 10 ms, as others like them would lose that.
+
+### 12.34 First runs on the GPU (2026-12-30)
+
+So far a query whose blocks were on disk was the CPU's, and so was the next one, while the kernel compiled. A program that runs a large
+query once never had the GPU. `auto` now takes such a query too, where the CPU is expected to take clearly longer:
+
+1. A thread opens the GPU. That takes 55 ms on an idle machine and about 70 beside eight busy threads, nearly all of it waiting for the system.
+2. Meanwhile the sample of §12.6 is read, on all threads, by which the same thread then compiles the kernel. The system keeps kernels it has
+   compiled, also for other processes, so mostly this takes about 1 ms.
+3. The query's threads read the blocks it needs into memory until the GPU is ready, and then its batches run as always.
+4. If all is read and the GPU is still not ready, the query waits half as long as the CPU would take for it. After that the CPU
+   runs it, with the blocks in memory. A kernel that is new to the system can take longer than that.
+
+**The rule** (`Scan::first_run_is_faster`) estimates both sides, as there is much to lose here: a sum over 60M rows takes eight threads
+14 ms. The CPU's time follows from the columns, the sums, how a group is found and the rows the filter leaves; the GPU's is 62 ms to
+start (25 where it is open) and a part per row and column. The CPU has to take 1.15 times as long. The rules of §12.6, §12.21 and
+§12.33 hold as well. Blocks on a network stay the CPU's.
+
+**Memory.** The batches under way keep their blocks in memory, about 250 MB for Q1. With a `memory_limit` of 150 MB that failed the
+query, so first runs need a limit of 1 GB, and a query whose blocks do not fit runs on the CPU, also with `force`. Peak memory
+of a process that runs Q1 once is as before (656 MB).
+
+**Measured** on an M1 Pro with TPC-H at scale 10, first run in a fresh process, blocks in the system's file cache; ms, before and now:
+
+| Query over `lineitem` | 1 thread | 2 | 4 | 8 |
+|---|---:|---:|---:|---:|
+| Q1 | 759 / 168 | 384 / 118 | 203 / 103 | 147 / 110 |
+| 2 sums by the groups of Q1 | 378 / 100 | 130 / 81 | CPU | CPU |
+| 5 sums, no groups | 450 / 132 | 170 / 95 | 90 / 89 | CPU |
+| Q6 | 216 / 171 | CPU | CPU | CPU |
+| sum by 2M parts | 1916 / 176 | 306 / 146 | 211 / 134 | 219 / 135 |
+| sum by 100,000 suppliers | 694 / 114 | 114 / 114 | CPU | CPU |
+| sum by month | 1120 / 128 | 518 / 94 | 267 / 88 | 181 / 94 |
+
+"CPU" is where the rule leaves it, at the same time as before. Q1's second run no longer waits for a kernel: 28 ms instead of 127 with 8 threads.
+
+**What it costs where the GPU is not taken.** Whether a filter leaves enough rows shows only in the sample, when the GPU is already being opened. A
+query for one day of `lineitem` takes 52 ms instead of 51 with 4 threads and 86 instead of 83 with 2. One thread reading the sample
+made that 64 instead of 56, so all of them do. With a file that is not in the system's cache Q1 takes 255 ms either way,
+and three processes at once take 370 ms instead of 412 (the slowest of 9: 457 instead of 425).
+
+Opening the GPU with the database file instead would save the 70 ms where a query follows later. It is not done: a process that forks
+right after it connected could then crash, as Apple's libraries do not allow a fork while they start.

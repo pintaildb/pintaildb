@@ -161,6 +161,10 @@
   takes less than half the memory. A few cases are slower with 8 or more threads or take more memory: 5M
   texts, nearly every one different, took 111 instead of 92 ms and 1.1 instead of 0.8 GB with 8 threads on an Apple M1 Pro
   ([#281](https://github.com/pintaildb/pintaildb/pull/281)).
+- On Macs with Apple silicon, large aggregates over a table in a database file use the GPU from their first run on, where that
+  is faster: the first run of TPC-H Q1 at scale 10 takes 168 instead of 759 ms
+  with one thread, and 110 instead of 147 with eight
+  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
 - On Macs with Apple silicon, `gpu = 'auto'` chooses better between CPU and GPU for `GROUP BY` with many groups: it goes by how
   many groups the table's statistics let it expect. Such queries over 20M rows often take about half the time
   ([#308](https://github.com/pintaildb/pintaildb/pull/308)).
