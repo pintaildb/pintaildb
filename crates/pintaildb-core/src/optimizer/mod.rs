@@ -62,6 +62,7 @@ mod self_join_aggregate;
 pub mod statistics;
 pub mod top_n;
 mod topn_window_elimination;
+mod transitive_semi_join;
 pub mod type_pushdown;
 pub mod unnest_rewriter;
 pub mod unused_columns;
@@ -517,6 +518,12 @@ pub fn optimize_timed(
     }
     if options.redundant_order_keys {
         plan = run("redundant_order_keys", plan, &mut redundant_order_keys::remove);
+    }
+    if options.join_filter_pushdown {
+        plan = run("join_filter_pushdown", plan, &mut |mut plan| {
+            transitive_semi_join::optimize(&mut plan);
+            plan
+        });
     }
     // `DUPLICATE_GROUPS`, before statistics, which work out the groups as they are then
     if options.duplicate_groups {

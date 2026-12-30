@@ -436,6 +436,7 @@ Projection __internal_decompress_string(n_name), revenue
 5. **statistics_propagation** added `c_custkey <= 14999` to the customer scan. The largest `o_custkey` in orders is 14,999, so no customer with a higher key can match. The bound disappears from the plan with `SET disabled_optimizers = 'statistics_propagation'`.
 6. **unused_columns** cut each scan down to the columns the query reads: 4 of lineitem's 16 columns, 2 of orders' 9, 2 of customer's 8 and 2 of supplier's 7. The joins copy rows that are that much narrower.
 7. **compressed_materialization** packs the `n_name` strings into a fixed-width integer (`uhugeint`) before the GROUP BY and the ORDER BY, and unpacks them in the top projection. Grouping and sorting then compare integers, not strings.
+8. **join_filter_pushdown** leaves this plan as it is, as supplier has only 1,000 rows. From 10,000 rows on (scale factor 1), supplier is semi-joined with a copy of the join of nation and region. The last join then builds only from the suppliers of Asia, and the filter it gives the lineitem scan drops the lines of all others.
 
 - **0.011 s**: Q5 with the optimizer on, second run. It returns 5 rows, CHINA first. The first run took 2.5 s, which includes working out the table statistics the first time a plan reads them after the load.
 - **Not run**: The plan with the optimizer off. It would have to produce the full cross product of the six tables before filtering it.

@@ -709,7 +709,7 @@ struct LowerSide {
     aggregates: Vec<BoundAggregate>,
 }
 
-fn placeholder() -> LogicalOperator {
+pub(super) fn placeholder() -> LogicalOperator {
     LogicalOperator::new(K::CrossProduct, Vec::new())
 }
 

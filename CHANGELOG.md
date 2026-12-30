@@ -142,6 +142,9 @@
 
 ### Performance
 
+- Joins with a table on a key that another, filtered table also limits read less: the suppliers of the nations of one region,
+  not all suppliers. TPC-H Q5 at SF10 takes about 22% less time on 1 thread and 14% less on 8
+  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
 - Short statements take less time, as settings are now found in a table of their names instead of by going through all of them for
   each one: a one-row `INSERT` into a database file about 10%, measured on Linux with the file on an SSD
   ([#302](https://github.com/pintaildb/pintaildb/pull/302)).
