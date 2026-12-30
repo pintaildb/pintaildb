@@ -15,7 +15,8 @@ fn run(connection: &mut ClientContext, sql: &str) {
         .unwrap_or_else(|error| panic!("{sql}: {}", error.message));
 }
 
-/// The types that the file at `path` lists with each table, which all have to be in the schema that it gives them.
+/// The types that the file at `path` lists with each table, which all have to be in the schema that it gives them. A `?`
+/// is behind those of which it says that the table may use them.
 fn listed(path: &Path) -> BTreeMap<String, Vec<String>> {
     let blocks = Arc::new(SingleFileBlockManager::open(path, true, None).unwrap());
     let entries = read_catalog(&BufferManager::new(blocks, BufferPool::new(1 << 30)))
@@ -40,6 +41,7 @@ fn listed(path: &Path) -> BTreeMap<String, Vec<String>> {
             );
             names.push(name.clone());
         }
+        names.extend(table.unclear_types.iter().map(|name| format!("{name}?")));
         names.sort();
         found.insert(format!("{}.{}", table.schema, table.name), names);
     }
@@ -87,9 +89,15 @@ fn a_file_lists_no_type_that_is_not_there() {
                 run(&mut connection, sql);
             }
             let types = listed(&file);
-            assert_eq!(types["s.other"], [""; 0], "{version}, {step}");
-            assert_eq!(types["s.t"], ["mood", "own"], "{version}, {step}");
-            assert_eq!(types["main.t"], ["b", "name"], "{version}, {step}");
+            assert_eq!(types["s.other"], ["a", "b", "mood", "name"], "{version}, {step}");
+            // before v2.0.0 a file has only the name of the table's schema for it, as it has for `main.mood` in older files
+            let mood = if version == "latest" || step == "SELECT 1" {
+                "mood"
+            } else {
+                "mood?"
+            };
+            assert_eq!(types["s.t"], ["a", mood, "own"], "{version}, {step}");
+            assert_eq!(types["main.t"], ["b", "name", "own"], "{version}, {step}");
             attach(&mut connection);
         }
     }
