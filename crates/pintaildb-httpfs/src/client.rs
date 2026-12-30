@@ -6,7 +6,8 @@
 //! of `ca_cert_file`; no certificate check where verification is off), on a small tokio runtime of its own. The
 //! engine's threads are not async: a request is sent on the runtime and its thread waits for the answer, which works
 //! from any thread, also one inside another runtime (the server's). Requests go through `http_proxy` where one is set.
-//! Connections are kept per host and used again (`http_keep_alive`), redirects are followed, and a request that fails
+//! Connections are kept per host and used again (`http_keep_alive`), redirects are followed (to another origin without
+//! what says who the client is, see [`Redirects`]), and a request that fails
 //! to connect, or gets a status that may pass, is sent again (`http_retries`, see [`crate::retry`]), as is a read
 //! nothing comes of ([`crate::stalled`]). The
 //! thread that waits for the answer checks what stops its query meanwhile ([`pintaildb_common::interrupt`]).
@@ -19,6 +20,7 @@ use hyper::client::conn::http1::SendRequest;
 use parking_lot::Mutex;
 use pintaildb_common::file_system::RemoteAnswers;
 use pintaildb_common::interrupt;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -63,6 +65,8 @@ pub struct HttpParams {
     /// ignored, as the client asked to cache them (`enable_external_file_cache` set, or
     /// `validate_external_file_cache = NO_VALIDATION`)
     pub override_response_cache_policy: bool,
+    /// what a redirect to another origin does
+    pub redirects: Redirects,
     /// after how long without anything coming a GET or HEAD is sent again (see [`crate::stalled`])
     pub stalled_after_ms: u64,
 }
@@ -224,9 +228,63 @@ impl Default for HttpParams {
             logger: Logger::default(),
             log_redaction: None,
             override_response_cache_policy: false,
+            redirects: Redirects::Follow,
             stalled_after_ms: 5000,
         }
     }
+}
+
+/// What the client does with a redirect to another origin (scheme, host or port) than the request was for. Within its
+/// origin a request goes on as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Redirects {
+    /// A GET or HEAD goes on with the [`SHAREABLE`] headers alone: credentials, keys and what the client configured are
+    /// for the server it named, and stay away to the end of the chain, also where that leads back. Other requests, whose
+    /// bodies may hold secrets or the client's data, are refused.
+    Follow,
+    /// The redirect is the answer, for a caller who has to sign what goes elsewhere ([`redirected_to`]).
+    Return,
+}
+
+/// The headers that say nothing of who the client is, in lower case.
+const SHAREABLE: [&str; 9] = [
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
+    "if-range",
+    "if-unmodified-since",
+    "range",
+];
+
+/// The statuses that name another URL to ask, with a `Location`.
+fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Where `response` sends the client, if that is another origin than the one that answered
+/// ([`Redirects::Return`] gives such answers).
+pub(crate) fn redirected_to(response: &Response) -> Option<&str> {
+    let location = response
+        .header("location")
+        .filter(|location| is_redirect(response.status) && location.contains("://"))?;
+    let same = Target::parse(&response.url)
+        .and_then(|from| Ok(from.same_origin(&Target::parse(location)?)))
+        .unwrap_or(false);
+    (!same).then_some(location)
+}
+
+/// The server that gave `response`, if redirects led there from another, that of `url`.
+pub(crate) fn redirected_from(url: &str, response: &Response) -> Option<String> {
+    let (asked, answered) = (Target::parse(url).ok()?, Target::parse(&response.url).ok()?);
+    (!asked.same_origin(&answered)).then(|| answered.origin())
+}
+
+/// The scheme, host and port of `url`, without what else it says: a user name or a signature.
+pub(crate) fn origin(url: &str) -> String {
+    Target::parse(url).map_or_else(|_| "an invalid URL".to_string(), |target| target.origin())
 }
 
 /// `RequestType`.
@@ -319,6 +377,16 @@ impl Head {
 /// Why a request got no response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestError(pub String);
+
+/// How the error of a request that is not to follow a redirect starts.
+const REDIRECT_REFUSED: &str = "Refused redirect to another server";
+
+impl RequestError {
+    /// Whether another try would end the same way.
+    fn is_final(&self) -> bool {
+        self.0.starts_with(REDIRECT_REFUSED)
+    }
+}
 
 /// `HTTPUtil::IsRetryableStatus`.
 pub fn is_retryable_status(status: u16) -> bool {
@@ -512,6 +580,10 @@ impl Target {
             self.host,
             self.port
         )
+    }
+
+    fn same_origin(&self, other: &Self) -> bool {
+        self.origin().eq_ignore_ascii_case(&other.origin())
     }
 
     /// The idle connections a request with `params` may use: those to its origin through the same proxy, and over
@@ -840,7 +912,7 @@ async fn request_with_retries(
                 Ok(response) => {
                     throttled_by.is_some() || is_retryable_status(response.status) || is_s3_request_timeout(response)
                 }
-                Err(_) => true,
+                Err(error) => !error.is_final(),
             };
         let tries = retries.used + retries.stalled;
         let wait = if retry && !stopped.load(Ordering::Relaxed) {
@@ -902,17 +974,28 @@ pub(crate) async fn follow_redirects(
     progress: &Progress,
 ) -> Result<Response, RequestError> {
     let mut url = url.to_string();
+    let first = Target::parse(&url)?;
+    // whether a redirect led to another origin. What comes after it was chosen there, also a way back to the first, which
+    // gets no credentials again either
+    let mut left = false;
     for _ in 0..=MAX_REDIRECTS {
         let target = Target::parse(&url)?;
+        left |= !target.same_origin(&first);
+        let headers = if left {
+            let shareable = |name: &str| SHAREABLE.iter().any(|allowed| allowed.eq_ignore_ascii_case(name));
+            headers.iter().filter(|(name, _)| shareable(name)).cloned().collect()
+        } else {
+            Cow::Borrowed(headers)
+        };
         let response = tokio::time::timeout(
             Duration::from_secs(params.timeout.max(1)),
-            attempt(method, &url, &target, headers, body, params, new_connection, progress),
+            attempt(method, &url, &target, &headers, body, params, new_connection, progress),
         )
         .await
         .map_err(|_| RequestError("Timeout".into()))??;
         let location = response.header("location").map(str::to_string);
         match (response.status, location) {
-            (301 | 302 | 303 | 307 | 308, Some(location)) => {
+            (status, Some(location)) if is_redirect(status) => {
                 url = if location.contains("://") {
                     location
                 } else if location.starts_with('/') {
@@ -921,6 +1004,15 @@ pub(crate) async fn follow_redirects(
                     let base = url.rsplit_once('/').map_or(url.as_str(), |(base, _)| base);
                     format!("{base}/{location}")
                 };
+                let next = Target::parse(&url).map_err(|_| RequestError("The redirect is to an invalid URL".into()))?;
+                if !next.same_origin(&first) {
+                    if params.redirects == Redirects::Return {
+                        return Ok(response);
+                    }
+                    if !matches!(method, Method::Get | Method::Head) || !body.is_empty() {
+                        return Err(RequestError(format!("{REDIRECT_REFUSED} ({})", next.origin())));
+                    }
+                }
             }
             _ => return Ok(response),
         }
@@ -969,6 +1061,203 @@ mod tests {
         assert_eq!(base64(b"f"), "Zg==");
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
+    }
+
+    /// Two servers, the first of which sends `/moved` to the second, and `/here` to a file of its own.
+    fn redirecting() -> (crate::test_server::TestServer, crate::test_server::TestServer) {
+        let (server, other) = (
+            crate::test_server::TestServer::start(),
+            crate::test_server::TestServer::start(),
+        );
+        for server in [&server, &other] {
+            server.put("f", b"hello".to_vec());
+        }
+        let mut redirects = server.behaviour.redirects.lock().unwrap();
+        redirects.insert("/moved".into(), other.url("f"));
+        redirects.insert("/here".into(), "/f".into());
+        drop(redirects);
+        (server, other)
+    }
+
+    /// The headers of each request `server` got since the last call.
+    fn taken(server: &crate::test_server::TestServer) -> Vec<Vec<(String, String)>> {
+        let requests = std::mem::take(&mut *server.behaviour.requests.lock().unwrap());
+        requests.into_iter().map(|(_, headers)| headers).collect()
+    }
+
+    #[test]
+    fn what_says_who_the_client_is_stays_with_its_server() {
+        let (server, other) = redirecting();
+        let secrets = [
+            ("Authorization", "Bearer secret"),
+            ("Authorization", "AWS4-HMAC-SHA256 Credential=secret"),
+            ("Cookie", "id=secret"),
+            ("Host", "secret.example"),
+            ("X-Api-Key", "secret"),
+            ("x-amz-security-token", "secret"),
+            ("x-amz-server-side-encryption-customer-key", "secret"),
+            ("x-amz-sso_bearer_token", "secret"),
+            ("X-IDENTITY-HEADER", "secret"),
+        ];
+        let range = ("Range".to_string(), "bytes=1-2".to_string());
+        for (name, value) in secrets {
+            let headers = [(name.to_string(), value.to_string()), range.clone()];
+            let ask = |path: &str| request(Method::Get, &server.url(path), &headers, &HttpParams::default()).unwrap();
+            assert_eq!(&ask("here").body[..], b"el");
+            let here = taken(&server);
+            assert_eq!(here.len(), 2, "{name}");
+            for request in &here {
+                assert!(request.iter().any(|(_, sent)| sent == value), "{name}: {request:?}");
+            }
+            assert_eq!(&ask("moved").body[..], b"el");
+            assert_eq!(taken(&server).len(), 1, "{name}");
+            let there = taken(&other);
+            assert_eq!(there.len(), 1, "{name}");
+            assert!(
+                there[0].iter().all(|(_, sent)| !sent.contains("secret")),
+                "{name}: {there:?}"
+            );
+            assert!(there[0].contains(&("range".to_string(), range.1.clone())), "{there:?}");
+        }
+    }
+
+    #[test]
+    fn another_name_or_scheme_is_another_server() {
+        use crate::test_server::TestServer;
+        let headers = [("Authorization".to_string(), "Bearer secret".to_string())];
+        let params = HttpParams {
+            verify_ssl: false,
+            ..HttpParams::default()
+        };
+        let plain = TestServer::start();
+        let named = plain.url("f").replace("127.0.0.1", "localhost");
+        for (server, to, location) in [
+            // the same port of this machine, by another name; and from TLS to none, and back
+            (plain.clone(), plain.clone(), named),
+            (TestServer::start_tls(), plain.clone(), plain.url("f")),
+            {
+                let tls = TestServer::start_tls();
+                (plain.clone(), tls.clone(), tls.url("f"))
+            },
+        ] {
+            to.put("f", b"hello".to_vec());
+            let redirects = &server.behaviour.redirects;
+            redirects.lock().unwrap().insert("/moved".into(), location.clone());
+            let answer = request(Method::Get, &server.url("moved"), &headers, &params).unwrap();
+            assert_eq!((&answer.body[..], &answer.url), (&b"hello"[..], &location));
+            let sent = |requests: Vec<Vec<(String, String)>>| {
+                let has = |headers: &Vec<(String, String)>| headers.iter().any(|(_, value)| value == "Bearer secret");
+                requests.iter().map(has).collect::<Vec<_>>()
+            };
+            if server.port == to.port {
+                assert_eq!(sent(taken(&server)), [true, false], "{location}");
+            } else {
+                assert_eq!(
+                    (sent(taken(&server)), sent(taken(&to))),
+                    (vec![true], vec![false]),
+                    "{location}"
+                );
+            }
+        }
+    }
+
+    /// A signed link, as a worker of a cluster gets, has its signature in the URL.
+    #[test]
+    fn the_query_of_a_url_stays_with_its_server() {
+        let (server, other) = redirecting();
+        let url = server.url("moved?X-Amz-Signature=secret");
+        assert_eq!(
+            &request(Method::Get, &url, &[], &HttpParams::default()).unwrap().body[..],
+            b"hello"
+        );
+        assert_eq!(*other.behaviour.targets.lock().unwrap(), ["/f"]);
+        assert!(taken(&other)[0].iter().all(|(_, value)| !value.contains("secret")));
+    }
+
+    /// `//host/f` is taken as a path of the server that said it, not as another server.
+    #[test]
+    fn a_location_without_a_scheme_stays_on_its_server() {
+        let (server, other) = redirecting();
+        let location = format!("//127.0.0.1:{}/f", other.port);
+        let redirects = &server.behaviour.redirects;
+        redirects.lock().unwrap().insert("/bare".into(), location.clone());
+        let answer = request(Method::Get, &server.url("bare"), &[], &HttpParams::default()).unwrap();
+        assert_eq!(answer.status, 404);
+        assert_eq!(
+            *server.behaviour.targets.lock().unwrap(),
+            ["/bare".to_string(), location]
+        );
+        assert!(taken(&other).is_empty());
+    }
+
+    /// Another server chose that way, and with it what is asked for there.
+    #[test]
+    fn a_way_back_to_the_first_server_has_no_credentials() {
+        let (server, other) = redirecting();
+        for (server, from, to) in [
+            (&server, "/away", other.url("back")),
+            (&other, "/back", server.url("f")),
+        ] {
+            server.behaviour.redirects.lock().unwrap().insert(from.into(), to);
+        }
+        let headers = [("Authorization".to_string(), "Bearer secret".to_string())];
+        let answer = request(Method::Get, &server.url("away"), &headers, &HttpParams::default()).unwrap();
+        assert_eq!(&answer.body[..], b"hello");
+        let with = |server| {
+            let requests = taken(server);
+            let has = |request: &&Vec<(String, String)>| request.iter().any(|(name, _)| name == "authorization");
+            (requests.len(), requests.iter().filter(has).count())
+        };
+        assert_eq!((with(&server), with(&other)), ((2, 1), (1, 0)));
+    }
+
+    #[test]
+    fn a_body_is_not_sent_to_another_server() {
+        let (server, other) = redirecting();
+        for method in [Method::Post, Method::Put, Method::Patch, Method::Delete] {
+            let body = Bytes::from_static(b"client_secret=secret");
+            let error = request_with_body(method, &server.url("moved"), &[], body, &HttpParams::default()).unwrap_err();
+            assert!(
+                error.is_final() && error.0.contains(&origin(&other.url(""))),
+                "{error:?}"
+            );
+            assert_eq!(taken(&server).len(), 1, "{method:?} is not tried again");
+            assert!(taken(&other).is_empty(), "{method:?}");
+        }
+    }
+
+    #[test]
+    fn a_caller_gets_the_redirects_it_wants_to_see() {
+        let (server, other) = redirecting();
+        let params = HttpParams {
+            redirects: Redirects::Return,
+            ..HttpParams::default()
+        };
+        let moved = request(Method::Get, &server.url("moved"), &[], &params).unwrap();
+        assert_eq!(redirected_to(&moved), Some(other.url("f").as_str()));
+        assert!(taken(&other).is_empty());
+        // its own are followed
+        let here = request(Method::Get, &server.url("here"), &[], &params).unwrap();
+        assert_eq!((here.status, redirected_to(&here)), (200, None));
+    }
+
+    #[test]
+    fn origins_are_scheme_host_and_port() {
+        let first = Target::parse("https://data.example/a").unwrap();
+        let same = |url: &str| first.same_origin(&Target::parse(url).unwrap());
+        for url in ["https://data.example/b", "https://DATA.example:443/b?x=1"] {
+            assert!(same(url), "{url}");
+        }
+        for url in [
+            "http://data.example/a",
+            "http://data.example:443/a",
+            "https://data.example:8443/a",
+            "https://data.example.other.example/a",
+            "https://sub.data.example/a",
+            "https://data.example@other.example/a",
+        ] {
+            assert!(!same(url), "{url}");
+        }
     }
 
     #[test]

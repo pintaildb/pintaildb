@@ -324,3 +324,28 @@ fn preparing_takes_no_secret_of_the_database_that_ran_last_on_the_thread() {
     }
     assert!(told.is_empty(), "prepared with another database's secret: {told:#?}");
 }
+
+/// Nor does a redirect of the store have them sent elsewhere.
+#[test]
+fn a_redirect_of_the_store_takes_no_keys_along() {
+    let (store, elsewhere) = (store(), TestServer::start());
+    elsewhere.put("bucket/open/1.csv", b"i\n100\n".to_vec());
+    let redirects = &store.behaviour.redirects;
+    redirects
+        .lock()
+        .unwrap()
+        .insert("/bucket/open/1.csv".into(), elsewhere.url("bucket/open/1.csv"));
+    let (_database, mut connection) = granted(&store);
+    let refused = error(&mut connection, "SELECT * FROM read_csv('s3://bucket/open/1.csv')").to_string();
+    assert!(refused.contains("The store redirected"), "{refused}");
+    assert!(!refused.contains(KEY) && !refused.contains(TOKEN), "{refused}");
+    assert!(elsewhere.behaviour.requests.lock().unwrap().is_empty());
+    // the others are read as before
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT sum(i) FROM read_csv('s3://bucket/open/more/2.csv')"
+        ),
+        "3"
+    );
+}

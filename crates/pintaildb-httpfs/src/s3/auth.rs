@@ -703,6 +703,11 @@ impl AuthParams {
         self.auth_type() == AuthType::Bearer
     }
 
+    /// Whether requests carry a signature or a token.
+    pub(crate) fn sends_credentials(&self) -> bool {
+        self.auth_type() != AuthType::Anonymous
+    }
+
     /// `S3Provider::GetAuthType`.
     fn auth_type(&self) -> AuthType {
         if self.route.provider == Provider::Gcs && !self.bearer_token.is_empty() {

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Changes that may need attention
+
+- **A `COMMIT` that failed with `Out of Memory` could save a part of its transaction, in 0.3.0 and 0.3.1, and probably in all
+  earlier versions.** It took a transaction that inserted into several tables, one of them with a `PRIMARY KEY`, `UNIQUE`,
+  `FOREIGN KEY` or index and not read into memory yet, and no memory left at the `COMMIT`. The tables before that one kept their
+  new rows: others saw them, and the next commit saved them. Now such a `COMMIT` changes nothing.
+
+  **What to check:** if you had this error at a `COMMIT`, see whether some of its tables have the transaction's rows and others
+  don't. Delete these rows, or insert the missing ones. If you ran the transaction again, look for rows that are there twice.
+  **Until you can update,** check the same right after such an error ([#291](https://github.com/pintaildb/pintaildb/pull/291)).
+
 ### Documentation
 
 - Machine learning in the manual has a page for each algorithm, and pages for preparing inputs and for metrics ([#228](https://github.com/pintaildb/pintaildb/pull/228)).
@@ -22,8 +33,53 @@
   is; `logistic_predict(model, [a, b])` gives the most likely one and `logistic_proba` a map with the probability of each. Whole numbers
   need a cast: `logistic_regression(grade::VARCHAR, [a, b])` ([#212](https://github.com/pintaildb/pintaildb/pull/212)).
 
+### Security
+
+- **Credentials are no longer sent to another server after a redirect.** When a server answered a request with a redirect to
+  another server, PintailDB repeated the request there with everything it carried. All versions from 0.1.0 up to 0.3.1 and
+  0.2.6 are affected. The other server could receive:
+  - the headers of `extra_http_headers` and of `http` secrets,
+  - access tokens for Google Cloud Storage and Azure, and the token of an AWS single sign-on,
+  - the client secret of an Azure service principal,
+  - the tokens used to get credentials: `IDENTITY_HEADER` of an Azure managed identity, `AWS_CONTAINER_AUTHORIZATION_TOKEN`, and
+    the web identity token of an AWS role,
+  - the encryption key of S3 files that are encrypted with a key of your own (SSE-C),
+  - the data of a file being written.
+
+  If the first address or the one it redirects to was `http://`, without encryption, others on the network could read this too.
+
+  Secret access keys of S3 and account keys of Azure were not sent, only signatures made with them, and the session token of
+  temporary S3 keys, which is of no use without the secret key.
+
+  Since 0.1.4, a server's own credentials are affected in the same way, for the folders it grants with `[[remote_files]]` and
+  for its databases on object storage: the `bearer_token` of `[gcs]`, and the access tokens and `client_secret` of `[azure]`.
+
+  Now a read goes on at the other server without any of these, and a request that sends data is refused
+  ([#292](https://github.com/pintaildb/pintaildb/pull/292)).
+
+  **What to do:** update. If you read files with such headers or tokens from a server that redirects to one you don't trust, or
+  if you can't tell, replace these tokens, client secrets and headers. Reads from Amazon S3, Google Cloud Storage and Azure
+  themselves were at risk only if the store redirected to a server of someone else. We know of no case where that happened.
+
+  **What may stop working:**
+  - A server that redirects to another one which needs the same token or header now answers 401 or 403. The error names that
+    server: use its URL, and give it a secret of its own. This includes an `http://` URL that leads to `https://`: use the
+    `https://` URL.
+  - A `User-Agent` set in `extra_http_headers` isn't sent on either. If you use the other server's own URL, it is sent there, as a
+    second header after PintailDB's own `User-Agent`, as before.
+  - A store other than AWS that redirects signed requests to another server now gives an error. Set the server it names as the
+    `ENDPOINT` of the secret.
+  - Public files that are redirected, such as downloads of a release page, are read as before.
+
 ### Fixes
 
+- With `temp_directory` set to `''`, a window function that needs more than `memory_limit` now fails with an out-of-memory error. Queries that ran past the limit before may now fail; set a `temp_directory` or raise `memory_limit` ([#290](https://github.com/pintaildb/pintaildb/pull/290)).
+- **A `DEFAULT` can't have a query in it any more,** such as `DEFAULT ((SELECT 1))`; `CREATE TABLE` and `ALTER TABLE` refuse it. After
+  opening the file again, an `INSERT` could fail with such a default. Use a constant or a function such as `now()`, or give the value
+  in the `INSERT`. Files that have one still open, and `ALTER TABLE t ALTER c DROP DEFAULT` removes it
+  ([#289](https://github.com/pintaildb/pintaildb/pull/289)).
+- A macro keeps the types of its parameters and of `RETURNS` when they are dropped. Before, every later commit or
+  checkpoint of the database failed until the macro was dropped ([#289](https://github.com/pintaildb/pintaildb/pull/289)).
 - A query whose file is replaced or written over while it reads it now says so and asks to run it again. For Parquet files the
   error was a confusing one such as `Unexpected PageType`, or the result mixed the old and the new file without an error. On a
   cluster, workers that found different versions of a file (Parquet, CSV or JSON) are noticed too ([#287](https://github.com/pintaildb/pintaildb/pull/287)).
@@ -91,6 +147,7 @@
 
 ### Performance
 
+- Parsing takes about 30% less memory, which shows for statements with many values, such as a long list or a large `INSERT ... VALUES` ([#278](https://github.com/pintaildb/pintaildb/pull/278)).
 - On a cluster, a `GROUP BY` of texts that the Parquet scan adds up by itself is no longer sent to workers when one machine is
   fast enough: the planner expected about 10 s for a query that takes 0.8 s ([#265](https://github.com/pintaildb/pintaildb/pull/265)).
 - A cluster takes fewer workers for a query where fewer are fast enough: the planner expected most queries to take longer than

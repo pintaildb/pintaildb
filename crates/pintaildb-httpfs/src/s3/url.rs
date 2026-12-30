@@ -203,6 +203,93 @@ impl ParsedUrl {
     }
 }
 
+/// Where S3 redirected a request, as a bucket that is new or in another region is
+/// (`https://bucket.s3.eu-west-1.amazonaws.com/key`): what the request is signed for there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedirectTarget {
+    pub host: String,
+    /// encoded, as the redirect has it
+    pub path: String,
+    /// the canonical (sorted, encoded) query
+    pub query: String,
+}
+
+impl RedirectTarget {
+    /// The target of a redirect to `location` of a request of `bucket`, if it is a server that may have the request with
+    /// the credentials of `params`: over TLS, one of S3 itself where the store is, in the same partition, and the same
+    /// bucket. Other names under `amazonaws.com` are not S3's: machines and services of its customers have them too.
+    pub fn of(location: &str, bucket: &str, params: &AuthParams) -> Option<Self> {
+        let rest = location
+            .get(..8)
+            .filter(|scheme| scheme.eq_ignore_ascii_case("https://"))
+            .map(|_| &location[8..])?;
+        let rest = rest.split('#').next().unwrap_or_default();
+        let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let (authority, path) = address
+            .find('/')
+            .map_or((address, "/"), |slash| address.split_at(slash));
+        // a user name or another port is not in the name of a server of S3
+        let host = authority.to_ascii_lowercase();
+        let host = host.strip_suffix(":443").unwrap_or(&host);
+        let of_bucket = host
+            .strip_prefix(&bucket.to_ascii_lowercase())
+            .and_then(|host| host.strip_prefix('.'));
+        let (server, has_bucket) = match of_bucket {
+            Some(server) => (server, true),
+            None => (host, path.strip_prefix('/')?.split('/').next() == Some(bucket)),
+        };
+        if !has_bucket || s3_partition(server)? != s3_partition(params.endpoint.host())? {
+            return None;
+        }
+        let mut parameters: Vec<(&str, &str)> = query
+            .split('&')
+            .filter(|parameter| !parameter.is_empty())
+            .map(|parameter| parameter.split_once('=').unwrap_or((parameter, "")))
+            .collect();
+        parameters.sort_unstable();
+        let parameters: Vec<String> = parameters
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        Some(Self {
+            host: host.to_string(),
+            path: path.to_string(),
+            query: parameters.join("&"),
+        })
+    }
+
+    pub fn url(&self) -> String {
+        let question = if self.query.is_empty() { "" } else { "?" };
+        format!("https://{}{}{question}{}", self.host, self.path, self.query)
+    }
+}
+
+/// The partition of AWS (its domain) that `host` is a server of S3 in: `s3.amazonaws.com`, `s3.eu-west-1.amazonaws.com`,
+/// `s3-eu-west-1.amazonaws.com`, and those with `-fips` and `dualstack`. None for any other host.
+fn s3_partition(host: &str) -> Option<&'static str> {
+    let (server, partition) = [".amazonaws.com", ".amazonaws.com.cn"]
+        .into_iter()
+        .find_map(|domain| Some((host.strip_suffix(domain)?, domain)))?;
+    let labels: Vec<&str> = server.split('.').collect();
+    let region = |label: &str| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let s3 = match labels.as_slice() {
+        ["s3"] => true,
+        // the servers of web sites (`s3-website-eu-west-1`) take no signed requests
+        [one] => one
+            .strip_prefix("s3-")
+            .is_some_and(|name| region(name) && !name.starts_with("website")),
+        ["s3" | "s3-fips", name] => region(name),
+        ["s3" | "s3-fips", "dualstack", name] => region(name),
+        _ => false,
+    };
+    s3.then_some(partition)
+}
+
 /// `S3RequestQuery`: parameters encoded and sorted, as sent and as signed.
 pub fn query(parameters: &[(&str, &str)]) -> String {
     let mut encoded: Vec<(String, String)> = parameters
@@ -246,6 +333,63 @@ mod tests {
                 ("c".to_string(), "x=y".to_string())
             ])
         );
+    }
+
+    #[test]
+    fn a_request_follows_s3_to_s3_alone() {
+        let aws = settings(&[("s3_region", "us-east-1")]);
+        let target = |location: &str| RedirectTarget::of(location, "bucket", &aws);
+        for (location, url) in [
+            (
+                "https://bucket.s3.eu-west-1.amazonaws.com/a%20b?rk=e2c69a31&list-type=2&acl",
+                "https://bucket.s3.eu-west-1.amazonaws.com/a%20b?acl=&list-type=2&rk=e2c69a31",
+            ),
+            (
+                "HTTPS://Bucket.S3-us-west-2.amazonaws.com:443/k#part",
+                "https://bucket.s3-us-west-2.amazonaws.com/k",
+            ),
+            (
+                "https://s3.dualstack.eu-west-1.amazonaws.com/bucket/k",
+                "https://s3.dualstack.eu-west-1.amazonaws.com/bucket/k",
+            ),
+            ("https://bucket.s3.amazonaws.com", "https://bucket.s3.amazonaws.com/"),
+        ] {
+            assert_eq!(target(location).map(|target| target.url()).as_deref(), Some(url));
+        }
+        for location in [
+            // without TLS, at another port, with a user name
+            "http://bucket.s3.eu-west-1.amazonaws.com/k",
+            "https://bucket.s3.eu-west-1.amazonaws.com:8443/k",
+            "https://bucket.s3.eu-west-1.amazonaws.com@other.example/k",
+            "https://me@bucket.s3.eu-west-1.amazonaws.com/k",
+            // another bucket
+            "https://other.s3.eu-west-1.amazonaws.com/k",
+            "https://bucket.other.s3.eu-west-1.amazonaws.com/k",
+            "https://s3.eu-west-1.amazonaws.com/other/bucket/k",
+            "https://s3.eu-west-1.amazonaws.com",
+            // another partition
+            "https://bucket.s3.cn-north-1.amazonaws.com.cn/k",
+            // what customers of AWS run, and others by a like name
+            "https://ec2-1-2-3-4.compute-1.amazonaws.com/bucket/k",
+            "https://bucket.execute-api.eu-west-1.amazonaws.com/k",
+            "https://s3-lb.elb.eu-west-1.amazonaws.com/bucket/k",
+            "https://bucket.s3-website-us-east-1.amazonaws.com/k",
+            "https://bucket.s3.eu-west-1.amazonaws.com.other.example/k",
+            "https://bucket.s3.eu-west-1.amazonaws.example/k",
+            "https://bucket.xs3.amazonaws.com/k",
+            "/k",
+            "",
+        ] {
+            assert_eq!(target(location), None, "{location}");
+        }
+        // a store that is not S3 has no servers known to be its own
+        let other = settings(&[("s3_endpoint", "minio.example")]);
+        for location in [
+            "https://bucket.minio.example/k",
+            "https://bucket.s3.eu-west-1.amazonaws.com/k",
+        ] {
+            assert_eq!(RedirectTarget::of(location, "bucket", &other), None, "{location}");
+        }
     }
 
     #[test]
