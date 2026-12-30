@@ -1,7 +1,7 @@
 # pintaildb-wasm
 
 PintailDB for web pages: the engine compiled to WebAssembly, with a JavaScript API. Queries run in a Web Worker, so they
-do not hold up the page, and the data stays in the browser. It is a trial and not published.
+do not hold up the page, and the data stays in the browser. It is a trial, tried in Chromium only, and not published.
 
 ## Use it
 
