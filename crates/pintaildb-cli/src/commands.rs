@@ -898,7 +898,7 @@ fn show_about(shell: &mut Shell, _: &[String]) -> CommandResult {
     let text = format!(
         "PintailDB is an in-process analytical database management system designed for fast execution of complex SQL \
          queries. It runs embedded within its host process with no external dependencies, and is optimized for \
-         OLAP workloads using a columnar, vectorized execution engine.\n\npintail v{}, \
+         OLAP workloads using a columnar, vectorized execution engine.\n\nPintailDB v{}, \
          available under the MIT License.\nhttps://github.com/pintaildb/pintaildb\n\n",
         env!("CARGO_PKG_VERSION")
     );
