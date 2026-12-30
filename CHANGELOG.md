@@ -154,8 +154,9 @@
   they do now ([#279](https://github.com/pintaildb/pintaildb/pull/279)).
 - `GROUP BY` over a large key range where a filter leaves few rows no longer takes up to ten times as long in some
   runs as in others ([#248](https://github.com/pintaildb/pintaildb/pull/248)).
-- `GROUP BY` over keys that can have many millions of values is often 1.5 to 7 times as fast with several threads, and takes
-  as little as a fifth of the memory ([#281](https://github.com/pintaildb/pintaildb/pull/281)).
+- `GROUP BY` over keys that can have many millions of values is often 1.5 to 7 times as fast with several threads, and often
+  takes less than half the memory. A few cases are slower with 8 or more threads or take more memory, such as millions
+  of texts of which nearly every one is different ([#281](https://github.com/pintaildb/pintaildb/pull/281)).
 - On Macs with Apple silicon, large aggregates over a table in a database file now run on the GPU by default where that is
   faster: a sum by month over 30 million rows takes 8 instead of 61 ms once it has run a few times. `SET gpu = 'off'` turns
   it off ([#246](https://github.com/pintaildb/pintaildb/pull/246)).
