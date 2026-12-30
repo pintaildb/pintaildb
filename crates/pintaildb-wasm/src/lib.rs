@@ -62,7 +62,7 @@ pub extern "C" fn pintaildb_call() -> i32 {
 /// takes up no room in the machine. Where the browser refuses, a smaller block has to do, or none.
 #[cfg(target_family = "wasm")]
 fn free_memory_ahead() {
-    for megabytes in [512, 256, 128, 64] {
+    for megabytes in [1024, 512, 256, 128, 64] {
         let mut block = Vec::<u8>::new();
         if block.try_reserve_exact(megabytes << 20).is_ok() {
             // without this the compiler may leave out a block that nothing uses
