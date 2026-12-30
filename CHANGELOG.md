@@ -145,7 +145,7 @@
   query is no longer refused because of the one that just ended ([#264](https://github.com/pintaildb/pintaildb/pull/264)).
 - Queries that join about 75 or more tables on one key no longer take seconds to minutes to plan, twice as long with each further
   table ([#267](https://github.com/pintaildb/pintaildb/pull/267)).
-- What `read_json` finds more than 128 levels deep has the type `JSON`; in 0.3.1 and 0.2.6 the limit is 200. A view, or an INSERT into a
+- What `read_json` finds more than 200 levels deep has the type `JSON`, as in 0.3.1 and 0.2.6. A view, or an INSERT into a
   nested column, that expects a nested type there sees `JSON` ([#268](https://github.com/pintaildb/pintaildb/pull/268)).
 
 ### Performance

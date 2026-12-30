@@ -345,19 +345,19 @@ fn json_structure_of_deep_documents() {
     });
 }
 
-/// The type `read_json` infers ends at 128 levels: what is deeper is JSON.
+/// The type `read_json` infers ends at 200 levels: what is deeper is JSON.
 #[test]
 fn read_json_of_deep_records() {
     let path = std::env::temp_dir().join(format!("pintail-deep-json-{}.json", std::process::id()));
     let file = path.display().to_string();
     on_a_small_stack(move |connection| {
-        for levels in [127, 128, 129, 1000, 100_000] {
+        for levels in [199, 200, 201, 1000, 100_000] {
             // records of a list each: the outer brackets are the file's
             let list = nest(levels, "[", "1", "]");
             std::fs::write(&file, format!("[{list},{list}]")).unwrap();
             let sql = format!("SELECT any_value(typeof(json)) FROM read_json('{file}')");
-            let inner = if levels < 128 { "BIGINT" } else { "JSON" };
-            assert_eq!(value(connection, &sql), nest(levels.min(128), "", inner, "[]"));
+            let inner = if levels < 200 { "BIGINT" } else { "JSON" };
+            assert_eq!(value(connection, &sql), nest(levels.min(200), "", inner, "[]"));
             let sql = format!("SELECT min(length(json::VARCHAR)) FROM read_json('{file}')");
             assert_eq!(value(connection, &sql), (2 * levels + 1).to_string());
 
