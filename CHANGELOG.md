@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.3.3
+
+This release fixes a problem that could save a part of a failed transaction, so please update. The format of database files stays the
+same.
+
 ### Changes that may need attention
 
 - **A `COMMIT` that failed with `Out of Memory` could save a part of its transaction, in versions up to 0.3.2 (seen in 0.2.2,
@@ -12,6 +17,13 @@
   **What to check:** if you had this error at a `COMMIT`, see whether some of its tables have the transaction's rows and others
   don't. Delete these rows, or insert the missing ones. If you ran the transaction again, look for rows that are there twice.
   **Until you can update,** check the same right after such an error ([#291](https://github.com/pintaildb/pintaildb/pull/291)).
+
+### Documentation
+
+- The website has its blog again, with a complete machine learning tutorial: from a raw table to a list of customers to call, all in SQL
+  ([#236](https://github.com/pintaildb/pintaildb/pull/236)).
+- Two step-by-step guides to distributed queries in the manual: a server with workers on your own machines, and the same with Docker
+  ([#280](https://github.com/pintaildb/pintaildb/pull/280)).
 
 ## 0.3.2
 
