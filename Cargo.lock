@@ -2690,7 +2690,7 @@ dependencies = [
  "arrow-ipc",
  "pintaildb",
  "pintaildb-common",
- "pintaildb-main",
+ "pintaildb-database",
  "serde",
  "serde_json",
 ]

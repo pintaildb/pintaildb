@@ -2,7 +2,7 @@
 //! `wasm32-wasip1`, and run with `run.mjs`.
 
 use pintaildb_common::Result;
-use pintaildb_main::{ClientContext, DatabaseInstance};
+use pintaildb_database::{ClientContext, DatabaseInstance};
 
 /// Runs each statement, printing its rows or its error: how many failed.
 fn run(statements: &[String]) -> usize {
