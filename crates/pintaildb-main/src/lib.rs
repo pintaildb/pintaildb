@@ -2052,6 +2052,9 @@ impl DatabaseInstance {
     }
 }
 
+/// The part of the memory limit that telling whether a column is unique may take while a query is planned.
+const UNIQUE_CHECK_MEMORY_PART: usize = 32;
+
 /// How the reason of a database starts that was invalidated as a commit could not be written to its log.
 const LOG_FAILED: &str = "Failed to write the WAL";
 
@@ -2830,6 +2833,8 @@ pub struct ClientContext {
     /// `MetaTransaction::UseDatabase`: the attached databases that the running statement found by name, which a DETACH
     /// closes only once it has ended
     used: Arc<Mutex<Vec<Arc<DatabaseInstance>>>>,
+    /// whether the running statement found the connection's first database by name
+    used_home: Arc<AtomicBool>,
     /// what the streamed query that runs reads its tables by
     snapshot: Option<Arc<pintaildb_core::execution::snapshot::QuerySnapshot>>,
     /// its temporary objects, which the `temp` catalog holds in C++
@@ -3237,6 +3242,7 @@ impl ClientContext {
             result_request: None,
             result_target: None,
             used: Arc::default(),
+            used_home: Arc::default(),
             snapshot: None,
             temp: SessionTemp::new_schema(),
             session_watch: None,
@@ -3863,7 +3869,7 @@ impl ClientContext {
         let (db, session) = (self.home.clone(), self.settings.clone());
         let (list_db, list_session) = (self.home.clone(), self.settings.clone());
         let files_db = self.home.clone();
-        let (attached_db, used) = (self.home.clone(), self.used.clone());
+        let (attached_db, used, used_home) = (self.home.clone(), self.used.clone(), self.used_home.clone());
         let transaction_catalogs: Vec<(Arc<Catalog>, Arc<Catalog>)> = self
             .transaction
             .as_ref()
@@ -4061,6 +4067,7 @@ impl ClientContext {
             open_database_below: Box::new(open_files::open_below),
             attached_catalog: Box::new(move |name: &str| {
                 let catalog = if name.eq_ignore_ascii_case(&attached_db.name) && !attached_db.is_detached() {
+                    used_home.store(true, AtomicOrdering::Relaxed);
                     attached_db.catalog.clone()
                 } else {
                     let database = attached_db.attached.read().get(&name.to_lowercase()).cloned()?;
@@ -4116,6 +4123,14 @@ impl ClientContext {
         if let Ok(rows) = self.setting_text("late_materialization_max_rows").parse() {
             options.late_materialization_options.max_rows = rows;
         }
+        // the statement has the lock of its database alone: others may change tables of another as it runs
+        let others = self.used.lock().iter().any(|used| !Arc::ptr_eq(used, &self.db))
+            || (self.used_home.load(AtomicOrdering::Relaxed) && !Arc::ptr_eq(&self.home, &self.db));
+        options.unique_check_bytes = if others {
+            0
+        } else {
+            self.home.buffer_pool.max_memory() / UNIQUE_CHECK_MEMORY_PART
+        };
         options.late_materialization_options.preserve_insertion_order =
             self.setting_text("preserve_insertion_order") != "false";
         if let Ok(threshold) = self.setting_text("scalar_aggregate_merge_threshold").parse() {
@@ -6061,6 +6076,7 @@ impl ClientContext {
             pintaildb_core::function::icu::with_zone(zone, || catch_panic(|| self.run_statement_inner(statement)))
         });
         // the last statement to use a database that was detached meanwhile closes it
+        self.used_home.store(false, AtomicOrdering::Relaxed);
         let used = std::mem::take(&mut *self.used.lock());
         drop(used);
         // `ClientContext::Query`: the statements after a failed one are not bothered by an interruption

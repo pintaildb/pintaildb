@@ -1830,6 +1830,10 @@ Each pass is marked **new** (added in Stage 3), **changed** (existed and was ext
 - **late_materialization** (new; switch: `late_materialization`). Top-N, LIMIT or SAMPLE over a scan reads only the sort key and the row id, then fetches the other columns for the k rows it picked.
   Example: `SELECT * FROM wide_t ORDER BY a LIMIT 5`
   Faster because: The wide columns are read for 5 rows, not all of them.
+  A Top-N over a GROUP BY of a key and other columns of the key's table groups by the key alone, and fetches the texts among
+  them for the k groups it picked. That needs a proof that no two rows of the table share a key: the key column is read once,
+  a bit per value (`unique_columns`), and what it says is kept until the rows change. Estimates only decide whether to try.
+  Example: TPC-H Q10, `GROUP BY c_custkey, c_name, c_acctbal, c_phone, n_name, c_address, c_comment ORDER BY revenue DESC LIMIT 20`
 
 - **topn_window_elimination** (new; switch: `top_n_window_elimination`). row_number() … <= k becomes a grouped arg_min/arg_max of k values.
   Example: `row_number() OVER (PARTITION BY g ORDER BY v) <= 3`
