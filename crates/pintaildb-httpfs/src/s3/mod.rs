@@ -509,7 +509,7 @@ impl Requester {
             if http.redirects == Redirects::Return
                 && let Some(location) = client::redirected_to(&response)
             {
-                let target = RedirectTarget::of(location, &parsed.bucket, &params).filter(|_| moves < MAX_REDIRECTS);
+                let target = RedirectTarget::of(&location, &parsed.bucket, &params).filter(|_| moves < MAX_REDIRECTS);
                 let Some(target) = target else {
                     return Err(Error::new(
                         ErrorKind::Http,
@@ -518,7 +518,7 @@ impl Requester {
                              there. If the bucket is there, name that server as the ENDPOINT of the secret",
                             method.name(),
                             url::display_url(url, &params),
-                            client::origin(location)
+                            client::origin(&location)
                         ),
                     )
                     .with_status(response.status));
