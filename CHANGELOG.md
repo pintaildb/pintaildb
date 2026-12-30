@@ -164,7 +164,7 @@
 - On Macs with Apple silicon, large aggregates over a table in a database file use the GPU from their first run on, where that
   is faster: the first run of TPC-H Q1 at scale 10 takes 168 instead of 759 ms
   with one thread, and 110 instead of 147 with eight
-  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
+  ([#323](https://github.com/pintaildb/pintaildb/pull/323)).
 - On Macs with Apple silicon, `gpu = 'auto'` chooses better between CPU and GPU for `GROUP BY` with many groups: it goes by how
   many groups the table's statistics let it expect. Such queries over 20M rows often take about half the time
   ([#308](https://github.com/pintaildb/pintaildb/pull/308)).
