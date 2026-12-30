@@ -5898,7 +5898,7 @@ fn expected_groups(groups: usize, rows: usize) -> f64 {
 }
 
 /// How many of `groups` groups, any of them with the same chance, `rows` rows have ([`expected_groups`] the other way round).
-fn groups_of_rows(groups: f64, rows: f64) -> f64 {
+pub(super) fn groups_of_rows(groups: f64, rows: f64) -> f64 {
     match groups.is_finite() {
         true => -groups * (-rows / groups).exp_m1(),
         false => rows,

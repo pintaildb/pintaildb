@@ -6,6 +6,7 @@ mod box_renderer;
 mod commands;
 mod completion;
 mod context_completion;
+mod file_columns;
 mod highlight;
 mod renderers;
 mod shortcuts;

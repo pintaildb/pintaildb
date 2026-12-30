@@ -24,6 +24,9 @@
 
 - Tab in the shell completes the arguments of dot commands, the columns after `table.` and the columns of the
   files a query reads.
+- The shell has two new commands: `.files PATTERN` shows in which columns the matching files differ, and
+  `.summary TABLE|FILE` shows the type, share of NULLs, minimum and maximum of each column
+  ([#311](https://github.com/pintaildb/pintaildb/pull/311)).
 - **The shell as a Docker image:** releases publish `pintaildb/pintaildb-cli` beside the server's image, for linux/amd64 and
   linux/arm64: `docker run --rm -it pintaildb/pintaildb-cli`
   ([#274](https://github.com/pintaildb/pintaildb/pull/274)).
@@ -37,6 +40,9 @@
 
 ### Fixes
 
+- **An `IMPORT DATABASE` that fails leaves nothing behind.** The schemas, tables and rows made before the failure stayed, so that a
+  second try failed on them. The import is one transaction now, also inside `BEGIN` and `COMMIT`
+  ([#309](https://github.com/pintaildb/pintaildb/pull/309)).
 - In the shell, `help`, `exit` and `quit` typed alone work without the dot, `.help` sent to a pipe or a file has no colour
   codes, a mistyped `.mode` suggests the closest one, and two typos in `--help` are fixed
   ([#296](https://github.com/pintaildb/pintaildb/pull/296)).
@@ -90,6 +96,10 @@
 - `arg_min(v, k, n)` and `arg_max(v, k, n)` skip rows whose value is NULL, and `bitstring_agg(x)` with GROUP BY gives all groups strings over the same range ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
 - `invoke` computes an argument such as `nextval('s')` or `random()` once, and comparisons whose answer is known in advance still run such calls ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
 - Correlated subqueries and LATERAL joins on a VARIANT column see the value of each row, also where another row has an equal value of another type ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- `count(s.*)` of a STRUCT column counts the rows where it is NULL behind an outer join too ([#245](https://github.com/pintaildb/pintaildb/pull/245)).
+- A CTE or table macro used inside a recursive CTE can define a CTE of the same name, and is read in its place ([#245](https://github.com/pintaildb/pintaildb/pull/245)).
+- `UNION ALL`, `CASE`, `COALESCE` and lists refuse to mix saved states of different aggregates, decimal scales, collations or orders, where they gave wrong numbers; an index that does so in an older file has to be dropped before its table is written ([#245](https://github.com/pintaildb/pintaildb/pull/245)).
+- `count(t.*)` over an outer or positional join counts the rows of a subquery, VALUES list, CTE or table function whose columns are all NULL too, and a window over groups counts `count(s.*)` of a STRUCT column by its rows ([#245](https://github.com/pintaildb/pintaildb/pull/245)).
 - Parameters of macros can be used in NEAREST joins, PIVOT and MATCH_RECOGNIZE ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - ORDER BY of UNION, INTERSECT and EXCEPT sorts by the right column where the select lists have a star or an UNNEST of a struct before it ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - `COLUMNS` over `t.*` selects only columns of `t`, and a column alias that is also the name of a later column no longer makes both unreadable ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
@@ -148,6 +158,9 @@
   takes less than half the memory. A few cases are slower with 8 or more threads or take more memory: 5M
   texts, nearly every one different, took 111 instead of 92 ms and 1.1 instead of 0.8 GB with 8 threads on an Apple M1 Pro
   ([#281](https://github.com/pintaildb/pintaildb/pull/281)).
+- On Macs with Apple silicon, `gpu = 'auto'` chooses better between CPU and GPU for `GROUP BY` with many groups: it goes by how
+  many groups the table's statistics let it expect. Such queries over 20M rows often take about half the time
+  ([#308](https://github.com/pintaildb/pintaildb/pull/308)).
 - On Macs with Apple silicon, large aggregates over a table in a database file now run on the GPU by default where that is
   faster: a sum by month over 30 million rows takes 8 instead of 61 ms once it has run a few times. `SET gpu = 'off'` turns
   it off ([#246](https://github.com/pintaildb/pintaildb/pull/246)).

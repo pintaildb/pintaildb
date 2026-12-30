@@ -1677,7 +1677,7 @@ impl DatabaseInstance {
             let has_tree = key.tree.lock().as_ref().is_some_and(|tree| tree.is_of(version));
             (!has_tree).then(|| {
                 format!(
-                    "The key of index \"{}\" of table \"{}\" can't be evaluated: {}",
+                    "The key of index \"{}\" of table \"{}\" can't be evaluated (dropping the index helps): {}",
                     index.name,
                     table.name,
                     key.reason()
@@ -5749,8 +5749,13 @@ impl ClientContext {
     /// The catalog that statements of this connection use: the fork of the transaction, or the
     /// database's own.
     fn catalog(&self) -> Arc<Catalog> {
-        self.fork()
-            .map_or_else(|| self.db.catalog.clone(), |fork| fork.catalog.clone())
+        self.catalog_of(&self.db)
+    }
+
+    /// The catalog of `database` as this connection sees it, with what its transaction changed.
+    fn catalog_of(&self, database: &DatabaseInstance) -> Arc<Catalog> {
+        self.fork_of(database)
+            .map_or_else(|| database.catalog.clone(), |fork| fork.catalog.clone())
     }
 
     fn fork(&self) -> Option<&Fork> {
@@ -6071,6 +6076,35 @@ impl ClientContext {
         result
     }
 
+    /// Runs `statements` as one statement: they go together or not at all. The last one has the result; `told` gives the
+    /// error that is shown for one of them.
+    fn run_as_one(
+        &mut self,
+        statements: &[Statement],
+        told: fn(&Statement, Error) -> Error,
+    ) -> Result<MaterializedQueryResult> {
+        let implicit = self.transaction.is_none();
+        if implicit {
+            self.run_transaction_statement(TransactionType::Begin, TransactionModifier::Default)?;
+        }
+        let mut result = Ok(Self::success());
+        for statement in statements {
+            result = self.run_statement(statement).map_err(|error| told(statement, error));
+            if result.is_err() {
+                break;
+            }
+        }
+        if implicit {
+            let end = if result.is_ok() {
+                TransactionType::Commit
+            } else {
+                TransactionType::Rollback
+            };
+            self.run_transaction_statement(end, TransactionModifier::Default)?;
+        }
+        result
+    }
+
     fn run_statement_inner(&mut self, statement: &Statement) -> Result<MaterializedQueryResult> {
         pintaildb_core::execution::file_system::set_file_system(Some(self.start_files()));
         // secrets live in the secret manager of the database, not in a catalog
@@ -6084,6 +6118,30 @@ impl ClientContext {
                 named_parameters,
             }) if let Some(pragma) = self.home.user_functions.pragma(name) => {
                 return self.run_user_pragma(&pragma, parameters, named_parameters, false);
+            }
+            // `PragmaImportDatabase` too: its statements are one, so they go together or not at all
+            Statement::Pragma(PragmaInfo { name, parameters, .. })
+                if name.eq_ignore_ascii_case("import_database")
+                    && let [path] = parameters.as_slice() =>
+            {
+                if self.transaction.as_ref().is_some_and(|t| t.invalidated) {
+                    return Err(Error::new(ErrorKind::Transaction, INVALIDATED_TRANSACTION));
+                }
+                let path = match &path.kind {
+                    pintaildb_parser::ast::ExprKind::Constant(literal) => literal.text.clone(),
+                    _ => path.to_string(),
+                };
+                let statements = self.import_statements(&path).inspect_err(|error| {
+                    if let Some(transaction) = &mut self.transaction {
+                        transaction.apply_invalidation_policy(error.kind);
+                    }
+                })?;
+                return match statements.as_slice() {
+                    [statement] => self
+                        .run_statement(statement)
+                        .map_err(|error| export::of_copied_index(statement, error)),
+                    statements => self.run_as_one(statements, export::of_copied_index),
+                };
             }
             Statement::Create(info) if matches!(info.kind, CreateKind::Secret { .. }) => {
                 if self.transaction.as_ref().is_some_and(|t| t.invalidated) {
@@ -6175,29 +6233,7 @@ impl ClientContext {
         }
         match statement {
             // the statements a PIVOT was rewritten into: the last one has the result
-            Statement::Multi(statements) => {
-                // they are one statement, so they go together or not at all
-                let implicit = self.transaction.is_none();
-                if implicit {
-                    self.run_transaction_statement(TransactionType::Begin, TransactionModifier::Default)?;
-                }
-                let mut result = Ok(Self::success());
-                for statement in statements {
-                    result = self.run_statement(statement);
-                    if result.is_err() {
-                        break;
-                    }
-                }
-                if implicit {
-                    let end = if result.is_ok() {
-                        TransactionType::Commit
-                    } else {
-                        TransactionType::Rollback
-                    };
-                    self.run_transaction_statement(end, TransactionModifier::Default)?;
-                }
-                return result;
-            }
+            Statement::Multi(statements) => return self.run_as_one(statements, |_, error| error),
             // `PragmaCopyDatabase`
             Statement::Pragma(pintaildb_parser::ast::PragmaInfo { name, parameters, .. })
                 if name.eq_ignore_ascii_case("copy_database") && parameters.len() == 2 =>
@@ -6806,7 +6842,7 @@ impl ClientContext {
             if catalog.is_empty() {
                 let in_default = self
                     .find_database(&default_database)
-                    .is_some_and(|database| database.catalog.get_schema(&schema).is_some());
+                    .is_some_and(|database| self.catalog_of(&database).get_schema(&schema).is_some());
                 if in_default {
                     entries.push(SearchEntry {
                         catalog: default_catalog.clone(),
@@ -6825,7 +6861,7 @@ impl ClientContext {
                     continue;
                 }
             } else if let Some(database) = self.find_database(&catalog)
-                && database.catalog.get_schema(&schema).is_some()
+                && self.catalog_of(&database).get_schema(&schema).is_some()
             {
                 entries.push(SearchEntry {
                     catalog: database.name.clone(),
@@ -8991,18 +9027,12 @@ impl ClientContext {
                     self.profiling = false;
                     return Ok(Self::success());
                 }
+                // (with its parameter it doesn't come here)
                 if lower == "import_database" {
-                    let [path] = parameters.as_slice() else {
-                        return Err(Error::new(
-                            ErrorKind::Binder,
-                            "No function matches the given name and argument types 'import_database'",
-                        ));
-                    };
-                    let path = match &path.kind {
-                        pintaildb_parser::ast::ExprKind::Constant(literal) => literal.text.clone(),
-                        _ => path.to_string(),
-                    };
-                    return self.import_database(&path);
+                    return Err(Error::new(
+                        ErrorKind::Binder,
+                        "No function matches the given name and argument types 'import_database'",
+                    ));
                 }
                 // `ExecuteJsonSerializedSqlPragmaFunction`: the statement of the document, run
                 if lower == "json_execute_serialized_sql"
