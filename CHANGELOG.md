@@ -43,7 +43,8 @@
   Since 0.1.4, a server's own credentials are affected in the same way, for the folders it grants with `[[remote_files]]` and
   for its databases on object storage: the `bearer_token` of `[gcs]`, and the access tokens and `client_secret` of `[azure]`.
 
-  Now a read goes on at the other server without any of these, and a request that sends data is refused.
+  Now a read goes on at the other server without any of these, and a request that sends data is refused
+  ([#292](https://github.com/pintaildb/pintaildb/pull/292)).
 
   **What to do:** update. If you read files with such headers or tokens from a server that redirects to one you don't trust, or
   if you can't tell, replace these tokens, client secrets and headers. Reads from Amazon S3, Google Cloud Storage and Azure
