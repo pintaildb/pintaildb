@@ -23,12 +23,12 @@ Areas are the parts of PintailDB: `storage`, `sql`, `optimizer`, `execution`, `p
 ## Release branches
 
 New features and everything else go to `main`, which becomes the next version. Each release line has a branch of its own
-for bug fixes, named after its first two numbers: 0.3.0, 0.3.1 and 0.3.2 are tags on `release/0.3`.
+for bug fixes, named after its first two numbers: 0.3.0 to 0.3.3 are tags on `release/0.3`.
 
 | Branch | Takes | Becomes |
 |---|---|---|
 | `main` | features, speedups, fixes, documentation | the next version, such as 0.4.0 |
-| `release/0.3` | only fixes | 0.3.1, 0.3.2 |
+| `release/0.3` | only fixes | 0.3.1 to 0.3.3 |
 
 - The branch starts at the line's first tag: `git push origin 'v0.3.0^{commit}:refs/heads/release/0.3'`.
 - A fix goes to `main` first. Then copy its commit to each line that needs it, in a pull request whose base is that release
