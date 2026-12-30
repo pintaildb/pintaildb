@@ -1080,6 +1080,8 @@ struct EditorHelper {
     /// the shell's connection, lent for the time of one `readline` so Tab can run
     /// `sql_auto_complete` on it
     conn: std::cell::RefCell<Option<Connection>>,
+    /// a second connection to the database, on which Tab reads the columns of files
+    reader: std::cell::RefCell<Option<Connection>>,
     /// the lines of the statement before the one being edited, each with its `\n`
     pending: String,
     /// what the last Tab offered, to find the inserted one again in `update`
@@ -1101,7 +1103,11 @@ impl rustyline::completion::Completer for EditorHelper {
         } else {
             (format!("{}{}", self.pending, &line[..pos]), self.pending.len())
         };
-        let found = completion::completions(self.conn.borrow_mut().as_mut(), &text);
+        let found = completion::completions(
+            self.conn.borrow_mut().as_mut(),
+            self.reader.borrow_mut().as_mut(),
+            &text,
+        );
         // a completion can only change the line being edited
         let found = found.into_iter().filter(|c| c.start >= offset).collect();
         let (start, mut offered) = completion::offered(found, &text);
@@ -1164,6 +1170,7 @@ impl Interactive {
         editor.set_helper(Some(EditorHelper {
             highlighter,
             conn: std::cell::RefCell::new(None),
+            reader: std::cell::RefCell::new(None),
             pending: String::new(),
             offered: std::cell::RefCell::new(Vec::new()),
         }));
@@ -1190,6 +1197,7 @@ impl LineSource for Interactive {
     fn next_line_in(&mut self, shell: &mut Shell, pending: &str) -> Option<String> {
         if let Some(helper) = self.editor.helper_mut() {
             *helper.conn.get_mut() = shell.conn.take();
+            *helper.reader.get_mut() = shell.db.as_ref().and_then(|db| db.connect().ok());
             helper.pending = if pending.is_empty() {
                 String::new()
             } else {
@@ -1197,6 +1205,9 @@ impl LineSource for Interactive {
             };
         }
         let line = self.next_line(!pending.is_empty());
+        if let Some(helper) = self.editor.helper_mut() {
+            *helper.reader.get_mut() = None;
+        }
         if let Some(conn) = self.editor.helper_mut().and_then(|helper| helper.conn.get_mut().take()) {
             shell.conn = Some(conn);
         }

@@ -296,17 +296,75 @@ fn sources(tokens: &[Token<'_>]) -> Vec<(Source, Option<String>)> {
     found
 }
 
-/// The columns of `source`, for a file only of a local one: Tab does not send requests.
-fn columns(conn: &mut Connection, source: &Source) -> Vec<String> {
-    let query = match source {
-        Source::Table(name) => {
-            let name: Vec<String> = name.iter().map(|part| identifier(part)).collect();
-            format!("DESCRIBE {}", name.join("."))
-        }
-        Source::File(path) if !path.contains("://") => format!("DESCRIBE FROM {}", quoted_string(path)),
-        Source::File(_) => return Vec::new(),
+/// The columns of `source`. A table's come from the catalog, on the shell's connection `conn`, which sees what its
+/// transaction has made. A file is read on `reader`, a connection of its own: an error there, as for a damaged
+/// file, would otherwise abort the user's transaction.
+fn columns(conn: &mut Connection, reader: Option<&mut Connection>, source: &Source) -> Vec<String> {
+    match source {
+        Source::Table(name) => table_columns(conn, name),
+        Source::File(path) => match reader {
+            // Tab does not send requests for a file, and does not take the data of a pipe or a device
+            Some(reader) if !path.contains("://") && regular_files(reader, path) => {
+                first_column(reader, &format!("DESCRIBE FROM {}", quoted_string(path)))
+            }
+            _ => Vec::new(),
+        },
+    }
+}
+
+/// The columns of the table or view `name` (`table`, `schema.table` or `database.schema.table`); a user's one
+/// before one of the system.
+fn table_columns(conn: &mut Connection, name: &[String]) -> Vec<String> {
+    let Some((table, qualifiers)) = name.split_last() else {
+        return Vec::new();
     };
-    first_column(conn, &query)
+    let is = |column: &str, value: &str| format!("lower({column}) = lower({})", quoted_string(value));
+    let mut condition = is("table_name", table);
+    if let Some((schema, database)) = qualifiers.split_last() {
+        condition += &match database.last() {
+            Some(database) => format!(
+                " AND {} AND {}",
+                is("schema_name", schema),
+                is("database_name", database)
+            ),
+            // one qualifier is a schema or a database
+            None => format!(
+                " AND ({} OR {})",
+                is("schema_name", schema),
+                is("database_name", schema)
+            ),
+        };
+    }
+    for internal in ["NOT internal", "internal"] {
+        let found = first_column(
+            conn,
+            &format!(
+                "SELECT column_name FROM pintaildb_columns() WHERE {condition} AND {internal} \
+                 AND column_name IS NOT NULL ORDER BY database_name, schema_name, column_index"
+            ),
+        );
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
+}
+
+/// Whether `path`, a file or a pattern, names regular files only.
+fn regular_files(reader: &mut Connection, path: &str) -> bool {
+    let is_file = |path: &str| {
+        let home = std::env::var_os("HOME");
+        let path = match (path.strip_prefix("~/"), home) {
+            (Some(rest), Some(home)) => std::path::PathBuf::from(home).join(rest),
+            _ => std::path::PathBuf::from(path),
+        };
+        std::fs::metadata(path).is_ok_and(|found| found.is_file())
+    };
+    if !path.contains(['*', '?', '[']) {
+        return is_file(path);
+    }
+    let matches = first_column(reader, &format!("SELECT * FROM glob({})", quoted_string(path)));
+    !matches.is_empty() && matches.iter().all(|found| is_file(found))
 }
 
 /// Whether a column may be written after `token`.
@@ -324,7 +382,7 @@ fn takes_column(token: &Token<'_>) -> bool {
 
 /// After `name.`, the columns of the table `name` stands for; where a column may be written, those of the files the
 /// query reads. Empty when neither applies, which leaves the completion to `sql_auto_complete`.
-pub fn columns_of_context(conn: &mut Connection, line: &str) -> Vec<Completion> {
+pub fn columns_of_context(conn: &mut Connection, mut reader: Option<&mut Connection>, line: &str) -> Vec<Completion> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let word_start = line.trim_end_matches(is_word).len();
     let (head, word) = line.split_at(word_start);
@@ -347,7 +405,7 @@ pub fn columns_of_context(conn: &mut Connection, line: &str) -> Vec<Completion> 
                 || Source::Table(vec![qualifier.to_string()]),
                 |(source, _)| source.clone(),
             );
-        columns(conn, &source)
+        columns(conn, reader, &source)
     } else {
         if !tokens.last().is_some_and(takes_column) {
             return Vec::new();
@@ -355,7 +413,7 @@ pub fn columns_of_context(conn: &mut Connection, line: &str) -> Vec<Completion> 
         let mut found = Vec::new();
         for (source, _) in &sources {
             if matches!(source, Source::File(_)) {
-                for column in columns(conn, source) {
+                for column in columns(conn, reader.as_deref_mut(), source) {
                     if !found.contains(&column) {
                         found.push(column);
                     }
@@ -375,53 +433,102 @@ mod tests {
         found.into_iter().map(|completion| completion.text).collect()
     }
 
-    fn connection() -> Connection {
-        let mut conn = pintaildb::Database::open_in_memory().unwrap().connect().unwrap();
+    /// The shell's connection and the one files are read on.
+    fn connections() -> (Connection, Connection) {
+        let database = pintaildb::Database::open_in_memory().unwrap();
+        let mut conn = database.connect().unwrap();
         conn.query("CREATE TABLE trips (passenger_count INTEGER, payment_type VARCHAR)")
             .unwrap();
-        conn
+        (conn, database.connect().unwrap())
+    }
+
+    fn temporary(name: &str) -> (std::path::PathBuf, String) {
+        let file = std::env::temp_dir().join(format!("pintaildb-completion-{}-{name}", std::process::id()));
+        let path = file.display().to_string();
+        (file, path)
     }
 
     #[test]
     fn a_dot_completes_the_columns_of_a_table_or_alias() {
-        let mut conn = connection();
+        let (mut conn, mut reader) = connections();
         for line in [
             "SELECT trips.",
             "SELECT * FROM trips t WHERE t.",
-            "SELECT * FROM trips AS t ORDER BY t.pa",
+            "SELECT * FROM main.trips AS t ORDER BY t.pa",
         ] {
-            let found = texts(columns_of_context(&mut conn, line));
+            let found = texts(columns_of_context(&mut conn, Some(&mut reader), line));
             assert_eq!(found, ["passenger_count", "payment_type"], "{line}");
         }
-        assert_eq!(texts(columns_of_context(&mut conn, "SELECT 1.")), Vec::<String>::new());
-        assert_eq!(
-            texts(columns_of_context(&mut conn, "SELECT 'trips.")),
-            Vec::<String>::new()
-        );
+        for line in ["SELECT 1.", "SELECT 'trips."] {
+            assert!(
+                columns_of_context(&mut conn, Some(&mut reader), line).is_empty(),
+                "{line}"
+            );
+        }
     }
 
     #[test]
     fn the_columns_of_a_queried_file_complete_where_a_column_may_be() {
-        let mut conn = connection();
-        let file = std::env::temp_dir().join(format!("pintaildb-completion-{}.parquet", std::process::id()));
-        let path = file.display().to_string();
+        let (mut conn, mut reader) = connections();
+        let (file, path) = temporary("zebra.parquet");
         conn.query(&format!("COPY (SELECT 1 AS zebra_count) TO '{path}'"))
             .unwrap();
+        let pattern = path.replace("zebra", "zebr?");
         for line in [
             format!("SELECT * FROM '{path}' WHERE zeb"),
+            format!("SELECT * FROM '{pattern}' WHERE zeb"),
             format!("SELECT * FROM read_parquet('{path}') z WHERE z."),
         ] {
-            assert_eq!(texts(columns_of_context(&mut conn, &line)), ["zebra_count"], "{line}");
+            let found = texts(columns_of_context(&mut conn, Some(&mut reader), &line));
+            assert_eq!(found, ["zebra_count"], "{line}");
         }
         // after the file, a keyword is next
         let line = format!("SELECT * FROM '{path}' WH");
-        assert_eq!(texts(columns_of_context(&mut conn, &line)), Vec::<String>::new());
+        assert!(columns_of_context(&mut conn, Some(&mut reader), &line).is_empty());
         std::fs::remove_file(&file).unwrap();
     }
 
     #[test]
+    fn tab_leaves_an_open_transaction_as_it_is() {
+        let (mut conn, mut reader) = connections();
+        let (file, path) = temporary("damaged.parquet");
+        std::fs::write(&file, "not a Parquet file").unwrap();
+        conn.query("BEGIN").unwrap();
+        conn.query("INSERT INTO trips VALUES (1, 'cash')").unwrap();
+        for line in [
+            "SELECT foo.".to_string(),
+            "SELECT main.".to_string(),
+            "SELECT * FROM nowhere n WHERE n.".to_string(),
+            "SELECT * FROM 'nowhere.csv' WHERE ".to_string(),
+            format!("SELECT * FROM '{path}' WHERE "),
+        ] {
+            assert!(
+                columns_of_context(&mut conn, Some(&mut reader), &line).is_empty(),
+                "{line}"
+            );
+        }
+        conn.query("COMMIT").unwrap();
+        assert_eq!(first_column(&mut conn, "SELECT count(*) FROM trips"), ["1"]);
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn only_regular_files_are_read() {
+        let (_, mut reader) = connections();
+        let folder = std::env::temp_dir().display().to_string();
+        assert!(!regular_files(&mut reader, &folder));
+        assert!(!regular_files(&mut reader, "nowhere.csv"));
+        assert!(regular_files(&mut reader, "Cargo.toml"));
+        if cfg!(unix) {
+            assert!(!regular_files(&mut reader, "/dev/null"));
+            assert!(!regular_files(&mut reader, "/dev/stdin"));
+            assert!(!regular_files(&mut reader, "/dev/nul?"));
+        }
+    }
+
+    #[test]
     fn dot_commands_complete_their_arguments() {
-        let mut conn = connection();
+        let (mut conn, _) = connections();
         let mut complete = |line: &str| texts(command_arguments(Some(&mut conn), line));
         assert_eq!(complete(".schema tr"), ["trips"]);
         assert_eq!(complete(".mode js"), ["json", "jsonlines"]);
