@@ -1616,7 +1616,11 @@ fn show_files(shell: &mut Shell, args: &[String]) -> CommandResult {
     };
     let differences = file_columns::differences(&columns);
     if differences.is_empty() {
-        shell.print(&format!("{count}, all with the same {} columns\n", columns[0].len()));
+        let same = match columns[0].len() {
+            1 => "1 column".to_string(),
+            columns => format!("{columns} columns"),
+        };
+        shell.print(&format!("{count}, all with the same {same}\n"));
         return CommandResult::Success;
     }
     shell.print(&format!("{count}\n"));

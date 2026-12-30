@@ -12,24 +12,31 @@ pub struct Variant {
 }
 
 /// Of files with these `(name, type)` columns, one entry for each type of each column that is not the same in every
-/// file, in the order the columns are first seen. Empty when all files have the same columns.
+/// file, in the order the columns are first seen. Empty when all files have the same columns. Names are matched
+/// without regard to case, as the engine matches them, and shown as first seen.
 pub fn differences(files: &[Vec<(String, String)>]) -> Vec<Variant> {
     let mut names: Vec<&str> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (name, _) in files.iter().flatten() {
-        if seen.insert(name.as_str()) {
+        if seen.insert(name.to_lowercase()) {
             names.push(name);
         }
     }
-    let by_name: Vec<std::collections::HashMap<&str, &str>> = files
+    let by_name: Vec<std::collections::HashMap<String, &str>> = files
         .iter()
-        .map(|columns| columns.iter().map(|(name, ty)| (name.as_str(), ty.as_str())).collect())
+        .map(|columns| {
+            columns
+                .iter()
+                .map(|(name, ty)| (name.to_lowercase(), ty.as_str()))
+                .collect()
+        })
         .collect();
     let mut differences = Vec::new();
     for name in names {
+        let key = name.to_lowercase();
         let mut variants: Vec<Variant> = Vec::new();
         for (file, columns) in by_name.iter().enumerate() {
-            let ty = columns.get(name).map(|ty| ty.to_string());
+            let ty = columns.get(&key).map(|ty| ty.to_string());
             match variants.iter_mut().find(|variant| variant.ty == ty) {
                 Some(variant) => {
                     variant.files += 1;
@@ -94,6 +101,21 @@ mod tests {
             ]
         );
         assert_eq!(differences(&files[..1]), []);
+    }
+
+    #[test]
+    fn names_that_differ_in_case_are_one_column() {
+        let files = [
+            columns(&[("airport_fee", "DOUBLE")]),
+            columns(&[("Airport_fee", "DOUBLE")]),
+        ];
+        assert_eq!(differences(&files), []);
+        let files = [
+            columns(&[("airport_fee", "DOUBLE")]),
+            columns(&[("Airport_fee", "INTEGER")]),
+        ];
+        let names: Vec<_> = differences(&files).into_iter().map(|v| v.column).collect();
+        assert_eq!(names, ["airport_fee", "airport_fee"]);
     }
 
     #[test]
