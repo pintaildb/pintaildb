@@ -324,3 +324,92 @@ fn preparing_takes_no_secret_of_the_database_that_ran_last_on_the_thread() {
     }
     assert!(told.is_empty(), "prepared with another database's secret: {told:#?}");
 }
+
+/// Nor does a redirect of the store have them sent elsewhere.
+#[test]
+fn a_redirect_of_the_store_takes_no_keys_along() {
+    let (store, elsewhere) = (store(), TestServer::start());
+    elsewhere.put("bucket/open/1.csv", b"i\n100\n".to_vec());
+    let redirects = &store.behaviour.redirects;
+    redirects
+        .lock()
+        .unwrap()
+        .insert("/bucket/open/1.csv".into(), elsewhere.url("bucket/open/1.csv"));
+    let (_database, mut connection) = granted(&store);
+    let refused = error(&mut connection, "SELECT * FROM read_csv('s3://bucket/open/1.csv')").to_string();
+    assert!(refused.contains("The store redirected"), "{refused}");
+    assert!(!refused.contains(KEY) && !refused.contains(TOKEN), "{refused}");
+    assert!(elsewhere.behaviour.requests.lock().unwrap().is_empty());
+    // the others are read as before
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT sum(i) FROM read_csv('s3://bucket/open/more/2.csv')"
+        ),
+        "3"
+    );
+}
+
+/// The `Authorization` headers `store` got since the last call, of at least one request.
+fn authorizations(store: &TestServer) -> Vec<String> {
+    let requests = std::mem::take(&mut *store.behaviour.requests.lock().unwrap());
+    assert!(!requests.is_empty());
+    let headers = requests.into_iter().flat_map(|(_, headers)| headers);
+    headers
+        .filter(|(name, _)| name == "authorization")
+        .map(|(_, value)| value)
+        .collect()
+}
+
+#[test]
+fn a_granted_token_goes_with_the_granted_files_alone() {
+    let (store, other) = (TestServer::start(), TestServer::start());
+    for name in ["bucket/open/1.csv", "bucket/2.csv"] {
+        store.put(name, b"i\n1\n2\n".to_vec());
+    }
+    other.put("1.csv", b"i\n1\n2\n".to_vec());
+    let mut redirects = store.behaviour.redirects.lock().unwrap();
+    redirects.insert("/bucket/open/moved.csv".into(), other.url("1.csv"));
+    drop(redirects);
+    let text_value = |name: &str, value: &str| (name.to_string(), Value::varchar(value));
+    let access = RemoteAccess {
+        secret: Some(SecretValues {
+            name: "g".into(),
+            secret_type: "gcs".into(),
+            provider: "config".into(),
+            values: vec![
+                text_value("bearer_token", TOKEN),
+                text_value("endpoint", &format!("127.0.0.1:{}", store.port)),
+                text_value("url_style", "path"),
+                ("use_ssl".into(), Value::boolean(false)),
+            ],
+        }),
+        ..RemoteAccess::default()
+    };
+    let database = Database::open_in_memory().unwrap();
+    database.refuse_client_credentials();
+    database.grant_remote_files("gs://bucket/open", access).unwrap();
+    let mut connection = database.connect().unwrap();
+    let mut read = |path: &str| {
+        let sql = format!("SELECT sum(i) FROM read_csv('{path}')");
+        assert_eq!(text(&mut connection, &sql), "3", "{path}");
+    };
+    read("gs://bucket/open/1.csv");
+    let sent = authorizations(&store);
+    assert!(
+        !sent.is_empty() && sent.iter().all(|value| *value == format!("Bearer {TOKEN}")),
+        "{sent:?}"
+    );
+    // the same store by its web address, in the folder and beside it
+    for name in ["bucket/open/1.csv", "bucket/2.csv"] {
+        read(&store.url(name));
+        assert_eq!(authorizations(&store), Vec::<String>::new(), "{name}");
+    }
+    // where the store sends the client elsewhere
+    let refused = error(&mut connection, "SELECT * FROM read_csv('gs://bucket/open/moved.csv')").to_string();
+    assert!(
+        refused.contains("The store redirected") && !refused.contains(TOKEN),
+        "{refused}"
+    );
+    assert!(other.behaviour.requests.lock().unwrap().is_empty());
+}

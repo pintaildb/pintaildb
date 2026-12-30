@@ -25,6 +25,10 @@ ring.workspace = true
 # Content-MD5 of a bulk delete (`POST ?delete`), which S3 requires
 md-5.workspace = true
 
+[dev-dependencies]
+# the paused clock of the tests about slow answers
+tokio = { version = "1.54", features = ["test-util"] }
+
 [features]
 # a small HTTP server for tests, of this crate and of those that use it
 test-server = []

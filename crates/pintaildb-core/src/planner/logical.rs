@@ -7,6 +7,7 @@
 use super::expression::{BoundAggregate, BoundExpr, BoundExprKind, BoundWindow, ColumnBinding};
 use crate::catalog::{
     ColumnDefinition, GeneratedColumn, OnCreateConflict, SchemaCatalogEntry, TableCatalogEntry, TableConstraint,
+    UsedType,
 };
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
@@ -590,7 +591,7 @@ pub enum LogicalOperatorKind {
         on_conflict: OnCreateConflict,
         /// the user types its columns name, which it depends on, by column
         #[serde(deserialize_with = "crate::planner::fragment::never")]
-        type_dependencies: Vec<(String, String)>,
+        type_dependencies: Vec<(String, UsedType)>,
     },
 }
 

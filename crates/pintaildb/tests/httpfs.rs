@@ -341,6 +341,275 @@ fn extra_http_headers_go_with_every_request() {
     );
 }
 
+/// The `Authorization` of every request `server` got since the last call; there must be some, with a HEAD and a GET.
+fn take_authorizations(server: &TestServer) -> Vec<Option<String>> {
+    let requests = std::mem::take(&mut *server.behaviour.requests.lock().unwrap());
+    for method in ["HEAD", "GET"] {
+        assert!(requests.iter().any(|(m, _)| m == method), "no {method}: {requests:?}");
+    }
+    for (_, headers) in &requests {
+        let sent = headers.iter().filter(|(name, _)| name == "authorization");
+        assert!(sent.count() <= 1, "more than one: {headers:?}");
+    }
+    let mut seen: Vec<_> = requests
+        .iter()
+        .map(|(_, headers)| header(headers, "authorization").map(str::to_string))
+        .collect();
+    seen.dedup();
+    seen
+}
+
+/// A connection that asks the server for a file in every query.
+fn uncached(database: &Database) -> pintaildb::Connection {
+    let mut connection = database.connect().unwrap();
+    connection
+        .query("LOAD httpfs; SET enable_external_file_cache = false; SET enable_http_metadata_cache = false")
+        .unwrap();
+    connection
+}
+
+#[test]
+fn a_bearer_token_goes_with_every_request_of_its_scope() {
+    let (server, other) = (TestServer::start(), TestServer::start());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = uncached(&database);
+    let folder = std::env::temp_dir().join(format!("pintail-bearer-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("t.parquet");
+    connection
+        .query(&format!(
+            "COPY (SELECT range AS i, repeat('x', 50) || range AS pad FROM range(100000)) TO '{}' (ROW_GROUP_SIZE 20000)",
+            file.display()
+        ))
+        .unwrap();
+    for server in [&server, &other] {
+        server.put("t.csv", b"i\n1\n2\n".to_vec());
+        server.put("t.parquet", std::fs::read(&file).unwrap());
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+    let csv = |server: &TestServer| format!("SELECT sum(i) FROM '{}'", server.url("t.csv"));
+    let token = |token: &str| Some(format!("Bearer {token}"));
+    for provider in ["config", "env"] {
+        connection
+            .query(&format!(
+                "CREATE OR REPLACE SECRET h (TYPE http, PROVIDER {provider}, BEARER_TOKEN 'token-{provider}', \
+                 SCOPE 'http://127.0.0.1:{}')",
+                server.port
+            ))
+            .unwrap();
+        assert_eq!(text(&mut connection, &csv(&server)), "3");
+        assert_eq!(take_authorizations(&server), [token(&format!("token-{provider}"))]);
+    }
+    // ranges, and a file downloaded whole
+    let parquet = format!("SELECT sum(i) FROM '{}'", server.url("t.parquet"));
+    assert_eq!(text(&mut connection, &parquet), "4999950000");
+    assert_eq!(take_authorizations(&server), [token("token-env")]);
+    connection.query("SET force_download = true").unwrap();
+    assert_eq!(text(&mut connection, &parquet), "4999950000");
+    for get in take_requests(&server, "GET") {
+        assert_eq!(header(&get, "authorization"), Some("Bearer token-env"));
+        assert_eq!(header(&get, "range"), None);
+    }
+    connection.query("RESET force_download").unwrap();
+    // a server that refuses HEAD is asked with a GET instead
+    server.behaviour.refuse_head.store(true, Ordering::SeqCst);
+    assert_eq!(text(&mut connection, &csv(&server)), "3");
+    assert_eq!(take_authorizations(&server), [token("token-env")]);
+    server.behaviour.refuse_head.store(false, Ordering::SeqCst);
+    // a server the scope does not cover
+    assert_eq!(text(&mut connection, &csv(&other)), "3");
+    assert_eq!(take_authorizations(&other), [None]);
+    // nor one whose address starts with the text of the scope
+    let disguised = format!(
+        "SELECT sum(i) FROM 'http://127.0.0.1:{}@127.0.0.1:{}/t.csv'",
+        server.port, other.port
+    );
+    assert_eq!(text(&mut connection, &disguised), "3");
+    assert_eq!(take_authorizations(&other), [None]);
+    // a folder of the server
+    server.put("private/t.csv", b"i\n1\n2\n".to_vec());
+    connection
+        .query(&format!(
+            "CREATE OR REPLACE SECRET h (TYPE http, BEARER_TOKEN 'folder', SCOPE 'http://127.0.0.1:{}/private/')",
+            server.port
+        ))
+        .unwrap();
+    let private = format!("SELECT sum(i) FROM '{}'", server.url("private/t.csv"));
+    assert_eq!(text(&mut connection, &private), "3");
+    assert_eq!(take_authorizations(&server), [token("folder")]);
+    assert_eq!(text(&mut connection, &csv(&server)), "3");
+    assert_eq!(take_authorizations(&server), [None]);
+    // other secrets do not send one: an empty token, and a secret without
+    for options in ["BEARER_TOKEN ''", "VERIFY_SSL true"] {
+        connection
+            .query(&format!("CREATE OR REPLACE SECRET h (TYPE http, {options})"))
+            .unwrap();
+        assert_eq!(text(&mut connection, &csv(&server)), "3");
+        assert_eq!(take_authorizations(&server), [None], "{options}");
+    }
+}
+
+#[test]
+fn a_configured_authorization_goes_over_a_bearer_token() {
+    let server = TestServer::start();
+    server.put("t.csv", b"i\n1\n2\n".to_vec());
+    let query = format!("SELECT sum(i) FROM '{}'", server.url("t.csv"));
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = uncached(&database);
+    let secret = |more: &str| format!("CREATE OR REPLACE SECRET h (TYPE http, BEARER_TOKEN 'token'{more})");
+    connection
+        .query(&secret(
+            ", EXTRA_HTTP_HEADERS MAP {'authorization': 'Basic abc', 'X-One': '1'}",
+        ))
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "3");
+    assert_eq!(take_authorizations(&server), [Some("Basic abc".to_string())]);
+    connection
+        .query(&secret(", EXTRA_HTTP_HEADERS MAP {'X-One': '1'}"))
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "3");
+    assert_eq!(take_authorizations(&server), [Some("Bearer token".to_string())]);
+    // the setting's, too
+    connection
+        .query("SET extra_http_headers = MAP {'Authorization': 'Basic def'}")
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "3");
+    assert_eq!(take_authorizations(&server), [Some("Basic def".to_string())]);
+}
+
+#[test]
+fn a_redirect_to_another_server_takes_no_token_along() {
+    let (server, other) = (TestServer::start(), TestServer::start());
+    for server in [&server, &other] {
+        server.put("t.csv", b"i\n1\n2\n".to_vec());
+    }
+    {
+        let mut redirects = server.behaviour.redirects.lock().unwrap();
+        redirects.insert("/here.csv".into(), "/t.csv".into());
+        redirects.insert("/there.csv".into(), other.url("t.csv"));
+        redirects.insert("/bare.csv".into(), format!("//127.0.0.1:{}/t.csv", other.port));
+    }
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = uncached(&database);
+    // for every server, the one it is redirected to too
+    connection
+        .query("CREATE SECRET h (TYPE http, BEARER_TOKEN 'token')")
+        .unwrap();
+    for (name, there) in [("here.csv", false), ("there.csv", true), ("bare.csv", true)] {
+        let sql = format!("SELECT sum(i) FROM '{}'", server.url(name));
+        assert_eq!(text(&mut connection, &sql), "3", "{name}");
+        assert_eq!(
+            take_authorizations(&server),
+            [Some("Bearer token".to_string())],
+            "{name}"
+        );
+        if there {
+            assert_eq!(take_authorizations(&other), [None]);
+        }
+    }
+}
+
+#[test]
+fn a_redirect_from_https_to_http_takes_no_token_along() {
+    let (secure, plain) = (TestServer::start_tls(), TestServer::start());
+    plain.put("t.csv", b"i\n1\n2\n".to_vec());
+    let mut redirects = secure.behaviour.redirects.lock().unwrap();
+    redirects.insert("/t.csv".into(), plain.url("t.csv"));
+    drop(redirects);
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = uncached(&database);
+    // for every server, the one it is redirected to too
+    connection
+        .query("CREATE SECRET h (TYPE http, BEARER_TOKEN 'token', VERIFY_SSL false)")
+        .unwrap();
+    let query = format!("SELECT sum(i) FROM '{}'", secure.url("t.csv"));
+    assert_eq!(text(&mut connection, &query), "3");
+    assert_eq!(take_authorizations(&secure), [Some("Bearer token".to_string())]);
+    assert_eq!(take_authorizations(&plain), [None]);
+}
+
+/// Every value of the result of `sql`, a line each; there must be some.
+fn everything(connection: &mut pintaildb::Connection, sql: &str) -> String {
+    let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let mut shown = String::new();
+    for row in 0..result.row_count() {
+        for column in 0..result.column_count() {
+            let value = result
+                .try_value(column, row)
+                .unwrap_or_else(|e| panic!("{sql}: row {row}, column {column}: {e}"));
+            if !value.is_null() {
+                shown += &value.try_to_string().unwrap_or_else(|e| panic!("{sql}: {e}"));
+                shown.push('\n');
+            }
+        }
+    }
+    assert!(!shown.is_empty(), "{sql}: nothing");
+    shown
+}
+
+#[test]
+fn a_bearer_token_is_not_shown() {
+    const TOKEN: &str = "hidden-token";
+    let server = TestServer::start();
+    server.put("t.csv", b"i\n1\n2\n".to_vec());
+    let url = server.url("t.csv");
+    let query = format!("SELECT sum(i) FROM '{url}'");
+    let logs = "SELECT message FROM pintaildb_logs WHERE type = 'HTTP'";
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = uncached(&database);
+    connection
+        .query("CALL enable_logging('HTTP'); SET redact_http_logs = false; SET allow_unredacted_secrets = true")
+        .unwrap();
+    // the same text where it may be seen, a header of the setting: the search of the log finds it
+    connection
+        .query(&format!(
+            "SET extra_http_headers = MAP {{'Authorization': 'Bearer {TOKEN}'}}"
+        ))
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "3");
+    let shown = everything(&mut connection, logs);
+    assert!(shown.contains(TOKEN), "{shown}");
+    connection
+        .query("RESET extra_http_headers; CALL truncate_pintaildb_logs()")
+        .unwrap();
+    take_authorizations(&server);
+    // as the token of a secret
+    connection
+        .query(&format!("CREATE SECRET h (TYPE http, BEARER_TOKEN '{TOKEN}')"))
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "3");
+    assert_eq!(take_authorizations(&server), [Some(format!("Bearer {TOKEN}"))]);
+    // who may see secrets and asks to does, which shows that the search of them finds it
+    let shown = everything(&mut connection, "FROM pintaildb_secrets(redact=false)");
+    assert!(shown.contains(TOKEN), "{shown}");
+    for (sql, has) in [
+        (logs.to_string(), "Authorization=redacted"),
+        ("FROM pintaildb_secrets()".to_string(), "bearer_token=redacted"),
+        (format!("EXPLAIN {query}"), "READ_CSV"),
+        (format!("EXPLAIN ANALYZE {query}"), "READ_CSV"),
+    ] {
+        let shown = everything(&mut connection, &sql);
+        assert!(shown.contains(has), "{sql}: {shown}");
+        assert!(!shown.contains(TOKEN), "{sql}: {shown}");
+    }
+    // a refused request, and a token that cannot be a header
+    connection.query("SET http_retries = 0").unwrap();
+    let paths = &server.behaviour.refuse_paths;
+    paths.lock().unwrap().insert("/t.csv".into(), "401 Unauthorized");
+    let refused = error(&mut connection, &query);
+    assert!(refused.contains("401") && !refused.contains(TOKEN), "{refused}");
+    connection
+        .query(&format!(
+            "CREATE OR REPLACE SECRET h (TYPE http, BEARER_TOKEN '{TOKEN}' || chr(10))"
+        ))
+        .unwrap();
+    let invalid = error(&mut connection, &query);
+    assert!(
+        invalid.contains("failed to parse header value") && !invalid.contains(TOKEN),
+        "{invalid}"
+    );
+}
+
 #[test]
 fn extra_http_headers_on_s3_are_signed_and_may_not_take_httpfs_s_own() {
     let server = TestServer::start();
@@ -924,4 +1193,115 @@ fn a_stuck_read_does_not_hold_up_a_query() {
         ),
         "2"
     );
+}
+
+/// What a request says of the client, configured headers too, is for the server it names; one it redirects to gets
+/// what it needs to answer (the range), and the query reads the file from there.
+#[test]
+fn a_redirect_to_another_server_takes_no_configured_headers_along() {
+    let (server, other) = (TestServer::start(), TestServer::start());
+    for server in [&server, &other] {
+        server.put("t.csv", b"i\n1\n2\n".to_vec());
+    }
+    {
+        let mut redirects = server.behaviour.redirects.lock().unwrap();
+        redirects.insert("/moved.csv".into(), other.url("t.csv"));
+        redirects.insert("/here.csv".into(), "/t.csv".into());
+    }
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(
+            "LOAD httpfs; SET enable_external_file_cache = false; \
+             SET extra_http_headers = MAP {'X-Api-Key': 'the-key', 'Authorization': 'Bearer the-key', \
+             'Cookie': 'id=the-key'}",
+        )
+        .unwrap();
+    let sum = |file: &str| format!("SELECT sum(i) FROM read_csv('{}')", server.url(file));
+    // within the server they stay
+    assert_eq!(text(&mut connection, &sum("here.csv")), "3");
+    let here = [take_requests(&server, "HEAD"), take_requests(&server, "GET")].concat();
+    assert!(!here.is_empty());
+    for request in &here {
+        assert_eq!(header(request, "x-api-key"), Some("the-key"));
+        assert_eq!(header(request, "authorization"), Some("Bearer the-key"));
+    }
+    assert_eq!(text(&mut connection, &sum("moved.csv")), "3");
+    let requests = std::mem::take(&mut *other.behaviour.requests.lock().unwrap());
+    assert!(!requests.is_empty());
+    for (method, headers) in &requests {
+        assert!(
+            headers.iter().all(|(_, value)| !value.contains("the-key")),
+            "{method}: {headers:?}"
+        );
+    }
+    // one that wants them there says so, and which server it is
+    *other.behaviour.credentials.lock().unwrap() = Some(pintaildb_httpfs::test_server::S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    let refused = error(&mut connection, &sum("moved.csv"));
+    let there = format!(
+        "(HTTP 403 Forbidden) The request was redirected to http://127.0.0.1:{}, and",
+        other.port
+    );
+    assert!(refused.contains(&there), "{refused}");
+    assert!(!refused.contains("the-key"), "{refused}");
+    // no such advice where nothing was redirected
+    let refused = error(
+        &mut connection,
+        &format!("SELECT * FROM read_csv('{}')", other.url("t.csv")),
+    );
+    assert!(refused.contains("403") && !refused.contains("redirected"), "{refused}");
+}
+
+/// As a release page does it: the file is at another server, under a signed URL. Its size (HEAD) and its parts (ranges)
+/// are read from there, without what is configured for the first.
+#[test]
+fn a_download_that_another_server_has_is_read_in_parts() {
+    let local = std::env::temp_dir().join(format!("pintail-httpfs-moved-{}.parquet", std::process::id()));
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "COPY (SELECT range AS i, repeat('x', 50) || range AS pad FROM range(200000)) TO '{}' \
+             (ROW_GROUP_SIZE 20000)",
+            local.display()
+        ))
+        .unwrap();
+    let (server, other) = (TestServer::start(), TestServer::start());
+    other.put("t.parquet", std::fs::read(&local).unwrap());
+    let _ = std::fs::remove_file(&local);
+    let query = "se=2030-01-01&sig=a%2Fb%3D";
+    let redirects = &server.behaviour.redirects;
+    redirects
+        .lock()
+        .unwrap()
+        .insert("/download/t.parquet".into(), other.url(&format!("t.parquet?{query}")));
+    connection
+        .query("SET enable_external_file_cache = false; SET extra_http_headers = MAP {'X-Api-Key': 'the-key'}")
+        .unwrap();
+    let url = server.url("download/t.parquet");
+    assert_eq!(
+        text(&mut connection, &format!("SELECT sum(i) FROM '{url}'")),
+        "19999900000"
+    );
+    let targets = other.behaviour.targets.lock().unwrap().clone();
+    assert!(
+        targets.iter().all(|target| *target == format!("/t.parquet?{query}")),
+        "{targets:?}"
+    );
+    let first = std::mem::take(&mut *server.behaviour.requests.lock().unwrap());
+    let there = std::mem::take(&mut *other.behaviour.requests.lock().unwrap());
+    assert_eq!(first.len(), there.len());
+    assert!(there.iter().any(|(method, _)| method == "HEAD"));
+    assert!(there.iter().any(|(method, _)| method == "GET"));
+    for (method, headers) in &first {
+        assert_eq!(header(headers, "x-api-key"), Some("the-key"), "{method}");
+    }
+    for (method, headers) in &there {
+        assert_eq!(header(headers, "x-api-key"), None, "{method}");
+        assert_eq!(header(headers, "range").is_some(), method == "GET", "{headers:?}");
+    }
 }

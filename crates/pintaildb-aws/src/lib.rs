@@ -27,7 +27,7 @@ use std::collections::HashMap;
 /// `load_aws_credentials`: what calling it says (`CreateAwsLegacyFunctionStubs`).
 pub const LOAD_AWS_CREDENTIALS_REMOVED: &str = "load_aws_credentials is no longer supported. Configure AWS \
      credentials with `CREATE SECRET cfg (TYPE S3, PROVIDER credential_chain)`. To use a named profile, add `CHAIN \
-     'config', PROFILE 'profile_name'`. See https://duckdb.org/docs/current/core_extensions/aws.";
+     'config', PROFILE 'profile_name'`.";
 
 /// `aws_default_credentials`: the setting that switches the default secrets on and off.
 pub const DEFAULT_CREDENTIALS_SETTING: &str = "aws_default_credentials";

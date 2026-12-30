@@ -1251,7 +1251,7 @@ impl<'a> Replay<'a> {
         };
         let table_key = key(&(table.schema.clone(), table.name.clone()));
         let (comment, column_comments) = (table.comment.clone(), table.column_comments.clone());
-        let type_dependencies = table.type_dependencies.clone();
+        let (type_dependencies, unclear_types) = (table.type_dependencies.clone(), table.unclear_types.clone());
         let mut columns = columns;
         for column in &mut columns {
             column.comment = column_comments
@@ -1264,7 +1264,8 @@ impl<'a> Replay<'a> {
             .create_table(&name, columns, generated, constraints, on_conflict)?
             .expect("OnCreateConflict::Error fails or creates");
         *entry.comment.lock() = comment;
-        schema.attach_type_dependencies(&entry, &type_dependencies);
+        self.catalog
+            .attach_used_types(&entry, &type_dependencies, &unclear_types);
         entry.set_source(disk.clone());
         // the deleted rows of the file are known only by scanning it
         let ids = entry.row_ids(0);
@@ -1379,10 +1380,11 @@ impl<'a> Replay<'a> {
                 name,
                 ty,
                 comment,
+                uses,
             } => {
                 // `ReplayCreateType` takes IGNORE_ON_CONFLICT: a type can be logged twice
                 let schema = self.catalog.schema_for(Some(&schema))?;
-                schema.create_type(&name, ty, OnCreateConflict::Ignore)?;
+                schema.create_type(&name, ty, uses, OnCreateConflict::Ignore)?;
                 if comment.is_some() {
                     schema.set_type_comment(&name, comment);
                 }

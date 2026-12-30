@@ -5,6 +5,8 @@
 mod box_renderer;
 mod commands;
 mod completion;
+mod context_completion;
+mod file_columns;
 mod highlight;
 mod renderers;
 mod shortcuts;
@@ -219,6 +221,9 @@ pub const SEP_SPACE: &str = " ";
 pub const SEP_COMMA: &str = ",";
 pub const SEP_CRLF: &str = "\r\n";
 pub const SEP_UNIT: &str = "\x1F";
+/// The names `.mode` takes.
+pub const OUTPUT_MODES: &str =
+    "ascii box column csv duckbox html insert json jsonlines latex line list markdown quote table tabs tcl trash";
 pub const SEP_RECORD: &str = "\x1E";
 
 impl Shell {
@@ -395,6 +400,16 @@ impl Shell {
         Ok(())
     }
 
+    /// The highlighter for help text: colors only when the output is a terminal, so a pipe or a file gets
+    /// plain text.
+    pub fn help_highlighter(&self) -> highlight::Highlighter {
+        let mut highlighter = self.highlighter.clone();
+        if !(matches!(self.out, Output::Stdout) && self.stdout_is_console) {
+            highlighter.set_enabled(false);
+        }
+        highlighter
+    }
+
     pub fn conn(&mut self) -> &mut Connection {
         if self.conn.is_none()
             && let Err(error) = self.open_db()
@@ -468,10 +483,9 @@ impl Shell {
         } else if c2 == 'j' && prefix_of("jsonlines") {
             self.mode = RenderMode::JsonLines;
         } else {
-            self.eprint(
-                "Error: mode should be one of: ascii box column csv duckbox html insert json jsonlines latex line \
-                 list markdown quote table tabs tcl trash \n",
-            );
+            let names: Vec<String> = OUTPUT_MODES.split(' ').map(String::from).collect();
+            let candidates = pintaildb_common::string_util::candidates_error_message(&names, mode_name, "Did you mean");
+            self.eprint(&format!("Error: mode should be one of: {OUTPUT_MODES} {candidates}\n"));
             return false;
         }
         true
@@ -772,6 +786,11 @@ impl Shell {
                 }
                 break;
             };
+            // `help`, `exit` and `quit` alone at the prompt mean the dot commands
+            let line = match bare_command(&line) {
+                Some(command) if interactive && sql.is_empty() => command.to_string(),
+                _ => line,
+            };
             if interactive && line == "\u{3}" {
                 // Ctrl-C: the statement typed so far is dropped
                 sql.clear();
@@ -1025,6 +1044,15 @@ pub trait LineSource {
     fn add_history(&mut self, _entry: &str) {}
 }
 
+/// The dot command a line means that is only the word `help`, `exit` or `quit`: no SQL statement starts
+/// with one of them.
+fn bare_command(line: &str) -> Option<&'static str> {
+    let word = line.trim().trim_end_matches(';').trim_end();
+    [".help", ".exit", ".quit"]
+        .into_iter()
+        .find(|command| word.eq_ignore_ascii_case(&command[1..]))
+}
+
 /// Input from a file or a pipe.
 pub struct ReaderInput<R: BufRead>(pub R);
 
@@ -1052,6 +1080,8 @@ struct EditorHelper {
     /// the shell's connection, lent for the time of one `readline` so Tab can run
     /// `sql_auto_complete` on it
     conn: std::cell::RefCell<Option<Connection>>,
+    /// a second connection to the database, on which Tab reads the columns of files
+    reader: std::cell::RefCell<Option<Connection>>,
     /// the lines of the statement before the one being edited, each with its `\n`
     pending: String,
     /// what the last Tab offered, to find the inserted one again in `update`
@@ -1073,7 +1103,11 @@ impl rustyline::completion::Completer for EditorHelper {
         } else {
             (format!("{}{}", self.pending, &line[..pos]), self.pending.len())
         };
-        let found = completion::completions(self.conn.borrow_mut().as_mut(), &text);
+        let found = completion::completions(
+            self.conn.borrow_mut().as_mut(),
+            self.reader.borrow_mut().as_mut(),
+            &text,
+        );
         // a completion can only change the line being edited
         let found = found.into_iter().filter(|c| c.start >= offset).collect();
         let (start, mut offered) = completion::offered(found, &text);
@@ -1136,6 +1170,7 @@ impl Interactive {
         editor.set_helper(Some(EditorHelper {
             highlighter,
             conn: std::cell::RefCell::new(None),
+            reader: std::cell::RefCell::new(None),
             pending: String::new(),
             offered: std::cell::RefCell::new(Vec::new()),
         }));
@@ -1162,6 +1197,7 @@ impl LineSource for Interactive {
     fn next_line_in(&mut self, shell: &mut Shell, pending: &str) -> Option<String> {
         if let Some(helper) = self.editor.helper_mut() {
             *helper.conn.get_mut() = shell.conn.take();
+            *helper.reader.get_mut() = shell.db.as_ref().and_then(|db| db.connect().ok());
             helper.pending = if pending.is_empty() {
                 String::new()
             } else {
@@ -1169,6 +1205,9 @@ impl LineSource for Interactive {
             };
         }
         let line = self.next_line(!pending.is_empty());
+        if let Some(helper) = self.editor.helper_mut() {
+            *helper.reader.get_mut() = None;
+        }
         if let Some(conn) = self.editor.helper_mut().and_then(|helper| helper.conn.get_mut().take()) {
             shell.conn = Some(conn);
         }
@@ -1408,7 +1447,7 @@ const fn opt(
 const OPTIONS: &[CliOption] = &[
     opt("ascii", 0, "", "set output mode to 'ascii'"),
     opt("bail", 0, "", "stop after hitting an error"),
-    opt("batch", 0, "", "force batch I/O'"),
+    opt("batch", 0, "", "force batch I/O"),
     opt("box", 0, "", "set output mode to 'box'"),
     opt("column", 0, "", "set output mode to 'column'"),
     opt("cmd", 1, "COMMAND", "run \"COMMAND\" before reading stdin"),
@@ -1469,7 +1508,7 @@ fn find_option(name: &str) -> Option<&'static CliOption> {
 /// `ShellState::PrintUsage`.
 fn usage(program: &str) -> String {
     let mut text = format!(
-        "Usage: {program} [OPTIONS] FILENAME [SQL]\nFILENAME is the name of an PintailDB database. A new database is \
+        "Usage: {program} [OPTIONS] FILENAME [SQL]\nFILENAME is the name of a PintailDB database. A new database is \
          created\nif the file does not previously exist. Defaults to :memory:.\nOPTIONS include:\n"
     );
     for option in OPTIONS {
@@ -1728,6 +1767,16 @@ mod tests {
         assert!(!sql_is_complete("select $$ ; "));
         assert!(sql_is_complete("select $x$ ; $x$;"));
         assert!(!sql_is_complete("select 1"));
+    }
+
+    #[test]
+    fn help_exit_and_quit_need_no_dot() {
+        assert_eq!(bare_command("help"), Some(".help"));
+        assert_eq!(bare_command("  EXIT; "), Some(".exit"));
+        assert_eq!(bare_command("quit ;"), Some(".quit"));
+        assert_eq!(bare_command("exit 1"), None);
+        assert_eq!(bare_command("select help"), None);
+        assert_eq!(bare_command(""), None);
     }
 
     #[test]

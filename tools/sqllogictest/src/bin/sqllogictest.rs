@@ -220,6 +220,7 @@ fn valid_cost_profile(text: &str) -> bool {
         "storage_mbps",
         "cpu_mrows",
         "group_mrows",
+        "scan_group_mvalues",
         "net_mbps",
         "memory_mb",
         "memory_here_mb",

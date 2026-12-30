@@ -1042,12 +1042,29 @@ pub(super) fn type_info(
     schema: &SchemaCatalogEntry,
     name: String,
     logical_type: LogicalType,
+    uses: Vec<(Arc<SchemaCatalogEntry>, String)>,
 ) -> g::CreateInfo {
     let comment = schema.type_comment(&name);
     let path = entry_path(catalog, schema, &name);
     let kind = g::CreateInfoKind::CreateTypeInfo(g::CreateTypeInfo { name, logical_type });
     let mut info = to_stored::create_info(catalog_type::TYPE_ENTRY, path, kind);
     info.comment = comment.map(Value::varchar);
+    let set = uses.into_iter().map(|(holder, name)| g::LogicalDependency {
+        entry: g::CatalogEntryInfo {
+            type_: catalog_type::TYPE_ENTRY,
+            // what versions before v2.0.0 have, and what the others do
+            schema: holder.name.clone(),
+            schema_path: holder.path.clone(),
+            name,
+            table: None,
+        },
+        catalog: catalog.to_string(),
+        flags: None,
+    });
+    let set: Vec<_> = set.collect();
+    if !set.is_empty() {
+        info.dependencies = Some(g::LogicalDependencyList { set });
+    }
     info
 }
 
@@ -1193,10 +1210,16 @@ pub(super) fn stored_column(column: &crate::catalog::LogicalColumn<'_>) -> Resul
     })
 }
 
+/// The tag of a table that may use a type, before the name of the type. An older version had not said in which schema
+/// the type is. A dependency would be certain, and one without a schema keeps the C++ baseline from opening the file.
+pub(super) const UNCLEAR_TYPE_TAG: &str = "pintaildb_unclear_type:";
+
+/// `types` is the catalog that has the user types of the columns, where their dependencies are wanted.
 pub(super) fn table_info(
     catalog: &str,
     schema: &SchemaCatalogEntry,
     table: &TableCatalogEntry,
+    types: Option<&Catalog>,
 ) -> Result<g::CreateInfo> {
     let mut columns = Vec::with_capacity(table.columns.len());
     let mut constraints = Vec::new();
@@ -1291,30 +1314,30 @@ pub(super) fn table_info(
         kind,
     );
     info.comment = table.comment.lock().clone().map(Value::varchar);
-    // `LogicalDependencyList`: the user types its columns name
-    let mut types: Vec<String> = Vec::new();
-    for (_, name) in table.type_dependencies.lock().iter() {
-        if !types.contains(name) {
-            types.push(name.clone());
-        }
-    }
-    if !types.is_empty() {
-        info.dependencies = Some(g::LogicalDependencyList {
-            set: types
-                .iter()
-                .map(|name| g::LogicalDependency {
-                    entry: g::CatalogEntryInfo {
-                        type_: catalog_type::TYPE_ENTRY,
-                        schema: schema.name.clone(),
-                        name: name.clone(),
-                        schema_path: Vec::new(),
-                        table: None,
-                    },
-                    catalog: catalog.to_string(),
-                    flags: None,
-                })
-                .collect(),
-        });
+    // `LogicalDependencyList`: the user types its columns name. The C++ baseline opens no file with one it doesn't find
+    let used = table.type_dependencies.lock();
+    let unclear = types.map(|types| types.unclear_types(&used)).unwrap_or_default();
+    let tag = |name: String| (format!("{UNCLEAR_TYPE_TAG}{name}"), String::new());
+    info.tags.extend(unclear.into_iter().map(tag));
+    let set: Vec<_> = types
+        .map(|types| types.stored_types(&used))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(holder, name)| g::LogicalDependency {
+            entry: g::CatalogEntryInfo {
+                type_: catalog_type::TYPE_ENTRY,
+                // what versions before v2.0.0 have, and what the others do
+                schema: holder.name.clone(),
+                schema_path: holder.path.clone(),
+                name,
+                table: None,
+            },
+            catalog: catalog.to_string(),
+            flags: None,
+        })
+        .collect();
+    if !set.is_empty() {
+        info.dependencies = Some(g::LogicalDependencyList { set });
     }
     Ok(info)
 }
@@ -3708,7 +3731,14 @@ impl<'a> Writer<'a> {
         let mut all_whole = existing.is_some();
         for group in plan_groups(&ids, size, self.vacuum_tasks, dense, keep_ids) {
             let start = std::time::Instant::now();
-            let (written, end, whole) = self.write_group(table, &group, &ids, &mut rows, indexes, &mut statistics)?;
+            let (written, end, whole) = self
+                .write_group(table, &group, &ids, &mut rows, indexes, &mut statistics)
+                .map_err(|mut error| {
+                    if error.kind == ErrorKind::DataCorruption {
+                        error.message = format!("Table \"{}\": {}", table.name, error.message);
+                    }
+                    error
+                })?;
             all_whole &= whole;
             if group.merged {
                 vacuum_time += start.elapsed();
@@ -3788,11 +3818,9 @@ impl<'a> Writer<'a> {
         for schema in schemas {
             entries.push(self.simple_entry(catalog_type::SCHEMA_ENTRY, schema_info(name, &schema.path)));
         }
-        for schema in schemas {
-            for (type_name, logical_type) in schema.type_entries() {
-                let info = type_info(name, schema, type_name, logical_type);
-                entries.push(self.simple_entry(catalog_type::TYPE_ENTRY, info));
-            }
+        for (schema, type_name, logical_type, uses) in crate::catalog::types_after_used(schemas) {
+            let info = type_info(name, &schema, type_name, logical_type, uses);
+            entries.push(self.simple_entry(catalog_type::TYPE_ENTRY, info));
         }
         for schema in schemas {
             for sequence in schema.sequence_entries() {
@@ -3825,7 +3853,7 @@ impl<'a> Writer<'a> {
         }
         for position in parents_first(&tables) {
             let table = &tables[position];
-            let info = table_info(&name, schema, table)?;
+            let info = table_info(&name, schema, table, Some(self.catalog))?;
             let mut indexes = TableIndex::all_of(table, self.block_size, self.version);
             let (pointer, rows, next_row_id) = self.write_table_data(table, &mut indexes)?;
             let mut storage = Vec::with_capacity(indexes.len());

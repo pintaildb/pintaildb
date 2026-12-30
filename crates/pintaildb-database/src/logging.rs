@@ -223,8 +223,7 @@ impl ClientContext {
                     "",
                     LogLevel::Warning,
                     "The logging settings have been changed so you may lose warnings printed in the CLI.\nTo \
-                     continue printing warnings to the console, set storage='shell_log_storage'.\nFor more info \
-                     see https://duckdb.org/docs/current/operations_manual/logging/overview.",
+                     continue printing warnings to the console, set storage='shell_log_storage'.",
                 )?;
                 self.log_manager()
                     .enable_logging(call.config, &call.types, &call.storage_config)?;

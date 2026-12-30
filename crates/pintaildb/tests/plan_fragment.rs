@@ -5,7 +5,7 @@
 use pintaildb::{Connection, Database, Error, ErrorKind};
 use pintaildb_common::interrupt::InterruptState;
 use pintaildb_core::execution::exchange::forced::{JoinStrategy, with_forced_join_strategy, with_forced_partitions};
-use pintaildb_core::execution::exchange::workers::{LocalWorkers, Ran, Work, Workers};
+use pintaildb_core::execution::exchange::workers::{LocalWorkers, Ran, Reports, Work, Workers};
 use pintaildb_core::execution::exchange::{ExchangeId, ExchangeTransport};
 use pintaildb_core::planner::fragment::{take_counts, with_verification};
 use pintaildb_core::planner::logical::{ExchangePartitioning, LogicalOperator};
@@ -385,7 +385,7 @@ impl Workers for Losing {
         self.workers.byte_cap(partitioning)
     }
 
-    fn run(&self, work: &Work, interrupt: InterruptState) -> pintaildb::Result<Ran> {
+    fn run(&self, work: &Work, interrupt: InterruptState, reports: Option<&Reports>) -> pintaildb::Result<Ran> {
         let loses = {
             let mut lost = self.lost.lock().unwrap();
             let lost = lost.entry(work.query).or_default();
@@ -396,7 +396,7 @@ impl Workers for Losing {
         if loses && !self.late {
             return Err(self.lose(work));
         }
-        let ran = self.workers.run(work, interrupt)?;
+        let ran = self.workers.run(work, interrupt, reports)?;
         if loses { Err(self.lose(work)) } else { Ok(ran) }
     }
 }
@@ -444,7 +444,7 @@ impl Workers for Gone {
         self.workers.can_run(plan)
     }
 
-    fn run(&self, _work: &Work, _interrupt: InterruptState) -> pintaildb::Result<Ran> {
+    fn run(&self, _work: &Work, _interrupt: InterruptState, _reports: Option<&Reports>) -> pintaildb::Result<Ran> {
         *self.asked.lock().unwrap() += 1;
         Ok(Ran::Nowhere)
     }
@@ -687,4 +687,38 @@ fn a_plan_the_format_cannot_hold_runs_as_it_is() {
         rows(&mut connection, "SELECT count(*) FROM t"),
         vec![vec!["2".to_string()]]
     );
+}
+
+/// What `EXPLAIN ANALYZE` shows counts each row once: also where a cut ran again because a worker was lost, and where no
+/// worker was left and it ran in the coordinator's process.
+#[test]
+fn a_profile_counts_the_rows_of_a_cut_once() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let sql = "EXPLAIN ANALYZE SELECT i % 3 AS g, count(*) FROM range(3000) r(i) GROUP BY g";
+    let mut counted = |workers: Option<Arc<dyn Workers>>| {
+        connection.set_workers(workers);
+        let plan = with_forced_partitions(Some(2), || rows(&mut connection, sql))
+            .concat()
+            .join("\n");
+        let lines = plan
+            .lines()
+            .map(|line| line.trim_matches(|c: char| !c.is_alphanumeric()));
+        let rows: Vec<String> = lines
+            .filter(|line| line.ends_with(" rows"))
+            .map(str::to_string)
+            .collect();
+        assert!(rows.contains(&"3,000 rows".to_string()), "{plan}");
+        assert!(!plan.contains("not counted"), "{plan}");
+        rows
+    };
+    let expected = counted(None);
+    let workers = Arc::new(database.local_workers(2, 1));
+    assert_eq!(counted(Some(Arc::clone(&workers) as Arc<dyn Workers>)), expected);
+    assert_eq!(counted(Some(Losing::new(&workers, 1))), expected);
+    let gone = Gone {
+        workers: database.local_workers(1, 1),
+        asked: Mutex::default(),
+    };
+    assert_eq!(counted(Some(Arc::new(gone))), expected);
 }

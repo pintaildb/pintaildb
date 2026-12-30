@@ -16,9 +16,10 @@ use parking_lot::{Condvar, Mutex};
 use pintaildb_common::file_system::{ReadGrant, has_glob, is_remote};
 use pintaildb_common::interrupt::{self, InterruptState};
 use pintaildb_common::{Error, ErrorKind, Result};
-use pintaildb_core::execution::exchange::workers::{Ran, Work, Workers};
+use pintaildb_core::execution::exchange::workers::{Ran, Reports, Work, Workers};
 use pintaildb_core::execution::exchange::{ExchangeId, ExchangeTransport, InMemoryTransport, is_echo};
 use pintaildb_core::execution::file_system::{StatementFiles, current_file_system, with_file_system};
+use pintaildb_core::execution::file_versions::{self, SeenFiles, SeenVersion};
 use pintaildb_core::optimizer::distribute_cost::ClusterProfile;
 use pintaildb_core::planner::envelope::{build_id, find_files, scanned_paths};
 use pintaildb_core::planner::logical::LogicalOperator;
@@ -417,6 +418,7 @@ impl Cluster {
         work: &Work,
         members: &BTreeMap<String, Member>,
         grants: &[ReadGrant],
+        profiled: bool,
     ) -> Result<BTreeMap<String, Run>> {
         let addresses: Vec<&String> = members.keys().collect();
         let place = |copy: usize| addresses[copy % addresses.len()];
@@ -442,6 +444,7 @@ impl Cluster {
             fragments: Vec::new(),
             outputs: Vec::new(),
             grants: Vec::new(),
+            profiled,
         };
         for (&exchange, by_worker) in &writers {
             let spec = spec(exchange)?;
@@ -459,7 +462,7 @@ impl Cluster {
             }
         }
         let mut reads: BTreeMap<&String, BTreeSet<&String>> = BTreeMap::new();
-        for fragment in &work.fragments {
+        for (number, fragment) in work.fragments.iter().enumerate() {
             reads.entry(place(fragment.copy)).or_default().extend(&fragment.files);
             let inputs = fragment.reads.iter().map(|&(exchange, partition)| {
                 let spec = spec(exchange)?;
@@ -482,6 +485,7 @@ impl Cluster {
                 .push(RunFragment {
                     envelope: fragment.bytes.clone(),
                     inputs,
+                    number: number as u64,
                 });
         }
         for (address, share) in &mut shares {
@@ -575,6 +579,7 @@ impl Cluster {
         members: &BTreeMap<String, Member>,
         shares: BTreeMap<String, Run>,
         interrupt: &InterruptState,
+        reports: Option<&Reports>,
     ) -> Result<()> {
         let gather = ExchangeId {
             query: work.query,
@@ -598,6 +603,14 @@ impl Cluster {
         if !granted.is_empty() {
             renewals.spawn(Self::keep_granted(granted, current_file_system(), self.granted_for()));
         }
+        // every worker has to find the same version of a file, and of a local one that which the plan was made with
+        let seen = &SeenFiles::default();
+        let planned = &work
+            .fragments
+            .iter()
+            .flat_map(|fragment| &fragment.planned)
+            .map(|(path, version)| (path.as_str(), version))
+            .collect::<BTreeMap<&str, &SeenVersion>>();
         let mut parts: FuturesUnordered<BoxFuture<'_, std::result::Result<(), Failed>>> = FuturesUnordered::new();
         for (address, share) in shares {
             let peer = members[&address].peer.clone();
@@ -623,14 +636,29 @@ impl Cluster {
             }
             parts.push(Box::pin(async move {
                 match peer.act::<Outcome>(RUN, &share).await {
-                    Ok(outcome) => outcome.into_result().map_err(|error| {
-                        // a worker that could not read from another says less than what became of that one
-                        if is_echo(&error) || error.kind == ErrorKind::Connection {
-                            Failed::of_another(error)
-                        } else {
-                            Failed::itself(error)
-                        }
-                    }),
+                    Ok(outcome) => outcome
+                        .into_result()
+                        .and_then(|(did, files)| {
+                            for (path, version) in files {
+                                file_versions::check_content(&path, planned.get(path.as_str()).copied(), &version)?;
+                                seen.note(&path, version)?;
+                            }
+                            for (number, report) in did {
+                                let number = usize::try_from(number).unwrap_or(usize::MAX);
+                                if let Some(reports) = reports.filter(|_| number < work.fragments.len()) {
+                                    reports.add(number, report);
+                                }
+                            }
+                            Ok(())
+                        })
+                        .map_err(|error| {
+                            // a worker that could not read from another says less than what became of that one
+                            if is_echo(&error) || error.kind == ErrorKind::Connection {
+                                Failed::of_another(error)
+                            } else {
+                                Failed::itself(error)
+                            }
+                        }),
                     Err(status) => {
                         if is_gone(&status) {
                             tracing::warn!("the worker at {address} was lost while it ran a query");
@@ -715,7 +743,7 @@ impl Workers for Cluster {
         })
     }
 
-    fn run(&self, work: &Work, interrupt: InterruptState) -> Result<Ran> {
+    fn run(&self, work: &Work, interrupt: InterruptState, reports: Option<&Reports>) -> Result<Ran> {
         let runtime = self
             .runtime
             .as_ref()
@@ -724,9 +752,9 @@ impl Workers for Cluster {
             let Some((members, grants)) = members else {
                 return Ok(Ran::Nowhere);
             };
-            let shares = self.shares(work, &members, &grants)?;
+            let shares = self.shares(work, &members, &grants, reports.is_some())?;
             self.sent.fetch_add(work.fragments.len(), Ordering::Relaxed);
-            runtime.block_on(self.run_shares(work, &members, shares, &interrupt))?;
+            runtime.block_on(self.run_shares(work, &members, shares, &interrupt, reports))?;
             Ok(Ran::OnWorkers)
         });
         if let Err(error) = &result {

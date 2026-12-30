@@ -311,6 +311,15 @@ impl PhysicalWindow {
             1
         };
         let threads = if count >= PARALLEL_ROWS { allowed } else { 1 };
+        // where the rows can't go to files, the window stays within the memory limit or fails
+        let memory = temporary::current();
+        let mut work = (!memory.can_spill()).then(|| memory.held(MemoryTag::Window));
+        if work.is_some() {
+            // the rows and their copy in joined columns, which are only counted while nothing else needs the room, and
+            // what the output keeps of each
+            let rows: usize = chunks.iter().map(temporary::estimated_bytes).sum();
+            hold(&mut work, 2 * rows + count * output_bytes(&self.windows))?;
+        }
         // windows over the same partitions and orders share their sort
         let mut sorts: HashMap<String, Arc<Sorted>> = HashMap::new();
         let mut results = Vec::with_capacity(self.windows.len());
@@ -350,6 +359,7 @@ impl PhysicalWindow {
                         Some(sorted) => sorted,
                         None => Sorted::new(window, &chunks, count, threads)?,
                     };
+                    hold(&mut work, sorted.memory_bytes())?;
                     let sorted = Arc::new(sorted);
                     sorts.insert(key, sorted.clone());
                     sorted
@@ -357,6 +367,9 @@ impl PhysicalWindow {
             };
             crate::execution::interrupt::check()?;
             let inputs = Inputs::new(window, &chunks, count, threads)?;
+            // the arguments and the frames' index go once the window is done
+            let kept = work.as_ref().map(temporary::Held::bytes);
+            hold(&mut work, inputs.memory_bytes(count))?;
             // a part with more rows than a thread's share has one partition, or few: the threads work on it together,
             // and on the others each on its own
             let together = |part: &Part| threads > 1 && part.range.len() >= PARALLEL_ROWS.max(count / threads);
@@ -381,6 +394,10 @@ impl PhysicalWindow {
             }
             let parts: Pieces = parts.into_iter().flatten().collect();
             results.push((sorted.clone(), parts));
+            drop(inputs);
+            if let (Some(held), Some(kept)) = (&mut work, kept) {
+                held.set(kept, String::new)?;
+            }
             if at == most_orders {
                 first_order = Some(sorted);
             }
@@ -545,6 +562,20 @@ impl PhysicalWindow {
             _memory: memory,
         })
     }
+}
+
+/// Takes `bytes` more for the work on the rows from the memory limit, or fails with C++'s out-of-memory error. `work`
+/// is `None` where the rows can go to files, which keeps them within the limit.
+fn hold(work: &mut Option<temporary::Held>, bytes: usize) -> Result<()> {
+    match work {
+        Some(held) => held.set(held.bytes() + bytes, || temporary::block_error(bytes)),
+        None => Ok(()),
+    }
+}
+
+/// What `keys` take.
+fn keys_bytes(keys: &SortKeys) -> usize {
+    keys.iter().map(|key| key.len() + size_of::<usize>()).sum()
 }
 
 /// The bytes that sorting and evaluating `windows` hold at once for each row, besides the row and its copy in joined
@@ -1163,6 +1194,19 @@ struct Sorted {
     parts: Vec<Part>,
 }
 
+impl Sorted {
+    /// What the order of the rows takes.
+    fn memory_bytes(&self) -> usize {
+        let peers = |part: &Part| match &part.peers {
+            Peers::Each => 0,
+            Peers::Of(peers) => peers.len() * size_of::<(usize, usize)>(),
+        };
+        self.rows.len() * size_of::<usize>()
+            + keys_bytes(&self.order_keys)
+            + self.parts.iter().map(peers).sum::<usize>()
+    }
+}
+
 /// Partitions that follow each other, which one thread evaluates. Its positions count from its first.
 #[derive(Debug)]
 struct Part {
@@ -1643,6 +1687,23 @@ struct Inputs {
 }
 
 impl Inputs {
+    /// What the arguments of a window over `count` rows take while it is evaluated, and the index of its frames.
+    fn memory_bytes(&self, count: usize) -> usize {
+        // a part works on its own copies, by position
+        let values: usize = self
+            .children
+            .iter()
+            .map(|child| 2 * child.len() * size_of::<Value>())
+            .sum();
+        let keys = self.arg_keys.as_ref().map_or(0, |keys| {
+            // each copy is a `Vec` of its own
+            2 * keys_bytes(keys) + keys.len() * size_of::<Vec<u8>>()
+        });
+        // the frame of each row, and an order of the rows with the place of each in it
+        let index = count * (size_of::<(usize, usize)>() + 4 * size_of::<u32>());
+        values + keys + index
+    }
+
     fn new(window: &BoundWindow, chunks: &[DataChunk], count: usize, threads: usize) -> Result<Self> {
         let mut children = Vec::new();
         let mut input = None;

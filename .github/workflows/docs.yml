@@ -3,8 +3,8 @@ name: Docs
 # Builds the documentation site in docs/site (SvelteKit, from the Markdown pages in docs/manual/src), with its
 # Pagefind search index. It publishes it to GitHub Pages (https://pintaildb.github.io/pintaildb/) only for a release:
 # when the v* tag of the newest version is pushed, or when run by hand. A fix for an older release line leaves the site as
-# it is. A push to main publishes nothing; pull requests only check that it builds. The build fails on a link to a page or
-# heading that doesn't exist.
+# it is. A push to main and a pull request only check that it builds. The build fails on a link to a page or heading that
+# doesn't exist.
 on:
   push:
     branches: [main]
@@ -27,12 +27,14 @@ jobs:
       publish: ${{ steps.publish.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
-      - name: Is this the newest version?
+      - name: Is this the tag of the newest version, or a run by hand?
         id: publish
         if: github.event_name != 'pull_request'
         run: |
-          publish=true
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
+          publish=false
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            publish=true
+          elif [ "$GITHUB_REF_TYPE" = tag ]; then
             git ls-remote --tags origin 'v*' > "$RUNNER_TEMP/tags"
             publish=$(tools/is_latest_release.sh "$GITHUB_REF_NAME" < "$RUNNER_TEMP/tags")
           fi

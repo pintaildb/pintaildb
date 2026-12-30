@@ -28,7 +28,7 @@ It goes to `~/.local/bin`, or to `/usr/local/bin` when run as root (`| sudo bash
 to another directory, or another release, set these for `bash`:
 
 ```bash
-wget -qO- https://pintaildb.github.io/pintaildb/install.sh | PINTAILDB_INSTALL_DIR=~/bin PINTAILDB_VERSION=0.3.0 bash
+wget -qO- https://pintaildb.github.io/pintaildb/install.sh | PINTAILDB_INSTALL_DIR=~/bin PINTAILDB_VERSION=0.3.2 bash
 ```
 
 On Linux x86_64 the script installs the build for x86-64-v3 processors where the processor has all of it (AVX2, BMI2,
@@ -89,6 +89,27 @@ Or build it from the repository root with its `Dockerfile`:
 
 ```bash
 docker build -t pintaildb-server .
+```
+
+## Shell with Docker
+
+Each release after 0.3 also publishes an image of the shell, `pintaildb`:
+
+```bash
+docker run --rm -it pintaildb/pintaildb-cli
+```
+
+To work on files of your own, mount their folder at `/data`, where the shell starts:
+
+```bash
+docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD:/data" pintaildb/pintaildb-cli shop.db
+```
+
+Its [page on Docker Hub](https://hub.docker.com/r/pintaildb/pintaildb-cli) shows how to run a script, use a pipe and open
+the notebook. To build it from the repository root:
+
+```bash
+docker build -f Dockerfile.cli -t pintaildb-cli .
 ```
 
 ## Check that it works

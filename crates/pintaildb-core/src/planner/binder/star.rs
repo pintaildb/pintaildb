@@ -3,15 +3,25 @@
 //! `*`, `COLUMNS(...)` and `*COLUMNS(...)`: what they stand for in a select list.
 
 use super::expression::without_aliases;
-use super::{Binder, binder_error};
+use super::{Binder, Binding, binder_error};
+use crate::catalog::MacroCatalogEntry;
 use crate::execution::expression_executor::evaluate_scalar;
+use crate::planner::expression::{BoundExpr, ColumnBinding};
+use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
 use pintaildb_common::Result;
 use pintaildb_common::string_util::{candidates_message, similarity_rating, top_n_strings};
-use pintaildb_common::types::LogicalTypeId;
+use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_parser::ast::{Expr, ExprKind, FunctionExpr, Literal, LiteralKind, OperatorType, StarExpr};
+use pintaildb_parser::ast::{JoinRefType, JoinType, MacroBody, ResultModifier, SelectNode, TableRef, TableRefKind};
 use pintaildb_parser::transformer::visit_expr_mut;
 use regex::Regex;
+use std::sync::Arc;
+
+/// Whether the relation has a row id that no column hides (`GetRowIdColumn`). It is only NULL for NULL-extended rows.
+fn has_row_id(binding: &Binding) -> bool {
+    binding.row_id.is_some() && binding.column_index("rowid").is_none()
+}
 
 fn is_plain_star(expr: &Expr) -> bool {
     matches!(&expr.kind, ExprKind::Star(star) if !star.columns && star.expr.is_none())
@@ -164,20 +174,69 @@ fn replace_columns_alias(alias: &str, column: &str, regex: Option<&Regex>) -> Re
     Ok(result)
 }
 
-pub(super) fn is_qualified_count_star(expr: &Expr) -> bool {
-    let ExprKind::Function(function) = &expr.kind else {
-        return false;
-    };
-    if !function.name.name.eq_ignore_ascii_case("count") || function.distinct || function.args.len() != 1 {
-        return false;
+/// As the name of a column after the table index of a relation: the column that is `true` in each of its rows, so that it
+/// is NULL only in the rows an outer or positional join made up. No other name leads to it.
+pub(super) const ROW_MARK: &str = "\u{1}*";
+
+/// The names that a SELECT counts the rows of by `count(name.*)`: relations or STRUCT columns.
+#[derive(Default)]
+pub(super) struct RowMarks {
+    counted: Vec<String>,
+    /// whether the relation being bound is on a side of a join that can be NULL-extended
+    extended: bool,
+}
+
+/// Where the row marks of the relations are, by the table index of the relation.
+pub(super) type MarkColumns = std::collections::HashMap<usize, usize>;
+
+/// Whether a FROM clause has an outer or positional join.
+fn extends_rows(table: &TableRef) -> bool {
+    match &table.kind {
+        TableRefKind::Join(join) => {
+            join.ref_type == JoinRefType::Positional
+                || matches!(
+                    join.join_type,
+                    JoinType::Left | JoinType::Right | JoinType::Outer | JoinType::Single
+                )
+                || extends_rows(&join.left)
+                || extends_rows(&join.right)
+        }
+        _ => false,
     }
-    matches!(&function.args[0].expr.kind, ExprKind::Star(star)
-        if !star.columns
-            && star.expr.is_none()
-            && !star.relation_name.is_empty()
-            && star.exclude_list.is_empty()
-            && star.replace_list.is_empty()
-            && star.rename_list.is_empty())
+}
+
+/// The `name` of a `count(name.*)`, with OVER or without.
+fn counted_relation(expr: &Expr) -> Option<String> {
+    let (name, distinct, args) = match &expr.kind {
+        ExprKind::Function(function) => (&function.name.name, function.distinct, &function.args),
+        ExprKind::Window(window) => (&window.name.name, window.distinct, &window.args),
+        _ => return None,
+    };
+    match args.as_slice() {
+        [argument] if !distinct && name.eq_ignore_ascii_case("count") => qualified_star(&argument.expr).cloned(),
+        _ => None,
+    }
+}
+
+/// The `name` of a plain `name.*`.
+fn qualified_star(expr: &Expr) -> Option<&String> {
+    match &expr.kind {
+        ExprKind::Star(star)
+            if !star.columns
+                && star.expr.is_none()
+                && !star.relation_name.is_empty()
+                && star.exclude_list.is_empty()
+                && star.replace_list.is_empty()
+                && star.rename_list.is_empty() =>
+        {
+            Some(&star.relation_name)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn is_qualified_count_star(expr: &Expr) -> bool {
+    matches!(expr.kind, ExprKind::Function(_)) && counted_relation(expr).is_some()
 }
 
 /// The table that a `COLUMNS` selects from: its own (`t.COLUMNS(...)`), or that of the stars in its argument, which are
@@ -206,8 +265,124 @@ fn columns_relation(own: &str, argument: &mut Expr) -> Result<Option<String>> {
 }
 
 impl Binder<'_> {
+    /// What the SELECT counts by `count(name.*)`, itself or in a macro it calls: nothing unless its FROM clause has a join
+    /// that NULL-extends rows.
+    pub(super) fn row_marks_of(&self, node: &SelectNode, modifiers: &[ResultModifier]) -> RowMarks {
+        let mut marks = RowMarks::default();
+        if !extends_rows(&node.from_table) {
+            return marks;
+        }
+        let mut expressions: Vec<Expr> = node.select_list.clone();
+        expressions.extend(node.having.iter().chain(&node.qualify).map(|e| (**e).clone()));
+        for modifier in modifiers {
+            match modifier {
+                ResultModifier::Order(orders) => expressions.extend(orders.iter().map(|order| order.expr.clone())),
+                ResultModifier::Distinct(targets) => expressions.extend(targets.iter().cloned()),
+                ResultModifier::Limit { .. } => {}
+            }
+        }
+        let mut macros: Vec<Arc<MacroCatalogEntry>> = Vec::new();
+        while let Some(mut expression) = expressions.pop() {
+            let mut bodies = Vec::new();
+            visit_expr_mut(&mut expression, &mut |e| {
+                if let Some(relation) = counted_relation(e) {
+                    marks.counted.push(relation);
+                    return;
+                }
+                let name = match &e.kind {
+                    ExprKind::Function(function) if !function.is_operator => &function.name,
+                    ExprKind::Window(window) => &window.name,
+                    _ => return,
+                };
+                // (a name that is an error is one when it is bound)
+                if let Ok(Some(entry)) = self.find_macro(name, false)
+                    && !macros.iter().any(|seen| Arc::ptr_eq(seen, &entry))
+                {
+                    bodies.extend(entry.macros.iter().filter_map(|function| match &function.body {
+                        MacroBody::Scalar(body) => Some((**body).clone()),
+                        _ => None,
+                    }));
+                    macros.push(entry);
+                }
+            });
+            expressions.append(&mut bodies);
+        }
+        marks
+    }
+
+    /// Binds a side of a join, which the join can NULL-extend or not.
+    pub(super) fn bind_join_side(&mut self, side: &TableRef, extended: bool) -> Result<LogicalOperator> {
+        let around = self.row_marks.extended;
+        self.row_marks.extended |= extended;
+        let plan = self.bind_table_ref(side);
+        self.row_marks.extended = around;
+        plan
+    }
+
+    /// `BindRowPresence`: puts a projection with a [`ROW_MARK`] around the relation just bound, if its rows are counted
+    /// and it has no row id to count them by.
+    pub(super) fn mark_rows(&mut self, plan: LogicalOperator, before: usize) -> LogicalOperator {
+        let [binding] = &self.bind_context.bindings[before..] else {
+            return plan;
+        };
+        let counted = |name: &String| binding.alias.eq_ignore_ascii_case(name) || binding.column_index(name).is_some();
+        if !self.row_marks.extended || has_row_id(binding) || !self.row_marks.counted.iter().any(counted) {
+            return plan;
+        }
+        let columns = plan.column_bindings();
+        let in_order = |(at, column): (usize, &ColumnBinding)| *column == ColumnBinding::new(binding.table_index, at);
+        if !columns.iter().enumerate().all(in_order) {
+            return plan;
+        }
+        let mark = columns.len();
+        let mut expressions: Vec<BoundExpr> = columns
+            .into_iter()
+            .zip(plan.types())
+            .map(|(column, ty)| {
+                let name = binding.names.get(column.column_index).cloned().unwrap_or_default();
+                BoundExpr::column_ref(column, ty, name)
+            })
+            .collect();
+        expressions.push(BoundExpr::constant(Value::boolean(true)));
+        let table_index = self.generate_table_index();
+        let binding = self.bind_context.bindings.last_mut().expect("one was added");
+        let inner = std::mem::replace(&mut binding.table_index, table_index);
+        self.mark_columns.insert(table_index, mark);
+        // a scan that is told which of its columns are read is still told
+        if let Some(order) = self.column_orders.get(&inner).cloned() {
+            self.column_orders.insert(table_index, order);
+        }
+        LogicalOperator::new(
+            LogicalOperatorKind::Projection {
+                table_index,
+                expressions,
+            },
+            vec![plan],
+        )
+    }
+
+    /// The mark of the relation with this table index, called `t.*` in plans and errors. A name that a query gives leads
+    /// to none.
+    pub(super) fn bind_row_mark(&self, table_index: &str) -> Option<BoundExpr> {
+        let table_index: usize = table_index.parse().ok()?;
+        let column = *self.mark_columns.get(&table_index)?;
+        let relation = self
+            .bind_context
+            .bindings
+            .iter()
+            .find(|b| b.table_index == table_index)?;
+        let binding = ColumnBinding::new(table_index, column);
+        let name = format!("{}.*", relation.alias);
+        Some(BoundExpr::column_ref(binding, LogicalType::BOOLEAN, name))
+    }
+
     /// `Binder::TryRewriteQualifiedCountStar`: `count(t.*)` skips the rows an outer join made up.
     pub(super) fn rewrite_qualified_count_star(&self, expr: &mut Expr) {
+        self.rewrite_count_star(expr, true);
+    }
+
+    /// The same, for groups without the marks of rows, which are no column of a group.
+    fn rewrite_count_star(&self, expr: &mut Expr, by_mark: bool) {
         let name = expr.to_string();
         let ExprKind::Function(function) = &mut expr.kind else {
             return;
@@ -215,19 +390,25 @@ impl Binder<'_> {
         let ExprKind::Star(star) = &function.args[0].expr.kind else {
             return;
         };
-        let binding = self
-            .bind_context
-            .bindings
+        let bindings = &self.bind_context.bindings;
+        // `struct.*` counts the rows of the struct's relation
+        let binding = bindings
             .iter()
-            .find(|b| b.alias.eq_ignore_ascii_case(&star.relation_name));
+            .find(|b| b.alias.eq_ignore_ascii_case(&star.relation_name))
+            .or_else(|| bindings.iter().find(|b| b.column_index(&star.relation_name).is_some()));
         // `GetCountStarArgument`
         let argument = match binding {
             Some(binding) if !self.null_extended.contains(&binding.table_index) => None,
-            // the row id is only NULL for NULL-extended rows
-            Some(binding) if binding.row_id.is_some() && binding.column_index("rowid").is_none() => {
+            Some(binding) if has_row_id(binding) => {
                 Some(Expr::column(vec![binding.alias.clone(), "rowid".to_string()]))
             }
-            // `AnyColumnNotNull`: without a row id, a row counts if any of its columns is not NULL
+            Some(binding) if by_mark && self.mark_columns.contains_key(&binding.table_index) => {
+                Some(Expr::column(vec![
+                    binding.table_index.to_string(),
+                    ROW_MARK.to_string(),
+                ]))
+            }
+            // `GetGroupedCountStarArgument`: of a group, the columns it is grouped by tell
             Some(binding) => {
                 use pintaildb_parser::ast::OperatorType;
                 let children: Vec<Expr> = binding
@@ -245,22 +426,8 @@ impl Binder<'_> {
                     simple: Default::default(),
                 }))
             }
-            // `struct.*` of a NULL-extended relation counts the struct
-            None => {
-                let column = self
-                    .bind_context
-                    .bindings
-                    .iter()
-                    .find(|b| b.column_index(&star.relation_name).is_some());
-                match column {
-                    Some(b) if self.null_extended.contains(&b.table_index) => {
-                        Some(Expr::column(vec![star.relation_name.clone()]))
-                    }
-                    Some(_) => None,
-                    // no relation of that name: the reference fails to bind
-                    None => Some(Expr::column(vec![star.relation_name.clone(), "rowid".to_string()])),
-                }
-            }
+            // no relation of that name: the reference fails to bind
+            None => Some(Expr::column(vec![star.relation_name.clone(), "rowid".to_string()])),
         };
         match argument {
             Some(argument) => function.args[0].expr = argument,
@@ -289,10 +456,23 @@ impl Binder<'_> {
         if !is_qualified_count_star(&call) {
             return false;
         }
-        self.rewrite_qualified_count_star(&mut call);
-        let ExprKind::Function(function) = call.kind else {
+        let relation = counted_relation(&call).expect("checked above");
+        let bindings = &self.bind_context.bindings;
+        let is_struct = !bindings.iter().any(|b| b.alias.eq_ignore_ascii_case(&relation))
+            && bindings.iter().any(|b| b.column_index(&relation).is_some());
+        self.rewrite_count_star(&mut call, !self.grouped || is_struct);
+        let ExprKind::Function(mut function) = call.kind else {
             unreachable!("a function");
         };
+        // `GetGroupedStructCountStarArgument`: a group counts if one of its rows is a row of the struct's relation
+        if self.grouped && is_struct {
+            for argument in &mut function.args {
+                let mark = std::mem::replace(&mut argument.expr, Expr::constant(Literal::null()));
+                let mut max = FunctionExpr::new("max", vec![mark]);
+                max.name.qualification = vec!["system".to_string(), "main".to_string()];
+                argument.expr = max.into();
+            }
+        }
         window.name.name = function.name.name;
         window.args = function.args;
         if expr.alias.is_empty() {

@@ -19,7 +19,8 @@
 //! `force_download_threshold`, or one the server gives no size for, is downloaded whole after its HEAD. The handles
 //! of one query share a file's download (the opener's download cache).
 //!
-//! `extra_http_headers` (the setting, then a secret's) are added to every request.
+//! `extra_http_headers` (the setting, then a secret's) are added to every request, and the `bearer_token` of an HTTP
+//! secret as `Authorization`. A redirect to another origin takes none of them along.
 //!
 //! Requests go through `http_proxy` (the setting, or a secret's) where one is set.
 //!
@@ -298,7 +299,8 @@ impl HttpFileSystem {
 
     /// [`HttpFileSystem::params`] of a request of `path`, with `extra_http_headers` and what the best secret of
     /// `types` for it says (`ReadSecrets`): its `verify_ssl` overrides the setting (`override_verify_ssl`), and its
-    /// `extra_http_headers` are merged over the setting's, a header at a time.
+    /// `extra_http_headers` are merged over the setting's, a header at a time. Its `bearer_token` counts where `types`
+    /// has `http`: a GCS secret's is `s3::auth`'s.
     pub fn params_for(path: &str, opener: &dyn FileOpener, types: &[&str]) -> Result<HttpParams> {
         url_credentials::check(path, opener)?;
         let mut params = Self::params(opener);
@@ -357,6 +359,11 @@ impl HttpFileSystem {
         if let Some(headers) = key("extra_http_headers") {
             merge_extra_headers(&mut params.extra_headers, headers)?;
         }
+        if types.contains(&"http")
+            && let Some(token) = key("bearer_token").and_then(|value| value.try_to_string().ok())
+        {
+            params.bearer_token = token;
+        }
         Ok(params)
     }
 }
@@ -400,7 +407,8 @@ fn merge_extra_headers(target: &mut Vec<(String, String)>, headers: &pintaildb_c
 }
 
 /// `HTTPRequestSnapshot::CreateRequest`: a request's own headers, and `extra_http_headers` over them; a `Range` of
-/// those only on a request that reads a range (`RunHeadRequest` and `RunGetRequest` drop it).
+/// those only on a request that reads a range (`RunHeadRequest` and `RunGetRequest` drop it). With a bearer token, its
+/// `Authorization` (`HTTPFSCurlClient`'s `ConfigureCredentials`).
 fn with_extra_headers(headers: &[(String, String)], params: &HttpParams, ranged: bool) -> Vec<(String, String)> {
     let mut result = headers.to_vec();
     for (name, value) in &params.extra_headers {
@@ -409,6 +417,9 @@ fn with_extra_headers(headers: &[(String, String)], params: &HttpParams, ranged:
         }
         result.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
         result.push((name.clone(), value.clone()));
+    }
+    if let Some(authorization) = params.bearer_authorization() {
+        result.push(("Authorization".to_string(), authorization));
     }
     result
 }
@@ -431,6 +442,13 @@ fn status_error(response: &Response, method: Method, url: &str) -> Error {
         " This could mean the file was changed. Try disabling the pintaildb http metadata cache if enabled, and confirm \
          the server supports range requests."
             .to_string()
+    } else if matches!(response.status, 401 | 403)
+        && let Some(server) = client::redirected_from(url, response)
+    {
+        format!(
+            " The request was redirected to {server}, and tokens and configured headers are not sent on to another server. \
+             If the file is there, use its URL on that server, with a secret for it if it needs one."
+        )
     } else {
         retry::throttled_hint(response)
     };
@@ -646,8 +664,8 @@ fn compute_cache_valid_until(response: &Response, request_time: i64, response_ti
 
 /// `HTTPFileHandle::ApplyCachePolicy`: [`compute_cache_valid_until`], and never fresh where the response is not to be
 /// stored (`no-store`), not to be shared (`private`) or varies by a header the request sent of its own
-/// (`VaryProhibitsReuse`: `Vary: *`, or one of `extra_http_headers`); nothing where the client overrides what servers
-/// say (`override_response_cache_policy`).
+/// (`VaryProhibitsReuse`: `Vary: *`, one of `extra_http_headers`, or, beyond C++, `Authorization` with a bearer token);
+/// nothing where the client overrides what servers say (`override_response_cache_policy`).
 fn response_valid_until(
     response: &Response,
     request_time: i64,
@@ -665,6 +683,7 @@ fn response_valid_until(
         .map(str::trim)
         .any(|field| {
             field == "*"
+                || (field.eq_ignore_ascii_case("authorization") && !params.bearer_token.is_empty())
                 || params
                     .extra_headers
                     .iter()
@@ -1525,6 +1544,13 @@ mod tests {
             ..HttpParams::default()
         };
         assert_eq!(response_valid_until(&varies, 0, 0, &tenant), Some(i64::MIN));
+        let varies = response(&[("Cache-Control", "max-age=60"), ("Vary", "authorization")]);
+        assert_eq!(response_valid_until(&varies, 0, 0, &tenant), Some(60 * SEC));
+        let token = HttpParams {
+            bearer_token: "t".to_string(),
+            ..HttpParams::default()
+        };
+        assert_eq!(response_valid_until(&varies, 0, 0, &token), Some(i64::MIN));
         // a client that overrides what servers say has no deadline, whatever they say
         let overriding = HttpParams {
             override_response_cache_policy: true,

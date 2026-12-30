@@ -249,7 +249,8 @@ fn auto_picks_the_gpu_where_it_is_faster() {
                  CASE WHEN i = 77 THEN NULL ELSE (hash(i) % 900)::INTEGER END AS n, \
                  (i + (i * 7919) % 3)::BIGINT AS d, (hash(i // 50) % 1000)::INTEGER AS runs, \
                  'name ' || (hash(i) % 1000) AS names, (hash(i, 3) % 200000)::BIGINT * 100003001 AS wide, \
-                 TIMESTAMP '2023-01-01' + to_seconds((hash(i, 4) % 20000000)::BIGINT) AS moment \
+                 TIMESTAMP '2023-01-01' + to_seconds((hash(i, 4) % 20000000)::BIGINT) AS moment, \
+                 (hash(i, 5) % 4000000)::INTEGER AS dense, (hash(i, 6) % 3000000)::BIGINT * 1009 AS pairs \
              FROM range(6000000) r(i)",
             "CREATE TABLE small AS SELECT * FROM big LIMIT 1000000",
             "CHECKPOINT",
@@ -327,53 +328,51 @@ fn auto_picks_the_gpu_where_it_is_faster() {
         assert_eq!(auto, rows(&mut context, sql), "{sql}");
         gpu(&mut context, "auto");
     }
-    // groups for a table that all batches share, whose kernel is ready some time after too
-    // and for a hash table; the last one's groups are nearly as many as the rows, which is the CPU's after all
-    for (many, stays) in [
-        ("SELECT s, v, sum(d), max(i) FROM big GROUP BY s, v", true),
-        ("SELECT wide, sum(d), count(n) FROM big GROUP BY wide", true),
+    // groups for a table that all batches share, whose kernel is ready some time after too, and for a hash table. The CPU is
+    // faster with several threads where few rows have a group or a place in that table each, and where unique keys are in order
+    for (many, one_thread, four_threads) in [
+        ("SELECT s, v, sum(d), max(i) FROM big GROUP BY s, v", true, true),
+        ("SELECT wide, sum(d), count(n) FROM big GROUP BY wide", true, true),
         (
             "SELECT date_trunc('hour', moment) AS h, sum(v), count(s) FROM big WHERE s <> 'b' GROUP BY h",
             true,
+            true,
         ),
+        ("SELECT dense, sum(d) FROM big GROUP BY dense", true, true),
         (
-            "SELECT count(*), sum(x) FROM (SELECT i, v, sum(d) AS x FROM big GROUP BY i, v)",
+            "SELECT dense, sum(d) FROM big WHERE n < 200 GROUP BY dense",
+            true,
             false,
         ),
+        ("SELECT pairs, sum(d) FROM big GROUP BY pairs", true, false),
+        (
+            "SELECT count(*), sum(x) FROM (SELECT i, v, sum(d) AS x FROM big GROUP BY i, v)",
+            true,
+            false,
+        ),
+        ("SELECT i, sum(v) FROM big GROUP BY i", false, false),
     ] {
-        rows(&mut context, many);
+        gpu(&mut context, "off");
+        let cpu = rows(&mut context, many);
+        gpu(&mut context, "auto");
+        context.query("SET threads = 1").unwrap();
         let mut tries = 0;
-        while !planned(&mut context, many) {
+        while one_thread && !planned(&mut context, many) {
             tries += 1;
-            assert!(tries < 1000, "the kernel is never ready");
+            assert!(tries < 1000, "the kernel is never ready: {many}");
             std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for (threads, picked) in [(1, one_thread), (4, four_threads)] {
+            context.query(&format!("SET threads = {threads}")).unwrap();
+            for _ in 0..if picked { 1 } else { 5 } {
+                assert_eq!(planned(&mut context, many), picked, "{threads} threads: {many}");
+                std::thread::sleep(std::time::Duration::from_millis(if picked { 0 } else { 50 }));
+            }
+            assert!(rows(&mut context, many) == cpu, "{threads} threads: {many}");
         }
         let analyzed = explain(&mut context, &format!("ANALYZE {many}"));
-        assert_eq!(analyzed.contains("GPU Time"), stays, "{analyzed}");
-        assert_eq!(analyzed.contains("Ran on the CPU"), !stays, "{analyzed}");
-        // and that is remembered
-        assert_eq!(planned(&mut context, many), stays);
-        let on_gpu = rows(&mut context, many);
-        gpu(&mut context, "off");
-        assert!(rows(&mut context, many) == on_gpu);
-        gpu(&mut context, "auto");
-    }
-    // the same of the rows a filter leaves, which may be known only when the scan is done: the next one is the CPU's, unless
-    // those rows are few
-    for (most, stays) in [(830, false), (450, true)] {
-        let many =
-            format!("SELECT count(*), sum(x) FROM (SELECT i, v, sum(d) AS x FROM big WHERE n < {most} GROUP BY i, v)");
-        let mut tries = 0;
-        while !planned(&mut context, &many) {
-            tries += 1;
-            assert!(tries < 1000, "the kernel is never ready");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let first = rows(&mut context, &many);
-        assert_eq!(planned(&mut context, &many), stays, "{many}");
-        gpu(&mut context, "off");
-        assert_eq!(rows(&mut context, &many), first);
-        gpu(&mut context, "auto");
+        assert_eq!(analyzed.contains("GPU Time"), four_threads, "{analyzed}");
+        assert!(!analyzed.contains("Ran on the CPU"), "{analyzed}");
     }
     // these stay on the CPU however often they run: few rows, few rows the zone maps leave, few rows a filter leaves for many
     // groups, strings of too many values for their dictionary, and one integer column of few values
@@ -391,7 +390,7 @@ fn auto_picks_the_gpu_where_it_is_faster() {
     }
     // rows after the file's are the CPU's to decode, the rest still the GPU's
     context
-        .query("INSERT INTO big VALUES (6000000, 1, 'a', NULL, 1, 1, 'b', 5, NULL)")
+        .query("INSERT INTO big VALUES (6000000, 1, 'a', NULL, 1, 1, 'b', 5, NULL, 1, 1)")
         .unwrap();
     gpu(&mut context, "off");
     let cpu = rows(&mut context, sql);

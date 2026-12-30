@@ -19,7 +19,7 @@ Postgres driver or a BI tool, or write SQL in the notebook in your browser.
 ## Tags
 
 - `latest`: the newest release
-- `0.3.0` and so on: one release. Use one of these in production.
+- `0.3.2` and so on: one release. Use one of these in production.
 
 Every tag is for `linux/amd64` and `linux/arm64`. What changed in each release is in the
 [release notes](https://pintaildb.github.io/pintaildb/more/release-notes.html).
@@ -173,6 +173,12 @@ services:
 volumes:
   pintaildb-data:
 ```
+
+## Workers (experimental)
+
+The same image can run workers that take parts of large queries of Parquet, CSV and JSON files. The
+manual shows how to
+[set up a cluster with Docker](https://pintaildb.github.io/pintaildb/interfaces/cluster-docker.html).
 
 ## Let others connect: turn on TLS
 

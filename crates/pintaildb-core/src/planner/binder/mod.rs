@@ -76,7 +76,7 @@ pub use statements::schema_of;
 
 use super::expression::{BoundAggregate, BoundExpr, BoundExprKind, ColumnBinding};
 use super::logical::LogicalOperator;
-use crate::catalog::{Catalog, MacroCatalogEntry, ViewCatalogEntry};
+use crate::catalog::{Catalog, MacroCatalogEntry, UsedType, ViewCatalogEntry};
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType};
@@ -1273,6 +1273,11 @@ pub struct Binder<'a> {
     left_of_join: Vec<BindContext>,
     /// the table indexes of the relations an outer join NULL-extends (`Binding::IsNullExtended`)
     pub(super) null_extended: std::collections::HashSet<usize>,
+    /// what the SELECT counts by `count(t.*)`, for the relations of its FROM clause
+    row_marks: star::RowMarks,
+    mark_columns: star::MarkColumns,
+    /// whether the SELECT has a GROUP BY, so that a window reads its groups and not its rows
+    pub(super) grouped: bool,
     /// binding the argument of a TRY or HAS_ERROR, where aggregates and windows are refused
     pub(super) inside_try: bool,
     /// Binding an entry of a file that is being opened ([`Self::or_unresolved`]).
@@ -1304,7 +1309,7 @@ pub struct Binder<'a> {
     read_entries: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     /// the user types of this catalog that binding types found, by name: those a table's columns name are entries
     /// it depends on (`SetCatalogLookupCallback` of `BindCreateTableInfo`)
-    used_types: Arc<std::sync::Mutex<Vec<String>>>,
+    used_types: Arc<std::sync::Mutex<Vec<UsedType>>>,
     /// the table function whose arguments are being bound, for `TableFunctionBinder`'s errors
     table_function_name: String,
     /// `BindingMode::EXTRACT_NAMES`: the statement binds only for the names of its tables
@@ -1379,8 +1384,8 @@ struct WorkingTable {
     recurring: Arc<Mutex<ColumnDataCollection>>,
     /// whether the recursive part reads it
     used: Arc<AtomicBool>,
-    /// a transition table of a trigger body, which a CTE of the body can shadow
-    transition: bool,
+    /// how many CTEs are visible where its scope starts: one of those after them shadows it
+    ctes: usize,
 }
 
 /// A column of a query around a subquery (`CorrelatedColumnInfo`).
@@ -1441,6 +1446,9 @@ impl<'a> Binder<'a> {
             refused_aliases: Vec::new(),
             left_of_join: Vec::new(),
             null_extended: std::collections::HashSet::new(),
+            row_marks: Default::default(),
+            mark_columns: Default::default(),
+            grouped: false,
             inside_try: false,
             loading: false,
             binding_correlated: false,
@@ -1492,7 +1500,7 @@ impl<'a> Binder<'a> {
                     rows: table.rows.clone(),
                     recurring: table.rows.clone(),
                     used: Arc::new(AtomicBool::new(false)),
-                    transition: true,
+                    ctes: 0,
                 });
             }
         }

@@ -6,6 +6,7 @@
 
 use super::physical::{PhysicalOperator, SourceState};
 use crate::execution::file_system::FileReader as File;
+use crate::execution::file_versions::{self, SeenVersion};
 use crate::execution::parquet_writer::Codec;
 use crate::function::cast::{CastMode, cast_vector};
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
@@ -3731,6 +3732,17 @@ fn geometry_vector(wkb: &arrow::array::BinaryArray, ty: &LogicalType, count: usi
     Ok(vector)
 }
 
+/// A call to copy that reads `paths` with `union_by_name`, on a line of its own; nothing for a long list.
+fn union_by_name_example(paths: &[String]) -> String {
+    let quoted = |path: &String| format!("'{}'", path.replace('\'', "''"));
+    let files = match paths {
+        [path] => quoted(path),
+        [_, _, ..] if paths.len() <= 4 => format!("[{}]", paths.iter().map(quoted).collect::<Vec<_>>().join(", ")),
+        _ => return String::new(),
+    };
+    format!("\nFor example: FROM read_parquet({files}, union_by_name = true);")
+}
+
 /// `GetExtendedMultiFileError`: a value of a file that does not cast to the type the scan reads.
 fn cast_error(
     scan: &ParquetScanData,
@@ -3748,9 +3760,9 @@ fn cast_error(
         format!(
             "In file \"{path}\" the column \"{name}\" has type {from}, but we are trying to read it as type {to}.\nThis \
              can happen when reading multiple Parquet files. The schema information is taken from the first Parquet file \
-             by default. Possible solutions:\n* Enable the union_by_name=True option to combine the schema of all \
-             Parquet files (https://duckdb.org/docs/current/data/multiple_files/combining_schemas)\n* Use a COPY \
-             statement to automatically derive types from an existing table."
+             by default. Possible solutions:\n* Enable the union_by_name=True option to combine the schema of all Parquet \
+             files{}",
+            union_by_name_example(&scan.files.given_paths())
         )
     } else {
         let target = scan
@@ -5330,8 +5342,14 @@ impl PhysicalOperator for PhysicalParquetScan {
     fn reports_bytes_scanned(&self) -> bool {
         true
     }
-    fn files_read(&self) -> Option<usize> {
-        Some(self.opened.lock().iter().filter(|opened| **opened).count())
+    fn files_opened(&self) -> Option<Vec<u32>> {
+        let opened = self.opened.lock();
+        Some(
+            (0..)
+                .zip(opened.iter())
+                .filter_map(|(file, &opened)| opened.then_some(file))
+                .collect(),
+        )
     }
     fn row_groups_scanned(&self) -> Option<(usize, usize)> {
         let (mut scanned, mut total) = (0, 0);
@@ -5444,6 +5462,7 @@ impl PhysicalOperator for PhysicalParquetScan {
             Some(target) => crate::logging::with_file_logging(target, || self.read_morsel(shared, index, emit)),
             None => self.read_morsel(shared, index, emit),
         }
+        .map_err(|error| self.scan.footers.error_of_read(error))
     }
     fn parallel_chunks(
         &self,
@@ -5457,9 +5476,18 @@ impl PhysicalOperator for PhysicalParquetScan {
             None => self.read_morsel(shared, index, emit),
         }
         .map(|_| ())
+        .map_err(|error| self.scan.footers.error_of_read(error))
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let state: &mut ParquetScanState = state.downcast_mut().expect("parquet scan state");
+        self.next_chunk(state)
+            .map_err(|error| self.scan.footers.error_of_read(error))
+    }
+}
+
+impl PhysicalParquetScan {
+    /// The next chunk of a scan on one thread.
+    fn next_chunk(&self, state: &mut ParquetScanState) -> Result<Option<DataChunk>> {
         let read_ahead = state
             .read_ahead
             .get_or_insert_with(|| {
@@ -6357,13 +6385,22 @@ fn read_metadata(path: &str) -> Result<(ParquetMetaData, u64)> {
 }
 
 /// [`read_metadata`] without a copy of a footer from the cache.
-fn read_metadata_shared(path: &str) -> Result<(Arc<ParquetMetaData>, u64)> {
-    if let Some(metadata) = cached_metadata(path)
-        && let Some((len, _)) = file_version(path)
-    {
-        return Ok((metadata, len));
+/// With the version of the file it is of, if that is known.
+fn read_metadata_shared(path: &str) -> Result<(Arc<ParquetMetaData>, u64, Option<Arc<SeenVersion>>)> {
+    if let Some((len, modified, metadata)) = cached_footer(path) {
+        // (of a remote file the cache does not know the ETag)
+        let version = (!pintaildb_common::file_system::is_remote(path)).then(|| {
+            Arc::new(SeenVersion {
+                size: len,
+                tag: String::new(),
+                last_modified: modified,
+            })
+        });
+        return Ok((metadata, len, version));
     }
-    parse_metadata(path).map(|(metadata, len)| (Arc::new(metadata), len))
+    let file = PrefetchFile::open(path)?;
+    let (metadata, len) = parse_metadata_on(&file, path)?;
+    Ok((Arc::new(metadata), len, file.version().cloned()))
 }
 
 /// The footers of the files of a scan, by path: each is parsed once for the query, and what binds, plans and reads
@@ -6407,9 +6444,18 @@ impl std::fmt::Debug for StatisticsMemo {
 #[derive(Clone)]
 struct Footer {
     len: u64,
+    /// which version of the file it is of, if that is known: every open of the file for the query has to find the same
+    version: Option<Arc<SeenVersion>>,
     metadata: Arc<ParquetMetaData>,
     reader: Option<parquet::arrow::arrow_reader::ArrowReaderMetadata>,
     blooms: BloomVerdicts,
+}
+
+impl Footer {
+    /// Whether `other` puts the same columns in the same places with the same statistics.
+    fn says_the_same(&self, other: &ParquetMetaData) -> bool {
+        *self.metadata == *other
+    }
 }
 
 /// By where a bloom filter is in its file and the hashes it was asked for, whether it has none of them: what the scan
@@ -6430,14 +6476,77 @@ impl Footers {
             return Ok((Arc::clone(&footer.metadata), footer.len));
         }
         // parsed outside the lock: threads that open other files at once don't wait for this one
-        let (metadata, len) = read_metadata_shared(path)?;
-        self.0.lock().entry(path.to_string()).or_insert_with(|| Footer {
+        let (metadata, len, version) = read_metadata_shared(path)?;
+        let mut footers = self.0.lock();
+        // another thread may have parsed it meanwhile
+        let footer = footers.entry(path.to_string()).or_insert_with(|| Footer {
             len,
+            version: version.clone(),
             metadata: Arc::clone(&metadata),
             reader: None,
             blooms: BloomVerdicts::default(),
         });
-        Ok((metadata, len))
+        if let Err(changed) = file_versions::check(path, footer.version.as_deref(), version.as_deref())
+            && !footer.says_the_same(&metadata)
+        {
+            return Err(changed);
+        }
+        Ok((Arc::clone(&footer.metadata), footer.len))
+    }
+
+    /// The files whose footers are here, with the version each is of, if that is known.
+    pub fn versions(&self) -> Vec<(String, SeenVersion)> {
+        let footers = self.0.lock();
+        footers
+            .iter()
+            .filter_map(|(path, footer)| Some((path.clone(), footer.version.as_deref()?.clone())))
+            .collect()
+    }
+
+    /// `error` of a read, or where it is of a local file that is no longer the one whose footer is here, what
+    /// became of that: what the read found instead of its pages says nothing to anyone.
+    fn error_of_read(&self, error: Error) -> Error {
+        let named: Vec<(String, SeenVersion)> = self
+            .versions()
+            .into_iter()
+            .filter(|(path, _)| error.message.contains(path.as_str()))
+            .collect();
+        let replaced = named.into_iter().find(|(path, version)| {
+            let now = SeenVersion::at(path);
+            file_versions::check(path, Some(version), now.as_ref()).is_err()
+                // (one that has no footer to read now is another)
+                && !PrefetchFile::open_unlogged(path).is_ok_and(|input| self.still_true(&input, path))
+        });
+        replaced.map_or(error, |(path, _)| file_versions::changed(&path))
+    }
+
+    /// Whether the footer that is here of the file at `path` is also that of `input`, another version of the file: one
+    /// that was only touched, or written again as it was. What the query knows of the file is then true of it too.
+    fn still_true(&self, input: &PrefetchFile, path: &str) -> bool {
+        let Some(footer) = self.0.lock().get(path).cloned() else {
+            return false;
+        };
+        // a footer here is as it was parsed, or as `open_builder_on` leaves it
+        parse_metadata_on(input, path).is_ok_and(|(metadata, _)| footer.says_the_same(&metadata))
+            || open_builder_on(input, path).is_ok_and(|builder| footer.says_the_same(builder.metadata()))
+    }
+
+    /// Fails if `input` has another file open than the one at `path` whose footer is here ([`Footers::still_true`]).
+    fn check_version(&self, input: &PrefetchFile, path: &str) -> Result<()> {
+        let now = input.version();
+        let before = match self.0.lock().get(path) {
+            Some(footer) => footer.version.clone(),
+            None => return Ok(()),
+        };
+        file_versions::check(path, before.as_deref(), now.map(|now| &**now)).or_else(|changed| {
+            if !self.still_true(input, path) {
+                return Err(changed);
+            }
+            if let Some(footer) = self.0.lock().get_mut(path) {
+                footer.version = now.cloned();
+            }
+            Ok(())
+        })
     }
 
     /// What the bloom filters of the file at `path` said so far.
@@ -6452,6 +6561,7 @@ impl Footers {
     /// [`open_builder_on`] of the file at `path` through `input`: the first one parses and checks the footer, and
     /// those after start from it.
     fn builder_on(&self, input: &PrefetchFile, path: &str) -> Result<ParquetRecordBatchReaderBuilder<PrefetchFile>> {
+        self.check_version(input, path)?;
         let known = self.0.lock().get(path).and_then(|footer| footer.reader.clone());
         if let Some(reader) = known {
             return Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
@@ -6466,13 +6576,25 @@ impl Footers {
         )
         .ok();
         let len = parquet::file::reader::Length::len(input);
-        let footer = Footer {
+        let mut footer = Footer {
             len,
+            version: input.version().cloned(),
             metadata: Arc::clone(builder.metadata()),
             reader,
             blooms: self.blooms(path),
         };
-        self.0.lock().insert(path.to_string(), footer);
+        let mut footers = self.0.lock();
+        // another thread may have opened it meanwhile
+        if let Some(before) = footers.get(path) {
+            if let Err(changed) = file_versions::check(path, before.version.as_deref(), footer.version.as_deref())
+                && !before.says_the_same(&footer.metadata)
+            {
+                return Err(changed);
+            }
+            footer.version = footer.version.or_else(|| before.version.clone());
+        }
+        footers.insert(path.to_string(), footer);
+        drop(footers);
         Ok(builder)
     }
 }
@@ -6703,10 +6825,15 @@ fn cache_key(path: &str) -> String {
 
 /// The footer kept of the file at `path`, if the file did not change since.
 fn cached_metadata(path: &str) -> Option<Arc<ParquetMetaData>> {
+    cached_footer(path).map(|(_, _, metadata)| metadata)
+}
+
+/// [`cached_metadata`], with the size and modification time of the file it is of.
+fn cached_footer(path: &str) -> Option<(u64, Option<i64>, Arc<ParquetMetaData>)> {
     let (len, modified) = file_version(path)?;
     let cache = METADATA_CACHE.lock();
     let (cached_len, cached_modified, metadata) = cache.get(&cache_key(path))?;
-    (*cached_len == len && *cached_modified == modified).then(|| Arc::clone(metadata))
+    (*cached_len == len && *cached_modified == modified).then(|| (len, modified, Arc::clone(metadata)))
 }
 
 /// Keeps the footer of the file at `path`.
@@ -6869,6 +6996,40 @@ fn compute_distinct_counts(scan: &ParquetScanData, columns: &[usize]) -> Vec<Opt
         .into_iter()
         .map(|counts| Some(counts.total()?.saturating_mul(times as u64)))
         .collect()
+}
+
+/// Whether the scan is likely to work out groups of its columns `groups` itself, by the entries of their dictionaries
+/// ([`ScanAggregate`]): the counts of distinct values in the footer of its first file say that each row group has few
+/// enough combinations of them. Not where a row group of it has no such count, as then nothing says that a column has a
+/// dictionary.
+pub(crate) fn groups_by_dictionaries(scan: &ParquetScanData, groups: &[usize]) -> bool {
+    let Ok(Some(path)) = scan.files.first() else {
+        return false;
+    };
+    let Ok((metadata, _)) = scan.footers.metadata(&path) else {
+        return false;
+    };
+    let top = TopLeaves::of(&metadata);
+    let leaves: Option<Vec<usize>> = groups
+        .iter()
+        .map(|&column| statistics_leaf(scan, &metadata, &top, column, &path))
+        .collect();
+    let Some(leaves) = leaves else {
+        return false;
+    };
+    metadata.row_groups().iter().all(|group| {
+        let combinations = leaves.iter().try_fold(1usize, |combinations, &leaf| {
+            let statistics = group.column(leaf).statistics()?;
+            // NULL is one more entry; a row group of only NULLs has a dictionary of none
+            let entries = match statistics.distinct_count_opt() {
+                Some(distinct) if distinct > 0 => usize::try_from(distinct).ok()?,
+                _ if statistics.null_count_opt() == Some(group.num_rows().max(0) as u64) => 0,
+                _ => return None,
+            };
+            combinations.checked_mul(entries.checked_add(1)?)
+        });
+        combinations.is_some_and(|combinations| combinations <= native::MAX_COMBINATIONS)
+    })
 }
 
 /// The distinct values of a column over its row groups. Their sum is the most there can be. Row groups that begin and

@@ -10,6 +10,9 @@
 //! or broadcast exchange) takes `0.2 + 0.8 ÷ N` of its scan and rows, and what runs in one place all of it. A hash, round-robin or gather exchange sends
 //! `(N − 1) ÷ N` of its bytes over the network, a broadcast `N − 1` copies. `cost(N) = N × price × time(N)`.
 //!
+//! An aggregate that a Parquet scan works out itself by the entries of its dictionaries (`planner/scan_groups.rs`) takes
+//! neither the bytes nor the rows of the scan, but the values of the columns read, at a rate of their own.
+//!
 //! A hash table or sort that does not fit in a node's memory limit goes through files: all that the operator takes in, a
 //! join's two sides, once written and once read. That is slower, but often still faster than more nodes. Only where a
 //! node has nowhere to spill to can it not run such a query at all.
@@ -18,16 +21,19 @@
 //! that, from the smallest N that can run it, it adds nodes, one or several at once, while they still speed it up by at
 //! least `alpha` each.
 //!
-//! The default rates were fitted to TPC-H at scale factors 0.3 and 1 on up to 5 worker processes of 2 threads, on one
-//! machine (phase 779, `tools/cluster_rates.py`); the network's is an assumption. Files of a remote store are scanned at a
+//! The default rates were chosen by the numbers of nodes they give for TPC-H at scale factors 1 and 10, against the best
+//! ones measured on up to 4 worker processes of 2 threads and 2 of 8, on one machine (`tools/cluster_rates.py`,
+//! `docs/DISTRIBUTED.md` §4); the network's is an assumption. Files of a remote store are scanned at a
 //! rate of their own, up to what the store sends one node; it was measured on a store with the delays of S3
 //! (`docs/DISTRIBUTED.md` §14). The model is on where a connection's workers come with a profile (`Workers::profile`), as those of
 //! a server's cluster do, and where a test or `PINTAILDB_COST_MODEL` asks for it: there "nodes" are the copies of each
 //! fragment in one process.
 
 use super::distribute::{BROADCAST_CAP_BYTES, JoinStrategy, distribute_with, estimated_bytes};
+use crate::execution::parquet::groups_by_dictionaries;
 use crate::planner::envelope::scanned_paths;
 use crate::planner::logical::{ExchangePartitioning, LogicalOperator, LogicalOperatorKind as K};
+use crate::planner::scan_groups::{ScanGroups, scan_groups};
 use pintaildb_common::file_system::is_remote;
 use std::cell::RefCell;
 use std::sync::OnceLock;
@@ -66,6 +72,9 @@ pub struct ClusterProfile {
     pub storage_bytes_per_second: f64,
     /// the rows a thread's operators take in, in a second (`cpu_mrows`, in millions)
     pub rows_per_second: f64,
+    /// the values a thread groups or adds up in a second within a Parquet scan, by the entries of its dictionaries
+    /// (`scan_group_mvalues`, in millions)
+    pub scan_grouped_values_per_second: f64,
     /// the groups a thread makes in a second of rows that a hash exchange sent it (`group_mrows`, in millions)
     pub sent_groups_per_second: f64,
     /// the bytes a node sends or receives in a second (`net_mbps`, in MB/s)
@@ -96,12 +105,15 @@ impl Default for ClusterProfile {
             nodes: 8,
             threads: 8,
             threads_here: 8,
-            scan_bytes_per_second: 1e9,
+            // and the rows below: a thread that has a core to itself does more, one of two on a core less
+            scan_bytes_per_second: 1.5e9,
             // 100 to 260 MB/s with 8 threads on a store with the delays of S3; a single thread gets 350 to 600
             remote_scan_bytes_per_second: 200e6,
             // 10 Gbit/s
             storage_bytes_per_second: 1.25e9,
-            rows_per_second: 40e6,
+            rows_per_second: 60e6,
+            // 300e6 for a column of many different numbers to 820e6 for texts, 8 threads on 4 cores (x86_64)
+            scan_grouped_values_per_second: 500e6,
             // sent rows have lost the order and the dense keys that make groups cheap where they are read: 60M groups took
             // two workers of 8 threads 3.9 s and one such process 1.0 s (scale factor 10). That is 0.7 µs of a thread each
             // beyond what the rest of the model counts
@@ -140,6 +152,7 @@ impl ClusterProfile {
                 "remote_mbps" if value > 0.0 => profile.remote_scan_bytes_per_second = value * 1e6,
                 "storage_mbps" if value > 0.0 => profile.storage_bytes_per_second = value * 1e6,
                 "cpu_mrows" if value > 0.0 => profile.rows_per_second = value * 1e6,
+                "scan_group_mvalues" if value > 0.0 => profile.scan_grouped_values_per_second = value * 1e6,
                 "group_mrows" if value > 0.0 => profile.sent_groups_per_second = value * 1e6,
                 "net_mbps" if value > 0.0 => profile.network_bytes_per_second = value * 1e6,
                 "memory_mb" => {
@@ -348,6 +361,7 @@ pub fn estimate(plan: &LogicalOperator, nodes: usize, profile: &ClusterProfile) 
     let mut seconds =
         (work.serial_scan + split * work.split_scan) / scan + (work.serial_rows + split * work.split_rows) / cpu;
     seconds += (work.serial_remote + split * work.split_remote) / remote;
+    seconds += (work.serial_grouped + split * work.split_grouped) / (profile.scan_grouped_values_per_second * threads);
     if nodes > 1 {
         seconds += work.exchanged / (n * profile.network_bytes_per_second) + profile.overhead_seconds;
         seconds += work.sent_groups / (n * threads * profile.sent_groups_per_second);
@@ -375,6 +389,9 @@ pub struct Work {
     pub split_remote: f64,
     pub serial_rows: f64,
     pub split_rows: f64,
+    /// the values that Parquet scans group or add up themselves
+    pub serial_grouped: f64,
+    pub split_grouped: f64,
     pub exchanged: f64,
     /// the groups that aggregates make of rows a hash exchange sent
     pub sent_groups: f64,
@@ -389,6 +406,10 @@ fn rows(op: &LogicalOperator) -> f64 {
 /// Adds what `op` and the operators below it take to `work`, and returns whether `op` runs split, one copy on each of
 /// `nodes` nodes, which have `limit` bytes of memory each; `split_scan` says that `op` is the scan of a split scan.
 fn walk(op: &LogicalOperator, nodes: f64, split_scan: bool, limit: f64, work: &mut Work) -> bool {
+    let in_scan = scan_groups(op).filter(|found| groups_by_dictionaries(found.data, &found.groups));
+    if let Some(found) = in_scan {
+        return walk_scan_groups(op, &found, work);
+    }
     let children: Vec<bool> = op
         .children
         .iter()
@@ -476,6 +497,34 @@ fn walk(op: &LogicalOperator, nodes: f64, split_scan: bool, limit: f64, work: &m
     work.memory = work.memory.max(memory);
     if memory > limit {
         work.spilled += taken;
+    }
+    split
+}
+
+/// [`walk`] of the aggregate `op` that the scan below it works out by group: the operators between the two get a few rows
+/// of each row group. Its groups are too few to matter for the memory.
+fn walk_scan_groups(op: &LogicalOperator, found: &ScanGroups, work: &mut Work) -> bool {
+    let mut split = false;
+    let mut below = op;
+    while let Some(child) = below.children.first() {
+        split |= matches!(below.kind, K::ScanSplit { .. });
+        below = child;
+    }
+    let values = rows(found.scan) * (found.groups.len() + found.values.len()) as f64;
+    // the files of a remote store have to come here all the same
+    let remote = if scanned_paths(found.scan).first().is_some_and(|path| is_remote(path)) {
+        estimated_bytes(found.scan) as f64
+    } else {
+        0.0
+    };
+    if split {
+        work.split_grouped += values;
+        work.split_remote += remote;
+        work.split_rows += rows(op);
+    } else {
+        work.serial_grouped += values;
+        work.serial_remote += remote;
+        work.serial_rows += rows(op);
     }
     split
 }

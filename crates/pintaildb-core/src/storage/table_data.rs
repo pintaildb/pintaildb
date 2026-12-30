@@ -665,7 +665,12 @@ fn scan_column_as(
             // a value that can't be read fails what uses it, not the rows around it
             let bytes = match node {
                 Ok(node) => node.encode(),
-                Err(error) if error.kind == pintaildb_common::ErrorKind::DataCorruption => {
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        pintaildb_common::ErrorKind::DataCorruption | pintaildb_common::ErrorKind::Serialization
+                    ) =>
+                {
                     pintaildb_common::variant::VariantNode::encode_damaged(&error.message)
                 }
                 Err(error) => return Err(error),
