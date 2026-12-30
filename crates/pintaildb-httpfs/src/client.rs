@@ -645,7 +645,7 @@ async fn connect(target: &Target, params: &HttpParams, new_connection: bool) -> 
         None => (target.host.as_str(), target.port),
     };
     #[cfg(test)]
-    if let Some(stream) = crate::stalled::tests::connect() {
+    if let Some(stream) = crate::stalled::tests::connect(port) {
         return handshake(hyper_util::rt::TokioIo::new(stream)).await;
     }
     let mut tcp = crate::connect::connect(host, port)
@@ -874,9 +874,10 @@ pub(crate) async fn request_here(
     method: Method,
     url: String,
     headers: Vec<(String, String)>,
+    body: Bytes,
     params: HttpParams,
 ) -> Result<Response, RequestError> {
-    request_with_retries(method, url, headers, Bytes::new(), params, &AtomicBool::new(false)).await
+    request_with_retries(method, url, headers, body, params, &AtomicBool::new(false)).await
 }
 
 async fn request_with_retries(
