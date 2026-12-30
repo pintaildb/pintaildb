@@ -3600,7 +3600,8 @@ impl Binder<'_> {
                             &*crate::execution::file_system::opener(),
                         )?
                     } else {
-                        std::path::Path::new(&name.name).is_file()
+                        // (a session that may not see the file is not told that it is there)
+                        self.check_file_access(&name.name).is_ok() && std::path::Path::new(&name.name).is_file()
                     }
                 {
                     return Err(binder_error(format!(
@@ -3615,6 +3616,7 @@ impl Binder<'_> {
                     && name.qualification.is_empty()
                     && name.name.contains(['.', '/', '\\'])
                     && !pintaildb_common::file_system::is_remote(&name.name)
+                    && self.check_file_access(&name.name).is_ok()
                     && std::path::Path::new(&name.name).is_dir()
                 {
                     let folder = name.name.trim_end_matches(['/', '\\']).replace('\'', "''");

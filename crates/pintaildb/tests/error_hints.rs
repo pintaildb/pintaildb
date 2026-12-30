@@ -44,3 +44,23 @@ fn a_folder_and_parquet_files_of_different_types_say_what_to_type() {
 
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+#[test]
+fn without_external_access_no_error_says_what_is_on_disk() {
+    let folder = std::env::temp_dir().join(format!("pintaildb-error-hints-closed-{}.d", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("data.unknown");
+    std::fs::write(&file, "x").unwrap();
+    let mut connection = connection();
+    connection.query("SET enable_external_access = false").unwrap();
+
+    for path in [&folder, &file, &folder.join("missing.unknown")] {
+        let path = path.display().to_string();
+        let message = error(&mut connection, &format!("FROM '{path}'"));
+        let plain = format!("Catalog Error: Table with name {path} does not exist!");
+        assert!(message.starts_with(&plain), "{message}");
+        assert!(!message.contains("folder"), "{message}");
+    }
+
+    std::fs::remove_dir_all(&folder).unwrap();
+}

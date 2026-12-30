@@ -76,7 +76,8 @@
 - In the shell, `help`, `exit` and `quit` typed alone work without the dot, `.help` sent to a pipe or a file has no colour
   codes, a mistyped `.mode` suggests the closest one, and two typos in `--help` are fixed
   ([#296](https://github.com/pintaildb/pintaildb/pull/296)).
-- The errors for Parquet files whose column types differ, and for a folder given as a table, now show a query to type
+- The errors for Parquet files whose column types differ, and for a folder given as a table, now show a query to type. With file access
+  restricted, errors no longer tell whether a local file is there
   ([#305](https://github.com/pintaildb/pintaildb/pull/305)).
 - Error messages, warnings and the shell's `.about` text no longer link to DuckDB's website. `.about` now gives
   PintailDB's own address and no longer names a foundation
