@@ -35,6 +35,9 @@
 
 ### Fixes
 
+- **An `IMPORT DATABASE` that fails leaves nothing behind.** The schemas, tables and rows made before the failure stayed, so that a
+  second try failed on them. The import is one transaction now, also inside `BEGIN` and `COMMIT`
+  ([#309](https://github.com/pintaildb/pintaildb/pull/309)).
 - In the shell, `help`, `exit` and `quit` typed alone work without the dot, `.help` sent to a pipe or a file has no colour
   codes, a mistyped `.mode` suggests the closest one, and two typos in `--help` are fixed
   ([#296](https://github.com/pintaildb/pintaildb/pull/296)).
