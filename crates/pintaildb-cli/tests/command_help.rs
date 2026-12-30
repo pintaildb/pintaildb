@@ -28,9 +28,9 @@ fn help_piped_has_no_colors() {
         run(".help once\n", false),
         ".once ?FILE?    Output for the next SQL command only to FILE\n\
          \x20 If FILE begins with '|' then open as a pipe\n\
-             --bom       Put a UTF8 byte-order mark at the beginning\n\
-             -e          Send output to the system text editor\n\
-             -x          Send output as CSV to a spreadsheet (same as \".excel\")\n"
+         \x20   --bom       Put a UTF8 byte-order mark at the beginning\n\
+         \x20   -e          Send output to the system text editor\n\
+         \x20   -x          Send output as CSV to a spreadsheet (same as \".excel\")\n"
     );
 }
 
