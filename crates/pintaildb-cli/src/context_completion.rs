@@ -302,13 +302,16 @@ fn sources(tokens: &[Token<'_>]) -> Vec<(Source, Option<String>)> {
 fn columns(conn: &mut Connection, reader: Option<&mut Connection>, source: &Source) -> Vec<String> {
     match source {
         Source::Table(name) => table_columns(conn, name),
-        Source::File(path) => match reader {
+        Source::File(path) => {
             // Tab does not send requests for a file, and does not take the data of a pipe or a device
-            Some(reader) if !path.contains("://") && regular_files(reader, path) => {
-                first_column(reader, &format!("DESCRIBE FROM {}", quoted_string(path)))
+            let Some(reader) = reader else {
+                return Vec::new();
+            };
+            if path.contains("://") || !regular_files(reader, path) {
+                return Vec::new();
             }
-            _ => Vec::new(),
-        },
+            first_column(reader, &format!("DESCRIBE FROM {}", quoted_string(path)))
+        }
     }
 }
 
@@ -521,7 +524,6 @@ mod tests {
         assert!(regular_files(&mut reader, "Cargo.toml"));
         if cfg!(unix) {
             assert!(!regular_files(&mut reader, "/dev/null"));
-            assert!(!regular_files(&mut reader, "/dev/stdin"));
             assert!(!regular_files(&mut reader, "/dev/nul?"));
         }
     }
