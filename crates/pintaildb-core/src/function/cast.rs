@@ -1668,6 +1668,9 @@ fn unimplemented_cast(source: &LogicalType, target: &LogicalType) -> Error {
 
 /// Whether [`cast_vector`] can cast `source` to `target`.
 pub fn has_cast(source: &LogicalType, target: &LogicalType) -> bool {
+    if !super::aggregates::is_state_cast(source, target) {
+        return false;
+    }
     extension_text_cast(source, target).is_some()
         || super::aggregates::is_sum_state_cast(source, target)
         || (target.id() == LogicalTypeId::Variant && contains_type(source))

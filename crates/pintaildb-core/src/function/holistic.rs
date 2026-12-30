@@ -107,13 +107,10 @@ pub fn approx_quantile_type(input: &LogicalType, list: bool) -> Result<LogicalTy
         L::UInteger | L::BigInt => LogicalType::BIGINT,
         L::UBigInt | L::HugeInt => LogicalType::HUGEINT,
         L::Float if list => LogicalType::FLOAT,
-        L::Float | L::Double | L::SqlNull | L::IntegerLiteral => {
-            if input.id() == L::IntegerLiteral {
-                LogicalType::INTEGER
-            } else {
-                LogicalType::DOUBLE
-            }
-        }
+        L::IntegerLiteral => LogicalType::INTEGER,
+        // (as `sum` and `avg` take an untyped NULL, so that its state combines with those of integers)
+        L::SqlNull => LogicalType::BIGINT,
+        L::Float | L::Double => LogicalType::DOUBLE,
         L::Date | L::Time | L::TimeTz | L::Timestamp | L::TimestampTz => input.clone(),
         L::TimeNs | L::TimestampNs | L::TimestampTzNs if !list => input.clone(),
         // the list overloads have no nanoseconds: the implicit cast to the microsecond types
