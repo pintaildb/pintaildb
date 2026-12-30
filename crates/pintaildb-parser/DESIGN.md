@@ -5,7 +5,7 @@ For people working on the crate. To use it, see [`README.md`](README.md).
 The SQL parser of PintailDB. It turns SQL text into the unbound AST (`ast::Statement`) that the binder in
 `pintaildb-core` resolves, and it also provides what tools need from the grammar without running a query: SQL
 autocompletion, syntax highlighting tokens, the SQL formatter and the keyword lists. It uses only
-`pintaildb-common` (for `Error`, `LogicalType` and string helpers); `pintaildb-core`, `pintaildb-main`, the shell
+`pintaildb-common` (for `Error`, `LogicalType` and string helpers); `pintaildb-core`, `pintaildb-database`, the shell
 (`pintaildb-cli`), `pintaildb-notebook` and `pintaildb-excel` use it.
 
 ## How SQL is parsed
@@ -75,7 +75,7 @@ renderings. An `Expr` keeps its `QueryLocation` in the text, so errors in later 
 next (`MatcherSuggestion`: a keyword, or a kind of name such as a table or column) as it matches.
 `autocomplete::auto_complete` turns those into candidates through a `CatalogProvider` that the caller supplies
 and ranks them against the unfinished last word. The keyword categories in `keywords` come from the
-`grammar/keywords/*.list` files, and `pintaildb-main` hands `keywords::is_keyword` to `pintaildb-common` so that
+`grammar/keywords/*.list` files, and `pintaildb-database` hands `keywords::is_keyword` to `pintaildb-common` so that
 identifiers are quoted when they are keywords. The formatter (`sql_formatter`) has its own token pass and works on
 tokens, not the AST, so it lays out any text it is given.
 

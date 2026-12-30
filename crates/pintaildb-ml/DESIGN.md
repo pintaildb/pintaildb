@@ -5,7 +5,7 @@ For people working on the crate. To use it, see [`README.md`](README.md).
 A model is an ordinary STRUCT value that an aggregate gives. Most fits keep exact sums of their rows, not the rows, so they have the
 same digits on any number of threads and in any order of the rows. Logistic regression, k-means and trees have to read their rows
 many times, so they keep them with the engine's `KeptRows`. The reasons are in [`docs/ML_DESIGN.md`](../../docs/ML_DESIGN.md).
-`pintaildb-main` registers the functions with its `ml` feature, which is on by default.
+`pintaildb-database` registers the functions with its `ml` feature, which is on by default.
 
 ## Files
 

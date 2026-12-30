@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates crates/pintaildb-main/src/settings_table.rs from the PintailDB checkout.
+"""Generates crates/pintaildb-database/src/settings_table.rs from the PintailDB checkout.
 
 The settings come from cpp-baseline/src/common/settings.json, which PintailDB's own
 scripts/generate_settings.py turns into C++; the extra aliases are the
@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PINTAILDB = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT.parent / "pintaildb")
-OUTPUT = ROOT / "crates/pintaildb-main/src/settings_table.rs"
+OUTPUT = ROOT / "crates/pintaildb-database/src/settings_table.rs"
 DESCRIPTIONS = json.loads((ROOT / "tools/setting_descriptions.json").read_text())
 
 

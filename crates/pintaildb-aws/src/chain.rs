@@ -4,7 +4,7 @@
 // `DefaultAWSCredentialsProviderChain`.
 //
 //! The `credential_chain` provider without the secret: which credentials and region a `CREATE SECRET` resolves to,
-//! and its errors. `pintaildb-main` makes the secret of them (`secret/aws_secrets.rs`).
+//! and its errors. `pintaildb-database` makes the secret of them (`secret/aws_secrets.rs`).
 
 use crate::profile::{self, Section};
 use crate::providers::{AssumeRole, ContainerEndpoint, DEFAULT_CREDS_LOAD_FREQ_SECONDS, Provider, WebIdentity};

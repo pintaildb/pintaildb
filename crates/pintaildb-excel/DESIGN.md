@@ -10,7 +10,7 @@ the scalar functions `text(DOUBLE, VARCHAR)` and its alias `excel_text`, which f
 format. It reads and writes the zip container itself and pulls the XML through `quick-xml`. Files are opened through
 the host's file system, so remote paths work as local ones do. It is written as an extension on the SDK
 (`pintaildb-extension`), which gives it casts, files and the keyword list from the host, and is used two ways:
-`pintaildb-main` links it in and registers it on every new database through the extension ABI when its `excel` feature
+`pintaildb-database` links it in and registers it on every new database through the extension ABI when its `excel` feature
 is on, and `extensions/excel` builds it as `excel.pintaildb_extension`, which `LOAD` takes.
 
 ## How it works

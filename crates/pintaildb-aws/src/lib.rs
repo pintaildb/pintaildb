@@ -12,7 +12,7 @@
 //! CMake, and the generated STS, SSO and SSO-OIDC clients), and the calls the providers make are a few HTTP requests,
 //! which the HTTP client of `pintaildb-httpfs` sends. The SigV4 signature of an STS request is made here.
 //!
-//! The crate gives the credentials and the region; `pintaildb-main` makes the secret (`secret/aws_secrets.rs`), as it
+//! The crate gives the credentials and the region; `pintaildb-database` makes the secret (`secret/aws_secrets.rs`), as it
 //! does for httpfs's `config` provider.
 
 pub mod chain;

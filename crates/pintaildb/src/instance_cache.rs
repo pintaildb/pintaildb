@@ -5,8 +5,8 @@
 
 use crate::Database;
 use pintaildb_common::{Error, ErrorKind, Result};
-use pintaildb_main::DatabaseInstance;
-use pintaildb_main::open_files::file_key;
+use pintaildb_database::DatabaseInstance;
+use pintaildb_database::open_files::file_key;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};

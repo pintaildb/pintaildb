@@ -7,7 +7,7 @@ The remote file systems of PintailDB and the HTTP client behind them. `HttpFileS
 objects, and those of the schemes `s3_url_scheme_aliases` names, as plain S3. With them every reader takes a URL (`SELECT * FROM 'https://.../t.parquet'`, `read_csv('s3://...')`, globs
 over a bucket), `COPY ... TO 's3://...'` uploads, and `ATTACH 's3://...'` opens a database file read-only. The crate
 also defines the `http_*`, `s3_*` and related settings (`SETTINGS`) and reads credentials from `s3`, `r2`, `gcs` and
-`aws` secrets. `pintaildb-main` registers both file systems in every new database; `pintaildb-aws` and `pintaildb-azure`
+`aws` secrets. `pintaildb-database` registers both file systems in every new database; `pintaildb-aws` and `pintaildb-azure`
 send their requests through this crate's client. It depends only on `pintaildb-common`, whose `FileSystem`,
 `FileHandle` and `FileOpener` traits it implements.
 

@@ -51,7 +51,7 @@ that run per row.
 | `Relation` (Rust) | `crates/pintaildb/src/relation.rs` | Query built step by step. It holds **SQL text**: each step wraps the previous query as a subquery (`SELECT * FROM (...) WHERE {condition}`). Expressions are strings. |
 | `Relation` (Python) | `crates/pintaildb-python/src/relation.rs` | Wraps the Rust `Relation`. Each step is bound when it is built (`bind`), so `.columns` and `.types` are known; it keeps the Python objects (pandas and Arrow frames) the query reads. Has `select`, `sort`, `show`, `fetch*`, `to_csv`, `to_parquet`, `insert_into`, `explain`, `__getattr__` for columns. |
 | SQL AST | `crates/pintaildb-parser/src/ast.rs` | `Statement`, `SelectStatement { node: QueryNode }`, `SelectNode` (`select_list`, `from_table`, `where_clause`, `groups`, `having`, `qualify`, `sample`), `SetOperationNode`, `Expr` / `ExprKind`, `FunctionExpr`, `WindowExpr`, `TableRef`, `JoinRef`, `ResultModifier`. Every node implements `Display`, which prints it back as SQL. |
-| Running a parsed statement | `crates/pintaildb-main/src/lib.rs` | `prepare_statement(Statement)` and `run_statement(&Statement)` exist, but are private: the public `query` / `prepare` take text only. |
+| Running a parsed statement | `crates/pintaildb-database/src/lib.rs` | `prepare_statement(Statement)` and `run_statement(&Statement)` exist, but are private: the public `query` / `prepare` take text only. |
 | Input from Python objects | `pintaildb-python`: `from_arrow`, `from_df`, replacement scans | pandas, Arrow and Polars objects read by name. |
 
 What's missing compared with Polars and Spark:
@@ -102,9 +102,9 @@ common → parser → core (catalog … execution) → main → pintaildb (frame
 ```
 
 - The frame API lives in the facade crate: `crates/pintaildb/src/frame/`. It depends on
-  `pintaildb-parser` (the AST) and on `pintaildb-main` (to run). Nothing in `pintaildb-core` changes,
+  `pintaildb-parser` (the AST) and on `pintaildb-database` (to run). Nothing in `pintaildb-core` changes,
   which keeps it clear of the crate split (CLAUDE.md §1) and of new upward dependencies.
-- `pintaildb-main` gains public statement-level entry points (§7.1).
+- `pintaildb-database` gains public statement-level entry points (§7.1).
 - `pintaildb-python` wraps the Rust types (§9). Python code doesn't build SQL text.
 - No `unsafe` anywhere in this work. No per-row `Value` code is added: frames are a front end, and
   the executor's typed kernels do the work.
@@ -214,7 +214,7 @@ with or without it, which the tests check (§11).
 
 ## 7. Running a frame
 
-### 7.1 New entry points in `pintaildb-main` and the facade
+### 7.1 New entry points in `pintaildb-database` and the facade
 
 `ClientContext::query_text` parses and then runs each statement, and the parts after parsing
 (appended CTEs, profiling, error location, transaction handling) don't need the text. It is split:
@@ -292,7 +292,7 @@ The two APIs stay, with one implementation:
 ## 10. Phases
 
 1. **Statement entry points** (§7.1): `query_statement`, `prepare_parsed`, `query_statement_stream`, `parse`, `parse_expression` in
-   `pintaildb-main` and the facade; `parse_expression` in the parser. Tests: every statement in
+   `pintaildb-database` and the facade; `parse_expression` in the parser. Tests: every statement in
    the sqllogictest corpus run as text and as parsed AST gives the same result (`PINTAILDB_SLT_PARSED=1`).
 2. **`Expr` and core frame operations** in `crates/pintaildb/src/frame/`: scans, `select`,
    `with_columns`, `drop`, `rename`, `filter`, `group_by().agg()`, `sort`, `limit`, `unique`, `join`,

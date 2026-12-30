@@ -43,7 +43,7 @@ common → parser → core (catalog … execution) → main → pintaildb → se
 - New crate **`crates/pintaildb-server`**, a library plus a `pintaildb-server` binary.
 - It depends on `pintaildb` (the public `Database` / `Connection` API), never on `pintaildb-core`
   internals. If the server needs something the public API lacks, add it to `pintaildb` (or
-  `pintaildb-main`) first.
+  `pintaildb-database`) first.
 - Networking dependencies (`tokio`, `rustls`, `pgwire`, `arrow-flight`, `tonic`) are allowed
   **only** in this crate. No engine crate gets an async runtime.
 - No `unsafe` (`CLAUDE.md` §3: the server is not on the allowed list).
@@ -215,7 +215,7 @@ Simple query (`Q`) and extended query (`Parse` / `Bind` / `Execute`) both map on
 `QueryResult`: the whole result is in memory before the first chunk goes out. For a server
 that is the biggest risk (one `SELECT * FROM big_table` uses memory for the whole table).
 
-Needed in `pintaildb-main` / `pintaildb` before production: a streaming result that pulls chunks
+Needed in `pintaildb-database` / `pintaildb` before production: a streaming result that pulls chunks
 from the executor as the client reads them (the C++ baseline's `StreamQueryResult` / `PendingQueryResult`).
 Until then: cap result size with a setting, and return an error past it.
 
@@ -406,7 +406,7 @@ Until then: cap result size with a setting, and return an error past it.
 Each one goes on its own branch and is useful without the server:
 
 1. **Cancel flag** in `pintaildb_common::interrupt` + `Connection::interrupt_handle()`.
-2. **Streaming query result** in `pintaildb-main` / `pintaildb` (pull chunks as the client reads).
+2. **Streaming query result** in `pintaildb-database` / `pintaildb` (pull chunks as the client reads).
 3. **Check sandbox settings** (`enable_external_access`, `allowed_paths`, `lock_configuration`)
    and finish what is missing.
 4. **Check the `pg_catalog` / `information_schema` coverage** that BI tools need.

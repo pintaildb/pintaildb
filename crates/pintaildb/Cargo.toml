@@ -16,14 +16,14 @@ exclude = ["tests/**"]
 pintaildb-common.workspace = true
 pintaildb-core.workspace = true
 pintaildb-parser.workspace = true
-pintaildb-main = { path = "../pintaildb-main", version = "=0.3.0", default-features = false }
+pintaildb-database = { path = "../pintaildb-database", version = "=0.3.0", default-features = false }
 arrow.workspace = true
 regex.workspace = true
 
-# the extensions linked in: all of pintaildb-main's defaults, excel through the feature below. A WebAssembly build has none
+# the extensions linked in: all of pintaildb-database's defaults, excel through the feature below. A WebAssembly build has none
 # of them: httpfs, aws and azure need sockets, which a browser does not have
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-pintaildb-main = { path = "../pintaildb-main", version = "=0.3.0", default-features = false, features = [
+pintaildb-database = { path = "../pintaildb-database", version = "=0.3.0", default-features = false, features = [
     "httpfs",
     "aws",
     "azure",
@@ -38,7 +38,7 @@ pintaildb-main = { path = "../pintaildb-main", version = "=0.3.0", default-featu
 [features]
 default = ["linked-excel"]
 # read_xlsx, COPY ... (FORMAT xlsx) and text() linked in; without it, `LOAD 'excel.pintaildb_extension'` adds them
-linked-excel = ["pintaildb-main/excel"]
+linked-excel = ["pintaildb-database/excel"]
 
 [lints]
 workspace = true

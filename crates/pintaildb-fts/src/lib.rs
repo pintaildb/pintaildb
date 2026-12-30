@@ -3,7 +3,7 @@
 //! it: `src/fts_extension.cpp`, `fts_indexing.cpp`, `fts_index_builder.cpp`, `fts_index_maintenance.cpp`,
 //! `fts_index_common.cpp`, `fts_sql_template.cpp`, `fts_unicode_classifier.cpp`, and the SQL of `src/sql`).
 //!
-//! It is compiled in, as inet is: `pintaildb-main` registers it on every new database with the `fts` feature, and
+//! It is compiled in, as inet is: `pintaildb-database` registers it on every new database with the `fts` feature, and
 //! `LOAD fts` does nothing more. What it registers:
 //!
 //! - `stem(word, stemmer)`, with the Snowball stemmers of the extension's libstemmer ([`snowball`], translated from

@@ -5,7 +5,7 @@
 //! The C++ baseline's azure extension, built in: [`AzureBlobFileSystem`] (`az://`, `azure://`) and
 //! [`AzureDfsFileSystem`] (`abfss://`, `abfs://`), on the Blob Storage and ADLS Gen2 REST APIs, sent through
 //! pintaildb-httpfs's HTTP client and signed here (Shared Key, SAS, or a bearer token of Microsoft Entra ID), in place
-//! of the Azure SDK. The `azure` secret type and its providers are in pintaildb-main (`secret/azure_secrets.rs`); the
+//! of the Azure SDK. The `azure` secret type and its providers are in pintaildb-database (`secret/azure_secrets.rs`); the
 //! settings are [`SETTINGS`].
 //!
 //! Differences from C++: no read buffer (reads are positional, as every remote file system's here),

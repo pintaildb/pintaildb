@@ -2,7 +2,7 @@
 //! its entry point with the host's function table ([`HostApi`]), and turns what the extension registers into the
 //! engine's own user-defined functions, copy functions, replacement scans and settings.
 //!
-//! `LOAD` runs in `pintaildb-main`, which gives the loader a [`Registrar`] of the database being loaded into. A loaded
+//! `LOAD` runs in `pintaildb-database`, which gives the loader a [`Registrar`] of the database being loaded into. A loaded
 //! library is never unloaded. [`load_static`] runs the entry point of an extension linked into PintailDB itself, so
 //! that a compiled-in extension registers through the same ABI as a loaded one.
 //!

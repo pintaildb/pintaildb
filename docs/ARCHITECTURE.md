@@ -29,7 +29,7 @@ has an obvious Rust home:
 | `pintaildb-optimizer` | `src/optimizer` | 7 | |
 | `pintaildb-storage` | `src/storage` | 9 | `pintaildb-core::storage` |
 | `pintaildb-transaction` | `src/transaction` | 10 | |
-| `pintaildb-main` | `src/main` | 3, 12 | `pintaildb-core::client` |
+| `pintaildb-database` | `src/main` | 3, 12 | `pintaildb-core::client` |
 | `pintaildb` | public API facade | 0 | crate |
 | `pintaildb-capi` | `src/main/capi`, `pintaildb.h` | 12 | |
 | `pintaildb-cli` | `tools/shell` | 12 | crate (the `pintaildb` binary) |

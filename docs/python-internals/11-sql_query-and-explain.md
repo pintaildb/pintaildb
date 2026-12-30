@@ -83,7 +83,7 @@ A relation with values runs through a prepared statement (`prepare` + `execute`)
 - `con.execute("EXPLAIN … ?", [90])`, and even `con.execute("EXPLAIN SELECT 1", [])`;
 - `con.sql("EXPLAIN …")`, which prepares to learn the columns.
 
-Now `prepare_statement` in [lib.rs of pintaildb-main](../../crates/pintaildb-main/src/lib.rs) handles it as the C++
+Now `prepare_statement` in [lib.rs of pintaildb-database](../../crates/pintaildb-database/src/lib.rs) handles it as the C++
 baseline's `Binder::Bind(ExplainStatement &)` does: it binds the statement being explained (which checks it and types
 its parameters), and gives the result as two VARCHAR columns, `explain_key` and `explain_value`. All the calls above
 work. `PREPARE x AS EXPLAIN …` in SQL is still a parser error, as in the C++ baseline.

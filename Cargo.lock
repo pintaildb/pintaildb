@@ -2273,8 +2273,8 @@ dependencies = [
  "pintaildb-azure",
  "pintaildb-common",
  "pintaildb-core",
+ "pintaildb-database",
  "pintaildb-httpfs",
- "pintaildb-main",
  "pintaildb-parser",
  "regex",
 ]
@@ -2354,8 +2354,8 @@ dependencies = [
  "parking_lot 0.13.0",
  "pintaildb-common",
  "pintaildb-core",
+ "pintaildb-database",
  "pintaildb-httpfs",
- "pintaildb-main",
  "postcard",
  "prost",
  "tokio",
@@ -2421,6 +2421,32 @@ dependencies = [
  "unicode-segmentation",
  "windows-sys 0.61.2",
  "zstd",
+]
+
+[[package]]
+name = "pintaildb-database"
+version = "0.3.0"
+dependencies = [
+ "parking_lot 0.13.0",
+ "pintaildb-avro",
+ "pintaildb-aws",
+ "pintaildb-azure",
+ "pintaildb-common",
+ "pintaildb-core",
+ "pintaildb-encodings",
+ "pintaildb-excel",
+ "pintaildb-ext-demo",
+ "pintaildb-ext-host",
+ "pintaildb-extension-abi",
+ "pintaildb-fts",
+ "pintaildb-gpu",
+ "pintaildb-httpfs",
+ "pintaildb-iceberg",
+ "pintaildb-inet",
+ "pintaildb-ml",
+ "pintaildb-parser",
+ "pintaildb-tpcds",
+ "pintaildb-tpch",
 ]
 
 [[package]]
@@ -2547,32 +2573,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pintaildb-main"
-version = "0.3.0"
-dependencies = [
- "parking_lot 0.13.0",
- "pintaildb-avro",
- "pintaildb-aws",
- "pintaildb-azure",
- "pintaildb-common",
- "pintaildb-core",
- "pintaildb-encodings",
- "pintaildb-excel",
- "pintaildb-ext-demo",
- "pintaildb-ext-host",
- "pintaildb-extension-abi",
- "pintaildb-fts",
- "pintaildb-gpu",
- "pintaildb-httpfs",
- "pintaildb-iceberg",
- "pintaildb-inet",
- "pintaildb-ml",
- "pintaildb-parser",
- "pintaildb-tpcds",
- "pintaildb-tpch",
-]
-
-[[package]]
 name = "pintaildb-ml"
 version = "0.3.0"
 dependencies = [
@@ -2690,7 +2690,7 @@ dependencies = [
  "arrow-ipc",
  "pintaildb",
  "pintaildb-common",
- "pintaildb-main",
+ "pintaildb-database",
  "serde",
  "serde_json",
 ]
