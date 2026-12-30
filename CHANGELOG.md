@@ -36,6 +36,11 @@
 
 ### Fixes
 
+- A saved view or macro with `lag(x, 2)` or `lead(x, 2)` keeps its result in files of a storage version before `v2.0.0`,
+  which includes files made by DuckDB 1.x. After a save, it gave the offset, here `2`, instead of `NULL` for rows without a
+  value; with a default as well, it ended with an error. Table data was never affected. Views damaged by earlier versions work
+  again when the file is opened, except those that still say "No function matches ... 'lag(...)'": create these again
+  ([#321](https://github.com/pintaildb/pintaildb/pull/321)).
 - **An `IMPORT DATABASE` that fails leaves nothing behind.** The schemas, tables and rows made before the failure stayed, so that a
   second try failed on them. The import is one transaction now, also inside `BEGIN` and `COMMIT`
   ([#309](https://github.com/pintaildb/pintaildb/pull/309)).

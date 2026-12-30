@@ -326,10 +326,23 @@ fn window_boundary(value: u64) -> Result<ast::WindowBoundary> {
 
 fn window(stored: WindowExpression) -> Result<Expr> {
     use enums::window_exclude_mode::*;
+    let lead_or_lag = stored.is_lead_or_lag();
     let mut args = arguments(stored.children, stored.arguments)?;
-    for extra in [stored.offset_expr, stored.default_expr].into_iter().flatten() {
-        args.push(ast::FunctionArgument::positional(expression(*extra)?));
+    let offset = optional(stored.offset_expr)?;
+    let default = optional(stored.default_expr)?;
+    // Versions up to 0.3.3 wrote the offset and the default of lead and lag among the other arguments as well. Where the
+    // two are equal, `lag(x, 2)` saved twice can't be told from `lag(x, 2, 2)`: it stays a call with too many arguments,
+    // whose error is better than wrong rows.
+    let twice = offset.is_some() && args.get(1).map(|argument| &argument.expr) == offset.as_deref();
+    if lead_or_lag && twice && default != offset {
+        args.truncate(1);
     }
+    args.extend(
+        [offset, default]
+            .into_iter()
+            .flatten()
+            .map(|extra| ast::FunctionArgument::positional(*extra)),
+    );
     let exclude = match stored.exclude_clause.unwrap_or(NO_OTHER) {
         NO_OTHER => ast::WindowExclude::NoOther,
         CURRENT_ROW => ast::WindowExclude::CurrentRow,
