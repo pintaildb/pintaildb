@@ -5480,13 +5480,22 @@ const LATER_GROUPS_PART: f64 = 0.18;
 /// as much again as their tables.
 const LATER_TEXTS_PART: f64 = 0.3;
 
-/// With fewer rows for each thread, most of them of groups of their own, the threads keep to their own tables: 1M rows of
-/// 50M possible groups took 12 ms so on 8 threads, and 30 ms with tables they share.
+/// With fewer rows for each thread, and more than [`OWN_GROUPS_PART`] as many groups as rows, the threads keep to their own
+/// tables: 1M rows of 50M possible groups took 15 ms so on 16 threads, and 33 ms with tables they share.
 const SHARED_ROWS_EACH: f64 = 200_000.0;
 
-/// With at least this part as many groups as rows, the threads keep texts in their own tables however many rows come: handing
-/// them over took up to 1.4 times as long as 2 to 8 threads took by themselves, for 1M to 12M rows, and more memory.
+/// That is with some 12 times as many possible groups as rows. With 5 or 8 times as many, tables they share took 11 ms for 1M
+/// rows on 16 threads, and their own 15 ms.
+const OWN_GROUPS_PART: f64 = 0.96;
+
+/// With at least this part as many groups as rows, and [`OWN_TEXTS_FROM`] rows, the threads keep texts in their own tables
+/// however many threads there are: handing them over took up to 1.4 times as long as 2 to 8 threads took by themselves, for up
+/// to 12M rows, and more memory.
 const OWN_TEXTS_PART: f64 = 0.8;
+
+/// With fewer rows that depends on the machine: on one, 1M and 2M rows took up to 1.3 times as long with tables of each thread,
+/// on another the same time.
+const OWN_TEXTS_FROM: f64 = 3_000_000.0;
 
 /// How many slots of a range the threads of the merge put together at once ([`PhysicalAggregate::merge_dense`]).
 const DENSE_MERGE_SLOTS: usize = 1 << 15;
@@ -9925,8 +9934,8 @@ impl PhysicalAggregate {
             if shared.is_none() {
                 // (once for all threads: where some share and others don't, it takes two or three times as long as either)
                 let own = |rows| {
-                    let few = rows < SHARED_ROWS_EACH * memory.threads() as f64 && come > rows / 2.0;
-                    few || texts && come > rows * OWN_TEXTS_PART
+                    let few = rows < SHARED_ROWS_EACH * memory.threads() as f64 && come > rows * OWN_GROUPS_PART;
+                    few || texts && rows >= OWN_TEXTS_FROM && come > rows * OWN_TEXTS_PART
                 };
                 if self.own_tables.load(Ordering::Relaxed) || rows.is_some_and(own) {
                     self.own_tables.store(true, Ordering::Relaxed);
@@ -14161,6 +14170,8 @@ mod tests {
                     let key = |i: usize| match case {
                         // (what a NULL has in a key)
                         Case::TakenKey if chunk % 50 == 49 && i == 0 => 0x93c4_67e3_7db0_c7a4u64 as i64,
+                        // (a few rows of groups that came before, as there would be with many millions of them)
+                        Case::OwnTables if chunk == 1 && i < 4 => (i as i64 * 7919) << 20,
                         _ => ((chunk * STANDARD_VECTOR_SIZE as i64 + i as i64) * 7919 % in_all) << 20,
                     };
                     let keys = Vector::from_fn::<i64>(LogicalType::BIGINT, STANDARD_VECTOR_SIZE, key);
@@ -14176,8 +14187,8 @@ mod tests {
             let (mut first, mut other) = (aggregate.local_sink_state(), aggregate.local_sink_state());
             // rows that repeat none of their groups say nothing of how many there are, so some come twice
             let later = matches!(case, Case::Later | Case::LaterClosed);
-            if !later {
-                sink(&mut first, 0, if own { 1 } else { 8 });
+            if !later && !own {
+                sink(&mut first, 0, 8);
             }
             let left = match case {
                 Case::OwnTables => Some(0),
