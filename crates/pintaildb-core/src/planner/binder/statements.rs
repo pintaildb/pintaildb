@@ -3610,6 +3610,23 @@ impl Binder<'_> {
                         name.name
                     )));
                 }
+                // a folder is not read by its name alone: say which pattern reads it
+                if entry.is_err()
+                    && name.qualification.is_empty()
+                    && name.name.contains(['.', '/', '\\'])
+                    && !pintaildb_common::file_system::is_remote(&name.name)
+                    && std::path::Path::new(&name.name).is_dir()
+                {
+                    let folder = name.name.trim_end_matches(['/', '\\']).replace('\'', "''");
+                    return Err(Error::new(
+                        ErrorKind::Catalog,
+                        format!(
+                            "Table with name {} does not exist!\nIt is a folder. To read the files in it, give a \
+                             pattern such as FROM '{folder}/*.parquet'",
+                            name.name
+                        ),
+                    ));
+                }
                 // the `pintaildb_logs` view of `default_views.cpp`
                 if entry.is_err()
                     && name.name.eq_ignore_ascii_case("pintaildb_logs")
