@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixes
+
+- With a low `memory_limit` and several threads, a query that read Parquet files could end with `Out of Memory` now and then,
+  although tables in memory could have made room for it. No results were wrong. This affects all versions up to 0.2.8
+  ([#325](https://github.com/pintaildb/pintaildb/pull/325)).
+
 ## 0.2.8
 
 This release fixes a problem that could save a part of a failed transaction, so please update. The format of database files stays the
