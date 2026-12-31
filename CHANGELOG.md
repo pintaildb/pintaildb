@@ -22,6 +22,10 @@
 
 ### Performance
 
+- A query with `GROUP BY` of a key and other columns of the same table, then `ORDER BY` and a small `LIMIT`, groups by the key
+  alone and reads the other columns only for the rows it keeps, where no two rows of the table share a key. TPC-H Q10 takes
+  about half the time
+  ([#319](https://github.com/pintaildb/pintaildb/pull/319)).
 - The rows of a query over a materialized CTE go straight on to the join, aggregate or table that reads them, where they were
   stored first and then read by one thread. TPC-H Q22 takes less time on several threads
   ([#318](https://github.com/pintaildb/pintaildb/pull/318)).
