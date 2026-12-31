@@ -134,6 +134,29 @@ pub fn regressions<'a>(known_passing: &'a str, reports: &[FileReport]) -> Vec<&'
         .collect()
 }
 
+/// How many lines of a failure's message [`reason`] gives.
+const REASON_LINES: usize = 20;
+
+/// Where and why the file `path` did not pass: a failure that comes only now and then leaves nothing else to go by.
+pub fn reason(path: &str, reports: &[FileReport]) -> Option<String> {
+    let (place, message) = match &reports.iter().find(|r| r.path == path)?.outcome {
+        Outcome::Pass => return None,
+        Outcome::Fail { location, message } => (format!("{location}: "), message),
+        Outcome::Skip(message) => ("skipped: ".to_string(), message),
+        Outcome::Error(message) => (String::new(), message),
+    };
+    let mut lines = message.lines();
+    let mut reason = place;
+    reason.push_str(&lines.by_ref().take(REASON_LINES).collect::<Vec<_>>().join("\n"));
+    match lines.count() {
+        0 => {}
+        more => {
+            let _ = write!(reason, "\n({more} more lines)");
+        }
+    }
+    Some(reason)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +189,30 @@ mod tests {
         assert!(list.ends_with("\ntest/sql/select/a.test\n"));
         assert!(!list.contains(NETWORK_DEPENDENT[0]));
         assert!(regressions(&list, &reports).is_empty());
+    }
+
+    #[test]
+    fn reasons_of_regressions() {
+        let long = (0..REASON_LINES + 3).map(|line| format!("line {line}\n")).collect();
+        let location = crate::parser::Location {
+            file: "a.test".into(),
+            line: 26,
+        };
+        let message = "Out of Memory Error".to_string();
+        let reports = vec![
+            report("a.test", Outcome::Fail { location, message }),
+            report("b.test", Outcome::Error(long)),
+            report("c.test", Outcome::Skip("require x".into())),
+            report("d.test", Outcome::Pass),
+        ];
+        assert_eq!(reason("a.test", &reports).unwrap(), "a.test:26: Out of Memory Error");
+        let long = reason("b.test", &reports).unwrap();
+        assert!(
+            long.starts_with("line 0\nline 1\n") && long.ends_with("line 19\n(3 more lines)"),
+            "{long}"
+        );
+        assert_eq!(reason("c.test", &reports).unwrap(), "skipped: require x");
+        assert_eq!(reason("d.test", &reports), None);
+        assert_eq!(reason("e.test", &reports), None);
     }
 }

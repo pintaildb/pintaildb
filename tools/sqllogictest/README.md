@@ -88,7 +88,8 @@ there: `catalog/test_set_search_path`, `error/error_location_copied_query`, `err
 
 **CI fails on regressions, not on failures.** CI runs the whole set with `-j 2 --isolate --timeout 60
 --allow-failures --known-passing tools/sqllogictest/known_passing.txt --status-out STATUS.md`. `--allow-failures`
-lets files that never passed fail; `--known-passing` fails the run if any listed file that ran no longer passes.
+lets files that never passed fail; `--known-passing` fails the run if any listed file that ran no longer passes, and
+lists those files at the end with the line and the error of each.
 Only files that ran are checked, so a run of one directory checks only that directory's entries. After a change that
 makes more files pass, regenerate the list with `--passing-out` (the command is in the header of
 `known_passing.txt`). A file whose result depends on the speed of the network is left out of the list: name it in
@@ -130,7 +131,7 @@ Every source and test file.
 | `src/engine.rs` | the `Engine`, `Database` and `Connection` traits and `PintailEngine`; the optional `reference` feature adds a second engine |
 | `src/compare.rs` | `convert_result`, `sort_values`, `hash_values`, `values_equal`: renders, sorts and hashes results before comparing them |
 | `src/diff.rs` | `DiffEngine`, `DiffOptions`: runs every statement on two engines (for example with the optimizer off) and records where results differ |
-| `src/report.rs` | `totals`, `status_markdown`, `passing_list`, `regressions`: the summary, the per-directory status table and the known-passing check |
+| `src/report.rs` | `totals`, `status_markdown`, `passing_list`, `regressions`, `reason`: the summary, the per-directory status table and the known-passing check |
 | `src/downloads.rs` | `is_tried_again`, `last_requests`: the files that download from a public server, and their HTTP requests in short |
 | `src/baseline_names.rs` | `translate_sql`, `translate_result`: renames function and product names in a test's SQL, expected errors and expected results to PintailDB's, as `names.tsv` lists them |
 | `src/reference_ffi.rs` | the C++ baseline's C API names the `reference` engine calls in `libduckdb-sys`, under the `pintaildb_*` names `engine.rs` uses |
