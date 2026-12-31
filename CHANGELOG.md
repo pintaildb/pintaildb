@@ -20,12 +20,16 @@
   `substring(x, 1, 2)`, semi and anti joins and reading of compressed texts, TPC-H Q22 takes about half the time on one thread
   ([#313](https://github.com/pintaildb/pintaildb/pull/313)).
 
-### Fixed
+### Fixes
 
 - **Wrong rows with several databases:** a statement that reads tables of two or more databases could read, change, delete or
   copy rows that its `WHERE` leaves out, if another connection committed to one of them while it ran, inside `BEGIN` too. A
   lookup by an index could stop with `index out of bounds`. 0.2.8, 0.3.3 and 0.4.0 have this fault. Each database is now read
   as it was at one moment ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
+- An `UPDATE` of an `INTERVAL`, also one in a `STRUCT`, to one that counts as equal, such as from `1 month` to `30 days`, is no longer lost
+  when the database is saved. The old value could be back after the file was opened again (seen in 0.2.2, 0.2.8, 0.3.3 and 0.4.0). If you
+  changed intervals in this way, look at them after updating PintailDB, and run the `UPDATE` again where the old value is back
+  ([#333](https://github.com/pintaildb/pintaildb/pull/333)).
 
 ## 0.4.0
 
