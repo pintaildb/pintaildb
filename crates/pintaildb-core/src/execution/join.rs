@@ -4420,8 +4420,14 @@ impl PhysicalOperator for PhysicalJoin {
             pintaildb_common::alloc::give_back_freed();
         }
         let mut finished = Self::finish_build(&mut build, threads, total_count, has_null_key);
-        // where each thread meets a build row twice or more, on average
-        if self.group_repeats >= 2 * super::temporary::current().threads().max(1) as u64 {
+        // Where each thread meets a build row twice or more, on average. A cache has 8 bytes per row; what functions give for
+        // the rows is not counted, a column of 16 MB at most for each that is called on one.
+        if self.group_repeats >= 2 * super::temporary::current().threads().max(1) as u64
+            && (DICTIONARY_ROWS + 1..=GROUPED_DICTIONARY_ROWS).contains(&finished.count)
+            && self
+                .memory
+                .try_grow(finished.count * finished.data.columns().len() * size_of::<u64>())
+        {
             finished.make_dictionaries(GROUPED_DICTIONARY_ROWS);
         }
         if !self.range.is_empty() {

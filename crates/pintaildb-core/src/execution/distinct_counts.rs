@@ -45,7 +45,8 @@ const MAX_GROUPS: usize = 1 << 16;
 const VALUE_BITS: u32 = 42;
 /// What is added to a value to make it one of [`VALUE_BITS`]; 0 stands for NULL.
 const VALUE_BIAS: i64 = 1 << (VALUE_BITS - 1);
-/// How many groups a partition can have, those of all threads together.
+/// The groups of a partition, those of all threads together, have to be fewer than this. So no key is the largest number
+/// there is, as [`Seen`] keeps a key plus one.
 const MAX_PARTITION_GROUPS: usize = 1 << (u64::BITS - VALUE_BITS);
 /// From how many keys on a thread leaves out those it has twice.
 const COMPACT_FROM: usize = 1 << 21;
@@ -278,7 +279,7 @@ pub struct PhysicalDistinctCounts {
     lone: Mutex<Option<Local>>,
     /// what the threads that are done have
     numbered: RwLock<Vec<Numbered>>,
-    /// how many partitions are not put out yet
+    /// how many partitions are not put out yet; not set back, as a plan runs once (each round of a recursive CTE has its own)
     partitions_left: AtomicUsize,
 }
 
@@ -701,7 +702,7 @@ impl PhysicalDistinctCounts {
         let group = bytes / numbered.iter().map(|n| n.table.len()).sum::<usize>().max(1);
         let one = (keys * 2).next_power_of_two() * size_of::<u64>() + groups * (group + 4 * size_of::<u64>());
         let threads = temporary::current().threads().clamp(1, PARTITIONS);
-        groups <= MAX_PARTITION_GROUPS && self.memory.try_grow(one * threads)
+        groups < MAX_PARTITION_GROUPS && self.memory.try_grow(one * threads)
     }
 
     /// Puts out the groups of `partition` with their counts.
@@ -729,7 +730,10 @@ impl PhysicalDistinctCounts {
                 Some(table) => {
                     for ids in groups.chunks(STANDARD_VECTOR_SIZE) {
                         let hashes: Vec<u64> = ids.iter().map(|&id| thread.table.hashes()[id]).collect();
-                        numbers.extend(table.find_or_create(&thread.table.gather(ids), &hashes)?.0);
+                        let groups = thread.table.gather(ids);
+                        // a group is in the same partition for every thread, however each found it
+                        debug_assert_eq!(GroupTable::hash(&groups)?, hashes);
+                        numbers.extend(table.find_or_create(&groups, &hashes)?.0);
                     }
                     counts.resize(table.len(), 0);
                 }
