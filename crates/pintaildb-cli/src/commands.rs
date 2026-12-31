@@ -1823,6 +1823,7 @@ fn open_database(shell: &mut Shell, args: &[String]) -> CommandResult {
         shell.read_only = false;
         let _ = shell.open_db();
     }
+    shell.open_gpu_ahead();
     CommandResult::Success
 }
 

@@ -1794,6 +1794,24 @@ fn hashed_is_faster(rows: usize, left: usize, groups: usize) -> bool {
 
 /// Set once the GPU fails a query of `gpu = 'auto'`: the process goes on without it.
 static GPU_FAILED: AtomicBool = AtomicBool::new(false);
+/// From how many bytes on a database file may have tables whose first query is worth the GPU: 256 MiB are some 10 million
+/// rows of ten columns.
+const OPEN_AHEAD_BYTES: u64 = 256 << 20;
+
+/// Opens the GPU on a thread of its own, for the queries on a database file of `bytes` bytes, if one may be worth it; tells
+/// whether it does. A query that comes before it is open waits for the rest only. For programs that people type queries into:
+/// a process that forks meanwhile could crash, as Apple's libraries do not allow a fork while they start.
+pub fn open_ahead(bytes: u64) -> bool {
+    if !GpuMode::AUTO_BY_DEFAULT || bytes < OPEN_AHEAD_BYTES || Gpu::opened().is_some() {
+        return false;
+    }
+    std::thread::Builder::new()
+        .name("pintail-gpu-open".into())
+        .spawn(|| {
+            Gpu::get();
+        })
+        .is_ok()
+}
 /// Whether a thread is compiling a kernel for a query to come.
 static PREPARING: AtomicBool = AtomicBool::new(false);
 
@@ -3105,6 +3123,12 @@ mod tests {
     use pintaildb_gpu::query::{day_of_month, day_of_year, month_of};
 
     use super::*;
+
+    #[test]
+    fn the_gpu_is_not_opened_ahead_for_a_small_file() {
+        assert!(!open_ahead(0));
+        assert!(!open_ahead(OPEN_AHEAD_BYTES - 1));
+    }
 
     #[test]
     fn months_and_days_are_those_of_the_calendar() {

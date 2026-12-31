@@ -22,6 +22,9 @@
 
 ### Performance
 
+- On Macs with Apple silicon, the shell starts the GPU in the background when you open a database file of 256 MB or more at its
+  prompt, so your first large query doesn't wait for it: TPC-H Q1 at scale factor 10 takes 75 ms instead of 117 with 8 threads
+  ([#343](https://github.com/pintaildb/pintaildb/pull/343)).
 - On Macs with Apple silicon, large aggregates over a table in a database file use the GPU from their first run on, where that
   is faster: the first run of TPC-H Q1 at scale 10 takes 168 instead of 759 ms
   with one thread, and 110 instead of 147 with eight
@@ -51,6 +54,10 @@
   ([#346](https://github.com/pintaildb/pintaildb/pull/346)).
 - With a low `memory_limit` and several threads, a query no longer ends with `Out of Memory` when another thread is faster to
   take the memory that cached blocks of a file made free ([#345](https://github.com/pintaildb/pintaildb/pull/345)).
+- A database file of DuckDB 1.5 could be changed only once and was read-only after that ("This database can only be read"), if a view,
+  macro, generated column, `DEFAULT` or `CHECK` in it casts to an `ENUM` with its values, such as `x::ENUM('a', 'b')`, or, in a file
+  with storage version v1.5.0, to an array of fixed size, such as `x::FLOAT[3]`. No rows were lost: opening the file with this version
+  repairs it ([#375](https://github.com/pintaildb/pintaildb/pull/375)).
 
 ### Documentation
 
