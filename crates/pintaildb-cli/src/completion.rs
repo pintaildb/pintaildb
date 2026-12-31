@@ -99,6 +99,7 @@ pub fn completions(conn: Option<&mut Connection>, mut reader: Option<&mut Connec
         .any(|(kind, _)| matches!(kind, Kind::Column | Kind::Function));
     let known = crate::context_completion::known(conn, reader, line, in_expression);
     crate::context_completion::add_columns(&mut found, &known, line);
+    crate::context_completion::find_user_tables(conn, &mut found);
     crate::ranking::rank(found, &known, line)
 }
 
@@ -291,6 +292,31 @@ mod tests {
     #[test]
     fn an_empty_name_of_a_table_offers_the_tables_of_the_user() {
         assert_eq!(listed("SELECT * FROM "), ["my_table", "orders", "order_items"]);
+    }
+
+    #[test]
+    fn tables_and_views_of_the_user_are_told_from_those_of_the_system() {
+        let mut conn = connection();
+        for sql in [
+            "CREATE SCHEMA other",
+            "CREATE TABLE other.elsewhere(i INTEGER)",
+            "CREATE VIEW seen AS SELECT 1 AS one",
+            "CREATE TEMP TABLE scratch(i INTEGER)",
+            // also the name of a table function
+            "CREATE TABLE summary(i INTEGER)",
+        ] {
+            conn.query(sql).unwrap();
+        }
+        let (_, found) = tab(&mut conn, "SELECT * FROM ");
+        let mut tables: Vec<_> = found
+            .iter()
+            .filter(|c| c.label == "table")
+            .map(|c| c.text.as_str())
+            .collect();
+        tables.sort_unstable();
+        assert_eq!(tables, ["elsewhere", "my_table", "scratch", "seen", "summary"]);
+        let (_, found) = tab(&mut conn, "SELECT * FROM seen WHERE ");
+        assert_eq!((found[0].text.as_str(), found[0].label.as_str()), ("one", "integer"));
     }
 
     #[test]

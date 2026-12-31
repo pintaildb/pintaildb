@@ -5,6 +5,8 @@ use crate::completion::Completion;
 use crate::ranking::{Kind, Known};
 use crate::renderers::quoted_string;
 use pintaildb::Connection;
+use std::collections::HashSet;
+use std::sync::LazyLock;
 
 /// The names of the user's tables and views.
 const USER_TABLES: &str = "SELECT table_name FROM pintaildb_tables WHERE NOT internal \
@@ -335,6 +337,16 @@ fn table_columns(conn: &mut Connection, name: &[String]) -> Vec<(String, String)
     let Some((table, qualifiers)) = name.split_last() else {
         return Vec::new();
     };
+    let named = match qualifiers {
+        [] => conn.table_info(None, None, table),
+        [schema] => conn.table_info(None, Some(schema), table),
+        [catalog, schema, ..] => conn.table_info(Some(catalog), Some(schema), table),
+    };
+    if let Ok(Some(found)) = named {
+        let columns = found.columns.into_iter();
+        return columns.map(|column| (column.name, column.ty.to_string())).collect();
+    }
+    // a view, or a name written as `database.table`: all columns are searched
     let is = |column: &str, value: &str| format!("lower({column}) = lower({})", quoted_string(value));
     let mut condition = is("table_name", table);
     if let Some((schema, database)) = qualifiers.split_last() {
@@ -456,10 +468,9 @@ pub fn columns_of_context(conn: &mut Connection, mut reader: Option<&mut Connect
 
 /// What the order of the suggestions for `line` depends on; `in_expression` tells whether a column may be written there.
 pub fn known(conn: &mut Connection, mut reader: Option<&mut Connection>, line: &str, in_expression: bool) -> Known {
-    let tables = first_column(conn, USER_TABLES);
     let mut found: Vec<(String, String)> = Vec::new();
     if !in_expression {
-        return Known { tables, columns: found };
+        return Known::default();
     }
     for (source, _) in sources(&tokens(line).unwrap_or_default()) {
         let columns = columns(conn, reader.as_deref_mut(), &source);
@@ -470,7 +481,37 @@ pub fn known(conn: &mut Connection, mut reader: Option<&mut Connection>, line: &
         }
         found.extend(columns);
     }
-    Known { tables, columns: found }
+    Known { columns: found }
+}
+
+/// The names of the system's views and table functions, in lower case: all that an empty database has.
+static SYSTEM_TABLES: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    let Ok(mut conn) = pintaildb::Database::open_in_memory().and_then(|db| db.connect()) else {
+        return HashSet::new();
+    };
+    let names = first_column(
+        &mut conn,
+        "SELECT suggestion FROM sql_auto_complete('SELECT * FROM ', max_suggestion_count => 5000) \
+         WHERE suggestion_type IN ('table', 'table_function')",
+    );
+    let names = names.iter().map(|name| name.trim_matches('"').to_lowercase());
+    names.collect()
+});
+
+/// Marks the user's tables and views among the suggestions. The tables are not listed for it, which takes long when
+/// there are thousands.
+pub fn find_user_tables(conn: &Connection, found: &mut [(Kind, Completion)]) {
+    for (kind, completion) in found {
+        if !matches!(kind, Kind::SystemTable | Kind::TableFunction) {
+            continue;
+        }
+        let name = crate::ranking::name(completion);
+        let is_system = *kind == Kind::TableFunction || SYSTEM_TABLES.contains(&name);
+        // a table of the user can have the name of one of the system
+        if !is_system || matches!(conn.table_info(None, None, &name), Ok(Some(_))) {
+            *kind = Kind::Table;
+        }
+    }
 }
 
 /// Adds the columns of the query that are missing: `sql_auto_complete` stops at a number of suggestions, which the
@@ -480,7 +521,7 @@ pub fn add_columns(found: &mut Vec<(Kind, Completion)>, known: &Known, line: &st
         return;
     };
     let word = line[start..].trim_start_matches('"').to_lowercase();
-    let mut listed: std::collections::HashSet<String> = found
+    let mut listed: HashSet<String> = found
         .iter()
         .filter(|(kind, _)| *kind == Kind::Column)
         .map(|(_, column)| column.text.trim_matches('"').to_lowercase())
