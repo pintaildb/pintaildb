@@ -10,6 +10,7 @@ mod file_columns;
 mod highlight;
 mod renderers;
 mod shortcuts;
+mod startup;
 mod table_metadata;
 
 use pintaildb::{Connection, Database, Error, QueryResult};
@@ -164,6 +165,8 @@ pub struct Shell {
     /// `ShellHighlight`'s settings
     pub highlighter: highlight::Highlighter,
     pub stderr_is_console: bool,
+    /// `.startup_text`: what is shown before the first prompt
+    pub startup_text: startup::StartupText,
 }
 
 /// The output settings `PushOutputMode` saves: the mode, the shell flags it changes and the separators.
@@ -275,6 +278,7 @@ impl Shell {
                 highlighter
             },
             stderr_is_console: std::io::stderr().is_terminal(),
+            startup_text: startup::StartupText::All,
         }
     }
 
@@ -943,6 +947,14 @@ impl Shell {
             }
         }
         0
+    }
+
+    /// Whether the start shows the bird: on a terminal that has colors and room for it.
+    fn shows_bird(&self) -> bool {
+        self.stdout_is_console
+            && self.highlighter.is_enabled()
+            && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
+            && box_renderer::terminal_width() >= startup::BIRD_WIDTH
     }
 
     /// `PintailDB::LibraryVersion` and `ReleaseCodename`: the engine has no version functions yet, so
@@ -1724,7 +1736,10 @@ fn run() -> i32 {
         return 0;
     }
     let outcome = if shell.stdin_is_interactive {
-        println!("{}\nEnter \".help\" for usage hints.", Shell::version());
+        print!(
+            "{}",
+            startup::startup_text(shell.startup_text, &Shell::version(), shell.shows_bird())
+        );
         match Interactive::new(shell.highlighter.clone()) {
             Some(mut editor) => {
                 let outcome = shell.process_input(&mut editor, InputMode::Standard);
