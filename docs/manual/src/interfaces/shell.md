@@ -22,6 +22,8 @@ version) or `.startup_text none` (nothing) into the file `.pintaildbrc` in your 
 
 Type a statement and end it with a semicolon. A statement can span several lines: the shell runs it when you press
 Enter after the semicolon. Type `.quit` or `.exit`, or press Ctrl+D on an empty line, to leave.
+Without the dot, `exit` and `help` only show which command to use. In an unfinished statement dot commands do not work: end it
+with `;`, or drop it with Ctrl+C.
 
 To work with a database file, give its name. The shell creates the file if it does not exist.
 

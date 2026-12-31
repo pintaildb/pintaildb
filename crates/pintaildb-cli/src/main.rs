@@ -13,6 +13,7 @@ mod renderers;
 mod shortcuts;
 mod startup;
 mod table_metadata;
+mod words;
 
 use pintaildb::{Connection, Database, Error, QueryResult};
 
@@ -819,6 +820,13 @@ impl Shell {
                 }
                 continue;
             }
+            if interactive
+                && sql.is_empty()
+                && let Some(hint) = words::hint(&line)
+            {
+                println!("{hint}");
+                continue;
+            }
             let prior = sql.len();
             if sql.is_empty() {
                 sql.push_str(line.trim_start());
@@ -831,6 +839,11 @@ impl Shell {
                 errors += self.run_one_sql_line(&sql);
                 sql.clear();
                 self.after_command();
+            } else if interactive
+                && prior > 0
+                && let Some(hint) = words::hint_in_statement(&line)
+            {
+                println!("{hint}");
             } else if all_whitespace(&sql) {
                 if self.echo {
                     self.print(&format!("{sql}\n"));
