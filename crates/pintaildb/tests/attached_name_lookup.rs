@@ -1159,3 +1159,87 @@ fn a_simple_case_of_a_volatile_operand_in_a_view_of_an_attached_database() {
         ],
     );
 }
+
+/// The comments of a file's columns, after opening it again.
+fn stored_comments(path: &str) -> String {
+    let mut c = Database::open(path, false).unwrap().connect().unwrap();
+    text(
+        &mut c,
+        "SELECT schema_name, table_name, column_name, comment FROM pintaildb_columns() WHERE comment IS NOT NULL ORDER BY ALL",
+    )
+}
+
+/// `COMMENT ON COLUMN` of a view in an attached database: the view's query is bound where the view is.
+#[test]
+fn comments_on_columns_of_views_in_an_attached_database() {
+    let directory = std::env::temp_dir().join(format!("pintaildb-attached-comments-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("other.db").to_str().unwrap().to_string();
+    {
+        let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+        for sql in [
+            &format!("ATTACH '{path}' AS other"),
+            "CREATE TABLE other.t (i INTEGER, n INTEGER)",
+            "CREATE VIEW other.v AS SELECT i, n AS m, n AS o FROM t",
+            "CREATE SCHEMA other.s",
+            "CREATE TABLE other.s.t (k INTEGER)",
+            "CREATE VIEW other.s.w AS SELECT k FROM s.t",
+            // the current database has the same names, with other columns
+            "CREATE TABLE t (z INTEGER)",
+            "CREATE VIEW v AS SELECT z FROM t",
+            "COMMENT ON COLUMN other.v.i IS 'no schema'",
+            "COMMENT ON COLUMN other.main.v.m IS 'with its schema'",
+            "COMMENT ON COLUMN other.s.w.k IS 'in another schema'",
+            "COMMENT ON COLUMN other.s.t.k IS 'of a table'",
+            "COMMENT ON COLUMN v.z IS 'here'",
+            // a schema in a schema, in both databases; only the attached one has the table that its view reads
+            "CREATE SCHEMA other.s.deep",
+            "CREATE TABLE other.s.deep.only_there (d INTEGER)",
+            "CREATE VIEW other.s.deep.x AS SELECT d FROM s.deep.only_there",
+            "COMMENT ON COLUMN other.s.deep.x.d IS 'nested'",
+            "CREATE SCHEMA near",
+            "CREATE SCHEMA near.deep",
+            "CREATE VIEW near.deep.y AS SELECT z FROM t",
+            "COMMENT ON COLUMN near.deep.y.z IS 'nested here'",
+            "BEGIN",
+            "COMMENT ON COLUMN other.v.i IS 'rolled back'",
+            "ROLLBACK",
+            "BEGIN",
+            "CREATE VIEW other.made AS SELECT n FROM t",
+            "COMMENT ON COLUMN other.made.n IS 'in a transaction'",
+            "COMMIT",
+            "USE other",
+            "COMMENT ON COLUMN v.o IS 'after USE'",
+            "CREATE TEMP VIEW short AS SELECT i FROM t",
+            "COMMENT ON COLUMN short.i IS 'temporary'",
+        ] {
+            text(&mut c, sql);
+        }
+        fails(
+            &mut c,
+            &[(
+                "COMMENT ON COLUMN other.v.z IS 'x'",
+                "View \"v\" does not have a column with name \"z\"",
+            )],
+        );
+        check(
+            &mut c,
+            &[(
+                "SELECT table_name, column_name, comment FROM pintaildb_columns() WHERE comment IN ('here', 'nested here', 'temporary') ORDER BY 1",
+                "short|i|temporary\nv|z|here\ny|z|nested here",
+            )],
+        );
+    }
+    let expected = "deep|x|d|nested\nmain|made|n|in a transaction\nmain|v|i|no schema\nmain|v|m|with its schema\nmain|v|o|after USE\n\
+                    s|t|k|of a table\ns|w|k|in another schema";
+    assert_eq!(stored_comments(&path), expected);
+
+    let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+    text(&mut c, &format!("ATTACH '{path}' AS other"));
+    text(&mut c, "COMMENT ON COLUMN other.v.i IS NULL");
+    text(&mut c, "CHECKPOINT other");
+    drop(c);
+    assert_eq!(stored_comments(&path), expected.replace("main|v|i|no schema\n", ""));
+    std::fs::remove_dir_all(&directory).unwrap();
+}
