@@ -630,7 +630,7 @@ fn sources(op: &dyn PhysicalOperator) -> usize {
     if op.is_source() || op.children().is_empty() {
         return 1;
     }
-    sources(op.children()[0].as_ref())
+    sources(op.children()[op.streamed_child()].as_ref())
 }
 
 /// `PhysicalPlanGenerator::CreatePlan(LogicalWindow &)`: the windows that share their partitions
@@ -3045,8 +3045,8 @@ mod tests {
         let handle = InterruptHandle::new();
         handle.interrupt();
         let state = InterruptState {
-            deadline: None,
             handle: Some(handle),
+            ..Default::default()
         };
         for threads in [1, 8] {
             let mut entries: Vec<u64> = (0..2000).rev().collect();

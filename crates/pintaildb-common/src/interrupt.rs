@@ -7,6 +7,7 @@
 //! that both can ask without one using the other.
 
 use crate::{Error, ErrorKind, Result};
+use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +19,14 @@ pub const INTERRUPT_MESSAGE: &str = "Interrupted!";
 /// The interrupt flag of a connection (`ClientContext::interrupt_state`). A clone shares the flag, so another thread
 /// can interrupt the query the connection runs.
 #[derive(Clone, Debug, Default)]
-pub struct InterruptHandle(Arc<AtomicBool>);
+pub struct InterruptHandle(Arc<Flag>);
+
+#[derive(Debug, Default)]
+struct Flag {
+    interrupted: AtomicBool,
+    /// since when parts of the query wait for what somebody else has, while none of them got it
+    waiting_since: Mutex<Option<Instant>>,
+}
 
 impl InterruptHandle {
     pub fn new() -> Self {
@@ -28,17 +36,28 @@ impl InterruptHandle {
     /// `ClientContext::Interrupt`: the running query, or the next one if none runs, stops at its next check.
     /// It only sets a flag, so it can be called from any thread.
     pub fn interrupt(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.interrupted.store(true, Ordering::Relaxed);
     }
 
     /// `ClientContext::IsInterrupted`
     pub fn is_interrupted(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.interrupted.load(Ordering::Relaxed)
     }
 
     /// `ClientContext::ClearInterrupt`
     pub fn clear(&self) {
-        self.0.store(false, Ordering::Relaxed);
+        self.0.interrupted.store(false, Ordering::Relaxed);
+    }
+
+    /// Since when the query waits: from now, unless a part of it does already. All of its parts, the queries within it
+    /// too, so have the same time to wait.
+    pub fn waits_since(&self) -> Instant {
+        *self.0.waiting_since.lock().get_or_insert_with(Instant::now)
+    }
+
+    /// The query, or a part of it, got what it waited for, or a new one starts.
+    pub fn waits_no_more(&self) {
+        self.0.waiting_since.lock().take();
     }
 }
 
@@ -47,12 +66,34 @@ impl InterruptHandle {
 pub struct InterruptState {
     pub deadline: Option<Instant>,
     pub handle: Option<InterruptHandle>,
+    /// what the query, or one that runs it, has locked to write
+    pub writes: Option<Arc<Written>>,
+}
+
+/// A lock to write, by a number of its own, and those that the queries around have.
+#[derive(Debug)]
+pub struct Written {
+    lock: usize,
+    above: Option<Arc<Written>>,
 }
 
 impl InterruptState {
     /// Whether a query (or a statement it runs) is running on this thread under a deadline or an interrupt flag.
     pub fn is_active(&self) -> bool {
         self.deadline.is_some() || self.handle.is_some()
+    }
+
+    /// The state of what a query runs while it has `lock` to write.
+    pub fn writing(mut self, lock: usize) -> Self {
+        let above = self.writes.take();
+        self.writes = Some(Arc::new(Written { lock, above }));
+        self
+    }
+
+    /// Whether the query, or one that runs it, has `lock` to write: what it runs, on any thread, must not wait for it.
+    pub fn writes(&self, lock: usize) -> bool {
+        std::iter::successors(self.writes.as_ref(), |written| written.above.as_ref())
+            .any(|written| written.lock == lock)
     }
 }
 
@@ -102,8 +143,7 @@ pub fn with_work<T>(state: InterruptState, unwanted: &InterruptHandle, body: imp
 
 /// Runs `body` with `deadline` the deadline of what runs on this thread, keeping its interrupt flag.
 pub fn with_deadline<T>(deadline: Option<Instant>, body: impl FnOnce() -> T) -> T {
-    let handle = STATE.with(|state| state.borrow().handle.clone());
-    with_state(InterruptState { deadline, handle }, body)
+    with_state(InterruptState { deadline, ..state() }, body)
 }
 
 /// `ClientContext::InterruptCheck`: an error once the query was interrupted or its deadline has passed.
@@ -134,8 +174,8 @@ mod tests {
     fn with_handle<T>(handle: &InterruptHandle, body: impl FnOnce() -> T) -> T {
         with_state(
             InterruptState {
-                deadline: None,
                 handle: Some(handle.clone()),
+                ..Default::default()
             },
             body,
         )
@@ -171,6 +211,26 @@ mod tests {
     }
 
     #[test]
+    fn locks_are_known_to_what_runs_within_and_to_nobody_else() {
+        let ends = std::panic::catch_unwind(|| {
+            with_state(state().writing(1), || {
+                with_deadline(None, || {
+                    with_state(state().writing(2), || {
+                        let state = state();
+                        assert!(state.writes(1) && state.writes(2) && !state.writes(3));
+                        std::thread::spawn(move || with_state(state, || assert!(super::state().writes(1))))
+                            .join()
+                            .unwrap();
+                    });
+                });
+                assert!(state().writes(1) && !state().writes(2));
+                panic!("it is given back all the same");
+            })
+        });
+        assert!(ends.is_err() && !state().writes(1));
+    }
+
+    #[test]
     fn with_deadline_keeps_the_flag() {
         let handle = InterruptHandle::new();
         with_handle(&handle, || {
@@ -186,8 +246,8 @@ mod tests {
     fn work_stops_when_unwanted_or_with_its_query() {
         let (unwanted, query) = (InterruptHandle::new(), InterruptHandle::new());
         let state = InterruptState {
-            deadline: None,
             handle: Some(query.clone()),
+            ..Default::default()
         };
         with_work(state.clone(), &unwanted, || {
             assert!(check().is_ok());
