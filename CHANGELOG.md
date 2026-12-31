@@ -31,6 +31,10 @@
     later, or use `FORCE CHECKPOINT`, which waits. Automatic checkpoints are left to a later commit then.
   - In rare nested statements, such as a query that a callback or a function runs inside another one, waiting for a busy
     database ends after about 10 seconds with an error; the statement can then be run again.
+- An `UPDATE` of an `INTERVAL`, also one in a `STRUCT`, to one that counts as equal, such as from `1 month` to `30 days`, is no longer lost
+  when the database is saved. The old value could be back after the file was opened again (seen in 0.2.2, 0.2.8, 0.3.3 and 0.4.0). If you
+  changed intervals in this way, look at them after updating PintailDB, and run the `UPDATE` again where the old value is back
+  ([#333](https://github.com/pintaildb/pintaildb/pull/333)).
 
 ## 0.4.0
 
