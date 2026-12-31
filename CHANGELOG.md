@@ -147,6 +147,10 @@
 
 ### Performance
 
+- `count(DISTINCT x)` of an integer by columns of a joined table takes about half the time where each of that table's rows matches
+  several rows: TPC-H Q16 at scale 10 takes 100 instead of 182 ms with one thread and 29 instead of 51 with eight, with
+  less memory
+  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
 - Short statements take less time, as settings are now found in a table of their names instead of by going through all of them for
   each one: a one-row `INSERT` into a database file about 10%, measured on Linux with the file on an SSD
   ([#302](https://github.com/pintaildb/pintaildb/pull/302)).
