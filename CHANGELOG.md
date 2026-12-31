@@ -4,6 +4,9 @@
 
 ### New features
 
+- In the shell, Tab offers what fits: your columns and tables come first, only the columns of the tables the query names, and no
+  operators or functions of the system before you type their first letters. The list shows the type of each column
+  ([#347](https://github.com/pintaildb/pintaildb/pull/347)).
 - The shell shows a picture of a pintail when it starts in a terminal with colors. `.startup_text version` or
   `.startup_text none` in `~/.pintaildbrc` turns it off; the command did nothing until now
   ([#344](https://github.com/pintaildb/pintaildb/pull/344)).
