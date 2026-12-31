@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changes that may need attention
+
+- In the shell, `help`, `exit` and `quit` need the dot again: `.help`, `.exit`, `.quit`. In 0.4.0 they also worked without it
+  ([#324](https://github.com/pintaildb/pintaildb/pull/324)).
+
 ## 0.4.0
 
 **Highlights**
