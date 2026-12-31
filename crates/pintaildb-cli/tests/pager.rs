@@ -73,3 +73,14 @@ fn without_less_results_are_printed_without_a_word() {
     let all = terminal.shown.lock().unwrap().clone();
     assert!(all.contains("Pager command: none"), "{all}");
 }
+
+#[test]
+fn a_box_that_leaves_out_rows_is_printed() {
+    let mut terminal = Terminal::open("pager-short");
+    terminal.enter(KEEP);
+    let shown = terminal.shown_by("FROM range(1000);");
+    assert!(shown.contains("999") && shown.contains("1000 rows"), "{shown}");
+    assert_eq!(paged(&terminal), "");
+    terminal.shown_by(".last");
+    assert!(paged(&terminal).contains("│   500 │"), "{}", paged(&terminal));
+}

@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
+/// What the line editor sends once it reads keys: it turns bracketed paste on.
+const PROMPT: &str = "\u{1b}[?2004h";
+
 pub struct Terminal {
     pub shell: Child,
     pub keys: File,
@@ -98,14 +101,21 @@ impl Terminal {
 
     /// Waits for the next prompt, which drops the keys typed before it; gives what was shown up to it.
     pub fn wait_for_prompt(&mut self) -> String {
-        // the line editor turns bracketed paste on once it reads keys
-        self.wait_for("\u{1b}[?2004h")
+        self.wait_for(PROMPT)
     }
 
     /// Types `line` at the next prompt; gives what was shown up to that prompt.
     pub fn enter(&mut self, line: &str) -> String {
         let shown = self.wait_for_prompt();
         self.keys.write_all(format!("{line}\r").as_bytes()).unwrap();
+        shown
+    }
+
+    /// Runs `line` and gives what it shows, up to the next prompt, which the next line can still wait for.
+    pub fn shown_by(&mut self, line: &str) -> String {
+        self.enter(line);
+        let shown = self.wait_for_prompt();
+        self.seen -= PROMPT.len();
         shown
     }
 

@@ -48,8 +48,17 @@ impl Pager {
         })
     }
 
-    /// Whether `text` goes to the pager. The width counts only for boxes and trees, which broken lines spoil.
-    fn takes(&self, text: &str, drawn: bool, (width, height): (usize, Option<usize>)) -> bool {
+    /// The kind of a result's box that shows `max_rows` rows at most (`ModeDuckBoxRenderer::ShouldUsePager`).
+    pub fn box_of(&self, max_rows: usize) -> Kind {
+        if max_rows < self.row_threshold.unwrap_or(LINES) {
+            Kind::Shortened
+        } else {
+            Kind::Drawn
+        }
+    }
+
+    /// Whether `text` goes to the pager.
+    fn takes(&self, text: &str, kind: Kind, (width, height): (usize, Option<usize>)) -> bool {
         match self.mode {
             PagerMode::On => return !text.is_empty(),
             PagerMode::Off => return false,
@@ -60,12 +69,24 @@ impl Pager {
             .row_threshold
             .unwrap_or_else(|| LINES.max(height.unwrap_or_default()))
             .max(1);
-        text.lines().nth(least - 1).is_some()
-            || drawn
-                && text
-                    .lines()
-                    .any(|line| pintaildb_common::render_width::render_width(line) > width)
+        let too_high = kind != Kind::Shortened && text.lines().nth(least - 1).is_some();
+        let too_wide = || {
+            text.lines()
+                .any(|line| pintaildb_common::render_width::render_width(line) > width)
+        };
+        too_high || kind != Kind::Text && too_wide()
     }
+}
+
+/// What a text to show is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// lines of any width
+    Text,
+    /// a box or a tree, which broken lines spoil
+    Drawn,
+    /// a box that leaves out most rows of a long result: it is printed, however low the window is
+    Shortened,
 }
 
 /// Whether `less` is installed, which small container images lack.
@@ -107,15 +128,15 @@ fn page(command: &str, text: &str) -> bool {
 }
 
 impl Shell {
-    /// Prints `text`, a result, in the pager if it is long; `drawn` for a box or a tree. Only what a line typed at the
+    /// Prints `text`, a result, in the pager if it is long. Only what a line typed at the
     /// prompt prints on the terminal goes there.
-    pub fn show(&mut self, text: &str, drawn: bool) {
+    pub fn show(&mut self, text: &str, kind: Kind) {
         let to_terminal = matches!(self.out, Output::Stdout) && self.stdout_is_console;
         if self.safe_mode
             || !to_terminal
             || !self.interrupts.runs_line()
             || self.interrupts.is_stopped()
-            || !self.pager.takes(text, drawn, crate::box_renderer::terminal_size())
+            || !self.pager.takes(text, kind, crate::box_renderer::terminal_size())
         {
             return self.print(text);
         }
@@ -149,12 +170,12 @@ mod tests {
     #[test]
     fn long_results_go_to_the_pager() {
         let pager = Pager::default();
-        assert!(!pager.takes(&lines(LINES - 1), false, WINDOW));
-        assert!(pager.takes(&lines(LINES), false, WINDOW));
+        assert!(!pager.takes(&lines(LINES - 1), Kind::Text, WINDOW));
+        assert!(pager.takes(&lines(LINES), Kind::Text, WINDOW));
         // a high window has room for more
-        assert!(!pager.takes(&lines(60), false, (80, Some(70))));
-        assert!(pager.takes(&lines(70), false, (80, Some(70))));
-        assert!(pager.takes(&lines(LINES), false, (120, None)));
+        assert!(!pager.takes(&lines(60), Kind::Text, (80, Some(70))));
+        assert!(pager.takes(&lines(70), Kind::Text, (80, Some(70))));
+        assert!(pager.takes(&lines(LINES), Kind::Text, (120, None)));
     }
 
     #[test]
@@ -163,21 +184,32 @@ mod tests {
             row_threshold: Some(10),
             ..Pager::default()
         };
-        assert!(!pager.takes(&lines(9), false, WINDOW));
-        assert!(pager.takes(&lines(10), false, WINDOW));
+        assert!(!pager.takes(&lines(9), Kind::Text, WINDOW));
+        assert!(pager.takes(&lines(10), Kind::Text, WINDOW));
         let pager = Pager {
             row_threshold: Some(0),
             ..Pager::default()
         };
-        assert!(pager.takes("x", false, WINDOW) && !pager.takes("", false, WINDOW));
+        assert!(pager.takes("x", Kind::Text, WINDOW) && !pager.takes("", Kind::Text, WINDOW));
     }
 
     #[test]
     fn only_boxes_are_too_wide() {
         let pager = Pager::default();
-        assert!(!pager.takes(&"─".repeat(80), true, WINDOW));
-        assert!(pager.takes(&"─".repeat(81), true, WINDOW));
-        assert!(!pager.takes(&"x".repeat(81), false, WINDOW));
+        assert!(!pager.takes(&"─".repeat(80), Kind::Drawn, WINDOW));
+        assert!(pager.takes(&"─".repeat(81), Kind::Drawn, WINDOW));
+        assert!(!pager.takes(&"x".repeat(81), Kind::Text, WINDOW));
+    }
+
+    #[test]
+    fn a_shortened_box_is_not_too_high() {
+        let mut pager = Pager::default();
+        assert_eq!(pager.box_of(40), Kind::Shortened);
+        assert_eq!(pager.box_of(LINES), Kind::Drawn);
+        assert!(!pager.takes(&lines(LINES), Kind::Shortened, WINDOW));
+        assert!(pager.takes(&"─".repeat(81), Kind::Shortened, WINDOW));
+        pager.row_threshold = Some(30);
+        assert_eq!(pager.box_of(40), Kind::Drawn);
     }
 
     #[test]
@@ -186,8 +218,8 @@ mod tests {
             mode,
             ..Pager::default()
         };
-        assert!(of(PagerMode::On).takes("x\n", false, WINDOW));
-        assert!(!of(PagerMode::Off).takes(&lines(1000), true, WINDOW));
+        assert!(of(PagerMode::On).takes("x\n", Kind::Text, WINDOW));
+        assert!(!of(PagerMode::Off).takes(&lines(1000), Kind::Drawn, WINDOW));
     }
 
     #[test]

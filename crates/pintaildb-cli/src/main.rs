@@ -584,8 +584,12 @@ impl Shell {
             self.interrupts.cut_output();
             return;
         }
-        let drawn = matches!(mode, RenderMode::DuckBox | RenderMode::Explain | RenderMode::Pretty);
-        self.show(&text, drawn);
+        let kind = match mode {
+            RenderMode::DuckBox | RenderMode::Explain | RenderMode::Pretty if remove_limits => pager::Kind::Drawn,
+            RenderMode::DuckBox | RenderMode::Explain | RenderMode::Pretty => self.pager.box_of(self.max_rows),
+            _ => pager::Kind::Text,
+        };
+        self.show(&text, kind);
     }
 
     /// `ShellState::ExecuteSQL`: runs each statement of `sql`, stopping at the first that fails.
@@ -761,7 +765,7 @@ impl Shell {
             compact: false,
         };
         let text = table_metadata::render_table_metadata(&config, tables);
-        self.show(&text, true);
+        self.show(&text, pager::Kind::Drawn);
     }
 
     /// `ModeExplainRenderer`: the plan text of each row.
@@ -773,7 +777,7 @@ impl Shell {
                 text.push_str(&value.try_to_string().unwrap_or_default());
                 text.push('\n');
             }
-            self.show(&text, true);
+            self.show(&text, pager::Kind::Drawn);
         } else {
             self.render_result(RenderMode::DuckBox, result, false);
         }

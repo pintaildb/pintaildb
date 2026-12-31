@@ -1413,7 +1413,7 @@ pub(crate) fn print_help(shell: &mut Shell, pattern: Option<&str>) -> usize {
         text += "\nRun .help --all for extended information\n";
         text += "Run .help shortcuts for keyboard shortcuts\n";
     }
-    shell.show(&text, false);
+    shell.show(&text, crate::pager::Kind::Text);
     print_info_list.len()
 }
 
