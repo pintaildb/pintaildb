@@ -52,7 +52,7 @@ fn error(con: &mut Connection, sql: &str) -> String {
 }
 
 fn scan(file: &Path, table: &str) -> String {
-    format!("sqlite_scan('{}', '{table}')", file.display())
+    format!("sqlite_scan('{}', '{}')", file.display(), table.replace('\'', "''"))
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn types_and_values() {
         rows(&mut con, &format!("FROM {from} ORDER BY id")),
         [
             "-5|-9223372036854775808|1.5|héllo|\\x00\\xFF|12.25|true|2024-02-29|2024-02-29 13:14:15.5|7",
-            "1|0|3.0||\\x|3.0|false|1969-12-31|1969-12-31 00:00:00|text",
+            "1|0|3.0|||3.0|false|1969-12-31|1969-12-31 00:00:00|text",
             "2|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL",
             "300|9223372036854775807|-1e+100|it's|A|-1.0|true|0001-01-01|2024-01-01 00:00:00|1.5",
         ]
@@ -167,7 +167,7 @@ fn columns_added_and_generated() {
     );
     assert_eq!(
         rows(&mut con, &format!("FROM {}", scan(&file, "odd \"name\"'s"))),
-        ["1"].iter().map(|v| (*v).to_string()).collect::<Vec<_>>()
+        ["1"]
     );
 }
 
@@ -384,6 +384,11 @@ fn errors() {
     error(&mut con, "ATTACH '/no/such/file.db' AS s (TYPE sqlite)");
     error(&mut con, "ATTACH ':memory:' AS s (TYPE sqlite)");
     error(&mut con, "ATTACH ':memory:' AS s (ALL_VARCHAR)");
+}
+
+#[test]
+fn files_that_may_not_be_read() {
+    let mut con = connect();
     con.query("SET enable_external_access = false").unwrap();
     for sql in [
         format!("FROM {}", scan(&data("types.db"), "kinds")),

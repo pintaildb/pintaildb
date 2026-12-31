@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use pintaildb_common::file_system::is_remote;
+use pintaildb_common::file_system::{FileSystem, is_remote};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_core::execution::file_system::{FileReader, file_system, opener};
 

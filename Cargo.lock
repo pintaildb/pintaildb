@@ -2445,6 +2445,7 @@ dependencies = [
  "pintaildb-inet",
  "pintaildb-ml",
  "pintaildb-parser",
+ "pintaildb-sqlite",
  "pintaildb-tpcds",
  "pintaildb-tpch",
 ]
@@ -2667,6 +2668,14 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "webpki-roots",
+]
+
+[[package]]
+name = "pintaildb-sqlite"
+version = "0.4.0"
+dependencies = [
+ "pintaildb-common",
+ "pintaildb-core",
 ]
 
 [[package]]
