@@ -6054,28 +6054,28 @@ impl ClientContext {
         }
     }
 
-    /// Runs a statement of `db`, whose lock it has.
-    fn execute_with_lock(
+    /// Runs a statement of `db`, whose lock to write it has.
+    fn execute_writing(
         &mut self,
         db: &Arc<DatabaseInstance>,
         statement: &Statement,
     ) -> Result<MaterializedQueryResult> {
-        let _held = db.statements.hold_here();
         self.check_valid(db)?;
-        self.execute_statement(statement)
+        db.statements.write_while(|| self.execute_statement(statement))
     }
 
     /// Runs a statement of a callback, which another statement runs. That one has the lock of its own database, and none
-    /// in a transaction. A query of any other database takes its lock here, and as this can't wait for good, it fails if
-    /// somebody writes to that for long.
+    /// in a transaction. So a query takes the lock here, unless one above it writes to `db`. As this can't wait for good, it
+    /// fails if somebody else writes to that for long.
     fn run_nested(&mut self, db: &Arc<DatabaseInstance>, statement: &Statement) -> Result<MaterializedQueryResult> {
-        if !matches!(statement, Statement::Select(_)) || db.statements.is_held_here() {
+        if !matches!(statement, Statement::Select(_)) || db.statements.is_written_above() {
             return self.execute_statement(statement);
         }
         let Some(_reading) = other_databases::OtherDatabases::read_shortly(db)? else {
             return Err(other_databases::OtherDatabases::is_busy(db));
         };
-        self.execute_with_lock(db, statement)
+        self.check_valid(db)?;
+        self.execute_statement(statement)
     }
 
     /// Runs a statement that needs the lock of `db` to read only. `None` of any other, and of a query that turns out to
@@ -6097,14 +6097,14 @@ impl ClientContext {
             // its reader may take its time, or wait for a statement of another connection
             let reading = statement_lock::StreamedRead::start(db, self.id, sender);
             self.snapshot = Some(reading.snapshot());
-            let result = self.execute_with_lock(db, statement);
+            let result = self.check_valid(db).and_then(|()| self.execute_statement(statement));
             self.snapshot = None;
             drop(reading);
             // the last to use a database that was detached meanwhile
             result.and_then(|result| self.close_detached_home().map(|()| result))
         } else {
             let _reading = db.statements.read();
-            self.execute_with_lock(db, statement)
+            self.check_valid(db).and_then(|()| self.execute_statement(statement))
         };
         self.reading_only = outer;
         if generates.load(AtomicOrdering::SeqCst) {
@@ -6174,6 +6174,7 @@ impl ClientContext {
         let state = interrupt::InterruptState {
             deadline,
             handle: Some(self.interrupt.clone()),
+            ..Default::default()
         };
         let zone = self.icu_zone();
         // a panic outside of the statement's execution (binding a statement it runs first, say) fails it too
@@ -6588,7 +6589,7 @@ impl ClientContext {
             // what others added stays: this is only known for sure while nobody else can write
             let mut rows = appending.as_ref().map(|table| (table.row_count(), table.row_changes()));
             // it may have been closed while this waited for the lock
-            let mut result = self.execute_with_lock(&db, statement);
+            let mut result = self.execute_writing(&db, statement);
             // Somebody writes to another database that it reads, and may wait for this one: it lets go of its own, and
             // starts again. (Nothing of it ran.)
             while result.is_err() && self.others.is_refused() {
@@ -6605,7 +6606,7 @@ impl ClientContext {
                 }
                 before = (changes_entries && db.catalog.has_forks()).then(|| db.catalog.snapshot());
                 rows = appending.as_ref().map(|table| (table.row_count(), table.row_changes()));
-                result = self.execute_with_lock(&db, statement);
+                result = self.execute_writing(&db, statement);
             }
             if result.is_err()
                 && let (Some(table), Some((rows, changes))) = (&appending, rows)

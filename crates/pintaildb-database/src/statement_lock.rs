@@ -6,12 +6,10 @@
 
 use crate::DatabaseInstance;
 use parking_lot::{Condvar, Mutex};
-use pintaildb_common::Result;
+use pintaildb_common::{Result, interrupt};
 use pintaildb_core::execution::result_stream::{ResultSender, StreamHold, StreamWaker};
 use pintaildb_core::execution::snapshot::QuerySnapshot;
-use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -61,41 +59,24 @@ impl State {
     }
 }
 
-thread_local! {
-    /// the locks, by address, of the statement that runs on this thread and of those that run it
-    static HELD: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-}
-
-/// While it lives, the thread runs a statement that has the lock: what that runs in turn does not take it again.
-pub(crate) struct Held<'a>(&'a StatementLock, PhantomData<*const ()>);
-
-impl Drop for Held<'_> {
-    fn drop(&mut self) {
-        HELD.with_borrow_mut(|held| {
-            let last = held.iter().rposition(|lock| *lock == self.0.address());
-            last.map(|last| held.remove(last));
-        });
-    }
-}
-
 pub(crate) struct Reading<'a>(&'a StatementLock);
 
 pub(crate) struct Writing<'a>(&'a StatementLock);
 
 impl StatementLock {
-    fn address(&self) -> usize {
+    fn number(&self) -> usize {
         std::ptr::from_ref(self).addr()
     }
 
-    /// Whoever calls this has the lock, and keeps it as long as what this gives.
-    pub(crate) fn hold_here(&self) -> Held<'_> {
-        HELD.with_borrow_mut(|held| held.push(self.address()));
-        Held(self, PhantomData)
+    /// Runs `body`, which has this lock to write: what it runs, on any thread, finds that with
+    /// [`Self::is_written_above`].
+    pub(crate) fn write_while<T>(&self, body: impl FnOnce() -> T) -> T {
+        interrupt::with_state(interrupt::state().writing(self.number()), body)
     }
 
-    /// Whether the statement that runs on this thread, or one that runs it, has the lock.
-    pub(crate) fn is_held_here(&self) -> bool {
-        HELD.with_borrow(|held| held.contains(&self.address()))
+    /// Whether a statement that runs the one on this thread has the lock to write, and so nobody else can.
+    pub(crate) fn is_written_above(&self) -> bool {
+        interrupt::state().writes(self.number())
     }
 
     pub(crate) fn read(&self) -> Reading<'_> {
@@ -103,7 +84,18 @@ impl StatementLock {
         Reading(self)
     }
 
-    /// The lock to read if nobody writes now, before those who wait to: for what is short, while another lock is held.
+    /// The lock to read if nobody writes now or waits to.
+    pub(crate) fn try_read_in_turn(&self) -> Option<Reading<'_>> {
+        let mut state = self.state.lock();
+        if !state.can_read(state.next) {
+            return None;
+        }
+        state.readers += 1;
+        Some(Reading(self))
+    }
+
+    /// The lock to read if nobody writes now, before those who wait to: only for a statement within another one that may
+    /// have a lock they wait for.
     pub(crate) fn try_read(&self) -> Option<Reading<'_>> {
         let mut state = self.state.lock();
         if state.writing {
@@ -332,6 +324,8 @@ mod tests {
                 order.lock().push("write");
             });
             waiting(1);
+            assert!(lock.try_read_in_turn().is_none());
+            assert!(lock.try_read().is_some(), "for a statement that the writer waits for");
             scope.spawn(|| {
                 let _reading = lock.read();
                 order.lock().push("read");
@@ -340,5 +334,6 @@ mod tests {
             drop(first);
         });
         assert_eq!(*order.lock(), ["write", "read"]);
+        assert!(lock.try_read_in_turn().is_some());
     }
 }

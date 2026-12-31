@@ -9,8 +9,9 @@
 - A statement that reads several databases waits while another connection writes to one of them. A query that a function runs
   within another query waits for about 10 seconds and then fails with `Cannot read database "x" now`; it can be run again.
   Until now both read on at once, which could give wrong rows ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
-- `CHECKPOINT` is refused while a query over several databases still reads rows of that database that were updated since, as
-  it was before beside an open transaction. Automatic checkpoints wait for a later commit then
+- An explicit `CHECKPOINT` of a database fails if another connection's query still reads that database beside a second one, and
+  an `UPDATE` was committed there since the query began, as it did before beside an open transaction. Run it again later, or
+  use `FORCE CHECKPOINT`, which waits. Automatic checkpoints are left to a later commit then
   ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
 
 ### Performance

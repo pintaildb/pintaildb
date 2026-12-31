@@ -1280,8 +1280,8 @@ pub(crate) mod tests {
         std::thread::scope(|scope| {
             let query = scope.spawn(|| {
                 let state = InterruptState {
-                    deadline: None,
                     handle: Some(handle.clone()),
+                    ..Default::default()
                 };
                 with_state(state, || request(Method::Get, &server.url("f"), &[], &params()))
             });

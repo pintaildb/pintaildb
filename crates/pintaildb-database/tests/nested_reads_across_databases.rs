@@ -8,7 +8,9 @@ use pintaildb_common::vector::{DataChunk, Vector};
 use pintaildb_common::{ErrorKind, Result};
 use pintaildb_core::execution::result_stream::StreamItem;
 use pintaildb_core::function::udf::*;
+use pintaildb_core::planner::binder::Replacement;
 use pintaildb_database::{ClientContext, DatabaseInstance};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -215,6 +217,44 @@ fn a_callback_reads_the_database_that_its_statement_writes_to() {
     }
     assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
     assert_eq!(value(&mut connection, "SELECT count(*) FROM memory.main.b, one.a"), "4");
+}
+
+/// Another connection waits to write to the database that the statement reads, whose callback then reads it too. The
+/// callback does not wait behind that one, which waits for the statement.
+#[test]
+fn a_callback_goes_before_who_waits_for_its_statement() {
+    let (database, mut connection) = two_databases();
+    // `write_now` is no table: the binder of the callback asks for it before it comes to `one.a`. (So does the check of the
+    // macro when it is made, which writes nothing.)
+    let (others, writing) = (Arc::downgrade(&database), Arc::new(Mutex::new(None)));
+    let (started, writes) = (writing.clone(), Arc::new(AtomicBool::new(false)));
+    let is_time = writes.clone();
+    database.add_replacement_scan(Arc::new(move |name: &str| {
+        (name == "write_now").then(|| {
+            if is_time.swap(false, Ordering::SeqCst) {
+                let mut other = ClientContext::new(others.upgrade().expect("it is open"));
+                let write = std::thread::spawn(move || run(&mut other, "INSERT INTO one.a VALUES (2)"));
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(!write.is_finished(), "it does not wait for the statement");
+                *started.lock().unwrap() = Some(write);
+            }
+            Ok(Replacement::TableFunction {
+                name: "range".to_string(),
+                parameters: vec![Value::bigint(1)],
+            })
+        })
+    }));
+    let count =
+        "CREATE MACRO teardown(h) AS TABLE SELECT error('found ' || count(*) || '.') AS n FROM write_now, one.a";
+    run(&mut connection, count);
+    writes.store(true, Ordering::SeqCst);
+    let start = Instant::now();
+    let sql = "SELECT * FROM one.a, destroy_external_resource('teardown', 1)";
+    let error = connection.query(sql).expect_err("the callback always fails");
+    assert!(error.to_string().contains("found 1."), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+    writing.lock().unwrap().take().expect("it was started").join().unwrap();
+    assert_eq!(value(&mut connection, "SELECT count(*) FROM one.a"), "2");
 }
 
 /// The statements of a PRAGMA, prepared or not, take the locks they need, as if each were written alone, so one that finds

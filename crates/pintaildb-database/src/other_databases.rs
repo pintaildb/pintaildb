@@ -77,8 +77,8 @@ impl OtherDatabases {
         if let Some(copy) = self.copy_of(database) {
             return copy;
         }
-        // a statement that runs this one has its lock, and nobody else writes to it
-        if database.statements.is_held_here() {
+        // a statement that runs this one writes to it, and nobody else can
+        if database.statements.is_written_above() {
             return database.catalog.clone();
         }
         // the statement does not run, so it need not wait for this one, nor again for each name in the busy one
@@ -87,7 +87,8 @@ impl OtherDatabases {
         }
         let reading = match wait {
             Wait::Here => database.statements.read_while(&interrupt::check, None),
-            Wait::WithoutLocks => Ok(database.statements.try_read()),
+            // (behind those who wait to write, or many such statements could keep them waiting)
+            Wait::WithoutLocks => Ok(database.statements.try_read_in_turn()),
             Wait::Shortly => Self::read_shortly(database),
         };
         let Ok(Some(_reading)) = reading else {
@@ -112,6 +113,10 @@ impl OtherDatabases {
 
     /// The lock to read `database`, for which the whole statement that runs on this thread waits as long as [`PATIENCE`].
     pub(crate) fn read_shortly(database: &DatabaseInstance) -> Result<Option<Reading<'_>>> {
+        // (before those who wait to write, as they may wait for a statement that runs this one)
+        if let Some(reading) = database.statements.try_read() {
+            return Ok(Some(reading));
+        }
         let outermost = interrupt::state().handle;
         let since = outermost
             .as_ref()

@@ -7,6 +7,7 @@
 use pintaildb::udf::*;
 use pintaildb::{Connection, DataChunk, Database, LogicalType, Replacement, Result, Value};
 use pintaildb_common::vector::Vector;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, Weak};
@@ -758,7 +759,7 @@ fn a_statement_that_waits_for_another_database_can_be_interrupted() {
 }
 
 /// `inside(x)` runs a query on a connection of its own, and gives its number.
-struct Inside(Mutex<Connection>, &'static str);
+struct Inside(Mutex<Connection>, &'static str, Mutex<HashSet<std::thread::ThreadId>>);
 
 struct InsideBind(Arc<Inside>);
 
@@ -770,6 +771,7 @@ impl ScalarUdf for InsideBind {
 
 impl ScalarUdfExecutor for Inside {
     fn execute(&self, arguments: &DataChunk, result: &mut Vector) -> Result<()> {
+        self.2.lock().unwrap().insert(std::thread::current().id());
         let found = self.0.lock().unwrap().query(self.1)?.value(0, 0).try_to_string()?;
         result.data_mut::<i64>()[..arguments.len()].fill(found.parse().unwrap());
         Ok(())
@@ -781,7 +783,7 @@ impl ScalarUdfExecutor for Inside {
 fn a_query_within_another_one_fails_when_the_database_stays_busy() {
     let (database, mut connection) = one_and_own();
     let sql = "SELECT count(*) FROM one.a, memory.main.b";
-    let inside = Arc::new(Inside(Mutex::new(database.connect().unwrap()), sql));
+    let inside = Arc::new(Inside(Mutex::new(database.connect().unwrap()), sql, Mutex::default()));
     connection
         .register_scalar_functions(scalar("inside", Arc::new(InsideBind(inside))))
         .unwrap();
@@ -798,6 +800,68 @@ fn a_query_within_another_one_fails_when_the_database_stays_busy() {
     rows(&mut other, "INSERT INTO one.a VALUES (2)");
     rows(&mut other, "INSERT INTO b VALUES (2)");
     assert_eq!(rows(&mut connection, "SELECT inside(i) FROM one.a LIMIT 1"), ["4"]);
+}
+
+/// A query within a statement that writes to a database reads that one, whichever thread it runs on: the lock is its own.
+#[test]
+fn a_query_within_a_statement_reads_the_database_that_this_writes_to() {
+    let (database, mut connection) = one_and_own();
+    rows(&mut connection, "SET threads = 4");
+    rows(
+        &mut connection,
+        "CREATE TABLE many AS SELECT range AS i FROM range(400000)",
+    );
+    let sql = "SELECT count(*) FROM memory.main.b, one.a";
+    let inner = Mutex::new(database.connect().unwrap());
+    let inside = Arc::new(Inside(inner, sql, Mutex::default()));
+    let function = Arc::new(InsideBind(inside.clone()));
+    let mut set = scalar("inside", function);
+    // (one that is volatile only runs on the thread of the connection)
+    set.functions[0].volatile = false;
+    connection.register_scalar_functions(set).unwrap();
+    let start = std::time::Instant::now();
+    rows(
+        &mut connection,
+        "INSERT INTO one.a SELECT max(inside(i)) + 6 FROM memory.main.many",
+    );
+    assert!(start.elapsed() < Duration::from_secs(9), "{:?}", start.elapsed());
+    assert_eq!(rows(&mut connection, "SELECT max(i) FROM one.a"), ["7"]);
+    let threads = inside.2.lock().unwrap();
+    assert!(threads.iter().any(|thread| *thread != std::thread::current().id()));
+}
+
+/// The last query that reads a file beside another database has ended: the file is closed as ever, by a DETACH or with its
+/// last connection, and a checkpoint leaves no log.
+#[test]
+fn a_file_is_closed_with_a_checkpoint_after_such_a_query() {
+    let folder = Folder::new();
+    let database = Arc::new(Database::open(folder.file("own.db"), false).unwrap());
+    let mut connection = database.connect().unwrap();
+    rows(&mut connection, "ATTACH ':memory:' AS one");
+    rows(&mut connection, &format!("ATTACH '{}' AS two", folder.file("two.db")));
+    rows(&mut connection, "CREATE TABLE one.first AS SELECT 1::BIGINT AS k");
+    for table in ["two.d", "d"] {
+        let create = format!("CREATE TABLE {table} AS SELECT range AS i, 1::BIGINT AS k FROM range(100)");
+        rows(&mut connection, &create);
+    }
+    rows(&mut connection, "CHECKPOINT; CHECKPOINT two; SET threads = 1");
+    let pause = pause_with(&database, "UPDATE two.d SET i = i + 1; UPDATE d SET i = i + 1");
+    connection.register_scalar_functions(pause_set(&pause)).unwrap();
+    let sql = "SELECT sum(a.i), sum(b.i) FROM (SELECT pause(k) AS k FROM one.first) AS f \
+               JOIN two.d AS a ON a.k = f.k JOIN own.main.d AS b ON b.i = a.i";
+    assert_eq!(rows(&mut connection, sql), ["4950|4950"]);
+    assert!(pause.called.load(Ordering::SeqCst));
+    let log = |file: &str| std::fs::metadata(folder.file(file)).map_or(0, |log| log.len());
+    assert!(log("two.db.wal") > 0 && log("own.db.wal") > 0);
+    rows(&mut connection, "DETACH two");
+    assert_eq!(log("two.db.wal"), 0);
+    drop(connection);
+    drop(Arc::into_inner(database).expect("no other connection"));
+    assert_eq!(log("own.db.wal"), 0);
+    for file in ["two.db", "own.db"] {
+        let mut connection = Database::open(folder.file(file), false).unwrap().connect().unwrap();
+        assert_eq!(rows(&mut connection, "SELECT sum(i) FROM d"), ["5050"]);
+    }
 }
 
 type Turn = (std::sync::mpsc::Sender<()>, Receiver<()>);
