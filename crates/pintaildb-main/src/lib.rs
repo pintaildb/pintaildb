@@ -14,6 +14,7 @@ mod export;
 mod external_resources;
 mod logging;
 pub mod open_files;
+mod other_databases;
 mod remote_grants;
 mod secret;
 mod session;
@@ -2731,6 +2732,8 @@ pub struct ClientContext {
     /// `MetaTransaction::UseDatabase`: the attached databases that the running statement found by name, which a DETACH
     /// closes only once it has ended
     used: Arc<Mutex<Vec<Arc<DatabaseInstance>>>>,
+    /// the other databases that the running statement reads, as they were when it first did
+    others: Arc<other_databases::OtherDatabases>,
     /// what the streamed query that runs reads its tables by
     snapshot: Option<Arc<pintaildb_core::execution::snapshot::QuerySnapshot>>,
     /// its temporary objects, which the `temp` catalog holds in C++
@@ -2825,6 +2828,8 @@ struct ActiveTransaction {
     invalidation_policy: String,
     /// What it sees of each database it touched. Going away is what rolls it back.
     forks: Vec<(Arc<DatabaseInstance>, Fork)>,
+    /// those of `forks` that a statement of another database read
+    only_read: Vec<Arc<DatabaseInstance>>,
     /// the databases it attached, which a rollback detaches again
     attached: Vec<Arc<DatabaseInstance>>,
     /// `MetaTransaction::modified_database`: the one database it wrote to
@@ -2836,6 +2841,14 @@ struct ActiveTransaction {
 }
 
 impl ActiveTransaction {
+    /// Whether there is nothing to commit to the database of `forks[at]`: statements of others read it, and that is all.
+    /// (The first one has the temporary objects.)
+    fn only_read(&self, at: usize) -> bool {
+        let (database, fork) = &self.forks[at];
+        let is = |other: &Arc<DatabaseInstance>| Arc::ptr_eq(other, database);
+        at > 0 && !fork.dirty && !self.modified.as_ref().is_some_and(is) && self.only_read.iter().any(is)
+    }
+
     /// `ClientContext::ApplyInvalidationPolicy`: any error ends a transaction, unless its policy
     /// spares the errors that cannot have changed anything (`Exception::InvalidatesTransaction`).
     fn apply_invalidation_policy(&mut self, kind: ErrorKind) {
@@ -3076,6 +3089,7 @@ impl ClientContext {
             result_request: None,
             result_target: None,
             used: Arc::default(),
+            others: Arc::default(),
             snapshot: None,
             temp: SessionTemp::new_schema(),
             session_watch: None,
@@ -3678,6 +3692,15 @@ impl ClientContext {
         let (list_db, list_session) = (self.home.clone(), self.settings.clone());
         let files_db = self.home.clone();
         let (attached_db, used) = (self.home.clone(), self.used.clone());
+        let (own_db, others) = (self.db.clone(), self.others.clone());
+        let connection = self.id;
+        let wait = if self.nested || self.others.is_within() {
+            other_databases::Wait::Shortly
+        } else if self.transaction.is_some() {
+            other_databases::Wait::Here
+        } else {
+            other_databases::Wait::WithoutLocks
+        };
         let transaction_catalogs: Vec<(Arc<Catalog>, Arc<Catalog>)> = self
             .transaction
             .as_ref()
@@ -3689,6 +3712,28 @@ impl ClientContext {
                     .collect()
             })
             .unwrap_or_default();
+        // (what only binds, without running, keeps nothing)
+        let is_running = || pintaildb_core::execution::interrupt::state().is_active();
+        // an attached database by name, and its catalog if the transaction has started on it, as the transaction sees it
+        let attached = Arc::new(move |name: &str| {
+            let database = if name.eq_ignore_ascii_case(&attached_db.name) && !attached_db.is_detached() {
+                attached_db.clone()
+            } else {
+                let database = attached_db.attached.read().get(&name.to_lowercase()).cloned()?;
+                if is_running() {
+                    let mut used = used.lock();
+                    if !used.iter().any(|other| Arc::ptr_eq(other, &database)) {
+                        used.push(database.clone());
+                    }
+                }
+                database
+            };
+            let seen = transaction_catalogs
+                .iter()
+                .find(|(catalog, _)| Arc::ptr_eq(catalog, &database.catalog));
+            let seen = seen.map(|(_, fork)| fork.clone());
+            Some((database, seen))
+        });
         Arc::new(SessionValues {
             database: self.db.name.clone(),
             default_database: self.routed_from.clone().unwrap_or_else(|| self.db.name.clone()),
@@ -3871,28 +3916,23 @@ impl ClientContext {
             })),
             database_file_owner: Box::new(move |path| open_files::owner(path, &files_db)),
             open_database_below: Box::new(open_files::open_below),
-            attached_catalog: Box::new(move |name: &str| {
-                let catalog = if name.eq_ignore_ascii_case(&attached_db.name) && !attached_db.is_detached() {
-                    attached_db.catalog.clone()
-                } else {
-                    let database = attached_db.attached.read().get(&name.to_lowercase()).cloned()?;
-                    let catalog = database.catalog.clone();
-                    // (what only binds, without running, keeps nothing)
-                    if pintaildb_core::execution::interrupt::state().is_active() {
-                        let mut used = used.lock();
-                        if !used.iter().any(|other| Arc::ptr_eq(other, &database)) {
-                            used.push(database);
-                        }
-                    }
-                    catalog
-                };
-                // a database the transaction changed is read as the transaction sees it
-                Some(
-                    transaction_catalogs
-                        .iter()
-                        .find(|(database, _)| Arc::ptr_eq(database, &catalog))
-                        .map_or(catalog, |(_, fork)| fork.clone()),
-                )
+            attached_catalog: Box::new({
+                let (attached, others) = (attached.clone(), others.clone());
+                move |name: &str| {
+                    let (database, seen) = attached(name)?;
+                    let seen = seen.or_else(|| others.copy_of(&database));
+                    Some(seen.unwrap_or_else(|| database.catalog.clone()))
+                }
+            }),
+            catalog_to_read: Box::new(move |name: &str| {
+                let (database, seen) = attached(name)?;
+                // the statement has the lock of its own database, and of no other
+                let is_other = is_running() && !Arc::ptr_eq(&database, &own_db);
+                Some(match seen {
+                    Some(seen) => seen,
+                    None if is_other => others.catalog_of(&database, connection, wait),
+                    None => database.catalog.clone(),
+                })
             }),
         })
     }
@@ -5179,6 +5219,7 @@ impl ClientContext {
                     invalidated: false,
                     invalidation_policy: self.setting_text("default_transaction_invalidation_policy"),
                     forks: Vec::new(),
+                    only_read: Vec::new(),
                     attached: Vec::new(),
                     modified: None,
                     started: pintaildb_core::execution::temporary::now_micros(),
@@ -5210,6 +5251,7 @@ impl ClientContext {
                     return Err(error);
                 }
                 let databases: Vec<_> = transaction.forks.iter().map(|(database, _)| database.clone()).collect();
+                let only_read: Vec<bool> = (0..databases.len()).map(|at| transaction.only_read(at)).collect();
                 let modified = transaction.modified.clone();
                 let is_modified =
                     |database: &Arc<DatabaseInstance>| modified.as_ref().is_some_and(|db| Arc::ptr_eq(db, database));
@@ -5217,7 +5259,7 @@ impl ClientContext {
                 // one to wait for then, two transactions could wait for each other
                 let mut held = None;
                 if !rollback {
-                    let mut order: Vec<usize> = (0..databases.len()).collect();
+                    let mut order: Vec<usize> = (0..databases.len()).filter(|&at| !only_read[at]).collect();
                     order.sort_by_key(|&at| is_modified(&databases[at]));
                     for at in order {
                         let writing = databases[at].statements.write();
@@ -5242,7 +5284,8 @@ impl ClientContext {
                     if let Some(modified) = modified.as_ref().filter(|_| held.is_some()) {
                         result = self.log_commit_of(modified, held.take());
                     }
-                    for database in databases.iter().filter(|database| !is_modified(database)) {
+                    let others = databases.iter().zip(&only_read).filter(|(_, only_read)| !**only_read);
+                    for (database, _) in others.filter(|(database, _)| !is_modified(database)) {
                         result = result.and(self.log_commit_of(database, None));
                     }
                     result?;
@@ -5679,6 +5722,7 @@ impl ClientContext {
 
     /// `MetaTransaction::GetTransaction`: a transaction starts on a database when it first uses it.
     fn start_on_database(&mut self) {
+        self.keep_other_databases();
         if self.fork().is_some() {
             return;
         }
@@ -5696,6 +5740,45 @@ impl ClientContext {
             }
             transaction.forks.push((db, fork));
         }
+    }
+
+    /// `MetaTransaction::GetTransaction` of the databases that a statement of the transaction only read: they stay as
+    /// they were then to its end.
+    fn keep_other_databases(&mut self) {
+        let Some(transaction) = &mut self.transaction else {
+            return;
+        };
+        for (database, mut fork) in self.others.take() {
+            if let Some((_, first)) = transaction.forks.first() {
+                fork.share_temp(first);
+            }
+            transaction.only_read.push(database.clone());
+            transaction.forks.push((database, fork));
+        }
+    }
+
+    /// Runs a statement of `db`, whose lock to write it has.
+    fn execute_writing(
+        &mut self,
+        db: &Arc<DatabaseInstance>,
+        statement: &Statement,
+    ) -> Result<MaterializedQueryResult> {
+        self.check_valid(db)?;
+        db.statements.write_while(|| self.execute_statement(statement))
+    }
+
+    /// Runs a statement of a callback, which another statement runs. That one has the lock of its own database, and none
+    /// in a transaction. So a query takes the lock here, unless one above it writes to `db`. As this can't wait for good, it
+    /// fails if somebody else writes to that for long.
+    fn run_nested(&mut self, db: &Arc<DatabaseInstance>, statement: &Statement) -> Result<MaterializedQueryResult> {
+        if !matches!(statement, Statement::Select(_)) || db.statements.is_written_above() {
+            return self.execute_statement(statement);
+        }
+        let Some(_reading) = other_databases::OtherDatabases::read_shortly(db)? else {
+            return Err(other_databases::OtherDatabases::is_busy(db));
+        };
+        self.check_valid(db)?;
+        self.execute_statement(statement)
     }
 
     /// Runs a statement that needs the lock of `db` to read only. `None` of any other, and of a query that turns out to
@@ -5735,6 +5818,34 @@ impl ClientContext {
         Some(result)
     }
 
+    /// The statement that gave `result` has ended, and with it what it had of other databases.
+    fn let_go_of_others(&mut self, result: Result<MaterializedQueryResult>) -> Result<MaterializedQueryResult> {
+        self.keep_other_databases();
+        if !self.others.let_go(self.id, &self.home) || !self.home.is_detached() || self.nested {
+            return result;
+        }
+        // the last to use the connections' own database, which was detached meanwhile
+        let closed = self.close_detached_home();
+        result.and_then(|result| closed.map(|()| result))
+    }
+
+    /// [`Self::run_reading`], from the start again each time it finds another database that somebody writes to just then.
+    fn run_reading_again(
+        &mut self,
+        db: &Arc<DatabaseInstance>,
+        statement: &Statement,
+    ) -> Option<Result<MaterializedQueryResult>> {
+        loop {
+            let result = self.run_reading(db, statement);
+            if !matches!(result, Some(Err(_))) || !self.others.is_refused() {
+                return result;
+            }
+            if let Err(error) = self.others.wait_for_refused(self.id) {
+                return Some(Err(error));
+            }
+        }
+    }
+
     /// Runs one statement within the current transaction, or as a transaction of its own
     /// (`ClientContext::PendingStatementOrPreparedStatementInternal` + `CleanupInternal`).
     fn run_statement(&mut self, statement: &Statement) -> Result<MaterializedQueryResult> {
@@ -5743,8 +5854,13 @@ impl ClientContext {
         // connection is interrupted with its base client (`ClientContext::IsInterrupted`)
         use pintaildb_core::execution::interrupt;
         if interrupt::state().is_active() {
-            return self.run_statement_inner(statement);
+            // of this connection, or of another whose query runs this one
+            let first = self.others.start(true);
+            let result = self.run_statement_inner(statement);
+            return if first { self.let_go_of_others(result) } else { result };
         }
+        self.others.start(false);
+        self.interrupt.waits_no_more();
         // `QueryEnd` of the two states; a profile written after the statement still reads its counters
         for counters in [&self.http_states.httpfs, &self.http_states.azure] {
             if let Some(counters) = counters.get() {
@@ -5761,12 +5877,14 @@ impl ClientContext {
         let state = interrupt::InterruptState {
             deadline,
             handle: Some(self.interrupt.clone()),
+            ..Default::default()
         };
         let zone = self.icu_zone();
         // a panic outside of the statement's execution (binding a statement it runs first, say) fails it too
         let mut result = interrupt::with_state(state, || {
             pintaildb_core::function::icu::with_zone(zone, || catch_panic(|| self.run_statement_inner(statement)))
         });
+        result = self.let_go_of_others(result);
         // the last statement to use a database that was detached meanwhile closes it
         let used = std::mem::take(&mut *self.used.lock());
         drop(used);
@@ -6108,8 +6226,8 @@ impl ClientContext {
                 (result, _) => result,
             }
         } else if self.nested {
-            self.execute_statement(statement)
-        } else if let Some(result) = self.run_reading(&db, statement) {
+            self.run_nested(&db, statement)
+        } else if let Some(result) = self.run_reading_again(&db, statement) {
             result
         } else if matches!(statement, Statement::Call(function) if checkpoint_call(function).is_some()) {
             // which takes the lock of the database that it is about
@@ -6123,11 +6241,29 @@ impl ClientContext {
             if write {
                 (deferred, undo) = self.undo_for_commit();
             }
-            let before = (changes_entries && db.catalog.has_forks()).then(|| db.catalog.snapshot());
+            let mut before = (changes_entries && db.catalog.has_forks()).then(|| db.catalog.snapshot());
             // what others added stays: this is only known for sure while nobody else can write
-            let rows = appending.as_ref().map(|table| (table.row_count(), table.row_changes()));
+            let mut rows = appending.as_ref().map(|table| (table.row_count(), table.row_changes()));
             // it may have been closed while this waited for the lock
-            let result = self.check_valid(&db).and_then(|()| self.execute_statement(statement));
+            let mut result = self.execute_writing(&db, statement);
+            // Somebody writes to another database that it reads, and may wait for this one: it lets go of its own, and
+            // starts again. (Nothing of it ran.)
+            while result.is_err() && self.others.is_refused() {
+                drop(writing.take());
+                if let Err(error) = self.others.wait_for_refused(self.id) {
+                    // nothing is to be undone, and others may have written since
+                    (deferred, undo, before, rows) = (false, None, None, None);
+                    result = Err(error);
+                    break;
+                }
+                writing = Some(db.statements.write());
+                if write {
+                    (deferred, undo) = self.undo_for_commit();
+                }
+                before = (changes_entries && db.catalog.has_forks()).then(|| db.catalog.snapshot());
+                rows = appending.as_ref().map(|table| (table.row_count(), table.row_changes()));
+                result = self.execute_writing(&db, statement);
+            }
             if result.is_err()
                 && let (Some(table), Some((rows, changes))) = (&appending, rows)
             {
@@ -6169,6 +6305,9 @@ impl ClientContext {
             && transaction.modified.is_none()
         {
             transaction.modified = Some(database.clone());
+        }
+        if let (Some(database), Some(transaction)) = (&sequence_database, &mut self.transaction) {
+            transaction.only_read.retain(|other| !Arc::ptr_eq(other, database));
         }
         // COMMIT writes the logs of the databases that the transaction has started on
         if let Some(database) = &sequence_database
@@ -9054,6 +9193,7 @@ impl ClientContext {
         bound: pintaildb_core::planner::binder::BoundStatement,
         profiling: Option<std::time::Instant>,
     ) -> Result<MaterializedQueryResult> {
+        self.others.check()?;
         let planned = profiling.map(|_| std::time::Instant::now());
         let mut optimizers = Vec::new();
         let options = self.optimizer_options();
