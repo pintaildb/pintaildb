@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### Changes that may need attention
+
+- **Changes that 0.2 can't read are no longer lost.** This took a file that PintailDB 0.3 or later, or DuckDB, had written, whose
+  program ended before it could save everything, with values of `EXPORT_STATE` among the changes. Up to 0.2.8, such a file opened
+  without the changes after them, and closing it deleted these for good. Now it is refused with an error and left as it is. A log
+  that a crash cut off opens as before.
+
+  **What to do:** open the file with 0.3 or later, which reads all the rows, and remove the values of `EXPORT_STATE` there:
+  `ALTER TABLE t DROP COLUMN s; CHECKPOINT;`, or drop the table that has them. To keep the results, first save them in a column of
+  their own with `finalize(s)`. Then 0.2 opens the file. Opening and closing it with 0.3 alone isn't enough
+  ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
+
+### Fixes
+
+- A saved view or macro with `lag(x, 2)` or `lead(x, 2)` keeps its result in files of a storage version before `v2.0.0`,
+  which includes files made by DuckDB 1.x. After a save, it gave the offset, here `2`, instead of `NULL` for rows without a
+  value; with a default as well, it ended with an error. Table data was never affected. Views damaged by earlier versions work
+  again when the file is opened, except those that still say "No function matches ... 'lag(...)'": create these again with
+  `CREATE OR REPLACE` and the text you first wrote, not the one the database shows, which has wrong arguments
+  ([#321](https://github.com/pintaildb/pintaildb/pull/321)).
+- **Generated columns read the wrong column after an earlier column was dropped,** until the file was opened again. `INSERT` failed
+  with an internal error or checked another column, so it could refuse good rows and store rows from which the generated column
+  can't be computed. **What to check:** if reading the generated column fails, correct or delete such rows by their other columns
+  ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+
 ## 0.2.8
 
 This release fixes a problem that could save a part of a failed transaction, so please update. The format of database files stays the
