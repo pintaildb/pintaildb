@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Fixes
+
+- A saved view or macro with `lag(x, 2)` or `lead(x, 2)` keeps its result in files of a storage version before `v2.0.0`,
+  which includes files made by DuckDB 1.x. After a save, it gave the offset, here `2`, instead of `NULL` for rows without a
+  value; with a default as well, it ended with an error. Table data was never affected. Views damaged by earlier versions work
+  again when the file is opened, except those that still say "No function matches ... 'lag(...)'": create these again with
+  `CREATE OR REPLACE` and the text you first wrote, not the one the database shows, which has wrong arguments
+  ([#321](https://github.com/pintaildb/pintaildb/pull/321)).
+- **Generated columns read the wrong column after an earlier column was dropped,** until the file was opened again. `INSERT` failed
+  with an internal error or checked another column, so it could refuse good rows and store rows from which the generated column
+  can't be computed. **What to check:** if reading the generated column fails, correct or delete such rows by their other columns
+  ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- **A committed change in the write-ahead log that can't be read is no longer dropped silently.** Opening the file ends with an error
+  now, and leaves the file and its log as they are. A log that a crash cut off opens as before
+  ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
+
 ## 0.3.3
 
 This release fixes a problem that could save a part of a failed transaction, so please update. The format of database files stays the

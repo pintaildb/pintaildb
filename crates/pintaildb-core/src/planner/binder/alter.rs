@@ -913,6 +913,13 @@ fn remove_column(alter: &mut BoundTableAlter, index: usize) -> Result<()> {
         }
         constraints.push(constraint);
     }
+    for generated in &mut alter.generated {
+        generated.bound.walk_mut(&mut |e| {
+            if let BoundExprKind::Reference(column) = &mut e.kind {
+                *column = shifted(*column);
+            }
+        });
+    }
     let mut projection = identity(&table)?;
     projection.remove(index);
     alter.columns.remove(index);
