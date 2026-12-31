@@ -161,6 +161,13 @@ pintaildb-server, or run SQL of people you don't trust with that setting off. Th
 - A database file with an older storage version (`v1.0.0` to `v1.5.0`) can be opened by DuckDB 1.5 again after a change, also if a
   view, macro, index, generated column, `DEFAULT` or `CHECK` in it has a cast. Before, DuckDB 1.5 gave `Failed to deserialize: field
   id mismatch`; saving such a file once with this version, for example with an insert and `CHECKPOINT`, makes it readable there again.
+- In a database file with storage version `v1.0.0` or `v1.2.0`, views work in DuckDB 1.0 to 1.4 again after a change (before:
+  `Contents of view were altered: types don't match!`), and comments on the columns of views are no longer lost. DuckDB 1.0 can
+  also open such a file again if a view or macro in it has a `*`. To repair the views of a file that an earlier version saved,
+  query each view once, outside a transaction, with this version, then save the file; lost comments don't come back.
+- Comments on columns that `CREATE VIEW v(a, b)` gives another name are the same in PintailDB and DuckDB, in files of all
+  storage versions. Before, one didn't show those of the other, or showed them on another column if the view swaps two names. In
+  a file of an earlier version, query the view once, outside a transaction, and save the file, so that DuckDB shows them too.
 
 ## 0.4.1
 

@@ -1162,18 +1162,40 @@ pub(super) fn view_info(
     version: StorageVersion,
 ) -> Result<g::CreateInfo> {
     let query = to_stored::for_version(version, || to_stored::select_statement(&view.query))?;
+    // versions before v1.5.0 don't bind a view to learn its columns, and know their comments by position; later ones know a
+    // comment by the name in the query, which another name of the view hides
+    let renamed = !view.aliases.is_empty() && !view.column_comments.is_empty();
+    let columns = view
+        .columns
+        .lock()
+        .clone()
+        .filter(|_| version < StorageVersion::V1_5_0 || renamed);
+    let (names, types) = columns.map_or_else(Default::default, |c| (c.names.clone(), c.types.clone()));
+    // (here a comment has the name that the view shows)
+    let position =
+        |name: &str| (0..names.len()).find(|&at| view.aliases.get(at).unwrap_or(&names[at]).eq_ignore_ascii_case(name));
+    let column_comments_map = view.column_comments.iter().map(|(name, comment)| {
+        let name = position(name).map_or(name, |at| &names[at]);
+        (name.clone(), Value::varchar(comment.clone()))
+    });
+    let column_comments_map = column_comments_map.collect();
+    let mut column_comments = Vec::new();
+    if !view.column_comments.is_empty() {
+        column_comments.resize(names.len(), Value::null(LogicalType::SQLNULL));
+        for (name, comment) in &view.column_comments {
+            if let Some(at) = position(name) {
+                column_comments[at] = Value::varchar(comment.clone());
+            }
+        }
+    }
     let kind = g::CreateInfoKind::CreateViewInfo(g::CreateViewInfo {
         view_name: view.name.clone(),
         aliases: view.aliases.clone(),
-        types: Vec::new(),
+        types,
         query: Some(Box::new(query)),
-        names: Vec::new(),
-        column_comments: Vec::new(),
-        column_comments_map: view
-            .column_comments
-            .iter()
-            .map(|(name, comment)| (name.clone(), Value::varchar(comment.clone())))
-            .collect(),
+        names,
+        column_comments,
+        column_comments_map,
         security_type: view.secure.then_some(g::enums::view_security_type::SECURE_VIEW),
     });
     let mut info = to_stored::create_info(catalog_type::VIEW_ENTRY, entry_path(catalog, schema, &view.name), kind);

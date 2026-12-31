@@ -2523,6 +2523,13 @@ impl TableCatalogEntry {
     }
 }
 
+/// The names and types of the columns of a view's query (`ViewColumnInfo`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewColumns {
+    pub names: Vec<String>,
+    pub types: Vec<LogicalType>,
+}
+
 /// A view (`ViewCatalogEntry`): a query, bound anew each time the view is read.
 #[derive(Debug, Clone)]
 pub struct ViewCatalogEntry {
@@ -2541,9 +2548,22 @@ pub struct ViewCatalogEntry {
     pub secure: bool,
     /// how long the text of `query` is, once something asked ([`Self::text_length`])
     pub text_length: std::sync::OnceLock<usize>,
+    /// the columns it had when it was bound last, or that its file says, which files of older versions need
+    pub columns: Arc<Mutex<Option<Arc<ViewColumns>>>>,
 }
 
 impl ViewCatalogEntry {
+    /// `ViewCatalogEntry::UpdateBinding`: what binding its query gave.
+    pub fn update_columns(&self, names: &[String], types: &[LogicalType]) {
+        let mut columns = self.columns.lock();
+        if !columns.as_ref().is_some_and(|c| c.names == names && c.types == types) {
+            *columns = Some(Arc::new(ViewColumns {
+                names: names.to_vec(),
+                types: types.to_vec(),
+            }));
+        }
+    }
+
     /// How long the text of its query is, for the stack that binding it takes ([`crate::stack::with_text`]).
     pub fn text_length(&self) -> usize {
         *self.text_length.get_or_init(|| self.query.to_string().len())
@@ -3217,6 +3237,7 @@ impl SchemaCatalogEntry {
             column_comments: view.column_comments.clone(),
             secure: view.secure,
             text_length: Default::default(),
+            columns: Arc::new(Mutex::new(view.columns.lock().clone())),
         };
         tables.insert(key(new_name), TableOrView::View(Arc::new(view)));
         drop(tables);
@@ -3301,6 +3322,7 @@ impl SchemaCatalogEntry {
                 column_comments: Vec::new(),
                 secure,
                 text_length: Default::default(),
+                columns: Arc::default(),
             };
             tables.insert(key(name), TableOrView::View(Arc::new(view)));
         }
@@ -4255,6 +4277,11 @@ impl Catalog {
             return Some(temp);
         }
         self.schemas.read().get(&name).cloned()
+    }
+
+    /// Whether this is the copy that a transaction works on.
+    pub(crate) fn is_of_transaction(&self) -> bool {
+        self.forked
     }
 
     pub(crate) fn session_temp(&self) -> Option<Arc<SchemaCatalogEntry>> {
