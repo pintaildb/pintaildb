@@ -998,8 +998,10 @@ fn write_column(s: &mut BinarySerializer, column: &ColumnOut, ty: Option<&Logica
     }
     match ty.physical_type() {
         PhysicalType::List | PhysicalType::Array => {
+            // the elements are counted from where the row group starts (`ColumnCheckpointState::FlushSegmentInternal`), which
+            // DuckDB before v1.4.0 goes by to find them
             s.write_object(102, "child_column", |s| {
-                write_column(s, &column.children[0], ty.child_type(), 0)
+                write_column(s, &column.children[0], ty.child_type(), row_start)
             });
         }
         PhysicalType::Struct => {
