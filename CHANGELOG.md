@@ -38,6 +38,10 @@
     later, or use `FORCE CHECKPOINT`, which waits. Automatic checkpoints are left to a later commit then.
   - In rare nested statements, such as a query that a callback or a function runs inside another one, waiting for a busy
     database ends after about 10 seconds with an error; the statement can then be run again.
+- An `UPDATE` of an `INTERVAL`, also one in a `STRUCT`, to one that counts as equal, such as from `1 month` to `30 days`, is no longer lost
+  when the database is saved. The old value could be back after the file was opened again (seen in 0.2.2, 0.2.8, 0.3.3 and 0.4.0). If you
+  changed intervals in this way, look at them after updating PintailDB, and run the `UPDATE` again where the old value is back
+  ([#333](https://github.com/pintaildb/pintaildb/pull/333)).
 - A saved view or macro with `lag(x, 2)` or `lead(x, 2)` keeps its result in files of a storage version before `v2.0.0`,
   which includes files made by DuckDB 1.x. After a save, it gave the offset, here `2`, instead of `NULL` for rows without a
   value; with a default as well, it ended with an error. Table data was never affected. Views damaged by earlier versions work
