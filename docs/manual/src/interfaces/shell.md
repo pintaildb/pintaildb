@@ -13,7 +13,7 @@ pintaildb
 ```
 
 ```text
-v0.3.4 (pintaildb)
+v0.3.5 (pintaildb)
 Enter ".help" for usage hints.
 ```
 

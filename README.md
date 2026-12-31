@@ -49,45 +49,45 @@ Rust, C and the server, with tested examples. Its source is [`docs/manual/`](doc
 
 ## Performance
 
-TPC-H, all 22 queries, at scale factors 1 and 10 (1 GB and 10 GB of data): PintailDB 0.3.4 against DuckDB 2.0.1 on the
-same database files, measured on 2026-12-31. Times are milliseconds on one thread (`SET threads = 1`), the startup of
+TPC-H, all 22 queries, at scale factors 1 and 10 (1 GB and 10 GB of data): PintailDB 0.3.5 against DuckDB 2.0.1 on the
+same database files, measured on 2027-01-01. Times are milliseconds on one thread (`SET threads = 1`), the startup of
 the shell taken out, on an Apple M1 Pro (8 cores, 16 GB). At SF1 each query runs ten times in one shell, best of five
 shells; at SF10 each query runs once in a fresh shell, best of three. Speed above 1 means PintailDB is faster.
 
 | Query | SF1 PintailDB | SF1 DuckDB 2.0.1 | SF1 speed | SF10 PintailDB | SF10 DuckDB 2.0.1 | SF10 speed |
 |---|--:|--:|--:|--:|--:|--:|
-| Q1 | 63 | 75 | 1.19× | 733 | 849 | 1.16× |
-| Q2 | 4 | 7 | 1.75× | 35 | 55 | 1.57× |
-| Q3 | 22 | 35 | 1.59× | 370 | 523 | 1.41× |
-| Q4 | 17 | 30 | 1.76× | 270 | 384 | 1.42× |
-| Q5 | 26 | 38 | 1.46× | 420 | 531 | 1.26× |
-| Q6 | 10 | 19 | 1.90× | 194 | 281 | 1.45× |
-| Q7 | 25 | 39 | 1.56× | 418 | 567 | 1.36× |
-| Q8 | 20 | 37 | 1.85× | 355 | 537 | 1.51× |
-| Q9 | 68 | 125 | 1.84× | 976 | 1,897 | 1.94× |
-| Q10 | 51 | 67 | 1.31× | 751 | 897 | 1.19× |
-| Q11 | 4 | 7 | 1.75× | 46 | 68 | 1.48× |
-| Q12 | 26 | 38 | 1.46× | 348 | 463 | 1.33× |
-| Q13 | 84 | 183 | 2.18× | 1,116 | 2,184 | 1.96× |
-| Q14 | 14 | 28 | 2.00× | 270 | 495 | 1.83× |
-| Q15 | 11 | 23 | 2.09× | 231 | 352 | 1.52× |
-| Q16 | 21 | 23 | 1.10× | 196 | 223 | 1.14× |
-| Q17 | 16 | 37 | 2.31× | 261 | 487 | 1.87× |
-| Q18 | 64 | 144 | 2.25× | 808 | 2,062 | 2.55× |
-| Q19 | 13 | 31 | 2.38× | 266 | 424 | 1.59× |
-| Q20 | 20 | 41 | 2.05× | 328 | 557 | 1.70× |
-| Q21 | 50 | 91 | 1.82× | 662 | 1,085 | 1.64× |
-| Q22 | 17 | 22 | 1.29× | 189 | 236 | 1.25× |
-| **Total** | **646** | **1,140** | **1.76×** | **9,243** | **15,157** | **1.64×** |
+| Q1 | 62 | 73 | 1.18× | 738 | 853 | 1.16× |
+| Q2 | 4 | 6 | 1.50× | 36 | 57 | 1.58× |
+| Q3 | 21 | 34 | 1.62× | 384 | 538 | 1.40× |
+| Q4 | 17 | 29 | 1.71× | 277 | 389 | 1.40× |
+| Q5 | 25 | 37 | 1.48× | 435 | 545 | 1.25× |
+| Q6 | 10 | 19 | 1.90× | 195 | 283 | 1.45× |
+| Q7 | 24 | 38 | 1.58× | 425 | 570 | 1.34× |
+| Q8 | 20 | 36 | 1.80× | 357 | 545 | 1.53× |
+| Q9 | 69 | 126 | 1.83× | 1,016 | 1,950 | 1.92× |
+| Q10 | 51 | 67 | 1.31× | 773 | 916 | 1.18× |
+| Q11 | 4 | 7 | 1.75× | 47 | 71 | 1.51× |
+| Q12 | 26 | 38 | 1.46× | 348 | 465 | 1.34× |
+| Q13 | 82 | 179 | 2.18× | 1,143 | 2,209 | 1.93× |
+| Q14 | 14 | 27 | 1.93× | 269 | 502 | 1.87× |
+| Q15 | 11 | 22 | 2.00× | 231 | 359 | 1.55× |
+| Q16 | 20 | 22 | 1.10× | 195 | 229 | 1.17× |
+| Q17 | 16 | 36 | 2.25× | 261 | 487 | 1.87× |
+| Q18 | 64 | 147 | 2.30× | 860 | 2,132 | 2.48× |
+| Q19 | 14 | 30 | 2.14× | 275 | 439 | 1.60× |
+| Q20 | 20 | 41 | 2.05× | 330 | 567 | 1.72× |
+| Q21 | 50 | 90 | 1.80× | 663 | 1,089 | 1.64× |
+| Q22 | 17 | 22 | 1.29× | 195 | 241 | 1.24× |
+| **Total** | **641** | **1,126** | **1.76×** | **9,453** | **15,436** | **1.63×** |
 
-PintailDB takes 43% less time than DuckDB 2.0.1 at SF1 (1.76× faster) and 39% less at SF10 (1.64×). It is faster on
-all 22 queries at both sizes, most of all on Q18 (2.2× and 2.6×), Q17 (2.3× and 1.9×) and Q13 (2.2× and 2.0×). The
-closest are Q16 (1.10× and 1.14×) and Q1 (1.19× and 1.16×). To run the queries yourself: `CALL dbgen(sf = 1)`, then
+PintailDB takes 43% less time than DuckDB 2.0.1 at SF1 (1.76× faster) and 39% less at SF10 (1.63×). It is faster on
+all 22 queries at both sizes, most of all on Q18 (2.3× and 2.5×), Q17 (2.2× and 1.9×) and Q13 (2.2× and 1.9×). The
+closest are Q16 (1.10× and 1.17×) and Q1 (1.18× and 1.16×). To run the queries yourself: `CALL dbgen(sf = 1)`, then
 `PRAGMA tpch(1)` ... `PRAGMA tpch(22)` in the shell, with `.timer on`.
 
 ## Status
 
-Version 0.3.4. 6,027 of the 6,291 files of the SQL test suite that run pass (**95.8%**); the numbers per
+Version 0.3.5. 6,027 of the 6,291 files of the SQL test suite that run pass (**95.8%**); the numbers per
 directory are in [`docs/STATUS.md`](docs/STATUS.md). What is left is in
 [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md), and what changed in [`CHANGELOG.md`](CHANGELOG.md). To help, see
 [`CONTRIBUTING.md`](CONTRIBUTING.md).

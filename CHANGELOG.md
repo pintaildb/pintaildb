@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.3.5
+
+This release closes a security gap in `enable_external_access` and fixes two faults. Please update, above all if you run
+pintaildb-server, or run SQL of people you don't trust with that setting off. The format of database files stays the same.
+
 ### Security
 
 - **With `enable_external_access` off, queries could still read Excel and Avro files and the metadata of Iceberg tables.** `read_xlsx`,
@@ -9,7 +14,8 @@
   check the setting, nor `allowed_paths` and `allowed_directories`. All versions from 0.1.0 up to 0.4.1, 0.3.4 and 0.2.9 are affected.
   pintaildb-server is too, with its default settings: users who can log in could read every such file that the server process can
   read. Now these functions give the same Permission error as `read_csv`, also for files that the metadata of an Iceberg table names.
-  A relative path or pattern in `allowed_paths` no longer reaches files that `file_search_path` finds in a folder that isn't allowed.
+  A relative path or pattern in `allowed_paths` no longer reaches files that `file_search_path` finds in a folder that isn't allowed
+  ([#445](https://github.com/pintaildb/pintaildb/pull/445)).
 
   **What to do:** update. **Until you can update:** let only people you trust run SQL or log in to the server, and run the program or
   server as a system user that can read only the files it needs. The setting `disabled_filesystems` is not enough.
