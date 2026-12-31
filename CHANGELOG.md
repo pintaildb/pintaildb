@@ -18,7 +18,7 @@
 
 - In the shell, Tab offers what fits: your columns and tables come first, only the columns of the tables the query names, and no
   operators or functions of the system before you type their first letters. The list shows the type of each column
-  ([#PRNUM](https://github.com/pintaildb/pintaildb/pull/PRNUM)).
+  ([#347](https://github.com/pintaildb/pintaildb/pull/347)).
 
 ### Performance
 
