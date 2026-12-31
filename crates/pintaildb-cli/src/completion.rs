@@ -70,7 +70,7 @@ pub fn completions(conn: Option<&mut Connection>, mut reader: Option<&mut Connec
             value.try_to_string().ok()
         }
     };
-    let found = (0..result.row_count())
+    let mut found: Vec<(Kind, Completion)> = (0..result.row_count())
         .filter_map(|row| {
             let start = text(1, row)?.parse::<usize>().ok()?;
             // `sql_auto_complete` counts bytes; a start inside a character would split it
@@ -93,7 +93,12 @@ pub fn completions(conn: Option<&mut Connection>, mut reader: Option<&mut Connec
             Some((Kind::new(&text(2, row)?), completion))
         })
         .collect();
-    let known = crate::context_completion::known(conn, reader, line);
+    // (a file is read for its columns only where one may be written)
+    let in_expression = found
+        .iter()
+        .any(|(kind, _)| matches!(kind, Kind::Column | Kind::Function));
+    let known = crate::context_completion::known(conn, reader, line, in_expression);
+    crate::context_completion::add_columns(&mut found, &known, line);
     crate::ranking::rank(found, &known, line)
 }
 
@@ -322,6 +327,97 @@ mod tests {
     #[test]
     fn resembling_names_are_offered_when_none_starts_with_the_word() {
         assert_eq!(listed("SELECT * FROM orders WHERE amuont")[0], "amount");
+    }
+
+    #[test]
+    fn a_tab_changes_nothing() {
+        let mut conn = connection();
+        conn.query("CREATE SEQUENCE numbers").unwrap();
+        conn.query("INSERT INTO my_table VALUES (1, 'a'), (2, 'b')").unwrap();
+        let state = |conn: &mut pintaildb::Connection| {
+            let result = conn
+                .query(
+                    "SELECT (SELECT count(*) FROM my_table), (SELECT sum(my_column) FROM my_table), \
+                     (SELECT count(*) FROM pintaildb_tables), (SELECT last_value FROM pintaildb_sequences())",
+                )
+                .unwrap();
+            (0..4)
+                .map(|column| result.value(column, 0).try_to_string().unwrap_or_default())
+                .collect::<Vec<_>>()
+        };
+        let before = state(&mut conn);
+        for line in [
+            "DELETE FROM my_table; SEL",
+            "DELETE FROM my_table WHERE ",
+            "DROP TABLE my_t",
+            "UPDATE my_table SET my_column = 5 WHERE my",
+            "INSERT INTO my_table SELECT nextval('numbers'), ",
+            "SELECT nextval('numbers') + my",
+            "CREATE TABLE made AS SELECT my",
+            "SELECT * FROM read_csv('nosuch.csv') WHERE ",
+        ] {
+            completions(Some(&mut conn), None, line);
+            assert_eq!(state(&mut conn), before, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_tab_does_not_wait_for_another_writer() {
+        let db = pintaildb::Database::open_in_memory().unwrap();
+        let (mut conn, mut writer) = (db.connect().unwrap(), db.connect().unwrap());
+        conn.query("CREATE TABLE orders(id INTEGER, amount DOUBLE)").unwrap();
+        writer.query("BEGIN").unwrap();
+        writer.query("ALTER TABLE orders ADD COLUMN later INTEGER").unwrap();
+        writer.query("INSERT INTO orders VALUES (1, 2, 3)").unwrap();
+        let found = tab(&mut conn, "SELECT * FROM orders WHERE ").1;
+        let texts: Vec<_> = found.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["id", "amount"]);
+    }
+
+    #[test]
+    fn files_that_may_not_be_read_or_are_missing_offer_nothing() {
+        let dir = std::env::temp_dir().join(format!("pintail-cli-no-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("secret.csv"), "hidden,shown\n1,2\n").unwrap();
+        let path = dir.join("secret.csv").display().to_string();
+        let db = pintaildb::Database::open_in_memory().unwrap();
+        let (mut conn, mut reader) = (db.connect().unwrap(), db.connect().unwrap());
+        let mut texts = |line: &str| -> Vec<String> {
+            let found = completions(Some(&mut conn), Some(&mut reader), line);
+            found.into_iter().map(|c| c.text).collect()
+        };
+        let columns = format!("SELECT * FROM '{path}' WHERE ");
+        let files = format!("SELECT * FROM '{}/sec", dir.display());
+        assert_eq!(texts(&columns), ["hidden", "shown"]);
+        assert_eq!(texts(&files), ["secret.csv'"]);
+        let missing = texts(&format!("SELECT * FROM '{path}.gone' WHERE "));
+        assert!(!missing.contains(&"hidden".to_string()));
+        db.connect()
+            .unwrap()
+            .query("SET enable_external_access = false")
+            .unwrap();
+        assert!(!texts(&columns).contains(&"hidden".to_string()));
+        let found = texts(&files);
+        assert!(!found.iter().any(|text| text.contains("secret")), "{found:?}");
+        let found = texts(&format!(".read {}/sec", dir.display()));
+        assert!(found.is_empty(), "{found:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_columns_of_the_query_are_offered_among_many_others() {
+        let mut conn = connection();
+        for table in 0..40 {
+            let columns: Vec<_> = (0..200).map(|c| format!("a{table}_{c} INTEGER")).collect();
+            conn.query(&format!("CREATE TABLE many{table}({})", columns.join(", ")))
+                .unwrap();
+        }
+        let start = std::time::Instant::now();
+        let found = tab(&mut conn, "SELECT * FROM my_table WHERE ").1;
+        let texts: Vec<_> = found.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["my_column", "other_column"]);
+        // (far less; the limit is for a busy machine)
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 
     #[test]

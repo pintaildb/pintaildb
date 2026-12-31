@@ -2,7 +2,7 @@
 //! `table.` and the columns of the files a query reads.
 
 use crate::completion::Completion;
-use crate::ranking::Known;
+use crate::ranking::{Kind, Known};
 use crate::renderers::quoted_string;
 use pintaildb::Connection;
 
@@ -454,10 +454,13 @@ pub fn columns_of_context(conn: &mut Connection, mut reader: Option<&mut Connect
         .collect()
 }
 
-/// What the order of the suggestions for `line` depends on.
-pub fn known(conn: &mut Connection, mut reader: Option<&mut Connection>, line: &str) -> Known {
+/// What the order of the suggestions for `line` depends on; `in_expression` tells whether a column may be written there.
+pub fn known(conn: &mut Connection, mut reader: Option<&mut Connection>, line: &str, in_expression: bool) -> Known {
     let tables = first_column(conn, USER_TABLES);
     let mut found: Vec<(String, String)> = Vec::new();
+    if !in_expression {
+        return Known { tables, columns: found };
+    }
     for (source, _) in sources(&tokens(line).unwrap_or_default()) {
         let columns = columns(conn, reader.as_deref_mut(), &source);
         if columns.is_empty() {
@@ -468,6 +471,33 @@ pub fn known(conn: &mut Connection, mut reader: Option<&mut Connection>, line: &
         found.extend(columns);
     }
     Known { tables, columns: found }
+}
+
+/// Adds the columns of the query that are missing: `sql_auto_complete` stops at a number of suggestions, which the
+/// columns of other tables may take up.
+pub fn add_columns(found: &mut Vec<(Kind, Completion)>, known: &Known, line: &str) {
+    let Some(start) = found.first().map(|(_, first)| first.start) else {
+        return;
+    };
+    let word = line[start..].trim_start_matches('"').to_lowercase();
+    let mut listed: std::collections::HashSet<String> = found
+        .iter()
+        .filter(|(kind, _)| *kind == Kind::Column)
+        .map(|(_, column)| column.text.trim_matches('"').to_lowercase())
+        .collect();
+    for (name, _) in &known.columns {
+        let lower = name.to_lowercase();
+        if lower.starts_with(&word) && listed.insert(lower) {
+            let column = Completion {
+                text: identifier(name),
+                start,
+                score: 0,
+                extra_char: None,
+                label: String::new(),
+            };
+            found.push((Kind::Column, column));
+        }
+    }
 }
 
 #[cfg(test)]

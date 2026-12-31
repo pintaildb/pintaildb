@@ -3,6 +3,7 @@
 //! tables come first, and what is hardly meant is left out where anything better is found.
 
 use crate::completion::Completion;
+use std::collections::{HashMap, HashSet};
 
 /// `suggestion_type`, in the order Tab lists them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -86,9 +87,9 @@ fn prefer(found: &mut Vec<(Kind, Completion)>, keep: impl Fn(&(Kind, Completion)
 
 /// The suggestions for `line` that Tab offers, best first.
 pub fn rank(mut found: Vec<(Kind, Completion)>, known: &Known, line: &str) -> Vec<Completion> {
+    let tables: HashSet<String> = known.tables.iter().map(|table| table.to_lowercase()).collect();
     for (kind, completion) in &mut found {
-        let name = name(completion);
-        if *kind == Kind::SystemTable && known.tables.iter().any(|table| table.to_lowercase() == name) {
+        if *kind == Kind::SystemTable && tables.contains(&name(completion)) {
             *kind = Kind::Table;
         }
     }
@@ -117,13 +118,11 @@ pub fn rank(mut found: Vec<(Kind, Completion)>, known: &Known, line: &str) -> Ve
                 || KEYWORDS_AMONG_NAMES.contains(&name.as_str())
         });
     }
-    let of_the_query = |completion: &Completion| {
-        let name = name(completion);
-        known
-            .columns
-            .iter()
-            .position(|(column, _)| column.to_lowercase() == name)
-    };
+    let mut positions: HashMap<String, usize> = HashMap::new();
+    for (at, (column, _)) in known.columns.iter().enumerate() {
+        positions.entry(column.to_lowercase()).or_insert(at);
+    }
+    let of_the_query = |completion: &Completion| positions.get(&name(completion)).copied();
     if in_expression && !known.columns.is_empty() {
         // columns of tables that the query does not read
         prefer(&mut found, |(kind, completion)| {
