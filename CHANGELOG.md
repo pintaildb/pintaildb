@@ -14,7 +14,7 @@
   operators or functions of the system before you type their first letters. The list shows the type of each column
   ([#347](https://github.com/pintaildb/pintaildb/pull/347)).
 - After each statement typed at the shell's prompt, a line says how many rows it gave or wrote and how long it took, such as
-  `5 rows inserted in 3 ms`. `.status off` turns it off ([#PRNUM](https://github.com/pintaildb/pintaildb/pull/PRNUM)).
+  `5 rows inserted in 3 ms`. `.status off` turns it off ([#395](https://github.com/pintaildb/pintaildb/pull/395)).
 - A long result at the prompt opens in a pager, `less` or what `PAGER` names, so that you can scroll and search it.
   `.pager off` turns this off; `.pager` did nothing until now
   ([#393](https://github.com/pintaildb/pintaildb/pull/393)).
