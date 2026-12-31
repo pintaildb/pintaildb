@@ -226,6 +226,9 @@ pub struct PhysicalJoin {
     /// the build columns that neither the operator above nor the predicate reads
     /// ([`PhysicalOperator::set_columns_read`])
     unread: Vec<bool>,
+    /// how many rows there are, about, for each build row by which the operator above finds its groups
+    /// ([`PhysicalOperator::set_groups_joined`]); 0 where it finds none that way
+    group_repeats: u64,
 }
 
 /// How many positions of the sorted build side a leaf of [`SecondIndex`] has.
@@ -1904,8 +1907,8 @@ struct FinishedBuild {
     /// the build rows, in one chunk
     data: DataChunk,
     count: usize,
-    /// per column of a build side of at most [`DICTIONARY_ROWS`] rows, what stands for it in the dictionaries it is
-    /// given as; empty for a larger one
+    /// per column of a build side of at most [`DICTIONARY_ROWS`] or [`GROUPED_DICTIONARY_ROWS`] rows, what stands for it
+    /// in the dictionaries it is given as; empty for a larger one
     dictionaries: Vec<Arc<DictionaryHashes>>,
     partitions: Vec<Partition>,
     /// whether the keys are in the partitions of their hash, which threads sinking does
@@ -1993,6 +1996,10 @@ impl KeyMarks {
 /// The most rows of a build side whose strings are given as dictionaries (`MAX_DICTIONARY_SIZE_THRESHOLD`, to which C++
 /// looks groups and join keys up by dictionary entry): they stay in the caches, and few enough to have many rows each.
 const DICTIONARY_ROWS: usize = 20_000;
+
+/// [`DICTIONARY_ROWS`] where the operator above finds its groups by the build row, and so reads the columns only once for
+/// most rows ([`PhysicalOperator::set_groups_joined`]): its thread's list of groups by build row takes 4 MB of these.
+const GROUPED_DICTIONARY_ROWS: usize = 1 << 20;
 
 /// The most distinct keys of a build that [`FinishedBuild::few`] holds: their lookup takes at most 256 KiB, which stays
 /// in the caches.
@@ -2154,6 +2161,18 @@ impl DenseKeys {
 const CACHED_KEYS: usize = 1 << 16;
 
 impl FinishedBuild {
+    /// Gives the rows of a build side of at most `rows` as dictionaries from here on.
+    fn make_dictionaries(&mut self, rows: usize) {
+        // a cache stands for the rows of a dictionary's child, so the columns must be those themselves
+        let columns = self.data.columns();
+        if self.dictionaries.is_empty()
+            && (1..=rows).contains(&self.count)
+            && columns.iter().all(|column| column.vector_type() == VectorType::Flat)
+        {
+            self.dictionaries = columns.iter().map(|_| DictionaryHashes::new(self.count)).collect();
+        }
+    }
+
     /// The lookup of a build of few keys ([`FEW_KEYS`]).
     fn few(&self) -> Option<&KeyLookup> {
         self.few.get_or_init(|| few_words(&self.partitions)).as_ref()
@@ -2625,6 +2644,7 @@ impl PhysicalJoin {
             operator_name: None,
             logger: crate::logging::current_file_logger(),
             unread: Vec::new(),
+            group_repeats: 0,
         }
     }
 
@@ -3250,17 +3270,10 @@ impl PhysicalJoin {
             dense.find_unique_rows(&partitions);
         }
         let data = DataChunk::from_columns(std::mem::take(&mut build.columns), count);
-        let dictionaries = match count {
-            // a cache stands for the rows of a dictionary's child, so the columns must be those themselves
-            1..=DICTIONARY_ROWS if data.columns().iter().all(|c| c.vector_type() == VectorType::Flat) => {
-                data.columns().iter().map(|_| DictionaryHashes::new(count)).collect()
-            }
-            _ => Vec::new(),
-        };
-        FinishedBuild {
+        let mut finished = FinishedBuild {
             data,
             count,
-            dictionaries,
+            dictionaries: Vec::new(),
             partitions,
             cached: keys <= CACHED_KEYS,
             partitioned: build.partitioned,
@@ -3273,7 +3286,9 @@ impl PhysicalJoin {
             mark_keys: OnceLock::new(),
             dense,
             few: OnceLock::new(),
-        }
+        };
+        finished.make_dictionaries(DICTIONARY_ROWS);
+        finished
     }
 
     /// Reads a spilled partition's build rows into memory and builds its table: [`LoadedPartition::Whole`]; or, when
@@ -4318,6 +4333,19 @@ impl PhysicalJoin {
 }
 
 impl PhysicalOperator for PhysicalJoin {
+    fn set_groups_joined(&mut self, groups: &[bool], repeats: u64) {
+        let left = self.children[0].types().len();
+        let (of_left, of_right) = groups.split_at(left.min(groups.len()));
+        let any = |groups: &[bool]| groups.iter().any(|&group| group);
+        match self.join_type {
+            JoinType::Inner | JoinType::Left if any(of_right) && !any(of_left) => self.group_repeats = repeats,
+            // these give the rows of their left side as they are, with a marker after them at most
+            JoinType::Semi | JoinType::Anti | JoinType::Mark if !any(of_right) => {
+                self.children[0].set_groups_joined(of_left, repeats);
+            }
+            _ => {}
+        }
+    }
     fn set_columns_read(&mut self, reads: &[bool]) {
         // the joins that give the columns of both sides; the others have none of the build side, or work it out
         if !matches!(
@@ -4516,6 +4544,16 @@ impl PhysicalOperator for PhysicalJoin {
             pintaildb_common::alloc::give_back_freed();
         }
         let mut finished = Self::finish_build(&mut build, threads, total_count, has_null_key, self.marks_keys());
+        // Where each thread meets a build row twice or more, on average. A cache has 8 bytes per row; what functions give for
+        // the rows is not counted, a column of 16 MB at most for each that is called on one.
+        if self.group_repeats >= 2 * super::temporary::current().threads().max(1) as u64
+            && (DICTIONARY_ROWS + 1..=GROUPED_DICTIONARY_ROWS).contains(&finished.count)
+            && self
+                .memory
+                .try_grow(finished.count * finished.data.columns().len() * size_of::<u64>())
+        {
+            finished.make_dictionaries(GROUPED_DICTIONARY_ROWS);
+        }
         if !self.range.is_empty() {
             finished.range = Some(self.range_index(&finished.data, finished.count)?);
         }

@@ -18,6 +18,7 @@ pub mod csv_sniffer;
 pub mod csv_state_machine;
 mod csv_writer;
 mod cte_fanout;
+mod distinct_counts;
 pub mod exchange;
 pub mod expression_executor;
 pub mod external_sort;
@@ -754,11 +755,16 @@ struct InsertInput {
 }
 
 /// Plans `op` and, first, its children. This is the only frame on the stack for each level of the plan: what is done
-/// before and after the children is in [`prepare`], [`gpu_scan::plan`] and [`physical_of`], which are not inlined, as
+/// before and after the children is in [`prepare`], [`gpu_scan::plan`], [`distinct_counts::plan`] and [`physical_of`], which are not inlined, as
 /// their locals take kilobytes (a chain of 48 EXCEPTs is 237 levels, and the thread of a Rust client has 2 MiB).
 pub(crate) fn create_physical(op: LogicalOperator) -> Box<dyn PhysicalOperator> {
     // an aggregate of a table the GPU can scan itself; what it is planned as without one is kept, for where it can't
     let on_gpu = gpu_scan::plan(&op);
+    if on_gpu.is_none()
+        && let Some(shape) = distinct_counts::shape_of(&op)
+    {
+        return distinct_counts::plan(op, &shape);
+    }
     let mut op = op;
     let plan = loop {
         match prepare(op) {
