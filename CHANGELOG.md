@@ -6,12 +6,25 @@
 
 - In the shell, `help`, `exit` and `quit` need the dot again: `.help`, `.exit`, `.quit`. In 0.4.0 they also worked without it
   ([#324](https://github.com/pintaildb/pintaildb/pull/324)).
+- A statement that reads several databases waits while another connection writes to one of them. A query that a function runs
+  within another query waits for about 10 seconds and then fails with `Cannot read database "x" now`; it can be run again.
+  Until now both read on at once, which could give wrong rows ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
+- `CHECKPOINT` is refused while a query over several databases still reads rows of that database that were updated since, as
+  it was before beside an open transaction. Automatic checkpoints wait for a later commit then
+  ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
 
 ### Performance
 
 - A query that filters a table by the same long `IN` list twice, once with more conditions, reads the table once. With faster
   `substring(x, 1, 2)`, semi and anti joins and reading of compressed texts, TPC-H Q22 takes about half the time on one thread
   ([#313](https://github.com/pintaildb/pintaildb/pull/313)).
+
+### Fixed
+
+- **Wrong rows with several databases:** a statement that reads tables of two or more databases could read, change, delete or
+  copy rows that its `WHERE` leaves out, if another connection committed to one of them while it ran, inside `BEGIN` too. A
+  lookup by an index could stop with `index out of bounds`. 0.2.8, 0.3.3 and 0.4.0 have this fault. Each database is now read
+  as it was at one moment ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
 
 ## 0.4.0
 
