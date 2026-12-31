@@ -399,6 +399,64 @@ fn auto_picks_the_gpu_where_it_is_faster() {
     let error = context.query("SET gpu = 'on'").unwrap_err().to_string();
     assert!(error.contains("GpuMode"), "{error}");
     drop(context);
+    // a first run whose blocks are on disk: the GPU's where the CPU takes much longer than the kernel does to compile, and the
+    // CPU's again if it is not ready in time
+    for (sql, threads, limit, picked) in [
+        (
+            "SELECT date_trunc('minute', moment) AS m, sum(d) FROM big WHERE v < 4500 GROUP BY m",
+            1,
+            "2GB",
+            true,
+        ),
+        (
+            "SELECT date_trunc('day', moment) AS m, sum(d) FROM big WHERE v < 100 GROUP BY m",
+            1,
+            "2GB",
+            false,
+        ),
+        (
+            "SELECT date_trunc('hour', moment) AS m, max(d) FROM big WHERE v < 4500 GROUP BY m",
+            8,
+            "2GB",
+            false,
+        ),
+        (
+            "SELECT date_trunc('hour', moment) AS m, min(d) FROM big WHERE v < 4500 GROUP BY m",
+            1,
+            "500MB",
+            false,
+        ),
+    ] {
+        let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+        context.query(&format!("SET threads = {threads}")).unwrap();
+        context.query(&format!("SET memory_limit = '{limit}'")).unwrap();
+        gpu(&mut context, "auto");
+        let analyzed = explain(&mut context, &format!("ANALYZE {sql}"));
+        assert_eq!(analyzed.contains("Gpu Scan Aggregate"), picked, "{sql}: {analyzed}");
+        let ran = analyzed.contains("GPU Time") || analyzed.contains("the GPU was not ready in time");
+        assert_eq!(ran, picked, "{sql}: {analyzed}");
+        drop(context);
+        let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+        context.query(&format!("SET threads = {threads}")).unwrap();
+        let first = rows(&mut context, sql);
+        gpu(&mut context, "off");
+        assert_eq!(first, rows(&mut context, sql), "{sql}");
+    }
+    // blocks of batches under way that do not fit in memory
+    let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+    context.query("SET threads = 2").unwrap();
+    context.query("SET memory_limit = '30MB'").unwrap();
+    gpu(&mut context, "off");
+    let sql = "SELECT s, sum(v), sum(d), max(wide), max(dense), max(pairs) FROM big GROUP BY s";
+    let cpu = rows(&mut context, sql);
+    gpu(&mut context, "force");
+    let analyzed = explain(&mut context, &format!("ANALYZE {sql}"));
+    assert!(
+        analyzed.contains("Ran on the CPU: no memory for the blocks"),
+        "{analyzed}"
+    );
+    assert_eq!(rows(&mut context, sql), cpu);
+    drop(context);
     let _ = std::fs::remove_file(&path);
 }
 
