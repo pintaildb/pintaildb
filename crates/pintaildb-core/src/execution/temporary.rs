@@ -62,9 +62,12 @@ impl SpillOwner {
         static OWN: std::sync::OnceLock<SpillOwner> = std::sync::OnceLock::new();
         *OWN.get_or_init(|| {
             // the keys of a new hasher are random, from the system
-            let run = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), std::process::id());
+            let run = std::hash::BuildHasher::hash_one(
+                &std::hash::RandomState::new(),
+                pintaildb_common::platform::process_id(),
+            );
             Self {
-                pid: std::process::id(),
+                pid: pintaildb_common::platform::process_id(),
                 place: process_ids_place().unwrap_or(0),
                 run,
             }
@@ -1373,6 +1376,14 @@ impl SharedFile {
 #[cfg(unix)]
 fn read_exact_at(file: &File, buffer: &mut [u8], position: u64) -> std::io::Result<()> {
     std::os::unix::fs::FileExt::read_exact_at(file, buffer, position)
+}
+
+/// As in `LocalFileSystem`: a WASM build has one thread, so nothing else moves the file's position meanwhile.
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(mut file: &File, buffer: &mut [u8], position: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(position))?;
+    file.read_exact(buffer)
 }
 
 #[cfg(windows)]

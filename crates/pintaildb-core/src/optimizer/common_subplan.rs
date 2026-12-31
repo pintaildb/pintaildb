@@ -25,9 +25,9 @@ use std::sync::Arc;
 type Path = Vec<usize>;
 
 /// Stand-ins for the table indexes an operator defines while its canonical form is made.
-const PLACEHOLDER: usize = 1 << 60;
+const PLACEHOLDER: usize = 1 << (usize::BITS - 4);
 /// Stand-ins for the tables of an operator's inputs, in the order its children output them.
-const INPUT: usize = 1 << 59;
+const INPUT: usize = 1 << (usize::BITS - 5);
 
 /// `CommonSubplanOptimizer::Optimize`.
 pub fn optimize(mut plan: LogicalOperator) -> LogicalOperator {

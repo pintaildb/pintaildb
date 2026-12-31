@@ -1,0 +1,10 @@
+{
+  "name": "pintaildb-wasm",
+  "version": "0.4.0",
+  "private": true,
+  "description": "PintailDB in the browser",
+  "license": "MIT",
+  "type": "module",
+  "main": "index.js",
+  "types": "index.d.ts"
+}

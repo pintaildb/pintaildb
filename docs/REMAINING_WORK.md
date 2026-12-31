@@ -1251,7 +1251,7 @@ the same ABI as a loaded one.
     that a test compiles; the 512-byte footer (`pintaildb-pack` appends it); `LOAD 'path'` (a path, or a name ending
     in `.pintaildb_extension`) checks it, needs `allow_unsigned_extensions`, refuses signed files until signatures
     are checked, and refuses a code name other than the footer's before anything registers. A file loads once per
-    database; a library is never unloaded. `crates/pintaildb-main/tests/extension_load.rs` covers all of it
+    database; a library is never unloaded. `crates/pintaildb-database/tests/extension_load.rs` covers all of it
   - [x] 49b. table functions (named parameters, projection pushdown), aggregates, copy functions, replacement scans and
     settings, for every column type including nested ones. Done (phase 421): data crosses a chunk at a time as host
     vectors read and written through typed slices; the demo's copy format round-trips `test_all_types()`. Left:
@@ -1264,7 +1264,7 @@ the same ABI as a loaded one.
       `lock_configuration` it cannot
   - [x] 49c. `pintaildb-excel` built as a `.pintaildb_extension` too, with its upstream tests passing against the loaded
     build. Done (phase 421): `pintaildb-excel` is written on the SDK; `extensions/excel` builds the library, and
-    `pintaildb-main` links the same code in (feature `excel`) through `load_static`. The 36 upstream files
+    `pintaildb-database` links the same code in (feature `excel`) through `load_static`. The 36 upstream files
     (`ext-src/duckdb-excel/test/sql/excel`) pass both ways: linked in, and with the runner built
     `--no-default-features` (no excel linked) and `PINTAILDB_EXTENSION_DIR` naming where `excel.pintaildb_extension` is
   - [ ] 49d. `LOAD x` from `~/.pintaildb/extensions/<abi>/<platform>/`, `INSTALL x FROM 'path'`, `FORCE INSTALL`, the
@@ -1337,7 +1337,7 @@ the same ABI as a loaded one.
       environment
     - [ ] `allowed_paths` applies to `ca_cert_file`, as in C++, which reads it through the database's file system
 - [x] 51a. encodings (phase 378): `pintaildb-encodings`, compiled in behind the default `encodings` feature of
-  `pintaildb-main`. `read_csv(encoding := ...)` takes the extension's 1,348 names (990 ICU tables, 692 distinct, with
+  `pintaildb-database`. `read_csv(encoding := ...)` takes the extension's 1,348 names (990 ICU tables, 692 distinct, with
   Python's codec names as aliases, in any case), and `pintaildb_encodings()` lists them with the reader's own
   three. The tables are data read out of the extension's generated maps by `tools/generate.py`
   (`data/tables.zst`, 260 KB); a table is unpacked the first time a file is read in it. The CSV reader takes
@@ -1355,7 +1355,7 @@ the same ABI as a loaded one.
   - [ ] (not from this port) the invalid-unicode error of the scan shows the row it is on as "Original Line",
     where the C++ baseline shows the line before it; with `header=true` and a bad header the C++ baseline gives
     "CSV Error on Line: 1" where pintail gives "File: <path>"; both are the same for utf-8
-- [x] 51b. avro (phase 379): `pintaildb-avro`, compiled in behind the default `avro` feature of `pintaildb-main`.
+- [x] 51b. avro (phase 379): `pintaildb-avro`, compiled in behind the default `avro` feature of `pintaildb-database`.
   `read_avro(path or list, ...)` with the multi-file options (globs, lists of paths or of file structs, `filename`,
   `union_by_name`, hive partitions), `read_single_avro_file`, `avro_metadata`, COPY TO avro (`CODEC` null, deflate,
   snappy, zstandard or bzip2, `ROOT_NAME`, `FIELD_IDS`, `METADATA`, `SANITIZE_FIELD_NAMES`) and COPY FROM avro, and a
@@ -1378,7 +1378,7 @@ the same ABI as a loaded one.
     baseline's `BindCopyOption` (which pintail follows) refuses a NULL COPY option first
   - [ ] the installed 2.0.1 extension is older than the source ported (4d95356): it writes schema fields as
     `{"name":..,"type":..}` without field ids first and has no `SANITIZE_FIELD_NAMES`; pintail follows the source
-- [x] 51c. fts (phase 423): `pintaildb-fts`, compiled in behind the default `fts` feature of `pintaildb-main` (and in
+- [x] 51c. fts (phase 423): `pintaildb-fts`, compiled in behind the default `fts` feature of `pintaildb-database` (and in
   sqllogictest's `require fts`). Ported from the extension at 2266e67: `PRAGMA create_fts_index` with all its options
   (stemmer, stopwords, ignore, strip_accents, lower, overwrite, tokenizer, incremental, cluster_terms,
   layered_search), `drop_fts_index` and `create_fts_boolean_query_macros`. Like the extension, these pragmas give SQL
@@ -1390,7 +1390,7 @@ the same ABI as a loaded one.
   language. Engine changes:
   - extensions can register pragma functions (`UserPragma`, `PragmaUdf`, `PragmaContext` in `function/udf.rs`). The
     statements a pragma gives run as statements of their own, each taking its database's locks and routed to the
-    attached database it names (`pintaildb-main/src/user_pragma.rs`).
+    attached database it names (`pintaildb-database/src/user_pragma.rs`).
   - `common_subplan` keeps a `rowid` that an expression asks for in a scan's projection.
   - DROP SCHEMA `db.schema` drops the schema in an attached database.
   - DETACH of the database the connection opened checkpoints it and releases its file, so it can be attached again.
@@ -1411,7 +1411,7 @@ the same ABI as a loaded one.
   - [ ] an unqualified table in a trigger body still counts as a dependency in every schema
 
 - [x] 51d. iceberg (phase 422): `pintaildb-iceberg`, compiled in behind the default `iceberg` feature of
-  `pintaildb-main` (which turns on `avro`). Reads Iceberg tables from files and object storage, from the extension's source
+  `pintaildb-database` (which turns on `avro`). Reads Iceberg tables from files and object storage, from the extension's source
   at 4c0c087: `iceberg_scan`, `iceberg_metadata`, `iceberg_snapshots`, `iceberg_history`,
   `iceberg_refs`, `iceberg_partition_specs`, `iceberg_manifests` and `iceberg_files`, with `version`,
   `version_name_format`, `metadata_compression_codec`, `allow_moved_paths`, `snapshot_from_id` and

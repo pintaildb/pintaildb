@@ -1651,6 +1651,9 @@ impl<'a> Binder<'a> {
                 stack::MAX_LEVELS
             )));
         }
+        if stack::is_full() {
+            return Err(binder_error(stack::TOO_DEEP));
+        }
         self.levels += 1;
         self.deepest.fetch_max(self.levels, Ordering::Relaxed);
         let result = stack::ensure(|| bind(self));

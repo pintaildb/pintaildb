@@ -1088,7 +1088,7 @@ pub(crate) fn with_stack_for<T: Send>(text: &str, work: impl FnOnce() -> Result<
             _ => {}
         }
     }
-    if deepest <= SHALLOW {
+    if deepest <= SHALLOW || pintaildb_common::platform::ONE_THREAD {
         return work();
     }
     // a few kilobytes per level for the parser, the transform and the drop

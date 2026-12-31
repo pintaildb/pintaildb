@@ -8,7 +8,7 @@ EUC-JP, KOI8-R, the Windows and IBM code pages and the rest of ICU's conversion 
 every encoding name the reader accepts with the longest byte sequence each decodes, the most UTF-8 bytes it gives
 for one, and how many sequences it maps. `register` hands the decoder to `pintaildb-core`'s CSV reader through the
 `ExternalEncodings` hook (`register_external_encodings`, once per process) and adds `pintaildb_encodings()` to the
-database's functions; `pintaildb-main` calls it on every new database when its `encodings` feature is on.
+database's functions; `pintaildb-database` calls it on every new database when its `encodings` feature is on.
 
 ## How a file is decoded
 

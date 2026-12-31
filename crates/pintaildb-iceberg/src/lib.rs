@@ -4,7 +4,7 @@
 //! [`metadata`] finds and reads a table's `metadata.json`, [`manifest`] its manifest list and manifests (Avro, read
 //! with [`pintaildb_avro::AvroReader`]), [`scan`] turns a snapshot into a query over `read_parquet` with its deletes,
 //! [`puffin`] decodes deletion vectors and [`tables`] gives the metadata table functions. It is compiled in, as avro
-//! is: `pintaildb-main` registers it on every new database with the `iceberg` feature. Catalogs (`ATTACH ... (TYPE
+//! is: `pintaildb-database` registers it on every new database with the `iceberg` feature. Catalogs (`ATTACH ... (TYPE
 //! iceberg)`) and writes are not ported; see `docs/REMAINING_WORK.md`.
 
 mod bounds;

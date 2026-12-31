@@ -172,7 +172,7 @@ pub fn table_create_sql(
     schema: &crate::catalog::SchemaCatalogEntry,
     table: &crate::catalog::TableCatalogEntry,
 ) -> Result<String> {
-    let info = writer::table_info("", schema, table)?;
+    let info = writer::table_info("", schema, table, None)?;
     let serialization::generated::CreateInfoKind::CreateTableInfo(stored) = info.kind else {
         unreachable!("a table's info is a CreateTableInfo");
     };
@@ -188,7 +188,7 @@ pub fn table_create_sql(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::{TableCatalogEntry, TableConstraint};
+    use crate::catalog::{ColumnDefinition, OnCreateConflict, TableCatalogEntry, TableConstraint, UsedType};
     use crate::execution::constraints::current_keys;
 
     const FILES: [&str; 3] = ["parsed_v100.db", "parsed_v150.db", "parsed_v200.db"];
@@ -239,6 +239,65 @@ mod tests {
             }
         }
         assert!(buffers > 0, "the fixture has to have an ART to compare with");
+    }
+
+    /// The C++ baseline opens no file with a table that depends on a type which is not where the file says.
+    #[test]
+    fn the_types_of_a_table_are_where_the_file_says() {
+        use pintaildb_common::column_data::ColumnDataCollection;
+        use pintaildb_common::types::LogicalType;
+        let path = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        let catalog = Catalog::new("test");
+        for schema in [&["a"][..], &["b"], &["b", "c"]] {
+            catalog
+                .create_schema_path(&path(schema), OnCreateConflict::Error)
+                .unwrap();
+        }
+        let schema = |names: &[&str]| catalog.get_schema(&crate::catalog::schema_key(names)).unwrap();
+        for (holder, name) in [(&["main"][..], "twice"), (&["b", "c"], "twice"), (&["a"], "in_a")] {
+            let ty = LogicalType::INTEGER.with_alias(name);
+            schema(holder)
+                .create_type(name, ty, None, OnCreateConflict::Error)
+                .unwrap();
+        }
+        let ty = LogicalType::INTEGER.with_alias("in_a");
+        let table = TableCatalogEntry::new(
+            "c".to_string(),
+            "t".to_string(),
+            vec![ColumnDefinition::new("i".to_string(), ty.clone())],
+            ColumnDataCollection::new(vec![ty]),
+            Vec::new(),
+        );
+        let stored = || -> Vec<_> {
+            let info = writer::table_info("test", &schema(&["b", "c"]), &table, Some(&catalog)).unwrap();
+            let set = info.dependencies.map(|d| d.set).unwrap_or_default();
+            set.into_iter()
+                .map(|d| (d.entry.name, d.entry.schema, d.entry.schema_path))
+                .collect()
+        };
+        let uses = [
+            ("main", "twice"),
+            ("main", "twice"),
+            ("a", "in_a"),
+            ("a", "nowhere"),
+            ("temp", "in_a"),
+        ];
+        *table.type_dependencies.lock() = uses
+            .map(|(schema, name)| ("i".to_string(), UsedType::named(schema, name)))
+            .to_vec();
+        assert_eq!(
+            stored(),
+            [
+                ("twice".to_string(), "main".to_string(), path(&["main"])),
+                ("in_a".to_string(), "a".to_string(), path(&["a"])),
+            ]
+        );
+        // what a file did not say is not said by the next one
+        catalog.attach_used_types(&table, &[("in_a".to_string(), Vec::new())], &[]);
+        assert_eq!(table.type_dependencies.lock().len(), 1);
+        assert_eq!(stored(), []);
+        let info = writer::table_info("test", &schema(&["b", "c"]), &table, Some(&catalog)).unwrap();
+        assert_eq!(info.tags, [("pintaildb_unclear_type:in_a".to_string(), String::new())]);
     }
 
     /// An ART that the C++ baseline wrote, read by the tree as it is. `tools/check_art.py` makes the files.

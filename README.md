@@ -3,8 +3,7 @@
 
 # PintailDB
 
-
-
+[![CI](https://github.com/pintaildb/pintaildb/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pintaildb/pintaildb/actions/workflows/ci.yml)
 [![crates.io version](https://img.shields.io/crates/v/pintaildb.svg)](https://crates.io/crates/pintaildb)
 [![PyPI version](https://img.shields.io/pypi/v/pintaildb.svg)](https://pypi.org/project/pintaildb/)
 [![Docker image version](https://img.shields.io/docker/v/pintaildb/pintaildb-server.svg?label=docker)](https://hub.docker.com/r/pintaildb/pintaildb-server)
@@ -55,45 +54,47 @@ Rust, C and the server, with tested examples. Its source is [`docs/manual/`](doc
 
 ## Performance
 
-TPC-H, all 22 queries, at scale factors 1 and 10 (1 GB and 10 GB of data): PintailDB 0.2.2 against DuckDB 2.0.1 on
-the same database files, measured on 2026-12-25. Times are milliseconds on one thread (`SET threads = 1`), the startup
-of the shell taken out, on an Apple M1 Pro (8 cores, 16 GB). At SF1 each query runs ten times in one shell, best of five
-shells; at SF10 each query runs once in a fresh shell, best of three. Speed above 1 means PintailDB is faster.
+TPC-H, all 22 queries, at scale factors 1 and 10 (1 GB and 10 GB of data): PintailDB 0.4.0 against DuckDB 2.0.1 on the
+same database files, measured on 2026-12-31. Times are milliseconds on one processor thread, without the GPU
+(`SET threads = 1`, `SET gpu = 'off'`), the startup of the shell taken out, on an Apple M1 Pro (8 cores, 16 GB). At
+SF1 each query runs ten times in one shell, best of five shells; at SF10 each query runs once in a fresh shell, best
+of three. Speed above 1 means PintailDB is faster.
 
 | Query | SF1 PintailDB | SF1 DuckDB 2.0.1 | SF1 speed | SF10 PintailDB | SF10 DuckDB 2.0.1 | SF10 speed |
 |---|--:|--:|--:|--:|--:|--:|
-| Q1 | 65 | 77 | 1.18× | 782 | 854 | 1.09× |
-| Q2 | 4 | 7 | 1.75× | 38 | 58 | 1.53× |
-| Q3 | 23 | 36 | 1.57× | 403 | 547 | 1.36× |
-| Q4 | 19 | 32 | 1.68× | 282 | 397 | 1.41× |
-| Q5 | 28 | 39 | 1.39× | 448 | 568 | 1.27× |
-| Q6 | 10 | 19 | 1.90× | 200 | 288 | 1.44× |
-| Q7 | 25 | 38 | 1.52× | 444 | 577 | 1.30× |
-| Q8 | 21 | 37 | 1.76× | 376 | 550 | 1.46× |
-| Q9 | 70 | 123 | 1.76× | 975 | 1,933 | 1.98× |
-| Q10 | 52 | 68 | 1.31× | 800 | 939 | 1.17× |
-| Q11 | 3 | 7 | 2.33× | 48 | 73 | 1.52× |
-| Q12 | 28 | 39 | 1.39× | 359 | 469 | 1.31× |
-| Q13 | 87 | 182 | 2.09× | 1,226 | 2,225 | 1.81× |
-| Q14 | 14 | 29 | 2.07× | 279 | 511 | 1.83× |
-| Q15 | 11 | 24 | 2.18× | 234 | 369 | 1.58× |
-| Q16 | 21 | 23 | 1.10× | 220 | 235 | 1.07× |
-| Q17 | 16 | 37 | 2.31× | 258 | 476 | 1.84× |
-| Q18 | 65 | 154 | 2.37× | 852 | 2,088 | 2.45× |
-| Q19 | 16 | 32 | 2.00× | 310 | 452 | 1.46× |
-| Q20 | 23 | 42 | 1.83× | 367 | 592 | 1.61× |
-| Q21 | 51 | 93 | 1.82× | 680 | 1,057 | 1.55× |
-| Q22 | 21 | 22 | 1.05× | 223 | 249 | 1.12× |
-| **Total** | **673** | **1,160** | **1.72×** | **9,807** | **15,507** | **1.58×** |
+| Q1 | 62 | 75 | 1.21× | 734 | 850 | 1.16× |
+| Q2 | 4 | 7 | 1.75× | 36 | 56 | 1.56× |
+| Q3 | 22 | 34 | 1.55× | 378 | 528 | 1.40× |
+| Q4 | 17 | 29 | 1.71× | 275 | 390 | 1.42× |
+| Q5 | 26 | 38 | 1.46× | 430 | 539 | 1.25× |
+| Q6 | 10 | 19 | 1.90× | 194 | 280 | 1.44× |
+| Q7 | 24 | 38 | 1.58× | 420 | 560 | 1.33× |
+| Q8 | 20 | 37 | 1.85× | 357 | 534 | 1.50× |
+| Q9 | 67 | 123 | 1.84× | 986 | 1,903 | 1.93× |
+| Q10 | 49 | 65 | 1.33× | 752 | 897 | 1.19× |
+| Q11 | 3 | 7 | 2.33× | 47 | 69 | 1.47× |
+| Q12 | 26 | 38 | 1.46× | 342 | 456 | 1.33× |
+| Q13 | 80 | 181 | 2.26× | 1,122 | 2,171 | 1.93× |
+| Q14 | 14 | 27 | 1.93× | 272 | 499 | 1.83× |
+| Q15 | 11 | 23 | 2.09× | 228 | 349 | 1.53× |
+| Q16 | 20 | 22 | 1.10× | 198 | 230 | 1.16× |
+| Q17 | 15 | 36 | 2.40× | 262 | 487 | 1.86× |
+| Q18 | 65 | 157 | 2.42× | 867 | 2,208 | 2.55× |
+| Q19 | 14 | 31 | 2.21× | 268 | 427 | 1.59× |
+| Q20 | 20 | 42 | 2.10× | 326 | 552 | 1.69× |
+| Q21 | 51 | 92 | 1.80× | 677 | 1,111 | 1.64× |
+| Q22 | 18 | 23 | 1.28× | 187 | 236 | 1.26× |
+| **Total** | **638** | **1,144** | **1.79×** | **9,358** | **15,332** | **1.64×** |
 
-PintailDB takes 42% less time than DuckDB 2.0.1 at SF1 (1.72× faster) and 37% less at SF10 (1.58×). It is faster on
-all 22 queries at both sizes, most of all on Q18 (2.4× and 2.5×), Q17 (2.3× and 1.8×) and Q13 (2.1× and 1.8×). The
-closest are Q22 (1.05× at SF1, 1.12× at SF10) and Q16 (1.10× and 1.07×), which are nearly level. To run the queries
-yourself: `CALL dbgen(sf = 1)`, then `PRAGMA tpch(1)` ... `PRAGMA tpch(22)` in the shell, with `.timer on`.
+PintailDB takes 44% less time than DuckDB 2.0.1 at SF1 (1.79× faster) and 39% less at SF10 (1.64×). It is faster on
+all 22 queries at both sizes, most of all on Q18 (2.4× and 2.5×), Q17 (2.4× and 1.9×) and Q13 (2.3× and 1.9×). The
+closest are Q16 (1.10× and 1.16×) and Q1 (1.21× and 1.16×). On Apple silicon, PintailDB uses the GPU by default: Q1 at
+SF1 then takes 20 ms once it has run a few times. To run the queries yourself: `CALL dbgen(sf = 1)`, then
+`PRAGMA tpch(1)` ... `PRAGMA tpch(22)` in the shell, with `.timer on`.
 
 ## Status
 
-Version 0.3.0. 6,027 of the 6,291 files of the SQL test suite that run pass (**95.8%**); the numbers per
+Version 0.4.0. 6,042 of the 6,291 files of the SQL test suite that run pass (**96.0%**); the numbers per
 directory are in [`docs/STATUS.md`](docs/STATUS.md). What is left is in
 [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md), and what changed in [`CHANGELOG.md`](CHANGELOG.md). To help, see
 [`CONTRIBUTING.md`](CONTRIBUTING.md).
@@ -238,7 +239,7 @@ clients of the same engine, and they all run it in their own process.
  pintaildb shell   notebook   pintaildb-server   Python   C API   Rust
         └───────────┴────────────┴───────────┴────────┴───────┘
                                  │
-                pintaildb-main  (databases, connections, settings, transactions)
+                pintaildb-database  (databases, connections, settings, transactions)
                                  │
    SQL text ─► pintaildb-parser ─► pintaildb-core: bind ─► optimize ─► pipelines on all cores ─► result
                                  │
@@ -276,7 +277,7 @@ Each crate's README shows what it is for and how to use it, with examples, and i
 | [`pintaildb-common`](crates/pintaildb-common/) | vectors, data chunks, types, the row format, sort keys, the file system layer |
 | [`pintaildb-parser`](crates/pintaildb-parser/) | the SQL grammar and the syntax tree |
 | [`pintaildb-core`](crates/pintaildb-core/) | the engine: catalog, functions, binder, optimizer, execution, storage |
-| [`pintaildb-main`](crates/pintaildb-main/) | databases, connections, settings, loading extensions: the client API the others build on |
+| [`pintaildb-database`](crates/pintaildb-database/) | databases, connections, settings, loading extensions: the client API the others build on |
 | [`pintaildb`](crates/pintaildb/) | the Rust API |
 | [`pintaildb-cli`](crates/pintaildb-cli/) | the `pintaildb` shell |
 | [`pintaildb-notebook`](crates/pintaildb-notebook/) | the browser notebook |

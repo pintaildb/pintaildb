@@ -12,7 +12,7 @@
 //! longest byte sequence the table maps (up to its longest, and no further than the end of the file); a byte it
 //! does not map is passed on as it is, so that the reader's UTF-8 check reports it.
 //!
-//! It is compiled in, as excel is: `pintaildb-main` registers it with the `encodings` feature.
+//! It is compiled in, as excel is: `pintaildb-database` registers it with the `encodings` feature.
 
 mod generated;
 

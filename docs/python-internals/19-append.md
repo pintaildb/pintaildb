@@ -62,7 +62,7 @@ INSERT INTO <table_name> BY NAME SELECT * FROM appended_data    -- by_name=True
 case-insensitive (`S.T` works), but a name with a space needs your own quotes (see Gotchas).
 
 The SQL and the chunks go to `Connection::append_query` ([pintaildb lib.rs](../../crates/pintaildb/src/lib.rs),
-implemented in [pintaildb-main lib.rs](../../crates/pintaildb-main/src/lib.rs)). It parks the chunks on the
+implemented in [pintaildb-database lib.rs](../../crates/pintaildb-database/src/lib.rs)). It parks the chunks on the
 connection under the name `appended_data`, then runs the statement. While parsing, `add_appended_cte` adds a
 non-materialized CTE (a `WITH` entry) to the INSERT:
 

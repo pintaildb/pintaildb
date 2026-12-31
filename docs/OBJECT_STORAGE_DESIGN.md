@@ -46,9 +46,9 @@ read-only), Azure (C++ has it in a separate extension), `hf://`, distributed que
   Parquet reader and its prefetch and page index, CSV, JSON, `COPY`, the block manager, the WAL, the log
   writer, temporary files, checksums and encryption.
 - `pintaildb-capi/src/file_system.rs` (`pintaildb_file_system`) is the local file system only.
-- The secret manager (`pintaildb-main/src/secret`) knows the `s3`, `r2` and `gcs` secret types by name, and
+- The secret manager (`pintaildb-database/src/secret`) knows the `s3`, `r2` and `gcs` secret types by name, and
   answers that they need the `httpfs` extension.
-- `pintaildb-main/src/settings.rs` knows the `s3_*` and `http_*` setting names as settings of an extension that
+- `pintaildb-database/src/settings.rs` knows the `s3_*` and `http_*` setting names as settings of an extension that
   is not loaded; `LOAD` and `INSTALL` succeed for the built-in `parquet`, `json`, `tpch` and `tpcds` only.
 - `storage/external_file_cache.rs` is ported, with `is_remote` and the remote block sizes, so it is ready for
   remote reads.
@@ -93,7 +93,7 @@ pub trait FileHandle: Send + Sync {
 - `LocalFileSystem` (in `pintaildb-common`, safe code, `std::fs` and `FileExt::read_at`/`write_at`) moves the
   local code of `execution/file_system.rs` there; its error messages stay those of C++'s local file system.
 - `FileOpener` is a trait too: `setting(name) -> Option<Value>`, `secret(path, type) -> Option<SecretEntry-like
-  data>`, `http_settings()`, `logger()`. The client context in `pintaildb-main` implements it. This keeps the
+  data>`, `http_settings()`, `logger()`. The client context in `pintaildb-database` implements it. This keeps the
   crate order of `CLAUDE.md` §1: the file system sits low (`pintaildb-common`) and the client's state comes
   down through the trait. Nothing low imports the client.
 
@@ -118,7 +118,7 @@ pub trait FileHandle: Send + Sync {
   The C++ baseline's, and every setting and error message here has to match C++. Its crate is in the local registry, so
   it can be tried if porting `httpfs` turns out to be the slower road.
 
-`pintaildb-main` registers the two file systems in each new instance's `VirtualFileSystem`, behind a cargo
+`pintaildb-database` registers the two file systems in each new instance's `VirtualFileSystem`, behind a cargo
 feature `httpfs`, on by default. C++ autoloads `httpfs` on the first remote path; here it is built in, so
 `LOAD httpfs` and `INSTALL httpfs` succeed, and `LOAD` adds its settings (phase 281), as for ICU. The secret
 manager's `s3`, `r2` and `gcs` types (provider `config`) stop answering with the install hint.
@@ -151,13 +151,13 @@ Every `std::fs` call outside `LocalFileSystem` becomes a call on the instance's 
 - Credentials of users: none (decided 2026-12-20, done in phase 848). `CREATE SECRET`, `DROP SECRET`, the settings and
   URL parameters with credentials are refused on every path to the server, and the secrets and keys of the server's
   machine are neither used nor shown. So statements read remote files anonymously, where `enable_external_access` lets them
-  read any. `Server::database` calls `Database::refuse_client_credentials` (`pintaildb-main/src/client_credentials.rs`)
+  read any. `Server::database` calls `Database::refuse_client_credentials` (`pintaildb-database/src/client_credentials.rs`)
   on each database it opens; the engine knows nothing of the server. The file systems learn of it from
   `FileOpener::takes_credentials`.
 - Credentials of the configuration, for statements (decided 2026-12-20, done in phase 850): for the folders that
   `[[remote_files]]` lists (`paths`, `databases`), none by default. The right is a database's, not a user's: whoever may
   open the database could read there what another user of it loaded, and its caches are shared. `Server::database` gives
-  each folder to `Database::grant_remote_files` (`pintaildb-main/src/remote_grants.rs`). `VirtualFileSystem` asks the
+  each folder to `Database::grant_remote_files` (`pintaildb-database/src/remote_grants.rs`). `VirtualFileSystem` asks the
   statement's opener about every path (`FileOpener::granted`); a path under a granted folder is read with an opener
   that has the server's settings and keys, and of the client's settings only those that say how often and how much is
   asked. A client could otherwise send a bearer or session token to a server of its own (`s3_endpoint`, `http_proxy`,
@@ -255,7 +255,7 @@ virtual-host style, a dotted bucket over TLS going path-style, C++'s URL encodin
 with range GETs; a glob lists from the prefix before the first wildcard, page by page, and matches keys a segment at
 a time with `**`; a 301 or 400 naming another region is sent once more there. Errors are C++'s: `HTTP GET error
 reading 's3://...' (HTTP 403 Forbidden)` with S3's code and message and the provider's authentication or region hint.
-`pintaildb-main` registers the file system, the `s3`, `r2`, `gcs` and `aws` secret types with their `config` provider
+`pintaildb-database` registers the file system, the `s3`, `r2`, `gcs` and `aws` secret types with their `config` provider
 (`secret/s3_secrets.rs`; an R2 `ACCOUNT_ID` names its endpoint), and the `s3_*` settings, which start from the
 environment as C++'s do and autoload httpfs on `SET`; `s3_url_style` is checked when set. The `FileOpener` gained
 `secret`, which looks the path up in the connection's secret manager. `crates/pintaildb/tests/s3.rs` reads Parquet and
@@ -315,7 +315,7 @@ database at a path of its own, local or remote, in place of `<data_dir>/<name>.d
 `use_ssl`, `credentials_file`) is how the server reaches S3: the keys come from the credentials file (a TOML of
 `access_key_id`, `secret_access_key`, `session_token`), which is refused when its mode lets others read it, or from
 `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. Unlike §4.4's plan, they do not become a
-secret of the instance: the engine's new `Database::open_remote(path, read_only, settings)` (pintaildb-main's
+secret of the instance: the engine's new `Database::open_remote(path, read_only, settings)` (pintaildb-database's
 `open_remote_file`) opens the file with a file system and opener of its own, outside any statement, and the file's
 handle keeps those settings for the blocks it reads later, so no statement of a user ever sees the server's keys
 (`Database::open` of a remote path is the same with none, which reads a public `https://` file). A remote
@@ -462,7 +462,7 @@ longer sends a HEAD each time.
   files were not run: they need squid and Azurite.
 
 **Done, phase 774:** the server's sections for the other stores: `[r2]`, `[gcs]` and `[azure]`.
-- `RemoteAccess` (`pintaildb-main`) is what a remote database's file is read with: settings, a secret, and what gives the
+- `RemoteAccess` (`pintaildb-database`) is what a remote database's file is read with: settings, a secret, and what gives the
   secret anew. `FixedOpener` hands the secret to its own file system alone. R2, Google Cloud Storage and Azure need a
   secret, as they take an endpoint, a bearer token or a provider from nothing else.
 - `Config::remote_access` picks the section by the path's scheme. `r2://` and `gs://` without one go on with `[s3]`, as
@@ -480,7 +480,7 @@ longer sends a HEAD each time.
   `the_sections_of_the_object_stores_are_checked_at_start`.
 
 **Done, phase 770:** the server goes on with the keys that replace its own (`[s3]` `credentials_file`), without a restart.
-- `FixedOpener` (`pintaildb-main`), which opens a server's remote database, has a `secret_refresher`, so the refresh of
+- `FixedOpener` (`pintaildb-database`), which opens a server's remote database, has a `secret_refresher`, so the refresh of
   phase 375 works for it: a request refused with a 401, 403 or an expired token's 400 asks for the keys as they are
   now, and is sent once more if they changed. The file's handle keeps the new ones.
 - The refreshed keys always have a session token, an empty one where there is none: what a secret lacks is taken from
@@ -773,14 +773,14 @@ the handle opened, as C++'s `HTTPFileSystem::ValidateCachedFile`.
 - Left: C++ also sends its `User-Agent` (`SetUserAgent`); this client sends its own.
 
 **Done, phase 375:** the C++ aws extension, built in as `crates/pintaildb-aws` behind the default `aws` feature
-of `pintaildb-main`.
+of `pintaildb-database`.
 - Why not `aws-config`: it locks 189 crates, among them `aws-lc-sys` (C and CMake) and the generated STS, SSO and
   SSO-OIDC SDKs. `pintaildb-aws` instead reuses the `pintaildb-httpfs` HTTP client and signs its STS calls with its own
   SigV4 (checked against the AWS documentation's example).
 - `pintaildb-aws` resolves credentials and the region. The providers are the environment, the config and credentials
   files, `credential_process`, SSO (from the token cache), STS assume-role, web identity, ECS container
   credentials and instance metadata (IMDSv2). The default chain and the `CHAIN` values follow C++.
-- `secret/aws_secrets.rs` in `pintaildb-main` builds the secret, as `s3_secrets.rs` does for `config`:
+- `secret/aws_secrets.rs` in `pintaildb-database` builds the secret, as `s3_secrets.rs` does for `config`:
   `credential_chain` for `s3`, `r2`, `gcs`, `aws` and `rds`, and `none`. It also holds the `aws_default` storage
   with its lazy `__aws_default` and `__aws_default_s3` secrets, added on `LOAD aws`, and writes the region
   warning to the log.
@@ -818,7 +818,7 @@ of `pintaildb-main`.
   - The `aws_default` storage is listed after the other storages.
 
 **Done, phase 376:** Azure Blob Storage and ADLS Gen2, ported from the C++ baseline's azure extension into the
-crate `pintaildb-azure` (a default feature `azure` of `pintaildb-main`, as httpfs and excel are).
+crate `pintaildb-azure` (a default feature `azure` of `pintaildb-database`, as httpfs and excel are).
 - File systems: `AzureBlobStorageFileSystem` (`az://`, `azure://`) and `AzureDfsStorageFileSystem` (`abfss://`,
   `abfs://`). They read in concurrent range GETs, glob over paged listings a path segment at a time (`**` only at
   the end for abfss, as in C++), and write: block blobs by Put Block and Put Block List (committed every
