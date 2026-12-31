@@ -27,6 +27,7 @@ use pintaildb_common::types::{ListEntry, LogicalType, PhysicalType};
 use pintaildb_common::value::Value;
 use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -614,6 +615,33 @@ impl Reader<'_> {
             let entry = self.read_entry(&mut d)?;
             return Ok((entry, position + d.position()));
         }
+        let (frame, end) = self.frame(data, position)?;
+        let entry = self.read_entry(&mut self.deserializer(&frame))?;
+        Ok((entry, end))
+    }
+
+    /// Whether a transaction was committed in what follows `position`, where an entry can't be read: a crash leaves
+    /// no such log.
+    fn commits_after(&self, data: &[u8], mut position: usize) -> bool {
+        if self.version < FRAMED_VERSION {
+            return false;
+        }
+        while let Ok((frame, end)) = self.frame(data, position) {
+            let mut ty = None;
+            let _ = self.deserializer(&frame).read_object_value(|d| {
+                ty = Some(d.read_property::<u64>(100, "wal_type")?);
+                Ok(())
+            });
+            if ty == Some(wal_type::WAL_FLUSH) {
+                return true;
+            }
+            position = end;
+        }
+        false
+    }
+
+    /// The bytes of the entry at `position`, whose checksum is right, and where the next one starts.
+    fn frame<'b>(&self, data: &'b [u8], position: usize) -> Result<(Cow<'b, [u8]>, usize)> {
         // the size of the entry stays plain, then come the nonce, the encrypted checksum and entry, and GCM's tag
         if self.version == ENCRYPTED_VERSION
             && let Some(encryption) = &self.file.encryption
@@ -646,9 +674,7 @@ impl Reader<'_> {
                     ),
                 ));
             }
-            let mut d = self.deserializer(&entry);
-            let entry = self.read_entry(&mut d)?;
-            return Ok((entry, end));
+            return Ok((Cow::Owned(entry), end));
         }
         let header = data
             .get(position..position + FRAME_HEADER_SIZE)
@@ -672,9 +698,7 @@ impl Reader<'_> {
                 ),
             ));
         }
-        let mut d = self.deserializer(frame);
-        let entry = self.read_entry(&mut d)?;
-        Ok((entry, end))
+        Ok((Cow::Borrowed(frame), end))
     }
 }
 
@@ -751,7 +775,15 @@ fn scan(data: &[u8], file: &FileState, kind: LogKind, abort: bool) -> Result<Sca
                 position = next;
             }
             // what a crash leaves at the end of a log
-            Err(error) if error.kind == ErrorKind::Serialization && !abort => {
+            Err(mut error) if error.kind == ErrorKind::Serialization && !abort => {
+                if reader.commits_after(data, position) {
+                    error.message.push_str(
+                        "\nThe log has a committed change that this version cannot read, but a newer version may be \
+                         able to. The database is not opened, as it would lose that change and those after it. The file \
+                         and its log are left as they are.",
+                    );
+                    return Err(error);
+                }
                 entries = None;
                 break;
             }
@@ -958,7 +990,7 @@ pub(super) fn read_records(path: &Path, buffer: &BufferManager, abort: bool) -> 
     };
     let file = FileState::of(buffer);
     replay_log(&data, path, buffer, &file, LogKind::Main, abort).map_err(|error| {
-        if abort && error.kind == ErrorKind::Serialization {
+        if error.kind == ErrorKind::Serialization {
             let message = format!(
                 "Failure while replaying WAL file \"{}\": {}",
                 wal.display(),
@@ -1645,4 +1677,156 @@ fn settle(table: &TableCatalogEntry, live: &LiveTable) -> Result<()> {
     table.set_row_ids(left);
     table.reset_log();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::encryption::{Cipher, FileEncryption, Version};
+    use super::super::log_writer::log_header;
+    use super::*;
+    use pintaildb_common::serializer::{BinarySerializer, SerializationOptions, StorageVersion};
+
+    /// An entry of this kind, with a field that it can't have in `damaged` ones.
+    fn entry(kind: u64, name: &str, damaged: bool) -> Vec<u8> {
+        let mut s = BinarySerializer::new(SerializationOptions {
+            target: StorageVersion::V1_3_0,
+            ..Default::default()
+        });
+        s.write_object_value(|s| {
+            s.write_property(100, "wal_type", &kind);
+            if kind == wal_type::DROP_TABLE {
+                s.write_property(101, "schema", &"main".to_string());
+                s.write_property(102, "name", &name.to_string());
+            }
+            if damaged {
+                s.write_property(700, "unknown", &1u64);
+            }
+        });
+        s.into_bytes()
+    }
+
+    /// A log of this version, and where each of `entries` starts and the last one ends.
+    fn log(file: &FileState, version: u64, entries: &[Vec<u8>]) -> (Vec<u8>, Vec<usize>) {
+        let mut data = log_header(StorageVersion::V1_3_0, version, &file.db_identifier, file.iteration);
+        let mut starts = vec![data.len()];
+        for entry in entries {
+            if version >= FRAMED_VERSION {
+                data.extend((entry.len() as u64).to_le_bytes());
+            }
+            match &file.encryption {
+                Some(encryption) => data.extend(encryption.encrypt_log_entry(checksum(entry), entry).unwrap()),
+                None if version >= FRAMED_VERSION => {
+                    data.extend(checksum(entry).to_le_bytes());
+                    data.extend(entry);
+                }
+                None => data.extend(entry),
+            }
+            starts.push(data.len());
+        }
+        (data, starts)
+    }
+
+    /// Logs of version 1, whose entries have no size and no checksum, of version 2, and encrypted ones.
+    fn kinds() -> Vec<(u64, FileState)> {
+        let encrypted = |cipher, version| Some(FileEncryption::new([5; 32], cipher, version));
+        [
+            (1, None),
+            (FRAMED_VERSION, None),
+            (ENCRYPTED_VERSION, encrypted(Cipher::Gcm, Version::V0)),
+            (ENCRYPTED_VERSION, encrypted(Cipher::Ctr, Version::V0)),
+            (ENCRYPTED_VERSION, encrypted(Cipher::Gcm, Version::V1)),
+            (ENCRYPTED_VERSION, encrypted(Cipher::Ctr, Version::V1)),
+        ]
+        .into_iter()
+        .map(|(version, encryption)| {
+            let file = FileState {
+                db_identifier: [3; DB_IDENTIFIER_LEN],
+                iteration: 4,
+                before_v2: true,
+                encryption,
+            };
+            (version, file)
+        })
+        .collect()
+    }
+
+    /// The names of the tables that a log drops, and where what was committed ends.
+    fn dropped(data: &[u8], file: &FileState) -> Result<(Vec<String>, usize)> {
+        let scanned = scan(data, file, LogKind::Main, false)?;
+        let names = scanned.records.iter().map(|record| match record {
+            Record::Drop(DropKind::Table, (_, name)) => name.clone(),
+            _ => panic!("not a DROP TABLE"),
+        });
+        Ok((names.collect(), scanned.committed_end))
+    }
+
+    #[test]
+    fn a_log_that_was_cut_off_has_what_was_committed() {
+        let (drop, flush) = (wal_type::DROP_TABLE, wal_type::WAL_FLUSH);
+        for (version, file) in kinds() {
+            for damaged in [false, true] {
+                let entries = [
+                    entry(drop, "first", false),
+                    entry(flush, "", false),
+                    entry(drop, "second", false),
+                    entry(drop, "third", damaged),
+                    entry(flush, "", false),
+                ];
+                let (data, starts) = log(&file, version, &entries);
+                let first = (vec!["first".to_string()], starts[2]);
+                for end in starts[2]..data.len() {
+                    // the end of the file, or a part that was never written
+                    let mut zeros = data[..end].to_vec();
+                    zeros.resize(data.len() + 100, 0);
+                    for (tail, data) in [("cut", &data[..end]), ("zeros", &zeros)] {
+                        let what = format!("version {version}, {tail} at {end} of {}", data.len());
+                        // (without sizes, zeros can be the end of an entry that was cut)
+                        if version == 1 && tail == "zeros" {
+                            continue;
+                        }
+                        // an entry whose size was written has a wrong checksum, or tag, with zeros for the rest: an
+                        // error, as for any damage in the middle
+                        match dropped(data, &file) {
+                            Ok(found) => assert_eq!(found, first, "{what}"),
+                            Err(error) => {
+                                assert_eq!(tail, "zeros", "{what}: {error}");
+                                let wrong = ["does not match stored checksum", "Computed AES tag differs"];
+                                assert!(wrong.iter().any(|text| error.message.contains(text)), "{what}: {error}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_committed_entry_that_cannot_be_read_is_an_error() {
+        let (drop, flush) = (wal_type::DROP_TABLE, wal_type::WAL_FLUSH);
+        for (version, file) in kinds() {
+            let entries = [
+                entry(drop, "first", false),
+                entry(flush, "", false),
+                entry(drop, "second", true),
+                entry(drop, "third", false),
+                entry(flush, "", false),
+            ];
+            let (data, starts) = log(&file, version, &entries);
+            let first = (vec!["first".to_string()], starts[2]);
+            // where nothing says where an entry ends, what follows it can't be told
+            if version == 1 {
+                assert_eq!(dropped(&data, &file).unwrap(), first);
+                continue;
+            }
+            let error = dropped(&data, &file).err().unwrap();
+            assert_eq!(error.kind, ErrorKind::Serialization, "version {version}: {error}");
+            // the same with other transactions between it and the end, one of which was cut off
+            let more = [&entries[..], &entries[..1]].concat();
+            let (more, _) = log(&file, version, &more);
+            assert!(dropped(&more, &file).is_err(), "version {version}");
+            assert!(dropped(&more[..more.len() - 1], &file).is_err(), "version {version}");
+            // without the commit it was never made
+            assert_eq!(dropped(&data[..starts[4]], &file).unwrap(), first, "version {version}");
+        }
+    }
 }
