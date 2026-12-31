@@ -566,6 +566,7 @@ password, token or access key, or have an address with a password (`postgres://u
 
 `.render_completion off` turns the suggestions off; put it in `~/.pintaildbrc` to keep them off. They need color, so they are
 off as well with `.highlight off` or `NO_COLOR`.
+Version 0.4.1 doesn't have this yet, nor the hints for `exit` and `help` without the dot; both come with a later version.
 
 ### Completion
 
