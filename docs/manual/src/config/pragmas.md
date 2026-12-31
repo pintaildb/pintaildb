@@ -308,7 +308,7 @@ PRAGMA version;
 │ library_version │ source_id │    codename     │
 │     varchar     │  varchar  │     varchar     │
 ├─────────────────┼───────────┼─────────────────┤
-│ v0.2.9          │ pintaildb │ Unknown Version │
+│ v0.2.10         │ pintaildb │ Unknown Version │
 └─────────────────┴───────────┴─────────────────┘
 ```
 
@@ -330,12 +330,12 @@ PRAGMA user_agent;
 ```
 
 ```text,no-check
-┌─────────────────────────────┐
-│         user_agent          │
-│           varchar           │
-├─────────────────────────────┤
-│ pintaildb/v0.2.9(osx_arm64) │
-└─────────────────────────────┘
+┌──────────────────────────────┐
+│          user_agent          │
+│           varchar            │
+├──────────────────────────────┤
+│ pintaildb/v0.2.10(osx_arm64) │
+└──────────────────────────────┘
 ```
 
 ## Switches
