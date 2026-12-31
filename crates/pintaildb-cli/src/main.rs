@@ -11,6 +11,7 @@ mod highlight;
 mod hints;
 mod interrupt;
 mod pager;
+mod prompt;
 mod ranking;
 mod renderers;
 mod shortcuts;
@@ -179,6 +180,8 @@ pub struct Shell {
     pub pager: pager::Pager,
     /// how long the pager was open in the line that runs, which the timer leaves out
     pub time_in_pager: std::time::Duration,
+    /// `.prompt`
+    pub prompt: prompt::Prompt,
     /// Ctrl+C while a typed line runs
     pub interrupts: interrupt::Interrupts,
     /// `.startup_text`: what is shown before the first prompt
@@ -301,6 +304,7 @@ impl Shell {
             suggestions: true,
             pager: pager::Pager::default(),
             time_in_pager: std::time::Duration::ZERO,
+            prompt: prompt::Prompt::default(),
             interrupts: interrupt::Interrupts::default(),
             startup_text: startup::StartupText::All,
         }
@@ -1273,6 +1277,8 @@ impl rustyline::Helper for EditorHelper {}
 /// Input typed at a terminal, with line editing and the history in `~/.pintaildb_history` (linenoise in C++).
 struct Interactive {
     editor: rustyline::Editor<EditorHelper, rustyline::history::FileHistory>,
+    /// the prompt to show next: plain, and with colors
+    prompt: (String, String),
     history: Option<String>,
 }
 
@@ -1300,12 +1306,21 @@ impl Interactive {
         if let Some(path) = &history {
             let _ = editor.load_history(path);
         }
-        Some(Self { editor, history })
+        Some(Self {
+            editor,
+            prompt: Default::default(),
+            history,
+        })
     }
 }
 
 impl LineSource for Interactive {
     fn next_line_in(&mut self, shell: &mut Shell, pending: &str) -> Option<String> {
+        self.prompt = if pending.is_empty() {
+            shell.prompt.show(shell)
+        } else {
+            (shell.prompt.continuation.clone(), shell.prompt.continuation.clone())
+        };
         if let Some(helper) = self.editor.helper_mut() {
             *helper.conn.get_mut() = shell.conn.take();
             *helper.reader.get_mut() = shell.db.as_ref().and_then(|db| db.connect().ok());
@@ -1328,9 +1343,8 @@ impl LineSource for Interactive {
         line
     }
 
-    fn next_line(&mut self, continuation: bool) -> Option<String> {
-        let prompt = if continuation { "‣ " } else { "D " };
-        match self.editor.readline(prompt) {
+    fn next_line(&mut self, _continuation: bool) -> Option<String> {
+        match self.editor.readline(&self.prompt) {
             Ok(line) => Some(line),
             Err(rustyline::error::ReadlineError::Interrupted) => Some("\u{3}".to_string()),
             Err(_) => None,

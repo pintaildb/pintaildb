@@ -257,8 +257,8 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 
 `.help` also lists commands that the shell accepts but that do nothing yet, or that print "unsupported in the current
 version of the CLI": `.auto_format`, `.binary`, `.connect_command`, `.edit`, `.history`, `.log`, `.manual`, `.maxbytes`,
-`.maxcellwidth`, `.multiline`, `.progress_bar`, `.prompt`, `.read_line_version`, `.render_errors`, `.serve_command`,
-`.singleline`, `.ui_command` and `.web`.
+`.maxcellwidth`, `.multiline`, `.progress_bar`, `.read_line_version`, `.render_errors`, `.serve_command`, `.singleline`,
+`.ui_command` and `.web`.
 
 ### Long results: `.pager`
 
@@ -280,6 +280,42 @@ Without a command set here, the shell runs what `PINTAILDB_PAGER` or `PAGER` nam
 `less` is not installed, there is no default: results are printed until you set one. Scripts, pipes, `-c` and `-safe` never use
 a pager.
 Version 0.4.1 doesn't have this yet; it comes with a later version.
+
+### The prompt: `.prompt`
+
+The prompt shows the database you work in, `memory` when no file is open, with its schema if that is not `main`. A `*` after it
+means that a transaction is open (`BEGIN` without `COMMIT` yet), a `!` that it failed and needs `ROLLBACK`:
+
+```text,no-check
+memory D ATTACH 'shop.db'; USE shop;
+shop D BEGIN;
+shop* D COMMIT;
+shop D 
+```
+
+A file's database has the file's name, without folder and ending. One you `ATTACH` appears only once `USE` makes it the current
+one; until then the prompt stays as it was. `memory` means that nothing is saved. Version 0.4.1 always shows `D`; this comes with a
+later version.
+
+`.prompt MAIN CONTINUE` sets other texts, the second one for the further lines of a statement. Put it in `~/.pintaildbrc` to keep
+it. `.prompt 'D '` gives the short prompt of version 0.4.1 and before, and `.prompt` alone shows the texts in use. Parts of the
+first text in brackets are filled in each time:
+
+| Part | What it shows |
+|---|---|
+| `{setting:current_database}`, `{setting:current_schema}` | the database, the schema |
+| `{setting:current_database_and_schema}` | both, without the schema if it is `main` |
+| `{setting:transaction}` | `*` in an open transaction, `!` in a failed one |
+| `{sql:SELECT ...}` | the value of a query, which runs on a connection of its own |
+| `{color:NAME}` | color what follows; also `bold`, `underline` and `reset` |
+| `{highlight_element:prompt}` | the color that `.highlight_colors` sets for the prompt |
+| `{max_length:N}` | cut the prompt after N characters |
+
+Write `\{` for a bracket itself. For example, a prompt with the time:
+
+```text,no-check
+.prompt "{sql:SELECT strftime(now(), '%H:%M')} {setting:current_database} D "
+```
 
 ### Load a file into a table
 
