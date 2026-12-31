@@ -13,6 +13,11 @@
   `substring(x, 1, 2)`, semi and anti joins and reading of compressed texts, TPC-H Q22 takes about half the time on one thread
   ([#313](https://github.com/pintaildb/pintaildb/pull/313)).
 
+### Documentation
+
+- Homebrew installs the shell and the C library on macOS and Linux: `brew install pintaildb/tap/pintaildb`. Each release
+  updates it ([#330](https://github.com/pintaildb/pintaildb/pull/330)).
+
 ## 0.4.0
 
 **Highlights**

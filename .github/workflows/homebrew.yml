@@ -1,0 +1,86 @@
+name: Homebrew
+
+# Moves the formula in github.com/pintaildb/homebrew-tap to a release, for `brew install pintaildb/tap/pintaildb`.
+# release.yml calls it for the newest version. Run it by hand to repeat that, for the newest release or a tag you name; a
+# version older than the formula's is refused. A pull request that changes this file or the script only tests the formula.
+#
+# The formula is installed and tested on Linux before it is pushed. Pushing needs the repository secret HOMEBREW_TAP_KEY,
+# the private half of a deploy key of the tap with write access; without it the formula is only tested. To make the key:
+#
+#   ssh-keygen -t ed25519 -N '' -C 'pintaildb release' -f tap-key
+#   gh repo deploy-key add tap-key.pub --repo pintaildb/homebrew-tap --allow-write --title 'pintaildb release'
+#   gh secret set HOMEBREW_TAP_KEY --repo pintaildb/pintaildb < tap-key
+#   rm tap-key tap-key.pub
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release's tag, such as v0.4.0 (empty for the newest)
+        type: string
+  pull_request:
+    paths:
+      - tools/update_homebrew_formula.sh
+      - .github/workflows/homebrew.yml
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  formula:
+    name: update the formula
+    runs-on: ubuntu-latest
+    # one after another, so that two releases don't push at the same time
+    concurrency: homebrew-tap
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update the formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          [ -n "$TAG" ] || TAG=$(gh release view --json tagName --jq .tagName)
+          git clone https://github.com/pintaildb/homebrew-tap.git "$RUNNER_TEMP/tap"
+          gh release view "$TAG" --json assets --jq '.assets[] | .digest + " " + .name' |
+            tools/update_homebrew_formula.sh "$TAG" "$RUNNER_TEMP/tap/Formula/pintaildb.rb"
+          cd "$RUNNER_TEMP/tap"
+          git diff
+          if git diff --quiet; then echo "the formula has ${TAG#v} already"; exit; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "pintaildb ${TAG#v}"
+      - name: Install and test it
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew tap pintaildb/tap "$RUNNER_TEMP/tap"
+          brew install pintaildb/tap/pintaildb
+          brew test pintaildb/tap/pintaildb
+      - name: Push it
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_KEY: ${{ secrets.HOMEBREW_TAP_KEY }}
+        run: |
+          cd "$RUNNER_TEMP/tap"
+          if [ -z "$(git log origin/main..HEAD --oneline)" ]; then echo "nothing to push"; exit; fi
+          if [ -z "$TAP_KEY" ]; then
+            echo "::warning::The tap keeps its old version: the secret HOMEBREW_TAP_KEY is not set (see homebrew.yml)"
+            exit
+          fi
+          key="$RUNNER_TEMP/tap-key"
+          hosts="$RUNNER_TEMP/github-hosts"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$TAP_KEY" > "$key")
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$hosts -o StrictHostKeyChecking=yes"
+          git push git@github.com:pintaildb/homebrew-tap.git HEAD:main

@@ -4,9 +4,9 @@ name: Release
 # the images of pintaildb-server (with the notebook) and of the shell, pintaildb-cli, for linux/amd64 and linux/arm64. A
 # tag like v0.1.0 attaches the archives to a GitHub release of that tag, with the release notes of its section of
 # CHANGELOG.md, and pushes the images to Docker Hub as <image>:0.1.0 and <image>:latest, with their descriptions there
-# (dockerhub-page.yml). A fix for an older release line (v0.2.6 after v0.3.0) becomes `latest` nowhere and leaves the
-# descriptions as they are. Run by hand
-# (workflow_dispatch), it only builds them, keeps the archives as artifacts of the run and smoke tests the images.
+# (dockerhub-page.yml). It then moves the Homebrew formula to the version (homebrew.yml, which says what secret that
+# needs). A fix for an older release line (v0.2.6 after v0.3.0) becomes `latest` nowhere and leaves the descriptions and
+# the formula as they are. Run by hand (workflow_dispatch), it only builds them, keeps the archives as artifacts of the run and smoke tests the images.
 #
 # Docker Hub needs the repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (an access token with the scope "Read,
 # Write, Delete": pushing needs less, but changing the description needs all three), and the images are
@@ -341,4 +341,15 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/dockerhub-page.yml
+    secrets: inherit
+
+  # The formula of `brew install pintaildb/tap/pintaildb`: it has one version, the newest.
+  homebrew:
+    if: needs.release.outputs.latest == 'true'
+    needs: release
+    permissions:
+      contents: read
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      tag: ${{ github.ref_name }}
     secrets: inherit
