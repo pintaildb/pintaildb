@@ -21,6 +21,11 @@ calls. Instead, the size, time and header of the file (with SQLite's change coun
 after each chunk is read and before it is given on. A change makes the query fail. New transactions at the end of the log
 change neither, and the reader does not look at them.
 
+**A SQLite file is opened once and never closed.** Closing any descriptor of a file drops all POSIX locks the process has
+on it, also those of a SQLite library in the same process, and another process could then write into the middle of its
+transaction. `pintaildb_core::storage::sqlite_files` keeps each file open until the process ends, and the functions that look
+at a file's first bytes use it too. This costs one descriptor per database. The log and the journal carry no such locks.
+
 **The log is checked as SQLite does it:** frames count up to the last commit whose checksums and salts are right.
 
 **A journal with something to roll back is an error.** The database file may hold half a transaction. Opening is tried

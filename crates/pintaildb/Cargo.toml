@@ -48,6 +48,7 @@ workspace = true
 criterion.workspace = true
 flate2.workspace = true
 libc.workspace = true
+rustix = { workspace = true, features = ["fs"] }
 pintaildb-httpfs = { workspace = true, features = ["test-server"] }
 pintaildb-aws.workspace = true
 pintaildb-azure = { workspace = true, features = ["test-server"] }

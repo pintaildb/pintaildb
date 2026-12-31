@@ -232,6 +232,15 @@ fn opened_as_the_database() {
         let write = error(&mut con, "CREATE TABLE x(i INT)");
         assert!(write.contains("read-only"), "{write}");
         con.query("CREATE TEMP TABLE x AS FROM kinds").unwrap();
+        con.query("SET threads = 2").unwrap();
+        con.query(&format!("ATTACH '{}' AS other", data("large.db").display()))
+            .unwrap();
+        con.query("ATTACH ':memory:' AS own").unwrap();
+        con.query("CREATE TABLE own.t AS SELECT 300 AS id").unwrap();
+        let joined = "SELECT x.t FROM kinds JOIN x USING (id) JOIN own.t AS o USING (id)";
+        assert_eq!(rows(&mut con, joined), ["it's"]);
+        let tables = "SELECT count(*) > 0 FROM information_schema.tables WHERE table_catalog = 'other'";
+        assert_eq!(rows(&mut con, tables), ["true"]);
     }
     assert_eq!(std::fs::read(&file).unwrap(), before);
     assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
@@ -298,6 +307,86 @@ fn log_beside_the_file_a_link_names() {
         rows(&mut connect(), &format!("SELECT count(*) FROM {}", scan(&link, "t"))),
         ["3"]
     );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// The other process of [`locks_of_the_same_process_stay`]: run by itself it does nothing.
+#[cfg(unix)]
+#[test]
+fn locks_other_process() {
+    use rustix::fs::{FlockOperation, fcntl_lock};
+    if let Some(path) = std::env::var_os("PINTAIL_TEST_LOCK") {
+        let file = std::fs::File::options().read(true).write(true).open(path).unwrap();
+        let locked = fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive).is_ok();
+        println!("{}", if locked { "GOT THE LOCK" } else { "IS LOCKED" });
+    }
+}
+
+/// SQLite holds POSIX locks, which a process loses when it closes the file, however often it has it open.
+#[cfg(unix)]
+#[test]
+fn locks_of_the_same_process_stay() {
+    use rustix::fs::{FlockOperation, fcntl_lock};
+    let directory = copies("locks", &["types.db"]);
+    let file = directory.join("types.db");
+    let link = directory.join("link.db");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let is_locked = || {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "locks_other_process", "--nocapture"])
+            .env("PINTAIL_TEST_LOCK", &file)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(text.contains("GOT THE LOCK") != text.contains("IS LOCKED"), "{text}");
+        text.contains("IS LOCKED")
+    };
+    // as SQLite in a write transaction
+    let sqlite = std::fs::File::options().read(true).write(true).open(&file).unwrap();
+    fcntl_lock(&sqlite, FlockOperation::NonBlockingLockExclusive).unwrap();
+    assert!(is_locked());
+
+    assert!(!pintaildb::is_data_file(&file));
+    assert!(is_locked(), "is_data_file");
+    {
+        let mut con = connect();
+        for path in [&file, &link] {
+            assert_eq!(
+                rows(&mut con, &format!("SELECT count(*) FROM {}", scan(path, "kinds"))),
+                ["4"]
+            );
+            assert!(is_locked(), "sqlite_scan");
+            con.query(&format!("ATTACH '{}' AS s", path.display())).unwrap();
+            assert_eq!(rows(&mut con, "SELECT count(*) FROM s.kinds"), ["4"]);
+            con.query("DETACH s").unwrap();
+            assert!(is_locked(), "ATTACH");
+        }
+    }
+    assert!(is_locked(), "a closed database");
+    drop(Database::open(&file, false).unwrap());
+    assert!(is_locked(), "opened as the database");
+
+    // the test sees a lock that is lost
+    drop(std::fs::File::open(&file).unwrap());
+    assert!(!is_locked());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn file_that_was_replaced() {
+    let directory = copies("replaced", &["types.db", "utf16le.db"]);
+    let file = directory.join("types.db");
+    let mut con = connect();
+    let tables = |con: &mut Connection| {
+        con.query(&format!("ATTACH '{}' AS s", file.display())).unwrap();
+        let names = "SELECT table_name FROM information_schema.tables WHERE table_catalog = 's' ORDER BY 1";
+        let names = rows(con, names);
+        con.query("DETACH s").unwrap();
+        names
+    };
+    let before = tables(&mut con);
+    std::fs::rename(directory.join("utf16le.db"), &file).unwrap();
+    assert_ne!(tables(&mut con), before);
     std::fs::remove_dir_all(directory).unwrap();
 }
 

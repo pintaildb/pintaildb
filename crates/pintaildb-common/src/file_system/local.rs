@@ -7,6 +7,7 @@ use super::{FileHandle, FileOpener, FileStats, FileSystem, OpenFlags, epoch_micr
 use crate::Result;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
+use std::sync::Arc;
 
 /// `LocalFileSystem`.
 #[derive(Debug, Default)]
@@ -16,7 +17,15 @@ pub struct LocalFileSystem;
 #[derive(Debug)]
 struct LocalFile {
     path: String,
-    file: File,
+    file: Arc<File>,
+}
+
+/// A local file that is open already and stays open when the handle is dropped, as long as `file` is held elsewhere.
+pub fn shared_local_file(path: &str, file: Arc<File>) -> Arc<dyn FileHandle> {
+    Arc::new(LocalFile {
+        path: path.to_string(),
+        file,
+    })
 }
 
 #[cfg(unix)]
@@ -243,7 +252,7 @@ impl FileSystem for LocalFileSystem {
         }
         Ok(Box::new(LocalFile {
             path: path.to_string(),
-            file,
+            file: Arc::new(file),
         }))
     }
 

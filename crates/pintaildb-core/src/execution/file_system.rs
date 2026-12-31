@@ -111,7 +111,23 @@ impl std::fmt::Debug for FileReader {
 impl FileReader {
     /// `OpenFile` with `FILE_FLAGS_READ`; the error is C++'s "Cannot open file".
     pub fn open(path: &str) -> Result<Self> {
-        let handle: Arc<dyn FileHandle> = Arc::from(file_system().open(path, OpenFlags::READ, &*opener())?);
+        Self::of_handle(path, Arc::from(file_system().open(path, OpenFlags::READ, &*opener())?))
+    }
+
+    /// [`FileReader::open`] of a SQLite database, without closing the file afterwards: that would take from SQLite the
+    /// locks it holds in this process ([`crate::storage::sqlite_files`]).
+    pub fn open_sqlite(path: &str) -> Result<Self> {
+        if pintaildb_common::file_system::is_remote(path) || !std::path::Path::new(path).is_file() {
+            return Self::open(path);
+        }
+        // the file system says whether it may be read at all (`disabled_filesystems`)
+        file_system().stats(path, &*opener())?;
+        let file = crate::storage::sqlite_files::open(std::path::Path::new(path))
+            .map_err(|error| crate::storage::sqlite_files::open_error(path, &error))?;
+        Self::of_handle(path, pintaildb_common::file_system::shared_local_file(path, file))
+    }
+
+    fn of_handle(path: &str, handle: Arc<dyn FileHandle>) -> Result<Self> {
         let size = handle.size()?;
         let file = Self {
             handle,

@@ -102,7 +102,7 @@ impl SqliteFile {
 
     fn try_open(path: &str) -> std::result::Result<SqliteFile, Failure> {
         let stamp = stamp(path);
-        let reader = FileReader::open(path)?;
+        let reader = FileReader::open_sqlite(path)?;
         let mut header = [0u8; HEADER_SIZE];
         let not_sqlite = || io_error(format!("The file \"{path}\" is not a SQLite database"));
         if reader.size() < HEADER_SIZE as u64 {

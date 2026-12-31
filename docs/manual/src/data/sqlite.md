@@ -113,10 +113,17 @@ PintailDB does not take SQLite's locks, so it doesn't hold up the other program.
 the middle of a query, the query fails and asks you to run it again. Two tables in one query can come from
 different moments if a transaction is committed between them.
 
+One program can use SQLite and PintailDB on the same database, such as a Python script with `sqlite3` and `pintaildb`.
+PintailDB then keeps the file open until the program ends, because SQLite loses its locks when the file is closed in the
+same process. Don't read or copy the database file itself in that program while SQLite has a transaction open, for
+example with `read_blob`: that does close it, and another program could then write at the same time and damage the
+database.
+
 ## What is not read
 
 - **Views, virtual tables** (such as FTS5 and R-Tree) **and triggers.** They are not listed.
 - **Virtual generated columns**, which are not stored in the file. `STORED` ones are read.
 - **Encrypted databases**, such as those of SQLCipher.
 
-Indexes are not used: a query reads the whole table, but only decodes the columns it needs.
+Indexes are not used: a query reads the whole table, but only decodes the columns it needs. One thread reads a table,
+so copy large tables into a PintailDB database if you query them often.

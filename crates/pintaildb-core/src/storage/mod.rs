@@ -32,6 +32,7 @@ pub mod remote_block_cache;
 pub mod roaring;
 pub mod serialization;
 pub mod snappy;
+pub mod sqlite_files;
 pub mod statistics;
 mod string_table;
 pub mod table_data;
@@ -51,13 +52,11 @@ use std::sync::Arc;
 /// `DBPathAndType::CheckMagicBytes`: a file that is not a C++ baseline (or SQLite) database but that one of
 /// the replacement scans reads (`parquet`, `csv`, `tsv`, `json`, `jsonl`, `ndjson`, maybe compressed).
 pub fn is_open_file(path: &Path) -> bool {
-    use std::io::Read;
-    let mut header = [0u8; 16];
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Some(first) = sqlite_files::first_bytes(path) else {
         return false;
     };
-    let read = file.read(&mut header).unwrap_or(0);
-    if read >= 12 && &header[8..12] == b"DUCK" || read >= 16 && &header == b"SQLite format 3\0" {
+    let (header, read) = first;
+    if read >= 12 && &header[8..12] == b"DUCK" || sqlite_files::is_sqlite(&first) {
         return false;
     }
     if read >= 4 && &header[..4] == b"PAR1" {
@@ -75,10 +74,8 @@ pub fn is_open_file(path: &Path) -> bool {
 
 /// Whether the local file at `path` is a SQLite database, by its first bytes.
 pub fn is_sqlite_file(path: &Path) -> bool {
-    use std::io::Read;
-    let mut header = [0u8; 16];
-    std::fs::File::open(path).is_ok_and(|mut file| file.read_exact(&mut header).is_ok())
-        && &header == b"SQLite format 3\0"
+    // (a pipe gives its bytes only once)
+    path.is_file() && sqlite_files::first_bytes(path).is_some_and(|first| sqlite_files::is_sqlite(&first))
 }
 
 pub fn is_database_file(path: &Path) -> bool {
