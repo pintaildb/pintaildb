@@ -43,45 +43,45 @@ Rust, C and the server, with tested examples. Its source is [`docs/manual/`](doc
 
 ## Performance
 
-TPC-H, all 22 queries, at scale factors 1 and 10 (1 GB and 10 GB of data): PintailDB 0.2.9 against DuckDB 2.0.1 on the
-same database files, measured on 2026-12-31. Times are milliseconds on one thread (`SET threads = 1`), the startup of
-the shell taken out, on an Apple M1 Pro (8 cores, 16 GB). At SF1 each query runs ten times in one shell, best of five
-shells; at SF10 each query runs once in a fresh shell, best of three. Speed above 1 means PintailDB is faster.
+TPC-H, all 22 queries, at scale factors 1 and 10 (1 GB and 10 GB of data): PintailDB 0.2.10 against DuckDB 2.0.1 on
+the same database files, measured on 2027-01-01. Times are milliseconds on one thread (`SET threads = 1`), the startup
+of the shell taken out, on an Apple M1 Pro (8 cores, 16 GB). At SF1 each query runs ten times in one shell, best of
+five shells; at SF10 each query runs once in a fresh shell, best of three. Speed above 1 means PintailDB is faster.
 
 | Query | SF1 PintailDB | SF1 DuckDB 2.0.1 | SF1 speed | SF10 PintailDB | SF10 DuckDB 2.0.1 | SF10 speed |
 |---|--:|--:|--:|--:|--:|--:|
-| Q1 | 61 | 72 | 1.18× | 708 | 832 | 1.18× |
-| Q2 | 4 | 6 | 1.50× | 35 | 53 | 1.51× |
-| Q3 | 21 | 33 | 1.57× | 347 | 499 | 1.44× |
-| Q4 | 16 | 28 | 1.75× | 261 | 376 | 1.44× |
-| Q5 | 24 | 36 | 1.50× | 398 | 512 | 1.29× |
-| Q6 | 9 | 19 | 2.11× | 180 | 271 | 1.51× |
-| Q7 | 23 | 37 | 1.61× | 392 | 540 | 1.38× |
-| Q8 | 19 | 36 | 1.89× | 334 | 517 | 1.55× |
-| Q9 | 63 | 119 | 1.89× | 936 | 1,817 | 1.94× |
-| Q10 | 47 | 62 | 1.32× | 713 | 859 | 1.20× |
-| Q11 | 3 | 6 | 2.00× | 45 | 67 | 1.49× |
-| Q12 | 26 | 37 | 1.42× | 343 | 448 | 1.31× |
-| Q13 | 82 | 174 | 2.12× | 1,100 | 2,124 | 1.93× |
-| Q14 | 13 | 26 | 2.00× | 250 | 471 | 1.88× |
-| Q15 | 11 | 22 | 2.00× | 213 | 336 | 1.58× |
-| Q16 | 19 | 22 | 1.16× | 199 | 215 | 1.08× |
-| Q17 | 14 | 35 | 2.50× | 250 | 472 | 1.89× |
-| Q18 | 59 | 137 | 2.32× | 781 | 1,960 | 2.51× |
-| Q19 | 15 | 31 | 2.07× | 278 | 403 | 1.45× |
-| Q20 | 21 | 40 | 1.90× | 344 | 546 | 1.59× |
-| Q21 | 48 | 85 | 1.77× | 630 | 1,017 | 1.61× |
-| Q22 | 20 | 21 | 1.05× | 209 | 230 | 1.10× |
-| **Total** | **618** | **1,084** | **1.75×** | **8,946** | **14,565** | **1.63×** |
+| Q1 | 62 | 75 | 1.21× | 729 | 875 | 1.20× |
+| Q2 | 4 | 7 | 1.75× | 37 | 56 | 1.51× |
+| Q3 | 22 | 35 | 1.59× | 380 | 540 | 1.42× |
+| Q4 | 17 | 30 | 1.76× | 277 | 391 | 1.41× |
+| Q5 | 26 | 39 | 1.50× | 438 | 550 | 1.26× |
+| Q6 | 10 | 20 | 2.00× | 195 | 287 | 1.47× |
+| Q7 | 25 | 39 | 1.56× | 422 | 575 | 1.36× |
+| Q8 | 20 | 38 | 1.90× | 361 | 544 | 1.51× |
+| Q9 | 68 | 126 | 1.85× | 1,005 | 1,925 | 1.92× |
+| Q10 | 52 | 68 | 1.31× | 774 | 916 | 1.18× |
+| Q11 | 3 | 7 | 2.33× | 49 | 72 | 1.47× |
+| Q12 | 28 | 40 | 1.43× | 365 | 473 | 1.30× |
+| Q13 | 85 | 180 | 2.12× | 1,199 | 2,219 | 1.85× |
+| Q14 | 14 | 28 | 2.00× | 271 | 502 | 1.85× |
+| Q15 | 11 | 23 | 2.09× | 230 | 365 | 1.59× |
+| Q16 | 21 | 23 | 1.10× | 214 | 232 | 1.08× |
+| Q17 | 15 | 37 | 2.47× | 267 | 494 | 1.85× |
+| Q18 | 63 | 149 | 2.37× | 852 | 2,130 | 2.50× |
+| Q19 | 16 | 30 | 1.88× | 295 | 428 | 1.45× |
+| Q20 | 22 | 41 | 1.86× | 352 | 564 | 1.60× |
+| Q21 | 49 | 91 | 1.86× | 653 | 1,082 | 1.66× |
+| Q22 | 21 | 22 | 1.05× | 215 | 239 | 1.11× |
+| **Total** | **654** | **1,148** | **1.76×** | **9,580** | **15,459** | **1.61×** |
 
-PintailDB takes 43% less time than DuckDB 2.0.1 at SF1 (1.75× faster) and 39% less at SF10 (1.63×). It is faster on
-all 22 queries at both sizes, most of all on Q18 (2.3× and 2.5×), Q17 (2.5× and 1.9×) and Q13 (2.1× and 1.9×). The
-closest are Q22 (1.05× and 1.10×) and Q16 (1.16× and 1.08×). To run the queries yourself: `CALL dbgen(sf = 1)`, then
+PintailDB takes 43% less time than DuckDB 2.0.1 at SF1 (1.76× faster) and 38% less at SF10 (1.61×). It is faster on
+all 22 queries at both sizes, most of all on Q18 (2.4× and 2.5×), Q17 (2.5× and 1.9×) and Q13 (2.1× and 1.9×). The
+closest are Q22 (1.05× and 1.11×) and Q16 (1.10× and 1.08×). To run the queries yourself: `CALL dbgen(sf = 1)`, then
 `PRAGMA tpch(1)` ... `PRAGMA tpch(22)` in the shell, with `.timer on`.
 
 ## Status
 
-Version 0.2.9. 6,019 of the 6,287 files of the SQL test suite that run pass (**95.7%**); the numbers per
+Version 0.2.10. 6,019 of the 6,287 files of the SQL test suite that run pass (**95.7%**); the numbers per
 directory are in [`docs/STATUS.md`](docs/STATUS.md). What is left is in
 [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md), and what changed in [`CHANGELOG.md`](CHANGELOG.md). To help, see
 [`CONTRIBUTING.md`](CONTRIBUTING.md).
