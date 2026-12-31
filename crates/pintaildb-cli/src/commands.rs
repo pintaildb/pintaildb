@@ -4,6 +4,7 @@
 
 use crate::file_columns;
 use crate::highlight::HighlightElementType;
+use crate::pager::PagerMode;
 use crate::renderers::{escape_c_string, quoted_string};
 use crate::table_metadata::{ColumnInfo, TableInfo};
 use crate::{Bail, CommandResult, InputMode, MetaOutcome, Output, Shell, string_to_int};
@@ -530,9 +531,9 @@ const COMMANDS: &[Command] = &[
         "Control pager usage for output",
         0,
         Some(concat!(
-            "Options:\n\t[on|off|automatic]\tToggle pager mode (default: automatic)\n\tset_[row|column]_threshold ",
-            "THRESHOLD\tIn automatic mode, trigger the pager when the result has more rows/columns than ",
-            "this\n\t[pager_command]\tSet the pager command to invoke\nNote: Set PINTAILDB_PAGER or PAGER environment variable ",
+            "Options:\n\t[on|off|automatic]\tToggle pager mode (default: automatic)\n\tset_row_threshold ",
+            "THRESHOLD\tIn automatic mode, trigger the pager when the result has this many lines or ",
+            "more\n\t[pager_command]\tSet the pager command to invoke\nNote: Set PINTAILDB_PAGER or PAGER environment variable ",
             "or <cmd> to configure default pager"
         )),
     ),
@@ -1412,7 +1413,7 @@ pub(crate) fn print_help(shell: &mut Shell, pattern: Option<&str>) -> usize {
         text += "\nRun .help --all for extended information\n";
         text += "Run .help shortcuts for keyboard shortcuts\n";
     }
-    shell.print(&text);
+    shell.show(&text, false);
     print_info_list.len()
 }
 
@@ -1955,19 +1956,49 @@ fn toggle_log(shell: &mut Shell, _: &[String]) -> CommandResult {
     CommandResult::Success
 }
 
-/// `SetPager`: there is no pager yet; the modes are accepted and a command is checked.
+/// `SetPager`.
 fn set_pager(shell: &mut Shell, args: &[String]) -> CommandResult {
-    if args.len() == 3 {
-        return CommandResult::Success;
-    }
-    if args.len() != 2 {
-        return CommandResult::PrintUsage;
-    }
-    if !matches!(args[1].as_str(), "on" | "off" | "automatic") && shell.safe_mode {
-        shell.eprint(".pager cannot be used in -safe mode\n");
-        return CommandResult::Fail;
+    match args {
+        [_] => {
+            let text = pager_settings(shell);
+            shell.print(&text);
+        }
+        [_, option, limit] if option == "set_row_threshold" => {
+            shell.pager.row_threshold = usize::try_from(string_to_int(limit)).ok();
+        }
+        [_, mode] => match mode.as_str() {
+            "on" => shell.pager.mode = PagerMode::On,
+            "off" => shell.pager.mode = PagerMode::Off,
+            "automatic" => shell.pager.mode = PagerMode::Automatic,
+            "set_row_threshold" => return CommandResult::PrintUsage,
+            _ if shell.safe_mode => {
+                shell.eprint(".pager cannot be used in -safe mode\n");
+                return CommandResult::Fail;
+            }
+            command => shell.pager.command = Some(command.to_string()),
+        },
+        _ => return CommandResult::PrintUsage,
     }
     CommandResult::Success
+}
+
+/// What `.pager` without arguments shows.
+fn pager_settings(shell: &Shell) -> String {
+    let pager = &shell.pager;
+    let mut text = match pager.mode {
+        PagerMode::On => "Pager mode: on\n".to_string(),
+        PagerMode::Off => return "Pager mode: off\n".to_string(),
+        PagerMode::Automatic => {
+            let lines = match pager.row_threshold {
+                Some(lines) => format!("has {lines} lines or more"),
+                None => "has 50 lines or more and does not fit the window".to_string(),
+            };
+            format!("Pager mode: automatic\nUsed when a result {lines}, or a box is wider than the window\n")
+        }
+    };
+    let command = pager.command();
+    text += &format!("Pager command: {}\n", command.as_deref().unwrap_or("none"));
+    text
 }
 
 fn set_output(shell: &mut Shell, args: &[String]) -> CommandResult {

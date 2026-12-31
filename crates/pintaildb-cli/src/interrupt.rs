@@ -103,6 +103,11 @@ impl Interrupts {
         result
     }
 
+    /// Whether a line typed at the prompt runs.
+    pub fn runs_line(&self) -> bool {
+        self.line().is_some()
+    }
+
     /// Whether the line that runs is to stop.
     pub fn is_stopped(&self) -> bool {
         self.0.presses.load(Ordering::Relaxed) > 0

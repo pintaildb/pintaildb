@@ -406,6 +406,11 @@ pub fn render(config: &BoxRendererConfig, names: &[String], types: &[LogicalType
 
 /// `Printer::TerminalWidth`: the width of the terminal, 120 if it is unknown.
 pub fn terminal_width() -> usize {
+    terminal_size().0
+}
+
+/// The width of the terminal, 120 if it is unknown, and its height.
+pub fn terminal_size() -> (usize, Option<usize>) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         #[repr(C)]
@@ -428,11 +433,12 @@ pub fn terminal_width() -> usize {
         unsafe {
             ioctl(0, TIOCGWINSZ, &mut w as *mut Winsize);
         }
-        if w.ws_col == 0 { 120 } else { usize::from(w.ws_col) }
+        let width = if w.ws_col == 0 { 120 } else { usize::from(w.ws_col) };
+        (width, (w.ws_row > 0).then(|| usize::from(w.ws_row)))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        120
+        (120, None)
     }
 }
 
