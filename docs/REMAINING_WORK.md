@@ -46,8 +46,9 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] `TypePushdown` of casts into the CSV scan, with the projection `ResolveInputProjection` puts over an INSERT's query
   - [ ] `TypePushdown` into Parquet scans; trivial projections C++ removes (`optimizer/pushdown/csv_type_pushdown`)
   - [x] `enable_external_access`, `allowed_paths` and `allowed_directories`: checked where the binder takes a path
-    (readers, `glob`, COPY, ATTACH), EXPORT / IMPORT, the profiler's output, LOAD and INSTALL, `temp_directory`
-  - [ ] the checks C++'s opener file system makes elsewhere: secrets, `home_directory`, files opened during execution
+    (readers, table functions of extensions, `glob`, COPY, ATTACH), EXPORT / IMPORT, the profiler's output, LOAD and
+    INSTALL, `temp_directory`; and again where a statement opens, lists or looks up a file to read it
+  - [ ] the checks C++'s opener file system makes elsewhere: secrets, `home_directory`
   - [x] a name that says the file is compressed in a way nothing here reads (`.bz2`, `.xz`, `.zip`, ...) is an error;
     `glob` of a list of patterns, `\` as a separator, a file whose name has glob characters in it
   - [x] the agreement of `columns` with `types`, unnamed after named arguments, subqueries, aggregates and windows

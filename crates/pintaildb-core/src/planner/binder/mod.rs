@@ -1392,6 +1392,15 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// [`Self::check_file_access`] of a path that may be a folder, such as that of an Iceberg table: one of
+    /// `allowed_directories` may be named itself.
+    pub(crate) fn check_named_path(&self, path: &str) -> Result<()> {
+        match &self.options.file_access {
+            Some(access) if access.can_access(path, true) && !self.options.local_file_system_disabled => Ok(()),
+            _ => self.check_file_access(path),
+        }
+    }
+
     pub fn new(catalog: &'a Catalog) -> Self {
         Self::with_options(catalog, BindOptions::default())
     }
