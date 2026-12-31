@@ -20,6 +20,9 @@
   is faster: the first run of TPC-H Q1 at scale 10 takes 168 instead of 759 ms
   with one thread, and 110 instead of 147 with eight
   ([#323](https://github.com/pintaildb/pintaildb/pull/323)).
+- On Macs with Apple silicon, the shell starts the GPU in the background when you open a database file of 256 MB or more at its
+  prompt, so your first large query doesn't wait for it: TPC-H Q1 at scale factor 10 takes 75 ms instead of 117 with 8 threads
+  ([#NUM](https://github.com/pintaildb/pintaildb/pull/NUM)).
 - The rows of a query over a materialized CTE go straight on to the join, aggregate or table that reads them, where they were
   stored first and then read by one thread. TPC-H Q22 takes less time on several threads
   ([#318](https://github.com/pintaildb/pintaildb/pull/318)).
@@ -212,9 +215,6 @@
 
 ### Performance
 
-- On Macs with Apple silicon, the shell starts the GPU in the background when you open a database file of 256 MB or more at its
-  prompt, so your first large query doesn't wait for it: TPC-H Q1 at scale factor 10 takes 75 ms instead of 117 with 8 threads
-  ([#NUM](https://github.com/pintaildb/pintaildb/pull/NUM)).
 - Short statements take less time, as settings are now found in a table of their names instead of by going through all of them for
   each one: a one-row `INSERT` into a database file about 10%, measured on Linux with the file on an SSD
   ([#302](https://github.com/pintaildb/pintaildb/pull/302)).
