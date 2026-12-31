@@ -76,12 +76,11 @@ fn two_databases() -> (Arc<DatabaseInstance>, ClientContext) {
     (database, connection)
 }
 
-/// Another connection writes to `one.a` until it is let go.
-fn write_until_released(database: &Arc<DatabaseInstance>) -> (std::thread::JoinHandle<()>, Sender<()>) {
+/// `hold` for all connections, and how to know that it was called and to let it go.
+fn register_hold(connection: &ClientContext) -> (Receiver<()>, Sender<()>) {
     let (started, is_started) = channel();
     let (release, released) = channel::<()>();
     let hold = Arc::new(Hold(Mutex::new(Some((started, released)))));
-    let mut writer = ClientContext::new(database.clone());
     let set = ScalarUdfSet {
         name: "hold".to_string(),
         functions: vec![ScalarUdfOverload {
@@ -94,7 +93,14 @@ fn write_until_released(database: &Arc<DatabaseInstance>) -> (std::thread::JoinH
             function: Arc::new(HoldBind(hold)),
         }],
     };
-    writer.user_functions().register_scalar(set).unwrap();
+    connection.user_functions().register_scalar(set).unwrap();
+    (is_started, release)
+}
+
+/// Another connection writes to `one.a` until it is let go.
+fn write_until_released(database: &Arc<DatabaseInstance>) -> (std::thread::JoinHandle<()>, Sender<()>) {
+    let mut writer = ClientContext::new(database.clone());
+    let (is_started, release) = register_hold(&writer);
     let writing = std::thread::spawn(move || run(&mut writer, "UPDATE one.a SET i = hold(i)"));
     is_started.recv_timeout(Duration::from_secs(60)).unwrap();
     (writing, release)
@@ -146,6 +152,69 @@ fn a_callback_of_an_external_resource_fails_when_the_other_database_stays_busy()
         }
     };
     fails_while_the_other_database_is_busy((database, connection), nested, ErrorKind::Io);
+}
+
+/// A callback has a connection of its own to the connection's own database, whose lock the statement that runs it need not
+/// have: that can run in another database, or in a transaction. No row that another connection adds between the callback's
+/// plan and its scan gets past the filter.
+#[test]
+fn a_callback_reads_the_own_database_as_it_was_when_it_was_planned() {
+    let destroy = "destroy_external_resource('teardown', 1)";
+    for (begin, statement) in [
+        ("", format!("FROM {destroy}")),
+        ("", format!("SELECT * FROM one.a, {destroy}")),
+        ("", format!("INSERT INTO one.a SELECT 7 FROM {destroy}")),
+        ("BEGIN", format!("FROM {destroy}")),
+    ] {
+        let (database, mut connection) = two_databases();
+        run(
+            &mut connection,
+            "CREATE TABLE d AS SELECT range AS i, 1::BIGINT AS k FROM range(100)",
+        );
+        run(&mut connection, "SET threads = 1");
+        let teardown = "CREATE MACRO teardown(h) AS TABLE SELECT error('found ' || max(d.i) || ' ' || count(*) || '.') \
+                        FROM (SELECT hold(i) AS k FROM one.a) AS f JOIN d ON d.k = f.k WHERE d.i < 100";
+        let (is_started, release) = register_hold(&connection);
+        run(&mut connection, teardown);
+        if !begin.is_empty() {
+            run(&mut connection, begin);
+        }
+        let query = statement.clone();
+        let reading = std::thread::spawn(move || connection.query(&query).map(|_| ()));
+        is_started.recv_timeout(Duration::from_secs(60)).unwrap();
+        let (done, written) = channel();
+        let mut other = ClientContext::new(database);
+        let writing = std::thread::spawn(move || {
+            run(&mut other, "INSERT INTO d VALUES (500, 1)");
+            let _ = done.send(());
+        });
+        // (it may have to wait for the query)
+        let _ = written.recv_timeout(Duration::from_millis(500));
+        release.send(()).unwrap();
+        let error = reading.join().unwrap().expect_err("the callback always fails");
+        assert!(
+            error.to_string().contains("found 99 100."),
+            "{begin} {statement}: {error}"
+        );
+        writing.join().unwrap();
+    }
+}
+
+/// A callback reads the database that the statement that runs it writes to, whose lock is its own.
+#[test]
+fn a_callback_reads_the_database_that_its_statement_writes_to() {
+    let (_database, mut connection) = two_databases();
+    run(
+        &mut connection,
+        "CREATE MACRO teardown(h) AS TABLE SELECT count(*) AS n FROM memory.main.b, one.a",
+    );
+    let start = Instant::now();
+    for table in ["one.a", "b"] {
+        let insert = format!("INSERT INTO {table} SELECT 7 FROM destroy_external_resource('teardown', 1)");
+        run(&mut connection, &insert);
+    }
+    assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+    assert_eq!(value(&mut connection, "SELECT count(*) FROM memory.main.b, one.a"), "4");
 }
 
 /// The statements of a PRAGMA, prepared or not, take the locks they need, as if each were written alone, so one that finds

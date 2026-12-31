@@ -9,7 +9,9 @@ use parking_lot::{Condvar, Mutex};
 use pintaildb_common::Result;
 use pintaildb_core::execution::result_stream::{ResultSender, StreamHold, StreamWaker};
 use pintaildb_core::execution::snapshot::QuerySnapshot;
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -59,11 +61,43 @@ impl State {
     }
 }
 
+thread_local! {
+    /// the locks, by address, of the statement that runs on this thread and of those that run it
+    static HELD: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// While it lives, the thread runs a statement that has the lock: what that runs in turn does not take it again.
+pub(crate) struct Held<'a>(&'a StatementLock, PhantomData<*const ()>);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        HELD.with_borrow_mut(|held| {
+            let last = held.iter().rposition(|lock| *lock == self.0.address());
+            last.map(|last| held.remove(last));
+        });
+    }
+}
+
 pub(crate) struct Reading<'a>(&'a StatementLock);
 
 pub(crate) struct Writing<'a>(&'a StatementLock);
 
 impl StatementLock {
+    fn address(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    /// Whoever calls this has the lock, and keeps it as long as what this gives.
+    pub(crate) fn hold_here(&self) -> Held<'_> {
+        HELD.with_borrow_mut(|held| held.push(self.address()));
+        Held(self, PhantomData)
+    }
+
+    /// Whether the statement that runs on this thread, or one that runs it, has the lock.
+    pub(crate) fn is_held_here(&self) -> bool {
+        HELD.with_borrow(|held| held.contains(&self.address()))
+    }
+
     pub(crate) fn read(&self) -> Reading<'_> {
         self.start_reading();
         Reading(self)

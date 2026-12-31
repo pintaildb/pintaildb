@@ -77,6 +77,10 @@ impl OtherDatabases {
         if let Some(copy) = self.copy_of(database) {
             return copy;
         }
+        // a statement that runs this one has its lock, and nobody else writes to it
+        if database.statements.is_held_here() {
+            return database.catalog.clone();
+        }
         // the statement does not run, so it need not wait for this one, nor again for each name in the busy one
         if self.busy.lock().is_some() {
             return database.catalog.clone();
@@ -107,7 +111,7 @@ impl OtherDatabases {
     }
 
     /// The lock to read `database`, for which the whole statement that runs on this thread waits as long as [`PATIENCE`].
-    fn read_shortly(database: &DatabaseInstance) -> Result<Option<Reading<'_>>> {
+    pub(crate) fn read_shortly(database: &DatabaseInstance) -> Result<Option<Reading<'_>>> {
         let outermost = interrupt::state().handle;
         let since = outermost
             .as_ref()
@@ -139,14 +143,22 @@ impl OtherDatabases {
             return Ok(());
         };
         interrupt::check()?;
-        let error = format!(
-            "Cannot read database \"{}\" now, as another connection is writing to it. Run the statement again.",
-            database.name
-        );
+        let error = Self::is_busy(&database);
         if again && !self.began.load(Ordering::Relaxed) {
             *self.refused.lock() = Some(database);
         }
-        Err(Error::new(ErrorKind::Transaction, error))
+        Err(error)
+    }
+
+    /// The error of a statement that could not read `database`.
+    pub(crate) fn is_busy(database: &DatabaseInstance) -> Error {
+        let name = &database.name;
+        Error::new(
+            ErrorKind::Transaction,
+            format!(
+                "Cannot read database \"{name}\" now, as another connection is writing to it. Run the statement again."
+            ),
+        )
     }
 
     /// Whether [`Self::check`] kept the statement from running, and it can start again.
@@ -166,6 +178,11 @@ impl OtherDatabases {
         let copy = Self::copy(&database, connection);
         self.copies.lock().push((database.clone(), copy));
         Ok(())
+    }
+
+    /// Whether a plan that ran, or runs, reads the copies.
+    pub(crate) fn is_read(&self) -> bool {
+        self.began.load(Ordering::Relaxed) && !self.copies.lock().is_empty()
     }
 
     /// The copies, for the transaction to keep.

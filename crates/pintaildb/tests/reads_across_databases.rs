@@ -7,9 +7,9 @@
 use pintaildb::udf::*;
 use pintaildb::{Connection, DataChunk, Database, LogicalType, Replacement, Result, Value};
 use pintaildb_common::vector::Vector;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 /// How long the query waits for the other connection, which may in turn have to wait for the query.
@@ -19,8 +19,11 @@ const PATIENCE: Duration = Duration::from_millis(500);
 struct Pause(Arc<PauseRun>);
 
 struct PauseRun {
-    database: Arc<Database>,
+    /// (weak, as the database has the function)
+    database: Weak<Database>,
     write: String,
+    /// comes after `write`, and may be refused
+    checkpoint: Option<String>,
     called: AtomicBool,
     /// whether `seen` was called before
     seen_before: AtomicBool,
@@ -36,15 +39,30 @@ impl ScalarUdf for Pause {
 impl ScalarUdfExecutor for PauseRun {
     fn execute(&self, arguments: &DataChunk, result: &mut Vector) -> Result<()> {
         if !self.called.swap(true, Ordering::SeqCst) {
-            let (mut other, write) = (self.database.connect()?, self.write.clone());
+            let (mut other, write) = (
+                self.database.upgrade().expect("it is open").connect()?,
+                self.write.clone(),
+            );
+            let checkpoint = self.checkpoint.clone();
             let (done, written) = channel();
-            std::thread::spawn(move || done.send(other.query(&write).map(|_| ())));
+            std::thread::spawn(move || {
+                let written = other.query(&write).map(|_| ());
+                done.send(written.and_then(|()| checkpoint.map_or(Ok(()), |sql| try_checkpoint(&mut other, &sql))))
+            });
             match written.recv_timeout(PATIENCE) {
                 Ok(outcome) => outcome?,
                 Err(_) => *self.written.lock().unwrap() = Some(written),
             }
         }
         give_back(arguments, result)
+    }
+}
+
+/// A checkpoint is refused while a query or a transaction may still read rows as they were before an update.
+fn try_checkpoint(connection: &mut Connection, checkpoint: &str) -> Result<()> {
+    match connection.query(checkpoint) {
+        Err(error) if !error.to_string().contains("other write transactions active") => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -74,9 +92,14 @@ fn give_back(arguments: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 fn pause_with(database: &Arc<Database>, write: &str) -> Arc<PauseRun> {
+    pause_with_checkpoint(database, write, None)
+}
+
+fn pause_with_checkpoint(database: &Arc<Database>, write: &str, checkpoint: Option<&str>) -> Arc<PauseRun> {
     Arc::new(PauseRun {
-        database: database.clone(),
+        database: Arc::downgrade(database),
         write: write.to_string(),
+        checkpoint: checkpoint.map(str::to_string),
         called: AtomicBool::new(false),
         seen_before: AtomicBool::new(false),
         written: Mutex::new(None),
@@ -122,24 +145,65 @@ fn rows(connection: &mut Connection, sql: &str) -> Vec<String> {
     (0..result.row_count()).map(text).collect()
 }
 
+/// A folder for the files of a test, which goes with it.
+struct Folder(std::path::PathBuf);
+
+impl Folder {
+    fn new() -> Self {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "reads_across_databases_{}_{}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::SeqCst)
+        );
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        Self(folder)
+    }
+
+    fn file(&self, name: &str) -> String {
+        self.0.join(name).display().to_string()
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// What `statement` gives, or `after` after it. `write` changes `{d}` between the statement's plan and its scan of `{d}`,
 /// as `{f}` pauses it. `{t}` is a table of the database of `{f}`, with the numbers 0, 50, 500 and 1000.
+/// With `stored` the databases are files, what the query reads is in their blocks, and a checkpoint follows `write`, if there can be one.
 fn written_meanwhile(
     written: Written,
-    in_transaction: bool,
+    (in_transaction, stored): (bool, bool),
     setup: &str,
     (statement, after): (&str, &str),
     write: &str,
 ) -> Vec<String> {
-    let database = Arc::new(Database::open_in_memory().unwrap());
+    let folder = Folder::new();
+    let file = |name: &str| {
+        if stored {
+            folder.file(name)
+        } else {
+            ":memory:".to_string()
+        }
+    };
+    let own = if stored {
+        Database::open(file("own.db"), false)
+    } else {
+        Database::open_in_memory()
+    };
+    let database = Arc::new(own.unwrap());
     let mut connection = database.connect().unwrap();
     let (first, d, t) = match written {
         Written::Attached => ("one.first", "two.d", "one.t"),
         Written::Own => ("one.first", "d", "one.t"),
         Written::OnlyDatabase => ("first", "d", "t"),
     };
-    rows(&mut connection, "ATTACH ':memory:' AS one");
-    rows(&mut connection, "ATTACH ':memory:' AS two");
+    rows(&mut connection, &format!("ATTACH '{}' AS one", file("one.db")));
+    rows(&mut connection, &format!("ATTACH '{}' AS two", file("two.db")));
     rows(
         &mut connection,
         &format!("CREATE TABLE {first} AS SELECT 1::BIGINT AS k"),
@@ -151,7 +215,14 @@ fn written_meanwhile(
     if !setup.is_empty() {
         rows(&mut connection, &setup.replace("{d}", d).replace("{t}", t));
     }
-    let pause = pause_with(&database, &write.replace("{d}", d));
+    let checkpoint = match written {
+        Written::Attached => "CHECKPOINT two",
+        Written::Own | Written::OnlyDatabase => "CHECKPOINT",
+    };
+    if stored {
+        rows(&mut connection, "CHECKPOINT; CHECKPOINT one; CHECKPOINT two");
+    }
+    let pause = pause_with_checkpoint(&database, &write.replace("{d}", d), stored.then_some(checkpoint));
     connection.register_scalar_functions(pause_set(&pause)).unwrap();
     let seen = scalar("seen", Arc::new(Seen(pause.clone())));
     connection.register_scalar_functions(seen).unwrap();
@@ -201,10 +272,12 @@ fn check_with(setup: &str, select: &str, filter: &str, write: &str, expected: &s
 fn check_statement(setup: &str, statement: (&str, &str), write: &str, expected: &[&str]) {
     let mut wrong = Vec::new();
     for written in [Written::OnlyDatabase, Written::Attached, Written::Own] {
-        for in_transaction in [false, true] {
-            let found = written_meanwhile(written, in_transaction, setup, statement, write);
+        for (in_transaction, stored) in [(false, false), (true, false), (false, true), (true, true)] {
+            let found = written_meanwhile(written, (in_transaction, stored), setup, statement, write);
             if !matches!(found.as_slice(), [found] if expected.contains(&found.as_str())) {
-                wrong.push(format!("{written:?}, in a transaction: {in_transaction}: {found:?}"));
+                wrong.push(format!(
+                    "{written:?}, in a transaction: {in_transaction}, in files: {stored}: {found:?}"
+                ));
             }
         }
     }
@@ -441,7 +514,10 @@ fn statements_that_read_what_the_other_writes_all_end() {
     }
     // each statement was run once
     let count = (ROUNDS + 1).to_string();
-    assert_eq!(rows(&mut connection, "SELECT count(*) FROM one.a"), [count.clone()]);
+    assert_eq!(
+        rows(&mut connection, "SELECT count(*) FROM one.a"),
+        std::slice::from_ref(&count)
+    );
     assert_eq!(rows(&mut connection, "SELECT count(*) FROM b"), [count]);
 }
 
@@ -823,4 +899,197 @@ fn the_own_database_detached_meanwhile_is_closed_after_the_query() {
     assert_eq!(rows(&mut connection, "SELECT count(*) FROM again.d"), ["100"]);
     drop((connection, pause, database));
     let _ = std::fs::remove_file(&file);
+}
+
+/// Another connection adds a row to each of three tables in one commit, over and over: a copy of the database has as many
+/// rows in one of them as in the others.
+#[test]
+fn a_copy_of_a_database_has_all_tables_from_one_moment() {
+    for source in ["memory", "one"] {
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let mut connection = database.connect().unwrap();
+        rows(&mut connection, "ATTACH ':memory:' AS one");
+        for table in ["a", "b", "c"] {
+            let create = format!("CREATE TABLE {source}.main.{table} AS SELECT range AS i FROM range(1000)");
+            rows(&mut connection, &create);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let (mut other, stopped) = (database.connect().unwrap(), stop.clone());
+        let writer = std::thread::spawn(move || {
+            let insert = |table| format!("INSERT INTO {source}.main.{table} VALUES (1)");
+            let write = format!("BEGIN; {}; {}; {}; COMMIT", insert("a"), insert("b"), insert("c"));
+            while !stopped.load(Ordering::SeqCst) {
+                other.query(&write).unwrap();
+            }
+        });
+        let mut states = std::collections::BTreeSet::new();
+        for copy in 0..20 {
+            rows(&mut connection, &format!("ATTACH ':memory:' AS copy_{copy}"));
+            rows(&mut connection, &format!("COPY FROM DATABASE {source} TO copy_{copy}"));
+            let count = |table| format!("(SELECT count(*) FROM copy_{copy}.{table})");
+            let counts = format!("SELECT {}, {}, {}", count("a"), count("b"), count("c"));
+            let found = rows(&mut connection, &counts).remove(0);
+            let first = found.split('|').next().unwrap();
+            assert!(found.split('|').all(|count| count == first), "{source}: {found}");
+            states.insert(first.to_string());
+            rows(&mut connection, &format!("DETACH copy_{copy}"));
+        }
+        stop.store(true, Ordering::SeqCst);
+        writer.join().unwrap();
+        assert!(states.len() > 1, "{source}: nothing was written meanwhile");
+    }
+}
+
+/// Runs `sql` on another connection while this thread waits, but not for good.
+fn run_beside(database: &Arc<Database>, sql: String) {
+    let (done, ended) = channel();
+    let mut other = database.connect().unwrap();
+    std::thread::spawn(move || done.send(other.query(&sql).map(|_| ())));
+    let ended = ended.recv_timeout(Duration::from_secs(60));
+    ended.expect("nobody waits for the query").unwrap();
+}
+
+/// A result that is read slowly over two files gives what was there when it started, though others change most of it, add
+/// more and write checkpoints, which must not use the blocks again that it still reads. Both files are whole after that.
+#[test]
+fn a_slow_result_over_files_outlasts_changes_and_checkpoints() {
+    const ROWS: usize = 300_000;
+    let state = |table: &str| format!("SELECT count(*), sum(i), count(*) FILTER (v = 'changed'), max(v) FROM {table}");
+    for (first, second) in [("one.a", "b"), ("b", "one.a")] {
+        let folder = Folder::new();
+        let database = Arc::new(Database::open(folder.file("own.db"), false).unwrap());
+        let mut connection = database.connect().unwrap();
+        rows(&mut connection, &format!("ATTACH '{}' AS one", folder.file("one.db")));
+        for table in ["one.a", "b"] {
+            let create = format!("CREATE TABLE {table} AS SELECT range AS i, 'text ' || range AS v FROM range({ROWS})");
+            rows(&mut connection, &create);
+        }
+        rows(&mut connection, "CHECKPOINT; CHECKPOINT one");
+        let sql = format!("SELECT i, v FROM {first} UNION ALL SELECT i, v FROM {second}").replace(" b", " own.main.b");
+        let (mut chunks, mut count, mut sum) = (0, 0, 0);
+        connection
+            .query_stream(&sql, &mut |item| {
+                let pintaildb::StreamItem::Chunk(chunk) = item else {
+                    return Ok(());
+                };
+                if chunks % 20 == 0 && chunks < 100 {
+                    let round = chunks / 20;
+                    for (table, name) in [("one.a", "one"), ("b", "own")] {
+                        // a checkpoint puts off what comes after an update, so that comes last
+                        let update = format!("UPDATE {table} SET v = 'changed' WHERE i % 5 = {round}");
+                        let write = format!(
+                            "DELETE FROM {table} WHERE i % 7 = {round}; CHECKPOINT {name}; \
+                             INSERT INTO {table} SELECT -range, 'new ' || range FROM range(100000); CHECKPOINT {name}"
+                        );
+                        run_beside(&database, if round < 4 { write } else { update });
+                    }
+                }
+                chunks += 1;
+                count += chunk.len();
+                for row in 0..chunk.len() {
+                    let i: i64 = chunk.column(0).get_value(row).try_to_string()?.parse().unwrap();
+                    assert_eq!(chunk.column(1).get_value(row).try_to_string()?, format!("text {i}"));
+                    sum += i;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(chunks > 100, "only {chunks} chunks");
+        assert_eq!((count, sum), (2 * ROWS, (ROWS * (ROWS - 1)) as i64));
+        let states = [state("one.a"), state("b")].map(|sql| rows(&mut connection, &sql));
+        drop(connection);
+        drop(Arc::into_inner(database).expect("no other connection"));
+        let stored = [("one.db", "a"), ("own.db", "b")].map(|(file, table)| {
+            let database = Database::open(folder.file(file), false).unwrap();
+            rows(&mut database.connect().unwrap(), &state(table))
+        });
+        assert_eq!(states, stored);
+    }
+}
+
+/// A checkpoint of a database that a query reads beside others does not wait for the query. It is refused, or left to a
+/// later commit where it comes by itself, if rows were updated that the query still reads. That is as in a transaction.
+#[test]
+fn checkpoints_beside_a_query_are_as_in_a_transaction() {
+    let refused = "other write transactions active";
+    for (write, checkpoint, expected, log_is_empty) in [
+        ("SELECT 1", "CHECKPOINT two", "", true),
+        ("SELECT 1", "FORCE CHECKPOINT two", "", true),
+        ("DELETE FROM two.d WHERE i < 50", "CHECKPOINT two", "", true),
+        ("INSERT INTO two.d VALUES (500, 1)", "SELECT 1", "", true),
+        ("UPDATE two.d SET i = i + 1", "CHECKPOINT two", refused, false),
+        ("UPDATE two.d SET i = i + 1", "SELECT 1", "", false),
+    ] {
+        for begin in ["", "BEGIN"] {
+            let folder = Folder::new();
+            let database = Arc::new(Database::open_in_memory().unwrap());
+            let mut connection = database.connect().unwrap();
+            rows(&mut connection, "ATTACH ':memory:' AS one");
+            rows(&mut connection, &format!("ATTACH '{}' AS two", folder.file("two.db")));
+            rows(&mut connection, "CREATE TABLE one.first AS SELECT 1::BIGINT AS k");
+            let table = "CREATE TABLE two.d AS SELECT range AS i, 1::BIGINT AS k FROM range(100)";
+            rows(&mut connection, table);
+            rows(&mut connection, "SET checkpoint_threshold = '1 bytes'");
+            rows(&mut connection, &format!("SET threads = 1; {begin}"));
+            let outcome = Arc::new(Mutex::new(None));
+            let pause = Arc::new(Beside {
+                database: Arc::downgrade(&database),
+                statements: [write, checkpoint],
+                outcome: outcome.clone(),
+            });
+            let pause = scalar("pause", Arc::new(BesideBind(pause)));
+            connection.register_scalar_functions(pause).unwrap();
+            let case = format!("{begin} {write}; {checkpoint}");
+            let sql = "SELECT sum(d.i) FROM (SELECT pause(k) AS k FROM one.first) AS f JOIN two.d AS d ON d.k = f.k";
+            assert_eq!(rows(&mut connection, sql), ["4950"], "{case}");
+            let outcome: Option<String> = outcome.lock().unwrap().take();
+            let outcome = outcome.unwrap_or_else(|| panic!("{case} did not run"));
+            let is_expected = if expected.is_empty() {
+                outcome.is_empty()
+            } else {
+                outcome.contains(expected)
+            };
+            assert!(is_expected, "{case}: {outcome}");
+            let log = || std::fs::metadata(folder.file("two.db.wal")).map_or(0, |log| log.len());
+            assert_eq!(log() == 0, log_is_empty, "{case}: {} bytes", log());
+            if !begin.is_empty() {
+                rows(&mut connection, "COMMIT");
+            }
+            rows(&mut connection, "UPDATE one.first SET k = 1; UPDATE two.d SET k = 2");
+            assert_eq!(log(), 0, "{case}: a commit after the query writes a checkpoint");
+        }
+    }
+}
+
+/// Runs its statements on another connection at its first call, one after the other, and keeps the error there was.
+struct Beside {
+    /// (weak, as the database has the function)
+    database: Weak<Database>,
+    statements: [&'static str; 2],
+    outcome: Arc<Mutex<Option<String>>>,
+}
+
+struct BesideBind(Arc<Beside>);
+
+impl ScalarUdf for BesideBind {
+    fn bind(&self, _: &ScalarUdfBindInput<'_>) -> Result<Arc<dyn ScalarUdfExecutor>> {
+        Ok(self.0.clone())
+    }
+}
+
+impl ScalarUdfExecutor for Beside {
+    fn execute(&self, arguments: &DataChunk, result: &mut Vector) -> Result<()> {
+        let mut outcome = self.outcome.lock().unwrap();
+        if outcome.is_none() {
+            let (mut other, statements) = (self.database.upgrade().expect("it is open").connect()?, self.statements);
+            let (done, ended) = channel();
+            std::thread::spawn(move || {
+                let error = statements.iter().find_map(|sql| other.query(sql).err());
+                done.send(error.map(|error| error.to_string()).unwrap_or_default())
+            });
+            let ended = ended.recv_timeout(Duration::from_secs(20));
+            *outcome = Some(ended.unwrap_or_else(|_| "it waits for the query".to_string()));
+        }
+        give_back(arguments, result)
+    }
 }

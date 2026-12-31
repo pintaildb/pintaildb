@@ -6054,6 +6054,30 @@ impl ClientContext {
         }
     }
 
+    /// Runs a statement of `db`, whose lock it has.
+    fn execute_with_lock(
+        &mut self,
+        db: &Arc<DatabaseInstance>,
+        statement: &Statement,
+    ) -> Result<MaterializedQueryResult> {
+        let _held = db.statements.hold_here();
+        self.check_valid(db)?;
+        self.execute_statement(statement)
+    }
+
+    /// Runs a statement of a callback, which another statement runs. That one has the lock of its own database, and none
+    /// in a transaction. A query of any other database takes its lock here, and as this can't wait for good, it fails if
+    /// somebody writes to that for long.
+    fn run_nested(&mut self, db: &Arc<DatabaseInstance>, statement: &Statement) -> Result<MaterializedQueryResult> {
+        if !matches!(statement, Statement::Select(_)) || db.statements.is_held_here() {
+            return self.execute_statement(statement);
+        }
+        let Some(_reading) = other_databases::OtherDatabases::read_shortly(db)? else {
+            return Err(other_databases::OtherDatabases::is_busy(db));
+        };
+        self.execute_with_lock(db, statement)
+    }
+
     /// Runs a statement that needs the lock of `db` to read only. `None` of any other, and of a query that turns out to
     /// call `dbgen` or `dsdgen`, maybe in a view, once it is bound: nothing of it ran, and it needs the lock to write.
     fn run_reading(
@@ -6073,14 +6097,14 @@ impl ClientContext {
             // its reader may take its time, or wait for a statement of another connection
             let reading = statement_lock::StreamedRead::start(db, self.id, sender);
             self.snapshot = Some(reading.snapshot());
-            let result = self.check_valid(db).and_then(|()| self.execute_statement(statement));
+            let result = self.execute_with_lock(db, statement);
             self.snapshot = None;
             drop(reading);
             // the last to use a database that was detached meanwhile
             result.and_then(|result| self.close_detached_home().map(|()| result))
         } else {
             let _reading = db.statements.read();
-            self.check_valid(db).and_then(|()| self.execute_statement(statement))
+            self.execute_with_lock(db, statement)
         };
         self.reading_only = outer;
         if generates.load(AtomicOrdering::SeqCst) {
@@ -6545,7 +6569,7 @@ impl ClientContext {
                 (result, _) => result,
             }
         } else if self.nested {
-            self.execute_statement(statement)
+            self.run_nested(&db, statement)
         } else if let Some(result) = self.run_reading_again(&db, statement) {
             result
         } else if matches!(statement, Statement::Call(function) if checkpoint_call(function).is_some()) {
@@ -6564,7 +6588,7 @@ impl ClientContext {
             // what others added stays: this is only known for sure while nobody else can write
             let mut rows = appending.as_ref().map(|table| (table.row_count(), table.row_changes()));
             // it may have been closed while this waited for the lock
-            let mut result = self.check_valid(&db).and_then(|()| self.execute_statement(statement));
+            let mut result = self.execute_with_lock(&db, statement);
             // Somebody writes to another database that it reads, and may wait for this one: it lets go of its own, and
             // starts again. (Nothing of it ran.)
             while result.is_err() && self.others.is_refused() {
@@ -6581,7 +6605,7 @@ impl ClientContext {
                 }
                 before = (changes_entries && db.catalog.has_forks()).then(|| db.catalog.snapshot());
                 rows = appending.as_ref().map(|table| (table.row_count(), table.row_changes()));
-                result = self.check_valid(&db).and_then(|()| self.execute_statement(statement));
+                result = self.execute_with_lock(&db, statement);
             }
             if result.is_err()
                 && let (Some(table), Some((rows, changes))) = (&appending, rows)
