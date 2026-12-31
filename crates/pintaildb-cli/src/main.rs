@@ -6,6 +6,7 @@ mod box_renderer;
 mod commands;
 mod completion;
 mod context_completion;
+mod edit;
 mod file_columns;
 mod highlight;
 mod hints;
@@ -159,6 +160,8 @@ pub struct Shell {
     pub status: bool,
     /// a line typed at the prompt runs
     typed: bool,
+    /// what was typed at the prompt, for `.history`; `None` in a script
+    pub history: Option<Vec<String>>,
     /// `timerDigits`: the decimals of the real time
     pub timer_digits: usize,
     /// the files `.read` is reading, innermost last
@@ -290,6 +293,7 @@ impl Shell {
             timer: false,
             status: true,
             typed: false,
+            history: None,
             timer_digits: 3,
             active_read_files: Vec::new(),
             count_changes: false,
@@ -901,6 +905,17 @@ impl Shell {
                 sql.clear();
                 continue;
             }
+            if interactive && let Some(request) = edit::request(&line) {
+                let edited = edit::text_of(request, &sql, &input.history()).and_then(|text| edit::edit(self, &text));
+                match edited {
+                    Ok(text) => {
+                        sql.clear();
+                        input.start_with(text);
+                    }
+                    Err(message) => self.eprint(&format!("{message}\n")),
+                }
+                continue;
+            }
             if interactive {
                 self.interrupts.begin_line();
             }
@@ -916,7 +931,10 @@ impl Shell {
                 }
                 if line.starts_with('.') {
                     input.add_history(&line);
-                    match commands::do_meta_command(self, &line) {
+                    self.history = interactive.then(|| input.history());
+                    let outcome = commands::do_meta_command(self, &line);
+                    self.history = None;
+                    match outcome {
                         MetaOutcome::Exit => return InputOutcome { errors, exit: true },
                         MetaOutcome::Error => errors += 1,
                         MetaOutcome::Ok => {}
@@ -1028,12 +1046,14 @@ impl Shell {
         self.temp_file.clear();
     }
 
-    /// `ShellState::NewTempFile`: a new temporary file name ending in `.suffix`, in $TEMP, $TMP or /tmp.
+    /// `ShellState::NewTempFile`: a new temporary file name ending in `.suffix`, in $TEMP, $TMP, $TMPDIR (a folder of the user's own on
+    /// a Mac) or /tmp.
     pub fn new_temp_file(&mut self, suffix: &str) {
         use std::hash::{BuildHasher, Hasher};
         self.clear_temp_file();
         let directory = std::env::var("TEMP")
             .or_else(|_| std::env::var("TMP"))
+            .or_else(|_| std::env::var("TMPDIR"))
             .unwrap_or_else(|_| if cfg!(windows) { "\\tmp" } else { "/tmp" }.to_string());
         // `GenerateRandomBytes`: the standard library's random hash keys
         let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
@@ -1188,6 +1208,12 @@ pub trait LineSource {
         false
     }
     fn add_history(&mut self, _entry: &str) {}
+    /// What was typed at the prompt, the oldest first.
+    fn history(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Has the next line start with `text`.
+    fn start_with(&mut self, _text: String) {}
 }
 
 /// Input from a file or a pipe.
@@ -1318,18 +1344,25 @@ impl rustyline::highlight::Highlighter for EditorHelper {
 
 impl rustyline::Helper for EditorHelper {}
 
+/// How many commands the history keeps (`LINENOISE_DEFAULT_HISTORY_MAX_LEN`).
+const HISTORY_LENGTH: usize = 1000;
+
 /// Input typed at a terminal, with line editing and the history in `~/.pintaildb_history` (linenoise in C++).
 struct Interactive {
     editor: rustyline::Editor<EditorHelper, rustyline::history::FileHistory>,
     /// the prompt to show next: plain, and with colors
     prompt: (String, String),
     history: Option<String>,
+    /// what the next line starts with
+    start: String,
 }
 
 impl Interactive {
     fn new(highlighter: highlight::Highlighter) -> Option<Self> {
         let config = rustyline::Config::builder()
             .completion_type(rustyline::CompletionType::List)
+            .max_history_size(HISTORY_LENGTH)
+            .ok()?
             .build();
         let mut editor = rustyline::Editor::with_config(config).ok()?;
         editor.set_helper(Some(EditorHelper {
@@ -1354,6 +1387,7 @@ impl Interactive {
             editor,
             prompt: Default::default(),
             history,
+            start: String::new(),
         })
     }
 }
@@ -1388,7 +1422,8 @@ impl LineSource for Interactive {
     }
 
     fn next_line(&mut self, _continuation: bool) -> Option<String> {
-        match self.editor.readline(&self.prompt) {
+        let start = std::mem::take(&mut self.start);
+        match self.editor.readline_with_initial(&self.prompt, (&start, "")) {
             Ok(line) => Some(line),
             Err(rustyline::error::ReadlineError::Interrupted) => Some("\u{3}".to_string()),
             Err(_) => None,
@@ -1405,6 +1440,14 @@ impl LineSource for Interactive {
         if let Some(path) = &self.history {
             let _ = self.editor.append_history(path);
         }
+    }
+
+    fn history(&self) -> Vec<String> {
+        self.editor.history().iter().cloned().collect()
+    }
+
+    fn start_with(&mut self, text: String) {
+        self.start = text;
     }
 }
 
