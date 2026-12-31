@@ -316,7 +316,7 @@ impl RemoteBlockCache {
     fn delete(&self, folder: &Path, path: &Path) -> u64 {
         let gone = folder.join(format!(
             "{GONE}{}-{}",
-            std::process::id(),
+            pintaildb_common::platform::process_id(),
             self.deleted.fetch_add(1, Ordering::Relaxed)
         ));
         if std::fs::rename(path, &gone).is_err() {
@@ -538,7 +538,7 @@ impl RemoteBlockFile {
     fn write(&self, folder: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
         let temporary = folder.join(format!(
             "{name}.{}.{}.tmp",
-            std::process::id(),
+            pintaildb_common::platform::process_id(),
             self.written.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::write(&temporary, bytes)

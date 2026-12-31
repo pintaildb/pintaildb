@@ -6,7 +6,7 @@ Finds AWS credentials and the region the way the AWS SDKs do, for the `credentia
 write `CREATE SECRET (TYPE s3, PROVIDER credential_chain)`, optionally with `CHAIN 'env;config;sts'`, `PROFILE`,
 `ASSUME_ROLE_ARN` or `REGION`, and get keys read from the environment, the `~/.aws` profiles, a
 `credential_process`, SSO, STS AssumeRole or AssumeRoleWithWebIdentity, the container endpoint or the instance
-metadata. The crate only returns credentials and a region (`resolve`); `pintaildb-main` turns them into the secret
+metadata. The crate only returns credentials and a region (`resolve`); `pintaildb-database` turns them into the secret
 (`secret/aws_secrets.rs`), and the S3 file system of `pintaildb-httpfs` signs requests with it. The crate also
 registers `load_aws_credentials()`, which fails with a message pointing to the `credential_chain` secret. It uses
 `pintaildb-httpfs`'s HTTP client for every call it makes and `pintaildb-core` only to register that function.
@@ -50,7 +50,7 @@ credentials of the machine it runs on.
 |---|---|
 | a credential provider | a `Provider` variant and its function in `src/providers.rs`; its `CHAIN` name in `custom_chain` and, if the SDKs have it by default, `default_chain` in `src/chain.rs` |
 | a profile key | `src/profile.rs`, read where the provider needs it |
-| a secret option | `ChainRequest` in `src/chain.rs`, filled in `pintaildb-main`'s `secret/aws_secrets.rs` |
+| a secret option | `ChainRequest` in `src/chain.rs`, filled in `pintaildb-database`'s `secret/aws_secrets.rs` |
 
 ## Files
 

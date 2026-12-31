@@ -4,7 +4,7 @@
 //! functions (`excel_extension.cpp`, with the formatter in `numformat`).
 //!
 //! The extension reads the zip archive with minizip-ng and its XML with expat; this crate reads the zip format
-//! itself (`zip`, `zip_write`) and its XML with quick-xml (`xml`). It is built on the extension SDK (`pintaildb-extension`): `pintaildb-main`
+//! itself (`zip`, `zip_write`) and its XML with quick-xml (`xml`). It is built on the extension SDK (`pintaildb-extension`): `pintaildb-database`
 //! links it in with the `excel` feature and registers it on every new database through [`entry`], and
 //! `extensions/excel` builds it as a `.pintaildb_extension` file that `LOAD` takes.
 

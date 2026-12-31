@@ -17,7 +17,7 @@ Name the branch `type/short-name`, such as `fix/attach-detach-race`, and give th
 | `test`, `ci`, `refactor`, `chore` | what users don't notice | |
 
 Areas are the parts of PintailDB: `storage`, `sql`, `optimizer`, `execution`, `parquet`, `csv`, `python`, `notebook`,
-`server`, `cli`, `capi`, `extensions`, `distributed`. Add an `!` after the area, as in `feat(sql)!: ...`, and the label
+`server`, `cli`, `capi`, `wasm`, `extensions`, `distributed`. Add an `!` after the area, as in `feat(sql)!: ...`, and the label
 `breaking change` when users have to change something.
 
 ## Release branches
@@ -27,7 +27,7 @@ for bug fixes, named after its first two numbers: 0.3.0 to 0.3.3 are tags on `re
 
 | Branch | Takes | Becomes |
 |---|---|---|
-| `main` | features, speedups, fixes, documentation | the next version, such as 0.4.0 |
+| `main` | features, speedups, fixes, documentation | the next version, such as 0.5.0 |
 | `release/0.3` | only fixes | 0.3.1 to 0.3.3 |
 
 - The branch starts at the line's first tag: `git push origin 'v0.3.0^{commit}:refs/heads/release/0.3'`.
@@ -36,6 +36,8 @@ for bug fixes, named after its first two numbers: 0.3.0 to 0.3.3 are tags on `re
 - A bug that `main` doesn't have is fixed on the release branch directly; the pull request says why `main` doesn't need it.
 - `main` is never merged into a release branch, nor a release branch into `main`. After a fix release, its changelog
   section is copied to `main`.
+- The lines `release/0.3` and `release/0.2` keep the crate name `pintaildb-main`, which `main` renamed to `pintaildb-database`.
+  When you cherry-pick a fix to them, check that its changes landed under `crates/pintaildb-main`.
 - A release branch stays when its line ends, and takes no more fixes.
 
 ## The changelog

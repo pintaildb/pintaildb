@@ -47,3 +47,54 @@ fn shared_joins_read_the_columns_their_query_does() {
         rows(&mut connection, "RESET disabled_optimizers");
     }
 }
+
+/// A list of constants that a query looks the rows of a table up in twice, once with more filters on the table: the
+/// table is read once, and each part of the query gets its own rows.
+#[test]
+fn lists_with_other_filters_beside_them_are_shared() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    rows(
+        &mut connection,
+        "CREATE TABLE people AS SELECT i AS id, CASE WHEN i % 101 = 0 THEN NULL ELSE (10 + i % 25) || '-' || i END AS phone, \
+         CASE WHEN i % 97 = 0 THEN NULL ELSE (i * 7919) % 11000 - 1000 END AS balance, i % 9 AS kind, \
+         'note ' || i AS unread_note FROM range(50000) t(i)",
+    );
+    rows(
+        &mut connection,
+        "CREATE TABLE visits AS SELECT i * 3 % 40000 AS person FROM range(30000) t(i)",
+    );
+    let list = "substring(phone, 1, 2) IN ('13', '31', '23', '29', '30', '18', '17')";
+    let average = |outer: &str, inner: &str| {
+        format!(
+            "SELECT substring(phone, 1, 2) AS code, count(*), sum(balance) FROM people WHERE {list} {outer} AND balance > \
+             (SELECT avg(balance) FROM people WHERE {list} {inner}) AND NOT EXISTS (FROM visits WHERE person = id) \
+             GROUP BY code ORDER BY code"
+        )
+    };
+    let shared = [
+        average("", "AND balance > 0"),
+        average("AND balance > 0", ""),
+        average("AND kind < 5", "AND kind < 5 AND balance > 0"),
+        // the column of the filter is one that nothing else of its part reads
+        format!(
+            "SELECT (SELECT count(id) FROM people WHERE {list} AND kind = 3), (SELECT max(balance) FROM people WHERE {list}), \
+             (SELECT min(id) FROM people WHERE {list} AND balance < 100 AND kind = 4)"
+        ),
+    ];
+    // neither part has all rows of the other, and the lists differ
+    let apart = [
+        average("AND kind < 5", "AND balance > 0"),
+        average("", "AND balance > 0").replacen("'13', ", "", 1),
+    ];
+    for (query, is_shared) in shared.iter().map(|q| (q, true)).chain(apart.iter().map(|q| (q, false))) {
+        let plan = rows(&mut connection, &format!("EXPLAIN {query}")).concat().concat();
+        assert_eq!(plan.contains("__common_subplan"), is_shared, "{query}: {plan}");
+        assert!(!plan.contains("unread"), "{plan}");
+        let actual = rows(&mut connection, query);
+        assert!(!actual.is_empty());
+        rows(&mut connection, "SET disabled_optimizers = 'common_subplan'");
+        assert_eq!(actual, rows(&mut connection, query), "{query}");
+        rows(&mut connection, "RESET disabled_optimizers");
+    }
+}

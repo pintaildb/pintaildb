@@ -6,7 +6,7 @@ The public Rust API of PintailDB, an analytical SQL database engine. A `Database
 (local or remote); a `Connection` runs SQL on it, prepares statements, appends rows with an `Appender`, gives
 results whole, a chunk at a time or as Arrow record batches, runs `Relation`s (queries built a step at a time),
 and registers the functions, casts, copy functions and types a program brings. It is a thin layer over
-`pintaildb-main`, and re-exports what its users need from `pintaildb-common` and `pintaildb-core` (`Value`,
+`pintaildb-database`, and re-exports what its users need from `pintaildb-common` and `pintaildb-core` (`Value`,
 `LogicalType`, `DataChunk`, `Error`, the user-function traits) and the `arrow` crate, so they depend on this crate
 alone. The C API (`pintaildb-capi`), the shell (`pintaildb-cli`), the notebook, the server and the Python package are
 built on it.
@@ -25,7 +25,7 @@ Relation (SQL text) ── execute(&mut Connection) ──► QueryResult
 ## Design
 
 **`Database` and `Connection` are handles on the client layer.** A `Database` holds an `Arc` of a
-`pintaildb-main` `DatabaseInstance` plus the path and read-only flag it was opened with; a `Connection` owns one
+`pintaildb-database` `DatabaseInstance` plus the path and read-only flag it was opened with; a `Connection` owns one
 `ClientContext`. The methods that run something take `&mut self`, so a connection runs one statement at a time;
 work in parallel uses more connections to the same `Database`. `Database::downgrade` gives a `WeakDatabase` for
 holders (a cache, a callback) that must not keep a database open, and `same_database` tells whether two handles
@@ -73,7 +73,7 @@ them.
 
 | To add | Start in |
 |---|---|
-| a `Database` or `Connection` method | `src/lib.rs`, forwarding to a `ClientContext` or `DatabaseInstance` method of `pintaildb-main` |
+| a `Database` or `Connection` method | `src/lib.rs`, forwarding to a `ClientContext` or `DatabaseInstance` method of `pintaildb-database` |
 | an Arrow type mapping | `arrow_type` and `typed_array` / `nested_array` in `src/arrow_export.rs`; `arrow_logical_type` and `column_vector` in `src/arrow_import.rs` |
 | a `Relation` step | `src/relation.rs` |
 | a `Frame` step | a `Node` variant and `Frame` method in `src/frame/mod.rs`, and its case in `Lowering::query` |

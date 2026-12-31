@@ -22,6 +22,7 @@
 - [Rust](interfaces/rust.md)
 - [Frames (DataFrame API)](interfaces/frames.md)
 - [C API](interfaces/c-api.md)
+- [Browser (WebAssembly)](interfaces/browser.md)
 - [Server](interfaces/server.md)
   - [Set up a cluster](interfaces/cluster.md)
   - [Set up a cluster with Docker](interfaces/cluster-docker.md)

@@ -4,6 +4,7 @@
 //! The 99 TPC-DS queries and their answers, as the C++ baseline embeds them (`tpcds_constants.hpp`, made
 //! from `dsdgen/queries/*.sql` and `dsdgen/answers/sf*/*.csv`).
 
+use pintaildb_common::platform::needs_tpc;
 use pintaildb_common::{Error, ErrorKind, Result};
 
 /// `TPCDS_QUERIES_COUNT`
@@ -334,6 +335,7 @@ fn check_query(query: i32) -> Result<usize> {
 
 /// `DSDGenWrapper::GetQuery`: TPC-DS query `query` (1 to 99).
 pub fn query(query: i32) -> Result<&'static str> {
+    needs_tpc()?;
     Ok(TPCDS_QUERIES[check_query(query)?])
 }
 
@@ -393,6 +395,7 @@ pub fn query_for_scale(query_nr: i32, sf: f64) -> Result<String> {
 /// `DSDGenWrapper::GetAnswer`: the answer of query `query` at scale factor `sf`, for scale
 /// factors 0.01 and 1.
 pub fn answer(sf: f64, query: i32) -> Result<&'static str> {
+    needs_tpc()?;
     let index = check_query(query)?;
     if sf == 0.01 {
         Ok(TPCDS_ANSWERS_SF0_01[index])

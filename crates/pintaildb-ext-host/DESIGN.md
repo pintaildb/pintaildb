@@ -5,7 +5,7 @@ For people working on the crate. To use it, see [`README.md`](README.md).
 `pintaildb-ext-host` loads PintailDB extensions: it checks a `.pintaildb_extension` file's footer, opens the library,
 runs its entry point with the host's function table (`HostApi`), and turns what the extension registers into the
 engine's user functions, replacement scans and settings. It is the host side of `pintaildb-extension-abi`; the
-`unsafe` of that side lives here. [`pintaildb-main`](../pintaildb-main/DESIGN.md) uses it for `LOAD 'path'` and to
+`unsafe` of that side lives here. [`pintaildb-database`](../pintaildb-database/DESIGN.md) uses it for `LOAD 'path'` and to
 register the extensions it links in (`load_static`).
 
 - **`check_file(path, policy)`** reads the file before any code runs: the footer's magic, ABI version and platform,

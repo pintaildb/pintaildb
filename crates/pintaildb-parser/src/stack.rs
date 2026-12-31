@@ -25,12 +25,12 @@ pub const MAX_LEVELS: usize = 10_000;
 /// Runs `work`, on a new part of stack if little is left. For the functions that recurse.
 #[inline]
 pub fn ensure<R>(work: impl FnOnce() -> R) -> R {
-    stacker::maybe_grow(LEFT, SEGMENT, work)
+    grow(LEFT, SEGMENT, work)
 }
 
 /// Runs `work`, which recurses over something that nests `levels` deep, with room for all of them.
 pub fn with_levels<R>(levels: usize, work: impl FnOnce() -> R) -> R {
-    with_room(levels.min(MAX_LEVELS) * PER_LEVEL, work)
+    with_room(levels.min(MAX_LEVELS).saturating_mul(PER_LEVEL), work)
 }
 
 /// Runs `work`, which recurses over the syntax tree of a statement of `length` characters, with room for it. The parser
@@ -38,15 +38,45 @@ pub fn with_levels<R>(levels: usize, work: impl FnOnce() -> R) -> R {
 pub fn with_text<R>(length: usize, max_expression_depth: usize, work: impl FnOnce() -> R) -> R {
     let characters = length.min(max_expression_depth.saturating_mul(4));
     with_room(
-        characters.saturating_mul(PER_CHARACTER).min(MAX_LEVELS * PER_LEVEL),
+        characters
+            .saturating_mul(PER_CHARACTER)
+            .min(MAX_LEVELS.saturating_mul(PER_LEVEL)),
         work,
     )
 }
 
 fn with_room<R>(room: usize, work: impl FnOnce() -> R) -> R {
     // the system gives the memory of a stack as it is used, so a large one costs little
-    stacker::maybe_grow(LEFT + room, LEFT + room + SEGMENT, work)
+    let left = room.saturating_add(LEFT);
+    grow(left, left.saturating_add(SEGMENT), work)
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+fn grow<R>(left: usize, segment: usize, work: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(left, segment, work)
+}
+
+/// WASM has the one stack its module is linked with, and no way to move to another.
+#[cfg(target_family = "wasm")]
+#[inline]
+fn grow<R>(_left: usize, _segment: usize, work: impl FnOnce() -> R) -> R {
+    work()
+}
+
+/// The file that is there while little stack is left, in a WASM build with a file system that knows
+/// (`crates/pintaildb-wasm/js/files.js`). The engine that runs a module keeps the calls on a stack of its own, which the
+/// module cannot see, and ends the module when it is full.
+const FULL: &str = "/.pintaildb/stack-is-full";
+
+/// Whether so little stack is left that going deeper has to be an error. Never where [`ensure`] can add some.
+#[inline]
+pub fn is_full() -> bool {
+    cfg!(target_family = "wasm") && std::fs::metadata(FULL).is_ok()
+}
+
+/// What a query that [`is_full`] stops fails with.
+pub const TOO_DEEP: &str = "The query nests too deep for the stack there is";
 
 #[cfg(test)]
 mod tests {

@@ -464,7 +464,7 @@ function of the user's with the same name is found first.
 
 ## 6. The crate
 
-`crates/pintaildb-ml`, built like `pintaildb-fts`: `register(&UserFunctions)`, called by `pintaildb-main` behind the feature `ml`.
+`crates/pintaildb-ml`, built like `pintaildb-fts`: `register(&UserFunctions)`, called by `pintaildb-database` behind the feature `ml`.
 
 ```
 src/lib.rs         registration
@@ -540,7 +540,7 @@ samples of 7. 9 needs the trees of 8.
 1. **Is a model a value, or something with a name (`CREATE MODEL`)?** Proposed: a value. It needs no new syntax, catalog entry or file
    format, and gives a model per group. `CREATE MODEL` can come later on top, when models are too large for a STRUCT.
 2. **Is `ml` on by default?** Proposed: yes, as `fts` is, since it adds little code and no dependency.
-3. **A new crate on crates.io, `pintaildb-ml`.** It has to be published before `pintaildb-main`, and needs a yes before the release.
+3. **A new crate on crates.io, `pintaildb-ml`.** It has to be published before `pintaildb-database`, and needs a yes before the release.
 4. **Two sums for each product.** Yes, for the timestamp case. They make adding a row about three times as slow (154 ns against 48
    for 10 inputs, x86_64). Two ways around it did not pay off. One sum after taking away each state's first row gives other digits
    for each split of the rows, and is worse for nearly dependent inputs. FMA through a copy of the loops for x86-64-v3 made

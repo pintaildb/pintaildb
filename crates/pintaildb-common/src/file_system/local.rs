@@ -39,6 +39,22 @@ fn write_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
     std::os::windows::fs::FileExt::seek_write(file, buf, offset)
 }
 
+/// Where the system has no call for it (WASI, as stable Rust has it), by moving the file's position: a WASM build has one
+/// thread, so nothing else moves it meanwhile.
+#[cfg(not(any(unix, windows)))]
+fn read_at(mut file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(offset))?;
+    file.read(buf)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn write_at(mut file: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+    use std::io::{Seek, SeekFrom, Write};
+    file.seek(SeekFrom::Start(offset))?;
+    file.write(buf)
+}
+
 impl FileHandle for LocalFile {
     fn path(&self) -> &str {
         &self.path
