@@ -59,7 +59,8 @@ expected to be faster: `sum`, `count`, `avg`, `min` and `max`, with filters and 
 The results are the same as on the CPU. Sums and averages of `DOUBLE` columns always stay on the CPU, as the GPU could
 round them differently. A query's first run uses the GPU only if
 it is large enough to make up for starting it, and `memory_limit` is at least 1 GB; others get it from about their third
-run on. `EXPLAIN` shows `Gpu Scan Aggregate` where the GPU is used. To turn it off:
+run on. The shell starts the GPU in the background when you open a database file of 256 MB or more at its prompt, so that
+your first query need not wait for it. `EXPLAIN` shows `Gpu Scan Aggregate` where the GPU is used. To turn it off:
 
 ```sql
 SET gpu = 'off';

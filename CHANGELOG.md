@@ -19,6 +19,9 @@
 
 ### Performance
 
+- On Macs with Apple silicon, the shell starts the GPU in the background when you open a database file of 256 MB or more at its
+  prompt, so your first large query doesn't wait for it: TPC-H Q1 at scale factor 10 takes 75 ms instead of 117 with 8 threads
+  ([#343](https://github.com/pintaildb/pintaildb/pull/343)).
 - On Macs with Apple silicon, large aggregates over a table in a database file use the GPU from their first run on, where that
   is faster: the first run of TPC-H Q1 at scale 10 takes 168 instead of 759 ms
   with one thread, and 110 instead of 147 with eight
