@@ -219,3 +219,49 @@ fn tables_of_another_database_are_read_once() {
     assert_eq!(semi_joins(connection, Q5), 1);
     assert_eq!(rows(connection, Q5), expected);
 }
+
+/// With `USE second` the first database is another one, which others may change while the query runs.
+#[test]
+fn the_first_database_is_read_once_while_another_is_in_use() {
+    let database = Database::open_in_memory().unwrap();
+    let connection = &mut database.connect().unwrap();
+    fill(connection);
+    let sql = Q5.replace("nation, region", "memory.nation, region");
+    assert_ne!(sql, Q5);
+    assert_eq!(semi_joins(connection, &sql), 1);
+    let expected = rows(connection, Q5);
+    connection.query("ATTACH ':memory:' AS second").unwrap();
+    for table in ["region", "nation", "supplier", "customer", "orders", "lineitem"] {
+        connection
+            .query(&format!("CREATE TABLE second.{table} AS FROM {table}"))
+            .unwrap();
+    }
+    connection.query("USE second").unwrap();
+    assert_eq!(semi_joins(connection, Q5), 1);
+    assert_eq!(semi_joins(connection, &sql), 0);
+    assert_eq!(rows(connection, &sql), expected);
+
+    // the nations go to the next region and back: the result is that of one or the other
+    let (on, back) = (
+        "UPDATE nation SET nrk = (nrk + 1) % 5",
+        "UPDATE nation SET nrk = (nrk + 4) % 5",
+    );
+    let mut other = database.connect().unwrap();
+    other.query(on).unwrap();
+    let moved = rows(connection, &sql);
+    other.query(back).unwrap();
+    assert_ne!(moved, expected);
+    assert_eq!(rows(connection, &sql), expected);
+    // (a number of rounds, so that it ends if the queries fail)
+    let writer = std::thread::spawn(move || {
+        for _ in 0..200 {
+            other.query(on).unwrap();
+            other.query(back).unwrap();
+        }
+    });
+    while !writer.is_finished() {
+        let got = rows(connection, &sql);
+        assert!(got == expected || got == moved, "{got:?}");
+    }
+    writer.join().unwrap();
+}
