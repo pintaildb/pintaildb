@@ -8,6 +8,7 @@ mod completion;
 mod context_completion;
 mod file_columns;
 mod highlight;
+mod ranking;
 mod renderers;
 mod shortcuts;
 mod table_metadata;
@@ -1102,7 +1103,7 @@ impl rustyline::completion::Completer for EditorHelper {
         }
         *self.offered.borrow_mut() = offered.clone();
         let start = start.saturating_sub(offset).min(pos);
-        Ok((start, offered.into_iter().map(completion::Candidate).collect()))
+        Ok((start, completion::candidates(offered)))
     }
 
     fn update(

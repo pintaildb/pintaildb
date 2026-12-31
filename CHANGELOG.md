@@ -14,6 +14,12 @@
   use `FORCE CHECKPOINT`, which waits. Automatic checkpoints are left to a later commit then
   ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
 
+### New features
+
+- In the shell, Tab offers what fits: your columns and tables come first, only the columns of the tables the query names, and no
+  operators or functions of the system before you type their first letters. The list shows the type of each column
+  ([#PRNUM](https://github.com/pintaildb/pintaildb/pull/PRNUM)).
+
 ### Performance
 
 - The rows of a query over a materialized CTE go straight on to the join, aggregate or table that reads them, where they were

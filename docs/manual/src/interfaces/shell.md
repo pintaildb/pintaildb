@@ -547,8 +547,17 @@ At a terminal, the shell has a line editor. The commands you type are kept in `~
 
 Tab completes what you are typing. At the start of a line that begins with `.` it completes dot commands. In SQL it
 completes keywords, table and column names, functions, and file names inside quotes (`FROM 'ci` becomes
-`FROM 'cities.csv'`). When one choice is clearly best, Tab takes it. When several tie, Tab fills in what they have in
-common, and a second Tab lists them.
+`FROM 'cities.csv'`). When only one choice fits, Tab takes it. When several fit, Tab fills in what they have in common, and a
+second Tab lists them, each with its type or with what it is:
+
+```text,no-check
+D SELECT * FROM items WHERE 
+id      integer       "name"  varchar       price   decimal(6,2)
+```
+
+Your own columns and tables come first. Once the query names its tables, only their columns are offered. Where nothing is
+typed yet, functions are left out: type the first letters to see them. Names that only resemble what you typed are offered
+when none starts with it.
 
 The shell also completes:
 
