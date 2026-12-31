@@ -17,6 +17,9 @@ v0.4.0 (pintaildb)
 Enter ".help" for usage hints.
 ```
 
+In a terminal with colors, a picture of a pintail comes first. To leave it out, put `.startup_text version` (only the
+version) or `.startup_text none` (nothing) into the file `.pintaildbrc` in your home folder.
+
 Type a statement and end it with a semicolon. A statement can span several lines: the shell runs it when you press
 Enter after the semicolon. Type `.quit` or `.exit`, or press Ctrl+D on an empty line, to leave.
 
@@ -252,7 +255,7 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 `.help` also lists commands that the shell accepts but that do nothing yet, or that print "unsupported in the current
 version of the CLI": `.auto_format`, `.binary`, `.connect_command`, `.edit`, `.history`, `.log`, `.manual`,
 `.maxbytes`, `.maxcellwidth`, `.multiline`, `.pager`, `.progress_bar`, `.prompt`, `.read_line_version`,
-`.render_completion`, `.render_errors`, `.serve_command`, `.singleline`, `.startup_text`, `.ui_command` and `.web`.
+`.render_completion`, `.render_errors`, `.serve_command`, `.singleline`, `.ui_command` and `.web`.
 
 ### Load a file into a table
 
