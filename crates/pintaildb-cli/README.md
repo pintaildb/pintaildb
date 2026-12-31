@@ -10,6 +10,12 @@ On Linux and macOS:
 curl -fsSL https://pintaildb.github.io/pintaildb/install.sh | bash
 ```
 
+Or with [Homebrew](https://brew.sh):
+
+```bash
+brew install pintaildb/tap/pintaildb
+```
+
 Or build it from this repository; the shell is then `target/release/pintaildb`:
 
 ```bash
