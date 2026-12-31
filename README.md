@@ -43,40 +43,40 @@ Rust, C and the server, with tested examples. Its source is [`docs/manual/`](doc
 
 ## Performance
 
-TPC-H, all 22 queries, at scale factors 1 and 10 (1 GB and 10 GB of data): PintailDB 0.2.8 against DuckDB 2.0.1 on the
-same database files, measured on 2026-12-30. Times are milliseconds on one thread (`SET threads = 1`), the startup of
+TPC-H, all 22 queries, at scale factors 1 and 10 (1 GB and 10 GB of data): PintailDB 0.2.9 against DuckDB 2.0.1 on the
+same database files, measured on 2026-12-31. Times are milliseconds on one thread (`SET threads = 1`), the startup of
 the shell taken out, on an Apple M1 Pro (8 cores, 16 GB). At SF1 each query runs ten times in one shell, best of five
 shells; at SF10 each query runs once in a fresh shell, best of three. Speed above 1 means PintailDB is faster.
 
 | Query | SF1 PintailDB | SF1 DuckDB 2.0.1 | SF1 speed | SF10 PintailDB | SF10 DuckDB 2.0.1 | SF10 speed |
 |---|--:|--:|--:|--:|--:|--:|
-| Q1 | 62 | 74 | 1.19× | 708 | 826 | 1.17× |
-| Q2 | 4 | 7 | 1.75× | 35 | 55 | 1.57× |
-| Q3 | 22 | 36 | 1.64× | 362 | 502 | 1.39× |
-| Q4 | 17 | 30 | 1.76× | 261 | 374 | 1.43× |
-| Q5 | 25 | 39 | 1.56× | 416 | 518 | 1.25× |
-| Q6 | 10 | 19 | 1.90× | 190 | 274 | 1.44× |
-| Q7 | 24 | 39 | 1.62× | 398 | 546 | 1.37× |
-| Q8 | 20 | 37 | 1.85× | 341 | 524 | 1.54× |
-| Q9 | 68 | 126 | 1.85× | 951 | 1,818 | 1.91× |
-| Q10 | 51 | 67 | 1.31× | 734 | 863 | 1.18× |
-| Q11 | 3 | 7 | 2.33× | 45 | 67 | 1.49× |
-| Q12 | 28 | 39 | 1.39× | 348 | 447 | 1.28× |
-| Q13 | 86 | 181 | 2.10× | 1,105 | 2,086 | 1.89× |
-| Q14 | 14 | 28 | 2.00× | 252 | 465 | 1.85× |
-| Q15 | 11 | 24 | 2.18× | 220 | 336 | 1.53× |
-| Q16 | 21 | 24 | 1.14× | 204 | 218 | 1.07× |
-| Q17 | 15 | 37 | 2.47× | 258 | 474 | 1.84× |
-| Q18 | 63 | 140 | 2.22× | 816 | 1,981 | 2.43× |
-| Q19 | 15 | 29 | 1.93× | 286 | 417 | 1.46× |
-| Q20 | 22 | 40 | 1.82× | 342 | 541 | 1.58× |
-| Q21 | 48 | 86 | 1.79× | 629 | 1,037 | 1.65× |
-| Q22 | 20 | 21 | 1.05× | 225 | 252 | 1.12× |
-| **Total** | **649** | **1,130** | **1.74×** | **9,126** | **14,621** | **1.60×** |
+| Q1 | 61 | 72 | 1.18× | 708 | 832 | 1.18× |
+| Q2 | 4 | 6 | 1.50× | 35 | 53 | 1.51× |
+| Q3 | 21 | 33 | 1.57× | 347 | 499 | 1.44× |
+| Q4 | 16 | 28 | 1.75× | 261 | 376 | 1.44× |
+| Q5 | 24 | 36 | 1.50× | 398 | 512 | 1.29× |
+| Q6 | 9 | 19 | 2.11× | 180 | 271 | 1.51× |
+| Q7 | 23 | 37 | 1.61× | 392 | 540 | 1.38× |
+| Q8 | 19 | 36 | 1.89× | 334 | 517 | 1.55× |
+| Q9 | 63 | 119 | 1.89× | 936 | 1,817 | 1.94× |
+| Q10 | 47 | 62 | 1.32× | 713 | 859 | 1.20× |
+| Q11 | 3 | 6 | 2.00× | 45 | 67 | 1.49× |
+| Q12 | 26 | 37 | 1.42× | 343 | 448 | 1.31× |
+| Q13 | 82 | 174 | 2.12× | 1,100 | 2,124 | 1.93× |
+| Q14 | 13 | 26 | 2.00× | 250 | 471 | 1.88× |
+| Q15 | 11 | 22 | 2.00× | 213 | 336 | 1.58× |
+| Q16 | 19 | 22 | 1.16× | 199 | 215 | 1.08× |
+| Q17 | 14 | 35 | 2.50× | 250 | 472 | 1.89× |
+| Q18 | 59 | 137 | 2.32× | 781 | 1,960 | 2.51× |
+| Q19 | 15 | 31 | 2.07× | 278 | 403 | 1.45× |
+| Q20 | 21 | 40 | 1.90× | 344 | 546 | 1.59× |
+| Q21 | 48 | 85 | 1.77× | 630 | 1,017 | 1.61× |
+| Q22 | 20 | 21 | 1.05× | 209 | 230 | 1.10× |
+| **Total** | **618** | **1,084** | **1.75×** | **8,946** | **14,565** | **1.63×** |
 
-PintailDB takes 43% less time than DuckDB 2.0.1 at SF1 (1.74× faster) and 38% less at SF10 (1.60×). It is faster on
-all 22 queries at both sizes, most of all on Q18 (2.2× and 2.4×), Q17 (2.5× and 1.8×) and Q13 (2.1× and 1.9×). The
-closest are Q22 (1.05× and 1.12×) and Q16 (1.14× and 1.07×). To run the queries yourself: `CALL dbgen(sf = 1)`, then
+PintailDB takes 43% less time than DuckDB 2.0.1 at SF1 (1.75× faster) and 39% less at SF10 (1.63×). It is faster on
+all 22 queries at both sizes, most of all on Q18 (2.3× and 2.5×), Q17 (2.5× and 1.9×) and Q13 (2.1× and 1.9×). The
+closest are Q22 (1.05× and 1.10×) and Q16 (1.16× and 1.08×). To run the queries yourself: `CALL dbgen(sf = 1)`, then
 `PRAGMA tpch(1)` ... `PRAGMA tpch(22)` in the shell, with `.timer on`.
 
 ## Status
