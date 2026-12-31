@@ -291,7 +291,8 @@ fn star(stored: &ast::StarExpr) -> Result<g::StarExpression> {
         columns: stored.columns,
         expr: optional(&stored.expr)?,
         unpacked: None,
-        qualified_exclude_list: Some(qualified.into_iter().map(column_name).collect()),
+        // (the first versions with this format do not know it, so it is there only if it says something)
+        qualified_exclude_list: (!qualified.is_empty()).then(|| qualified.into_iter().map(column_name).collect()),
         rename_list: stored
             .rename_list
             .iter()

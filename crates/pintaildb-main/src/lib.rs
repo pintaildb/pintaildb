@@ -10150,10 +10150,12 @@ impl ClientContext {
         let exists = matches!(schema.get_entry(&info.name.name), Some(TableOrView::View(_)));
         let skip_binding = *defer_binding || (on_conflict == OnCreateConflict::Ignore && exists);
         let mut dependencies = Vec::new();
+        let mut columns = None;
         if !skip_binding {
             let mut binder = Binder::with_options(&catalog, self.bind_options());
             binder.session = Some(self.session_values());
-            let read = binder.bind_create_view(query, aliases, &schema.ident())?;
+            let (read, bound) = binder.bind_create_view(query, aliases, &schema.ident())?;
+            columns = Some(bound);
             if with_dependencies {
                 dependencies = read;
             }
@@ -10185,7 +10187,11 @@ impl ClientContext {
             on_conflict,
             dependencies,
             *secure,
-        )
+        )?;
+        if let (Some(columns), Some(TableOrView::View(view))) = (columns, schema.get_entry(&info.name.name)) {
+            view.update_columns(&columns.names, &columns.types);
+        }
+        Ok(())
     }
 
     /// `CREATE MACRO` (`Binder::BindCreateFunctionInfo` + `DuckSchemaEntry::CreateFunction`).
