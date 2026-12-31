@@ -154,6 +154,8 @@ impl AvroFile {
     /// file cache of the database where it caches the file (`CachingFileSystem`).
     pub fn open(path: &str) -> Result<AvroFile> {
         use pintaildb_core::storage::external_file_cache;
+        // what the cache holds is not opened again
+        pintaildb_core::execution::file_system::check_access(path)?;
         let read = || {
             pintaildb_core::execution::file_system::read_file(
                 path,

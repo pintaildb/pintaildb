@@ -327,6 +327,24 @@ fn check_cte_reads(cte: &ast::CteInfo) -> Result<()> {
     }
 }
 
+/// If a table of this name is a file that `read_csv`, `read_json` or `read_parquet` reads.
+fn names_a_file_to_read(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let lower = lower.trim_end_matches(".gz").trim_end_matches(".zst");
+    [
+        ".csv",
+        ".tsv",
+        ".json",
+        ".jsonl",
+        ".ndjson",
+        ".parquet",
+        ".geojson",
+        ".geojsonl",
+    ]
+    .iter()
+    .any(|end| lower.ends_with(end))
+}
+
 impl Binder<'_> {
     /// `schema_of` in this binder's catalog, which a qualification can name by its own name, as
     /// the body of a view of an attached database does.
@@ -3164,20 +3182,7 @@ impl Binder<'_> {
                     .join(".");
                 let lower = full_path.to_lowercase();
                 // a name a file reader would read is a file: with the local file system off, that is the error
-                if self.options.local_file_system_disabled
-                    && [
-                        ".csv",
-                        ".tsv",
-                        ".json",
-                        ".jsonl",
-                        ".ndjson",
-                        ".parquet",
-                        ".geojson",
-                        ".geojsonl",
-                    ]
-                    .iter()
-                    .any(|end| lower.trim_end_matches(".gz").trim_end_matches(".zst").ends_with(end))
-                {
+                if self.options.local_file_system_disabled && names_a_file_to_read(&full_path) {
                     self.check_file_access(&full_path)?;
                 }
                 if [".csv", ".tsv", ".csv.gz", ".tsv.gz", ".csv.zst", ".tsv.zst"]
@@ -3473,6 +3478,14 @@ impl Binder<'_> {
                         }
                     }
                 }
+                // a file that may not be read, whether it is there or not (one that may be read was found above)
+                if entry.is_err()
+                    && name.qualification.is_empty()
+                    && foreign.is_none()
+                    && names_a_file_to_read(&name.name)
+                {
+                    self.check_file_access(&name.name)?;
+                }
                 // a bare name of a system table function binds the function, unless a view of the system
                 // catalog has that name (`pintaildb_databases` hides the internal databases)
                 if entry.is_err()
@@ -3489,6 +3502,8 @@ impl Binder<'_> {
                     && name.qualification.is_empty()
                     && name.name.contains(['.', '/', '\\'])
                     && if pintaildb_common::file_system::is_remote(&name.name) {
+                        // (the server of a URL that may not be read is not asked)
+                        self.check_file_access(&name.name)?;
                         // `FileSystem::FileExists` of the remote file system, whose errors (a URL it cannot
                         // read) are the statement's
                         let file_system = crate::execution::file_system::file_system();
