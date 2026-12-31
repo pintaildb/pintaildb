@@ -67,7 +67,7 @@ struct Args {
     #[arg(long)]
     passing_out: Option<PathBuf>,
 
-    /// Fail if any file listed here (one path per line) no longer passes.
+    /// Fail if any file listed here (one path per line) no longer passes; the end of the output says why each did not.
     #[arg(long)]
     known_passing: Option<PathBuf>,
 
@@ -457,6 +457,9 @@ fn main() -> ExitCode {
             );
             for r in regressions {
                 println!("  {r}");
+                if let Some(reason) = report::reason(r, &reports) {
+                    println!("{}", indent(&reason));
+                }
             }
             return ExitCode::FAILURE;
         }
