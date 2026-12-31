@@ -10,6 +10,10 @@
 
 ### Performance
 
+- On Macs with Apple silicon, large aggregates over a table in a database file use the GPU from their first run on, where that
+  is faster: the first run of TPC-H Q1 at scale 10 takes 168 instead of 759 ms
+  with one thread, and 110 instead of 147 with eight
+  ([#323](https://github.com/pintaildb/pintaildb/pull/323)).
 - A query with `GROUP BY` of a key and other columns of the same table, then `ORDER BY` and a small `LIMIT`, groups by the key
   alone and reads the other columns only for the rows it keeps, where no two rows of the table share a key. TPC-H Q10 takes
   about half the time

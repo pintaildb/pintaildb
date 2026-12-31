@@ -29,6 +29,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use pintaildb_common::memory_tag::MemoryTag;
@@ -119,6 +121,15 @@ const SAMPLE_GROUPS: usize = 8;
 /// Of each of those, the rows the filter is tried on.
 const SAMPLE_ROWS: usize = 512;
 const MAX_UNREADABLE: usize = 16;
+/// A first run, whose blocks are on disk: the milliseconds it takes the GPU to start, open or not; how many times as long the
+/// CPU has to take; the least `memory_limit`, as the batches under way keep their blocks in memory; and how long the CPU waits
+/// for a GPU that is still not ready when all blocks are read, in nanoseconds of a thread for each row: about half as long as
+/// it would take for the query (§12.34).
+const FIRST_RUN_OPENED: f64 = 25.0;
+const FIRST_RUN_CLOSED: f64 = 62.0;
+const FIRST_RUN_MARGIN: f64 = 1.15;
+const FIRST_RUN_MIN_MEMORY: usize = 1 << 30;
+const FIRST_RUN_WAIT: usize = 6;
 /// What a code no row should have is in a lookup table: a group that is not there, which the counts tell.
 const NO_GROUP: u32 = u32::MAX;
 
@@ -254,7 +265,8 @@ struct Scan {
 /// What [`plan`] found.
 pub(super) struct GpuScanPlan {
     scan: Scan,
-    gpu: &'static Gpu,
+    /// where a thread still opens it, what tells when it is ready
+    opening: Mutex<Option<Receiver<()>>>,
     start: Start,
     /// `gpu = 'auto'`: where the GPU fails, the CPU runs the query
     auto: bool,
@@ -268,6 +280,12 @@ struct Start {
     shape: Shape,
     /// the share of the rows that the filter leaves, as far as it is known; otherwise all
     passing: f64,
+}
+
+/// A GPU that a thread opens: where that waits for the shape to compile the kernel for, and tells when it has.
+struct Opening {
+    shape: Sender<Shape>,
+    ready: Receiver<()>,
 }
 
 /// Rows a filter was tried on.
@@ -1418,12 +1436,18 @@ pub(super) fn plan(op: &LogicalOperator) -> Option<Box<GpuScanPlan>> {
         GpuMode::Force => false,
     };
     let scan = scan_of(op)?;
-    let (gpu, start) = if auto {
+    let (opening, start) = if auto {
         scan.where_faster()?
     } else {
-        (Gpu::get()?, scan.start())
+        Gpu::get()?;
+        (None, scan.start())
     };
-    Some(Box::new(GpuScanPlan { scan, gpu, start, auto }))
+    Some(Box::new(GpuScanPlan {
+        scan,
+        opening: Mutex::new(opening),
+        start,
+        auto,
+    }))
 }
 
 /// What a GPU would have to do in place of `op`, if it is an aggregate over a table that it can run.
@@ -1779,7 +1803,7 @@ static PREPARING: AtomicBool = AtomicBool::new(false);
 impl Scan {
     /// The GPU and what the scan starts from, where it is expected to be faster; `None` where it is not. Where only the
     /// kernel is missing, a thread compiles it meanwhile, for the next time: no query waits for that.
-    fn where_faster(&self) -> Option<(&'static Gpu, Start)> {
+    fn where_faster(&self) -> Option<(Option<Receiver<()>>, Start)> {
         // the GPUs that Vulkan ran on so far are slower than the CPU beside them (§12.11), and those of Intel Macs not measured
         if !GpuMode::AUTO_BY_DEFAULT {
             return None;
@@ -1794,6 +1818,22 @@ impl Scan {
         if rows < AUTO_MIN_SLOW_ROWS || (rows < AUTO_MIN_ROWS && !few_threads && !self.has_many_groups()) {
             return None;
         }
+        let cold = self.is_cold(&*source, &groups).ok()??;
+        // opening it takes long, and hardly any of the CPU's time: it goes on while the sample is read
+        let opening = if cold {
+            if temporary::current().planned_limit() < FIRST_RUN_MIN_MEMORY || !self.first_run_is_faster(rows, 1.0) {
+                return None;
+            }
+            let opening = self.open()?;
+            // the blocks of the sample, which one thread would take long to read; an error is the query's to find
+            let sampled = SAMPLE_GROUPS.min(groups.len());
+            let threads = temporary::current().threads();
+            let group = |at: usize| groups[at * groups.len() / sampled];
+            workers::parts(threads, sampled, |at| self.find(&*source, group(at)).map(|_| ())).ok()?;
+            Some(opening)
+        } else {
+            None
+        };
         // an error is the query's to find
         let start = self.sample(&*source, &groups).ok()??;
         let passing_rows = (rows as f64 * start.passing) as usize;
@@ -1819,13 +1859,65 @@ impl Scan {
         if !faster {
             return None;
         }
+        if let Some(Opening { shape, ready }) = opening {
+            return (self.first_run_is_faster(rows, start.passing) && shape.send(start.shape.clone()).is_ok())
+                .then_some((Some(ready), start));
+        }
         match Gpu::opened() {
-            Some(gpu) if gpu.scanner().is_compiled(&self.query, &start.shape).ok()? => Some((gpu, start)),
+            Some(gpu) if gpu.scanner().is_compiled(&self.query, &start.shape).ok()? => Some((None, start)),
             _ => {
-                self.prepare(start.shape);
+                let _ = self.open()?.shape.send(start.shape);
                 None
             }
         }
+    }
+
+    /// Whether some of the row groups [`Self::sample`] looks at are on disk; `None` where they are on a network.
+    fn is_cold(&self, source: &dyn TableSource, groups: &[usize]) -> Result<Option<bool>> {
+        let mut cold = false;
+        let sampled = SAMPLE_GROUPS.min(groups.len());
+        for at in 0..sampled {
+            for input in &self.inputs {
+                match source.column_place(groups[at * groups.len() / sampled], input.column)? {
+                    ColumnPlace::Memory => {}
+                    ColumnPlace::Disk => cold = true,
+                    ColumnPlace::Remote => return Ok(None),
+                }
+            }
+        }
+        Ok(Some(cold))
+    }
+
+    /// Whether the GPU is expected to be faster than the CPU though it has to read the blocks from disk, and to be opened or
+    /// have the kernel compiled meanwhile: by about how long both take, in
+    /// milliseconds, for `rows` rows, of which `passing` pass the filter. Nanoseconds a row for one thread: 1 to read a column
+    /// (less where the filter leaves few rows), 0.8 for a sum, 1 to 12 to find the group (§12.34).
+    fn first_run_is_faster(&self, rows: usize, passing: f64) -> bool {
+        let filter = self.query.filter.as_ref();
+        let tested = |c: usize| filter.is_some_and(|f| f.0.contains(&Op::Column(c as u8)));
+        let inputs = self.inputs.len();
+        let read = (0..inputs)
+            .map(|c| if tested(c) { 1.0 } else { 0.4 + 0.6 * passing })
+            .sum::<f64>();
+        let group = if self.has_computed_key() {
+            12.0
+        } else if self.has_many_groups() {
+            8.0
+        } else {
+            self.keys.len().min(2) as f64
+        };
+        let cpu = read + passing * (0.8 * self.query.sums.len() as f64 + group);
+        // four fast cores, and others that do less than half as much beside them
+        let threads = temporary::current().threads() as f64;
+        let working = threads.min(4.0) + 0.4 * (threads - 4.0).max(0.0);
+        let cpu = rows as f64 * cpu / working / 1e6;
+        let start = if Gpu::opened().is_some() {
+            FIRST_RUN_OPENED
+        } else {
+            FIRST_RUN_CLOSED
+        };
+        let gpu = start + rows as f64 * inputs as f64 * (0.1 + 0.3 / threads) / 1e6;
+        cpu > FIRST_RUN_MARGIN * gpu
     }
 
     /// Whether its keys alone tell of many groups: strings are not known yet.
@@ -1914,13 +2006,6 @@ impl Scan {
         let filter = self.query.filter.as_ref();
         let reads = |c: usize| filter.is_some_and(|f| f.0.contains(&Op::Column(c as u8)));
         let sampled = SAMPLE_GROUPS.min(groups.len());
-        for at in 0..sampled {
-            for input in &self.inputs {
-                if source.column_place(groups[at * groups.len() / sampled], input.column)? != ColumnPlace::Memory {
-                    return Ok(None);
-                }
-            }
-        }
         let mut unreadable = 0;
         for at in 0..sampled {
             let group = groups[at * groups.len() / sampled];
@@ -1978,26 +2063,39 @@ impl Scan {
         Ok(fits(&self.query, start.shape.groups(), self.table.row_count()).then_some(start))
     }
 
-    /// Opens the GPU and compiles the kernel for batches of `shape` on a thread of its own, one at a time. Another GPU than an
-    /// Apple chip's, such as a virtual machine's, counts as one that failed.
-    fn prepare(&self, shape: Shape) {
+    /// Opens the GPU on a thread of its own, one at a time, which then compiles the kernel for batches of the shape it is
+    /// sent. Another GPU than an Apple chip's, such as a virtual machine's, counts as one that failed.
+    fn open(&self) -> Option<Opening> {
         if PREPARING.swap(true, Ordering::Acquire) {
-            return;
+            return None;
         }
+        let (shape, shapes) = channel::<Shape>();
+        let (done, ready) = channel();
         let query = self.query.clone();
         let started = std::thread::Builder::new()
             .name("pintail-gpu-compile".into())
             .spawn(move || {
-                let compiled = Gpu::get()
-                    .is_some_and(|gpu| gpu.is_apple_silicon() && gpu.scanner().compile(&query, &shape).is_ok());
-                if !compiled {
+                let gpu = Gpu::get().filter(|gpu| gpu.is_apple_silicon());
+                // none comes where the sample rules the GPU out
+                let shape = shapes.recv();
+                let failed = match (gpu, shape) {
+                    (Some(gpu), Ok(shape)) => gpu.scanner().compile(&query, &shape).is_err(),
+                    (gpu, _) => gpu.is_none(),
+                };
+                if failed {
                     GPU_FAILED.store(true, Ordering::Relaxed);
                 }
                 PREPARING.store(false, Ordering::Release);
+                if !failed {
+                    // the query may be gone
+                    let _ = done.send(());
+                }
             });
         if started.is_err() {
             PREPARING.store(false, Ordering::Release);
+            return None;
         }
+        Some(Opening { shape, ready })
     }
 
     /// The column of `input` in a row group as it is stored, where the GPU can read it.
@@ -2143,6 +2241,8 @@ type Scanned<T> = std::result::Result<T, Stop>;
 const NOT_FOR_GPU: &str = "a string column without a small dictionary, a NULL the statistics do not know of, or a -0.0";
 const NO_PLACE: &str = "rows in no group the GPU knows";
 const NO_MEMORY: &str = "no memory for the table of its groups";
+const NO_ROOM_FOR_BLOCKS: &str = "no memory for the blocks of its batches";
+const NOT_READY: &str = "the GPU was not ready in time";
 const NO_ROOM: &str = "no memory for the values the CPU decodes for it";
 const MANY_GROUPS: &str = "more groups than the GPU has sums for";
 
@@ -2507,19 +2607,55 @@ impl GpuScanPlan {
         }
     }
 
+    /// The GPU, once it is open.
+    fn gpu() -> Scanned<&'static Gpu> {
+        Gpu::opened().ok_or(Stop::Unfit(NOT_READY))
+    }
+
+    /// Where a thread still opens the GPU, reads what the scan needs into memory meanwhile. Waits no longer than
+    /// the CPU would take for a good part of the query: that then finds the blocks in memory.
+    fn read_until_open(&self, source: &dyn TableSource, groups: &[usize], threads: usize) -> Scanned<()> {
+        let Some(opening) = self.opening.lock().take() else {
+            return Ok(());
+        };
+        for groups in groups.chunks(threads.max(1)) {
+            interrupt::check()?;
+            match opening.try_recv() {
+                Ok(()) => return Ok(()),
+                Err(TryRecvError::Disconnected) => return Err(Stop::Gpu("it did not open".into())),
+                Err(TryRecvError::Empty) => {}
+            }
+            workers::parts(threads, groups.len(), |at| {
+                self.scan.find(source, groups[at]).map(|_| ())
+            })?;
+        }
+        let rows: usize = groups.iter().map(|&group| source.group_rows(group)).sum();
+        let until = Instant::now() + Duration::from_nanos((rows * FIRST_RUN_WAIT / threads.max(1)) as u64);
+        loop {
+            interrupt::check()?;
+            match opening.recv_timeout(Duration::from_millis(5).min(until.saturating_duration_since(Instant::now()))) {
+                Ok(()) => return Ok(()),
+                Err(RecvTimeoutError::Disconnected) => return Err(Stop::Gpu("it did not open".into())),
+                Err(RecvTimeoutError::Timeout) if Instant::now() >= until => return Err(Stop::Unfit(NOT_READY)),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
     /// [`Self::run`], where a hash table has at least `1 << places` places.
     fn run_with(&self, places: u32) -> Scanned<(Output, usize, f64)> {
         let scan = &self.scan;
         let source = scan.table.source().ok_or(Stop::Unfit("the rows are in memory"))?;
-        let scanner = self.gpu.scanner();
+        let threads = temporary::current().threads();
+        let groups = scan.groups(&*source);
+        self.read_until_open(&*source, &groups, threads)?;
+        let scanner = Self::gpu()?.scanner();
         // dropped after the batches under way, which give their buffers back to the scanner
         let _let_go = LetGo(scanner);
         let mut entries = self.start.entries.clone();
         let mut shape = self.start.shape.clone();
         let mut progress = Progress::default();
         let mut pending: VecDeque<UnderWay<'_>> = VecDeque::new();
-        let threads = temporary::current().threads();
-        let groups = scan.groups(&*source);
         let first = {
             let mut shape = shape.clone();
             scan.lay_out(&entries, &mut shape);
@@ -2626,7 +2762,7 @@ impl GpuScanPlan {
     /// A table for all batches of `shape`, and what it holds of the query's memory. A hash table has `1 << places` places.
     fn table(&self, shape: &Shape, places: u32) -> Scanned<Filling> {
         let query = &self.scan.query;
-        let scanner = self.gpu.scanner();
+        let scanner = Self::gpu()?.scanner();
         let bytes = GroupTable::bytes(query, shape, places).unwrap_or(usize::MAX);
         if !fits(query, shape.groups(), self.scan.table.row_count()) || bytes > scanner.max_table_bytes() {
             return Err(Stop::Unfit(MANY_GROUPS));
@@ -2708,7 +2844,7 @@ impl GpuScanPlan {
 
     /// Makes `batch` hold a column of a row group.
     fn place(&self, input: &Input, found: Found, batch: &mut Batch, entries: &mut Entries) -> Scanned<Placed> {
-        let scanner = self.gpu.scanner();
+        let scanner = Self::gpu()?.scanner();
         let column = match found {
             Found::Packed(column) => column,
             Found::Values(values) => return Ok(Placed::Values(scanner.values(batch, &values).map_err(Stop::Gpu)?)),
@@ -2844,6 +2980,10 @@ impl PhysicalGpuScan {
         }
         let (output, ran) = match self.plan.run() {
             Ok((output, batches, seconds)) => (output, Ran::OnGpu { batches, seconds }),
+            // the batches under way kept their blocks in memory, which the CPU's plan does without
+            Err(Stop::Error(error)) if error.kind == ErrorKind::OutOfMemory => {
+                (self.run_fallback()?, Ran::OnCpu(NO_ROOM_FOR_BLOCKS.into()))
+            }
             Err(Stop::Error(error)) => return Err(error),
             Err(Stop::Full(_)) => (self.run_fallback()?, Ran::OnCpu(MANY_GROUPS.into())),
             Err(Stop::Unfit(why)) => (self.run_fallback()?, Ran::OnCpu(why.into())),
@@ -2876,7 +3016,7 @@ impl PhysicalOperator for PhysicalGpuScan {
     }
     fn explain_details(&self) -> Vec<String> {
         let mut details = vec![
-            format!("GPU: {}", self.plan.gpu.name()),
+            format!("GPU: {}", Gpu::opened().map_or("not open yet", Gpu::name)),
             format!("Table: {}", self.plan.scan.table.name),
         ];
         match &*self.ran.lock() {

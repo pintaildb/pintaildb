@@ -231,6 +231,8 @@ pub struct QueryMemory {
     force_spill: std::sync::atomic::AtomicBool,
     /// `gpu`: whether aggregates may run on the GPU, a [`GpuMode`]
     gpu: std::sync::atomic::AtomicU8,
+    /// while a query is planned, the `memory_limit` it will have ([`with_gpu`])
+    planned_limit: AtomicUsize,
     /// what the query reads its tables by, if others may change them before it ends
     snapshot: std::sync::OnceLock<Arc<super::snapshot::QuerySnapshot>>,
 }
@@ -310,6 +312,7 @@ impl QueryMemory {
             encrypt_files: std::sync::atomic::AtomicBool::new(false),
             force_spill: std::sync::atomic::AtomicBool::new(false),
             gpu: std::sync::atomic::AtomicU8::new(GpuMode::Off as u8),
+            planned_limit: AtomicUsize::new(0),
             snapshot: std::sync::OnceLock::new(),
         })
     }
@@ -359,6 +362,11 @@ impl QueryMemory {
 
     pub fn set_gpu(&self, mode: GpuMode) {
         self.gpu.store(mode as u8, Ordering::Relaxed);
+    }
+
+    /// While a query is planned, the `memory_limit` it will have: [`Self::limit`] is not its own yet.
+    pub fn planned_limit(&self) -> usize {
+        self.planned_limit.load(Ordering::Relaxed)
     }
 
     pub fn gpu(&self) -> GpuMode {
@@ -1013,17 +1021,19 @@ pub fn with_threads<T>(threads: usize, f: impl FnOnce() -> T) -> T {
 }
 
 /// Runs `f` with `mode` as the `gpu` of this thread's [`current`], and `threads` threads, as [`with_threads`]: how many the
-/// CPU has tells whether the GPU is faster.
-pub fn with_gpu<T>(mode: GpuMode, threads: usize, f: impl FnOnce() -> T) -> T {
-    struct Restore(Arc<QueryMemory>, GpuMode);
+/// CPU has tells whether the GPU is faster. `limit` is the `memory_limit` the query will have.
+pub fn with_gpu<T>(mode: GpuMode, threads: usize, limit: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(Arc<QueryMemory>, GpuMode, usize);
     impl Drop for Restore {
         fn drop(&mut self) {
             self.0.set_gpu(self.1);
+            self.0.planned_limit.store(self.2, Ordering::Relaxed);
         }
     }
     let memory = current();
-    let _restore = Restore(Arc::clone(&memory), memory.gpu());
+    let _restore = Restore(Arc::clone(&memory), memory.gpu(), memory.planned_limit());
     memory.set_gpu(mode);
+    memory.planned_limit.store(limit, Ordering::Relaxed);
     with_threads(threads, f)
 }
 
