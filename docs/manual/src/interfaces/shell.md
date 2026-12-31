@@ -519,7 +519,13 @@ Permission Error: Cannot access file "cities.csv" - file system operations are d
 ## Editing, history and keys
 
 At a terminal, the shell has a line editor. The commands you type are kept in `~/.pintaildb_history` (set
-`PINTAILDB_HISTORY` to use another file), and Up and Down move through them. `.help shortcuts` lists the keys:
+`PINTAILDB_HISTORY` to use another file), and Up and Down move through them. Each one is saved as it starts.
+
+Ctrl+C stops the query or dot command that is running, and the shell goes on with your data in place. If the work does not
+stop, pressing Ctrl+C three times quits the shell. In a script, or with `-c` or `-f`, Ctrl+C ends the program.
+In version 0.4.1, Ctrl+C still ends the shell; this comes with a later version.
+
+`.help shortcuts` lists the keys:
 
 | Keys | What they do |
 |---|---|
