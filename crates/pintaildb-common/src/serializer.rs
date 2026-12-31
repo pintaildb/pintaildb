@@ -2100,7 +2100,19 @@ fn read_unbound_type(d: &mut BinaryDeserializer<'_>) -> Result<LogicalType> {
     }
     sql += &crate::types::sql_identifier(&name);
     if !modifiers.is_empty() {
-        let modifiers = modifiers.iter().map(Value::try_to_string).collect::<Result<Vec<_>>>()?;
+        // a text, such as a value of an ENUM, in quotes
+        let modifiers = modifiers
+            .iter()
+            .map(|modifier| {
+                let text = modifier.try_to_string()?;
+                let is_text = !modifier.is_null() && modifier.logical_type().id() == LogicalTypeId::Varchar;
+                Ok(if is_text {
+                    format!("'{}'", text.replace('\'', "''"))
+                } else {
+                    text
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         sql += &format!("({})", modifiers.join(", "));
     }
     Ok(LogicalType::unbound(sql))
