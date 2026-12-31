@@ -502,12 +502,29 @@ pub fn expression(stored: g::ParsedExpression) -> Result<Expr> {
         K::WindowExpression(e) => window(e)?,
         K::TypeExpression(e) => ExprKind::Type(ast::TypeExpr {
             name: qualified_name(e.catalog, e.schema, e.type_name, e.qualified_name),
-            children: expressions(e.children)?,
+            children: e.children.into_iter().map(type_parameter).collect::<Result<_>>()?,
         })
         .into(),
     };
     result.alias = stored.alias;
     Ok(result)
+}
+
+/// A parameter of a type: a number, as the 3 of `FLOAT[3]`, is written as one, whatever type the file gives it.
+fn type_parameter(stored: Child) -> Result<Expr> {
+    let stored = stored.ok_or_else(|| corrupt("a type has no parameter"))?;
+    if let g::ParsedExpressionKind::ConstantExpression(constant) = &stored.kind
+        && stored.alias.is_empty()
+        && let Some(value) = constant
+            .value
+            .as_ref()
+            .filter(|value| !value.is_null() && value.logical_type().is_integral())
+        && let Ok(number) = value.try_to_string()?.parse::<i64>()
+        && number >= 0
+    {
+        return Ok(Expr::constant(ast::Literal::integer(number)));
+    }
+    expression(*stored)
 }
 
 fn sample(stored: g::SampleOptions) -> Result<ast::SampleOptions> {
