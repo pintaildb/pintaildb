@@ -822,7 +822,7 @@ fn read_log(path: &Path, suffix: &str, buffer: &BufferManager) -> Result<Option<
                 Some(cache) if cache.enabled() => {
                     read_log_cached(&text, suffix.trim_start_matches('.'), cache).map(Some)
                 }
-                _ => files::read_file(&text, files::Compression::Uncompressed).map(Some),
+                _ => files::with_database_files(|| files::read_file(&text, files::Compression::Uncompressed)).map(Some),
             },
             _ => Ok(None),
         };

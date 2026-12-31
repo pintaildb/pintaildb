@@ -69,13 +69,11 @@ impl From<FileSeen> for Seen {
 }
 
 /// The files of a run on a worker: those of this machine, and the remote ones it was granted.
-pub(crate) fn granted_files(files: StatementFiles, granted: Arc<GrantedFiles>) -> Result<StatementFiles> {
+pub(crate) fn granted_files(mut files: StatementFiles, granted: Arc<GrantedFiles>) -> Result<StatementFiles> {
     let file_system = VirtualFileSystem::new();
     file_system.register(granted)?;
-    Ok(StatementFiles {
-        file_system: Arc::new(file_system),
-        ..files
-    })
+    files.file_system = Arc::new(file_system);
+    Ok(files)
 }
 
 /// The server of a URL: its scheme and authority.

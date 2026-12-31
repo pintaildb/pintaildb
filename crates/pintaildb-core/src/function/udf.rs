@@ -336,6 +336,14 @@ pub trait TableUdf: Send + Sync {
     /// `CTableFunctionBind`. An error is a binder error of the query.
     fn bind(&self, input: TableUdfBindInput) -> Result<TableUdfBinding>;
 
+    /// The files, patterns and folders the call names, as it names them. With `enable_external_access` off the binder
+    /// refuses those that are not allowed before the function sees them, with the error of its own readers. A function
+    /// that names none here is still refused what it opens, lists or looks up through
+    /// [`crate::execution::file_system`]; one that reads files in another way has to name them.
+    fn files(&self, _input: &TableUdfBindInput) -> Vec<String> {
+        Vec::new()
+    }
+
     /// `TableFunction::bind_replace`: a query bound in place of the call, asked before [`TableUdf::bind`]; `None`
     /// (the default) binds the function itself. A COPY FROM never asks it.
     fn bind_replace(&self, _input: &TableUdfBindInput) -> Result<Option<TableUdfReplacement>> {
@@ -720,6 +728,11 @@ impl UserFunctions {
         }
         aggregate.insert(key, Arc::new(set));
         Ok(())
+    }
+
+    /// The names of the registered table functions.
+    pub fn table_names(&self) -> Vec<String> {
+        self.table.read().keys().cloned().collect()
     }
 
     /// `CreateTableFunctionInfo` with `ALTER_ON_CONFLICT`: the overloads join those of the name; one with the
