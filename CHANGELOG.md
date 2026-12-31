@@ -2,8 +2,56 @@
 
 ## Unreleased
 
+### Changes that may need attention
+
+- **Changes that 0.2 can't read are no longer lost.** This took a file that PintailDB 0.3 or later, or DuckDB, had written, whose
+  program ended before it could save everything, with values of `EXPORT_STATE` among the changes. Up to 0.2.8, such a file opened
+  without the changes after them, and closing it deleted these for good. Now it is refused with an error and left as it is. A log
+  that a crash cut off opens as before.
+
+  **What to do:** open the file with 0.3 or later, which reads all the rows, and remove the values of `EXPORT_STATE` there:
+  `ALTER TABLE t DROP COLUMN s; CHECKPOINT;`, or drop the table that has them. To keep the results, first save them in a column of
+  their own with `finalize(s)`. Then 0.2 opens the file. Opening and closing it with 0.3 alone isn't enough
+  ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
+
 ### Fixes
 
+- **A statement that reads a second database could return, store, change or delete the wrong rows, in versions up to 0.2.8
+  (seen in 0.1.5, 0.2.8, 0.3.3 and 0.4.0).** It took a statement that reads an attached database besides the one it works on,
+  and another connection of the same program that saved a change to one of them while the statement was starting. `SELECT`,
+  `INSERT ... SELECT`, `CREATE TABLE ... AS`, `COPY ... TO`, `UPDATE`, `DELETE` and `MERGE` were all affected, also inside
+  `BEGIN` and `COMMIT`; after a `DELETE`, a lookup by a key could end with an internal error. Statements that use a single
+  database aren't affected. An `INSERT` into a temporary table that reads an attached database counts as two databases. Now a
+  statement reads each of the other databases as it was at one moment, however much is saved meanwhile.
+
+  **What to check:** every table that such a statement filled or changed, and every file it wrote with `COPY`, while another
+  connection wrote to one of the databases. Compare them with their source, or make them again. Rows that were deleted by
+  mistake can only be found by comparing with a backup or the source. **Until you can update,** don't let other connections
+  write while a statement reads several databases. Or copy the other table first, as a statement of its own, and query the
+  copy: `CREATE TEMP TABLE x AS SELECT * FROM other.d`. All tables in that `SELECT` have to be in one database, also those
+  behind a view, so make one new temporary table for each database. `INSERT INTO` a temporary table that exists already isn't
+  safe ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
+
+  Two things change with this fix:
+  - An explicit `CHECKPOINT` of a database fails if another connection's query still reads that database beside a second one
+    and an `UPDATE` was committed there since the query began, as it did before beside an open transaction. Run it again
+    later, or use `FORCE CHECKPOINT`, which waits. Automatic checkpoints are left to a later commit then.
+  - In rare nested statements, such as a query that a callback or a function runs inside another one, waiting for a busy
+    database ends after about 10 seconds with an error; the statement can then be run again.
+- An `UPDATE` of an `INTERVAL`, also one in a `STRUCT`, to one that counts as equal, such as from `1 month` to `30 days`, is no longer lost
+  when the database is saved. The old value could be back after the file was opened again (seen in 0.2.2, 0.2.8, 0.3.3 and 0.4.0). If you
+  changed intervals in this way, look at them after updating PintailDB, and run the `UPDATE` again where the old value is back
+  ([#333](https://github.com/pintaildb/pintaildb/pull/333)).
+- A saved view or macro with `lag(x, 2)` or `lead(x, 2)` keeps its result in files of a storage version before `v2.0.0`,
+  which includes files made by DuckDB 1.x. After a save, it gave the offset, here `2`, instead of `NULL` for rows without a
+  value; with a default as well, it ended with an error. Table data was never affected. Views damaged by earlier versions work
+  again when the file is opened, except those that still say "No function matches ... 'lag(...)'": create these again with
+  `CREATE OR REPLACE` and the text you first wrote, not the one the database shows, which has wrong arguments
+  ([#321](https://github.com/pintaildb/pintaildb/pull/321)).
+- **Generated columns read the wrong column after an earlier column was dropped,** until the file was opened again. `INSERT` failed
+  with an internal error or checked another column, so it could refuse good rows and store rows from which the generated column
+  can't be computed. **What to check:** if reading the generated column fails, correct or delete such rows by their other columns
+  ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 - With a low `memory_limit` and several threads, a query that read Parquet files could end with `Out of Memory` now and then,
   although tables in memory could have made room for it. No results were wrong. This affects all versions up to 0.2.8
   ([#325](https://github.com/pintaildb/pintaildb/pull/325)).

@@ -549,3 +549,96 @@ fn a_catalog_that_can_not_be_read_leaves_the_file_as_it_was() {
     }
     assert!(sizes[3] <= sizes[1], "{sizes:?}");
 }
+
+/// Uses of `lead` and `lag` over a table `t` with the integers `i` from 0 to 3 and one NULL in `n`.
+const LEAD_AND_LAG: [&str; 10] = [
+    "lead(i) OVER (ORDER BY i)",
+    "lag(i, 2) OVER (ORDER BY i)",
+    "lead(i, 2) OVER (ORDER BY i)",
+    "lag(i, 1, 0) OVER (ORDER BY i)",
+    "lag(i, 2, 2) OVER (ORDER BY i)",
+    "lag(i, -1) OVER (ORDER BY i)",
+    "lead(i, -1, -7) OVER (ORDER BY i)",
+    "lag(n, 1 IGNORE NULLS) OVER (ORDER BY i)",
+    "lag(n, 1, 9 IGNORE NULLS) OVER (ORDER BY i)",
+    "lag(i, 1 + 1, i * 10) OVER (PARTITION BY i % 2 ORDER BY i)",
+];
+
+/// The view and the macros of each use give the rows that the use itself does, and an error for those in `unclear`.
+fn lead_and_lag_are_right(c: &mut Connection, saved: &str, unclear: &[usize]) {
+    for (at, used) in LEAD_AND_LAG.iter().enumerate() {
+        if unclear.contains(&at) {
+            for sql in [
+                format!("SELECT x FROM view{at}"),
+                format!("SELECT x FROM rows{at}()"),
+                format!("SELECT value{at}(i, n) FROM t"),
+            ] {
+                let error = error(c, &sql);
+                assert!(error.contains("No function matches"), "{used}, {sql}, {saved}: {error}");
+            }
+            continue;
+        }
+        let right = ask(c, &format!("SELECT {used} AS x FROM t ORDER BY i"));
+        for from in [format!("view{at}"), format!("rows{at}()")] {
+            let rows = ask(c, &format!("SELECT x FROM {from} ORDER BY i"));
+            assert_eq!(rows, right, "{used} in {from}, {saved}");
+        }
+        let rows = ask(c, &format!("SELECT value{at}(i, n) FROM t ORDER BY i"));
+        assert_eq!(rows, right, "{used} in value{at}, {saved}");
+    }
+}
+
+/// Files before v2.0.0 have the offset and the default of `lead` and `lag` apart from the other arguments.
+#[test]
+fn lead_and_lag_keep_their_arguments_in_each_storage_version() {
+    for version in ["v1.0.0", "v1.2.0", "v1.4.0", "v1.5.0", "v2.0.0"] {
+        let file = path(&format!("lag_{version}.db"));
+        let mut c = Database::open_in_memory().unwrap().connect().unwrap();
+        let attach = format!("ATTACH '{}' AS a (STORAGE_VERSION '{version}')", file.display());
+        let mut made = vec![
+            attach,
+            "USE a".to_string(),
+            "CREATE TABLE t AS SELECT range::INTEGER AS i, nullif(range, 1)::INTEGER AS n FROM range(4)".to_string(),
+        ];
+        for (at, used) in LEAD_AND_LAG.iter().enumerate() {
+            made.push(format!("CREATE VIEW view{at} AS SELECT i, {used} AS x FROM t"));
+            made.push(format!("CREATE MACRO rows{at}() AS TABLE SELECT i, {used} AS x FROM t"));
+            made.push(format!("CREATE MACRO value{at}(i, n) AS {used}"));
+        }
+        for sql in &made {
+            c.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        drop(c);
+        // each opening reads what the one before it saved
+        for time in 0..4 {
+            let mut c = open(&file);
+            lead_and_lag_are_right(&mut c, &format!("{version}, opened {time} times before"), &[]);
+            ask(&mut c, &format!("CREATE TABLE again{time}(i INTEGER)"));
+            ask(&mut c, "CHECKPOINT");
+        }
+    }
+}
+
+/// Files by 0.3.3, which wrote the offset and the default a second time, among the arguments: saved once, and four
+/// times, when each saving had added to them. A use whose offset and default are equal can then not be told from one
+/// without a default, which stays an error, until it is made again.
+#[test]
+fn lead_and_lag_that_were_saved_with_their_arguments_twice_are_read_right() {
+    for (name, unclear) in [
+        ("lag_saved_once.db", &[4][..]),
+        ("lag_saved_often.db", &[1, 2, 4, 5, 7]),
+    ] {
+        let file = lost_sides(name, name);
+        for time in 0..3 {
+            let mut c = open(&file);
+            lead_and_lag_are_right(&mut c, &format!("{name}, opened {time} times before"), unclear);
+            ask(&mut c, &format!("CREATE TABLE more{time}(i INTEGER)"));
+            ask(&mut c, "CHECKPOINT");
+        }
+        let mut c = open(&file);
+        let again = "CREATE OR REPLACE VIEW view4 AS SELECT i, lag(i, 2, 2) OVER (ORDER BY i) AS x FROM t";
+        ask(&mut c, again);
+        drop(c);
+        assert_eq!(ask(&mut open(&file), "SELECT x FROM view4 ORDER BY i"), "2, 2, 0, 1");
+    }
+}
