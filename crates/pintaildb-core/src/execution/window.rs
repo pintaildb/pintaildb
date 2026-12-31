@@ -3045,8 +3045,8 @@ mod tests {
         let handle = InterruptHandle::new();
         handle.interrupt();
         let state = InterruptState {
-            deadline: None,
             handle: Some(handle),
+            ..Default::default()
         };
         for threads in [1, 8] {
             let mut entries: Vec<u64> = (0..2000).rev().collect();
