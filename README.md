@@ -81,7 +81,7 @@ closest are Q22 (1.05× and 1.12×) and Q16 (1.14× and 1.07×). To run the quer
 
 ## Status
 
-Version 0.2.8. 6,019 of the 6,287 files of the SQL test suite that run pass (**95.7%**); the numbers per
+Version 0.2.9. 6,019 of the 6,287 files of the SQL test suite that run pass (**95.7%**); the numbers per
 directory are in [`docs/STATUS.md`](docs/STATUS.md). What is left is in
 [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md), and what changed in [`CHANGELOG.md`](CHANGELOG.md). To help, see
 [`CONTRIBUTING.md`](CONTRIBUTING.md).
