@@ -459,7 +459,8 @@ fn a_transaction_reads_the_other_database_the_same_again() {
     assert_eq!(rows(&mut connection, sql), ["101"]);
 }
 
-/// A database that is detached while a query reads it stays there for that query, and then its file can be opened again.
+/// A database that is detached while a query reads it stays there for that query. Then its file is closed, with a checkpoint
+/// also of what was updated meanwhile, and can be opened again.
 #[test]
 fn a_database_detached_meanwhile_is_read_to_the_end_and_closed() {
     let file = std::env::temp_dir().join(format!("reads_across_databases_{}.db", std::process::id()));
@@ -474,14 +475,16 @@ fn a_database_detached_meanwhile_is_read_to_the_end_and_closed() {
         &mut connection,
         "CREATE TABLE two.d AS SELECT range AS i, 1::BIGINT AS k FROM range(100)",
     );
-    let pause = pause_with(&database, "DETACH two");
+    let pause = pause_with(&database, "UPDATE two.d SET i = i + 1; DETACH two");
     connection.register_scalar_functions(pause_set(&pause)).unwrap();
     rows(&mut connection, "SET threads = 1");
-    let sql = "SELECT count(*) FROM (SELECT pause(k) AS k FROM one.first) AS f JOIN two.d AS d ON d.k = f.k";
-    assert_eq!(rows(&mut connection, sql), ["100"]);
+    let sql = "SELECT sum(d.i) FROM (SELECT pause(k) AS k FROM one.first) AS f JOIN two.d AS d ON d.k = f.k";
+    assert_eq!(rows(&mut connection, sql), ["4950"]);
     assert!(pause.called.load(Ordering::SeqCst));
+    let log = std::fs::metadata(format!("{path}.wal")).map_or(0, |log| log.len());
+    assert_eq!(log, 0);
     let mut other = Database::open(&path, false).unwrap().connect().unwrap();
-    assert_eq!(rows(&mut other, "SELECT count(*) FROM d"), ["100"]);
+    assert_eq!(rows(&mut other, "SELECT sum(i) FROM d"), ["5050"]);
     drop(other);
     let _ = std::fs::remove_file(&file);
 }
