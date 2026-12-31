@@ -15,7 +15,7 @@
   ([#347](https://github.com/pintaildb/pintaildb/pull/347)).
 - In the shell, `.edit` (or `\e`) opens a statement in your text editor and brings it back to the prompt, and `.history` lists
   earlier commands, of which the shell now keeps 1000 instead of 100
-  ([#PRNUM](https://github.com/pintaildb/pintaildb/pull/PRNUM)).
+  ([#396](https://github.com/pintaildb/pintaildb/pull/396)).
 - After each statement typed at the shell's prompt, a line says how many rows it gave or wrote and how long it took, such as
   `5 rows inserted in 3 ms`. `.status off` turns it off ([#395](https://github.com/pintaildb/pintaildb/pull/395)).
 - A long result at the prompt opens in a pager, `less` or what `PAGER` names, so that you can scroll and search it.
