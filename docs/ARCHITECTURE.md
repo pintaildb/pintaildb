@@ -127,6 +127,14 @@ A statement goes `parse_ast` → `Binder` (bound expressions, `LogicalOperator` 
   their columns, then a comparison with the rows of the row format that hold them; threads' tables
   merge by partition of that hash, and past the memory limit rows spill by it. Otherwise groups are
   found by sort key; min, max and DISTINCT compare sort keys.
+- `count(DISTINCT x)` of an integer by groups above a join (TPC-H Q16) is planned as two aggregates, one that leaves each
+  value of a group once and one that counts them. `execution::distinct_counts` does both in one step where it can: a thread
+  finds the group by the join's build row, so texts of the build side are hashed and compared once per build row at most, and
+  keeps the group's number and the value in 64 bits. Many groups, values past 42 bits and rows past `memory_limit` go to the two
+  aggregates, also half way through. A large build side is made into dictionaries for this only where each thread
+  meets its rows twice or more on average (`PhysicalOperator::set_groups_joined`), as told from the sizes of the
+  tables: with each row met once, that cost more than it saved. Where the plan narrows the values
+  for the lower aggregate and widens them again above it, the two aggregates stay.
 - **Settings** are generated from the C++ baseline's `settings.json` (`tools/generate_settings.py`) with
   their aliases, types, scopes and defaults, and kept per database and per connection.
   Settings that only tune performance, storage, extensions or logging are stored; the

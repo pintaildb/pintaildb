@@ -202,6 +202,42 @@ fn compare_joined_strings(
     Ok(true)
 }
 
+/// A cast of integers of the rows of a join's build side to other integers, done once per build row for all the chunks
+/// that have them, so that they still are known by their build row after it (the groups of an aggregate). `None` where it
+/// fails for a build row, which may be one that no row asks for: then the rows are cast as they come.
+fn cast_joined_integers(source: &Vector, ty: &LogicalType, count: usize, mode: CastMode) -> Result<Option<Vector>> {
+    let integer = |ty: &LogicalType| {
+        use LogicalTypeId::*;
+        matches!(
+            ty.id(),
+            TinyInt | SmallInt | Integer | BigInt | UTinyInt | USmallInt | UInteger | UBigInt
+        )
+    };
+    let Some((sel, child, cache)) = source.dictionary_hashes() else {
+        return Ok(None);
+    };
+    if !integer(source.logical_type()) || !integer(ty) || !cache.worth_deriving(count) {
+        return Ok(None);
+    }
+    // a byte that no other name starts with, then the mode and the type
+    let name = format!("\u{11}{} {ty:?}", matches!(mode, CastMode::Try));
+    let derived = cache.derived(name.as_bytes(), || {
+        let mut values = Vector::new(ty.clone(), cache.rows().max(1));
+        Ok(match cast_vector(child, &mut values, cache.rows(), mode) {
+            Ok(()) => values,
+            // stands for the failure, so that the next chunk does not try again
+            Err(_) => Vector::constant_null(ty.clone()),
+        })
+    })?;
+    Ok(derived
+        .filter(|(values, _)| values.vector_type() == VectorType::Flat)
+        .map(|(mut values, cache)| {
+            values.slice(sel, count);
+            values.set_dictionary_hashes(cache);
+            values
+        }))
+}
+
 /// `expr`, a call of `function`, of one column of the rows of a join's build side and constants: the function runs once
 /// per build row for all the chunks that have them (`ExecuteFunctionState::output_dictionary`). `None` for other
 /// arguments, and for a function that can fail, which must only see the rows that are asked for, or that gives
@@ -1333,6 +1369,9 @@ fn cast(expr: &BoundExpr, input: &DataChunk, mut result: Vector) -> Result<Vecto
     let count = input.len();
     let source = execute(child, input)?;
     let mode = if *try_cast { CastMode::Try } else { CastMode::Strict };
+    if let Some(joined) = cast_joined_integers(&source, &expr.return_type, count, mode)? {
+        return Ok(joined);
+    }
     // `HandleCastError::AssignError`: a cast that fails names the column it casts (`cast_source`), and says
     // where it is (`CastParameters::query_location`)
     cast_vector(&source, &mut result, count, mode).map_err(|mut error| {
