@@ -2,9 +2,70 @@
 
 ## Unreleased
 
+### Changes that may need attention
+
+- In the shell, `help`, `exit` and `quit` need the dot again: `.help`, `.exit`, `.quit`. In 0.4.0 they also worked without it
+  ([#324](https://github.com/pintaildb/pintaildb/pull/324)).
+- A statement that reads several databases waits while another connection writes to one of them. A query that a function runs
+  within another query waits for about 10 seconds and then fails with `Cannot read database "x" now`; it can be run again.
+  Until now both read on at once, which could give wrong rows ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
+- An explicit `CHECKPOINT` of a database fails if another connection's query still reads that database beside a second one, and
+  an `UPDATE` was committed there since the query began, as it did before beside an open transaction. Run it again later, or
+  use `FORCE CHECKPOINT`, which waits. Automatic checkpoints are left to a later commit then
+  ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
+
+### Performance
+
+- On Macs with Apple silicon, large aggregates over a table in a database file use the GPU from their first run on, where that
+  is faster: the first run of TPC-H Q1 at scale 10 takes 168 instead of 759 ms
+  with one thread, and 110 instead of 147 with eight
+  ([#323](https://github.com/pintaildb/pintaildb/pull/323)).
+- The rows of a query over a materialized CTE go straight on to the join, aggregate or table that reads them, where they were
+  stored first and then read by one thread. TPC-H Q22 takes less time on several threads
+  ([#318](https://github.com/pintaildb/pintaildb/pull/318)).
+- A query that filters a table by the same long `IN` list twice, once with more conditions, reads the table once. With faster
+  `substring(x, 1, 2)`, semi and anti joins and reading of compressed texts, TPC-H Q22 takes about half the time on one thread
+  ([#313](https://github.com/pintaildb/pintaildb/pull/313)).
+
+### Fixes
+
+- **Wrong rows with several databases:** a statement that reads tables of two or more databases could read, change, delete or
+  copy rows that its `WHERE` leaves out, if another connection committed to one of them while it ran, inside `BEGIN` too. A
+  lookup by an index could stop with `index out of bounds`. 0.2.8, 0.3.3 and 0.4.0 have this fault. Each database is now read
+  as it was at one moment ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
+- An `UPDATE` of an `INTERVAL`, also one in a `STRUCT`, to one that counts as equal, such as from `1 month` to `30 days`, is no longer lost
+  when the database is saved. The old value could be back after the file was opened again (seen in 0.2.2, 0.2.8, 0.3.3 and 0.4.0). If you
+  changed intervals in this way, look at them after updating PintailDB, and run the `UPDATE` again where the old value is back
+  ([#333](https://github.com/pintaildb/pintaildb/pull/333)).
+
+## 0.4.0
+
+**Highlights**
+
+- **Aggregates on the GPU:** on Macs with Apple silicon, large aggregates over a table in a database file run on the GPU by default where that is faster, many with millions of groups too. Once a query has run a few times, a sum over 20 million rows by 5 million possible keys takes 34 instead of 88 ms with 8 threads on an Apple M1 Pro, and 102 instead of 743 ms with one.
+- **More machine learning in SQL:** logistic regression with several classes, linear discriminant analysis, and models from XGBoost files, without Python.
+- **Faster lists, structs and texts:** casts, slices, `CASE` and `list` work on whole columns and are often 3 to 40 times as fast.
+- **Faster `GROUP BY`** over keys with many millions of values: often 1.5 to 7 times as fast with several threads. A few cases are slower; they stand under Performance.
+- **PintailDB in the browser, a trial:** it compiles to WebAssembly and has a JavaScript API. It has been tried in Chromium only and has to be built from source.
+- **The shell** shows what is in a table or file with `.summary`, and in which columns files differ with `.files`. It is also a Docker image now: `docker run --rm -it pintaildb/pintaildb-cli`. Tab completes the arguments of its commands and the columns of tables and files.
+
+**Before you update**
+
+- **Your database files work as before.** The format is the same as in 0.3 and 0.2, and those versions can open files that 0.4.0 has written, with one exception that 0.3.0 introduced: versions before 0.3.0 can't open files with saved `EXPORT_STATE` values, or, after a crash, open them without some of the rows (see the next point).
+- **Open a file that wasn't closed cleanly, for example after a crash, with the version that wrote it, and close it there first.** If such a file has saved `EXPORT_STATE` values, 0.2.8 opens it without an error but leaves out tables and rows, and they are lost for good once 0.2.8 saves the file. This is so for files of 0.3 and 0.4.
+- **Rust:** the crate `pintaildb-main` is now `pintaildb-database`. If you only use `pintaildb`, nothing changes. `pintaildb-main` 0.4.0 still works, passes everything on to the new crate and is its last version.
+- **`DROP ... CASCADE` deletes more tables, with their rows.** `DROP TYPE a CASCADE` also deletes tables that use a type made of `a`, in other schemas too, and also after the file was opened again. `DROP MACRO ... CASCADE` deletes the tables whose `DEFAULT` or `CHECK` uses the macro. Without `CASCADE`, both are refused.
+- **The `BEARER_TOKEN` of an `http` secret is sent now.** Earlier versions accepted it but ignored it. Without a `SCOPE`, it goes to every web address that you read: give the secret a `SCOPE` for the server that the token is for.
+- **A redirect to `//name/path` goes to the server `name`.** Earlier versions took it for a path of the first server.
+- **A `DEFAULT` can't contain a query any more,** such as `DEFAULT ((SELECT 1))`. Files that have one still open; `ALTER TABLE t ALTER c DROP DEFAULT` removes it.
+- **`CREATE INDEX` refuses keys that depend on the day or the time zone,** such as `age(t)`.
+- **Window functions keep to `memory_limit` where `temp_directory` is `''`.** A query that went past the limit unnoticed can now end with an out-of-memory error. Set a `temp_directory` or raise `memory_limit`.
+- **The GPU is used by default on Apple silicon.** `SET gpu = 'off'` turns it off.
+- **Saved states of different aggregates can't be mixed any more** in `UNION ALL`, `CASE`, `COALESCE` and lists, where they gave wrong numbers. An index that does so in an older file has to be dropped before its table is written.
+
 ### Breaking changes
 
-- The crate `pintaildb-main` is now `pintaildb-database`. Rust programs that depend on it directly use the new name in `Cargo.toml` and in `use` lines; the `pintaildb` crate is unchanged ([#259](https://github.com/pintaildb/pintaildb/pull/259)).
+- The crate `pintaildb-main` is now `pintaildb-database`. Rust programs that depend on it directly use the new name in `Cargo.toml` and in `use` lines; the `pintaildb` crate is unchanged. `pintaildb-main` 0.4.0 still works and is its last version: it only passes everything on ([#259](https://github.com/pintaildb/pintaildb/pull/259)).
 
 ### Documentation
 
@@ -91,7 +152,11 @@
 - JOIN USING and NATURAL JOIN work between tables of the same name in different schemas ([#237](https://github.com/pintaildb/pintaildb/pull/237)).
 - Filters and join conditions that call `nextval` or `random` run once for each row the query says, also where a join, a materialized CTE or a constant condition stands beside them ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
 - A cast in an aggregate, of a STRUCT field or in `UNNEST` no longer fails because of a value in a row that a join or a filter leaves out ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
-- Correlated subqueries, the first rows of each partition and filters no longer take `-0.0` for `0.0`, or one NaN for one of the other sign, and files keep the sign of a column of NaNs ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
+- A correlated subquery sees the `-0.0` or NaN of its outer row, not an equal value of the inner table. The first rows of each
+  partition and filters no longer take `-0.0` for `0.0`, or one NaN for one of the other sign, and files keep the sign of a column
+  of NaNs. Known case: if the outer table has both `-0.0` and `0.0`, they still share one result, so
+  `SELECT k, (SELECT signbit(o.k) FROM i WHERE i.k = o.k AND i.j = o.j) FROM o` can say `true` for both
+  ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
 - `IS NULL` of a calculation on values that are not NULL, and `NULL BETWEEN` two calculations, no longer fail when the calculation overflows ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
 - Filters on a date above a window partitioned by a part of it no longer lose the rows with infinite dates ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
 - A filter on a cast to a UNION no longer turns an outer join into an inner one, which lost the rows without a match ([#241](https://github.com/pintaildb/pintaildb/pull/241)).
@@ -126,7 +191,7 @@
 - Parquet files whose footer says that they have no rows, though their row groups have some, give all rows also for lists, structs and maps ([#243](https://github.com/pintaildb/pintaildb/pull/243)).
 - In the notebook, Explain analyze, export, and a chart or filter of the whole result no longer run a statement again
   when it writes after `WITH`, such as `WITH c AS (...) INSERT ...`: each repeated the write ([#225](https://github.com/pintaildb/pintaildb/pull/225)).
-- Generated columns read the right columns after an earlier column is dropped, UPDATE refuses values they cannot be computed from, and they match a GROUP BY of their expression ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- Generated columns read the right columns after an earlier column is dropped. Until the file was opened again, INSERT failed with an internal error or checked another column: it could refuse good rows and store rows from which the generated column can't be computed. If reading the generated column fails, correct or delete such rows by their other columns. UPDATE refuses such values now, and generated columns match a GROUP BY of their expression ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
 - A database with an index whose key uses a temporary macro, or one of another database, can be written again after it is reopened; only the table of the index waits until the macro is there ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
 - Damaged database files give an error that names the damage in more cases, instead of an internal error, a wrong `NULL` or gigabytes of memory, and a committed change in the write-ahead log that can't be read is no longer dropped silently ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
 - In a transaction that adds a PRIMARY KEY to a table it wrote to, `ORDER BY` and `rank()` give the right order, and a foreign key on that table works ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
@@ -164,10 +229,6 @@
   takes less than half the memory. A few cases are slower with 8 or more threads or take more memory: 5M
   texts, nearly every one different, took 111 instead of 92 ms and 1.1 instead of 0.8 GB with 8 threads on an Apple M1 Pro
   ([#281](https://github.com/pintaildb/pintaildb/pull/281)).
-- On Macs with Apple silicon, large aggregates over a table in a database file use the GPU from their first run on, where that
-  is faster: the first run of TPC-H Q1 at scale 10 takes 168 instead of 759 ms
-  with one thread, and 110 instead of 147 with eight
-  ([#323](https://github.com/pintaildb/pintaildb/pull/323)).
 - On Macs with Apple silicon, `gpu = 'auto'` chooses better between CPU and GPU for `GROUP BY` with many groups: it goes by how
   many groups the table's statistics let it expect. Such queries over 20M rows often take about half the time
   ([#308](https://github.com/pintaildb/pintaildb/pull/308)).

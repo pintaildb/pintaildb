@@ -799,11 +799,6 @@ impl Shell {
                 }
                 break;
             };
-            // `help`, `exit` and `quit` alone at the prompt mean the dot commands
-            let line = match bare_command(&line) {
-                Some(command) if interactive && sql.is_empty() => command.to_string(),
-                _ => line,
-            };
             if interactive && line == "\u{3}" {
                 // Ctrl-C: the statement typed so far is dropped
                 sql.clear();
@@ -1055,15 +1050,6 @@ pub trait LineSource {
         false
     }
     fn add_history(&mut self, _entry: &str) {}
-}
-
-/// The dot command a line means that is only the word `help`, `exit` or `quit`: no SQL statement starts
-/// with one of them.
-fn bare_command(line: &str) -> Option<&'static str> {
-    let word = line.trim().trim_end_matches(';').trim_end();
-    [".help", ".exit", ".quit"]
-        .into_iter()
-        .find(|command| word.eq_ignore_ascii_case(&command[1..]))
 }
 
 /// Input from a file or a pipe.
@@ -1782,16 +1768,6 @@ mod tests {
         assert!(!sql_is_complete("select $$ ; "));
         assert!(sql_is_complete("select $x$ ; $x$;"));
         assert!(!sql_is_complete("select 1"));
-    }
-
-    #[test]
-    fn help_exit_and_quit_need_no_dot() {
-        assert_eq!(bare_command("help"), Some(".help"));
-        assert_eq!(bare_command("  EXIT; "), Some(".exit"));
-        assert_eq!(bare_command("quit ;"), Some(".quit"));
-        assert_eq!(bare_command("exit 1"), None);
-        assert_eq!(bare_command("select help"), None);
-        assert_eq!(bare_command(""), None);
     }
 
     #[test]
