@@ -594,6 +594,12 @@ At a terminal, the shell has a line editor. The commands you type are kept in `~
 `PINTAILDB_HISTORY` to use another file), and Up and Down move through them. Each one is saved as it starts. The shell keeps
 the last 1000.
 
+A command that carries a password or a key is not written to that file: `CREATE SECRET`, a value given for a name such as
+`password`, `token` or `secret_access_key`, or an address like `postgres://user:password@host`. Up and `.history` still have it
+until you leave the shell. A command that only mentions such a word, such as `SELECT password_hash FROM users`, is saved. The
+shell can't recognize every secret, for example one in the `VALUES` of an `INSERT`, and what is already in the file stays there
+until you delete it. Version 0.4.1 saves every command; this comes with a later version.
+
 `.history` lists them with numbers, and `.history 10` only the last ten. `.edit` opens the statement you are typing, or else the
 last one, in a text editor, and `.edit 12` opens number 12 of that list; `\e` is short for `.edit`. Save and close the editor, and
 the text is back at the prompt: change it further, or press Enter to run it. If the editor ends with an error (`:cq` in vi), the

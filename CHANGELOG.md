@@ -4,6 +4,8 @@
 
 ### New features
 
+- The shell no longer writes commands that carry a password or a key, such as `CREATE SECRET`, to its history file. What is in
+  the file already stays there ([#398](https://github.com/pintaildb/pintaildb/pull/398)).
 - The shell suggests the rest of an earlier command in grey as you type. Right takes it over, Alt+Right one word of it, and
   `.render_completion off` turns this off. `.highlight off` now also applies to what is typed after it
   ([#352](https://github.com/pintaildb/pintaildb/pull/352)).
