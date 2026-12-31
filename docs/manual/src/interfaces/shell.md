@@ -211,6 +211,7 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 | `.output ?FILE?` | send output to FILE, or back to the screen with no FILE |
 | `.once FILE` | send the next result only to FILE |
 | `.excel` | open the next result in your spreadsheet program |
+| `.status on\|off` | print the rows and the time after each statement you type (default on) |
 | `.timer on\|off` | print how long each statement took |
 | `.changes on\|off` | print how many rows each statement changed |
 
@@ -469,6 +470,18 @@ SELECT 1234567.891 AS x, 9876543210 AS y;
 ```
 
 ## Time a query
+
+After each statement you type at the prompt, the shell prints how many rows it gave or wrote, and the time it ran, without the
+time to show the result:
+
+```text,no-check
+memory D INSERT INTO items FROM range(5);
+5 rows inserted in 3 ms
+```
+
+Only a terminal gets this line, not a file, a pipe, `-c` or `.read`. In modes such as `csv` or `json` it follows only statements
+that give no rows, so you can copy a result as it is. `.status off` turns it off.
+Version 0.4.1 doesn't have this yet; it comes with a later version.
 
 `.timer on` prints the time each statement took: the wall-clock time (`real`) and the CPU time of the process
 (`user`, `sys`), in seconds. `.timer on DIGITS` sets how many decimals the real time has (default 3).

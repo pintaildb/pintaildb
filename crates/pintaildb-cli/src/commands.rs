@@ -692,6 +692,15 @@ const COMMANDS: &[Command] = &[
         Some(""),
     ),
     cmd(
+        "status",
+        2,
+        Some(toggle_status),
+        "on|off",
+        "Show the rows and the time after each statement typed at the prompt (default on)",
+        0,
+        Some(""),
+    ),
+    cmd(
         "summary",
         2,
         Some(show_summary),
@@ -2333,6 +2342,12 @@ fn show_tables(shell: &mut Shell, args: &[String]) -> CommandResult {
         tables.push(table);
     }
     shell.render_table_metadata(&tables);
+    CommandResult::Success
+}
+
+/// `.status`.
+fn toggle_status(shell: &mut Shell, args: &[String]) -> CommandResult {
+    shell.status = shell.string_to_bool(&args[1]);
     CommandResult::Success
 }
 
