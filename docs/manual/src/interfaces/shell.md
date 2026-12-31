@@ -523,6 +523,7 @@ At a terminal, the shell has a line editor. The commands you type are kept in `~
 
 Ctrl+C stops the query or dot command that is running, and the shell goes on with your data in place. If the work does not
 stop, pressing Ctrl+C three times quits the shell. In a script, or with `-c` or `-f`, Ctrl+C ends the program.
+In version 0.4.1, Ctrl+C still ends the shell; this comes with a later version.
 
 `.help shortcuts` lists the keys:
 
