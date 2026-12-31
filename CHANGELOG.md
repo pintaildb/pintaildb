@@ -14,16 +14,22 @@
   use `FORCE CHECKPOINT`, which waits. Automatic checkpoints are left to a later commit then
   ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
 
+### New features
+
+- The shell shows a picture of a pintail when it starts in a terminal with colors. `.startup_text version` or
+  `.startup_text none` in `~/.pintaildbrc` turns it off; the command did nothing until now
+  ([#344](https://github.com/pintaildb/pintaildb/pull/344)).
+
 ### Performance
 
-- A query with `GROUP BY` of a key and other columns of the same table, then `ORDER BY` and a small `LIMIT`, groups by the key
-  alone and reads the other columns only for the rows it keeps, where no two rows of the table share a key. TPC-H Q10 takes
-  about half the time
-  ([#319](https://github.com/pintaildb/pintaildb/pull/319)).
 - On Macs with Apple silicon, large aggregates over a table in a database file use the GPU from their first run on, where that
   is faster: the first run of TPC-H Q1 at scale 10 takes 168 instead of 759 ms
   with one thread, and 110 instead of 147 with eight
   ([#323](https://github.com/pintaildb/pintaildb/pull/323)).
+- A query with `GROUP BY` of a key and other columns of the same table, then `ORDER BY` and a small `LIMIT`, groups by the key
+  alone and reads the other columns only for the rows it keeps, where no two rows of the table share a key. TPC-H Q10 takes
+  about half the time
+  ([#319](https://github.com/pintaildb/pintaildb/pull/319)).
 - The rows of a query over a materialized CTE go straight on to the join, aggregate or table that reads them, where they were
   stored first and then read by one thread. TPC-H Q22 takes less time on several threads
   ([#318](https://github.com/pintaildb/pintaildb/pull/318)).
@@ -48,6 +54,11 @@
   when the database is saved. The old value could be back after the file was opened again (seen in 0.2.2, 0.2.8, 0.3.3 and 0.4.0). If you
   changed intervals in this way, look at them after updating PintailDB, and run the `UPDATE` again where the old value is back
   ([#333](https://github.com/pintaildb/pintaildb/pull/333)).
+
+### Documentation
+
+- Homebrew installs the shell and the C library on macOS and Linux: `brew install pintaildb/tap/pintaildb`. Each release
+  updates it ([#330](https://github.com/pintaildb/pintaildb/pull/330)).
 
 ## 0.4.0
 

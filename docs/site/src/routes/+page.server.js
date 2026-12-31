@@ -25,6 +25,7 @@ const INSTALL = {
 		code: 'wget -qO- https://pintaildb.github.io/pintaildb/install.sh | bash\npintaildb',
 		lang: 'bash'
 	},
+	homebrew: { label: 'Homebrew', code: 'brew install pintaildb/tap/pintaildb\npintaildb', lang: 'bash' },
 	rust: { label: 'Rust', code: '[dependencies]\npintaildb = { git = "https://github.com/pintaildb/pintaildb" }', lang: 'toml' }
 };
 
