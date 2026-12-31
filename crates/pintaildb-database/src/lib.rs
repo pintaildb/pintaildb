@@ -3794,8 +3794,9 @@ impl ClientContext {
         Ok(memory)
     }
 
-    /// The `gpu` setting.
-    fn gpu_mode(&self) -> pintaildb_core::execution::temporary::GpuMode {
+    /// Whether queries may use the GPU: the `gpu` setting, or where nobody set it, the environment's `PINTAILDB_GPU`, which
+    /// `current_setting` does not tell.
+    pub fn gpu_mode(&self) -> pintaildb_core::execution::temporary::GpuMode {
         let set = settings::user_setting("gpu", &self.home.settings.read(), &self.settings);
         let text = set.and_then(|value| value.try_to_string().ok());
         pintaildb_core::execution::temporary::GpuMode::of_setting(text.as_deref())

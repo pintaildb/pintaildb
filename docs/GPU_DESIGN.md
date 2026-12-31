@@ -1685,5 +1685,14 @@ query for one day of `lineitem` takes 52 ms instead of 51 with 4 threads and 86 
 made that 64 instead of 56, so all of them do. With a file that is not in the system's cache Q1 takes 255 ms either way,
 and three processes at once take 370 ms instead of 412 (the slowest of 9: 457 instead of 425).
 
-Opening the GPU with the database file instead would save the 70 ms where a query follows later. It is not done: a process that forks
-right after it connected could then crash, as Apple's libraries do not allow a fork while they start.
+Opening the GPU with the database file instead would save the 70 ms where a query follows later. The library does not do it: a process that forks
+right after it connected could then crash, as Apple's libraries do not allow a fork while they start. The shell does, at its
+prompt only (§12.35).
+
+### 12.35 The shell opens the GPU ahead (2026-12-31)
+
+At the prompt, the shell has a thread open the GPU (`gpu_scan::open_ahead`) once a database file of 256 MiB or more is open and `gpu` is
+`auto`; `.open` does the same later. A query that comes sooner waits for the rest of the same opening. Input from a pipe, `-c` and `-f` do not
+do it, nor does the library. At a terminal, with SF10 and 8 threads, Q1 typed a second after the
+prompt takes 75 ms instead of 117, and 105 instead of 107 typed at once. The prompt comes as soon as before, leaving at once takes 2 ms,
+and the shell holds about 6 MB more. The shell starts other programs with `posix_spawn`, which needs no fork.

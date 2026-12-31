@@ -405,6 +405,13 @@ impl Connection {
         self.context.query_ends(sql, keep)
     }
 
+    /// Whether queries choose by themselves to run on the GPU: `gpu` is `auto`, by the setting or by the environment. For the
+    /// shell, which then opens it ahead.
+    #[doc(hidden)]
+    pub fn gpu_is_automatic(&self) -> bool {
+        self.context.gpu_mode() == pintaildb_core::execution::temporary::GpuMode::Auto
+    }
+
     /// Parses `sql` as [`Self::query`] would before running it: each statement with its text, from where it starts to
     /// where the next one does. Run them with [`Self::query_parsed`], which parses nothing again. A parse error is
     /// what [`Self::query`] gives for it, and aborts an open transaction as that does.

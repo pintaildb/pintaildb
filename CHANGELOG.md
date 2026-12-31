@@ -147,6 +147,9 @@
 
 ### Performance
 
+- On Macs with Apple silicon, the shell starts the GPU in the background when you open a database file of 256 MB or more at its
+  prompt, so your first large query doesn't wait for it: TPC-H Q1 at scale factor 10 takes 75 ms instead of 117 with 8 threads
+  ([#NUM](https://github.com/pintaildb/pintaildb/pull/NUM)).
 - Short statements take less time, as settings are now found in a table of their names instead of by going through all of them for
   each one: a one-row `INSERT` into a database file about 10%, measured on Linux with the file on an SSD
   ([#302](https://github.com/pintaildb/pintaildb/pull/302)).

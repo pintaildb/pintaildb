@@ -17,6 +17,7 @@ use pintaildb::{Connection, Database, Error, QueryResult};
 /// Small blocks are cached per thread, large ones mappings of their own ([`pintaildb_common::alloc`]).
 #[global_allocator]
 static GLOBAL: pintaildb_common::alloc::PintailAllocator = pintaildb_common::alloc::PintailAllocator;
+use pintaildb_core::execution::gpu_scan;
 use pintaildb_parser::ast::Statement;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -157,6 +158,8 @@ pub struct Shell {
     /// `-unsigned`: LOAD takes extension files that are not signed
     pub allow_unsigned: bool,
     pub stdin_is_interactive: bool,
+    /// whether someone is typing at the prompt by now: what runs before it (files, commands) is over
+    pub at_prompt: bool,
     pub stdout_is_console: bool,
     /// the last result, which `.last` renders and the `_` replacement scan reads (`ShellScanLastResult`)
     pub last_result: Arc<Mutex<Option<Arc<QueryResult>>>>,
@@ -266,6 +269,7 @@ impl Shell {
             safe_mode: false,
             allow_unsigned: false,
             stdin_is_interactive: std::io::stdin().is_terminal(),
+            at_prompt: false,
             stdout_is_console: std::io::stdout().is_terminal(),
             last_result: Arc::new(Mutex::new(None)),
             program_name,
@@ -350,6 +354,15 @@ impl Shell {
         }
         self.eprint(&format!("ERROR: Not a boolean value: \"{arg}\". Assuming \"no\".\n"));
         false
+    }
+
+    /// At the prompt, has the GPU opened while the first query is typed, where the database is large enough for one to use
+    /// it: opening takes longer than many such queries. Tells whether it does.
+    pub fn open_gpu_ahead(&mut self) -> bool {
+        // (what is not a file is in memory, or on a network)
+        self.at_prompt
+            && self.conn().gpu_is_automatic()
+            && std::fs::metadata(&self.db_filename).is_ok_and(|file| gpu_scan::open_ahead(file.len()))
     }
 
     /// `ShellState::OpenDB`.
@@ -1739,6 +1752,8 @@ fn run() -> i32 {
     }
     let outcome = if shell.stdin_is_interactive {
         println!("{}\nEnter \".help\" for usage hints.", Shell::version());
+        shell.at_prompt = true;
+        shell.open_gpu_ahead();
         match Interactive::new(shell.highlighter.clone()) {
             Some(mut editor) => {
                 let outcome = shell.process_input(&mut editor, InputMode::Standard);
