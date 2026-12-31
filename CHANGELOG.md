@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- With a low `memory_limit` and several threads, a query no longer ends with `Out of Memory` when another thread is faster to
+  take the memory that cached blocks of a file made free ([#345](https://github.com/pintaildb/pintaildb/pull/345)).
+
 ## 0.2.9
 
 This release fixes faults that could give wrong rows or lose changes, so please update, above all if you use `ATTACH`, change
