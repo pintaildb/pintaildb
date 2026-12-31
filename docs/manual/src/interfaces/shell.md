@@ -13,12 +13,13 @@ pintaildb
 ```
 
 ```text
-v0.4.0 (pintaildb)
+v0.4.1 (pintaildb)
 Enter ".help" for usage hints.
 ```
 
 In a terminal with colors, a picture of a pintail comes first. To leave it out, put `.startup_text version` (only the
 version) or `.startup_text none` (nothing) into the file `.pintaildbrc` in your home folder.
+Version 0.4.1 doesn't have this yet; it comes with a later version.
 
 Type a statement and end it with a semicolon. A statement can span several lines: the shell runs it when you press
 Enter after the semicolon. Type `.quit` or `.exit`, or press Ctrl+D on an empty line, to leave.
@@ -520,7 +521,13 @@ Permission Error: Cannot access file "cities.csv" - file system operations are d
 ## Editing, history and keys
 
 At a terminal, the shell has a line editor. The commands you type are kept in `~/.pintaildb_history` (set
-`PINTAILDB_HISTORY` to use another file), and Up and Down move through them. `.help shortcuts` lists the keys:
+`PINTAILDB_HISTORY` to use another file), and Up and Down move through them. Each one is saved as it starts.
+
+Ctrl+C stops the query or dot command that is running, and the shell goes on with your data in place. If the work does not
+stop, pressing Ctrl+C three times quits the shell. In a script, or with `-c` or `-f`, Ctrl+C ends the program.
+In version 0.4.1, Ctrl+C still ends the shell; this comes with a later version.
+
+`.help shortcuts` lists the keys:
 
 | Keys | What they do |
 |---|---|
@@ -564,8 +571,19 @@ off as well with `.highlight off` or `NO_COLOR`.
 
 Tab completes what you are typing. At the start of a line that begins with `.` it completes dot commands. In SQL it
 completes keywords, table and column names, functions, and file names inside quotes (`FROM 'ci` becomes
-`FROM 'cities.csv'`). When one choice is clearly best, Tab takes it. When several tie, Tab fills in what they have in
-common, and a second Tab lists them.
+`FROM 'cities.csv'`). When only one choice fits, Tab takes it. When several fit, Tab fills in what they have in common, and a
+second Tab lists them, each with its type or with what it is:
+
+```text,no-check
+D SELECT * FROM items WHERE 
+id      integer       "name"  varchar       price   decimal(6,2)
+```
+
+Your own columns and tables come first. Once the query names its tables, only their columns are offered. Where nothing is
+typed yet, functions are left out: type the first letters to see them. Names that only resemble what you typed are offered
+when none starts with it.
+
+Version 0.4.1 lists more, in alphabetical order; this comes with a later version.
 
 The shell also completes:
 
