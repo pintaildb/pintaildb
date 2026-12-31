@@ -34,7 +34,7 @@
   changed intervals in this way, look at them after updating PintailDB, and run the `UPDATE` again where the old value is back
   ([#333](https://github.com/pintaildb/pintaildb/pull/333)).
 - With a low `memory_limit` and several threads, a query no longer ends with `Out of Memory` when another thread is faster to
-  take the memory that cached blocks of a file made free.
+  take the memory that cached blocks of a file made free ([#345](https://github.com/pintaildb/pintaildb/pull/345)).
 
 ### Documentation
 
