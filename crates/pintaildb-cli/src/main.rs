@@ -16,6 +16,7 @@ mod ranking;
 mod renderers;
 mod shortcuts;
 mod startup;
+mod status;
 mod table_metadata;
 mod words;
 
@@ -30,7 +31,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// `RenderMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +155,10 @@ pub struct Shell {
     /// `SHFLG_Newlines`: `.mode insert` writes newlines as they are
     pub newlines: bool,
     pub timer: bool,
+    /// `.status`: the rows and the time after a statement typed at the prompt
+    pub status: bool,
+    /// a line typed at the prompt runs
+    typed: bool,
     /// `timerDigits`: the decimals of the real time
     pub timer_digits: usize,
     /// the files `.read` is reading, innermost last
@@ -283,6 +288,8 @@ impl Shell {
             echo: false,
             newlines: false,
             timer: false,
+            status: true,
+            typed: false,
             timer_digits: 3,
             active_read_files: Vec::new(),
             count_changes: false,
@@ -680,12 +687,14 @@ impl Shell {
         }
         let ends = if exits { self.shown_ends(&statement) } else { None };
         // the shell reads the statement again to draw its result
+        let start = Instant::now();
         let result = self.interrupts.statement().and_then(|handle| {
             self.conn().with_interrupt(&handle, |conn| match ends {
                 Some(keep) => conn.query_parsed_ends(statement.clone(), text, keep),
                 None => conn.query_parsed(statement.clone(), text),
             })
         });
+        let elapsed = start.elapsed();
         let statement = &statement;
         let result = match result {
             Ok(result) => result,
@@ -712,9 +721,11 @@ impl Shell {
                     self.total_changes += count;
                 }
             }
+            self.print_status(written(statement, &result), elapsed);
             return true;
         }
         if result.column_count() == 0 || !returns_rows(statement, &result) {
+            self.print_status(written(statement, &result), elapsed);
             return true;
         }
         if self.mode == RenderMode::DuckBox
@@ -725,6 +736,7 @@ impl Shell {
         {
             self.render_describe(&table_name, &result);
             self.set_last_result(result);
+            self.print_status(status::Outcome::Done, elapsed);
             return true;
         }
         let rendered = match statement {
@@ -741,8 +753,26 @@ impl Shell {
         } else {
             self.render_result(mode, &result, false);
         }
+        let rows = result.row_count();
         self.set_last_result(result);
+        match mode {
+            RenderMode::Explain => self.print_status(status::Outcome::Done, elapsed),
+            RenderMode::DuckBox | RenderMode::Pretty => self.print_status(status::Outcome::Rows(rows), elapsed),
+            // the result as it is, to copy it
+            _ => {}
+        }
         true
+    }
+
+    /// The line after a statement typed at the prompt; `.timer on` prints its own.
+    fn print_status(&mut self, outcome: status::Outcome, elapsed: Duration) {
+        let to_console = matches!(self.out, Output::Stdout) && self.stdout_is_console;
+        if !self.typed || !self.status || self.timer || !to_console || self.interrupts.is_stopped() {
+            return;
+        }
+        let line = status::line(outcome, elapsed);
+        let line = self.highlighter.text(&line, highlight::HighlightElementType::Footer);
+        self.print(&format!("{line}\n"));
     }
 
     fn set_last_result(&mut self, result: QueryResult) {
@@ -910,7 +940,9 @@ impl Shell {
             }
             if sql[prior..].contains(';') && sql_is_complete(&sql) {
                 input.add_history(&sql);
+                self.typed = interactive;
                 errors += self.run_one_sql_line(&sql);
+                self.typed = false;
                 sql.clear();
                 self.after_command();
             } else if interactive
@@ -1057,6 +1089,18 @@ impl Shell {
     pub fn version() -> String {
         format!("v{} (pintaildb)", env!("CARGO_PKG_VERSION"))
     }
+}
+
+/// What a statement whose result isn't shown did: the rows it counted, if it counts them.
+fn written(statement: &Statement, result: &QueryResult) -> status::Outcome {
+    if result.names.len() == 1
+        && result.names[0] == "Count"
+        && result.row_count() == 1
+        && let Ok(count) = result.value(0, 0).try_to_string().unwrap_or_default().parse()
+    {
+        return status::Outcome::Changed(count, status::change(statement));
+    }
+    status::Outcome::Done
 }
 
 /// `StatementReturnType::QUERY_RESULT`: whether the statement's result is rows to show (the
