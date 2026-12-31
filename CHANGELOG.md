@@ -4,6 +4,12 @@
 
 ### New features
 
+- The shell suggests the rest of an earlier command in grey as you type. Right takes it over, Alt+Right one word of it, and
+  `.render_completion off` turns this off. `.highlight off` now also applies to what is typed after it
+  ([#352](https://github.com/pintaildb/pintaildb/pull/352)).
+- `exit`, `quit` or `help` typed without the dot at the prompt now says which command to use. In an unfinished statement, the
+  shell says that the statement has to end first
+  ([#352](https://github.com/pintaildb/pintaildb/pull/352)).
 - In the shell, Tab offers what fits: your columns and tables come first, only the columns of the tables the query names, and no
   operators or functions of the system before you type their first letters. The list shows the type of each column
   ([#347](https://github.com/pintaildb/pintaildb/pull/347)).

@@ -8,12 +8,14 @@ mod completion;
 mod context_completion;
 mod file_columns;
 mod highlight;
+mod hints;
 mod interrupt;
 mod ranking;
 mod renderers;
 mod shortcuts;
 mod startup;
 mod table_metadata;
+mod words;
 
 use pintaildb::{Connection, Database, Error, QueryResult};
 
@@ -167,6 +169,8 @@ pub struct Shell {
     /// `ShellHighlight`'s settings
     pub highlighter: highlight::Highlighter,
     pub stderr_is_console: bool,
+    /// `.render_completion`: the rest of a command of the history is suggested as one types
+    pub suggestions: bool,
     /// Ctrl+C while a typed line runs
     pub interrupts: interrupt::Interrupts,
     /// `.startup_text`: what is shown before the first prompt
@@ -285,6 +289,7 @@ impl Shell {
                 highlighter
             },
             stderr_is_console: std::io::stderr().is_terminal(),
+            suggestions: true,
             interrupts: interrupt::Interrupts::default(),
             startup_text: startup::StartupText::All,
         }
@@ -857,6 +862,13 @@ impl Shell {
                 }
                 continue;
             }
+            if interactive
+                && sql.is_empty()
+                && let Some(hint) = words::hint(&line)
+            {
+                println!("{hint}");
+                continue;
+            }
             let prior = sql.len();
             if sql.is_empty() {
                 sql.push_str(line.trim_start());
@@ -869,6 +881,11 @@ impl Shell {
                 errors += self.run_one_sql_line(&sql);
                 sql.clear();
                 self.after_command();
+            } else if interactive
+                && prior > 0
+                && let Some(hint) = words::hint_in_statement(&line)
+            {
+                println!("{hint}");
             } else if all_whitespace(&sql) {
                 if self.echo {
                     self.print(&format!("{sql}\n"));
@@ -1128,6 +1145,8 @@ struct EditorHelper {
     reader: std::cell::RefCell<Option<Connection>>,
     /// the lines of the statement before the one being edited, each with its `\n`
     pending: String,
+    /// whether the rest of a command of the history is suggested
+    suggestions: bool,
     /// what the last Tab offered, to find the inserted one again in `update`
     offered: std::cell::RefCell<Vec<completion::Completion>>,
 }
@@ -1182,7 +1201,27 @@ impl rustyline::completion::Completer for EditorHelper {
 }
 
 impl rustyline::hint::Hinter for EditorHelper {
-    type Hint = String;
+    type Hint = hints::Suggestion;
+
+    fn hint(&self, line: &str, pos: usize, ctx: &rustyline::Context<'_>) -> Option<hints::Suggestion> {
+        let history = ctx.history();
+        // without its color it would look typed; and Up and Down show whole commands
+        if !self.suggestions
+            || !self.highlighter.is_enabled()
+            || pos < line.len()
+            || ctx.history_index() != history.len()
+        {
+            return None;
+        }
+        let commands: Vec<_> = (0..history.len())
+            .rev()
+            .filter_map(|at| {
+                let found = history.get(at, rustyline::history::SearchDirection::Reverse);
+                Some(found.ok()??.entry)
+            })
+            .collect();
+        hints::suggestion(commands.iter().map(|command| command.as_ref()), &self.pending, line)
+    }
 }
 
 impl rustyline::validate::Validator for EditorHelper {}
@@ -1190,6 +1229,10 @@ impl rustyline::validate::Validator for EditorHelper {}
 impl rustyline::highlight::Highlighter for EditorHelper {
     fn highlight<'l>(&self, line: &'l str, _pos: usize) -> std::borrow::Cow<'l, str> {
         std::borrow::Cow::Owned(self.highlighter.highlight_sql(line))
+    }
+
+    fn highlight_hint<'h>(&self, hint: &'h str) -> std::borrow::Cow<'h, str> {
+        std::borrow::Cow::Owned(format!("\x1b[90m{hint}\x1b[0m"))
     }
 
     fn highlight_char(&self, _line: &str, _pos: usize, _kind: rustyline::highlight::CmdKind) -> bool {
@@ -1216,9 +1259,11 @@ impl Interactive {
             conn: std::cell::RefCell::new(None),
             reader: std::cell::RefCell::new(None),
             pending: String::new(),
+            suggestions: false,
             offered: std::cell::RefCell::new(Vec::new()),
         }));
         shortcuts::bind_shortcuts(&mut editor);
+        hints::bind_keys(&mut editor);
         let history = std::env::var("PINTAILDB_HISTORY").ok().or_else(|| {
             std::env::var("HOME")
                 .ok()
@@ -1236,6 +1281,9 @@ impl LineSource for Interactive {
         if let Some(helper) = self.editor.helper_mut() {
             *helper.conn.get_mut() = shell.conn.take();
             *helper.reader.get_mut() = shell.db.as_ref().and_then(|db| db.connect().ok());
+            // `.highlight` and the like may have changed them
+            helper.highlighter = shell.highlighter.clone();
+            helper.suggestions = shell.suggestions;
             helper.pending = if pending.is_empty() {
                 String::new()
             } else {
