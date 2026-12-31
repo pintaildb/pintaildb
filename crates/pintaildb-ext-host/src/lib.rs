@@ -2,12 +2,14 @@
 //! its entry point with the host's function table ([`HostApi`]), and turns what the extension registers into the
 //! engine's own user-defined functions, copy functions, replacement scans and settings.
 //!
-//! `LOAD` runs in `pintaildb-main`, which gives the loader a [`Registrar`] of the database being loaded into. A loaded
+//! `LOAD` runs in `pintaildb-database`, which gives the loader a [`Registrar`] of the database being loaded into. A loaded
 //! library is never unloaded. [`load_static`] runs the entry point of an extension linked into PintailDB itself, so
 //! that a compiled-in extension registers through the same ABI as a loaded one.
 //!
 //! `unsafe` in this crate is the FFI boundary only (CLAUDE.md §3): opening the library, calling through the ABI's
 //! function pointers, and turning the pointers that cross the ABI into safe types.
+
+#![cfg_attr(target_family = "wasm", allow(dead_code, unused_imports, unused_mut))]
 
 mod files;
 pub mod signing;
@@ -239,8 +241,18 @@ fn libraries() -> &'static Mutex<HashMap<PathBuf, ExtensionInitFn>> {
     LIBRARIES.get_or_init(Default::default)
 }
 
+/// A WASM build can open no libraries.
+#[cfg(not(any(unix, windows)))]
+pub fn load(path: &Path, _registrar: &Registrar, _policy: &LoadPolicy) -> Result<LoadedExtension> {
+    Err(io_error(format!(
+        "Extension \"{}\" could not be loaded: this build cannot load extensions",
+        path.display()
+    )))
+}
+
 /// Loads the extension in the file at `path` into the database of `registrar`, after [`check_file`]. A signed file
 /// is loaded from a private copy of the bytes that were checked.
+#[cfg(any(unix, windows))]
 pub fn load(path: &Path, registrar: &Registrar, policy: &LoadPolicy) -> Result<LoadedExtension> {
     let checked = check_file(path, policy)?;
     let footer = &checked.footer;

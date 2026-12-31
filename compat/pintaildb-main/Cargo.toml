@@ -1,0 +1,30 @@
+# The last version of `pintaildb-main`, which is now `pintaildb-database`: it re-exports the new crate, so that programs
+# with the old name in their Cargo.toml still build. Published once, with 0.4.0; not part of the workspace, as nothing here
+# uses it. Publish it after `pintaildb-database`: cargo publish --manifest-path compat/pintaildb-main/Cargo.toml
+[package]
+name = "pintaildb-main"
+description = "Renamed to pintaildb-database. This last version only re-exports it."
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.95"
+repository = "https://github.com/pintaildb/pintaildb"
+readme = "README.md"
+license = "MIT"
+
+[dependencies]
+pintaildb-database = { version = "0.4.0", path = "../../crates/pintaildb-database", default-features = false }
+
+[features]
+default = ["httpfs", "excel", "aws", "azure", "encodings", "inet", "avro", "iceberg", "fts", "ml"]
+httpfs = ["pintaildb-database/httpfs"]
+excel = ["pintaildb-database/excel"]
+aws = ["pintaildb-database/aws"]
+azure = ["pintaildb-database/azure"]
+encodings = ["pintaildb-database/encodings"]
+inet = ["pintaildb-database/inet"]
+avro = ["pintaildb-database/avro"]
+iceberg = ["pintaildb-database/iceberg"]
+fts = ["pintaildb-database/fts"]
+ml = ["pintaildb-database/ml"]
+
+[workspace]

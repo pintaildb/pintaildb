@@ -3,7 +3,7 @@
 //
 //! The table functions of the `tpch` and `tpcds` extensions that only return text:
 //! `tpch_queries`, `tpch_answers`, `tpcds_queries` and `tpcds_answers`. `CALL dbgen` and
-//! `CALL dsdgen` create and fill tables, so the client runs them (`pintaildb-main`'s `tpc` module).
+//! `CALL dsdgen` create and fill tables, so the client runs them (`pintaildb-database`'s `tpc` module).
 
 use super::{Binder, binder_error};
 use crate::planner::expression::BoundExpr;

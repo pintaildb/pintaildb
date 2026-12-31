@@ -1,0 +1,25 @@
+[package]
+name = "pintaildb-wasm"
+description = "PintailDB compiled to WebAssembly, with a JavaScript API for browsers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+# the module a page loads (cdylib); the program of main.rs is for trying the engine in node
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+arrow-ipc = { version = "60", default-features = false }
+# no built-in extension yet: httpfs, aws and azure need sockets, which a browser does not have
+pintaildb = { path = "../pintaildb", version = "=0.4.0", default-features = false }
+pintaildb-common.workspace = true
+pintaildb-database = { path = "../pintaildb-database", version = "=0.4.0", default-features = false }
+serde.workspace = true
+serde_json = "1"
+
+[lints]
+workspace = true

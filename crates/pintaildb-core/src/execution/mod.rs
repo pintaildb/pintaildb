@@ -1791,7 +1791,7 @@ impl Pipeline<'_> {
         direct: &[&Pipeline<'_>],
         me: usize,
     ) -> Result<()> {
-        let base = me << 40;
+        let base = me << morsel_order::PIPELINE_SHIFT;
         // an open-ended source has morsels until one is not there
         let open_ended = self.source.open_ended(&shared);
         let morsels = if open_ended { usize::MAX } else { morsels };

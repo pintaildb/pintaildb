@@ -41,7 +41,7 @@ literally, and anything about how data is held and changed at runtime was redesi
 | optimizer | `crates/pintaildb-core/src/optimizer` | `src/optimizer` |
 | planner | `crates/pintaildb-core/src/planner` | `src/planner` |
 | function | `crates/pintaildb-core/src/function` | `src/function`, `extension/core_functions` |
-| main | `crates/pintaildb-main`, `crates/pintaildb` | `src/main` |
+| main | `crates/pintaildb-database`, `crates/pintaildb` | `src/main` |
 | execution | `crates/pintaildb-core/src/execution` | `src/execution`, `src/parallel` |
 | storage | `crates/pintaildb-core/src/storage` | `src/storage` |
 | catalog | `crates/pintaildb-core/src/catalog` | `src/catalog`, `src/transaction` |

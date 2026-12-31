@@ -7,7 +7,7 @@ Apache Avro files for PintailDB. It adds the table functions `read_avro` (one fi
 and `avro_metadata`; a replacement scan so a query can name a file ending in `.avro` or `.avro.gz` directly
 (`FROM 'events.avro'`); and the copy function `avro` for `COPY ... TO ... (FORMAT avro)` (options `CODEC`,
 `ROOT_NAME`, `FIELD_IDS`, `METADATA`, `SANITIZE_FIELD_NAMES`) and `COPY ... FROM`. It reads and writes the Avro
-object container format itself, with the null, deflate, snappy, zstandard and bzip2 codecs. `pintaildb-main` registers
+object container format itself, with the null, deflate, snappy, zstandard and bzip2 codecs. `pintaildb-database` registers
 it on every new database when built with the `avro` feature; from Rust, `AvroReader` reads the chunks of one file.
 It builds on `pintaildb-core`'s function registry and file system and `pintaildb-common`'s vectors.
 

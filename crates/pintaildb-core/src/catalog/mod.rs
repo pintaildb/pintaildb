@@ -31,7 +31,7 @@ pub use fork::{CatalogVersions, Fork, RowVersions, TableOrigin, tick};
 pub use row_ids::{IdSet, MAX_ROW_ID, RowIds};
 pub use trigger::{TriggerCatalogEntry, TriggerEvent, TriggerForEach, TriggerTiming};
 pub use used_types::UsedType;
-pub(crate) use used_types::used_first;
+pub(crate) use used_types::{types_after_used, used_first};
 
 /// The name of the in-memory database's catalog.
 pub const DEFAULT_CATALOG: &str = "memory";

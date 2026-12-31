@@ -3,7 +3,7 @@
 //! (its repository @ fe7f60b, `src/inet_extension.cpp`, with the
 //! patches the C++ baseline applies to it).
 //!
-//! It is compiled in, as excel is: `pintaildb-main` registers it on every new database with the `inet` feature, and
+//! It is compiled in, as excel is: `pintaildb-database` registers it on every new database with the `inet` feature, and
 //! `LOAD inet` does nothing more. INET is a STRUCT under the name INET (as the extension's `RegisterType` makes
 //! it), so a database file either writes reads in the other; its comparison and order are those of the struct.
 //!

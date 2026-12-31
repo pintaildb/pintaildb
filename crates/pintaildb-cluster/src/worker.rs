@@ -23,8 +23,8 @@ use pintaildb_core::execution::exchange::{
 use pintaildb_core::execution::file_system::{StatementFiles, with_file_system};
 use pintaildb_core::execution::file_versions::SeenFiles;
 use pintaildb_core::execution::profiler::PlanReport;
+use pintaildb_database::{ClientContext, DatabaseInstance};
 use pintaildb_httpfs::GrantedFiles;
-use pintaildb_main::{ClientContext, DatabaseInstance};
 use prost::Message;
 use std::collections::HashMap;
 use std::net::SocketAddr;
