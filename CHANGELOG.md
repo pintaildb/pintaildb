@@ -33,6 +33,8 @@
   when the database is saved. The old value could be back after the file was opened again (seen in 0.2.2, 0.2.8, 0.3.3 and 0.4.0). If you
   changed intervals in this way, look at them after updating PintailDB, and run the `UPDATE` again where the old value is back
   ([#333](https://github.com/pintaildb/pintaildb/pull/333)).
+- With a low `memory_limit` and several threads, a query no longer ends with `Out of Memory` when another thread is faster to
+  take the memory that cached blocks of a file made free.
 
 ### Documentation
 
