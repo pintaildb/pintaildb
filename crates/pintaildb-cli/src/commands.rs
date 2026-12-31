@@ -1010,7 +1010,7 @@ fn set_thousand_sep(shell: &mut Shell, args: &[String]) -> CommandResult {
 }
 
 fn show_databases(shell: &mut Shell, _: &[String]) -> CommandResult {
-    match shell.conn().query("SELECT name, file FROM pragma_database_list") {
+    match shell.query("SELECT name, file FROM pragma_database_list") {
         Ok(result) => {
             let mut table = TableInfo {
                 table_name: "databases".to_string(),
@@ -1074,7 +1074,7 @@ fn dump_tables(shell: &mut Shell, args: &[String]) -> CommandResult {
          NOT LIKE 'pg_%' AND table_schema != 'information_schema' AND table_name IN (SELECT name FROM sqlite_schema \
          WHERE ({like}) AND type=='table') ORDER BY table_schema"
     );
-    if let Ok(result) = shell.conn().query(&schemas) {
+    if let Ok(result) = shell.query(&schemas) {
         for row in 0..result.row_count() {
             let schema = result.value(0, row).try_to_string().unwrap_or_default();
             shell.print(&format!(
@@ -1088,7 +1088,7 @@ fn dump_tables(shell: &mut Shell, args: &[String]) -> CommandResult {
         "SELECT name, type, sql FROM sqlite_schema WHERE ({like}) AND type=='table' AND sql NOT NULL ORDER BY \
          tbl_name='sqlite_sequence'"
     );
-    let rows = shell.conn().query(&tables).ok();
+    let rows = shell.query(&tables).ok();
     for row in 0..rows.as_ref().map_or(0, |r| r.row_count()) {
         let rows = rows.as_ref().expect("checked above");
         let get = |column: usize| rows.value(column, row).try_to_string().unwrap_or_default();
@@ -1098,7 +1098,6 @@ fn dump_tables(shell: &mut Shell, args: &[String]) -> CommandResult {
             continue;
         }
         let schema = shell
-            .conn()
             .query(&format!(
                 "SELECT table_schema FROM information_schema.tables WHERE table_name = {} AND \
                  table_type='BASE TABLE' ORDER BY (table_schema='main') DESC LIMIT 1",
@@ -1113,10 +1112,7 @@ fn dump_tables(shell: &mut Shell, args: &[String]) -> CommandResult {
             crate::renderers::quoted_identifier(&schema),
             crate::renderers::quoted_identifier(&table)
         );
-        let columns: Vec<String> = match shell
-            .conn()
-            .query(&format!("PRAGMA table_info={}", quoted_string(&qualified)))
-        {
+        let columns: Vec<String> = match shell.query(&format!("PRAGMA table_info={}", quoted_string(&qualified))) {
             Ok(info) => (0..info.row_count())
                 .map(|r| info.value(1, r).try_to_string().unwrap_or_default())
                 .collect(),
@@ -1150,7 +1146,7 @@ fn dump_tables(shell: &mut Shell, args: &[String]) -> CommandResult {
     // `RunTableDumpQuery`: the indexes, triggers and views
     let others =
         format!("SELECT sql FROM sqlite_schema WHERE ({like}) AND sql NOT NULL AND type IN ('index','trigger','view')");
-    match shell.conn().query(&others) {
+    match shell.query(&others) {
         Ok(result) => {
             for row in 0..result.row_count() {
                 let sql = result.value(0, row).try_to_string().unwrap_or_default();
@@ -1503,7 +1499,6 @@ fn import_data(shell: &mut Shell, args: &[String]) -> CommandResult {
         parameters.push(("ignore_errors".into(), "true".into()));
     }
     let exists = shell
-        .conn()
         .query(&format!(
             "SELECT 1 FROM pintaildb_tables() WHERE table_name = {} AND database_name = current_database() AND \
              schema_name = current_schema()",
@@ -1521,7 +1516,7 @@ fn import_data(shell: &mut Shell, args: &[String]) -> CommandResult {
         query += &format!(", {}={}", sql_identifier(key), quoted_string(value));
     }
     query.push(')');
-    if let Err(error) = shell.conn().query(&query) {
+    if let Err(error) = shell.query(&query) {
         shell.print_error(&format!(
             "Failed To Import Error: Failed to import from file '{file_name}'\n"
         ));
@@ -1576,7 +1571,7 @@ fn show_summary(shell: &mut Shell, args: &[String]) -> CommandResult {
 fn show_files(shell: &mut Shell, args: &[String]) -> CommandResult {
     let pattern = &args[1];
     let mut first_column = |query: String| -> Result<Vec<(String, String)>, String> {
-        let result = shell.conn().query(&query).map_err(|error| error.to_string())?;
+        let result = shell.query(&query).map_err(|error| error.to_string())?;
         let text = |column: usize, row: usize| result.value(column, row).try_to_string().unwrap_or_default();
         Ok((0..result.row_count())
             .map(|row| {
@@ -1661,7 +1656,7 @@ fn show_files(shell: &mut Shell, args: &[String]) -> CommandResult {
 
 /// Prints the first column of each row of `query`.
 fn run_list_query(shell: &mut Shell, query: &str) -> CommandResult {
-    match shell.conn().query(query) {
+    match shell.query(query) {
         Ok(result) => {
             let mut text = String::new();
             for row in 0..result.row_count() {
@@ -1828,7 +1823,6 @@ fn open_database(shell: &mut Shell, args: &[String]) -> CommandResult {
 /// `ExecuteSQLSingleValue`: the one value `sql` returns, or why there is not one.
 fn single_value(shell: &mut Shell, sql: &str) -> Result<String, String> {
     let result = shell
-        .conn()
         .query(sql)
         .map_err(|e| format!("Error: failed to evaluate --sql query '{sql}': {e}\n"))?;
     let statements = pintaildb_parser::parse_ast(sql).unwrap_or_default();
@@ -2071,7 +2065,7 @@ fn display_schemas(shell: &mut Shell, args: &[String]) -> CommandResult {
         query += " AND ";
     }
     query += "type!='meta' AND sql IS NOT NULL ORDER BY name";
-    match shell.conn().query(&query) {
+    match shell.query(&query) {
         Ok(result) => {
             let mut text = String::new();
             for row in 0..result.row_count() {
@@ -2170,10 +2164,12 @@ fn run_shell_command(shell: &mut Shell, args: &[String]) -> CommandResult {
     let quote = |a: &String| if a.contains(' ') { a.clone() } else { format!("\"{a}\"") };
     let command: Vec<String> = args[1..].iter().map(quote).collect();
     shell.flush();
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(command.join(" "))
-        .status();
+    let status = shell.interrupts.with_program(|| {
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(command.join(" "))
+            .status()
+    });
     match status {
         Ok(status) if !status.success() => {
             let code = status.code().unwrap_or(1);
@@ -2233,7 +2229,7 @@ fn show_tables(shell: &mut Shell, args: &[String]) -> CommandResult {
          pintaildb_constraints() WHERE constraint_type='PRIMARY KEY') c USING (table_oid, column_index) WHERE NOT \
          columns.internal{filters} GROUP BY ALL ORDER BY ALL"
     );
-    let result = match shell.conn().query(&query) {
+    let result = match shell.query(&query) {
         Ok(result) => result,
         Err(error) => {
             shell.print_error(&error.to_string());

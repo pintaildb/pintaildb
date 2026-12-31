@@ -2336,12 +2336,14 @@ name = "pintaildb-cli"
 version = "0.4.0"
 dependencies = [
  "libc",
+ "nix",
  "pintaildb",
  "pintaildb-common",
  "pintaildb-core",
  "pintaildb-notebook",
  "pintaildb-parser",
  "rustyline",
+ "tokio",
 ]
 
 [[package]]

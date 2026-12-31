@@ -25,6 +25,9 @@
 
 ### Fixes
 
+- In the shell, Ctrl+C stops the query or dot command that is running, and the shell goes on. It ended the whole shell, and a
+  database in memory with it. Commands are also saved to the history as they start, not only when the shell is left
+  ([#PRNUM](https://github.com/pintaildb/pintaildb/pull/PRNUM)).
 - **Wrong rows with several databases:** a statement that reads tables of two or more databases could read, change, delete or
   copy rows that its `WHERE` leaves out, if another connection committed to one of them while it ran, inside `BEGIN` too. A
   lookup by an index could stop with `index out of bounds`. 0.2.8, 0.3.3 and 0.4.0 have this fault. Each database is now read

@@ -60,9 +60,13 @@ fn json_text(value: &Value, ty: &LogicalType) -> Cell {
     cast_to_text(value)
 }
 
-pub fn convert(result: &QueryResult, json: bool) -> Converted {
+pub fn convert(result: &QueryResult, json: bool, interrupts: &crate::interrupt::Interrupts) -> Converted {
     let mut rows = Vec::with_capacity(result.row_count());
     for row in 0..result.row_count() {
+        // nothing more is printed of a stopped line
+        if interrupts.is_stopped() {
+            break;
+        }
         let cells = (0..result.column_count())
             .map(|column| {
                 let value = result.value(column, row);
@@ -231,7 +235,11 @@ fn is_integer_type(ty: &LogicalType) -> bool {
 
 /// Draws `result` in `mode` (anything but duckbox, describe and trash).
 pub fn render(shell: &Shell, mode: RenderMode, result: &QueryResult) -> String {
-    let converted = convert(result, matches!(mode, RenderMode::Json | RenderMode::JsonLines));
+    let converted = convert(
+        result,
+        matches!(mode, RenderMode::Json | RenderMode::JsonLines),
+        &shell.interrupts,
+    );
     match mode {
         RenderMode::Column | RenderMode::Table | RenderMode::Markdown | RenderMode::Box | RenderMode::Latex => {
             render_columns(shell, mode, converted)

@@ -8,6 +8,7 @@ mod completion;
 mod context_completion;
 mod file_columns;
 mod highlight;
+mod interrupt;
 mod renderers;
 mod shortcuts;
 mod table_metadata;
@@ -164,6 +165,8 @@ pub struct Shell {
     /// `ShellHighlight`'s settings
     pub highlighter: highlight::Highlighter,
     pub stderr_is_console: bool,
+    /// Ctrl+C while a typed line runs
+    pub interrupts: interrupt::Interrupts,
 }
 
 /// The output settings `PushOutputMode` saves: the mode, the shell flags it changes and the separators.
@@ -174,6 +177,9 @@ pub struct OutputMode {
     col_separator: String,
     row_separator: String,
 }
+
+/// How many bytes are printed between two looks at whether Ctrl+C was pressed.
+const PRINTED_AT_ONCE: usize = 16 * 1024;
 
 /// The program that opens a file with its default application.
 const OPEN_COMMAND: &str = if cfg!(windows) {
@@ -275,6 +281,7 @@ impl Shell {
                 highlighter
             },
             stderr_is_console: std::io::stderr().is_terminal(),
+            interrupts: interrupt::Interrupts::default(),
         }
     }
 
@@ -283,7 +290,15 @@ impl Shell {
         let result = match &mut self.out {
             Output::Stdout => {
                 let mut stdout = std::io::stdout().lock();
-                stdout.write_all(text.as_bytes())
+                // in pieces, so that Ctrl+C stops a long result; a short text, such as the time, is still printed
+                let mut pieces = text.as_bytes().chunks(PRINTED_AT_ONCE).enumerate();
+                pieces.try_for_each(|(index, piece)| {
+                    if index > 0 && self.interrupts.is_stopped() {
+                        self.interrupts.cut_output();
+                        return Ok(());
+                    }
+                    stdout.write_all(piece)
+                })
             }
             Output::File(file, _) => file.write_all(text.as_bytes()),
             Output::Off => Ok(()),
@@ -420,6 +435,12 @@ impl Shell {
         self.conn.as_mut().expect("opened above")
     }
 
+    /// Runs `sql` for a dot command. Ctrl+C stops it, and those the command would run after it.
+    pub fn query(&mut self, sql: &str) -> Result<QueryResult, Error> {
+        let handle = self.interrupts.statement()?;
+        self.conn().with_interrupt(&handle, |conn| conn.query(sql))
+    }
+
     /// `ShellState::SetOutputMode`.
     pub fn set_output_mode(&mut self, mode_name: &str, table: Option<&str>) -> bool {
         let n2 = mode_name.len();
@@ -540,6 +561,10 @@ impl Shell {
             }
             _ => renderers::render(self, mode, result),
         };
+        if self.interrupts.is_stopped() {
+            self.interrupts.cut_output();
+            return;
+        }
         self.print(&text);
     }
 
@@ -614,10 +639,12 @@ impl Shell {
         }
         let ends = if exits { self.shown_ends(&statement) } else { None };
         // the shell reads the statement again to draw its result
-        let result = match ends {
-            Some(keep) => self.conn().query_parsed_ends(statement.clone(), text, keep),
-            None => self.conn().query_parsed(statement.clone(), text),
-        };
+        let result = self.interrupts.statement().and_then(|handle| {
+            self.conn().with_interrupt(&handle, |conn| match ends {
+                Some(keep) => conn.query_parsed_ends(statement.clone(), text, keep),
+                None => conn.query_parsed(statement.clone(), text),
+            })
+        });
         let statement = &statement;
         let result = match result {
             Ok(result) => result,
@@ -779,6 +806,17 @@ impl Shell {
             if errors > 0 && self.bail_on_error(mode) && !interactive {
                 break;
             }
+            if interactive {
+                if self.interrupts.end_line() {
+                    self.eprint("\nInterrupted: the output is not complete.\n");
+                }
+            } else if self.interrupts.is_stopped() {
+                // Ctrl+C in a `.read` stops the file, also with `.bail off`
+                return InputOutcome {
+                    errors: errors.max(1),
+                    exit: false,
+                };
+            }
             self.flush();
             let Some(line) = input.next_line_in(self, &sql) else {
                 if interactive {
@@ -790,6 +828,9 @@ impl Shell {
                 // Ctrl-C: the statement typed so far is dropped
                 sql.clear();
                 continue;
+            }
+            if interactive {
+                self.interrupts.begin_line();
             }
             if sql.is_empty() && all_whitespace(&line) {
                 if self.echo {
@@ -853,7 +894,11 @@ impl Shell {
         if self.do_xdg_open {
             let mut command = open_command(&self.temp_file);
             let shown = format!("{} {}", OPEN_COMMAND, self.temp_file);
-            if command.status().is_ok_and(|status| status.success()) {
+            if self
+                .interrupts
+                .with_program(|| command.status())
+                .is_ok_and(|status| status.success())
+            {
                 // give the program time to read the file before the next command may delete it
                 std::thread::sleep(std::time::Duration::from_secs(2));
             } else {
@@ -1171,12 +1216,6 @@ impl Interactive {
         }
         Some(Self { editor, history })
     }
-
-    fn save_history(&mut self) {
-        if let Some(path) = &self.history {
-            let _ = self.editor.save_history(path);
-        }
-    }
 }
 
 impl LineSource for Interactive {
@@ -1215,6 +1254,10 @@ impl LineSource for Interactive {
 
     fn add_history(&mut self, entry: &str) {
         let _ = self.editor.add_history_entry(entry);
+        // at once, before the entry runs: the shell may be ended while it does
+        if let Some(path) = &self.history {
+            let _ = self.editor.append_history(path);
+        }
     }
 }
 
@@ -1727,9 +1770,10 @@ fn run() -> i32 {
         println!("{}\nEnter \".help\" for usage hints.", Shell::version());
         match Interactive::new(shell.highlighter.clone()) {
             Some(mut editor) => {
-                let outcome = shell.process_input(&mut editor, InputMode::Standard);
-                editor.save_history();
-                outcome
+                if std::io::stdin().is_terminal() {
+                    shell.interrupts.listen();
+                }
+                shell.process_input(&mut editor, InputMode::Standard)
             }
             None => shell.process_input(&mut ReaderInput(std::io::stdin().lock()), InputMode::Standard),
         }

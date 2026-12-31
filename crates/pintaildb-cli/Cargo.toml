@@ -18,6 +18,12 @@ pintaildb-notebook.workspace = true
 pintaildb-parser.workspace = true
 rustyline.workspace = true
 libc.workspace = true
+# hears Ctrl+C while a query runs
+tokio = { version = "1.54", features = ["rt", "signal"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# a pseudo-terminal for the tests of the prompt
+nix = { version = "0.31", default-features = false, features = ["term", "signal", "fs"] }
 
 [lints]
 workspace = true
