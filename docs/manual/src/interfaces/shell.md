@@ -256,9 +256,30 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 | `.display_colors` | show the colors you can use and their names |
 
 `.help` also lists commands that the shell accepts but that do nothing yet, or that print "unsupported in the current
-version of the CLI": `.auto_format`, `.binary`, `.connect_command`, `.edit`, `.history`, `.log`, `.manual`,
-`.maxbytes`, `.maxcellwidth`, `.multiline`, `.pager`, `.progress_bar`, `.prompt`, `.read_line_version`,
-`.render_errors`, `.serve_command`, `.singleline`, `.ui_command` and `.web`.
+version of the CLI": `.auto_format`, `.binary`, `.connect_command`, `.edit`, `.history`, `.log`, `.manual`, `.maxbytes`,
+`.maxcellwidth`, `.multiline`, `.progress_bar`, `.prompt`, `.read_line_version`, `.render_errors`, `.serve_command`,
+`.singleline`, `.ui_command` and `.web`.
+
+### Long results: `.pager`
+
+At the prompt, a result that does not fit the window opens in a pager, `less`, where you can scroll with the arrow keys and the
+space bar, search with `/` and leave with `q`. This happens when a result has 50 lines or more and is higher than the window, or
+when a box is wider than the window, as `.last` often draws it. In the default mode a long result is
+shortened to 40 rows, so it is printed as always; `.last` shows all of it in the pager.
+
+| Command | What it does |
+|---|---|
+| `.pager` | show the settings |
+| `.pager automatic` | use the pager for results that do not fit (the default) |
+| `.pager on` | use it for every result |
+| `.pager off` | never use it |
+| `.pager set_row_threshold N` | use it for results with N lines or more |
+| `.pager 'less -SR'` | the command to run |
+
+Without a command set here, the shell runs what `PINTAILDB_PAGER` or `PAGER` names, or `less -SRX`. On Windows, and where
+`less` is not installed, there is no default: results are printed until you set one. Scripts, pipes, `-c` and `-safe` never use
+a pager.
+Version 0.4.1 doesn't have this yet; it comes with a later version.
 
 ### Load a file into a table
 

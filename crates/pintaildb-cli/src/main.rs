@@ -10,6 +10,7 @@ mod file_columns;
 mod highlight;
 mod hints;
 mod interrupt;
+mod pager;
 mod ranking;
 mod renderers;
 mod shortcuts;
@@ -174,6 +175,10 @@ pub struct Shell {
     pub stderr_is_console: bool,
     /// `.render_completion`: the rest of a command of the history is suggested as one types
     pub suggestions: bool,
+    /// `.pager`
+    pub pager: pager::Pager,
+    /// how long the pager was open in the line that runs, which the timer leaves out
+    pub time_in_pager: std::time::Duration,
     /// Ctrl+C while a typed line runs
     pub interrupts: interrupt::Interrupts,
     /// `.startup_text`: what is shown before the first prompt
@@ -294,6 +299,8 @@ impl Shell {
             },
             stderr_is_console: std::io::stderr().is_terminal(),
             suggestions: true,
+            pager: pager::Pager::default(),
+            time_in_pager: std::time::Duration::ZERO,
             interrupts: interrupt::Interrupts::default(),
             startup_text: startup::StartupText::All,
         }
@@ -566,7 +573,9 @@ impl Shell {
             None if to_console => LargeNumberRendering::Footer,
             None => LargeNumberRendering::None,
         };
-        config.hidden_rows_hint = "use .last to show entire result".to_string();
+        if self.pager.mode != pager::PagerMode::Off {
+            config.hidden_rows_hint = "use .last to show entire result".to_string();
+        }
         if remove_limits {
             config.max_rows = usize::MAX;
             config.max_width = usize::MAX;
@@ -588,7 +597,12 @@ impl Shell {
             self.interrupts.cut_output();
             return;
         }
-        self.print(&text);
+        let kind = match mode {
+            RenderMode::DuckBox | RenderMode::Explain | RenderMode::Pretty if remove_limits => pager::Kind::Drawn,
+            RenderMode::DuckBox | RenderMode::Explain | RenderMode::Pretty => self.pager.box_of(self.max_rows),
+            _ => pager::Kind::Text,
+        };
+        self.show(&text, kind);
     }
 
     /// `ShellState::ExecuteSQL`: runs each statement of `sql`, stopping at the first that fails.
@@ -764,7 +778,7 @@ impl Shell {
             compact: false,
         };
         let text = table_metadata::render_table_metadata(&config, tables);
-        self.print(&text);
+        self.show(&text, pager::Kind::Drawn);
     }
 
     /// `ModeExplainRenderer`: the plan text of each row.
@@ -776,7 +790,7 @@ impl Shell {
                 text.push_str(&value.try_to_string().unwrap_or_default());
                 text.push('\n');
             }
-            self.print(&text);
+            self.show(&text, pager::Kind::Drawn);
         } else {
             self.render_result(RenderMode::DuckBox, result, false);
         }
@@ -785,6 +799,7 @@ impl Shell {
     /// `ShellState::RunOneSqlLine`.
     fn run_one_sql_line(&mut self, sql: &str) -> usize {
         let start = (Instant::now(), cpu_times());
+        self.time_in_pager = std::time::Duration::ZERO;
         let success = self.execute_sql(sql);
         self.end_timer(start);
         if !success {
@@ -802,7 +817,7 @@ impl Shell {
 
     fn end_timer(&mut self, start: (Instant, (f64, f64))) {
         if self.timer {
-            let elapsed = start.0.elapsed().as_secs_f64();
+            let elapsed = start.0.elapsed().saturating_sub(self.time_in_pager).as_secs_f64();
             let (user, sys) = cpu_times();
             let (user, sys) = (user - start.1.0, sys - start.1.1);
             let digits = self.timer_digits;
