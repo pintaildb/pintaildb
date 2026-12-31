@@ -6,6 +6,10 @@
 
 - With a low `memory_limit` and several threads, a query no longer ends with `Out of Memory` when another thread is faster to
   take the memory that cached blocks of a file made free ([#345](https://github.com/pintaildb/pintaildb/pull/345)).
+- A database file of DuckDB 1.5 could be changed only once and was read-only after that ("This database can only be read"), if a view,
+  macro, generated column, `DEFAULT` or `CHECK` in it casts to an `ENUM` with its values, such as `x::ENUM('a', 'b')`, or, in a file
+  with storage version v1.5.0, to an array of fixed size, such as `x::FLOAT[3]`. No rows were lost: opening the file with this version
+  repairs it ([#375](https://github.com/pintaildb/pintaildb/pull/375)).
 
 ## 0.3.4
 
