@@ -485,6 +485,12 @@
 		}
 	}
 	@media (max-width: 620px) {
+		.tabs {
+			flex-wrap: wrap;
+		}
+		.tabs button {
+			padding: 0.3rem 0.5rem;
+		}
 		.grid {
 			grid-template-columns: minmax(0, 1fr);
 		}

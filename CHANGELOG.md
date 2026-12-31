@@ -34,6 +34,11 @@
   changed intervals in this way, look at them after updating PintailDB, and run the `UPDATE` again where the old value is back
   ([#333](https://github.com/pintaildb/pintaildb/pull/333)).
 
+### Documentation
+
+- Homebrew installs the shell and the C library on macOS and Linux: `brew install pintaildb/tap/pintaildb`. Each release
+  updates it ([#330](https://github.com/pintaildb/pintaildb/pull/330)).
+
 ## 0.4.0
 
 **Highlights**
