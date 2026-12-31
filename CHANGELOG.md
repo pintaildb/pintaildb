@@ -22,7 +22,7 @@
   ([#323](https://github.com/pintaildb/pintaildb/pull/323)).
 - On Macs with Apple silicon, the shell starts the GPU in the background when you open a database file of 256 MB or more at its
   prompt, so your first large query doesn't wait for it: TPC-H Q1 at scale factor 10 takes 75 ms instead of 117 with 8 threads
-  ([#NUM](https://github.com/pintaildb/pintaildb/pull/NUM)).
+  ([#343](https://github.com/pintaildb/pintaildb/pull/343)).
 - The rows of a query over a materialized CTE go straight on to the join, aggregate or table that reads them, where they were
   stored first and then read by one thread. TPC-H Q22 takes less time on several threads
   ([#318](https://github.com/pintaildb/pintaildb/pull/318)).
