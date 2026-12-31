@@ -31,7 +31,7 @@ fn main() -> Result<()> {
 ## Cargo features
 
 Each links in one built-in extension, and all are on by default: `httpfs`, `aws`, `azure`, `excel`, `avro`, `iceberg`,
-`encodings`, `inet` and `fts`.
+`encodings`, `inet`, `fts` and `ml`.
 
 ## Project status
 
