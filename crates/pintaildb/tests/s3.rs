@@ -3099,6 +3099,67 @@ fn workers_in_the_process_read_s3_as_the_session_does() {
     assert!(workers.envelopes_sent() > 0);
 }
 
+/// With `enable_external_access` off, a pattern in `allowed_paths` reads the files that its listing gives, page by page,
+/// also where the file cache has them; a file of it by its own name is refused without a request.
+#[test]
+fn an_allowed_remote_pattern_reads_what_it_lists() {
+    let server = TestServer::start();
+    for i in 0..5 {
+        server.put(&format!("bucket/in/{i}.csv"), format!("i\n{i}\n").into_bytes());
+    }
+    server.put("bucket/out/9.csv", b"i\n9\n".to_vec());
+    server.behaviour.list_page_size.store(2, Ordering::SeqCst);
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); \
+             SET allowed_paths = ['s3://bucket/in/*.csv']; SET enable_external_access = false",
+            server.port
+        ))
+        .unwrap();
+    for sql in [
+        "SELECT sum(i) FROM 's3://bucket/in/*.csv'",
+        "SELECT sum(i) FROM read_csv('s3://bucket/in/*.csv')",
+        "SELECT sum(i) FROM read_csv(['s3://bucket/in/*.csv'])",
+    ] {
+        assert_eq!(text(&mut connection, sql), "10", "{sql}");
+    }
+    server.behaviour.requests.lock().unwrap().clear();
+    for path in [
+        "s3://bucket/in/1.csv",
+        "s3://bucket/in/[12].csv",
+        "s3://bucket/out/9.csv",
+    ] {
+        for sql in [
+            format!("FROM '{path}'"),
+            format!("FROM read_csv('{path}')"),
+            format!("FROM read_text('{path}')"),
+        ] {
+            let message = error(&mut connection, &sql);
+            assert!(
+                message.contains(&format!("Permission Error: Cannot access file \"{path}\"")),
+                "{sql}: {message}"
+            );
+        }
+    }
+    assert!(server.behaviour.requests.lock().unwrap().is_empty());
+    let message = error(
+        &mut connection,
+        "FROM read_csv('s3://bucket/in/*.csv') UNION ALL FROM read_csv('s3://bucket/in/1.csv')",
+    );
+    assert!(
+        message.contains("Cannot access file \"s3://bucket/in/1.csv\""),
+        "{message}"
+    );
+}
+
 /// What a scan of partitioned files lists: every page where a later file could change what the bind finds, and no more
 /// than a query reads where none could. A file with other partitions is then the error of the scan that comes to it.
 #[test]

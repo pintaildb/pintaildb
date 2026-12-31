@@ -1149,12 +1149,13 @@ impl DatabaseInstance {
     fn open_remote(path: &Path, options: &AttachOptions) -> Result<Arc<Self>> {
         let text = path.to_string_lossy();
         use pintaildb_common::file_system::FileSystem as _;
-        use pintaildb_core::execution::file_system::{file_stats, file_system, opener};
+        use pintaildb_core::execution::file_system::{file_stats, file_system, opener, with_database_files};
         let exists = if options.read_only {
             // a store that refuses the request has not said that there is no file: its error is the open's
             file_system().stats(&text, &*opener())?
         } else {
-            file_stats(&text)
+            // (ATTACH checked the path)
+            with_database_files(|| file_stats(&text))
         };
         if exists.is_none() && options.read_only {
             return Err(Error::new(
@@ -3330,10 +3331,12 @@ impl ClientContext {
         &self,
         opener: Arc<dyn pintaildb_common::file_system::FileOpener + Send + Sync>,
     ) -> pintaildb_core::execution::file_system::StatementFiles {
-        pintaildb_core::execution::file_system::StatementFiles::new(self.db.file_system.clone(), opener).with_paths(
-            &self.setting_text("home_directory"),
-            &self.setting_text("file_search_path"),
-        )
+        pintaildb_core::execution::file_system::StatementFiles::new(self.db.file_system.clone(), opener)
+            .with_paths(
+                &self.setting_text("home_directory"),
+                &self.setting_text("file_search_path"),
+            )
+            .with_access(self.file_access())
     }
 
     /// `ClientContextFileOpener`: what the file systems read of this connection's settings, as they are when its

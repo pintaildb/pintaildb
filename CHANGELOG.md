@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Security
+
+- **With `enable_external_access` off, queries could still read Excel and Avro files and the metadata of Iceberg tables.** `read_xlsx`,
+  `read_avro`, `read_single_avro_file`, `avro_metadata`, the `iceberg_...` functions and `FROM 'file.xlsx'` or `FROM 'file.avro'` did not
+  check the setting, nor `allowed_paths` and `allowed_directories`. All versions from 0.1.0 up to 0.4.1, 0.3.4 and 0.2.9 are affected.
+  pintaildb-server is too, with its default settings: users who can log in could read every such file that the server process can
+  read. Now these functions give the same Permission error as `read_csv`, also for files that the metadata of an Iceberg table names.
+  A relative path or pattern in `allowed_paths` no longer reaches files that `file_search_path` finds in a folder that isn't allowed.
+
+  **What to do:** update. **Until you can update:** let only people you trust run SQL or log in to the server, and run the program or
+  server as a system user that can read only the files it needs. The setting `disabled_filesystems` is not enough.
+
 ### Fixes
 
 - In the shell, Ctrl+C stops the query or dot command that is running, and the shell goes on. It ended the whole shell, and a
