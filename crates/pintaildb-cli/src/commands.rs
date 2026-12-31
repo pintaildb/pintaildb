@@ -585,9 +585,9 @@ const COMMANDS: &[Command] = &[
     cmd(
         "render_completion",
         2,
-        Some(unsupported),
+        Some(toggle_suggestions),
         "on|off",
-        "Toggle displaying of completion prompts in the shell on/off",
+        "Turn the grey suggestions from the history on or off",
         0,
         Some(""),
     ),
@@ -1178,6 +1178,11 @@ fn dump_tables(shell: &mut Shell, args: &[String]) -> CommandResult {
 fn toggle_highlight(shell: &mut Shell, args: &[String]) -> CommandResult {
     let on = shell.string_to_bool(&args[1]);
     shell.highlighter.set_enabled(on);
+    CommandResult::Success
+}
+
+fn toggle_suggestions(shell: &mut Shell, args: &[String]) -> CommandResult {
+    shell.suggestions = shell.string_to_bool(&args[1]);
     CommandResult::Success
 }
 

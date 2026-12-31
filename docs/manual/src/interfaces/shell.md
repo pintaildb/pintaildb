@@ -255,7 +255,7 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 `.help` also lists commands that the shell accepts but that do nothing yet, or that print "unsupported in the current
 version of the CLI": `.auto_format`, `.binary`, `.connect_command`, `.edit`, `.history`, `.log`, `.manual`,
 `.maxbytes`, `.maxcellwidth`, `.multiline`, `.pager`, `.progress_bar`, `.prompt`, `.read_line_version`,
-`.render_completion`, `.render_errors`, `.serve_command`, `.singleline`, `.ui_command` and `.web`.
+`.render_errors`, `.serve_command`, `.singleline`, `.ui_command` and `.web`.
 
 ### Load a file into a table
 
@@ -545,6 +545,18 @@ At a terminal, the shell has a line editor. The commands you type are kept in `~
 | Ctrl+P / Up, Ctrl+N / Down | the previous or next command in the history |
 | Ctrl+R, Ctrl+S | search the history backward or forward |
 | Ctrl+Up, Ctrl+Down | the first or last command in the history |
+| Right, End | take over the grey suggestion (at the end of the input) |
+| Alt+Right, Alt+F | take over one word of the grey suggestion |
+
+### Suggestions from the history
+
+As you type, the shell shows the rest of the last command that started the same way, in grey after the cursor. Right or End takes
+it over, and Alt+Right takes one word of it. Enter runs only what you typed. A command of several lines is shown up to the end
+of its line, with `…` after it, and is taken over whole. Commands that mention a secret, password, token or key are not
+suggested.
+
+`.render_completion off` turns the suggestions off; put it in `~/.pintaildbrc` to keep them off. They need color, so they are
+off as well with `.highlight off` or `NO_COLOR`.
 
 ### Completion
 

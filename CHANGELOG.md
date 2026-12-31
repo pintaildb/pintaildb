@@ -16,6 +16,9 @@
 
 ### New features
 
+- The shell suggests the rest of an earlier command in grey as you type. Right takes it over, Alt+Right one word of it, and
+  `.render_completion off` turns this off. `.highlight off` now also applies to what is typed after it
+  ([#PRNUM](https://github.com/pintaildb/pintaildb/pull/PRNUM)).
 - The shell shows a picture of a pintail when it starts in a terminal with colors. `.startup_text version` or
   `.startup_text none` in `~/.pintaildbrc` turns it off; the command did nothing until now
   ([#344](https://github.com/pintaildb/pintaildb/pull/344)).
