@@ -1280,13 +1280,14 @@ fn show_help(shell: &mut Shell, args: &[String]) -> CommandResult {
     if args.get(1).is_some_and(|arg| arg.eq_ignore_ascii_case("shortcuts")) {
         let mut text = String::new();
         let mut current_category: Option<&str> = None;
+        let highlighter = shell.help_highlighter();
         for entry in crate::shortcuts::SHELL_SHORTCUTS {
             if current_category != Some(entry.category) {
                 if current_category.is_some() {
                     text.push('\n');
                 }
                 current_category = Some(entry.category);
-                text += &shell.highlighter.text(entry.category, HighlightElementType::Keyword);
+                text += &highlighter.text(entry.category, HighlightElementType::Keyword);
                 text.push('\n');
             }
             text += &format!("  {:<24} {}\n", entry.key_name, entry.description);
@@ -1392,14 +1393,13 @@ pub(crate) fn print_help(shell: &mut Shell, pattern: Option<&str>) -> usize {
         .max()
         .unwrap_or(0);
     let mut text = String::new();
+    let highlighter = shell.help_highlighter();
     for info in &print_info_list {
         if !info.command_name.is_empty() {
-            text += &shell
-                .highlighter
-                .text(&info.command_name, HighlightElementType::Keyword);
+            text += &highlighter.text(&info.command_name, HighlightElementType::Keyword);
         }
         let highlight = info.first_part_highlight.unwrap_or(HighlightElementType::None);
-        text += &shell.highlighter.text(&info.first_part, highlight);
+        text += &highlighter.text(&info.first_part, highlight);
         if !info.second_part.is_empty() {
             let lhs_size = info.command_name.len() + info.first_part.len();
             text += &" ".repeat(max_lhs_size - lhs_size);

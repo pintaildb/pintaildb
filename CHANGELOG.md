@@ -4,8 +4,7 @@
 
 ### Changes that may need attention
 
-- In the shell, four changes of 0.4.0 are taken back: `help`, `exit` and `quit` need the dot again, `.help` sent to a pipe or a
-  file has colour codes again, a mistyped `.mode` lists the modes without a suggestion, and `--help` has its earlier text
+- In the shell, `help`, `exit` and `quit` need the dot again: `.help`, `.exit`, `.quit`. In 0.4.0 they also worked without it
   ([#324](https://github.com/pintaildb/pintaildb/pull/324)).
 
 ### Performance
