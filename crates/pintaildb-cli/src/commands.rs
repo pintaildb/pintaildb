@@ -679,7 +679,7 @@ const COMMANDS: &[Command] = &[
     cmd(
         "startup_text",
         2,
-        Some(unsupported),
+        Some(set_startup_text),
         "none|version|all",
         "Start-up text to display. Set this as the first line in .pintaildbrc",
         0,
@@ -2296,6 +2296,16 @@ fn show_version(shell: &mut Shell, _: &[String]) -> CommandResult {
     let text = format!("{}\n", Shell::version());
     shell.print(&text);
     CommandResult::Success
+}
+
+fn set_startup_text(shell: &mut Shell, args: &[String]) -> CommandResult {
+    match crate::startup::StartupText::from_name(&args[1]) {
+        Some(shown) => {
+            shell.startup_text = shown;
+            CommandResult::Success
+        }
+        None => CommandResult::PrintUsage,
+    }
 }
 
 fn set_widths(shell: &mut Shell, args: &[String]) -> CommandResult {

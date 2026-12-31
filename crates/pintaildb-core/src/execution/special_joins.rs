@@ -572,6 +572,13 @@ fn row_not_equal(left: &BoundExpr, right: &BoundExpr) -> Option<BoundExpr> {
 }
 
 impl PhysicalOperator for PhysicalMarkJoin {
+    fn set_groups_joined(&mut self, groups: &[bool], repeats: u64) {
+        // the marker comes after the child's columns
+        let columns = self.children[0].types().len();
+        if groups[columns..].iter().all(|&group| !group) {
+            self.children[0].set_groups_joined(&groups[..columns], repeats);
+        }
+    }
     fn explain_details(&self) -> Vec<String> {
         vec!["Join Type: MARK".to_string()]
     }
