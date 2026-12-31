@@ -761,6 +761,17 @@ impl Connection {
         self.context.table_column_defaults(catalog, schema, table)
     }
 
+    /// The transaction that BEGIN opened, if there is one.
+    pub fn open_transaction(&self) -> Option<OpenTransaction> {
+        self.context.open_transaction()
+    }
+
+    /// The names of the database and the schema the connection uses (`current_database()`, `current_schema()`), also
+    /// in a transaction that failed, where no query runs.
+    pub fn current_names(&self) -> (String, String) {
+        self.context.current_names()
+    }
+
     /// `ClientContext::TableInfo`: the table `catalog.schema.table` and its columns (without a catalog, in the
     /// database the connection uses), or `None` when there is no such table, a view not being one.
     pub fn table_info(

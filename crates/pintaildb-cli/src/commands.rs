@@ -5,6 +5,7 @@
 use crate::file_columns;
 use crate::highlight::HighlightElementType;
 use crate::pager::PagerMode;
+use crate::prompt::Prompt;
 use crate::renderers::{escape_c_string, quoted_string};
 use crate::table_metadata::{ColumnInfo, TableInfo};
 use crate::{Bail, CommandResult, InputMode, MetaOutcome, Output, Shell, string_to_int};
@@ -558,11 +559,15 @@ const COMMANDS: &[Command] = &[
     cmd(
         "prompt",
         0,
-        Some(unsupported),
+        Some(set_prompt),
         "MAIN CONTINUE",
         "Replace the standard prompts",
         0,
-        Some(""),
+        Some(concat!(
+            "Parts of MAIN in brackets are filled in:\n\t{setting:NAME}\tcurrent_database, current_schema, ",
+            "current_database_and_schema or transaction\n\t{sql:QUERY}\tThe value of a query\n\t{color:NAME}\tA color, bold, ",
+            "underline or reset\n\t{max_length:N}\tCut the prompt after N characters"
+        )),
     ),
     cmd("quit", 0, Some(quit_process), "", "Exit this program", 0, Some("")),
     cmd(
@@ -2000,6 +2005,29 @@ fn pager_settings(shell: &Shell) -> String {
     let command = pager.command();
     text += &format!("Pager command: {}\n", command.as_deref().unwrap_or("none"));
     text
+}
+
+/// `SetPrompt`; without arguments, shows the prompts.
+fn set_prompt(shell: &mut Shell, args: &[String]) -> CommandResult {
+    let Some(main) = args.get(1) else {
+        let text = format!(
+            "Prompt: \"{}\"\nContinuation: \"{}\"\n",
+            shell.prompt.template, shell.prompt.continuation
+        );
+        shell.print(&text);
+        return CommandResult::Success;
+    };
+    match Prompt::parse(main) {
+        Ok(mut prompt) => {
+            prompt.continuation = args.get(2).unwrap_or(&shell.prompt.continuation).clone();
+            shell.prompt = prompt;
+            CommandResult::Success
+        }
+        Err(message) => {
+            shell.print_error(&message);
+            CommandResult::Fail
+        }
+    }
 }
 
 fn set_output(shell: &mut Shell, args: &[String]) -> CommandResult {
