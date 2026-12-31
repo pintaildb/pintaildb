@@ -14,6 +14,11 @@
   use `FORCE CHECKPOINT`, which waits. Automatic checkpoints are left to a later commit then
   ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
 
+### New features
+
+- The shell shows a picture of a pintail when it starts in a terminal with colors. `.startup_text version` or
+  `.startup_text none` in `~/.pintaildbrc` turns it off; the command did nothing until now.
+
 ### Performance
 
 - The rows of a query over a materialized CTE go straight on to the join, aggregate or table that reads them, where they were
