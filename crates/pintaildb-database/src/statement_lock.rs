@@ -6,11 +6,16 @@
 
 use crate::DatabaseInstance;
 use parking_lot::{Condvar, Mutex};
+use pintaildb_common::Result;
 use pintaildb_core::execution::result_stream::{ResultSender, StreamHold, StreamWaker};
 use pintaildb_core::execution::snapshot::QuerySnapshot;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// How often who waits looks whether it still should.
+const CHECK_EVERY: Duration = Duration::from_millis(10);
 
 /// A lock to read or to write that goes to those who wait for it in the order they came, and that a reader can give up
 /// from any thread.
@@ -62,6 +67,40 @@ impl StatementLock {
     pub(crate) fn read(&self) -> Reading<'_> {
         self.start_reading();
         Reading(self)
+    }
+
+    /// The lock to read if nobody writes now, before those who wait to: for what is short, while another lock is held.
+    pub(crate) fn try_read(&self) -> Option<Reading<'_>> {
+        let mut state = self.state.lock();
+        if state.writing {
+            return None;
+        }
+        state.readers += 1;
+        Some(Reading(self))
+    }
+
+    /// [`Self::read`], until `check` fails or `patience` is over: then `None`, or the error.
+    pub(crate) fn read_while(
+        &self,
+        check: &dyn Fn() -> Result<()>,
+        patience: Option<Duration>,
+    ) -> Result<Option<Reading<'_>>> {
+        let start = Instant::now();
+        let mut state = self.state.lock();
+        let number = state.join(false);
+        while !state.can_read(number) {
+            let checked = check();
+            if checked.is_err() || patience.is_some_and(|patience| start.elapsed() >= patience) {
+                state.leave(number);
+                // others may have waited for this one to go first
+                self.released.notify_all();
+                return checked.map(|()| None);
+            }
+            self.released.wait_for(&mut state, CHECK_EVERY);
+        }
+        state.leave(number);
+        state.readers += 1;
+        Ok(Some(Reading(self)))
     }
 
     fn start_reading(&self) {
