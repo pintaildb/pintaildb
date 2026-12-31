@@ -14,7 +14,7 @@ use super::TEMP_SCHEMA;
 use super::row_ids::{MAX_ROW_ID, RowIds};
 use super::{
     Catalog, CatalogSnapshot, ForeignKey, IndexCatalogEntry, ReferencedTable, SchemaCatalogEntry, SchemaEntries,
-    TableCatalogEntry, TableConstraint, TableOrView, key,
+    SequenceCatalogEntry, TableCatalogEntry, TableConstraint, TableOrView, key,
 };
 use crate::execution::constraints;
 use crate::storage::appended::{self, AppendedPart, AppendedTable};
@@ -26,6 +26,7 @@ use pintaildb_common::types::LogicalType;
 use pintaildb_common::value::Value;
 use pintaildb_common::vector::DataChunk;
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
+use pintaildb_parser::ast::sql_quoted_identifier;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -539,7 +540,8 @@ fn changed_entries(base: &[SchemaEntries], catalog: &Catalog) -> Vec<ChangedEntr
             &name,
             &saved.sequences,
             &sequences,
-            Arc::ptr_eq,
+            // who owns one is not part of it: `sequence_owners`
+            |a, b| a.is_stored_as(b),
             &mut found,
         );
         for (index, prefix) in ["macro", "table macro"].iter().enumerate() {
@@ -1017,6 +1019,7 @@ impl Fork {
         let entries = self.changed_entries();
         let changed: HashSet<&str> = entries.iter().map(|entry| entry.key.as_str()).collect();
         self.check_drops(&entries)?;
+        let owners = self.sequence_owners()?;
         // the DEFERRED keys among the rows as the transaction leaves them, also of the tables it
         // created or altered; `prepare_table` checks the rows of others with them
         for table in self.catalog.deferred_tables() {
@@ -1124,6 +1127,9 @@ impl Fork {
         // from here on nothing fails: what is applied is seen by all, and the next commit would save it
         let now = tick();
         self.apply_entries(&entries, now);
+        for (schema, sequence) in owners {
+            schema.set_sequence_owner(&sequence);
+        }
         for PreparedTable { fork, change } in prepared {
             let origin = fork.origin.as_ref().expect("only tables of the database get here");
             origin.apply(&fork, change.expect("only changes get here"), now)?;
@@ -1167,6 +1173,55 @@ impl Fork {
             }
         }
         Ok(())
+    }
+
+    /// The sequences of the database with the owners they have after the commit, where this transaction changes them. Who
+    /// owns one isn't written anywhere and conflicts only with another owner that a transaction committed since.
+    fn sequence_owners(&self) -> Result<Vec<(Arc<SchemaCatalogEntry>, Arc<SequenceCatalogEntry>)>> {
+        let mut found = Vec::new();
+        for saved in &self.base {
+            let name = saved.schema.key();
+            if saved.sequences.is_empty() || self.shares_temp && name == TEMP_SCHEMA {
+                continue;
+            }
+            let own = self.catalog.schemas.read().get(&name).cloned();
+            let live = match self.database.session_temp().filter(|_| name == TEMP_SCHEMA) {
+                Some(temp) => Some(temp),
+                None => self.database.schemas.read().get(&name).cloned(),
+            };
+            let (Some(own), Some(live)) = (own, live) else { continue };
+            for (key, sequence) in own.sequences.read().iter() {
+                let Some(before) = saved.sequences.get(key).filter(|b| b.is_same(sequence)) else {
+                    continue;
+                };
+                if Arc::ptr_eq(before, sequence) {
+                    continue;
+                }
+                let sequences = live.sequences.read();
+                let Some(current) = sequences.get(key).filter(|c| c.is_same(sequence)) else {
+                    continue;
+                };
+                let owner = match sequence.owner == before.owner {
+                    true => &current.owner,
+                    false => &sequence.owner,
+                };
+                if let Some((_, by)) = &current.owner
+                    && current.owner != before.owner
+                    && current.owner != *owner
+                {
+                    return Err(Error::new(
+                        ErrorKind::Transaction,
+                        format!(
+                            "Failed to commit: {} is already owned by {}",
+                            sql_quoted_identifier(&sequence.name),
+                            sql_quoted_identifier(by)
+                        ),
+                    ));
+                }
+                found.push((live.clone(), sequence.with_owner(owner.clone())));
+            }
+        }
+        Ok(found)
     }
 
     /// What was created, dropped or altered goes to the database.
@@ -1221,7 +1276,7 @@ impl Fork {
                 &schema.sequences,
                 &live.sequences,
                 saved.map(|saved| &saved.sequences),
-                Arc::ptr_eq,
+                |a, b| a.is_stored_as(b),
             );
             for index in [0, 1] {
                 copy_changes(
