@@ -251,8 +251,8 @@ struct Running {
 impl Running {
     fn state(&self) -> InterruptState {
         InterruptState {
-            deadline: None,
             handle: Some(self.interrupt.clone()),
+            ..Default::default()
         }
     }
 
