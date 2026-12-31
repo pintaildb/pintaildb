@@ -15,6 +15,7 @@ mod pager;
 mod prompt;
 mod ranking;
 mod renderers;
+mod secrets;
 mod shortcuts;
 mod startup;
 mod status;
@@ -28,6 +29,7 @@ use pintaildb::{Connection, Database, Error, QueryResult};
 static GLOBAL: pintaildb_common::alloc::PintailAllocator = pintaildb_common::alloc::PintailAllocator;
 use pintaildb_core::execution::gpu_scan;
 use pintaildb_parser::ast::Statement;
+use rustyline::history::History as _;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
@@ -1353,6 +1355,8 @@ struct Interactive {
     /// the prompt to show next: plain, and with colors
     prompt: (String, String),
     history: Option<String>,
+    /// what the file gets: all but the commands with a password or a key
+    saved: rustyline::history::FileHistory,
     /// what the next line starts with
     start: String,
 }
@@ -1364,6 +1368,7 @@ impl Interactive {
             .max_history_size(HISTORY_LENGTH)
             .ok()?
             .build();
+        let mut saved = rustyline::history::FileHistory::with_config(&config);
         let mut editor = rustyline::Editor::with_config(config).ok()?;
         editor.set_helper(Some(EditorHelper {
             highlighter,
@@ -1382,11 +1387,13 @@ impl Interactive {
         });
         if let Some(path) = &history {
             let _ = editor.load_history(path);
+            let _ = saved.load(path.as_ref());
         }
         Some(Self {
             editor,
             prompt: Default::default(),
             history,
+            saved,
             start: String::new(),
         })
     }
@@ -1437,8 +1444,11 @@ impl LineSource for Interactive {
     fn add_history(&mut self, entry: &str) {
         let _ = self.editor.add_history_entry(entry);
         // at once, before the entry runs: the shell may be ended while it does
-        if let Some(path) = &self.history {
-            let _ = self.editor.append_history(path);
+        if let Some(path) = &self.history
+            && !secrets::carries_secret(entry)
+        {
+            let _ = self.saved.add(entry);
+            let _ = self.saved.append(path.as_ref());
         }
     }
 
