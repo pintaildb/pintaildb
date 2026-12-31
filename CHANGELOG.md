@@ -15,7 +15,7 @@
   ([#347](https://github.com/pintaildb/pintaildb/pull/347)).
 - A long result at the prompt opens in a pager, `less` or what `PAGER` names, so that you can scroll and search it.
   `.pager off` turns this off; `.pager` did nothing until now
-  ([#PRNUM](https://github.com/pintaildb/pintaildb/pull/PRNUM)).
+  ([#393](https://github.com/pintaildb/pintaildb/pull/393)).
 - The shell shows a picture of a pintail when it starts in a terminal with colors. `.startup_text version` or
   `.startup_text none` in `~/.pintaildbrc` turns it off; the command did nothing until now
   ([#344](https://github.com/pintaildb/pintaildb/pull/344)).
