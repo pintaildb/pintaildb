@@ -6,11 +6,16 @@
 
 use crate::DatabaseInstance;
 use parking_lot::{Condvar, Mutex};
+use pintaildb_common::{Result, interrupt};
 use pintaildb_core::execution::result_stream::{ResultSender, StreamHold, StreamWaker};
 use pintaildb_core::execution::snapshot::QuerySnapshot;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// How often who waits looks whether it still should.
+const CHECK_EVERY: Duration = Duration::from_millis(10);
 
 /// A lock to read or to write that goes to those who wait for it in the order they came, and that a reader can give up
 /// from any thread.
@@ -59,9 +64,69 @@ pub(crate) struct Reading<'a>(&'a StatementLock);
 pub(crate) struct Writing<'a>(&'a StatementLock);
 
 impl StatementLock {
+    fn number(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    /// Runs `body`, which has this lock to write: what it runs, on any thread, finds that with
+    /// [`Self::is_written_above`].
+    pub(crate) fn write_while<T>(&self, body: impl FnOnce() -> T) -> T {
+        interrupt::with_state(interrupt::state().writing(self.number()), body)
+    }
+
+    /// Whether a statement that runs the one on this thread has the lock to write, and so nobody else can.
+    pub(crate) fn is_written_above(&self) -> bool {
+        interrupt::state().writes(self.number())
+    }
+
     pub(crate) fn read(&self) -> Reading<'_> {
         self.start_reading();
         Reading(self)
+    }
+
+    /// The lock to read if nobody writes now or waits to.
+    pub(crate) fn try_read_in_turn(&self) -> Option<Reading<'_>> {
+        let mut state = self.state.lock();
+        if !state.can_read(state.next) {
+            return None;
+        }
+        state.readers += 1;
+        Some(Reading(self))
+    }
+
+    /// The lock to read if nobody writes now, before those who wait to: only for a statement within another one that may
+    /// have a lock they wait for.
+    pub(crate) fn try_read(&self) -> Option<Reading<'_>> {
+        let mut state = self.state.lock();
+        if state.writing {
+            return None;
+        }
+        state.readers += 1;
+        Some(Reading(self))
+    }
+
+    /// [`Self::read`], until `check` fails or `patience` is over: then `None`, or the error.
+    pub(crate) fn read_while(
+        &self,
+        check: &dyn Fn() -> Result<()>,
+        patience: Option<Duration>,
+    ) -> Result<Option<Reading<'_>>> {
+        let start = Instant::now();
+        let mut state = self.state.lock();
+        let number = state.join(false);
+        while !state.can_read(number) {
+            let checked = check();
+            if checked.is_err() || patience.is_some_and(|patience| start.elapsed() >= patience) {
+                state.leave(number);
+                // others may have waited for this one to go first
+                self.released.notify_all();
+                return checked.map(|()| None);
+            }
+            self.released.wait_for(&mut state, CHECK_EVERY);
+        }
+        state.leave(number);
+        state.readers += 1;
+        Ok(Some(Reading(self)))
     }
 
     fn start_reading(&self) {
@@ -259,6 +324,8 @@ mod tests {
                 order.lock().push("write");
             });
             waiting(1);
+            assert!(lock.try_read_in_turn().is_none());
+            assert!(lock.try_read().is_some(), "for a statement that the writer waits for");
             scope.spawn(|| {
                 let _reading = lock.read();
                 order.lock().push("read");
@@ -267,5 +334,6 @@ mod tests {
             drop(first);
         });
         assert_eq!(*order.lock(), ["write", "read"]);
+        assert!(lock.try_read_in_turn().is_some());
     }
 }
