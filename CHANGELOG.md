@@ -4,6 +4,9 @@
 
 ### Fixes
 
+- In the shell, Ctrl+C stops the query or dot command that is running, and the shell goes on. It ended the whole shell, and a
+  database in memory with it. Commands are also saved to the history as they start, not only when the shell is left
+  ([#346](https://github.com/pintaildb/pintaildb/pull/346)).
 - With a low `memory_limit` and several threads, a query no longer ends with `Out of Memory` when another thread is faster to
   take the memory that cached blocks of a file made free ([#345](https://github.com/pintaildb/pintaildb/pull/345)).
 
