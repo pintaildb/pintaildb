@@ -1431,8 +1431,12 @@ impl<R: Read> Read for CountingReader<'_, R> {
     }
 }
 
+/// What the rows of a partition take at most before they are written, though they don't fill a vector: long texts would
+/// take hundreds of MB in all partitions.
+const MOST_GATHERED_BYTES: usize = 256 << 10;
+
 /// Files for the partitions of spilled rows. The rows of a partition gather until they fill a
-/// vector, so that a file gets whole chunks.
+/// vector, so that a file gets whole chunks, or take [`MOST_GATHERED_BYTES`].
 #[derive(Debug)]
 pub struct PartitionedSpill {
     partitions: Vec<Mutex<PartitionWriter>>,
@@ -1443,10 +1447,13 @@ pub struct PartitionedSpill {
 struct PartitionWriter {
     file: Option<SpillFile>,
     rows: Option<ColumnDataCollection>,
+    /// about what `rows` take
+    bytes: usize,
 }
 
 impl PartitionWriter {
     fn flush(&mut self, tag: MemoryTag) -> Result<()> {
+        self.bytes = 0;
         let Some(rows) = self.rows.take() else {
             return Ok(());
         };
@@ -1477,14 +1484,20 @@ impl PartitionedSpill {
         if chunk.is_empty() {
             return Ok(());
         }
+        let bytes = estimated_bytes(chunk);
         let full = {
             let mut writer = self.partitions[partition].lock();
+            writer.bytes += bytes;
+            let enough = writer.bytes >= MOST_GATHERED_BYTES;
             let rows = writer
                 .rows
                 .get_or_insert_with(|| ColumnDataCollection::new(chunk.types().to_vec()));
             rows.append(chunk);
-            match rows.len() >= STANDARD_VECTOR_SIZE {
-                true => writer.rows.take(),
+            match enough || rows.len() >= STANDARD_VECTOR_SIZE {
+                true => {
+                    writer.bytes = 0;
+                    writer.rows.take()
+                }
                 false => None,
             }
         };
@@ -1648,6 +1661,23 @@ mod tests {
         assert_eq!(format_bytes(300 << 20), "300.0 MiB");
         assert_eq!(format_bytes(1_000_000_000), "953.6 MiB");
         assert_eq!(format_bytes(1), "1 byte");
+    }
+
+    #[test]
+    fn long_rows_of_a_partition_do_not_gather_until_they_fill_a_vector() {
+        // (without a directory for them, writing the rows fails)
+        with_memory(QueryMemory::new(BufferPool::new(1 << 30), None, None), || {
+            let written_at = |text: &str| {
+                let files = PartitionedSpill::new(1, MemoryTag::HashTable);
+                let mut chunk = DataChunk::with_capacity(&[LogicalType::VARCHAR], 1);
+                chunk.column_mut(0).set_value(0, &Value::varchar(text)).unwrap();
+                chunk.set_len(1);
+                (1..=2 * STANDARD_VECTOR_SIZE).find(|_| files.write(0, &chunk).is_err())
+            };
+            assert_eq!(written_at("short"), Some(STANDARD_VECTOR_SIZE));
+            let rows = written_at(&"x".repeat(10_000)).unwrap();
+            assert!((20..=30).contains(&rows), "{rows}");
+        });
     }
 
     #[test]

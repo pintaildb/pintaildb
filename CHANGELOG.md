@@ -42,7 +42,7 @@
 - Long texts that `min`, `max`, `first`, `any_value`, `arg_min` and `arg_max` keep for each group count for `memory_limit`. A query
   with many groups could take many times the limit before; now its groups go to files. Where they can't, because
   `temp_directory` is empty, a query that finished before by passing a low limit can now end with `Out of Memory`; a higher limit
-  helps.
+  helps. Rows with long texts that go to files, of groups and of joins, also wait in much less memory for it.
 
 ### Documentation
 
