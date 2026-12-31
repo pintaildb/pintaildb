@@ -27,12 +27,30 @@ impl rustyline::hint::Hint for Suggestion {
     }
 }
 
+/// What a command with a password, a key or a signed link has in it.
+const PRIVATE_WORDS: [&str; 11] = [
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "token",
+    "credential",
+    "signature",
+    "sig=",
+    "api_key",
+    "access_key",
+    "accountkey",
+];
+
 /// Whether `command` may hold a password or a key, which should not come up on the screen again by itself.
 fn may_be_private(command: &str) -> bool {
-    let command = command.to_lowercase();
-    ["secret", "password", "token", "api_key", "access_key"]
-        .iter()
-        .any(|word| command.contains(word))
+    let lower = command.to_lowercase();
+    // `postgres://user:password@host/db`; a password may have a slash in it
+    let has_login = |rest: &str| {
+        let address = rest.split(|c: char| c.is_whitespace() || c == '\'' || c == '"').next();
+        address.is_some_and(|address| address.contains('@'))
+    };
+    PRIVATE_WORDS.iter().any(|word| lower.contains(word)) || lower.split("://").skip(1).any(has_login)
 }
 
 /// The suggestion for `line`, which follows the lines `pending` of its statement. `history` gives the newest command
@@ -179,6 +197,29 @@ mod tests {
         let found = |line| suggestion(history.into_iter(), "", line).map(|found| found.rest);
         assert_eq!(found("CREATE").as_deref(), Some(" TABLE t(i INT);"));
         assert_eq!(found("ATTACH"), None);
+
+        for private in [
+            "ATTACH 'postgres://user:pass@host/db' AS pg;",
+            "ATTACH 'postgres://user:pa/ss@host/db' AS pg;",
+            "FROM 'https://a.org/x.csv', 'https://user:pass@b.org/y.csv';",
+            "ATTACH 'host=h passwd=x' AS my;",
+            "ATTACH 'Server=h;Pwd=x' AS my;",
+            "SET s3_session_token = 'x';",
+            "FROM t(credentials = 'x');",
+            "FROM 'https://b.s3.amazonaws.com/a?X-Amz-Signature=1f';",
+            "FROM 'https://a.blob.core.windows.net/c/f?sv=1&sig=1f';",
+            "SET api_key = 'x';",
+            "SET s3_access_key_id = 'x';",
+            "SET azure = 'AccountName=a;AccountKey=x';",
+        ] {
+            assert!(may_be_private(private), "{private}");
+        }
+        for public in [
+            "FROM 'https://a.org/x.csv' WHERE mail = 'me@b.org';",
+            "SELECT 'me@b.org', key FROM 's3://bucket/x.parquet';",
+        ] {
+            assert!(!may_be_private(public), "{public}");
+        }
     }
 
     #[test]

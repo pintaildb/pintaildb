@@ -552,8 +552,8 @@ At a terminal, the shell has a line editor. The commands you type are kept in `~
 
 As you type, the shell shows the rest of the last command that started the same way, in grey after the cursor. Right or End takes
 it over, and Alt+Right takes one word of it. Enter runs only what you typed. A command of several lines is shown up to the end
-of its line, with `…` after it, and is taken over whole. Commands that mention a secret, password, token or key are not
-suggested.
+of its line, with `…` after it, and is taken over whole. Commands that mention a secret,
+password, token or access key, or have an address with a password (`postgres://user:password@host`), are not suggested.
 
 `.render_completion off` turns the suggestions off; put it in `~/.pintaildbrc` to keep them off. They need color, so they are
 off as well with `.highlight off` or `NO_COLOR`.
