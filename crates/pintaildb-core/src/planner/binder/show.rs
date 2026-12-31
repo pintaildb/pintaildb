@@ -599,6 +599,13 @@ impl Binder<'_> {
         self.only_listing(|binder| binder.view_columns_in(other.then_some(listed.database.as_str()), view))
     }
 
+    /// The names of the columns of `view`, which is in `database`, whichever database is the current one.
+    pub fn names_of_view(&mut self, database: &str, view: &crate::catalog::ViewCatalogEntry) -> Result<Vec<String>> {
+        // (a temporary view is in no database)
+        let database = (view.schema != crate::catalog::TEMP_SCHEMA).then_some(database);
+        Ok(self.only_listing(|binder| binder.view_columns_in(database, view))?.0)
+    }
+
     /// Runs `bind`, which only gives the columns of a view: a sequence that the view calls does not advance.
     fn only_listing<R>(&mut self, bind: impl FnOnce(&mut Self) -> R) -> R {
         use std::sync::atomic::Ordering::Relaxed;

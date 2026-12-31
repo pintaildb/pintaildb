@@ -8105,13 +8105,7 @@ impl ClientContext {
         let catalog = self.catalog();
         let mut binder = Binder::with_options(&catalog, self.bind_options());
         binder.session = Some(self.session_values());
-        let bound = binder.bind(&Statement::Select(view.query.clone()))?;
-        let mut names = bound.names;
-        stack::with_levels(binder.levels_below(), || drop(bound.plan));
-        for (name, alias) in names.iter_mut().zip(&view.aliases) {
-            name.clone_from(alias);
-        }
-        Ok(names)
+        binder.names_of_view(&self.db.name, view)
     }
 
     /// `EXPLAIN (SQL)` (`LogicalExplain::CreateSQLResult`).
