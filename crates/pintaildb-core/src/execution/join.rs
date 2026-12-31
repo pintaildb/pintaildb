@@ -966,11 +966,19 @@ fn found_words(vector: &Vector, count: usize, contains: impl Fn(u64) -> bool) ->
 /// ([`pack_short_string`]): a longer one is no key that `contains` has.
 fn found_strings(vector: &Vector, count: usize, contains: impl Fn(u64) -> bool) -> (Vec<bool>, Vec<u32>) {
     let format = vector.to_unified(count);
+    let strings = format.data::<StringT>();
+    let all_valid = format.validity.all_valid();
     let mut found = vec![false; count];
     let mut nulls = Vec::new();
     for (row, found) in found.iter_mut().enumerate() {
-        if format.is_valid(row) {
-            *found = pack_short_string(format.str_at(row)).is_some_and(&contains);
+        let index = format.sel.get(row);
+        if all_valid || format.validity.is_valid(index) {
+            let string = &strings[index];
+            // the bytes of an inlined string are zero past its length, as those of the packed word are
+            *found = match string.inlined_words() {
+                Some((bytes, _)) if string.len() <= 7 => contains((bytes << 8) | string.len() as u64),
+                _ => false,
+            };
         } else {
             nulls.push(row as u32);
         }
@@ -3558,7 +3566,10 @@ impl PhysicalJoin {
                 (None, Some(KeyLookup::Table(table)), KeyKind::Word) => {
                     found_words(&keys, count, |word| table.contains(word))
                 }
-                (None, Some(few), _) => found_strings(&keys, count, |word| few.contains(word)),
+                (None, Some(KeyLookup::Bits { min, words }), _) => {
+                    found_strings(&keys, count, |word| has_bit(*min, words, word))
+                }
+                (None, Some(KeyLookup::Table(table)), _) => found_strings(&keys, count, |word| table.contains(word)),
                 (None, None, _) => unreachable!("a dense or a few keys"),
             };
             let result = match self.join_type {
@@ -3591,6 +3602,33 @@ impl PhysicalJoin {
                 }
             };
             return Ok((result, OperatorResult::NeedMoreInput));
+        }
+        // a join that gives the build rows by whether they found a match, on one integer key that each has one build row:
+        // a probe row looks its build row up in the array and flags it, with no group or pair of each kept
+        if slot.is_none()
+            && kept.is_none()
+            && matches!(self.join_type, JoinType::RightSemi | JoinType::RightAnti)
+            && self.predicate.is_none()
+            && build.range.is_none()
+            && kind == KeyKind::Word
+            && !(defer && build.spilled.iter().any(|&spilled| spilled))
+            && let Some(DenseKeys {
+                min, rows: Some(rows), ..
+            }) = &build.dense
+        {
+            let keys = execute(&self.conditions[0].left, input)?;
+            found_words(&keys, input.len(), |word| {
+                let at = (word as i64).wrapping_sub(*min) as u64 as usize;
+                // the array holds rows plus one, and 0 for none
+                match rows.get(at) {
+                    Some(&row) if row > 0 => {
+                        build.set_matched(row - 1);
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            return Ok((empty_chunk(), OperatorResult::NeedMoreInput));
         }
         // an INNER join on one integer or string key that each has one build row: a row gives at most one, so the pairs
         // of the chunk are found at once, and where every row has one, the chunk's columns stay as they are

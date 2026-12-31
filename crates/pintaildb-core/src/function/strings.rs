@@ -8,9 +8,9 @@ use super::bit_functions::strict_rows;
 use super::nested::row_wise;
 use super::{ScalarCallback, ScalarFunction, ScalarFunctionSet};
 use pintaildb_common::string_util;
-use pintaildb_common::types::{LogicalType, LogicalTypeId};
+use pintaildb_common::types::{LogicalType, LogicalTypeId, StringT};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{DataChunk, UnifiedFormat, Vector};
+use pintaildb_common::vector::{DataChunk, UnifiedFormat, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result, executor};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -85,9 +85,72 @@ fn substring_bounds(size: i64, offset: i64, length: i64) -> Option<(usize, usize
     (start < end).then_some((start as usize, end as usize))
 }
 
+/// `substring` of the characters `from..to` of each of the first `count` strings of `input`, where `to` is at most
+/// [`StringT::INLINE_LENGTH`]: a constant range at the start, as in `substring(phone, 1, 2)`. While the first `to` bytes
+/// are ASCII they are the characters, whatever follows them, so a row takes a word of its string and shifts it.
+fn substring_of_start(input: &UnifiedFormat, count: usize, from: usize, to: usize, result: &mut Vector) {
+    /// The most bytes of a result: characters of up to four bytes.
+    const LONGEST: usize = StringT::INLINE_LENGTH * 4;
+    /// The bytes a long string has in itself, which are read without a look at the rest.
+    const PREFIX: usize = 4;
+    let strings = input.data::<StringT>();
+    let all_valid = input.validity.all_valid();
+    let not_ascii = u128::from_le_bytes([0x80; 16]) & ((1u128 << (8 * to)) - 1);
+    result.write_short_strs::<LONGEST>(count, |row, out| {
+        let index = input.sel.get(row);
+        if !all_valid && !input.validity.is_valid(index) {
+            return None;
+        }
+        let string = &strings[index];
+        let word = match string.inlined_words() {
+            Some((low, high)) => u128::from(low) | (u128::from(high) << 64),
+            None if to <= PREFIX => u128::from(u32::from_le_bytes(string.prefix())),
+            None => {
+                let start = input
+                    .str_at(row)
+                    .first_chunk::<8>()
+                    .expect("more than an inlined string has");
+                let rest = input.str_at(row)[8..]
+                    .first_chunk::<4>()
+                    .expect("more than an inlined string has");
+                u128::from(u64::from_le_bytes(*start)) | (u128::from(u32::from_le_bytes(*rest)) << 64)
+            }
+        };
+        if word & not_ascii == 0 {
+            out[..16].copy_from_slice(&(word >> (8 * from)).to_le_bytes());
+            return Some(string.len().min(to).saturating_sub(from));
+        }
+        let text = String::from_utf8_lossy(input.str_at(row));
+        let mut length = 0;
+        for c in text.chars().skip(from).take(to - from) {
+            length += c.encode_utf8(&mut out[length..]).len();
+        }
+        Some(length)
+    });
+}
+
 fn substring(args: &DataChunk, result: &mut Vector) -> Result<()> {
     let count = args.len();
     let input = args.column(0).to_unified(count);
+    let constant = |at: usize| {
+        let column = args.column(at);
+        (count > 0 && column.vector_type() == VectorType::Constant)
+            .then(|| column.to_unified(1))
+            .filter(|format| format.is_valid(0))
+            .map(|format| format.data::<i64>()[format.sel.get(0)])
+    };
+    if args.column_count() > 2
+        && let (Some(offset), Some(length)) = (constant(1), constant(2))
+        && offset > 0
+        && length > 0
+        && let Some(to) = (offset - 1)
+            .checked_add(length)
+            .filter(|&to| to <= StringT::INLINE_LENGTH as i64)
+    {
+        result.prepare_flat(count);
+        substring_of_start(&input, count, offset as usize - 1, to as usize, result);
+        return Ok(());
+    }
     let offsets = args.column(1).to_unified(count);
     let lengths = (args.column_count() > 2).then(|| args.column(2).to_unified(count));
     let integer_at = |format: &UnifiedFormat, row: usize| format.data::<i64>()[format.sel.get(row)];
