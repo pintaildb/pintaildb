@@ -1682,7 +1682,8 @@ of a process that runs Q1 once is as before (656 MB).
 
 **What it costs where the GPU is not taken.** Whether a filter leaves enough rows shows only in the sample, when the GPU is already being opened. A
 query for one day of `lineitem` takes 52 ms instead of 51 with 4 threads and 86 instead of 83 with 2. One thread reading the sample
-made that 64 instead of 56, so all of them do. With a file that is not in the system's cache Q1 takes 255 ms either way,
+made that 64 instead of 56, so all of them do. A plain `EXPLAIN` of a large aggregate on cold data opens the GPU and reads the sample
+from disk as well, as the plan depends on them. With a file that is not in the system's cache Q1 takes 255 ms either way,
 and three processes at once take 370 ms instead of 412 (the slowest of 9: 457 instead of 425).
 
 Opening the GPU with the database file instead would save the 70 ms where a query follows later. It is not done: a process that forks

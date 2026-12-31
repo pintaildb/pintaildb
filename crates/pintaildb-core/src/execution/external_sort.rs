@@ -1059,6 +1059,7 @@ mod tests {
             let state = InterruptState {
                 deadline: late.then(std::time::Instant::now),
                 handle: Some(handle.clone()),
+                ..Default::default()
             };
             with_memory(memory, || {
                 let (rows, result) = with_state(state, || {
