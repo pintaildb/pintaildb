@@ -1741,7 +1741,8 @@ fn with_deleted(live: Vector, kept: &[bool], ty: &LogicalType) -> Result<Vector>
     Ok(result)
 }
 
-/// Whether two values are the same, floating point ones bit for bit (-0.0 is not 0.0).
+/// Whether two values are the same, floating point ones bit for bit (-0.0 is not 0.0), and intervals by their parts (a month
+/// is not 30 days).
 fn identical(a: &Value, b: &Value) -> bool {
     use pintaildb_common::value::ValueData as V;
     if a.logical_type() != b.logical_type() {
@@ -1750,6 +1751,7 @@ fn identical(a: &Value, b: &Value) -> bool {
     match (a.data(), b.data()) {
         (V::Float(x), V::Float(y)) => x.to_bits() == y.to_bits(),
         (V::Double(x), V::Double(y)) => x.to_bits() == y.to_bits(),
+        (V::Interval(x), V::Interval(y)) => (x.months, x.days, x.micros) == (y.months, y.days, y.micros),
         (V::List(xs), V::List(ys)) | (V::Struct(xs), V::Struct(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| identical(x, y))
         }
