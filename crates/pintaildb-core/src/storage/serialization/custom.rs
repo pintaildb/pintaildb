@@ -179,6 +179,11 @@ pub struct WindowExpression {
 }
 
 impl WindowExpression {
+    /// Whether files before v2.0.0 have an offset and a default apart from the other arguments.
+    pub(super) fn is_lead_or_lag(&self) -> bool {
+        matches!(self.function_name.as_str(), "lead" | "lag")
+    }
+
     pub fn read_members(d: &mut BinaryDeserializer<'_>) -> Result<Self> {
         let result = Self {
             function_name: d.read_property_with_default(200, "function_name")?,
@@ -211,8 +216,13 @@ impl WindowExpression {
         s.write_property_with_default(201, "schema", &self.schema);
         s.write_property_with_default(202, "catalog", &self.catalog);
         let legacy = !s.should_serialize(StorageVersion::V2_0_0);
+        // more than three arguments are of a damaged file, see `window` in `convert.rs`: they stay as they are
+        let apart = legacy && self.is_lead_or_lag() && self.arguments.len() <= 3;
         if legacy {
-            s.write_property_with_default(203, "children", &legacy_children(&self.arguments));
+            // the other arguments of lead and lag are the offset and the default below
+            let children = if apart { 1 } else { self.arguments.len() };
+            let children = &self.arguments[..children.min(self.arguments.len())];
+            s.write_property_with_default(203, "children", &legacy_children(children));
         }
         s.write_property_with_default(204, "partitions", &self.partitions);
         s.write_property_with_default(205, "orders", &self.orders);
@@ -221,9 +231,8 @@ impl WindowExpression {
         s.write_property_with_default(208, "start_expr", &self.start_expr);
         s.write_property_with_default(209, "end_expr", &self.end_expr);
         // `SerializedOffset` and `SerializedDefault`: lead and lag have them apart before v2.0.0
-        let lead_or_lag = matches!(self.function_name.as_str(), "lead" | "lag");
         let argument = |at: usize| -> Child {
-            if legacy && lead_or_lag {
+            if apart {
                 self.arguments.get(at).and_then(|argument| argument.expression.clone())
             } else {
                 None
