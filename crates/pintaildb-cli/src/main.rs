@@ -400,16 +400,6 @@ impl Shell {
         Ok(())
     }
 
-    /// The highlighter for help text: colors only when the output is a terminal, so a pipe or a file gets
-    /// plain text.
-    pub fn help_highlighter(&self) -> highlight::Highlighter {
-        let mut highlighter = self.highlighter.clone();
-        if !(matches!(self.out, Output::Stdout) && self.stdout_is_console) {
-            highlighter.set_enabled(false);
-        }
-        highlighter
-    }
-
     pub fn conn(&mut self) -> &mut Connection {
         if self.conn.is_none()
             && let Err(error) = self.open_db()
@@ -483,9 +473,7 @@ impl Shell {
         } else if c2 == 'j' && prefix_of("jsonlines") {
             self.mode = RenderMode::JsonLines;
         } else {
-            let names: Vec<String> = OUTPUT_MODES.split(' ').map(String::from).collect();
-            let candidates = pintaildb_common::string_util::candidates_error_message(&names, mode_name, "Did you mean");
-            self.eprint(&format!("Error: mode should be one of: {OUTPUT_MODES} {candidates}\n"));
+            self.eprint(&format!("Error: mode should be one of: {OUTPUT_MODES} \n"));
             return false;
         }
         true
@@ -786,11 +774,6 @@ impl Shell {
                 }
                 break;
             };
-            // `help`, `exit` and `quit` alone at the prompt mean the dot commands
-            let line = match bare_command(&line) {
-                Some(command) if interactive && sql.is_empty() => command.to_string(),
-                _ => line,
-            };
             if interactive && line == "\u{3}" {
                 // Ctrl-C: the statement typed so far is dropped
                 sql.clear();
@@ -1042,15 +1025,6 @@ pub trait LineSource {
         false
     }
     fn add_history(&mut self, _entry: &str) {}
-}
-
-/// The dot command a line means that is only the word `help`, `exit` or `quit`: no SQL statement starts
-/// with one of them.
-fn bare_command(line: &str) -> Option<&'static str> {
-    let word = line.trim().trim_end_matches(';').trim_end();
-    [".help", ".exit", ".quit"]
-        .into_iter()
-        .find(|command| word.eq_ignore_ascii_case(&command[1..]))
 }
 
 /// Input from a file or a pipe.
@@ -1447,7 +1421,7 @@ const fn opt(
 const OPTIONS: &[CliOption] = &[
     opt("ascii", 0, "", "set output mode to 'ascii'"),
     opt("bail", 0, "", "stop after hitting an error"),
-    opt("batch", 0, "", "force batch I/O"),
+    opt("batch", 0, "", "force batch I/O'"),
     opt("box", 0, "", "set output mode to 'box'"),
     opt("column", 0, "", "set output mode to 'column'"),
     opt("cmd", 1, "COMMAND", "run \"COMMAND\" before reading stdin"),
@@ -1508,7 +1482,7 @@ fn find_option(name: &str) -> Option<&'static CliOption> {
 /// `ShellState::PrintUsage`.
 fn usage(program: &str) -> String {
     let mut text = format!(
-        "Usage: {program} [OPTIONS] FILENAME [SQL]\nFILENAME is the name of a PintailDB database. A new database is \
+        "Usage: {program} [OPTIONS] FILENAME [SQL]\nFILENAME is the name of an PintailDB database. A new database is \
          created\nif the file does not previously exist. Defaults to :memory:.\nOPTIONS include:\n"
     );
     for option in OPTIONS {
@@ -1767,16 +1741,6 @@ mod tests {
         assert!(!sql_is_complete("select $$ ; "));
         assert!(sql_is_complete("select $x$ ; $x$;"));
         assert!(!sql_is_complete("select 1"));
-    }
-
-    #[test]
-    fn help_exit_and_quit_need_no_dot() {
-        assert_eq!(bare_command("help"), Some(".help"));
-        assert_eq!(bare_command("  EXIT; "), Some(".exit"));
-        assert_eq!(bare_command("quit ;"), Some(".quit"));
-        assert_eq!(bare_command("exit 1"), None);
-        assert_eq!(bare_command("select help"), None);
-        assert_eq!(bare_command(""), None);
     }
 
     #[test]
