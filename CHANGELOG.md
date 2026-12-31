@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.3.4
+
+This release fixes faults that could give wrong rows or lose changes, so please update, above all if you use `ATTACH` or change
+`INTERVAL` values. The format of database files stays the same.
 
 ### Fixes
 

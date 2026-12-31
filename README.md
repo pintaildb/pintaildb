@@ -87,7 +87,7 @@ closest are Q16 (1.09× and 1.14×) and Q1 (1.16× and 1.15×). To run the queri
 
 ## Status
 
-Version 0.3.3. 6,027 of the 6,291 files of the SQL test suite that run pass (**95.8%**); the numbers per
+Version 0.3.4. 6,027 of the 6,291 files of the SQL test suite that run pass (**95.8%**); the numbers per
 directory are in [`docs/STATUS.md`](docs/STATUS.md). What is left is in
 [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md), and what changed in [`CHANGELOG.md`](CHANGELOG.md). To help, see
 [`CONTRIBUTING.md`](CONTRIBUTING.md).
