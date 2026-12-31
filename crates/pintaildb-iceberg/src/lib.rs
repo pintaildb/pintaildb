@@ -20,7 +20,9 @@ use std::sync::Arc;
 
 use pintaildb_common::Result;
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
-use pintaildb_core::function::udf::{TableUdf, TableUdfOverload, TableUdfSet, UserFunctions};
+use pintaildb_core::function::udf::{
+    TableUdf, TableUdfBindInput, TableUdfBinding, TableUdfOverload, TableUdfReplacement, TableUdfSet, UserFunctions,
+};
 
 pub use metadata::VERSION_GUESSING_SETTING;
 pub use puffin::SKIP_VERIFICATION_SETTING;
@@ -48,6 +50,23 @@ pub const SETTINGS: &[Setting] = &[
     },
 ];
 
+/// A function of this extension: each takes the path of a table first.
+struct OfTable(Arc<dyn TableUdf>);
+
+impl TableUdf for OfTable {
+    fn files(&self, input: &TableUdfBindInput) -> Vec<String> {
+        scan::path_parameter(input).into_iter().collect()
+    }
+
+    fn bind(&self, input: TableUdfBindInput) -> Result<TableUdfBinding> {
+        self.0.bind(input)
+    }
+
+    fn bind_replace(&self, input: &TableUdfBindInput) -> Result<Option<TableUdfReplacement>> {
+        self.0.bind_replace(input)
+    }
+}
+
 fn set(name: &str, named: Vec<(String, LogicalType)>, function: Arc<dyn TableUdf>) -> TableUdfSet {
     TableUdfSet {
         name: name.to_string(),
@@ -56,7 +75,7 @@ fn set(name: &str, named: Vec<(String, LogicalType)>, function: Arc<dyn TableUdf
             arguments: vec![LogicalType::new(LogicalTypeId::Any)],
             named_parameters: named,
             projection_pushdown: false,
-            function,
+            function: Arc::new(OfTable(function)),
         })],
     }
 }
