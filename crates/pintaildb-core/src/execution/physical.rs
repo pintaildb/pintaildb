@@ -326,6 +326,10 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     fn sink_child(&self) -> usize {
         0
     }
+    /// Which child's rows stream through an operator that is no source.
+    fn streamed_child(&self) -> usize {
+        0
+    }
     /// All the children that feed the sink.
     fn sink_children(&self) -> Vec<usize> {
         vec![self.sink_child()]
@@ -388,6 +392,11 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     /// `GetExternalInputCost`).
     fn external_input(&self) -> ExternalInput {
         ExternalInput::Unsupported
+    }
+
+    /// Whether rows from elsewhere can go through it, as an operator of a pipeline that takes them.
+    fn passes_external_input(&self) -> bool {
+        self.external_input() != ExternalInput::Unsupported
     }
 
     /// Whether it is a UNION ALL, whose branches can be pipelines of their own.
@@ -3689,7 +3698,8 @@ impl PhysicalOperator for PhysicalRecursiveCte {
 }
 
 /// `PhysicalCTE`: the rows of its first child go into the CTE's table before its second child
-/// runs, whose CTE scans read them; its own rows are those of the second child.
+/// runs, whose CTE scans read them; its own rows are those of the second child, which go through it to what is above
+/// it as they come.
 #[derive(Debug)]
 pub struct PhysicalMaterializedCte {
     /// what its rows take of the memory limit
@@ -3702,11 +3712,9 @@ pub struct PhysicalMaterializedCte {
     pub data: Arc<Mutex<ColumnDataCollection>>,
     /// the rows of the first child until it is done
     definition: Mutex<ColumnDataCollection>,
-    /// the rows of the second child
-    output: Mutex<ColumnDataCollection>,
-    /// per child, the rows threads sank, by the morsel they came from, until they go into `definition` or `output`
-    /// in the order of their morsels, the order one thread would have given them
-    batches: [Mutex<LocalBatches>; 2],
+    /// the rows threads sank, by the morsel they came from, until they go into `definition` in the order of their
+    /// morsels, the order one thread would have given them
+    batches: Mutex<LocalBatches>,
     /// how many rows threads sank, for the memory limit
     parallel_rows: AtomicUsize,
     /// whether its rows can go straight to the pipelines that read them (`PhysicalCTE::exchange`):
@@ -3871,7 +3879,6 @@ impl PhysicalMaterializedCte {
         data: Arc<Mutex<ColumnDataCollection>>,
     ) -> Self {
         let definition = Mutex::new(ColumnDataCollection::new(children[0].types().to_vec()));
-        let output = Mutex::new(ColumnDataCollection::new(types.clone()));
         Self {
             buffered: Buffered::new(MemoryTag::ColumnData),
             types,
@@ -3880,7 +3887,6 @@ impl PhysicalMaterializedCte {
             table_index,
             data,
             definition,
-            output,
             batches: Default::default(),
             parallel_rows: AtomicUsize::new(0),
             exchange: true,
@@ -3891,27 +3897,30 @@ impl PhysicalMaterializedCte {
         }
     }
 
-    /// Whether the rows of child `input` are kept: those of the definition only while a scan reads
-    /// them after it is done.
-    fn keeps(&self, input: usize) -> bool {
-        input == 1 || self.store.load(Ordering::Relaxed)
+    /// Whether the rows of the definition are kept: only while a scan reads them after it is done.
+    fn keeps(&self) -> bool {
+        self.store.load(Ordering::Relaxed)
     }
 
-    /// The collection child `input` sinks into.
-    fn target(&self, input: usize) -> &Mutex<ColumnDataCollection> {
-        if input == 0 { &self.definition } else { &self.output }
-    }
-
-    /// The rows threads sank of child `input`, into its collection in the order of their morsels, before rows that
-    /// come after them (a join's rows that matched nothing, sunk once its probe is done).
-    fn take_batches(&self, input: usize) {
-        let mut batches = std::mem::take(&mut *self.batches[input].lock());
+    /// The rows threads sank, into the collection in the order of their morsels, before rows that come after them
+    /// (a join's rows that matched nothing, sunk once its probe is done).
+    fn take_batches(&self) {
+        let mut batches = std::mem::take(&mut *self.batches.lock());
         if batches.is_empty() {
             return;
         }
         batches.sort_by_key(|(batch, _)| *batch);
-        let mut target = self.target(input).lock();
+        let mut target = self.definition.lock();
         let rows: usize = batches.iter().map(|(_, rows)| rows.len()).sum();
+        let chunks: usize = batches.iter().map(|(_, rows)| rows.chunk_count()).sum();
+        // the scans of a CTE read its chunks one after another, so those that morsels ended on can stay partial, unless
+        // they are so many that what reads them would work on few rows at a time
+        if rows >= chunks * (pintaildb_common::STANDARD_VECTOR_SIZE / 2) {
+            for (_, rows) in batches {
+                target.append_chunks(rows);
+            }
+            return;
+        }
         let threads = super::temporary::current().threads();
         if threads < 2 || rows < PARALLEL_CTE_ROWS {
             for (_, rows) in batches {
@@ -3987,74 +3996,61 @@ impl PhysicalOperator for PhysicalMaterializedCte {
     fn is_sink(&self) -> bool {
         true
     }
-    fn sink_children(&self) -> Vec<usize> {
-        vec![0, 1]
-    }
-    fn sink_input(&self, input: usize, chunk: &DataChunk) -> Result<()> {
-        if !self.keeps(input) {
+    fn sink(&self, chunk: &DataChunk) -> Result<()> {
+        if !self.keeps() {
             return Ok(());
         }
-        self.take_batches(input);
+        self.take_batches();
         self.buffered.add_chunk(chunk);
-        let mut data = self.target(input).lock();
+        let mut data = self.definition.lock();
         data.append_dense(chunk);
         check_buffered(&data)
     }
-    fn sink(&self, chunk: &DataChunk) -> Result<()> {
-        self.sink_input(1, chunk)
-    }
     /// `PhysicalCTE` is a parallel sink that keeps the order of its input: each thread keeps the rows of a morsel
     /// together, as [`PhysicalResultCollector`] does.
-    fn parallel_sink_input(&self, _input: usize) -> bool {
+    fn parallel_sink(&self) -> bool {
         true
     }
-    fn local_sink_state_input(&self, _input: usize) -> LocalSinkState {
+    fn local_sink_state(&self) -> LocalSinkState {
         Box::new(LocalBatches::new())
     }
-    fn sink_local_input(
-        &self,
-        input: usize,
-        local: &mut LocalSinkState,
-        batch: usize,
-        chunk: &DataChunk,
-    ) -> Result<()> {
-        if !self.keeps(input) {
+    fn sink_local(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
+        if !self.keeps() {
             return Ok(());
         }
         let local: &mut LocalBatches = local.downcast_mut().expect("CTE local state");
         if local.last().is_none_or(|(last, _)| *last != batch) {
-            local.push((batch, ColumnDataCollection::new(self.children[input].types().to_vec())));
+            local.push((batch, ColumnDataCollection::new(self.children[0].types().to_vec())));
         }
         self.buffered.add_chunk(chunk);
         local.last_mut().expect("just pushed").1.append_dense(chunk);
         let rows = self.parallel_rows.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
-        check_buffered_rows(self.children[input].types(), rows)
+        check_buffered_rows(self.children[0].types(), rows)
     }
-    fn combine_local_input(&self, input: usize, local: LocalSinkState) -> Result<()> {
+    fn combine_local(&self, local: LocalSinkState) -> Result<()> {
         let local = *local.downcast::<LocalBatches>().expect("CTE local state");
-        self.batches[input].lock().extend(local);
+        self.batches.lock().extend(local);
         Ok(())
     }
     fn finalize(&self) -> Result<()> {
-        self.take_batches(1);
+        self.take_batches();
+        let types = self.children[0].types().to_vec();
+        *self.data.lock() = std::mem::replace(&mut *self.definition.lock(), ColumnDataCollection::new(types));
         Ok(())
     }
-    fn finish_input(&self, input: usize) -> Result<()> {
-        self.take_batches(input);
-        if input == 0 {
-            let types = self.children[0].types().to_vec();
-            *self.data.lock() = std::mem::replace(&mut *self.definition.lock(), ColumnDataCollection::new(types));
-        }
-        Ok(())
+    fn streamed_child(&self) -> usize {
+        1
     }
-    fn is_source(&self) -> bool {
+    /// The rows of its query, from any thread. As the sink of its definition it takes none from elsewhere
+    /// ([`Self::external_input`]): it keeps their order, and it has direct consumers of its own.
+    fn passes_external_input(&self) -> bool {
         true
     }
-    fn source_state(&self) -> SourceState {
-        Box::new(0usize)
+    fn parallel_operator(&self) -> bool {
+        true
     }
-    fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
-        Ok(scan_collection(&self.output, state))
+    fn execute(&self, input: DataChunk) -> Result<DataChunk> {
+        Ok(input)
     }
 }
 

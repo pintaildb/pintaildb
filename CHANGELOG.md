@@ -6,6 +6,13 @@
 
 - In the shell, `help`, `exit` and `quit` need the dot again: `.help`, `.exit`, `.quit`. In 0.4.0 they also worked without it
   ([#324](https://github.com/pintaildb/pintaildb/pull/324)).
+- A statement that reads several databases waits while another connection writes to one of them. A query that a function runs
+  within another query waits for about 10 seconds and then fails with `Cannot read database "x" now`; it can be run again.
+  Until now both read on at once, which could give wrong rows ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
+- An explicit `CHECKPOINT` of a database fails if another connection's query still reads that database beside a second one, and
+  an `UPDATE` was committed there since the query began, as it did before beside an open transaction. Run it again later, or
+  use `FORCE CHECKPOINT`, which waits. Automatic checkpoints are left to a later commit then
+  ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
 
 ### Performance
 
@@ -13,9 +20,23 @@
   several rows: TPC-H Q16 at scale 10 takes 100 instead of 182 ms with one thread and 29 instead of 51 with eight, with
   less memory
   ([#331](https://github.com/pintaildb/pintaildb/pull/331)).
+- The rows of a query over a materialized CTE go straight on to the join, aggregate or table that reads them, where they were
+  stored first and then read by one thread. TPC-H Q22 takes less time on several threads
+  ([#318](https://github.com/pintaildb/pintaildb/pull/318)).
 - A query that filters a table by the same long `IN` list twice, once with more conditions, reads the table once. With faster
   `substring(x, 1, 2)`, semi and anti joins and reading of compressed texts, TPC-H Q22 takes about half the time on one thread
   ([#313](https://github.com/pintaildb/pintaildb/pull/313)).
+
+### Fixes
+
+- **Wrong rows with several databases:** a statement that reads tables of two or more databases could read, change, delete or
+  copy rows that its `WHERE` leaves out, if another connection committed to one of them while it ran, inside `BEGIN` too. A
+  lookup by an index could stop with `index out of bounds`. 0.2.8, 0.3.3 and 0.4.0 have this fault. Each database is now read
+  as it was at one moment ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
+- An `UPDATE` of an `INTERVAL`, also one in a `STRUCT`, to one that counts as equal, such as from `1 month` to `30 days`, is no longer lost
+  when the database is saved. The old value could be back after the file was opened again (seen in 0.2.2, 0.2.8, 0.3.3 and 0.4.0). If you
+  changed intervals in this way, look at them after updating PintailDB, and run the `UPDATE` again where the old value is back
+  ([#333](https://github.com/pintaildb/pintaildb/pull/333)).
 
 ## 0.4.0
 
