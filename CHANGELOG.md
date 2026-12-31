@@ -16,7 +16,8 @@
 ### Fixes
 
 - An `UPDATE` of an `INTERVAL`, also one in a `STRUCT`, to one that counts as equal, such as from `1 month` to `30 days`, is no longer lost
-  when the database is saved. In versions up to 0.4.0 the old value could be back after the file was opened again.
+  when the database is saved. In versions up to 0.4.0 the old value could be back after the file was opened again
+  ([#333](https://github.com/pintaildb/pintaildb/pull/333)).
 
 ## 0.4.0
 
