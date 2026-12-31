@@ -13,6 +13,11 @@
   `substring(x, 1, 2)`, semi and anti joins and reading of compressed texts, TPC-H Q22 takes about half the time on one thread
   ([#313](https://github.com/pintaildb/pintaildb/pull/313)).
 
+### Fixes
+
+- An `UPDATE` of an `INTERVAL`, also one in a `STRUCT`, to one that counts as equal, such as from `1 month` to `30 days`, is no longer lost
+  when the database is saved. In versions up to 0.4.0 the old value could be back after the file was opened again.
+
 ## 0.4.0
 
 **Highlights**
