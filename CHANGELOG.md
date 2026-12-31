@@ -13,6 +13,9 @@
 - In the shell, Tab offers what fits: your columns and tables come first, only the columns of the tables the query names, and no
   operators or functions of the system before you type their first letters. The list shows the type of each column
   ([#347](https://github.com/pintaildb/pintaildb/pull/347)).
+- In the shell, `.edit` (or `\e`) opens a statement in your text editor and brings it back to the prompt, and `.history` lists
+  earlier commands, of which the shell now keeps 1000 instead of 100
+  ([#PRNUM](https://github.com/pintaildb/pintaildb/pull/PRNUM)).
 - After each statement typed at the shell's prompt, a line says how many rows it gave or wrote and how long it took, such as
   `5 rows inserted in 3 ms`. `.status off` turns it off ([#395](https://github.com/pintaildb/pintaildb/pull/395)).
 - A long result at the prompt opens in a pager, `less` or what `PAGER` names, so that you can scroll and search it.

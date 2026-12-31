@@ -212,14 +212,15 @@ const COMMANDS: &[Command] = &[
     cmd(
         "edit",
         0,
-        None,
-        "",
-        "Opens an external text editor to edit a query.",
+        Some(edit_in_script),
+        "?N?",
+        "Edit the last statement, or entry N of .history, in a text editor",
         0,
         Some(concat!(
             "Notes:\n\t* The editor is read from the environment variables\n\t  PINTAILDB_EDITOR, EDITOR, VISUAL in-order\n\t* ",
             "If ",
-            "none of these are set, the default editor is vi\n\t* \\e can be used as an alias for .edit"
+            "none of these are set, the default editor is vi\n\t* \\e can be used as an alias for .edit\n\t* The edited text comes ",
+            "back to the prompt, and Enter runs it"
         )),
     ),
     cmd(
@@ -324,13 +325,11 @@ const COMMANDS: &[Command] = &[
     cmd(
         "history",
         0,
-        Some(unsupported),
+        Some(print_history),
         "?N?",
         "Show the command history with syntax highlighting",
         0,
-        Some(
-            "If N is given, only the last N entries are shown.\nUse the shell_history() table function to query the history.",
-        ),
+        Some("If N is given, only the last N entries are shown.\n.edit N opens entry N in an editor."),
     ),
     cmd(
         "import",
@@ -2342,6 +2341,37 @@ fn show_tables(shell: &mut Shell, args: &[String]) -> CommandResult {
         tables.push(table);
     }
     shell.render_table_metadata(&tables);
+    CommandResult::Success
+}
+
+/// The prompt takes `.edit` before it gets here.
+fn edit_in_script(shell: &mut Shell, _: &[String]) -> CommandResult {
+    shell.eprint(".edit works only at the prompt\n");
+    CommandResult::Fail
+}
+
+/// `PrintHistory`.
+fn print_history(shell: &mut Shell, args: &[String]) -> CommandResult {
+    let count = match args {
+        [_] => usize::MAX,
+        [_, count] => match count.parse() {
+            Ok(count) => count,
+            Err(_) => return CommandResult::PrintUsage,
+        },
+        _ => return CommandResult::PrintUsage,
+    };
+    let Some(history) = shell.history.take() else {
+        shell.eprint(".history works only at the prompt\n");
+        return CommandResult::Fail;
+    };
+    let highlighter = shell.help_highlighter();
+    let mut text = String::new();
+    for (index, entry) in history.iter().enumerate().skip(history.len().saturating_sub(count)) {
+        // the further lines of a statement stand under its first
+        let entry = highlighter.highlight_sql(entry).replace('\n', "\n       ");
+        text += &format!("{:5}  {entry}\n", index + 1);
+    }
+    shell.show(&text, crate::pager::Kind::Text);
     CommandResult::Success
 }
 

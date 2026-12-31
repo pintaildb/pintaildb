@@ -257,9 +257,9 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 | `.display_colors` | show the colors you can use and their names |
 
 `.help` also lists commands that the shell accepts but that do nothing yet, or that print "unsupported in the current
-version of the CLI": `.auto_format`, `.binary`, `.connect_command`, `.edit`, `.history`, `.log`, `.manual`, `.maxbytes`,
-`.maxcellwidth`, `.multiline`, `.progress_bar`, `.read_line_version`, `.render_errors`, `.serve_command`, `.singleline`,
-`.ui_command` and `.web`.
+version of the CLI": `.auto_format`, `.binary`, `.connect_command`, `.log`, `.manual`, `.maxbytes`, `.maxcellwidth`,
+`.multiline`, `.progress_bar`, `.read_line_version`, `.render_errors`, `.serve_command`, `.singleline`, `.ui_command`
+and `.web`.
 
 ### Long results: `.pager`
 
@@ -591,7 +591,15 @@ Permission Error: Cannot access file "cities.csv" - file system operations are d
 ## Editing, history and keys
 
 At a terminal, the shell has a line editor. The commands you type are kept in `~/.pintaildb_history` (set
-`PINTAILDB_HISTORY` to use another file), and Up and Down move through them. Each one is saved as it starts.
+`PINTAILDB_HISTORY` to use another file), and Up and Down move through them. Each one is saved as it starts. The shell keeps
+the last 1000.
+
+`.history` lists them with numbers, and `.history 10` only the last ten. `.edit` opens the statement you are typing, or else the
+last one, in a text editor, and `.edit 12` opens number 12 of that list; `\e` is short for `.edit`. Save and close the editor, and
+the text is back at the prompt: change it further, or press Enter to run it. If the editor ends with an error (`:cq` in vi), the
+statement stays as it was. The editor is the one that `PINTAILDB_EDITOR`, `EDITOR` or `VISUAL` names, with its options, such as
+`code --wait`; `vi` when none is set.
+Version 0.4.1 has neither command yet and keeps 100 commands; this comes with a later version.
 
 Ctrl+C stops the query or dot command that is running, and the shell goes on with your data in place. If the work does not
 stop, pressing Ctrl+C three times quits the shell. In a script, or with `-c` or `-f`, Ctrl+C ends the program.
