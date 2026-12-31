@@ -14,7 +14,7 @@ connect to, use [pintaildb/pintaildb-server](https://hub.docker.com/r/pintaildb/
 ## Tags
 
 - `latest`: the newest release
-- A version number, such as `0.4.0`: that release. Use one of these in scripts.
+- A version number, such as `0.4.1`: that release. Use one of these in scripts.
 
 Every tag is for `linux/amd64` and `linux/arm64`.
 

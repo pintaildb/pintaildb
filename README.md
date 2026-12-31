@@ -94,7 +94,7 @@ SF1 then takes 20 ms once it has run a few times. To run the queries yourself: `
 
 ## Status
 
-Version 0.4.0. 6,042 of the 6,291 files of the SQL test suite that run pass (**96.0%**); the numbers per
+Version 0.4.1. 6,042 of the 6,291 files of the SQL test suite that run pass (**96.0%**); the numbers per
 directory are in [`docs/STATUS.md`](docs/STATUS.md). What is left is in
 [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md), and what changed in [`CHANGELOG.md`](CHANGELOG.md). To help, see
 [`CONTRIBUTING.md`](CONTRIBUTING.md).

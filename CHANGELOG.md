@@ -1,11 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.4.1
 
-### Changes that may need attention
-
-- In the shell, `help`, `exit` and `quit` need the dot again: `.help`, `.exit`, `.quit`. In 0.4.0 they also worked without it
-  ([#324](https://github.com/pintaildb/pintaildb/pull/324)).
+This release fixes two faults that could give wrong rows or lose a change, so please update, above all if you use `ATTACH` or change
+`INTERVAL` values. Both are older than 0.4.0. The format of database files stays the same.
 
 ### Fixes
 
@@ -35,6 +33,11 @@
   when the database is saved. The old value could be back after the file was opened again (seen in 0.2.2, 0.2.8, 0.3.3 and 0.4.0). If you
   changed intervals in this way, look at them after updating PintailDB, and run the `UPDATE` again where the old value is back
   ([#333](https://github.com/pintaildb/pintaildb/pull/333)).
+
+### Changes that may need attention
+
+- In the shell, `help`, `exit` and `quit` need the dot again: `.help`, `.exit`, `.quit`. In 0.4.0 they also worked without it
+  ([#324](https://github.com/pintaildb/pintaildb/pull/324)).
 
 ## 0.4.0
 
