@@ -1611,6 +1611,7 @@ impl Serialize for LogicalType {
                 LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::Union => Some(type_info::STRUCT),
                 LogicalTypeId::Array => Some(type_info::ARRAY),
                 LogicalTypeId::Enum => Some(type_info::ENUM),
+                LogicalTypeId::Unbound => Some(type_info::UNBOUND),
                 LogicalTypeId::Geometry if self.crs().is_some() => Some(type_info::GEO),
                 _ if self.has_params() => Some(type_info::STRING),
                 _ => Some(type_info::GENERIC),
@@ -1660,6 +1661,16 @@ impl Serialize for LogicalType {
                         s.write_object(200, "crs", |s| {
                             s.write_property_with_default(100, "definition", definition)
                         });
+                    }
+                    // the name of a "USER" type, which every version reads
+                    type_info::UNBOUND => {
+                        let mut path = split_path(&self.to_string());
+                        let name = path.pop().unwrap_or_default();
+                        let schema = path.pop().unwrap_or_default();
+                        let catalog = path.pop().unwrap_or_default();
+                        s.write_property_with_default(200, "name", name.as_str());
+                        s.write_property_with_default(201, "catalog", catalog.as_str());
+                        s.write_property_with_default(202, "schema", schema.as_str());
                     }
                     type_info::ENUM => {
                         let values = self.enum_values();
@@ -2068,6 +2079,26 @@ fn read_extension_info(d: &mut BinaryDeserializer<'_>) -> Result<Option<StatePro
             orders,
         }))
     })
+}
+
+/// The parts of a path of identifiers as `sql_identifier` writes them, joined by dots.
+fn split_path(text: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut characters = text.chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = characters.next() {
+        let part = parts.last_mut().expect("there is a first part");
+        match c {
+            '"' if quoted && characters.peek() == Some(&'"') => {
+                characters.next();
+                part.push('"');
+            }
+            '"' => quoted = !quoted,
+            '.' if !quoted => parts.push(String::new()),
+            c => part.push(c),
+        }
+    }
+    parts
 }
 
 /// `UnboundTypeInfo::Deserialize`: a parsed expression, or the name of a "USER" type before v1.5.0.

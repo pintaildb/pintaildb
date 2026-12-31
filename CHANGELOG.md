@@ -158,6 +158,9 @@ pintaildb-server, or run SQL of people you don't trust with that setting off. Th
   macro, generated column, `DEFAULT` or `CHECK` in it casts to an `ENUM` with its values, such as `x::ENUM('a', 'b')`, or, in a file
   with storage version v1.5.0, to an array of fixed size, such as `x::FLOAT[3]`. No rows were lost: opening the file with this version
   repairs it ([#375](https://github.com/pintaildb/pintaildb/pull/375)).
+- A database file with an older storage version (`v1.0.0` to `v1.5.0`) can be opened by DuckDB 1.5 again after a change, also if a
+  view, macro, index, generated column, `DEFAULT` or `CHECK` in it has a cast. Before, DuckDB 1.5 gave `Failed to deserialize: field
+  id mismatch`; saving such a file once with this version, for example with an insert and `CHECKPOINT`, makes it readable there again.
 
 ## 0.4.1
 
