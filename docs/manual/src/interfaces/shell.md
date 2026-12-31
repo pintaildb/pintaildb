@@ -13,12 +13,13 @@ pintaildb
 ```
 
 ```text
-v0.4.0 (pintaildb)
+v0.4.1 (pintaildb)
 Enter ".help" for usage hints.
 ```
 
 In a terminal with colors, a picture of a pintail comes first. To leave it out, put `.startup_text version` (only the
 version) or `.startup_text none` (nothing) into the file `.pintaildbrc` in your home folder.
+Version 0.4.1 doesn't have this yet; it comes with a later version.
 
 Type a statement and end it with a semicolon. A statement can span several lines: the shell runs it when you press
 Enter after the semicolon. Type `.quit` or `.exit`, or press Ctrl+D on an empty line, to leave.
