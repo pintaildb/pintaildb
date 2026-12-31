@@ -2053,6 +2053,9 @@ impl DatabaseInstance {
     }
 }
 
+/// The part of the memory limit that telling whether a column is unique may take while a query is planned.
+const UNIQUE_CHECK_MEMORY_PART: usize = 32;
+
 /// How the reason of a database starts that was invalidated as a commit could not be written to its log.
 const LOG_FAILED: &str = "Failed to write the WAL";
 
@@ -4168,9 +4171,14 @@ impl ClientContext {
         // there as it runs
         let others = self.used.lock().iter().any(|used| !Arc::ptr_eq(used, &self.db))
             || (self.used_home.load(AtomicOrdering::Relaxed) && !Arc::ptr_eq(&self.home, &self.db));
-        options.tables_may_change = others;
+        options.unique_check_bytes = if others {
+            0
+        } else {
+            self.home.buffer_pool.max_memory() / UNIQUE_CHECK_MEMORY_PART
+        };
         options.late_materialization_options.preserve_insertion_order =
             self.setting_text("preserve_insertion_order") != "false";
+        options.tables_may_change = others;
         if let Ok(threshold) = self.setting_text("scalar_aggregate_merge_threshold").parse() {
             options.scalar_aggregate_merge_threshold = threshold;
         }

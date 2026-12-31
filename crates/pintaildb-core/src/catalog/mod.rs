@@ -901,6 +901,9 @@ pub struct TableStatistics {
     /// Per column that VACUUM or ANALYZE counted, its `DistinctStatistics` of all rows, and how many rows there
     /// were. Rows appended since are added to it, as C++ samples them into the table's statistics.
     pub analyzed: std::collections::HashMap<usize, (crate::optimizer::distinct_statistics::DistinctState, usize)>,
+    /// Per column that the optimizer asked about, whether no two rows have the same value in it, and the
+    /// [`Self::state`] of the rows that is about.
+    pub(crate) unique: std::collections::HashMap<usize, ((u64, u64), bool)>,
     /// Per column, or field of a STRUCT column by its path, a zone per vector (`ColumnSegment` statistics), as
     /// far as rows stayed the same.
     pub vector_zones: std::collections::HashMap<(usize, String), Arc<Vec<ColumnZone>>>,

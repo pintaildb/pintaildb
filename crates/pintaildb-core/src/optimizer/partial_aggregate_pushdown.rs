@@ -720,7 +720,7 @@ fn grouping_sets_of(op: &LogicalOperator) -> Vec<std::collections::BTreeSet<usiz
     }
 }
 
-fn aggregate_operator(
+pub(super) fn aggregate_operator(
     group_index: usize,
     aggregate_index: usize,
     groupings_index: usize,
@@ -828,7 +828,7 @@ fn pushdown_operators(op: &LogicalOperator) -> bool {
         && !contains_delim_get(join)
 }
 
-fn contains_delim_get(op: &LogicalOperator) -> bool {
+pub(super) fn contains_delim_get(op: &LogicalOperator) -> bool {
     matches!(op.kind, K::DelimGet { .. }) || op.children.iter().any(contains_delim_get)
 }
 
@@ -842,7 +842,7 @@ fn side_tables(join: &LogicalOperator) -> Sides {
     [tables(&join.children[0]), tables(&join.children[1])]
 }
 
-fn expression_tables(expr: &BoundExpr, tables: &mut HashSet<usize>) {
+pub(super) fn expression_tables(expr: &BoundExpr, tables: &mut HashSet<usize>) {
     if let BoundExprKind::ColumnRef { binding, depth: 0 } = &expr.kind {
         tables.insert(binding.table_index);
     }
@@ -861,7 +861,7 @@ fn expression_side(expr: &BoundExpr, sides: &Sides) -> Option<usize> {
     (0..2).find(|&side| tables.is_subset(&sides[side]))
 }
 
-fn column_of(expr: &BoundExpr) -> Option<ColumnBinding> {
+pub(super) fn column_of(expr: &BoundExpr) -> Option<ColumnBinding> {
     match expr.kind {
         BoundExprKind::ColumnRef { binding, depth: 0 } => Some(binding),
         _ => None,
@@ -973,7 +973,10 @@ fn finalized_type(state: &LogicalType) -> Option<LogicalType> {
 
 /// Whether the argument of an aggregate can fail for a row of `input`, the side it reads: below an inner join it would
 /// run for the rows that the join removes too.
-fn arguments_can_fail<'a>(aggregates: &[BoundAggregate], input: impl Fn(&BoundExpr) -> &'a LogicalOperator) -> bool {
+pub(super) fn arguments_can_fail<'a>(
+    aggregates: &[BoundAggregate],
+    input: impl Fn(&BoundExpr) -> &'a LogicalOperator,
+) -> bool {
     aggregates
         .iter()
         .flat_map(|aggregate| &aggregate.children)
@@ -1044,7 +1047,7 @@ fn estimate_collapse(join: &LogicalOperator) -> Option<u64> {
 }
 
 /// `FuseInterveningProjections`: an aggregate over projections over a join reads the join.
-fn fuse_intervening_projections(op: &mut LogicalOperator) {
+pub(super) fn fuse_intervening_projections(op: &mut LogicalOperator) {
     if !matches!(op.kind, K::Aggregate { .. }) || op.children.len() != 1 {
         return;
     }

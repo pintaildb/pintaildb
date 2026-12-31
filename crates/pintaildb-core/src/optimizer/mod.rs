@@ -34,6 +34,7 @@ pub mod in_clause_rewriter;
 mod index_scan;
 mod join_elimination;
 pub mod join_order;
+mod late_group_columns;
 mod late_materialization;
 mod materialized_aggregate_reuse;
 pub mod monotone_preimage;
@@ -64,6 +65,7 @@ pub mod top_n;
 mod topn_window_elimination;
 mod transitive_semi_join;
 pub mod type_pushdown;
+mod unique_columns;
 pub mod unnest_rewriter;
 pub mod unused_columns;
 pub(crate) mod variant_statistics;
@@ -141,11 +143,14 @@ pub struct OptimizerOptions {
     pub topn_window_elimination: bool,
     /// `late_materialization_max_rows` and `preserve_insertion_order`
     pub late_materialization_options: late_materialization::LateMaterializationOptions,
+    /// The most memory for telling whether a column is unique ([`unique_columns`]), which reads it. 0 where the statement
+    /// does not keep others from changing the rows until it has read them: of a database other than its own.
+    pub unique_check_bytes: usize,
+    /// `scalar_aggregate_merge_threshold`
+    pub scalar_aggregate_merge_threshold: u64,
     /// Others may change tables of the statement while it runs, those of a database other than its own: a table that a
     /// rewrite made it read twice could have other rows the second time.
     pub tables_may_change: bool,
-    /// `scalar_aggregate_merge_threshold`
-    pub scalar_aggregate_merge_threshold: u64,
     /// `index_scan_percentage`
     pub index_scan_percentage: f64,
     /// `index_scan_max_count`
@@ -215,8 +220,9 @@ impl Default for OptimizerOptions {
                 max_rows: 50,
                 preserve_insertion_order: true,
             },
-            tables_may_change: false,
+            unique_check_bytes: 1 << 26,
             scalar_aggregate_merge_threshold: 0,
+            tables_may_change: false,
             index_scan_percentage: 0.001,
             index_scan_max_count: 2048,
             dynamic_or_filter_threshold: 50,
@@ -282,8 +288,9 @@ impl OptimizerOptions {
                 max_rows: 50,
                 preserve_insertion_order: true,
             },
-            tables_may_change: false,
+            unique_check_bytes: 1 << 26,
             scalar_aggregate_merge_threshold: 0,
+            tables_may_change: false,
             index_scan_percentage: 0.001,
             index_scan_max_count: 2048,
             dynamic_or_filter_threshold: 50,
@@ -348,8 +355,9 @@ impl OptimizerOptions {
                 max_rows: 50,
                 preserve_insertion_order: true,
             },
-            tables_may_change: false,
+            unique_check_bytes: 1 << 26,
             scalar_aggregate_merge_threshold: 0,
+            tables_may_change: false,
             index_scan_percentage: 0.001,
             index_scan_max_count: 2048,
             dynamic_or_filter_threshold: 50,
@@ -511,6 +519,15 @@ pub fn optimize_timed(
     }
     if options.aggregate_reuse {
         plan = run("aggregate_reuse", plan, &mut aggregate_reuse::reuse);
+    }
+    // before the partial aggregates, which would group by the columns this leaves for later
+    if options.late_materialization && options.partial_aggregate_pushdown && options.unique_check_bytes > 0 {
+        let max_rows = options.late_materialization_options.max_rows;
+        let bytes = options.unique_check_bytes;
+        plan = run("late_materialization", plan, &mut |mut plan| {
+            late_group_columns::optimize(&mut plan, max_rows, bytes);
+            plan
+        });
     }
     if options.partial_aggregate_pushdown {
         plan = run(
