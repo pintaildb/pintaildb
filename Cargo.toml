@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pintaildb", "crates/pintaildb-aws", "crates/pintaildb-azure", "crates/pintaildb-capi", "crates/pintaildb-cli", "crates/pintaildb-cluster", "crates/pintaildb-avro", "crates/pintaildb-common", "crates/pintaildb-core", "crates/pintaildb-encodings", "crates/pintaildb-excel", "crates/pintaildb-ext-host", "crates/pintaildb-extension", "crates/pintaildb-extension-abi", "crates/pintaildb-gpu", "extensions/demo", "extensions/excel", "crates/pintaildb-fts", "crates/pintaildb-httpfs", "crates/pintaildb-iceberg", "crates/pintaildb-inet", "crates/pintaildb-database", "crates/pintaildb-ml", "crates/pintaildb-notebook", "crates/pintaildb-server", "crates/pintaildb-parser", "crates/pintaildb-python", "crates/pintaildb-tpch", "crates/pintaildb-tpcds", "crates/pintaildb-wasm", "tools/benchmark", "tools/sqllogictest"]
+members = ["crates/pintaildb", "crates/pintaildb-aws", "crates/pintaildb-azure", "crates/pintaildb-capi", "crates/pintaildb-cli", "crates/pintaildb-cluster", "crates/pintaildb-avro", "crates/pintaildb-common", "crates/pintaildb-core", "crates/pintaildb-encodings", "crates/pintaildb-excel", "crates/pintaildb-ext-host", "crates/pintaildb-extension", "crates/pintaildb-extension-abi", "crates/pintaildb-gpu", "extensions/demo", "extensions/excel", "crates/pintaildb-fts", "crates/pintaildb-httpfs", "crates/pintaildb-iceberg", "crates/pintaildb-inet", "crates/pintaildb-database", "crates/pintaildb-ml", "crates/pintaildb-notebook", "crates/pintaildb-server", "crates/pintaildb-sqlite", "crates/pintaildb-parser", "crates/pintaildb-python", "crates/pintaildb-tpch", "crates/pintaildb-tpcds", "crates/pintaildb-wasm", "tools/benchmark", "tools/sqllogictest"]
 
 [workspace.package]
 version = "0.4.0"
@@ -32,6 +32,7 @@ pintaildb-common = { path = "crates/pintaildb-common", version = "=0.4.0" }
 pintaildb-core = { path = "crates/pintaildb-core", version = "=0.4.0" }
 pintaildb-avro = { path = "crates/pintaildb-avro", version = "=0.4.0" }
 pintaildb-encodings = { path = "crates/pintaildb-encodings", version = "=0.4.0" }
+pintaildb-sqlite = { path = "crates/pintaildb-sqlite", version = "=0.4.0" }
 pintaildb-excel = { path = "crates/pintaildb-excel", version = "=0.4.0" }
 pintaildb-ext-host = { path = "crates/pintaildb-ext-host", version = "=0.4.0" }
 pintaildb-extension = { path = "crates/pintaildb-extension", version = "=0.4.0" }

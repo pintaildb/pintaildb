@@ -73,6 +73,14 @@ pub fn is_open_file(path: &Path) -> bool {
         .any(|suffix| lower.ends_with(&format!(".{suffix}")))
 }
 
+/// Whether the local file at `path` is a SQLite database, by its first bytes.
+pub fn is_sqlite_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut header = [0u8; 16];
+    std::fs::File::open(path).is_ok_and(|mut file| file.read_exact(&mut header).is_ok())
+        && &header == b"SQLite format 3\0"
+}
+
 pub fn is_database_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
 }

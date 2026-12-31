@@ -7,6 +7,11 @@
 - In the shell, `help`, `exit` and `quit` need the dot again: `.help`, `.exit`, `.quit`. In 0.4.0 they also worked without it
   ([#324](https://github.com/pintaildb/pintaildb/pull/324)).
 
+### New features
+
+- SQLite databases can be read: `ATTACH 'app.db' (TYPE sqlite)`, `pintaildb app.db`, or `sqlite_scan('app.db', 'users')` for one
+  table. They are never written.
+
 ### Performance
 
 - The rows of a query over a materialized CTE go straight on to the join, aggregate or table that reads them, where they were

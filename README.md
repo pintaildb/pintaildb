@@ -245,7 +245,7 @@ clients of the same engine, and they all run it in their own process.
                                  │
            storage: one database file, buffer pool, write-ahead log, temporary files
                                  │
-    extensions: built in (httpfs, Azure, AWS, Excel, Avro, Iceberg, INET, encodings, TPC-H, TPC-DS),
+    extensions: built in (httpfs, Azure, AWS, Excel, Avro, SQLite, Iceberg, INET, encodings, TPC-H, TPC-DS),
                 or loaded at run time from a .pintaildb_extension file through the extension ABI
 ```
 
@@ -286,7 +286,7 @@ Each crate's README shows what it is for and how to use it, with examples, and i
 | [`pintaildb-python`](crates/pintaildb-python/) | the Python package |
 | [`pintaildb-capi`](crates/pintaildb-capi/) | the C API (`pintaildb.h`) |
 | [`pintaildb-httpfs`](crates/pintaildb-httpfs/), [`pintaildb-aws`](crates/pintaildb-aws/), [`pintaildb-azure`](crates/pintaildb-azure/) | remote files and their credentials |
-| [`pintaildb-excel`](crates/pintaildb-excel/), [`pintaildb-avro`](crates/pintaildb-avro/), [`pintaildb-iceberg`](crates/pintaildb-iceberg/), [`pintaildb-inet`](crates/pintaildb-inet/), [`pintaildb-encodings`](crates/pintaildb-encodings/), [`pintaildb-fts`](crates/pintaildb-fts/) | Excel (.xlsx) and Avro files, Iceberg tables, the INET type, text encodings for CSV, full-text search |
+| [`pintaildb-excel`](crates/pintaildb-excel/), [`pintaildb-avro`](crates/pintaildb-avro/), [`pintaildb-sqlite`](crates/pintaildb-sqlite/), [`pintaildb-iceberg`](crates/pintaildb-iceberg/), [`pintaildb-inet`](crates/pintaildb-inet/), [`pintaildb-encodings`](crates/pintaildb-encodings/), [`pintaildb-fts`](crates/pintaildb-fts/) | Excel (.xlsx) and Avro files, SQLite databases, Iceberg tables, the INET type, text encodings for CSV, full-text search |
 | [`pintaildb-ml`](crates/pintaildb-ml/) | machine learning in SQL: fitting models, predicting with them, judging the predictions |
 | [`pintaildb-gpu`](crates/pintaildb-gpu/) | parts of queries on a GPU that shares memory with the processor (experimental) |
 | [`pintaildb-tpch`](crates/pintaildb-tpch/), [`pintaildb-tpcds`](crates/pintaildb-tpcds/) | the TPC-H and TPC-DS generators, queries and answers |

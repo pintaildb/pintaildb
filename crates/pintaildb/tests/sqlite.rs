@@ -1,0 +1,395 @@
+//! SQLite databases read with `sqlite_scan` and `ATTACH`. The files are made by the `sqlite3` shell and are in
+//! `tests/data/sqlite` with the script that makes them, so that the tests need no SQLite.
+
+use std::path::{Path, PathBuf};
+
+use pintaildb::{Connection, Database};
+
+fn data(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data/sqlite")
+        .join(name)
+}
+
+/// A folder of the test's own with a copy of `files`.
+fn copies(test: &str, files: &[&str]) -> PathBuf {
+    let directory = std::env::temp_dir().join(format!("pintail-sqlite-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    for file in files {
+        std::fs::copy(data(file), directory.join(file)).unwrap();
+    }
+    directory
+}
+
+fn connect() -> Connection {
+    Database::open_in_memory().unwrap().connect().unwrap()
+}
+
+/// The rows of `sql`, the values of each as text with `|` between them.
+fn rows(con: &mut Connection, sql: &str) -> Vec<String> {
+    let result = con.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    (0..result.row_count())
+        .map(|row| {
+            let values = (0..result.names.len()).map(|column| {
+                let value = result.value(column, row);
+                if value.is_null() {
+                    "NULL".to_string()
+                } else {
+                    value.try_to_string().unwrap()
+                }
+            });
+            values.collect::<Vec<_>>().join("|")
+        })
+        .collect()
+}
+
+fn error(con: &mut Connection, sql: &str) -> String {
+    match con.query(sql) {
+        Ok(_) => panic!("{sql} did not fail"),
+        Err(error) => error.to_string(),
+    }
+}
+
+fn scan(file: &Path, table: &str) -> String {
+    format!("sqlite_scan('{}', '{table}')", file.display())
+}
+
+#[test]
+fn types_and_values() {
+    let mut con = connect();
+    let from = scan(&data("types.db"), "kinds");
+    assert_eq!(
+        rows(
+            &mut con,
+            &format!("SELECT column_name, column_type FROM (DESCRIBE FROM {from})")
+        ),
+        [
+            "id|BIGINT",
+            "i|BIGINT",
+            "r|DOUBLE",
+            "t|VARCHAR",
+            "b|BLOB",
+            "n|DOUBLE",
+            "yes|BOOLEAN",
+            "d|DATE",
+            "ts|TIMESTAMP",
+            "bare|BLOB"
+        ]
+    );
+    assert_eq!(
+        rows(&mut con, &format!("FROM {from} ORDER BY id")),
+        [
+            "-5|-9223372036854775808|1.5|héllo|\\x00\\xFF|12.25|true|2024-02-29|2024-02-29 13:14:15.5|7",
+            "1|0|3.0||\\x|3.0|false|1969-12-31|1969-12-31 00:00:00|text",
+            "2|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL",
+            "300|9223372036854775807|-1e+100|it's|A|-1.0|true|0001-01-01|2024-01-01 00:00:00|1.5",
+        ]
+    );
+    // columns in another order, one twice, and none
+    assert_eq!(
+        rows(&mut con, &format!("SELECT t, id, t FROM {from} WHERE i = 0")),
+        ["|1|"]
+    );
+    assert_eq!(rows(&mut con, &format!("SELECT count(*) FROM {from}")), ["4"]);
+}
+
+#[test]
+fn integers_of_every_width() {
+    let mut con = connect();
+    let from = scan(&data("types.db"), "widths");
+    assert_eq!(
+        rows(
+            &mut con,
+            &format!("SELECT count(*), count(*) FILTER (v = expected::BIGINT) FROM {from}")
+        ),
+        ["30|30"]
+    );
+}
+
+#[test]
+fn many_rows_and_long_values() {
+    let mut con = connect();
+    let from = scan(&data("large.db"), "numbers");
+    // made as i, i * 7 % 1000, and 'row ' || i
+    assert_eq!(
+        rows(
+            &mut con,
+            &format!(
+                "SELECT count(*), sum(i), sum(k), count(*) FILTER (t = 'row ' || i AND k = i * 7 % 1000) FROM {from}"
+            )
+        ),
+        ["20000|200010000|9990000|20000"]
+    );
+    assert_eq!(rows(&mut con, &format!("SELECT count(*) FROM {from}")), ["20000"]);
+    assert_eq!(rows(&mut con, &format!("SELECT i FROM {from} LIMIT 2")), ["1", "2"]);
+    // values that go over several pages: the column before, the long one and the one after
+    assert_eq!(
+        rows(
+            &mut con,
+            &format!(
+                "SELECT id, length(long), long = repeat(chr(96 + id::INT), id * 5000), after FROM {} ORDER BY id",
+                scan(&data("large.db"), "long_values")
+            )
+        ),
+        ["1|5000|true|after 1", "2|10000|true|after 2", "3|15000|true|after 3"]
+    );
+}
+
+#[test]
+fn without_rowid() {
+    let mut con = connect();
+    // the rows are in the inner pages as well, and the key is stored first
+    assert_eq!(
+        rows(
+            &mut con,
+            &format!(
+                "SELECT count(*), count(DISTINCT k), count(*) FILTER (v = k * 2 AND name = 'key ' || k) FROM {}",
+                scan(&data("large.db"), "keyed")
+            )
+        ),
+        ["5000|5000|5000"]
+    );
+}
+
+#[test]
+fn columns_added_and_generated() {
+    let mut con = connect();
+    let file = data("types.db");
+    assert_eq!(
+        rows(&mut con, &format!("FROM {} ORDER BY a", scan(&file, "grown"))),
+        ["1|5|x y|NULL|2.0", "2|6|new|1|0.5"]
+    );
+    // a VIRTUAL column is not in the file
+    assert_eq!(
+        rows(&mut con, &format!("FROM {}", scan(&file, "generated"))),
+        ["2|6|end"]
+    );
+    assert_eq!(
+        rows(&mut con, &format!("FROM {}", scan(&file, "odd \"name\"'s"))),
+        ["1"].iter().map(|v| (*v).to_string()).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn utf16_databases() {
+    let mut con = connect();
+    for file in ["utf16le.db", "utf16be.db"] {
+        assert_eq!(
+            rows(&mut con, &format!("FROM {}", scan(&data(file), "täble"))),
+            ["1|grüße 🦆|dflt"],
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn attach() {
+    let mut con = connect();
+    let file = data("types.db");
+    let path = file.display();
+    for sql in [
+        format!("ATTACH '{path}' AS s (TYPE sqlite)"),
+        format!("ATTACH '{path}' AS s"),
+        format!("ATTACH 'sqlite:{path}' AS s (READ_ONLY)"),
+    ] {
+        con.query("INSTALL sqlite").unwrap();
+        con.query("LOAD sqlite").unwrap();
+        con.query(&sql).unwrap();
+        assert_eq!(
+            rows(
+                &mut con,
+                "SELECT table_name FROM information_schema.tables WHERE table_catalog = 's' ORDER BY 1"
+            ),
+            ["generated", "grown", "kinds", "loose", "odd \"name\"'s", "widths"],
+            "{sql}"
+        );
+        assert_eq!(rows(&mut con, "SELECT count(*) FROM s.kinds"), ["4"]);
+        // a table of the database joined with one of ours
+        con.query("CREATE OR REPLACE TABLE own AS SELECT 300 AS id").unwrap();
+        assert_eq!(rows(&mut con, "SELECT t FROM s.kinds JOIN own USING (id)"), ["it's"]);
+        for write in [
+            "CREATE TABLE s.x(i INT)",
+            "INSERT INTO s.kinds(id) VALUES (9)",
+            "DROP VIEW s.kinds",
+        ] {
+            error(&mut con, write);
+        }
+        con.query("DETACH s").unwrap();
+    }
+    let write = error(&mut con, &format!("ATTACH '{path}' AS s (TYPE sqlite, READ_WRITE)"));
+    assert!(write.contains("can only be read"), "{write}");
+}
+
+#[test]
+fn opened_as_the_database() {
+    let directory = copies("open", &["types.db"]);
+    let file = directory.join("types.db");
+    let before = std::fs::read(&file).unwrap();
+    {
+        let mut con = Database::open(&file, false).unwrap().connect().unwrap();
+        assert_eq!(rows(&mut con, "SELECT count(*) FROM kinds"), ["4"]);
+        let write = error(&mut con, "CREATE TABLE x(i INT)");
+        assert!(write.contains("read-only"), "{write}");
+        con.query("CREATE TEMP TABLE x AS FROM kinds").unwrap();
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn values_of_another_type() {
+    let mut con = connect();
+    let file = data("types.db");
+    let from = scan(&file, "loose");
+    for (column, found) in [
+        ("i", "the text 'abc'"),
+        ("d", "the integer 1700000000"),
+        ("t", "a blob of 2 bytes"),
+    ] {
+        let message = error(&mut con, &format!("SELECT {column} FROM {from}"));
+        assert!(message.contains(found) && message.contains("all_varchar"), "{message}");
+    }
+    let message = error(&mut con, &format!("SELECT ts FROM {from}"));
+    assert!(
+        message.contains("\"ts\"") && message.contains("all_varchar"),
+        "{message}"
+    );
+    let expected = ["1|1700000000|\\xFF\\x00|not a time", "abc|2024-01-01|x|2024-01-01"];
+    let all = format!("FROM sqlite_scan('{}', 'loose', all_varchar = true)", file.display());
+    assert_eq!(rows(&mut con, &all), expected);
+    con.query(&format!("ATTACH '{}' AS s (TYPE sqlite, ALL_VARCHAR)", file.display()))
+        .unwrap();
+    assert_eq!(rows(&mut con, "FROM s.loose"), expected);
+}
+
+#[test]
+fn transactions_in_the_log() {
+    // the log has a committed insert, update and new table, then a transaction without its commit
+    let directory = copies("wal", &["wal.db", "wal.db-wal"]);
+    let file = directory.join("wal.db");
+    let mut con = connect();
+    let from = scan(&file, "t");
+    assert_eq!(
+        rows(&mut con, &format!("FROM {from} ORDER BY a")),
+        ["1|changed", "2|old", "3|in the log"]
+    );
+    assert_eq!(
+        rows(&mut con, &format!("SELECT count(*) FROM {}", scan(&file, "later"))),
+        ["1000"]
+    );
+    // a damaged frame ends what counts, as for SQLite: here the first one
+    let log = directory.join("wal.db-wal");
+    let mut bytes = std::fs::read(&log).unwrap();
+    bytes[100] ^= 1;
+    std::fs::write(&log, bytes).unwrap();
+    assert_eq!(rows(&mut con, &format!("FROM {from} ORDER BY a")), ["1|old", "2|old"]);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn log_beside_the_file_a_link_names() {
+    let directory = copies("link", &["wal.db", "wal.db-wal"]);
+    let link = directory.join("link.db");
+    std::os::unix::fs::symlink(directory.join("wal.db"), &link).unwrap();
+    assert_eq!(
+        rows(&mut connect(), &format!("SELECT count(*) FROM {}", scan(&link, "t"))),
+        ["3"]
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn unfinished_transaction() {
+    let directory = copies("journal", &["types.db"]);
+    let file = directory.join("types.db");
+    let journal = directory.join("types.db-journal");
+    let sql = format!("SELECT count(*) FROM {}", scan(&file, "kinds"));
+    let mut con = connect();
+    // what journal_mode = PERSIST leaves behind has nothing to roll back
+    std::fs::write(&journal, [0u8; 512]).unwrap();
+    assert_eq!(rows(&mut con, &sql), ["4"]);
+    let mut bytes = vec![0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    bytes.resize(512, 0);
+    std::fs::write(&journal, bytes).unwrap();
+    let message = error(&mut con, &sql);
+    assert!(message.contains("unfinished transaction"), "{message}");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn prepared_statement_sees_changes() {
+    let directory = copies("prepared", &["wal.db", "wal.db-wal"]);
+    let file = directory.join("wal.db");
+    let mut con = connect();
+    con.query(&format!("PREPARE q AS SELECT count(*) FROM {}", scan(&file, "t")))
+        .unwrap();
+    assert_eq!(rows(&mut con, "EXECUTE q"), ["3"]);
+    std::fs::remove_file(directory.join("wal.db-wal")).unwrap();
+    assert_eq!(rows(&mut con, "EXECUTE q"), ["2"]);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn files_that_are_damaged() {
+    let directory = copies("damaged", &["large.db"]);
+    let file = directory.join("large.db");
+    let good = std::fs::read(&file).unwrap();
+    let mut con = connect();
+    let queries: Vec<String> = ["numbers", "long_values", "keyed"]
+        .iter()
+        .map(|table| format!("SELECT count(COLUMNS(*)) FROM {}", scan(&file, table)))
+        .collect();
+    // cut anywhere, or with bytes changed: an error or rows, but no crash and no endless loop
+    let mut seed = 1u64;
+    let mut next = |below: usize| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % below
+    };
+    for round in 0..60 {
+        let mut bytes = good.clone();
+        if round % 6 == 0 {
+            bytes.truncate(next(good.len()));
+        } else {
+            for _ in 0..40 {
+                // mostly the headers of pages, where it matters most
+                let page = next(good.len() / 4096) * 4096;
+                bytes[page + next(if round % 2 == 0 { 16 } else { 4096 })] = next(256) as u8;
+            }
+        }
+        std::fs::write(&file, bytes).unwrap();
+        for sql in &queries {
+            let _ = con.query(sql);
+        }
+    }
+    std::fs::write(&file, b"SQLite format 3\0").unwrap();
+    let message = error(&mut con, &queries[0]);
+    assert!(message.contains("is not a SQLite database"), "{message}");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn errors() {
+    let mut con = connect();
+    let message = error(&mut con, &format!("FROM {}", scan(&data("types.db"), "nothing")));
+    assert!(
+        message.contains("no table \"nothing\"") && message.contains("kinds"),
+        "{message}"
+    );
+    error(&mut con, "FROM sqlite_scan('/no/such/file.db', 't')");
+    error(&mut con, "ATTACH '/no/such/file.db' AS s (TYPE sqlite)");
+    error(&mut con, "ATTACH ':memory:' AS s (TYPE sqlite)");
+    error(&mut con, "ATTACH ':memory:' AS s (ALL_VARCHAR)");
+    con.query("SET enable_external_access = false").unwrap();
+    for sql in [
+        format!("FROM {}", scan(&data("types.db"), "kinds")),
+        format!("ATTACH '{}' AS s", data("types.db").display()),
+    ] {
+        let message = error(&mut con, &sql);
+        assert!(message.contains("Permission"), "{message}");
+    }
+}

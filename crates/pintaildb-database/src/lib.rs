@@ -210,12 +210,19 @@ const SKIP_NEEDS_READ_ONLY: &str = "SKIP_DAMAGED_ROWS leaves out rows that can't
 const IGNORE_NEEDS_READ_ONLY: &str =
     "IGNORE_METADATA_CHECKSUMS reads metadata that may be damaged, so it needs READ_ONLY";
 
+/// A SQLite database is only read.
+const SQLITE_READ_ONLY: &str = "SQLite databases can only be read. Attach it without READ_WRITE";
+
 /// What `ATTACH` can say of a file.
 #[derive(Debug, Default)]
 pub struct AttachOptions {
     pub read_only: bool,
     /// `TYPE pintaildb` or a `pintaildb:` prefix: a C++ baseline database, whatever the file looks like
     pub pintaildb_type: bool,
+    /// `TYPE sqlite` or a `sqlite:` prefix: a SQLite database. Without it, a local file is one by its first bytes.
+    pub sqlite_type: bool,
+    /// `ALL_VARCHAR`: every column of a SQLite database is read as text
+    pub all_varchar: bool,
     pub block_size: Option<u64>,
     pub row_group_size: Option<u64>,
     /// `STORAGE_VERSION`, as given and as known
@@ -281,6 +288,13 @@ fn encryption_version_for(
         }
     }
     Ok(asked.unwrap_or(Version::V1))
+}
+
+impl AttachOptions {
+    /// Whether the file at `path` is to be read as a SQLite database.
+    fn is_sqlite(&self, path: &Path) -> bool {
+        self.sqlite_type || cfg!(feature = "sqlite") && !self.pintaildb_type && storage::is_sqlite_file(path)
+    }
 }
 
 /// `BooleanValue::Get(DefaultCastAs(BOOLEAN))` of an ATTACH option: one without a value is true.
@@ -710,7 +724,8 @@ fn new_file_system() -> Arc<pintaildb_common::file_system::VirtualFileSystem> {
 /// The functions of a new database that its extensions compiled in give: with the `excel` feature `read_xlsx`, with
 /// the `aws` feature `load_aws_credentials`, with the `encodings` feature `pintaildb_encodings()` (and the
 /// encodings, for the CSV reader), with the `inet` feature the INET type and its functions, with the `avro`
-/// feature `read_avro`, with the `iceberg` feature `iceberg_scan` and the Iceberg metadata functions, and with
+/// feature `read_avro`, with the `iceberg` feature `iceberg_scan` and the Iceberg metadata functions, with the
+/// `sqlite` feature `sqlite_scan`, and with
 /// the `fts` feature `stem` and the PRAGMAs of full-text search indexes.
 ///
 /// The extensions built on the extension SDK (excel) register through the extension ABI, as a loaded one does; the
@@ -747,6 +762,8 @@ fn new_user_functions() -> (
     pintaildb_avro::register(&functions).expect("a new database has no read_avro yet");
     #[cfg(feature = "iceberg")]
     pintaildb_iceberg::register(&functions).expect("a new database has no iceberg_scan yet");
+    #[cfg(feature = "sqlite")]
+    pintaildb_sqlite::register(&functions).expect("a new database has no sqlite_scan yet");
     #[cfg(feature = "fts")]
     pintaildb_fts::register(&functions).expect("a new database has no stem yet");
     #[cfg(feature = "ml")]
@@ -1142,6 +1159,49 @@ impl DatabaseInstance {
         Ok(Arc::new(db))
     }
 
+    /// A SQLite database: a read-only database with a view for each table, which reads the table's rows as they are
+    /// when the view is queried.
+    #[cfg(feature = "sqlite")]
+    fn open_sqlite_file(path: &Path, options: &AttachOptions) -> Result<Arc<Self>> {
+        // the views stay right when the process changes its directory
+        let path = if pintaildb_common::file_system::is_remote(&path.to_string_lossy()) {
+            path.to_path_buf()
+        } else {
+            std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+        };
+        let text = path.to_string_lossy();
+        let mut db = Self::with_file_access(Some(FileAccess::ReadOnly));
+        db.name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        if let Some(settings) = &options.settings {
+            db.settings = settings.clone();
+        }
+        if let Some(pool) = &options.buffer_pool {
+            db.buffer_pool = pool.clone();
+        }
+        let schema = db
+            .catalog
+            .get_schema(pintaildb_core::catalog::DEFAULT_SCHEMA)
+            .ok_or_else(|| Error::new(ErrorKind::Internal, "an in-memory database has a main schema"))?;
+        let quoted = |text: &str| text.replace('\'', "''");
+        let more = if options.all_varchar {
+            ", all_varchar = true"
+        } else {
+            ""
+        };
+        for table in pintaildb_sqlite::table_names(&text)? {
+            let sql = format!(
+                "SELECT * FROM sqlite_scan('{}', '{}'{more})",
+                quoted(&text),
+                quoted(&table)
+            );
+            let Some(Statement::Select(query)) = pintaildb_parser::parse_ast(&sql)?.pop() else {
+                return Err(Error::new(ErrorKind::Internal, "SELECT * FROM a function is a query"));
+            };
+            schema.create_view(&table, query, Vec::new(), OnCreateConflict::Error, Vec::new(), false)?;
+        }
+        Ok(Arc::new(db))
+    }
+
     /// A database file of a remote file system (`s3://`, `https://`), which is only read: it has to be there, and a
     /// write is the file system's error (C++'s "Cannot open an HTTP file for both reading and writing"). The checks of
     /// a local file go through the file system.
@@ -1172,6 +1232,10 @@ impl DatabaseInstance {
         pintaildb_core::function::json::register_projjson_parser();
         register_fragment_functions();
         let read_only = options.read_only;
+        #[cfg(feature = "sqlite")]
+        if options.is_sqlite(path) {
+            return Self::open_sqlite_file(path, options);
+        }
         if !options.pintaildb_type && storage::is_open_file(path) {
             return Self::open_data_file(path, options);
         }
@@ -7163,10 +7227,14 @@ impl ClientContext {
         let path = evaluate_scalar(&bind_constant_expression(&self.catalog(), &info.path)?)?.try_to_string()?;
         let mut options = AttachOptions::default();
         // `DBPathAndType::ExtractExtensionPrefix`: `pintaildb:` names the type of the database
-        let path = match path.get(..10) {
-            Some(prefix) if prefix.eq_ignore_ascii_case("pintaildb:") => {
+        let path = match path.split_once(':') {
+            Some((prefix, rest)) if prefix.eq_ignore_ascii_case("pintaildb") => {
                 options.pintaildb_type = true;
-                path[10..].to_string()
+                rest.to_string()
+            }
+            Some((prefix, rest)) if cfg!(feature = "sqlite") && prefix.eq_ignore_ascii_case("sqlite") => {
+                options.sqlite_type = true;
+                rest.to_string()
             }
             _ => path,
         };
@@ -7210,6 +7278,10 @@ impl ClientContext {
                     mode_given = true;
                 }
                 "type" if text == "pintaildb" => options.pintaildb_type = true,
+                "type" if cfg!(feature = "sqlite") && ["sqlite", "sqlite_scanner"].contains(&text.as_str()) => {
+                    options.sqlite_type = true;
+                }
+                "all_varchar" if cfg!(feature = "sqlite") => options.all_varchar = attach_bool(value)?,
                 // `DatabaseManager::GetDatabaseType`: a storage extension of that name
                 "type" => {
                     return Err(Error::new(
@@ -7376,6 +7448,28 @@ impl ClientContext {
         if remote && !mode_given {
             options.read_only = true;
         }
+        // what looks at the file asks for access first
+        if !in_memory && let Some(access) = self.file_access() {
+            access.check(&path, false)?;
+        }
+        let sqlite = options.is_sqlite(Path::new(&path));
+        if sqlite {
+            if in_memory {
+                return Err(Error::new(
+                    ErrorKind::Binder,
+                    "TYPE sqlite needs the path of a SQLite database",
+                ));
+            }
+            if mode_given && !options.read_only {
+                return Err(Error::new(ErrorKind::NotImplemented, SQLITE_READ_ONLY));
+            }
+            options.read_only = true;
+        } else if options.all_varchar {
+            return Err(Error::new(
+                ErrorKind::Binder,
+                "ALL_VARCHAR is an option for SQLite databases",
+            ));
+        }
         if options.skip_damaged_rows && !options.read_only {
             return Err(Error::new(ErrorKind::InvalidInput, SKIP_NEEDS_READ_ONLY));
         }
@@ -7389,11 +7483,7 @@ impl ClientContext {
                 "COMPRESS can only be set for in-memory databases",
             ));
         }
-        // the storage extension opens the file through the opener file system
-        if !in_memory && let Some(access) = self.file_access() {
-            access.check(&path, false)?;
-        }
-        // ... which refuses to open the file of an extension for writing
+        // the storage extension opens the file through the opener file system, which refuses to open the file of an extension for writing
         if !in_memory && !options.read_only {
             pintaildb_core::execution::file_system::verify_not_extension(&path)?;
         }
@@ -7530,7 +7620,7 @@ impl ClientContext {
         }
         // `DatabaseFilePathManager::InsertDatabasePath`: one file, one read-write attachment, from before it is opened
         // until it has been closed
-        if !in_memory && (options.pintaildb_type || !storage::is_open_file(Path::new(&path))) {
+        if !in_memory && !sqlite && (options.pintaildb_type || !storage::is_open_file(Path::new(&path))) {
             let asker = open_files::Asker::Attach {
                 home: self.home.number,
                 if_not_exists: info.on_conflict == Conflict::Ignore,
@@ -7575,6 +7665,7 @@ impl ClientContext {
             database.name.clone_from(&name);
             // `OpenFileStorageAttach`: a data file reads as `file` and as the name it is attached under
             if !options.pintaildb_type
+                && !sqlite
                 && storage::is_open_file(Path::new(&path))
                 && let Some(schema) = database.catalog.get_schema(pintaildb_core::catalog::DEFAULT_SCHEMA)
                 && let Some(TableOrView::View(file)) = schema.get_entry("file")
@@ -9315,6 +9406,11 @@ impl ClientContext {
                     .chain(cfg!(feature = "inet").then_some(&"inet"))
                     .chain(cfg!(feature = "avro").then_some(&"avro"))
                     .chain(cfg!(feature = "fts").then_some(&"fts"))
+                    .chain(if cfg!(feature = "sqlite") {
+                        &["sqlite", "sqlite_scanner", "sqlite3"][..]
+                    } else {
+                        &[]
+                    })
                     .any(|name| info.filename.eq_ignore_ascii_case(name)) =>
             {
                 return Ok(Self::success());
