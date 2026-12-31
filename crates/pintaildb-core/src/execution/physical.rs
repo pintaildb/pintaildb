@@ -6125,7 +6125,7 @@ fn piece_states(
             }
         } else {
             for (piece, list) in pieces.iter_mut().zip(states.partition(&to, counts)) {
-                bytes += list.listed_bytes().unwrap_or(0);
+                bytes += list.listed_bytes().unwrap_or(0) + list.kept_value_bytes();
                 piece.states.push(PieceStates::Own(list));
             }
         }
@@ -6287,7 +6287,8 @@ impl PartData {
                     None => {
                         bytes += states.listed_bytes().unwrap_or(0)
                             + groups * unlisted(aggregate, &states)
-                            + crate::function::aggregates::AggregateFunction::user_bytes(&states);
+                            + crate::function::aggregates::AggregateFunction::user_bytes(&states)
+                            + states.kept_value_bytes();
                         PieceStates::Own(states)
                     }
                 }
@@ -6372,8 +6373,11 @@ impl FoldingRows {
     }
 }
 
-/// How much the states that keep a row per value are counted to take before it is looked up what they do take.
+/// How much the states that keep less than their rows are counted to take before it is looked up what they do take.
 const RECOUNT_BYTES: usize = 1 << 20;
+
+/// The same for each group, about as much as its state takes besides.
+const RECOUNT_GROUP_BYTES: usize = 64;
 
 /// How far the input of an aggregate is, as one thread knows it when it takes a morsel of it.
 #[derive(Debug, Clone, Copy)]
@@ -6403,7 +6407,7 @@ impl Morsels {
     }
 }
 
-/// What the states that keep a row per value ([`crate::function::aggregates::AggregateFunction::condenses`]) were counted
+/// What the states that keep less than their rows ([`crate::function::aggregates::AggregateFunction::is_recounted`]) were counted
 /// to take, by the rows they saw, since what they do take was last looked up.
 #[derive(Debug, Default)]
 struct CondensedRows {
@@ -6729,11 +6733,14 @@ impl PhysicalAggregate {
         bytes
     }
 
-    /// Takes off what `state` was counted to take for states that keep a row per value, not one per row, once that has
-    /// doubled. The bytes of the last chunk, whose inputs are `inputs`, are not part of `state.bytes` yet.
+    /// Takes off what `state` was counted to take for states that keep less than their rows, once that has
+    /// grown by a quarter and some more. The bytes of the last chunk, whose inputs are `inputs`, are not part of `state.bytes` yet.
     fn recount_condensed(&self, state: &mut AggregateSinkState, inputs: &[AggregateInput], rows: usize) {
         let condenses = |aggregate: &BoundAggregate| {
-            aggregate.function.condenses() && !aggregate.distinct && aggregate.order_by.is_empty()
+            let input = aggregate.children.first();
+            !aggregate.distinct
+                && aggregate.order_by.is_empty()
+                && input.is_some_and(|input| aggregate.function.is_recounted(&input.return_type))
         };
         if !self.aggregates.iter().any(condenses) {
             return;
@@ -6756,14 +6763,22 @@ impl PhysicalAggregate {
                 state.condensed.bytes += aggregate.function.kept_bytes(vector, filtered, rows);
             }
         }
-        if state.condensed.bytes < state.condensed.look_at.max(RECOUNT_BYTES) {
+        // (looking at the states of many groups takes longer than counting the rows of a chunk)
+        if state.condensed.bytes
+            < state
+                .condensed
+                .look_at
+                .max(RECOUNT_BYTES)
+                .max(groups * RECOUNT_GROUP_BYTES)
+        {
             return;
         }
         let taken: usize = of()
             .map(|(i, _)| crate::function::aggregates::AggregateFunction::condensed_bytes(&state.states[i]))
             .sum();
         let counted = std::mem::replace(&mut state.condensed.bytes, taken);
-        state.condensed.look_at = taken * 2;
+        // (soon enough that a query isn't refused memory for much that its states don't have)
+        state.condensed.look_at = taken + taken / 4 + RECOUNT_BYTES;
         state.bytes = state.bytes.saturating_sub(counted.saturating_sub(taken));
     }
 

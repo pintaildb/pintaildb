@@ -39,6 +39,10 @@
   ([#346](https://github.com/pintaildb/pintaildb/pull/346)).
 - With a low `memory_limit` and several threads, a query no longer ends with `Out of Memory` when another thread is faster to
   take the memory that cached blocks of a file made free ([#345](https://github.com/pintaildb/pintaildb/pull/345)).
+- Long texts that `min`, `max`, `first`, `any_value`, `arg_min` and `arg_max` keep for each group count for `memory_limit`. A query
+  with many groups could take many times the limit before; now its groups go to files. Where they can't, because
+  `temp_directory` is empty, a query that finished before by passing a low limit can now end with `Out of Memory`; a higher limit
+  helps.
 
 ### Documentation
 

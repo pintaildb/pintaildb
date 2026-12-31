@@ -936,6 +936,15 @@ impl ExtremeText {
         }
     }
 
+    /// What it takes besides the 32 bytes of a state.
+    fn bytes_apart(&self) -> usize {
+        match &self.rest {
+            TextRest::Inline(..) | TextRest::Row(_) => 0,
+            TextRest::Shared { length, .. } => *length as usize,
+            TextRest::Apart(bytes) => bytes.len(),
+        }
+    }
+
     #[inline]
     fn head_of(bytes: &[u8]) -> u64 {
         match bytes.first_chunk::<8>() {
@@ -2320,6 +2329,38 @@ impl StateList {
             // (the bytes are apart)
             Self::Bests(..) => None,
             Self::States(_) => None,
+        }
+    }
+
+    /// What the long texts and nested values take that its states keep one of, behind their pointers.
+    pub fn kept_value_bytes(&self) -> usize {
+        fn value_bytes(value: &Value) -> usize {
+            match value.data() {
+                ValueData::Bytes(bytes) => bytes.len(),
+                ValueData::List(values) | ValueData::Struct(values) => values
+                    .iter()
+                    .map(|v| std::mem::size_of::<Value>() + value_bytes(v))
+                    .sum(),
+                _ => 0,
+            }
+        }
+        match self {
+            Self::Values(ValueList::Texts(list), _) => list.iter().flatten().map(ExtremeText::bytes_apart).sum(),
+            Self::Bests(BestList::Bytes(list), _) => list.iter().map(|row| row.arg.len()).sum(),
+            Self::Bests(BestList::NumbersBySortKey(list), _) => list.iter().map(|row| row.key.len()).sum(),
+            Self::Bests(BestList::BytesBySortKey(list), _) => {
+                list.iter().map(|row| row.arg.len() + row.key.len()).sum()
+            }
+            Self::States(states) => {
+                let bytes = states.iter().map(|state| match state {
+                    AggregateState::Extreme(Some(extreme)) => extreme.0.len() + value_bytes(&extreme.1),
+                    AggregateState::Value(Some(value)) => value_bytes(value),
+                    AggregateState::Best(best) => best.0.as_ref().map_or(0, Vec::len) + value_bytes(&best.1),
+                    _ => 0,
+                });
+                bytes.sum()
+            }
+            _ => 0,
         }
     }
 
@@ -6555,6 +6596,39 @@ pub fn text_bytes(input: &Vector, rows: Option<&[usize]>, count: usize) -> usize
     }
 }
 
+/// Whether a value of `ty` can be long: a text, or a nested value with one or with a list.
+fn can_be_long(ty: &LogicalType) -> bool {
+    match ty.physical_type() {
+        PhysicalType::Varchar | PhysicalType::List => true,
+        PhysicalType::Struct => ty.struct_children().iter().any(|(_, child)| can_be_long(child)),
+        PhysicalType::Array => true,
+        _ => false,
+    }
+}
+
+/// About what the values of `rows` rows of `input` take that don't fit into a state themselves.
+fn long_value_bytes(input: &Vector, rows: Option<&[usize]>, count: usize) -> usize {
+    if input.physical_type() == PhysicalType::Varchar {
+        let long = |row: usize| {
+            let length = input.str_at(row).map_or(0, <[u8]>::len);
+            if length > ExtremeText::INLINE { length } else { 0 }
+        };
+        return match rows {
+            Some(rows) => rows.iter().map(|&row| long(row)).sum(),
+            None => (0..count).map(long).sum(),
+        };
+    }
+    if input.physical_type() == PhysicalType::Struct {
+        let fields = packed_arguments(input, count);
+        return fields.iter().map(|field| long_value_bytes(field, rows, count)).sum();
+    }
+    if !can_be_long(input.logical_type()) {
+        return 0;
+    }
+    let values = KeptRows::new(input, count);
+    rows.map_or_else(|| values.bytes_of_range(0..count), |rows| values.bytes(rows))
+}
+
 impl AggregateFunction {
     /// Whether its state is the bits of an `input` of this type so far, in an [`AggregateState::Integer`] with a count
     /// that is not 0: `bit_and`, `bit_or` and `bit_xor` of integers, `bool_and` and `bool_or`. Its rows may come in any
@@ -6712,6 +6786,22 @@ impl AggregateFunction {
         self.kind == AggregateKind::Holistic(super::holistic::Holistic::ApproxTopK) && self.export.is_none()
     }
 
+    /// Whether its states keep one value each of an `input` of this type that can be long. [`Self::kept_bytes`] counts
+    /// those of all rows, [`Self::condensed_bytes`] those that the states have.
+    fn keeps_long_value(&self, input: &LogicalType) -> bool {
+        use AggregateKind::*;
+        (matches!(self.kind, Min | Max | First | Last | AnyValue) || self.kind.keeps_best_row())
+            && self.user.is_none()
+            && self.kept_form(input).is_none()
+            && can_be_long(input)
+    }
+
+    /// Whether [`Self::kept_bytes`] counts more than its states keep of an `input` of this type, so that
+    /// [`Self::condensed_bytes`] has to correct it.
+    pub fn is_recounted(&self, input: &LogicalType) -> bool {
+        self.condenses() || self.keeps_long_value(input)
+    }
+
     /// What the states in `states` of a user-defined aggregate took on the heap when they were last counted; 0 for those
     /// of others.
     pub fn user_bytes(states: &StateList) -> usize {
@@ -6805,14 +6895,17 @@ impl AggregateFunction {
 
     /// About what the values in `states` take.
     pub fn condensed_bytes(states: &StateList) -> usize {
-        let StateList::States(states) = states else {
-            return 0;
-        };
-        let bytes = states.iter().map(|state| match state {
-            AggregateState::Counted(counted) => counted.bytes(),
+        let counted: usize = match states {
+            StateList::States(states) => states
+                .iter()
+                .map(|state| match state {
+                    AggregateState::Counted(counted) => counted.bytes(),
+                    _ => 0,
+                })
+                .sum(),
             _ => 0,
-        });
-        bytes.sum()
+        };
+        counted + states.kept_value_bytes()
     }
 
     /// About what a state takes that [`SpilledStates`] wrote as `bytes` bytes.
@@ -6841,6 +6934,7 @@ impl AggregateFunction {
             _ => vec![input.clone()],
         };
         match self.kept_form(ty) {
+            None if self.keeps_long_value(ty) => long_value_bytes(input, rows, count),
             None | Some(KeptForm::Folded) => 0,
             Some(KeptForm::Listed) if ty.is_nested() => {
                 let values = KeptRows::new(input, count);
