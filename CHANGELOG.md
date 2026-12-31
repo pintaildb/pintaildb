@@ -168,6 +168,8 @@ pintaildb-server, or run SQL of people you don't trust with that setting off. Th
 - Comments on columns that `CREATE VIEW v(a, b)` gives another name are the same in PintailDB and DuckDB, in files of all
   storage versions. Before, one didn't show those of the other, or showed them on another column if the view swaps two names. In
   a file of an earlier version, query the view once, outside a transaction, and save the file, so that DuckDB shows them too.
+- `COMMENT ON COLUMN` works for a view in an attached database that isn't the current one. Since 0.3.0 it gave an error such as
+  `Table with name t does not exist!`.
 
 ## 0.4.1
 
