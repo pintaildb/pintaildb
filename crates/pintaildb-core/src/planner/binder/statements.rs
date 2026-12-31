@@ -3504,6 +3504,21 @@ impl Binder<'_> {
                         }
                     }
                 };
+                // a table of another database, with all that the binder and the optimizer know of it, is the one of the
+                // catalog that the statement reads: only its name comes from where it was found
+                let entry = match (entry, &mut found_in, &self.session) {
+                    (Ok(found), Some((catalog, database)), Some(session)) => {
+                        if let Some(to_read) = (session.catalog_to_read)(database) {
+                            *catalog = to_read;
+                        }
+                        let (schema, name) = match &found {
+                            TableOrView::Table(table) => (&table.schema, &table.name),
+                            TableOrView::View(view) => (&view.schema, &view.name),
+                        };
+                        catalog.get_entry(Some(schema), None, name)
+                    }
+                    (entry, ..) => entry,
+                };
                 let entry_catalog = found_in
                     .as_ref()
                     .map_or_else(|| self.catalog.name.clone(), |(_, database)| database.clone());

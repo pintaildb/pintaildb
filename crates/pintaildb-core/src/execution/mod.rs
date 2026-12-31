@@ -2166,7 +2166,7 @@ fn streams_union(sink: &dyn PhysicalOperator, input: usize, above: &[&dyn Physic
         && sink.parallel_sink_input(input)
         && above
             .iter()
-            .all(|op| op.external_input() != ExternalInput::Unsupported && op.parallel_operator())
+            .all(|op| op.passes_external_input() && op.parallel_operator())
 }
 
 /// The pipelines of the rows of `current`, which go through the operators `above` it, the topmost first, into input
@@ -2184,10 +2184,10 @@ fn build_branch<'a>(
     while !current.is_source() {
         operators.push(current);
         if current.is_sink() {
-            // a join: its build side runs first
+            // a join: its build side runs first; a materialized CTE: its definition does
             build_pipelines(current, pipelines);
         }
-        current = current.children()[0].as_ref();
+        current = current.children()[current.streamed_child()].as_ref();
     }
     let pipeline = |source, operators, first_batch| Pipeline {
         source,
