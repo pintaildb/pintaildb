@@ -201,9 +201,13 @@ impl ClientContext {
         let was_nested = self.nested;
         self.nested = was_nested || under_lock;
         let ran = pintaildb_parser::parse_ast(&sql).and_then(|statements| {
-            statements
-                .iter()
-                .try_for_each(|statement| self.run_statement(statement).map(|ran| result = ran))
+            statements.iter().try_for_each(|statement| {
+                let ran = self.run_statement(statement);
+                // those of a transaction stay
+                self.keep_other_databases();
+                self.others.next(self.id, &self.home);
+                ran.map(|ran| result = ran)
+            })
         });
         self.nested = was_nested;
         ran.map(|()| result)

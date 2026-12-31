@@ -1,14 +1,17 @@
-//! The statements that another statement runs, those of a pragma function and the callbacks of an external resource, over
-//! tables of several databases. They run under the lock of the statement that runs them, so they can't start again when
-//! another connection writes to a database they read: they wait for some time, and then fail.
+//! The statements that another statement runs, over tables of several databases. The callbacks of an external resource run
+//! under the lock of the statement that runs them, so they can't start again when another connection writes to a database
+//! they read: they wait for some time, and then fail. The statements of a pragma function take locks of their own.
 
+use pintaildb_common::types::LogicalType;
+use pintaildb_common::value::Value;
 use pintaildb_common::vector::{DataChunk, Vector};
-use pintaildb_common::{ErrorKind, LogicalType, Result, Value};
+use pintaildb_common::{ErrorKind, Result};
+use pintaildb_core::execution::result_stream::StreamItem;
 use pintaildb_core::function::udf::*;
 use pintaildb_database::{ClientContext, DatabaseInstance};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// `hold(x)` is `x`, once its first call was let go.
 struct Hold(Mutex<Option<(Sender<()>, Receiver<()>)>>);
@@ -106,7 +109,10 @@ fn fails_while_the_other_database_is_busy(
 ) {
     assert_eq!(nested(&mut connection).unwrap(), "1");
     let (writing, release) = write_until_released(&database);
+    let start = Instant::now();
     let error = nested(&mut connection).expect_err("somebody writes to it");
+    // once for all the names in it, and with some time for a busy machine
+    assert!(start.elapsed() < Duration::from_secs(19), "{:?}", start.elapsed());
     assert_eq!(error.kind, kind, "{error}");
     let text = error.to_string();
     let says = "Cannot read database \"one\" now, as another connection is writing to it. Run the statement again.";
@@ -120,19 +126,6 @@ fn fails_while_the_other_database_is_busy(
     run(&mut other, "DROP TABLE IF EXISTS one.nothing");
     assert_eq!(nested(&mut connection).unwrap(), "4");
     run(&mut other, "DETACH one");
-}
-
-/// A prepared PRAGMA has the lock of the database when it runs its statements.
-#[test]
-fn a_pragma_function_that_has_a_lock_fails_when_the_other_database_stays_busy() {
-    let (database, mut connection) = two_databases();
-    register(&connection, "pairs", "SELECT count(*) FROM memory.main.b, one.a");
-    let prepared = connection.prepare("PRAGMA pairs").unwrap();
-    let nested = |connection: &mut ClientContext| {
-        let result = connection.execute_prepared(&prepared, &[])?;
-        result.value(0, 0).try_to_string()
-    };
-    fails_while_the_other_database_is_busy((database, connection), nested, ErrorKind::Transaction);
 }
 
 #[test]
@@ -155,21 +148,29 @@ fn a_callback_of_an_external_resource_fails_when_the_other_database_stays_busy()
     fails_while_the_other_database_is_busy((database, connection), nested, ErrorKind::Io);
 }
 
-/// The statements of a PRAGMA that is run directly take the locks they need, as if each were written alone, so one that
-/// finds the other database busy waits for it.
+/// The statements of a PRAGMA, prepared or not, take the locks they need, as if each were written alone, so one that finds
+/// the other database busy waits for it, longer than one that can't start again would.
 #[test]
-fn a_pragma_function_without_a_lock_waits_for_the_other_database() {
+fn a_pragma_function_waits_for_the_other_database() {
     let (database, mut connection) = two_databases();
     let statements = "SELECT count(*) FROM memory.main.b, one.a; SELECT 10 + count(*) FROM memory.main.b, one.a";
     register(&connection, "pairs", statements);
-    let (writing, release) = write_until_released(&database);
-    let releasing = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
-        release.send(()).unwrap();
-    });
-    assert_eq!(value(&mut connection, "PRAGMA pairs"), "11");
-    releasing.join().unwrap();
-    writing.join().unwrap();
+    let prepared = connection.prepare("PRAGMA pairs").unwrap();
+    for is_prepared in [false, true] {
+        let (writing, release) = write_until_released(&database);
+        let releasing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(if is_prepared { 11_000 } else { 300 }));
+            release.send(()).unwrap();
+        });
+        let result = if is_prepared {
+            connection.execute_prepared(&prepared, &[])
+        } else {
+            connection.query("PRAGMA pairs")
+        };
+        assert_eq!(result.unwrap().value(0, 0).try_to_string().unwrap(), "11");
+        releasing.join().unwrap();
+        writing.join().unwrap();
+    }
 }
 
 /// Each statement of a PRAGMA reads what those before it wrote, in every database.
@@ -178,24 +179,33 @@ fn the_statements_of_a_pragma_function_see_what_those_before_wrote() {
     let statements = "INSERT INTO b SELECT i + 1 FROM one.a; INSERT INTO one.a VALUES (5); \
                       SELECT count(*) FROM memory.main.b, one.a";
     let (_database, mut connection) = two_databases();
-    register(&connection, "both", statements);
-    assert_eq!(value(&mut connection, "PRAGMA both"), "4");
+    register(&connection, "writes_twice", statements);
+    assert_eq!(value(&mut connection, "PRAGMA writes_twice"), "4");
     let (_database, mut connection) = two_databases();
-    register(&connection, "both", statements);
-    let prepared = connection.prepare("PRAGMA both").unwrap();
+    register(&connection, "writes_twice", statements);
+    let prepared = connection.prepare("PRAGMA writes_twice").unwrap();
     let result = connection.execute_prepared(&prepared, &[]).unwrap();
     assert_eq!(result.value(0, 0).try_to_string().unwrap(), "4");
 }
 
-/// The database that a statement names first is not the one whose lock there is.
+/// So does each of several statements that are run at once, and one that another connection's commit comes before.
 #[test]
-fn a_pragma_function_with_the_lock_of_another_database_fails_when_the_first_stays_busy() {
+fn several_statements_at_once_see_what_those_before_wrote() {
+    let statements = "INSERT INTO b SELECT i + 1 FROM one.a; INSERT INTO one.a VALUES (5); \
+                      SELECT count(*) FROM memory.main.b, one.a";
+    let (_database, mut connection) = two_databases();
+    assert_eq!(value(&mut connection, statements), "4");
     let (database, mut connection) = two_databases();
-    register(&connection, "pairs", "SELECT count(*) FROM one.a, memory.main.b");
-    let prepared = connection.prepare("PRAGMA pairs").unwrap();
-    let nested = |connection: &mut ClientContext| {
-        let result = connection.execute_prepared(&prepared, &[])?;
-        result.value(0, 0).try_to_string()
-    };
-    fails_while_the_other_database_is_busy((database, connection), nested, ErrorKind::Transaction);
+    let mut rows = 0;
+    connection
+        .query_stream(&statements.replace("count(*)", "*"), &mut |item| {
+            if let StreamItem::Chunk(chunk) = item {
+                rows += chunk.len();
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rows, 4);
+    run(&mut ClientContext::new(database), "INSERT INTO one.a VALUES (6)");
+    assert_eq!(value(&mut connection, "SELECT count(*) FROM memory.main.b, one.a"), "6");
 }

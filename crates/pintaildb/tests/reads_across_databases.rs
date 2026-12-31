@@ -5,7 +5,7 @@
 //! and whether they have NULLs. So a row that comes after that, and before the scan starts, must not be in the scan.
 
 use pintaildb::udf::*;
-use pintaildb::{Connection, DataChunk, Database, LogicalType, Result};
+use pintaildb::{Connection, DataChunk, Database, LogicalType, Replacement, Result, Value};
 use pintaildb_common::vector::Vector;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -149,7 +149,7 @@ fn written_meanwhile(
     let numbers = format!("CREATE TABLE {t} AS SELECT unnest([0, 50, 500, 1000])::BIGINT AS i, 0 AS changed");
     rows(&mut connection, &numbers);
     if !setup.is_empty() {
-        rows(&mut connection, &setup.replace("{d}", d));
+        rows(&mut connection, &setup.replace("{d}", d).replace("{t}", t));
     }
     let pause = pause_with(&database, &write.replace("{d}", d));
     connection.register_scalar_functions(pause_set(&pause)).unwrap();
@@ -247,6 +247,64 @@ fn a_query_sees_all_deletes_of_a_commit_or_none() {
     let statement = "SELECT count(*), min(d.i), (SELECT sum(i) FROM {d}) FROM {d} AS d JOIN {f} ON d.k = f.k";
     let write = "DELETE FROM {d} WHERE i < 50";
     check_statement("", (statement, ""), write, &["100|0|4950", "50|50|3725"]);
+}
+
+/// The table is reached by a view or a macro of its database, by a view of the other one, or by its name as a text.
+#[test]
+fn a_row_past_the_greatest_value_does_not_pass_the_filter_of_a_view_or_macro() {
+    let ways = [
+        ("CREATE VIEW {d}_v AS SELECT * FROM {d}", "{d}_v"),
+        ("CREATE VIEW {t}_v AS SELECT * FROM {d}", "{t}_v"),
+        ("CREATE MACRO {d}_m() AS TABLE SELECT * FROM {d}", "{d}_m()"),
+        ("CREATE MACRO {t}_m() AS TABLE SELECT * FROM {d}", "{t}_m()"),
+        ("", "query_table('{d}')"),
+    ];
+    for (setup, read) in ways {
+        let statement = format!("SELECT max(d.i), count(*) FROM {{f}} JOIN {read} AS d ON d.k = f.k WHERE d.i < 100");
+        check_statement(setup, (&statement, ""), "INSERT INTO {d} VALUES (500, 1)", &["99|100"]);
+    }
+}
+
+/// A table that is dropped and made again with other columns while a statement is bound: the statement has one of the two
+/// each time it names it, the one there was when it first read that database. (It names `one` first, and so has the lock
+/// of that database and not of `two`.)
+#[test]
+fn a_table_made_again_while_a_statement_is_bound_is_the_same_all_through_it() {
+    let first = "SELECT count(*), max(a.i), max(b.i) FROM one.first, two.d AS a, change, two.d AS b";
+    let star = "SELECT * FROM one.first, (SELECT max(i) FROM two.d), change, (SELECT * FROM two.d ORDER BY i LIMIT 1)";
+    let after = "SELECT count(*), max(b.other) FROM one.first, change, two.d AS b";
+    for (sql, expected) in [(first, "10000|99|99"), (star, "1|99|0|0"), (after, "1|new")] {
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let mut connection = database.connect().unwrap();
+        rows(&mut connection, "ATTACH ':memory:' AS one");
+        rows(&mut connection, "ATTACH ':memory:' AS two");
+        rows(&mut connection, "CREATE TABLE one.first AS SELECT 1 AS k");
+        rows(
+            &mut connection,
+            "CREATE TABLE two.d AS SELECT range AS i FROM range(100)",
+        );
+        // `change` is no table: the binder asks for it when it comes to it
+        let changed = Arc::new(AtomicBool::new(false));
+        let (others, was_changed) = (Arc::downgrade(&database), changed.clone());
+        database.add_replacement_scan(move |name| {
+            (name == "change").then(|| {
+                let mut other = others.upgrade().expect("it is open").connect()?;
+                let (done, written) = channel();
+                std::thread::spawn(move || {
+                    let write = "BEGIN; DROP TABLE two.d; CREATE TABLE two.d AS SELECT 'new' AS other; COMMIT";
+                    done.send(other.query(write).map(|_| ()))
+                });
+                written.recv_timeout(Duration::from_secs(20)).expect("the write ends")?;
+                changed.store(true, Ordering::SeqCst);
+                Ok(Replacement::TableFunction {
+                    name: "range".to_string(),
+                    parameters: vec![Value::bigint(1)],
+                })
+            })
+        });
+        assert_eq!(rows(&mut connection, sql), [expected], "{sql}");
+        assert!(was_changed.load(Ordering::SeqCst), "{sql} did not come to the change");
+    }
 }
 
 /// The rows of `{d}` that a statement below writes by, those less than 100. `seen` tells whether the scan of `{d}` came

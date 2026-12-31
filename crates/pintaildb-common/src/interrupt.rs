@@ -7,6 +7,7 @@
 //! that both can ask without one using the other.
 
 use crate::{Error, ErrorKind, Result};
+use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +19,14 @@ pub const INTERRUPT_MESSAGE: &str = "Interrupted!";
 /// The interrupt flag of a connection (`ClientContext::interrupt_state`). A clone shares the flag, so another thread
 /// can interrupt the query the connection runs.
 #[derive(Clone, Debug, Default)]
-pub struct InterruptHandle(Arc<AtomicBool>);
+pub struct InterruptHandle(Arc<Flag>);
+
+#[derive(Debug, Default)]
+struct Flag {
+    interrupted: AtomicBool,
+    /// since when parts of the query wait for what somebody else has, while none of them got it
+    waiting_since: Mutex<Option<Instant>>,
+}
 
 impl InterruptHandle {
     pub fn new() -> Self {
@@ -28,17 +36,28 @@ impl InterruptHandle {
     /// `ClientContext::Interrupt`: the running query, or the next one if none runs, stops at its next check.
     /// It only sets a flag, so it can be called from any thread.
     pub fn interrupt(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.interrupted.store(true, Ordering::Relaxed);
     }
 
     /// `ClientContext::IsInterrupted`
     pub fn is_interrupted(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.interrupted.load(Ordering::Relaxed)
     }
 
     /// `ClientContext::ClearInterrupt`
     pub fn clear(&self) {
-        self.0.store(false, Ordering::Relaxed);
+        self.0.interrupted.store(false, Ordering::Relaxed);
+    }
+
+    /// Since when the query waits: from now, unless a part of it does already. All of its parts, the queries within it
+    /// too, so have the same time to wait.
+    pub fn waits_since(&self) -> Instant {
+        *self.0.waiting_since.lock().get_or_insert_with(Instant::now)
+    }
+
+    /// The query, or a part of it, got what it waited for, or a new one starts.
+    pub fn waits_no_more(&self) {
+        self.0.waiting_since.lock().take();
     }
 }
 

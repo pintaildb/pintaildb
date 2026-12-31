@@ -3902,6 +3902,28 @@ impl ClientContext {
                     .collect()
             })
             .unwrap_or_default();
+        // (what only binds, without running, keeps nothing)
+        let is_running = || pintaildb_core::execution::interrupt::state().is_active();
+        // an attached database by name, and its catalog if the transaction has started on it, as the transaction sees it
+        let attached = Arc::new(move |name: &str| {
+            let database = if name.eq_ignore_ascii_case(&attached_db.name) && !attached_db.is_detached() {
+                attached_db.clone()
+            } else {
+                let database = attached_db.attached.read().get(&name.to_lowercase()).cloned()?;
+                if is_running() {
+                    let mut used = used.lock();
+                    if !used.iter().any(|other| Arc::ptr_eq(other, &database)) {
+                        used.push(database.clone());
+                    }
+                }
+                database
+            };
+            let seen = transaction_catalogs
+                .iter()
+                .find(|(catalog, _)| Arc::ptr_eq(catalog, &database.catalog));
+            let seen = seen.map(|(_, fork)| fork.clone());
+            Some((database, seen))
+        });
         Arc::new(SessionValues {
             database: self.db.name.clone(),
             default_database: self.routed_from.clone().unwrap_or_else(|| self.db.name.clone()),
@@ -4086,29 +4108,21 @@ impl ClientContext {
             })),
             database_file_owner: Box::new(move |path| open_files::owner(path, &files_db)),
             open_database_below: Box::new(open_files::open_below),
-            attached_catalog: Box::new(move |name: &str| {
-                // (what only binds, without running, keeps nothing)
-                let runs = pintaildb_core::execution::interrupt::state().is_active();
-                let database = if name.eq_ignore_ascii_case(&attached_db.name) && !attached_db.is_detached() {
-                    attached_db.clone()
-                } else {
-                    let database = attached_db.attached.read().get(&name.to_lowercase()).cloned()?;
-                    if runs {
-                        let mut used = used.lock();
-                        if !used.iter().any(|other| Arc::ptr_eq(other, &database)) {
-                            used.push(database.clone());
-                        }
-                    }
-                    database
-                };
-                // a database the transaction has started on is read as the transaction sees it
-                let seen = transaction_catalogs
-                    .iter()
-                    .find(|(catalog, _)| Arc::ptr_eq(catalog, &database.catalog));
+            attached_catalog: Box::new({
+                let (attached, others) = (attached.clone(), others.clone());
+                move |name: &str| {
+                    let (database, seen) = attached(name)?;
+                    let seen = seen.or_else(|| others.copy_of(&database));
+                    Some(seen.unwrap_or_else(|| database.catalog.clone()))
+                }
+            }),
+            catalog_to_read: Box::new(move |name: &str| {
+                let (database, seen) = attached(name)?;
+                // the statement has the lock of its own database, and of no other
+                let is_other = is_running() && !Arc::ptr_eq(&database, &own_db);
                 Some(match seen {
-                    Some((_, fork)) => fork.clone(),
-                    // the statement has the lock of its own database, and of no other
-                    None if runs && !Arc::ptr_eq(&database, &own_db) => others.catalog_of(&database, connection, wait),
+                    Some(seen) => seen,
+                    None if is_other => others.catalog_of(&database, connection, wait),
                     None => database.catalog.clone(),
                 })
             }),
@@ -6119,6 +6133,7 @@ impl ClientContext {
             return if first { self.let_go_of_others(result) } else { result };
         }
         self.others.start(false);
+        self.interrupt.waits_no_more();
         // `QueryEnd` of the two states; a profile written after the statement still reads its counters
         for counters in [&self.http_states.httpfs, &self.http_states.azure] {
             if let Some(counters) = counters.get() {

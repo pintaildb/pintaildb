@@ -8,14 +8,17 @@
 //! wait for each other there, so nobody waits for it for good with a lock of its own ([`Wait`]).
 
 use crate::DatabaseInstance;
+use crate::statement_lock::Reading;
 use parking_lot::Mutex;
-use pintaildb_common::{Error, ErrorKind, Result, interrupt};
+use pintaildb_common::interrupt::{self, InterruptHandle};
+use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_core::catalog::{Catalog, Fork};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// How long a statement within another one waits for a database that somebody writes to.
+/// How long a statement that can't start again waits for a database that somebody writes to, with all the statements within
+/// it. It waits as long again once it got one. As it gets each database once, their number bounds the whole wait.
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// What a statement does about a database that somebody writes to just then.
@@ -43,6 +46,8 @@ pub(crate) struct OtherDatabases {
     running: AtomicBool,
     /// whether that is part of a statement of another connection
     within: AtomicBool,
+    /// whether a statement of several that has ended read the connection's own database as another one
+    read_home: AtomicBool,
 }
 
 impl OtherDatabases {
@@ -69,9 +74,8 @@ impl OtherDatabases {
         } else {
             wait
         };
-        let mut copies = self.copies.lock();
-        if let Some((_, copy)) = copies.iter().find(|(other, _)| Arc::ptr_eq(other, database)) {
-            return copy.catalog.clone();
+        if let Some(copy) = self.copy_of(database) {
+            return copy;
         }
         // the statement does not run, so it need not wait for this one, nor again for each name in the busy one
         if self.busy.lock().is_some() {
@@ -80,7 +84,7 @@ impl OtherDatabases {
         let reading = match wait {
             Wait::Here => database.statements.read_while(&interrupt::check, None),
             Wait::WithoutLocks => Ok(database.statements.try_read()),
-            Wait::Shortly => database.statements.read_while(&interrupt::check, Some(PATIENCE)),
+            Wait::Shortly => Self::read_shortly(database),
         };
         let Ok(Some(_reading)) = reading else {
             // it is bound with this one, and then not run
@@ -90,8 +94,31 @@ impl OtherDatabases {
         };
         let copy = Self::copy(database, connection);
         let catalog = copy.catalog.clone();
-        copies.push((database.clone(), copy));
+        self.copies.lock().push((database.clone(), copy));
         catalog
+    }
+
+    /// The copy of `database`, if the statement has one: from then on it finds names there too, as others can drop or make
+    /// what they name.
+    pub(crate) fn copy_of(&self, database: &Arc<DatabaseInstance>) -> Option<Arc<Catalog>> {
+        let copies = self.copies.lock();
+        let (_, copy) = copies.iter().find(|(other, _)| Arc::ptr_eq(other, database))?;
+        Some(copy.catalog.clone())
+    }
+
+    /// The lock to read `database`, for which the whole statement that runs on this thread waits as long as [`PATIENCE`].
+    fn read_shortly(database: &DatabaseInstance) -> Result<Option<Reading<'_>>> {
+        let outermost = interrupt::state().handle;
+        let since = outermost
+            .as_ref()
+            .map_or_else(Instant::now, InterruptHandle::waits_since);
+        let reading = database
+            .statements
+            .read_while(&interrupt::check, Some(PATIENCE.saturating_sub(since.elapsed())))?;
+        if let (Some(_), Some(outermost)) = (&reading, outermost) {
+            outermost.waits_no_more();
+        }
+        Ok(reading)
     }
 
     /// With the lock of `database`, so that a DETACH of it sees who reads it.
@@ -148,17 +175,24 @@ impl OtherDatabases {
 
     /// The statement has ended. Whether it read `home` as another database.
     pub(crate) fn let_go(&self, connection: u64, home: &Arc<DatabaseInstance>) -> bool {
+        self.next(connection, home);
         self.running.store(false, Ordering::Relaxed);
-        self.began.store(false, Ordering::Relaxed);
         self.within.store(false, Ordering::Relaxed);
+        self.read_home.swap(false, Ordering::Relaxed)
+    }
+
+    /// One of the statements that a statement consists of has ended: the next one sees what it wrote, and what others did
+    /// meanwhile.
+    pub(crate) fn next(&self, connection: u64, home: &Arc<DatabaseInstance>) {
+        self.began.store(false, Ordering::Relaxed);
         self.busy.lock().take();
         self.refused.lock().take();
-        let mut read_home = false;
         for (database, copy) in self.take() {
             drop(copy);
             database.transactions.lock().open.remove(&connection);
-            read_home |= Arc::ptr_eq(&database, home);
+            if Arc::ptr_eq(&database, home) {
+                self.read_home.store(true, Ordering::Relaxed);
+            }
         }
-        read_home
     }
 }
