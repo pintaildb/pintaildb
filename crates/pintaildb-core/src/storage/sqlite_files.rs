@@ -24,6 +24,9 @@ pub fn open(path: &Path) -> Result<Arc<File>> {
 }
 
 /// The first bytes of the file at `path`, up to 16, without closing a SQLite database. `None` if it cannot be read.
+///
+/// An empty file is closed again, though SQLite may hold a lock on it until its first transaction is committed: a new
+/// PintailDB database starts as an empty file too, and each of those would stay open.
 pub(super) fn first_bytes(path: &Path) -> Option<([u8; 16], usize)> {
     open_file(path, false).ok().map(|(_, first)| first)
 }
