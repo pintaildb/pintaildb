@@ -73,6 +73,10 @@ impl Drop for Offloadable {
     }
 }
 
+/// How often a request makes room again after other threads took it: far more often than threads are that fast, and
+/// still over in a moment.
+const MOST_ROUNDS: usize = 1000;
+
 /// `BufferPool`
 #[derive(Debug)]
 pub struct BufferPool {
@@ -301,7 +305,17 @@ impl BufferPool {
         if self.try_add(tag, bytes, limit) {
             return true;
         }
-        self.offload(bytes, limit) && self.try_add(tag, bytes, limit)
+        // The room made here is for anyone: another thread may take it first, so this goes on until there is none to make.
+        // It ends also where others put back what gives way as fast as it goes, and `bytes` would never fit.
+        for _ in 0..MOST_ROUNDS {
+            if !self.offload(bytes, limit) {
+                return false;
+            }
+            if self.try_add(tag, bytes, limit) {
+                return true;
+            }
+        }
+        false
     }
 
     /// [`Offloadable::set`].
@@ -323,14 +337,16 @@ impl BufferPool {
     }
 
     /// `EvictBlocks` of the blocks C++ could write to a temporary file ([`Offloadable`]): what they count in memory
-    /// goes to what they count as offloaded until `bytes` more fit within `limit`. False if they had nothing to give.
+    /// goes to what they count as offloaded until `bytes` more fit within `limit`. False if they had nothing to give and
+    /// there is no room.
     fn offload(&self, bytes: usize, limit: usize) -> bool {
         let mut offloadable = self.offloadable.lock();
         let mut moved = false;
         for (tag, resident, offloaded) in offloadable.values_mut() {
             let over = (self.used_memory() + bytes).saturating_sub(limit);
             if over == 0 {
-                break;
+                // (seen once is enough: whoever asked tries for it, and asks again if another thread was faster)
+                return true;
             }
             let take = over.min(*resident);
             if take == 0 {
@@ -342,7 +358,7 @@ impl BufferPool {
             *offloaded += take;
             moved = true;
         }
-        moved
+        moved || self.used_memory().saturating_add(bytes) <= limit
     }
 
     /// [`Self::try_reserve_within`] the limit.
@@ -497,6 +513,50 @@ impl Drop for BufferPoolReservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Threads that ask at once each get room as long as an [`Offloadable`] has some to give, also when another thread
+    /// takes what was just made.
+    #[test]
+    fn threads_do_not_take_each_others_room() {
+        for _ in 0..200 {
+            let pool = BufferPool::new(100_000);
+            let mut table = Offloadable::new(pool.clone(), MemoryTag::InMemoryTable);
+            table.set(100_000, 100_000);
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        start.wait();
+                        for _ in 0..125 {
+                            assert!(pool.try_reserve(MemoryTag::HashTable, 100));
+                        }
+                    });
+                }
+            });
+            assert_eq!(pool.used_by(MemoryTag::HashTable), 100_000);
+            assert!(!pool.try_reserve(MemoryTag::HashTable, 1));
+        }
+    }
+
+    /// A request for more than the limit is refused soon, also while another thread keeps filling the room it makes.
+    #[test]
+    fn a_request_that_never_fits_is_refused() {
+        let pool = BufferPool::new(100_000);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut table = Offloadable::new(pool.clone(), MemoryTag::InMemoryTable);
+                while !done.load(Ordering::Relaxed) {
+                    table.set(100_000, 100_000);
+                }
+            });
+            for _ in 0..100 {
+                assert!(!pool.try_reserve(MemoryTag::HashTable, 100_001));
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(pool.used_memory(), 0);
+    }
 
     #[test]
     fn reservations_share_the_limit_and_come_back() {
