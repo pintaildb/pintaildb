@@ -16,7 +16,8 @@
 ### Fixes
 
 - An `UPDATE` of an `INTERVAL`, also one in a `STRUCT`, to one that counts as equal, such as from `1 month` to `30 days`, is no longer lost
-  when the database is saved. In versions up to 0.4.0 the old value could be back after the file was opened again
+  when the database is saved. The old value could be back after the file was opened again (seen in 0.2.2, 0.2.8, 0.3.3 and 0.4.0). If you
+  changed intervals in this way, look at them after updating PintailDB, and run the `UPDATE` again where the old value is back
   ([#333](https://github.com/pintaildb/pintaildb/pull/333)).
 
 ## 0.4.0
