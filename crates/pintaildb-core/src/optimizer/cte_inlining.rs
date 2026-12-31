@@ -230,7 +230,7 @@ fn replace_references(
 }
 
 /// Whether [`deep_copy`] can copy the plan.
-fn can_copy(op: &LogicalOperator) -> bool {
+pub(super) fn can_copy(op: &LogicalOperator) -> bool {
     if matches!(
         op.kind,
         K::DelimJoin { .. }

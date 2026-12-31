@@ -4178,6 +4178,7 @@ impl ClientContext {
         };
         options.late_materialization_options.preserve_insertion_order =
             self.setting_text("preserve_insertion_order") != "false";
+        options.tables_may_change = others;
         if let Ok(threshold) = self.setting_text("scalar_aggregate_merge_threshold").parse() {
             options.scalar_aggregate_merge_threshold = threshold;
         }

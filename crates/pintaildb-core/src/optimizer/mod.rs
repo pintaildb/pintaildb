@@ -63,6 +63,7 @@ mod self_join_aggregate;
 pub mod statistics;
 pub mod top_n;
 mod topn_window_elimination;
+mod transitive_semi_join;
 pub mod type_pushdown;
 mod unique_columns;
 pub mod unnest_rewriter;
@@ -147,6 +148,9 @@ pub struct OptimizerOptions {
     pub unique_check_bytes: usize,
     /// `scalar_aggregate_merge_threshold`
     pub scalar_aggregate_merge_threshold: u64,
+    /// Others may change tables of the statement while it runs, those of a database other than its own: a table that a
+    /// rewrite made it read twice could have other rows the second time.
+    pub tables_may_change: bool,
     /// `index_scan_percentage`
     pub index_scan_percentage: f64,
     /// `index_scan_max_count`
@@ -218,6 +222,7 @@ impl Default for OptimizerOptions {
             },
             unique_check_bytes: 1 << 26,
             scalar_aggregate_merge_threshold: 0,
+            tables_may_change: false,
             index_scan_percentage: 0.001,
             index_scan_max_count: 2048,
             dynamic_or_filter_threshold: 50,
@@ -285,6 +290,7 @@ impl OptimizerOptions {
             },
             unique_check_bytes: 1 << 26,
             scalar_aggregate_merge_threshold: 0,
+            tables_may_change: false,
             index_scan_percentage: 0.001,
             index_scan_max_count: 2048,
             dynamic_or_filter_threshold: 50,
@@ -351,6 +357,7 @@ impl OptimizerOptions {
             },
             unique_check_bytes: 1 << 26,
             scalar_aggregate_merge_threshold: 0,
+            tables_may_change: false,
             index_scan_percentage: 0.001,
             index_scan_max_count: 2048,
             dynamic_or_filter_threshold: 50,
@@ -534,6 +541,12 @@ pub fn optimize_timed(
     }
     if options.redundant_order_keys {
         plan = run("redundant_order_keys", plan, &mut redundant_order_keys::remove);
+    }
+    if options.join_filter_pushdown && !options.tables_may_change {
+        plan = run("join_filter_pushdown", plan, &mut |mut plan| {
+            transitive_semi_join::optimize(&mut plan);
+            plan
+        });
     }
     // `DUPLICATE_GROUPS`, before statistics, which work out the groups as they are then
     if options.duplicate_groups {
