@@ -17,6 +17,12 @@ use std::sync::Arc;
 
 const MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
+/// The first bytes of a file, and how many it has of them.
+type FirstBytes = ([u8; 16], usize);
+/// Files by device and inode.
+#[cfg(unix)]
+type Files = std::collections::HashMap<(u64, u64), Arc<File>>;
+
 /// Opens the SQLite database at `path`, or gives the file that is open already. What it opens it keeps if it is a
 /// SQLite database, or empty: SQLite may be writing the first pages.
 pub fn open(path: &Path) -> Result<Arc<File>> {
@@ -27,15 +33,15 @@ pub fn open(path: &Path) -> Result<Arc<File>> {
 ///
 /// An empty file is closed again, though SQLite may hold a lock on it until its first transaction is committed: a new
 /// PintailDB database starts as an empty file too, and each of those would stay open.
-pub(super) fn first_bytes(path: &Path) -> Option<([u8; 16], usize)> {
+pub(super) fn first_bytes(path: &Path) -> Option<FirstBytes> {
     open_file(path, false).ok().map(|(_, first)| first)
 }
 
-pub(super) fn is_sqlite(first: &([u8; 16], usize)) -> bool {
+pub(super) fn is_sqlite(first: &FirstBytes) -> bool {
     first.1 == MAGIC.len() && &first.0 == MAGIC
 }
 
-fn read_first(mut file: &File) -> Result<([u8; 16], usize)> {
+fn read_first(mut file: &File) -> Result<FirstBytes> {
     use std::io::Read;
     let mut first = [0u8; 16];
     let mut read = 0;
@@ -51,13 +57,12 @@ fn read_first(mut file: &File) -> Result<([u8; 16], usize)> {
 }
 
 #[cfg(unix)]
-fn open_file(path: &Path, keep_empty: bool) -> Result<(Arc<File>, ([u8; 16], usize))> {
-    use std::collections::HashMap;
+fn open_file(path: &Path, keep_empty: bool) -> Result<(Arc<File>, FirstBytes)> {
     use std::collections::hash_map::Entry;
     use std::os::unix::fs::{FileExt, MetadataExt};
     use std::sync::{LazyLock, Mutex};
 
-    static KEPT: LazyLock<Mutex<HashMap<(u64, u64), Arc<File>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    static KEPT: LazyLock<Mutex<Files>> = LazyLock::new(|| Mutex::new(Files::new()));
 
     let metadata = std::fs::metadata(path)?;
     if !metadata.is_file() {
@@ -98,7 +103,7 @@ fn open_file(path: &Path, keep_empty: bool) -> Result<(Arc<File>, ([u8; 16], usi
 }
 
 #[cfg(not(unix))]
-fn open_file(path: &Path, _keep_empty: bool) -> Result<(Arc<File>, ([u8; 16], usize))> {
+fn open_file(path: &Path, _keep_empty: bool) -> Result<(Arc<File>, FirstBytes)> {
     let file = File::open(path)?;
     let first = read_first(&file)?;
     Ok((Arc::new(file), first))

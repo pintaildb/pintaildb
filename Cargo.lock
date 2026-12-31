@@ -2277,6 +2277,7 @@ dependencies = [
  "pintaildb-httpfs",
  "pintaildb-parser",
  "regex",
+ "rustix",
 ]
 
 [[package]]
