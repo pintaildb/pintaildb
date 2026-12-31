@@ -254,6 +254,15 @@ SELECT count(*) FROM old_orders.orders;
 A statement or transaction may read any number of databases but write to only one of them. See
 [One database per transaction](#one-database-per-transaction) below.
 
+A statement reads each database as it was at one moment, whatever other connections commit meanwhile. If another
+connection is writing to one of them at that time, the statement waits until that is done.
+[`max_execution_time`](../config/settings.md) limits the wait, and interrupting the statement ends it. A query that a
+function runs while another query calls it can't wait for good. It fails after about 10 seconds, and can then be run again:
+
+```text
+TransactionContext Error: Cannot read database "sales" now, as another connection is writing to it. Run the statement again.
+```
+
 ## COPY FROM DATABASE
 
 `COPY FROM DATABASE` copies everything in one database into another: schemas, tables with their rows, views,
@@ -575,6 +584,10 @@ SELECT file FROM glob('shop.db*');
 │ shop.db │
 └─────────┘
 ```
+
+While a transaction, or a query over several databases, still reads rows that another connection has updated since, no
+checkpoint of their database is made: a commit leaves it to a later one, and `CHECKPOINT` fails as below. If such queries
+always overlap, the log grows past the setting until there is a moment without one.
 
 `CHECKPOINT` fails if other connections have write transactions open, or if the current transaction has
 changes of its own. `FORCE CHECKPOINT` instead waits for the other write transactions to finish; it can't be
