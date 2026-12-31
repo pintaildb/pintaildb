@@ -293,6 +293,54 @@ fn tables_of_another_database_are_not_checked() {
     check(&mut connection, &sql, true);
 }
 
+/// With `USE second` the first database is another one, by whichever way it is named, and others may change it meanwhile.
+#[test]
+fn the_first_database_is_not_checked_while_another_is_in_use() {
+    let first = format!("{TOTALS} ORDER BY total DESC, c_key LIMIT 20");
+    let sql = first.replace("customer, item", "memory.customer, item");
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    create(&mut connection);
+    check(&mut connection, &sql, true);
+    connection.query("ATTACH ':memory:' AS second").unwrap();
+    for table in ["customer", "item", "nation"] {
+        connection
+            .query(&format!("CREATE TABLE second.{table} AS FROM {table}"))
+            .unwrap();
+    }
+    connection.query("USE second").unwrap();
+    check(&mut connection, &first, true);
+    check(&mut connection, &sql, false);
+
+    // each customer twice, and once again: the result is that of one or the other (two rows of a key come in any order)
+    let sorted = |connection: &mut Connection| {
+        let mut rows = rows(connection, &sql);
+        rows.sort();
+        rows
+    };
+    let twice = "INSERT INTO customer SELECT c_key, c_name, c_nation, c_balance, 'twice' FROM customer";
+    let once = "DELETE FROM customer WHERE c_note = 'twice'";
+    let mut other = database.connect().unwrap();
+    let with_once = sorted(&mut connection);
+    other.query(twice).unwrap();
+    let with_twice = sorted(&mut connection);
+    other.query(once).unwrap();
+    assert_ne!(with_once, with_twice);
+    assert_eq!(sorted(&mut connection), with_once);
+    // (a number of rounds, so that it ends if the queries fail)
+    let writer = std::thread::spawn(move || {
+        for _ in 0..50 {
+            other.query(twice).unwrap();
+            other.query(once).unwrap();
+        }
+    });
+    while !writer.is_finished() {
+        let got = sorted(&mut connection);
+        assert!(got == with_once || got == with_twice, "{got:?}");
+    }
+    writer.join().unwrap();
+}
+
 #[test]
 fn keys_that_take_too_much_memory_to_check() {
     let sql = format!("{TOTALS} ORDER BY total DESC, c_key LIMIT 20");
