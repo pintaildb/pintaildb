@@ -27,7 +27,7 @@ for bug fixes, named after its first two numbers: 0.3.0 to 0.3.3 are tags on `re
 
 | Branch | Takes | Becomes |
 |---|---|---|
-| `main` | features, speedups, fixes, documentation | the next version, such as 0.4.0 |
+| `main` | features, speedups, fixes, documentation | the next version, such as 0.5.0 |
 | `release/0.3` | only fixes | 0.3.1 to 0.3.3 |
 
 - The branch starts at the line's first tag: `git push origin 'v0.3.0^{commit}:refs/heads/release/0.3'`.
