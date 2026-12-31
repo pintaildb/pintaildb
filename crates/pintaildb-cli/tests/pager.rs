@@ -57,3 +57,19 @@ fn the_pager_can_be_off_and_its_absence_loses_nothing() {
     );
     assert_eq!(paged(&terminal), "");
 }
+
+#[test]
+fn without_less_results_are_printed_without_a_word() {
+    let mut terminal = Terminal::open_with("pager-none", &[("PATH", "/no/such/folder")]);
+    terminal.enter(".pager");
+    terminal.enter(".mode csv");
+    terminal.enter("SELECT i, 'printed' FROM range(100) t(i);");
+    let shown = terminal.wait_for_prompt();
+    assert!(shown.contains("99,printed"), "{shown}");
+    assert!(
+        !shown.contains("not found") && !shown.contains("does not run"),
+        "{shown}"
+    );
+    let all = terminal.shown.lock().unwrap().clone();
+    assert!(all.contains("Pager command: none"), "{all}");
+}

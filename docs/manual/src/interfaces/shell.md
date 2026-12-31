@@ -276,8 +276,8 @@ printed as always.
 | `.pager set_row_threshold N` | use it for results with N lines or more |
 | `.pager 'less -SR'` | the command to run |
 
-Without a command set here, the shell runs what `PINTAILDB_PAGER` or `PAGER` names, or `less -SRX`. On Windows there is no
-default, so results are printed until you set one. Scripts, pipes, `-c` and `-safe` never use a pager.
+Without a command set here, the shell runs what `PINTAILDB_PAGER` or `PAGER` names, or `less -SRX`. On Windows, and where
+`less` is not installed, there is no default: results are printed until you set one. Scripts, pipes, `-c` and `-safe` never use a pager.
 
 ### Load a file into a table
 

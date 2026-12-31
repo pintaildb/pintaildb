@@ -44,7 +44,7 @@ impl Pager {
                 .iter()
                 .find_map(|name| std::env::var(name).ok().filter(|command| !command.trim().is_empty()));
             // (`more` of Windows shows UTF-8 only after a change to the console)
-            from_environment.or_else(|| cfg!(not(windows)).then(|| "less -SRX".to_string()))
+            from_environment.or_else(|| (cfg!(not(windows)) && has_less()).then(|| "less -SRX".to_string()))
         })
     }
 
@@ -66,6 +66,17 @@ impl Pager {
                     .lines()
                     .any(|line| pintaildb_common::render_width::render_width(line) > width)
     }
+}
+
+/// Whether `less` is installed, which small container images lack.
+fn has_less() -> bool {
+    static FOUND: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| is_in_path("less", &std::env::var_os("PATH").unwrap_or_default()));
+    *FOUND
+}
+
+fn is_in_path(program: &str, path: &std::ffi::OsStr) -> bool {
+    std::env::split_paths(path).any(|folder| folder.join(program).is_file())
 }
 
 /// A shell's command line.
@@ -177,6 +188,14 @@ mod tests {
         };
         assert!(of(PagerMode::On).takes("x\n", false, WINDOW));
         assert!(!of(PagerMode::Off).takes(&lines(1000), true, WINDOW));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_program_is_looked_for_in_the_path() {
+        assert!(is_in_path("sh", "/no/such/folder:/bin".as_ref()));
+        assert!(!is_in_path("sh", "/no/such/folder".as_ref()));
+        assert!(!is_in_path("sh", "".as_ref()));
     }
 
     #[test]

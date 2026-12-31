@@ -16,7 +16,7 @@ pub const PATIENCE: Duration = Duration::from_secs(30);
 pub struct Terminal {
     pub shell: Child,
     pub keys: File,
-    shown: Arc<Mutex<String>>,
+    pub shown: Arc<Mutex<String>>,
     /// how much of `shown` was waited for
     seen: usize,
     pub folder: PathBuf,
@@ -24,6 +24,11 @@ pub struct Terminal {
 
 impl Terminal {
     pub fn open(name: &str) -> Self {
+        Self::open_with(name, &[])
+    }
+
+    /// [`Self::open`] with these environment variables.
+    pub fn open_with(name: &str, environment: &[(&str, &str)]) -> Self {
         let folder = std::env::temp_dir().join(format!("pintaildb-terminal-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let size = nix::pty::Winsize {
@@ -40,6 +45,7 @@ impl Terminal {
             .env("NO_COLOR", "1")
             .env_remove("PAGER")
             .env_remove("PINTAILDB_PAGER")
+            .envs(environment.iter().copied())
             .env("PINTAILDB_HISTORY", folder.join("history"))
             .current_dir(&folder)
             .stdin(screen.try_clone().unwrap())
