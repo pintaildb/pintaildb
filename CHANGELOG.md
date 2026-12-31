@@ -149,6 +149,9 @@ pintaildb-server, or run SQL of people you don't trust with that setting off. Th
 - In the shell, Ctrl+C stops the query or dot command that is running, and the shell goes on. It ended the whole shell, and a
   database in memory with it. Commands are also saved to the history as they start, not only when the shell is left
   ([#346](https://github.com/pintaildb/pintaildb/pull/346)).
+- DuckDB 1.0 and 1.2 can read large tables with list, array or map columns that PintailDB writes to files of storage versions 1.0
+  and 1.2. They stopped with `Could not find node in column segment tree!` if the table had more than 122,880 rows. No rows were
+  lost, and a file written before is readable for them once its table is copied to a new one.
 - With a low `memory_limit` and several threads, a query no longer ends with `Out of Memory` when another thread is faster to
   take the memory that cached blocks of a file made free ([#345](https://github.com/pintaildb/pintaildb/pull/345)).
 - A database file of DuckDB 1.5 could be changed only once and was read-only after that ("This database can only be read"), if a view,
