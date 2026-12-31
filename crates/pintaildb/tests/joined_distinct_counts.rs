@@ -147,15 +147,15 @@ fn values_that_come_again_and_again_are_kept_once() {
     });
 }
 
-/// Rows of one build row side by side, of a build side too large to be given as a dictionary: only the first of them is
-/// looked up. Neighbours that have the same number, NULL or text are of different groups by another column.
+/// Rows of one build row side by side, of a large build side. With several threads only the first of them is looked up; one
+/// thread, which meets each build row four times, finds the groups by it. Neighbours that have the same number, NULL or text are of different groups by another column.
 #[test]
 fn rows_of_a_build_row_side_by_side() {
     with_tables(|connection| {
         for sql in [
             "CREATE TABLE parts AS SELECT i AS id, 'brand ' || (i // 3 % 7) AS brand, CASE WHEN i % 5 < 2 THEN NULL ELSE \
              'a longer name of a kind ' || (i // 2 % 40) END AS kind, (i % 11)::INTEGER AS size FROM range(90000) t(i)",
-            "CREATE TABLE offers AS SELECT i // 4 AS part, CASE WHEN i % 97 = 0 THEN NULL ELSE (i * 31) % 9973 END AS \
+            "CREATE TABLE offers AS SELECT i // 4 AS part, CASE WHEN i % 97 = 0 THEN NULL ELSE ((i * 31) % 99991)::INTEGER END AS \
              buyer, i % 7 AS k FROM range(360000) t(i)",
             "CREATE TABLE offered AS SELECT * FROM offers JOIN parts ON part = id",
         ] {
@@ -235,6 +235,62 @@ fn random_queries_give_what_stored_rows_give() {
                      count(DISTINCT {value}) AS c FROM {{}} WHERE n < {most} GROUP BY {keys}) r)"
                 ),
             );
+        }
+    });
+}
+
+/// Groups found by the row of a large build side, through what is between the join and the count: a filter, a `NOT IN`,
+/// computed groups, another join above, and a LEFT JOIN whose rows without a match are a group of NULLs. The numbers
+/// counted are too many for 16 bits: a plan that narrows and widens them again counts them with two aggregates.
+#[test]
+fn groups_by_the_rows_of_a_large_build_side() {
+    with_tables(|connection| {
+        for sql in [
+            "CREATE TABLE parts AS SELECT (i * 7919) % 90000 AS id, CASE WHEN i % 13 = 0 THEN NULL ELSE 'brand ' || (i % 7) \
+             END AS brand, 'a longer name of a kind ' || (i % 3000) AS kind, (i % 11)::INTEGER AS size, \
+             CASE WHEN i % 2 = 0 THEN 'Word' ELSE 'word' END || (i % 5) AS word FROM range(90000) t(i)",
+            // some parts are not there, some are in no offer
+            "CREATE TABLE offers AS SELECT (i * 104729) % 100000 AS part, CASE WHEN i % 97 = 0 THEN NULL \
+             ELSE ((i * 31) % 99991)::INTEGER END AS buyer, i % 7 AS k FROM range(500000) t(i)",
+            "CREATE TABLE bad AS SELECT (i * 37)::INTEGER AS buyer FROM range(2000) t(i)",
+            "CREATE TABLE regions AS SELECT i AS k, 'region ' || (i % 3) AS region FROM range(7) t(i)",
+        ] {
+            text(connection, sql);
+        }
+        for (join, groups) in [
+            ("offers JOIN parts ON part = id", "brand, kind, size"),
+            ("offers LEFT JOIN parts ON part = id", "brand, kind, size"),
+            ("offers LEFT JOIN parts ON part = id", "brand"),
+            ("offers JOIN parts ON part = id", "upper(word), size // 3"),
+            ("offers JOIN parts ON part = id", "word COLLATE NOCASE, brand"),
+            ("offers JOIN parts ON part = id JOIN regions USING (k)", "brand, region"),
+            ("offers JOIN parts ON part = id JOIN regions USING (k)", "kind"),
+        ] {
+            text(
+                connection,
+                &format!("CREATE OR REPLACE TABLE stored AS SELECT * FROM {join}"),
+            );
+            for condition in [
+                "true",
+                "buyer NOT IN (SELECT buyer FROM bad)",
+                "size <> 4 AND kind NOT LIKE '%1' AND buyer NOT IN (SELECT buyer FROM bad WHERE buyer % 2 = 0)",
+            ] {
+                let query = |from: &str| {
+                    format!(
+                        "SELECT {groups}, count(DISTINCT buyer) FROM {from} WHERE {condition} GROUP BY ALL ORDER BY ALL"
+                    )
+                };
+                let expected = text(connection, &query("stored"));
+                for threads in [1, 2, 8] {
+                    text(connection, &format!("SET threads = {threads}"));
+                    let found = text(connection, &query(join));
+                    // which spelling stands for a group without case is not defined
+                    assert!(
+                        found.to_lowercase() == expected.to_lowercase(),
+                        "{join}, {groups}, {condition}, {threads} threads\n{found}\nagainst\n{expected}"
+                    );
+                }
+            }
         }
     });
 }

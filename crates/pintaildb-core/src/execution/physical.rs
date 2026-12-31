@@ -105,6 +105,12 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     /// `i`), which add the rows a selection picks as fast as rows laid out one after another: it need not lay them out.
     fn set_columns_summed(&mut self, _summed: &[bool]) {}
 
+    /// Tells the operator, before it runs, that the one above finds groups by the build row of a join that their columns
+    /// come from (`groups[i]` of column `i`): a join whose build side has all of them gives them as dictionaries of its
+    /// rows also where that side is large ([`super::group_table::GroupTable::find_or_create_joined`]). That pays only if
+    /// a thread meets a build row again: `repeats` is how many rows there are for each, about.
+    fn set_groups_joined(&mut self, _groups: &[bool], _repeats: u64) {}
+
     // Source interface
     fn is_source(&self) -> bool {
         false
@@ -3145,6 +3151,9 @@ pub struct PhysicalFilter {
 }
 
 impl PhysicalOperator for PhysicalFilter {
+    fn set_groups_joined(&mut self, groups: &[bool], repeats: u64) {
+        self.children[0].set_groups_joined(groups, repeats);
+    }
     fn caches_output(&self) -> bool {
         true
     }
@@ -4452,6 +4461,13 @@ pub struct PhysicalProjection {
 }
 
 impl PhysicalOperator for PhysicalProjection {
+    fn set_groups_joined(&mut self, groups: &[bool], repeats: u64) {
+        let mut below = vec![false; self.children[0].types().len()];
+        for (expression, _) in self.expressions.iter().zip(groups).filter(|&(_, &group)| group) {
+            super::mark_columns_read(expression, &mut below);
+        }
+        self.children[0].set_groups_joined(&below, repeats);
+    }
     fn external_input(&self) -> ExternalInput {
         ExternalInput::Pipelined
     }
@@ -4516,6 +4532,13 @@ pub struct PhysicalColumnSelect {
 }
 
 impl PhysicalOperator for PhysicalColumnSelect {
+    fn set_groups_joined(&mut self, groups: &[bool], repeats: u64) {
+        let mut below = vec![false; self.children[0].types().len()];
+        for (&position, &group) in self.positions.iter().zip(groups) {
+            below[position] |= group;
+        }
+        self.children[0].set_groups_joined(&below, repeats);
+    }
     fn name(&self) -> &'static str {
         "COLUMN_SELECT"
     }

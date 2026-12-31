@@ -31,10 +31,11 @@ use super::physical::{
     LocalSinkState, PhysicalAggregate, PhysicalOperator, SharedSourceState, SourceState, parallel_expression,
 };
 use super::temporary::{self, OperatorMemory};
-use super::{create_physical, execute_plan_with, profiler, tell_columns_read};
+use super::{create_physical, execute_plan_with, mark_columns_read, profiler, tell_columns_read};
 use crate::function::aggregates::AggregateKind;
 use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind};
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
+use pintaildb_parser::ast::JoinType;
 
 /// How many partitions the groups go into, a power of two: a million rows are some 8,000 in each.
 const PARTITIONS: usize = 128;
@@ -48,6 +49,10 @@ const VALUE_BIAS: i64 = 1 << (VALUE_BITS - 1);
 const MAX_PARTITION_GROUPS: usize = 1 << (u64::BITS - VALUE_BITS);
 /// From how many keys on a thread leaves out those it has twice.
 const COMPACT_FROM: usize = 1 << 21;
+/// A filtered table has about one row in this many left.
+const FILTERED_PART: usize = 5;
+/// By how many rows of a chunk it is told whether rows come with those of the same groups side by side.
+const REPEATED_SAMPLE: usize = 256;
 /// How many bytes a thread takes from the limit ahead of what it needs.
 const AHEAD: usize = 256 << 10;
 /// With fewer keys than this, one thread puts out the groups.
@@ -165,6 +170,51 @@ fn is_joined(op: &LogicalOperator) -> bool {
     }
 }
 
+/// How many rows of the probe side of the join that `op` gives the rows of ([`is_joined`]) there are for each row of its
+/// build side, about: by the sizes of the largest tables on both sides, as filters of the build side drop the rows of the
+/// other too, and those of the probe side drop most rows, as the optimizer takes it. 0 where that is not known. The
+/// optimizer's own estimate does not do here: once a plan is about to run, it takes filters that drop nothing, such as
+/// those of joins, for ones that drop most rows.
+fn rows_per_build_row(op: &LogicalOperator) -> u64 {
+    fn largest_table(op: &LogicalOperator, filtered: bool) -> usize {
+        let own = match &op.kind {
+            LogicalOperatorKind::Get { table, filters, .. } => {
+                if filtered && filters.iter().any(drops_rows) {
+                    table.row_count() / FILTERED_PART
+                } else {
+                    table.row_count()
+                }
+            }
+            _ => 0,
+        };
+        op.children
+            .iter()
+            .map(|child| largest_table(child, filtered))
+            .fold(own, usize::max)
+    }
+    match &op.kind {
+        LogicalOperatorKind::Join {
+            join_type: JoinType::Inner | JoinType::Left,
+            ..
+        } => {
+            let (probe, build) = (
+                largest_table(&op.children[0], true),
+                largest_table(&op.children[1], false),
+            );
+            probe.checked_div(build).unwrap_or(0) as u64
+        }
+        _ => op.children.first().map_or(0, rows_per_build_row),
+    }
+}
+
+/// Whether the query itself has the filter: not one that joins made of their keys, or that leaves out NULLs alone.
+fn drops_rows(filter: &BoundExpr) -> bool {
+    !matches!(
+        filter.kind,
+        BoundExprKind::JoinFilter { .. } | BoundExprKind::TopNFilter { .. }
+    ) && filter.alias != crate::optimizer::statistics::JOIN_STATS_FILTER
+}
+
 fn is_integer(ty: &LogicalType) -> bool {
     use PhysicalType::*;
     matches!(
@@ -185,8 +235,17 @@ pub(super) fn plan(op: LogicalOperator, shape: &Shape) -> Box<dyn PhysicalOperat
         below = below.remove(0).children;
     }
     let lower = below.remove(0);
+    let repeats = rows_per_build_row(&lower.children[0]);
     let mut children: Vec<_> = lower.children.into_iter().map(create_physical).collect();
     tell_columns_read(&lower.kind, &mut children);
+    if let LogicalOperatorKind::Aggregate { groups, .. } = &lower.kind {
+        let (_, groups_of) = shape.order.split_last().expect("a value");
+        let mut joined = vec![false; children[0].types().len()];
+        for &at in groups_of {
+            mark_columns_read(&groups[at], &mut joined);
+        }
+        children[0].set_groups_joined(&joined, repeats);
+    }
     let LogicalOperatorKind::Aggregate { groups, .. } = lower.kind else {
         unreachable!("an aggregate, by its shape");
     };
@@ -323,23 +382,24 @@ impl Numbered {
     /// The group of each row of `groups`. Rows of a join often come with those of the same build row side by side: then
     /// only the first of rows that are the same is looked up.
     fn look_up(&mut self, groups: &DataChunk) -> Result<Vec<usize>> {
-        let hashes = GroupTable::hash(groups)?;
-        let repeated = hashes.windows(2).filter(|pair| pair[0] == pair[1]).count();
-        if repeated < groups.len() / 4 {
-            return Ok(self.table.find_or_create(groups, &hashes)?.0);
+        // whether they do is told by some of them
+        let mut some = vec![true; groups.len().min(REPEATED_SAMPLE)];
+        for column in groups.columns() {
+            keep_repeated(column, &mut some);
         }
-        let mut same: Vec<bool> = std::iter::once(false)
-            .chain(hashes.windows(2).map(|pair| pair[0] == pair[1]))
-            .collect();
+        if some.iter().skip(1).filter(|&&same| same).count() < some.len() / 4 {
+            return Ok(self.table.find_or_create(groups, &GroupTable::hash(groups)?)?.0);
+        }
+        let mut same = vec![true; groups.len()];
         for column in groups.columns() {
             keep_repeated(column, &mut same);
         }
         let firsts: Vec<u32> = (0..groups.len() as u32).filter(|&row| !same[row as usize]).collect();
-        let of_firsts: Vec<u64> = firsts.iter().map(|&row| hashes[row as usize]).collect();
         let mut rows = groups.clone();
         let count = firsts.len();
         rows.slice(&SelectionVector::from_vec(firsts), count);
-        let mut found = self.table.find_or_create(&rows, &of_firsts)?.0.into_iter();
+        let hashes = GroupTable::hash(&rows)?;
+        let mut found = self.table.find_or_create(&rows, &hashes)?.0.into_iter();
         let mut id = 0;
         let ids = same.iter().map(|&same| {
             if !same {
@@ -385,9 +445,12 @@ impl Numbered {
     }
 }
 
-/// Clears the rows of `same` whose value of `column` is not that of the row before; all of them for a type it does not
+/// Clears the first row of `same`, and those whose value of `column` is not that of the row before; all of them for a type it does not
 /// compare.
 fn keep_repeated(column: &Vector, same: &mut [bool]) {
+    if let Some(first) = same.first_mut() {
+        *first = false;
+    }
     let format = column.to_unified(same.len());
     let all_valid = format.validity.all_valid();
     macro_rules! compare_by {
