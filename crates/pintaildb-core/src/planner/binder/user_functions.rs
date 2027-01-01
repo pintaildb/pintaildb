@@ -520,6 +520,9 @@ impl Binder<'_> {
             setting: self.setting_lookup(),
             filters,
         };
+        for path in overload.function.files(&input) {
+            self.check_named_path(&path)?;
+        }
         let replacement = with_binding_session(self.session.clone(), || overload.function.bind_replace(&input))?;
         if let Some(replacement) = replacement {
             return self.bind_table_replacement(table_ref, name, replacement);
