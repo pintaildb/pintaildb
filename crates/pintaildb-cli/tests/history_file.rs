@@ -12,8 +12,7 @@ fn commands_with_a_secret_stay_out_of_the_file() {
     terminal.shown_by("SELECT 'first';");
     terminal.shown_by("CREATE SECRET s (TYPE s3, KEY_ID 'a', SECRET 'hidden-1');");
     // over several lines
-    terminal.shown_by("SELECT 1 AS a WHERE 'x' =");
-    terminal.shown_by("'postgres://me:hidden-2@host/db';");
+    terminal.shown_by("SELECT 1 AS a WHERE 'x' =\r'postgres://me:hidden-2@host/db';");
     // back from the editor
     terminal.enter(".edit");
     terminal.wait_for_prompt();
