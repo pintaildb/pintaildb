@@ -28,6 +28,8 @@
 - The shell shows a picture of a pintail when it starts in a terminal with colors. `.startup_text version` or
   `.startup_text none` in `~/.pintaildbrc` turns it off; the command did nothing until now
   ([#344](https://github.com/pintaildb/pintaildb/pull/344)).
+- The website's blog has an article on how a Parquet file is read: what the reader skips, how it decodes the rest, and how to write
+  files that are fast to query ([#402](https://github.com/pintaildb/pintaildb/pull/402)).
 
 ### Performance
 
