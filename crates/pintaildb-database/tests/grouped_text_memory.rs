@@ -2,13 +2,16 @@
 
 use pintaildb_database::{ClientContext, DatabaseInstance};
 
-const AGGREGATES: [&str; 7] = [
+const AGGREGATES: [&str; 9] = [
     "min(x)",
     "max(x)",
     "first(x)",
     "any_value(x)",
     "arg_min(x, i)",
     "arg_max(x, i)",
+    // (the long text is what they compare)
+    "arg_min(i, x)",
+    "arg_max(i, x)",
     "max({'a': x})",
 ];
 
@@ -47,7 +50,13 @@ fn a_text_for_each_group_does_not_pass_the_limit() {
                 Err(error) => assert!(error.to_string().contains("Out of Memory"), "{aggregate}: {error}"),
             }
             // what it took is back, and texts that no group keeps take nothing
-            let expected = 20 * if aggregate.contains('{') { 2013 } else { 2006 };
+            let expected = match aggregate {
+                "max({'a': x})" => 20 * 2013,
+                // 0 to 19, and 59,980 to 59,999
+                "arg_min(i, x)" => 10 + 10 * 2,
+                "arg_max(i, x)" => 20 * 5,
+                _ => 20 * 2006,
+            };
             assert_eq!(
                 run(&mut connection, &query(aggregate, "i % 20")),
                 expected.to_string(),
