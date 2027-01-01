@@ -144,3 +144,4 @@ Every source and test file.
 | `tests/without_effect.rs` | Types dot commands that do nothing yet on a pseudo-terminal, where they say so. |
 | `tests/saved_queries.rs` | Saves, runs, lists and deletes a query on a pseudo-terminal, and runs it from a script. |
 | `tests/multiline.rs` | Types statements of several lines on a pseudo-terminal: changing an earlier line, the history, a paste, one higher than the window. |
+| `tests/parameters.rs` | Runs the binary and checks that a statement with a `?` parameter is refused, and one with a `?` in a MATCH_RECOGNIZE pattern is not. |

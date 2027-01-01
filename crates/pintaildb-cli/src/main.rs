@@ -703,7 +703,9 @@ impl Shell {
     /// kept: C++ keeps them all, for `.last` and `_`, which can't follow. `table_name` is what was typed for it, if that
     /// was only the name of a table.
     fn execute_statement(&mut self, statement: Statement, text: &str, table_name: Option<&str>, exits: bool) -> bool {
-        if !matches!(statement, Statement::Prepare { .. }) && has_anonymous_parameters(text) {
+        if !matches!(statement, Statement::Prepare { .. })
+            && pintaildb_parser::has_question_mark_parameter(text, &self.conn().parser_settings())
+        {
             self.print_error(
                 "Prepared statement parameters cannot be used directly\nTo use prepared statement parameters, use \
                  PREPARE to prepare a statement, followed by EXECUTE",
@@ -1251,15 +1253,6 @@ fn describe_table_name(statement: &Statement) -> Option<String> {
         return Some(name.name.clone());
     }
     Some("Describe".to_string())
-}
-
-/// `SQLStatement::has_anonymous_parameters`: a `?` parameter in the statement.
-fn has_anonymous_parameters(text: &str) -> bool {
-    pintaildb_parser::tokenizer::tokenize(text).is_ok_and(|tokens| {
-        tokens
-            .iter()
-            .any(|t| t.token_type == pintaildb_parser::tokenizer::TokenType::Operator && t.text == "?")
-    })
 }
 
 /// Where the shell reads its input from (`OneInputLine`).
