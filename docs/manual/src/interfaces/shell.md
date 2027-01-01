@@ -621,7 +621,7 @@ cursor is on, and Ctrl+C drops the whole statement.
 
 When a statement gets nearly as high as the window, the lines so far stay as they are and it goes on below them; `.edit` opens
 all of it.
-In version 0.4.2, each line is fixed once you press Enter; this comes with a later version.
+In version 0.4.3, each line is fixed once you press Enter; this comes with a later version.
 
 ### Keys
 
