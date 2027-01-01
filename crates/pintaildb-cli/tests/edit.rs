@@ -27,9 +27,7 @@ fn the_edited_statement_comes_back_to_the_prompt() {
     terminal.keys.write_all(b"\r").unwrap();
     terminal.wait_for("│    42 │");
     // the statement typed so far
-    terminal.enter("SELECT 41");
-    terminal.enter("AS b, 7");
-    terminal.enter("\\e");
+    terminal.enter("SELECT 41\rAS b, 7\r\\e");
     terminal.wait_for_prompt();
     terminal.wait_for("AS b, 7");
     assert_eq!(opened(&terminal), "SELECT 41\nAS b, 7\n");
@@ -47,8 +45,7 @@ fn the_edited_statement_comes_back_to_the_prompt() {
 #[test]
 fn a_failed_editor_changes_nothing() {
     let mut terminal = Terminal::open_with("edit-fail", &[("PINTAILDB_EDITOR", "false")]);
-    terminal.enter("SELECT 40");
-    terminal.enter(".edit");
+    terminal.enter("SELECT 40\r.edit");
     let shown = terminal.enter("+ 2 AS a;");
     assert!(shown.contains("stays as it was"), "{shown}");
     terminal.wait_for("│    42 │");
@@ -69,8 +66,7 @@ fn a_failed_editor_changes_nothing() {
 fn the_history_is_listed_with_numbers() {
     let mut terminal = Terminal::open("history");
     terminal.enter("SELECT 1 AS a;");
-    terminal.enter("SELECT 2");
-    terminal.enter("AS b;");
+    terminal.enter("SELECT 2\rAS b;");
     terminal.enter(".history");
     terminal.wait_for("    1  SELECT 1 AS a;\r\n    2  SELECT 2\r\n       AS b;\r\n    3  .history\r\n");
     terminal.enter(".history 1");

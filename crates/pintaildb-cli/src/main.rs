@@ -11,10 +11,12 @@ mod file_columns;
 mod highlight;
 mod hints;
 mod interrupt;
+mod multiline;
 mod pager;
 mod prompt;
 mod ranking;
 mod renderers;
+mod saved;
 mod secrets;
 mod shortcuts;
 mod startup;
@@ -907,14 +909,30 @@ impl Shell {
                 sql.clear();
                 continue;
             }
-            if interactive && let Some(request) = edit::request(&line) {
-                let edited = edit::text_of(request, &sql, &input.history()).and_then(|text| edit::edit(self, &text));
+            let (lines_before, last_line) = multiline::last_line(&line);
+            if interactive && let Some(request) = edit::request(last_line) {
+                let mut typed = sql.clone();
+                if !lines_before.is_empty() {
+                    if !typed.is_empty() {
+                        typed.push('\n');
+                    }
+                    typed.push_str(lines_before);
+                }
+                let edited = edit::text_of(request, &typed, &input.history()).and_then(|text| edit::edit(self, &text));
                 match edited {
                     Ok(text) => {
                         sql.clear();
                         input.start_with(text);
                     }
-                    Err(message) => self.eprint(&format!("{message}\n")),
+                    Err(message) => {
+                        self.eprint(&format!("{message}\n"));
+                        if sql.is_empty() && !typed.is_empty() {
+                            // back to the prompt, as it was
+                            input.start_with(format!("{typed}\n"));
+                        } else {
+                            sql = typed;
+                        }
+                    }
                 }
                 continue;
             }
@@ -966,10 +984,15 @@ impl Shell {
                 sql.clear();
                 self.after_command();
             } else if interactive
-                && prior > 0
-                && let Some(hint) = words::hint_in_statement(&line)
+                && (prior > 0 || line.contains('\n'))
+                && let Some(hint) = words::hint_in_statement(last_line)
             {
                 println!("{hint}");
+                if prior == 0 {
+                    // back to the prompt, to go on with it
+                    input.start_with(format!("{sql}\n"));
+                    sql.clear();
+                }
             } else if all_whitespace(&sql) {
                 if self.echo {
                     self.print(&format!("{sql}\n"));
@@ -1247,8 +1270,11 @@ struct EditorHelper {
     conn: std::cell::RefCell<Option<Connection>>,
     /// a second connection to the database, on which Tab reads the columns of files
     reader: std::cell::RefCell<Option<Connection>>,
-    /// the lines of the statement before the one being edited, each with its `\n`
+    /// the lines of the statement before those being edited, each with its `\n`: only a statement too high for the
+    /// window has some
     pending: String,
+    /// where the input is drawn, if that is a terminal
+    window: Option<multiline::Window>,
     /// whether the rest of a command of the history is suggested
     suggestions: bool,
     /// what the last Tab offered, to find the inserted one again in `update`
@@ -1275,7 +1301,7 @@ impl rustyline::completion::Completer for EditorHelper {
             self.reader.borrow_mut().as_mut(),
             &text,
         );
-        // a completion can only change the line being edited
+        // a completion can only change what is being edited
         let found = found.into_iter().filter(|c| c.start >= offset).collect();
         let (start, mut offered) = completion::offered(found, &text);
         for completion in &mut offered {
@@ -1328,7 +1354,23 @@ impl rustyline::hint::Hinter for EditorHelper {
     }
 }
 
-impl rustyline::validate::Validator for EditorHelper {}
+impl rustyline::validate::Validator for EditorHelper {
+    /// What Enter does: an unfinished statement (`Incomplete`) gets another line, and everything else goes to the shell.
+    fn validate(
+        &self,
+        context: &mut rustyline::validate::ValidationContext<'_>,
+    ) -> rustyline::Result<rustyline::validate::ValidationResult> {
+        use rustyline::validate::ValidationResult;
+        let input = context.input();
+        let goes_on =
+            self.window.is_some_and(|window| window.has_room(input)) && multiline::goes_on(&self.pending, input);
+        Ok(if goes_on {
+            ValidationResult::Incomplete
+        } else {
+            ValidationResult::Valid(None)
+        })
+    }
+}
 
 impl rustyline::highlight::Highlighter for EditorHelper {
     fn highlight<'l>(&self, line: &'l str, _pos: usize) -> std::borrow::Cow<'l, str> {
@@ -1375,6 +1417,7 @@ impl Interactive {
             conn: std::cell::RefCell::new(None),
             reader: std::cell::RefCell::new(None),
             pending: String::new(),
+            window: None,
             suggestions: false,
             offered: std::cell::RefCell::new(Vec::new()),
         }));
@@ -1406,7 +1449,15 @@ impl LineSource for Interactive {
         } else {
             (shell.prompt.continuation.clone(), shell.prompt.continuation.clone())
         };
+        // from a pipe (`-interactive`), each line comes alone
+        let size = std::io::stdin().is_terminal().then(|| self.editor.dimensions());
+        let window = size.flatten().map(|(columns, rows)| multiline::Window {
+            columns: columns.into(),
+            rows: rows.into(),
+            prompt: pintaildb_common::render_width::render_width(&self.prompt.0),
+        });
         if let Some(helper) = self.editor.helper_mut() {
+            helper.window = window;
             *helper.conn.get_mut() = shell.conn.take();
             *helper.reader.get_mut() = shell.db.as_ref().and_then(|db| db.connect().ok());
             // `.highlight` and the like may have changed them

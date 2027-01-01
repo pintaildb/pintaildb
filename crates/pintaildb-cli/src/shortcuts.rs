@@ -27,10 +27,13 @@ const fn entry(key_name: &'static str, description: &'static str, category: &'st
 /// rustyline reads no mouse events.
 pub const SHELL_SHORTCUTS: &[ShortcutEntry] = &[
     // Control
-    entry("Enter / Ctrl+J", "Submit input", "Control"),
+    entry(
+        "Enter / Ctrl+J / Ctrl+G",
+        "Submit input, or add a line to an unfinished statement",
+        "Control",
+    ),
     entry("Ctrl+C", "Cancel current input or interrupt in-flight query", "Control"),
     entry("Ctrl+D", "Exit shell (when line is empty)", "Control"),
-    entry("Ctrl+G", "Submit input (in multiline mode)", "Control"),
     entry("Ctrl+L", "Clear screen", "Control"),
     entry("Ctrl+Z", "Suspend shell", "Control"),
     entry("Tab", "Auto-complete", "Control"),
@@ -53,7 +56,7 @@ pub const SHELL_SHORTCUTS: &[ShortcutEntry] = &[
     entry("Alt+U", "Uppercase next word", "Editing"),
     entry("Alt+R", "Delete entire line", "Editing"),
     entry("Alt+\\", "Remove spaces around cursor", "Editing"),
-    entry("Ctrl+X", "Insert newline (multiline input)", "Editing"),
+    entry("Ctrl+X", "Insert newline (also in a finished statement)", "Editing"),
     // Navigation
     entry("Ctrl+A / Home", "Go to beginning of line", "Navigation"),
     entry("Ctrl+E / End", "Go to end of line", "Navigation"),
@@ -61,6 +64,11 @@ pub const SHELL_SHORTCUTS: &[ShortcutEntry] = &[
     entry("Ctrl+F / Right", "Move cursor right", "Navigation"),
     entry("Alt+B / Alt+Left", "Move cursor one word left", "Navigation"),
     entry("Alt+F / Alt+Right", "Move cursor one word right", "Navigation"),
+    entry(
+        "Up / Down",
+        "Move between the lines of a statement, then through the history",
+        "Navigation",
+    ),
     // History
     entry("Ctrl+P / Up", "Previous history entry", "History"),
     entry("Ctrl+N / Down", "Next history entry", "History"),
@@ -85,16 +93,19 @@ pub const SHELL_SHORTCUTS: &[ShortcutEntry] = &[
 pub fn bind_shortcuts<H: rustyline::Helper, I: rustyline::history::History>(editor: &mut rustyline::Editor<H, I>) {
     let bindings = [
         // rustyline: abort; linenoise: submit, like Enter
-        (KeyEvent::ctrl('G'), EventHandler::Simple(Cmd::AcceptLine)),
-        // rustyline: delete to the start of the line; linenoise: `EditDeleteAll`
+        (
+            KeyEvent::ctrl('G'),
+            EventHandler::Simple(Cmd::AcceptOrInsertLine {
+                accept_in_the_middle: true,
+            }),
+        ),
+        // rustyline: delete to the start of the line; linenoise: `EditDeleteAll`. Here it is the line with the cursor:
+        // Ctrl+C drops the whole statement
         (
             KeyEvent::ctrl('U'),
-            EventHandler::Simple(Cmd::Kill(Movement::WholeBuffer)),
+            EventHandler::Simple(Cmd::Kill(Movement::WholeLine)),
         ),
-        (
-            KeyEvent::alt('r'),
-            EventHandler::Simple(Cmd::Kill(Movement::WholeBuffer)),
-        ),
+        (KeyEvent::alt('r'), EventHandler::Simple(Cmd::Kill(Movement::WholeLine))),
         // rustyline: a prefix key (Ctrl+X Ctrl+U undoes); linenoise: insert a newline
         (KeyEvent::ctrl('X'), EventHandler::Simple(Cmd::Newline)),
         (

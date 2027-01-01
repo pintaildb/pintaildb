@@ -119,7 +119,9 @@ fn help_without_a_pattern_lists_every_command_once() {
 fn help_shortcuts_lists_the_keys_by_category() {
     let shortcuts = run(".help shortcuts\n", true);
     assert!(
-        shortcuts.starts_with("Control\n  Enter / Ctrl+J           Submit input\n"),
+        shortcuts.starts_with(
+            "Control\n  Enter / Ctrl+J / Ctrl+G  Submit input, or add a line to an unfinished statement\n"
+        ),
         "{shortcuts}"
     );
     assert!(
