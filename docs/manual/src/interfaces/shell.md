@@ -22,7 +22,8 @@ version) or `.startup_text none` (nothing) into the file `.pintaildbrc` in your 
 Version 0.4.2 doesn't have this yet; it comes with a later version.
 
 Type a statement and end it with a semicolon. A statement can span several lines: the shell runs it when you press
-Enter after the semicolon. Type `.quit` or `.exit`, or press Ctrl+D on an empty line, to leave.
+Enter after the semicolon, and until then you can [change all of its lines](#statements-of-several-lines).
+Type `.quit` or `.exit`, or press Ctrl+D on an empty line, to leave.
 Without the dot, `exit` and `help` only show which command to use. In an unfinished statement dot commands do not work: end it
 with `;`, or drop it with Ctrl+C.
 
@@ -299,7 +300,8 @@ A file's database has the file's name, without folder and ending. One you `ATTAC
 one; until then the prompt stays as it was. `memory` means that nothing is saved. Version 0.4.2 always shows `D`; this comes with a
 later version.
 
-`.prompt MAIN CONTINUE` sets other texts, the second one for the further lines of a statement. Put it in `~/.pintaildbrc` to keep
+`.prompt MAIN CONTINUE` sets other texts. The second one shows only where a statement gets higher than the window.
+Put it in `~/.pintaildbrc` to keep
 it. `.prompt 'D '` gives the short prompt of version 0.4.2 and before, and `.prompt` alone shows the texts in use. Parts of the
 first text in brackets are filled in each time:
 
@@ -612,15 +614,27 @@ Ctrl+C stops the query or dot command that is running, and the shell goes on wit
 stop, pressing Ctrl+C three times quits the shell. In a script, or with `-c` or `-f`, Ctrl+C ends the program.
 In version 0.4.1 and before, Ctrl+C ends the shell.
 
+### Statements of several lines
+
+Enter adds a line while the statement is not finished. Up and Down move between its lines, so you can correct the first line
+without typing the rest again; from the first line, Up goes on to the history, and Down comes back. Once the statement ends with a
+semicolon, Enter runs it, whichever line the cursor is on. Ctrl+X adds a line to a finished statement. Ctrl+U clears the line the
+cursor is on, and Ctrl+C drops the whole statement.
+
+When a statement gets nearly as high as the window, the lines so far stay as they are and it goes on below them; `.edit` opens
+all of it.
+In version 0.4.2, each line is fixed once you press Enter; this comes with a later version.
+
+### Keys
+
 `.help shortcuts` lists the keys:
 
 | Keys | What they do |
 |---|---|
-| Enter, Ctrl+J | submit the input |
+| Enter, Ctrl+J, Ctrl+G | submit the input, or add a line to an unfinished statement |
 | Ctrl+C | cancel the input, or stop the query that is running |
 | Ctrl+D | exit (on an empty line); otherwise delete the character under the cursor |
-| Ctrl+G | submit the input (in multi-line input) |
-| Ctrl+X | insert a newline |
+| Ctrl+X | insert a newline, also in a finished statement |
 | Ctrl+L | clear the screen |
 | Ctrl+Z | suspend the shell |
 | Tab | complete |
@@ -636,7 +650,8 @@ In version 0.4.1 and before, Ctrl+C ends the shell.
 | Alt+T | swap the word with the one before |
 | Alt+C, Alt+L, Alt+U | capitalize, lowercase or uppercase the next word |
 | Alt+\\ | remove the spaces around the cursor |
-| Ctrl+P / Up, Ctrl+N / Down | the previous or next command in the history |
+| Up, Down | move between the lines of a statement, then through the history |
+| Ctrl+P, Ctrl+N | the previous or next command in the history |
 | Ctrl+R, Ctrl+S | search the history backward or forward |
 | Ctrl+Up, Ctrl+Down | the first or last command in the history |
 | Right, End | take over the grey suggestion (at the end of the input) |
