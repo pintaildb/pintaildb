@@ -64,6 +64,8 @@
 
 - Homebrew installs the shell and the C library on macOS and Linux: `brew install pintaildb/tap/pintaildb`. Each release
   updates it ([#330](https://github.com/pintaildb/pintaildb/pull/330)).
+- The manual has a page on `MATCH_RECOGNIZE`, which finds runs of rows that follow a pattern, such as a price that falls and then
+  rises ([#488](https://github.com/pintaildb/pintaildb/pull/488)).
 
 ## 0.4.2
 
