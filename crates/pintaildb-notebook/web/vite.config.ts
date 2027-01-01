@@ -16,7 +16,7 @@ export default defineConfig({
     },
   },
   // Svelte, CodeMirror and Arrow make the page's chunk of about 830 kB (265 kB gzipped), loaded once from this machine;
-  // Markdown editing (180 kB) and the charts (240 kB) are chunks of their own, loaded when first used
+  // Markdown editing (180 kB) and the charts (190 kB) are chunks of their own, loaded when first used
   build: {
     outDir: 'dist',
     emptyOutDir: true,

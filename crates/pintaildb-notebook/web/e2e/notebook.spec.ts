@@ -132,6 +132,14 @@ test('columns and bars stack, also to 100%', async ({ page }) => {
   await expect(stack).toHaveValue('none');
   await first.getByRole('combobox', { name: 'Chart' }).selectOption('column');
   await expect(stack).toHaveValue('percent');
+  // the legend works from the keyboard: Enter hides a series and shows it again
+  const north = first.locator('.chart').getByRole('button', { name: 'north' });
+  await expect(north).toHaveAttribute('aria-pressed', 'true');
+  await north.focus();
+  await page.keyboard.press('Enter');
+  await expect(north).toHaveAttribute('aria-pressed', 'false');
+  await page.keyboard.press('Enter');
+  await expect(north).toHaveAttribute('aria-pressed', 'true');
 });
 
 test('find a column, chart it, see the plan, export it', async ({ page }) => {
