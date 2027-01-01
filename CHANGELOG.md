@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+## 0.3.6
+
+This release is for people who share database files with older versions of DuckDB, and fixes two smaller faults. The format of database
+files stays the same.
+
+### Fixes
+
+- **Files that you share with DuckDB 1.0 to 1.5 can be used there again after PintailDB changed them.** This is about files with
+  a storage version before `v2.0.0` that have views, or a cast in a view, macro, index, generated column, `DEFAULT` or `CHECK`.
+  DuckDB refused the file or its views, and comments on the columns of views could get lost or appear on another column. Your
+  rows were not affected. **What to do:** open the file with this version, query each view once (not between `BEGIN` and
+  `COMMIT`), make any change, and save it with `CHECKPOINT`. Comments that got lost don't come back
+  ([#477](https://github.com/pintaildb/pintaildb/pull/477)).
+- DuckDB 1.0 and 1.2 can read large tables with list, array or map columns that PintailDB writes to files of storage versions 1.0
+  and 1.2. They stopped with `Could not find node in column segment tree!` if the table had more than 122,880 rows. No rows were
+  lost. To repair a table in a file you already have, copy it to a new table with this version. Do this before you use the table
+  in DuckDB 1.0 or 1.2 again: if rows are added to such a table that 0.3.5 or earlier wrote, they can show wrong lists without an
+  error. PintailDB and DuckDB 2.0.1 read it correctly ([#477](https://github.com/pintaildb/pintaildb/pull/477)).
+- `ROLLBACK` now also undoes `ALTER SEQUENCE ... OWNED BY`. Before, the sequence kept the new owner, and dropping that table deleted
+  the sequence too ([#477](https://github.com/pintaildb/pintaildb/pull/477)).
+- `COMMENT ON COLUMN` works for a view in an attached database that isn't the current one. Since 0.3.0 it gave an error such as
+  `Table with name t does not exist!` ([#477](https://github.com/pintaildb/pintaildb/pull/477)).
+
 ## 0.3.5
 
 This release closes a security gap in `enable_external_access` and fixes two faults. Please update, above all if you run

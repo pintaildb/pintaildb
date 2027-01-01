@@ -511,6 +511,54 @@ pub fn expression(stored: g::ParsedExpression) -> Result<Expr> {
     Ok(result)
 }
 
+/// The type that a stored type expression names, for a file of a version that has no such expressions: a built-in type is
+/// itself, any other one its name (`UnboundType::TryDefaultBind`). `None` where neither says it.
+pub(super) fn type_for_older_versions(stored: &g::ParsedExpression) -> Option<LogicalType> {
+    thread_local! {
+        static BUILT_IN: crate::catalog::Catalog = crate::catalog::Catalog::new("");
+    }
+    fn resolve(target: &Expr, binder: &crate::planner::binder::Binder<'_>) -> Option<LogicalType> {
+        if let Ok(ty) = binder.bind_type(&CastType::Parsed(Box::new(target.clone()))) {
+            return Some(ty);
+        }
+        let ExprKind::Type(ast::TypeExpr { name, children }) = &target.kind else {
+            return None;
+        };
+        if children.is_empty() {
+            let path = name
+                .qualification
+                .iter()
+                .chain([&name.name])
+                .filter(|part| !part.is_empty());
+            let quoted: Vec<String> = path.map(|part| pintaildb_common::types::sql_identifier(part)).collect();
+            return Some(LogicalType::unbound(quoted.join(".")));
+        }
+        // a type of such types
+        let members = || {
+            let member = |child: &Expr| Some((child.alias.clone(), resolve(child, binder)?));
+            children.iter().map(member).collect::<Option<Vec<_>>>()
+        };
+        if !name.qualification.is_empty() {
+            return None;
+        }
+        match (name.name.to_lowercase().as_str(), children.as_slice()) {
+            ("list", [child]) => Some(LogicalType::list(resolve(child, binder)?)),
+            ("array", [child, size]) => {
+                let ExprKind::Constant(size) = &size.kind else {
+                    return None;
+                };
+                Some(LogicalType::array(resolve(child, binder)?, size.text.parse().ok()?))
+            }
+            ("map", [key, value]) => Some(LogicalType::map(resolve(key, binder)?, resolve(value, binder)?)),
+            ("struct" | "row", _) => Some(LogicalType::struct_type(members()?)),
+            ("union", _) => Some(LogicalType::union_type(members()?)),
+            _ => None,
+        }
+    }
+    let target = expression(stored.clone()).ok()?;
+    BUILT_IN.with(|catalog| resolve(&target, &crate::planner::binder::Binder::new(catalog)))
+}
+
 /// A parameter of a type: a number, as the 3 of `FLOAT[3]`, is written as one, whatever type the file gives it.
 fn type_parameter(stored: Child) -> Result<Expr> {
     let stored = stored.ok_or_else(|| corrupt("a type has no parameter"))?;

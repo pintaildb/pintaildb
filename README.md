@@ -49,45 +49,45 @@ Rust, C and the server, with tested examples. Its source is [`docs/manual/`](doc
 
 ## Performance
 
-TPC-H, all 22 queries, at scale factors 1 and 10 (1 GB and 10 GB of data): PintailDB 0.3.5 against DuckDB 2.0.1 on the
+TPC-H, all 22 queries, at scale factors 1 and 10 (1 GB and 10 GB of data): PintailDB 0.3.6 against DuckDB 2.0.1 on the
 same database files, measured on 2027-01-01. Times are milliseconds on one thread (`SET threads = 1`), the startup of
 the shell taken out, on an Apple M1 Pro (8 cores, 16 GB). At SF1 each query runs ten times in one shell, best of five
 shells; at SF10 each query runs once in a fresh shell, best of three. Speed above 1 means PintailDB is faster.
 
 | Query | SF1 PintailDB | SF1 DuckDB 2.0.1 | SF1 speed | SF10 PintailDB | SF10 DuckDB 2.0.1 | SF10 speed |
 |---|--:|--:|--:|--:|--:|--:|
-| Q1 | 62 | 73 | 1.18× | 738 | 853 | 1.16× |
-| Q2 | 4 | 6 | 1.50× | 36 | 57 | 1.58× |
-| Q3 | 21 | 34 | 1.62× | 384 | 538 | 1.40× |
-| Q4 | 17 | 29 | 1.71× | 277 | 389 | 1.40× |
-| Q5 | 25 | 37 | 1.48× | 435 | 545 | 1.25× |
-| Q6 | 10 | 19 | 1.90× | 195 | 283 | 1.45× |
-| Q7 | 24 | 38 | 1.58× | 425 | 570 | 1.34× |
-| Q8 | 20 | 36 | 1.80× | 357 | 545 | 1.53× |
-| Q9 | 69 | 126 | 1.83× | 1,016 | 1,950 | 1.92× |
-| Q10 | 51 | 67 | 1.31× | 773 | 916 | 1.18× |
-| Q11 | 4 | 7 | 1.75× | 47 | 71 | 1.51× |
-| Q12 | 26 | 38 | 1.46× | 348 | 465 | 1.34× |
-| Q13 | 82 | 179 | 2.18× | 1,143 | 2,209 | 1.93× |
-| Q14 | 14 | 27 | 1.93× | 269 | 502 | 1.87× |
-| Q15 | 11 | 22 | 2.00× | 231 | 359 | 1.55× |
-| Q16 | 20 | 22 | 1.10× | 195 | 229 | 1.17× |
-| Q17 | 16 | 36 | 2.25× | 261 | 487 | 1.87× |
-| Q18 | 64 | 147 | 2.30× | 860 | 2,132 | 2.48× |
-| Q19 | 14 | 30 | 2.14× | 275 | 439 | 1.60× |
-| Q20 | 20 | 41 | 2.05× | 330 | 567 | 1.72× |
-| Q21 | 50 | 90 | 1.80× | 663 | 1,089 | 1.64× |
-| Q22 | 17 | 22 | 1.29× | 195 | 241 | 1.24× |
-| **Total** | **641** | **1,126** | **1.76×** | **9,453** | **15,436** | **1.63×** |
+| Q1 | 63 | 74 | 1.17× | 729 | 843 | 1.16× |
+| Q2 | 4 | 7 | 1.75× | 40 | 58 | 1.45× |
+| Q3 | 23 | 36 | 1.57× | 365 | 511 | 1.40× |
+| Q4 | 18 | 30 | 1.67× | 291 | 401 | 1.38× |
+| Q5 | 27 | 40 | 1.48× | 431 | 544 | 1.26× |
+| Q6 | 10 | 19 | 1.90× | 194 | 277 | 1.43× |
+| Q7 | 25 | 40 | 1.60× | 411 | 563 | 1.37× |
+| Q8 | 21 | 38 | 1.81× | 352 | 540 | 1.53× |
+| Q9 | 71 | 130 | 1.83× | 1,007 | 1,905 | 1.89× |
+| Q10 | 53 | 69 | 1.30× | 751 | 949 | 1.26× |
+| Q11 | 4 | 7 | 1.75× | 44 | 67 | 1.52× |
+| Q12 | 27 | 39 | 1.44× | 338 | 461 | 1.36× |
+| Q13 | 82 | 180 | 2.20× | 1,082 | 2,141 | 1.98× |
+| Q14 | 14 | 28 | 2.00× | 257 | 487 | 1.89× |
+| Q15 | 11 | 23 | 2.09× | 223 | 346 | 1.55× |
+| Q16 | 21 | 23 | 1.10× | 191 | 217 | 1.14× |
+| Q17 | 16 | 37 | 2.31× | 254 | 478 | 1.88× |
+| Q18 | 65 | 147 | 2.26× | 871 | 2,184 | 2.51× |
+| Q19 | 14 | 32 | 2.29× | 265 | 429 | 1.62× |
+| Q20 | 21 | 42 | 2.00× | 340 | 586 | 1.72× |
+| Q21 | 51 | 92 | 1.80× | 713 | 1,099 | 1.54× |
+| Q22 | 17 | 21 | 1.24× | 200 | 256 | 1.28× |
+| **Total** | **658** | **1,154** | **1.75×** | **9,349** | **15,342** | **1.64×** |
 
-PintailDB takes 43% less time than DuckDB 2.0.1 at SF1 (1.76× faster) and 39% less at SF10 (1.63×). It is faster on
-all 22 queries at both sizes, most of all on Q18 (2.3× and 2.5×), Q17 (2.2× and 1.9×) and Q13 (2.2× and 1.9×). The
-closest are Q16 (1.10× and 1.17×) and Q1 (1.18× and 1.16×). To run the queries yourself: `CALL dbgen(sf = 1)`, then
+PintailDB takes 43% less time than DuckDB 2.0.1 at SF1 (1.75× faster) and 39% less at SF10 (1.64×). It is faster on
+all 22 queries at both sizes, most of all on Q18 (2.3× and 2.5×), Q17 (2.3× and 1.9×) and Q13 (2.2× and 2.0×). The
+closest are Q16 (1.10× and 1.14×) and Q1 (1.17× and 1.16×). To run the queries yourself: `CALL dbgen(sf = 1)`, then
 `PRAGMA tpch(1)` ... `PRAGMA tpch(22)` in the shell, with `.timer on`.
 
 ## Status
 
-Version 0.3.5. 6,027 of the 6,291 files of the SQL test suite that run pass (**95.8%**); the numbers per
+Version 0.3.6. 6,027 of the 6,291 files of the SQL test suite that run pass (**95.8%**); the numbers per
 directory are in [`docs/STATUS.md`](docs/STATUS.md). What is left is in
 [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md), and what changed in [`CHANGELOG.md`](CHANGELOG.md). To help, see
 [`CONTRIBUTING.md`](CONTRIBUTING.md).
