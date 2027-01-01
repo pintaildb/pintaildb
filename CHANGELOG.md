@@ -58,6 +58,13 @@
   less memory
   ([#331](https://github.com/pintaildb/pintaildb/pull/331)).
 
+### Fixes
+
+- Long texts that `min`, `max`, `first`, `any_value`, `arg_min` and `arg_max` keep for each group count for `memory_limit`. A query
+  with many groups could take many times the limit before; now its groups go to files. Where they can't, because
+  `temp_directory` is empty, a query that finished before by passing a low limit can now end with `Out of Memory`; a higher limit
+  helps. Rows with long texts that go to files, of groups and of joins, also wait in much less memory for it.
+
 ### Documentation
 
 - Homebrew installs the shell and the C library on macOS and Linux: `brew install pintaildb/tap/pintaildb`. Each release
@@ -88,10 +95,6 @@ pintaildb-server, or run SQL of people you don't trust with that setting off. Th
   ([#346](https://github.com/pintaildb/pintaildb/pull/346)).
 - With a low `memory_limit` and several threads, a query no longer ends with `Out of Memory` when another thread is faster to
   take the memory that cached blocks of a file made free ([#345](https://github.com/pintaildb/pintaildb/pull/345)).
-- Long texts that `min`, `max`, `first`, `any_value`, `arg_min` and `arg_max` keep for each group count for `memory_limit`. A query
-  with many groups could take many times the limit before; now its groups go to files. Where they can't, because
-  `temp_directory` is empty, a query that finished before by passing a low limit can now end with `Out of Memory`; a higher limit
-  helps. Rows with long texts that go to files, of groups and of joins, also wait in much less memory for it.
 - A database file of DuckDB 1.5 could be changed only once and was read-only after that ("This database can only be read"), if a view,
   macro, generated column, `DEFAULT` or `CHECK` in it casts to an `ENUM` with its values, such as `x::ENUM('a', 'b')`, or, in a file
   with storage version v1.5.0, to an array of fixed size, such as `x::FLOAT[3]`. No rows were lost: opening the file with this version
