@@ -68,6 +68,8 @@ pub struct SqliteFile {
     /// the bytes of a page that hold content
     usable: usize,
     page_count: u32,
+    /// the pages that are there: a damaged file can claim more
+    pages_there: u32,
     encoding: TextEncoding,
 }
 
@@ -146,6 +148,9 @@ impl SqliteFile {
             None if in_header != 0 && header[24..28] == header[92..96] => in_header,
             None => u32::try_from(reader.size() / page_size as u64).unwrap_or(u32::MAX),
         };
+        // the log has copies of pages, and those that are new since it was last copied into the file
+        let there = reader.size() / page_size as u64 + wal.as_ref().map_or(0, |wal| wal.pages.len() as u64);
+        let pages_there = u32::try_from(there).unwrap_or(u32::MAX).min(page_count);
         let mut file = SqliteFile {
             path: path.to_string(),
             real_path,
@@ -157,6 +162,7 @@ impl SqliteFile {
             page_size,
             usable,
             page_count,
+            pages_there,
             encoding: TextEncoding::Utf8,
         };
         // the header of page 1 as the log has it
@@ -184,8 +190,10 @@ impl SqliteFile {
     pub fn page_size(&self) -> usize {
         self.page_size
     }
-    pub fn page_count(&self) -> u32 {
-        self.page_count
+    /// How many different pages can be read. What walks pages ends after so many: the size the file claims would let
+    /// a small damaged one cause endless work.
+    pub fn pages_there(&self) -> u32 {
+        self.pages_there
     }
     pub fn encoding(&self) -> TextEncoding {
         self.encoding

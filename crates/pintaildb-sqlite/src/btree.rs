@@ -183,7 +183,7 @@ impl Cell<'_> {
         while self.overflow.len() < needed {
             // each page belongs to one row, which is read once: more would let a small file cause endless work
             *self.overflow_pages += 1;
-            if *self.overflow_pages > file.page_count() {
+            if *self.overflow_pages > file.pages_there() {
                 return Err(file.corrupt("rows share the pages of their long values"));
             }
             let page = file.page(self.overflow_page)?;
@@ -289,7 +289,7 @@ impl Rows {
             }
             // each page is in one tree once: more are a circle
             self.visited = self.visited.saturating_add(count as u32);
-            if self.visited > file.page_count() || depth > MAX_DEPTH {
+            if self.visited > file.pages_there() || depth > MAX_DEPTH {
                 return Err(file.corrupt("the pages of a table form a circle"));
             }
             file.read_pages(first, count, &mut self.buffer)?;
@@ -382,7 +382,7 @@ impl Rows {
         // a record is not longer than the database
         let size = usize::try_from(size)
             .ok()
-            .filter(|&size| size as u64 <= u64::from(file.page_count()) * file.page_size() as u64)
+            .filter(|&size| size as u64 <= u64::from(file.pages_there()) * file.page_size() as u64)
             .ok_or_else(damaged)?;
         let usable = file.usable();
         let most = if self.index {

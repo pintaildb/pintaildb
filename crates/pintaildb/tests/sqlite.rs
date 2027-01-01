@@ -508,6 +508,125 @@ fn files_that_are_damaged() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// A SQLite database of pages of 512 bytes that says it has 2^32 - 1 of them. Its table `t(a)` starts on page 2, the first
+/// of `pages`.
+fn claims_many_pages(pages: &[Vec<u8>]) -> Vec<u8> {
+    let mut first = vec![0u8; 512];
+    first[..16].copy_from_slice(b"SQLite format 3\0");
+    first[16..24].copy_from_slice(&[2, 0, 1, 1, 0, 64, 32, 32]);
+    first[28..32].copy_from_slice(&u32::MAX.to_be_bytes());
+    first[44..48].copy_from_slice(&4u32.to_be_bytes());
+    first[56..60].copy_from_slice(&1u32.to_be_bytes());
+    // one row of sqlite_schema: type, name, tbl_name, rootpage, sql
+    let sql = "CREATE TABLE t(a TEXT)";
+    let mut row = vec![6, 23, 15, 15, 1, 13 + 2 * sql.len() as u8];
+    row.extend_from_slice(b"tablett\x02");
+    row.extend_from_slice(sql.as_bytes());
+    let cell = 512 - 2 - row.len();
+    first[cell] = row.len() as u8;
+    first[cell + 1] = 1;
+    first[cell + 2..].copy_from_slice(&row);
+    first[100..108].copy_from_slice(&[13, 0, 0, 0, 1, 0, 0, 0]);
+    first[108..110].copy_from_slice(&(cell as u16).to_be_bytes());
+    std::iter::once(&first).chain(pages).flatten().copied().collect()
+}
+
+#[test]
+fn a_small_file_causes_no_endless_work() {
+    let directory = copies("endless", &[]);
+    let file = directory.join("small.db");
+    let mut con = connect();
+    let sql = format!("SELECT count(a) FROM {}", scan(&file, "t"));
+
+    let mut empty = vec![0u8; 512];
+    empty[0] = 13;
+    std::fs::write(&file, claims_many_pages(&[empty.clone()])).unwrap();
+    assert_eq!(rows(&mut con, &sql), ["0"]);
+
+    // pages 2 to 9, each with the next one as a child 81 times, and page 10 without rows: 81^8 ways to it
+    let inner = |child: u8| {
+        let mut page = vec![0u8; 512];
+        page[..12].copy_from_slice(&[5, 0, 0, 0, 80, 0, 0, 0, 0, 0, 0, child]);
+        for index in 0..80 {
+            page[12 + 2 * index..14 + 2 * index].copy_from_slice(&500u16.to_be_bytes());
+        }
+        page[500..505].copy_from_slice(&[0, 0, 0, child, 1]);
+        page
+    };
+    let mut pages: Vec<Vec<u8>> = (3..=10).map(inner).collect();
+    pages.push(empty);
+    std::fs::write(&file, claims_many_pages(&pages)).unwrap();
+    let message = error(&mut con, &sql);
+    assert!(message.contains("form a circle"), "{message}");
+
+    // two rows whose long value goes on on page 3, and from there on page 3 again: of some hundred GB, which the
+    // claimed pages would have room for, and of a size that fits into the file once
+    for size in [300_000_000_000u64, 1_400] {
+        let varint = |value: u64| -> Vec<u8> {
+            let groups = (1..9).find(|&n| value >> (7 * n) == 0).unwrap();
+            (0..groups)
+                .rev()
+                .map(|n| (value >> (7 * n)) as u8 & 0x7f | if n == 0 { 0 } else { 0x80 })
+                .collect()
+        };
+        let text = varint(13 + 2 * size);
+        let mut record = vec![1 + text.len() as u8];
+        record.extend(text);
+        let whole = record.len() as u64 + size;
+        let fitting = 39 + (whole - 39) % 508;
+        record.resize(if fitting <= 477 { fitting } else { 39 } as usize, b'x');
+        let mut cell = varint(whole);
+        cell.push(1);
+        cell.extend(record);
+        cell.extend(3u32.to_be_bytes());
+        let at = 512 - cell.len();
+        let mut leaf = vec![0u8; 512];
+        leaf[..8].copy_from_slice(&[13, 0, 0, 0, 2, 0, 0, 0]);
+        leaf[8..10].copy_from_slice(&(at as u16).to_be_bytes());
+        leaf[10..12].copy_from_slice(&(at as u16).to_be_bytes());
+        leaf[at..].copy_from_slice(&cell);
+        let mut more = vec![b'x'; 512];
+        more[..4].copy_from_slice(&3u32.to_be_bytes());
+        std::fs::write(&file, claims_many_pages(&[leaf, more])).unwrap();
+        // the length needs the value itself
+        let message = error(&mut con, &sql.replace("count(a)", "max(length(a))"));
+        let expected = if size > 1_400 { "is cut off" } else { "share the pages" };
+        assert!(message.contains(expected), "{size}: {message}");
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn prepared_before_access_was_turned_off() {
+    for allowed in [false, true] {
+        let mut con = connect();
+        let file = data("types.db");
+        con.query(&format!("ATTACH '{}' AS s (TYPE sqlite)", file.display()))
+            .unwrap();
+        let from = scan(&file, "kinds");
+        con.query(&format!("PREPARE scan AS SELECT count(*) FROM {from}"))
+            .unwrap();
+        con.query("PREPARE view AS SELECT count(*) FROM s.kinds").unwrap();
+        for name in ["scan", "view"] {
+            assert_eq!(rows(&mut con, &format!("EXECUTE {name}")), ["4"]);
+        }
+        let statement = con.prepare(&format!("SELECT count(*) FROM {from}")).unwrap();
+        if allowed {
+            con.query(&format!("SET allowed_paths = ['{}']", file.display()))
+                .unwrap();
+        }
+        con.query("SET enable_external_access = false").unwrap();
+        let mut results = vec![con.query("EXECUTE scan"), con.query("EXECUTE view")];
+        results.push(con.execute(&statement, &[]));
+        for result in results {
+            match result {
+                Ok(_) => assert!(allowed, "the file was read"),
+                Err(error) => assert!(!allowed && error.to_string().contains("Permission"), "{error}"),
+            }
+        }
+    }
+}
+
 #[test]
 fn errors() {
     let mut con = connect();
