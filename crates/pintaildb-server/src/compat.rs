@@ -29,14 +29,29 @@ CREATE OR REPLACE TEMP MACRO pg_get_function_arguments(func_oid) AS
     (SELECT array_to_string(f.parameter_types, ', ') FROM pintaildb_functions() f WHERE f.function_oid = func_oid LIMIT 1);
 CREATE OR REPLACE TEMP MACRO pg_get_function_identity_arguments(func_oid) AS
     (SELECT array_to_string(f.parameter_types, ', ') FROM pintaildb_functions() f WHERE f.function_oid = func_oid LIMIT 1);
-CREATE OR REPLACE TEMP MACRO pg_get_indexdef(idx_oid) AS
-    (SELECT i.sql FROM pintaildb_indexes() i WHERE i.index_oid = idx_oid);
-CREATE OR REPLACE TEMP MACRO pg_get_indexdef(idx_oid, column_no, pretty) AS
-    (SELECT i.sql FROM pintaildb_indexes() i WHERE i.index_oid = idx_oid);
 CREATE OR REPLACE TEMP MACRO pg_get_expr(expression, relation) AS pg_catalog.pg_get_expr(expression, relation),
     (expression, relation, pretty) AS pg_catalog.pg_get_expr(expression, relation);
 CREATE OR REPLACE TEMP MACRO quote_ident(ident) AS
     CASE WHEN regexp_full_match(ident, '[a-z_][a-z0-9_$]*') THEN ident ELSE '"' || replace(ident, '"', '""') || '"' END;
+CREATE OR REPLACE TEMP MACRO pintail_indexes() AS TABLE
+    SELECT index_oid AS oid, table_oid, schema_oid, index_name, is_unique, is_primary, expressions::VARCHAR[] AS parts,
+        NULL::INTEGER[] AS positions, sql
+    FROM pintaildb_indexes()
+    UNION ALL
+    -- Postgres has an index for each primary key and unique constraint
+    SELECT table_oid * 1000000 + constraint_index, table_oid, schema_oid, constraint_name, true,
+        constraint_type = 'PRIMARY KEY', constraint_column_names,
+        list_transform(constraint_column_indexes, lambda pintail_x: (pintail_x + 1)::INTEGER),
+        'CREATE UNIQUE INDEX ' || quote_ident(constraint_name) || ' ON ' || quote_ident(table_name) || ' USING art ('
+            || array_to_string(list_transform(constraint_column_names, lambda pintail_x: quote_ident(pintail_x)), ', ') || ')'
+    FROM pintaildb_constraints() WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE');
+CREATE OR REPLACE TEMP MACRO pg_get_indexdef(idx_oid) AS
+        (SELECT pintail_i.sql FROM pintail_indexes() pintail_i WHERE pintail_i.oid = idx_oid),
+    (idx_oid, column_no, pretty) AS
+        (SELECT CASE WHEN column_no = 0 THEN pintail_i.sql
+                WHEN pintail_i.parts[column_no] LIKE '(%' THEN pintail_i.parts[column_no]
+                ELSE quote_ident(pintail_i.parts[column_no]) END
+            FROM pintail_indexes() pintail_i WHERE pintail_i.oid = idx_oid);
 CREATE OR REPLACE TEMP MACRO pg_regclass(rel_name) AS
     coalesce(TRY_CAST(rel_name AS BIGINT), (SELECT c.oid FROM pg_catalog.pg_class c
         WHERE c.relname = trim(regexp_extract(rel_name, '([^.]+)$', 1), '"') LIMIT 1));
@@ -75,6 +90,15 @@ CREATE OR REPLACE TEMP MACRO pg_column_type(data_type) AS
         WHEN data_type IN ('TIMESTAMP', 'TIMESTAMP_S', 'TIMESTAMP_MS', 'TIMESTAMP_NS') THEN 'timestamp'
         WHEN data_type IN ('VARCHAR', 'DATE', 'TIME', 'INTERVAL', 'UUID') THEN lower(data_type)
         ELSE 'text' END;
+CREATE OR REPLACE TEMP MACRO pg_type_oid(data_type) AS
+    CASE WHEN data_type IS NULL OR data_type LIKE 'ANY%' OR data_type = 'T' THEN 2283
+        ELSE CASE pg_column_type(data_type) WHEN 'bool' THEN 16 WHEN 'bytea' THEN 17 WHEN 'int8' THEN 20 WHEN 'int2' THEN 21
+            WHEN 'int4' THEN 23 WHEN 'float4' THEN 700 WHEN 'float8' THEN 701 WHEN 'varchar' THEN 1043 WHEN 'date' THEN 1082
+            WHEN 'time' THEN 1083 WHEN 'timestamp' THEN 1114 WHEN 'timestamptz' THEN 1184 WHEN 'interval' THEN 1186
+            WHEN 'numeric' THEN 1700 WHEN 'uuid' THEN 2950 ELSE 25 END END;
+CREATE OR REPLACE TEMP MACRO format_type(type_oid, typemod) AS
+    CASE type_oid WHEN 19 THEN 'name' WHEN 25 THEN 'text' WHEN 2283 THEN 'anyelement'
+        ELSE pg_catalog.format_type(type_oid, typemod) END;
 CREATE OR REPLACE TEMP MACRO pg_partition_ancestors(relation) AS NULL::BIGINT;
 CREATE OR REPLACE TEMP MACRO pg_get_triggerdef(trigger_oid) AS NULL, (trigger_oid, pretty) AS NULL;
 CREATE OR REPLACE TEMP MACRO pg_get_viewdef(view_oid) AS
@@ -127,18 +151,58 @@ CREATE OR REPLACE TEMP MACRO pg_database() AS TABLE
     FROM pg_catalog.pg_database d
     WHERE d.datname NOT IN ('system', 'temp');
 CREATE OR REPLACE TEMP MACRO pg_class() AS TABLE
-    SELECT * REPLACE (CASE WHEN relkind = 'i' THEN relam END AS relam, coalesce(nullif(relreplident, ''), 'd') AS relreplident),
+    SELECT * REPLACE (CASE WHEN relkind = 'i' THEN relam END AS relam, coalesce(nullif(relreplident, ''), 'd') AS relreplident,
+            relhasindex OR (relkind = 'r' AND oid IN (SELECT table_oid FROM pintaildb_constraints()
+                WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE'))) AS relhasindex),
         false AS relforcerowsecurity
-    FROM pg_catalog.pg_class;
+    FROM pg_catalog.pg_class
+    UNION ALL BY NAME
+    SELECT table_oid * 1000000 + constraint_index AS oid, constraint_name AS relname, schema_oid AS relnamespace,
+        0 AS reltype, 0 AS reloftype, 0 AS relowner, 0 AS relam, 0 AS relfilenode, 0 AS reltablespace, 0 AS relpages,
+        0 AS reltuples, 0 AS relallvisible, 0 AS reltoastrelid, false AS relhasindex, false AS relisshared,
+        'p' AS relpersistence, 'i' AS relkind, len(constraint_column_names) AS relnatts, 0 AS relchecks,
+        false AS relhasrules, false AS relhastriggers, false AS relhassubclass, false AS relrowsecurity,
+        true AS relispopulated, 'd' AS relreplident, false AS relispartition, false AS relforcerowsecurity
+    FROM pintaildb_constraints() WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE');
+CREATE OR REPLACE TEMP MACRO pg_namespace() AS TABLE
+    SELECT * FROM pg_catalog.pg_namespace
+    UNION ALL BY NAME
+    SELECT 4294960000 AS oid, 'pg_catalog' AS nspname, 0 AS nspowner;
+CREATE OR REPLACE TEMP MACRO pg_type() AS TABLE
+    SELECT * REPLACE (CASE WHEN typtype = 'e' THEN typnamespace ELSE 4294960000 END AS typnamespace, 0 AS typrelid,
+        0 AS typbasetype, false AS typnotnull, -1 AS typtypmod, ',' AS typdelim, 0 AS typelem, 0 AS typarray)
+    FROM pg_catalog.pg_type WHERE oid IS NOT NULL
+    UNION ALL BY NAME
+    -- the types Postgres doesn't have, by the numbers pg_attribute and format_type have for them
+    SELECT DISTINCT type_oid + 16384 AS oid, lower(logical_type) AS typname, 4294960000 AS typnamespace, 0 AS typowner,
+        coalesce(type_size, -1) AS typlen, 'b' AS typtype, 'U' AS typcategory, true AS typisdefined, 0 AS typrelid,
+        0 AS typbasetype, false AS typnotnull, -1 AS typtypmod, ',' AS typdelim, 0 AS typelem, 0 AS typarray
+    FROM pintaildb_types() WHERE internal AND type_oid IS NOT NULL AND map_type_id_to_pg_oid(type_oid) IS NULL
+    UNION ALL BY NAME
+    SELECT unnest([19, 25, 2283]) AS oid, unnest(['name', 'text', 'anyelement']) AS typname, 4294960000 AS typnamespace,
+        0 AS typowner, unnest([64, -1, 4]) AS typlen, unnest(['b', 'b', 'p']) AS typtype, unnest(['S', 'S', 'P']) AS typcategory,
+        true AS typisdefined, 0 AS typrelid, 0 AS typbasetype, false AS typnotnull, -1 AS typtypmod, ',' AS typdelim,
+        0 AS typelem, 0 AS typarray;
+CREATE OR REPLACE TEMP MACRO pg_proc() AS TABLE
+    SELECT * REPLACE (
+        CASE WHEN pronamespace IN (SELECT oid FROM pg_catalog.pg_namespace) THEN pronamespace ELSE 4294960000 END AS pronamespace,
+        pg_type_oid(prorettype) AS prorettype,
+        array_to_string(list_transform(proargtypes, lambda pintail_x: pg_type_oid(pintail_x)), ' ') AS proargtypes)
+    FROM pg_catalog.pg_proc;
 CREATE OR REPLACE TEMP MACRO pg_attribute() AS TABLE
     SELECT * REPLACE (coalesce(nullif(attstorage, ''), 'p') AS attstorage, NULL::INTEGER AS attstattarget)
     FROM pg_catalog.pg_attribute;
 CREATE OR REPLACE TEMP MACRO pg_settings() AS TABLE
+    WITH known AS (
+        SELECT name, setting, short_desc, vartype FROM pg_catalog.pg_settings
+        UNION ALL
+        SELECT name, setting, NULL, 'string' FROM (VALUES __SETTINGS__) postgres(name, setting)
+        WHERE name NOT IN (SELECT lower(name) FROM pg_catalog.pg_settings))
     SELECT s.name, s.setting, NULL::VARCHAR AS unit, NULL::VARCHAR AS category, s.short_desc, NULL::VARCHAR AS extra_desc,
         'user' AS context, s.vartype, 'default' AS source, NULL::VARCHAR AS min_val, NULL::VARCHAR AS max_val,
         NULL::VARCHAR[] AS enumvals, s.setting AS boot_val, s.setting AS reset_val, NULL::VARCHAR AS sourcefile,
         NULL::INTEGER AS sourceline, false AS pending_restart
-    FROM pg_catalog.pg_settings s;
+    FROM known s;
 CREATE OR REPLACE TEMP MACRO pg_get_keywords() AS TABLE
     SELECT keyword_name AS word,
         CASE keyword_category WHEN 'reserved' THEN 'R' WHEN 'unreserved' THEN 'U' WHEN 'column_name' THEN 'C' ELSE 'T' END AS catcode,
@@ -147,7 +211,20 @@ CREATE OR REPLACE TEMP MACRO pg_get_keywords() AS TABLE
         CASE WHEN keyword_category <> 'reserved' THEN 'can be bare label' ELSE 'requires AS' END AS baredesc
     FROM pintaildb_keywords();
 CREATE OR REPLACE TEMP MACRO pg_index() AS TABLE
-    SELECT *, false AS indnullsnotdistinct FROM pg_catalog.pg_index;
+    SELECT i.oid AS indexrelid, i.table_oid AS indrelid, len(i.parts) AS indnatts, len(i.parts) AS indnkeyatts,
+        i.is_unique AS indisunique, i.is_primary AS indisprimary, false AS indisexclusion, true AS indimmediate,
+        false AS indisclustered, true AS indisvalid, false AS indcheckxmin, true AS indisready, true AS indislive,
+        false AS indisreplident, coalesce(i.positions, list_transform(i.parts,
+            lambda pintail_x: coalesce(c.indexes[lower(pintail_x)], 0)::INTEGER)) AS indkey,
+        list_transform(i.parts, lambda pintail_x: 0::BIGINT) AS indcollation,
+        list_transform(i.parts, lambda pintail_x: 0::BIGINT) AS indclass,
+        list_transform(i.parts, lambda pintail_x: 0) AS indoption,
+        nullif(array_to_string(list_filter(i.parts, lambda pintail_x: pintail_x LIKE '(%'), ', '), '') AS indexprs,
+        NULL::VARCHAR AS indpred, false AS indnullsnotdistinct
+    FROM pintail_indexes() i
+    LEFT JOIN (SELECT table_oid, map_from_entries(list((lower(column_name), column_index))) AS indexes
+        FROM pintaildb_columns() WHERE table_oid IN (SELECT table_oid FROM pintaildb_indexes())
+        GROUP BY table_oid) c ON c.table_oid = i.table_oid;
 CREATE OR REPLACE TEMP MACRO pg_constraint() AS TABLE
     WITH known AS MATERIALIZED (
         SELECT *, table_oid * 1000000 + constraint_index AS oid,
@@ -156,19 +233,22 @@ CREATE OR REPLACE TEMP MACRO pg_constraint() AS TABLE
         FROM pintaildb_constraints()),
     -- a foreign key references the columns of a primary key or a unique constraint
     referenced AS (
-        SELECT f.database_oid, f.oid, min(u.table_oid) AS confrelid,
-            min(list_transform(f.referenced_names,
-                lambda pintail_x: u.constraint_column_indexes[list_position(u.names, pintail_x)] + 1)) AS confkey
+        SELECT f.database_oid, f.oid, min(u.table_oid) AS confrelid, min(u.oid) AS conindid,
+            arg_min(list_transform(f.referenced_names,
+                lambda pintail_x: u.constraint_column_indexes[list_position(u.names, pintail_x)] + 1), u.oid) AS confkey
         FROM known f JOIN known u ON u.database_oid = f.database_oid AND u.schema_oid = f.schema_oid
             AND lower(u.table_name) = lower(f.referenced_table) AND list_sort(u.names) = list_sort(f.referenced_names)
         WHERE f.constraint_type = 'FOREIGN KEY' AND u.constraint_type IN ('PRIMARY KEY', 'UNIQUE')
         GROUP BY f.database_oid, f.oid)
-    SELECT k.oid, k.constraint_text AS conname, k.schema_oid AS connamespace,
+    SELECT k.oid, k.constraint_name AS conname, k.schema_oid AS connamespace,
         CASE k.constraint_type WHEN 'CHECK' THEN 'c' WHEN 'UNIQUE' THEN 'u' WHEN 'PRIMARY KEY' THEN 'p'
             WHEN 'FOREIGN KEY' THEN 'f' ELSE 'x' END AS contype,
         k.constraint_check_mode = 'DEFERRED' AS condeferrable, k.constraint_check_mode = 'DEFERRED' AS condeferred,
-        true AS convalidated, k.table_oid AS conrelid, 0 AS contypid, 0 AS conindid, 0 AS conparentid,
-        coalesce(r.confrelid, 0) AS confrelid, NULL AS confupdtype, NULL AS confdeltype, NULL AS confmatchtype,
+        true AS convalidated, k.table_oid AS conrelid, 0 AS contypid,
+        CASE WHEN k.constraint_type IN ('PRIMARY KEY', 'UNIQUE') THEN k.oid ELSE coalesce(r.conindid, 0) END AS conindid, 0 AS conparentid,
+        coalesce(r.confrelid, 0) AS confrelid, CASE WHEN k.constraint_type = 'FOREIGN KEY' THEN 'a' END AS confupdtype,
+        CASE WHEN k.constraint_type = 'FOREIGN KEY' THEN 'a' END AS confdeltype,
+        CASE WHEN k.constraint_type = 'FOREIGN KEY' THEN 's' END AS confmatchtype,
         true AS conislocal, 0 AS coninhcount, false AS connoinherit,
         list_transform(k.constraint_column_indexes, lambda pintail_x: pintail_x + 1) AS conkey, r.confkey,
         NULL AS conpfeqop, NULL AS conppeqop, NULL AS conffeqop, NULL AS conexclop, k.expression AS conbin
@@ -199,7 +279,10 @@ const TABLES: &[&str] = &[
     "pg_class",
     "pg_attribute",
     "pg_index",
+    "pg_namespace",
+    "pg_proc",
     "pg_settings",
+    "pg_type",
     "pg_constraint",
     "pg_description",
     "pg_stat_activity",
@@ -424,6 +507,7 @@ const POSTGRES_SETTINGS: &[(&str, &str)] = &[
     ("lc_time", "C"),
     ("lock_timeout", "0"),
     ("max_identifier_length", "63"),
+    ("max_index_keys", "32"),
     ("row_security", "on"),
     ("server_encoding", "UTF8"),
     ("server_version", POSTGRES_VERSION),
@@ -457,7 +541,10 @@ pub fn translate<'a>(statement: &'a str, settings: &mut Settings) -> Translated<
     if let Some(answer) = setting(statement, &words, settings) {
         return answer;
     }
-    Translated::Sql(rewrite(statement, &tokens))
+    if let Some(level) = session_isolation(statement, &words) {
+        return level;
+    }
+    Translated::Sql(rewrite(statement, &tokens, settings))
 }
 
 /// The statements of `sql`: split at the semicolons outside strings, quoted names and comments, without the empty
@@ -543,6 +630,33 @@ fn setting<'a>(statement: &str, words: &[&Token], settings: &mut Settings) -> Op
     }
 }
 
+/// `SET SESSION CHARACTERISTICS AS TRANSACTION ...`, as JDBC's `setTransactionIsolation` sends it. Every transaction
+/// reads one snapshot, which is Postgres' REPEATABLE READ and keeps what the weaker levels ask for. What sessions don't
+/// keep to, SERIALIZABLE and READ ONLY, goes on to the parser, whose error the client sees.
+fn session_isolation<'a>(statement: &str, words: &[&Token]) -> Option<Translated<'a>> {
+    let words: Vec<String> = words
+        .iter()
+        .map(|t| t.text(statement).to_ascii_lowercase())
+        .filter(|w| w != ";")
+        .collect();
+    let modes = words
+        .join(" ")
+        .strip_prefix("set session characteristics as transaction ")?
+        .to_string();
+    modes
+        .split(',')
+        .all(|mode| {
+            matches!(
+                mode.trim(),
+                "isolation level read uncommitted"
+                    | "isolation level read committed"
+                    | "isolation level repeatable read"
+                    | "read write"
+            )
+        })
+        .then_some(Translated::Done("SET"))
+}
+
 /// The default of a Postgres setting, if `name` is one.
 fn known(name: &str) -> Option<&'static str> {
     POSTGRES_SETTINGS
@@ -569,7 +683,7 @@ fn quote_identifier(name: &str) -> String {
 }
 
 /// `statement` with its catalog references pointed at the session's macros.
-fn rewrite<'a>(statement: &'a str, tokens: &[Token]) -> Cow<'a, str> {
+fn rewrite<'a>(statement: &'a str, tokens: &[Token], settings: &Settings) -> Cow<'a, str> {
     // the significant tokens, by their index in `tokens`
     let significant: Vec<usize> = (0..tokens.len()).filter(|&i| !tokens[i].is_blank()).collect();
     let text = |k: usize| significant.get(k).map_or("", |&i| tokens[i].text(statement));
@@ -635,6 +749,39 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token]) -> Cow<'a, str> {
                 let (start, end) = span(k + 2, name_at);
                 edits.push((start, end, replacement));
                 k = name_at + 1;
+                continue;
+            }
+        }
+        // current_setting('server_version_num') → '160000', what SHOW says; current_setting('x', true) is NULL without x
+        let setting_at = if ident(k) == "pg_catalog" && text(k + 1) == "." {
+            k + 2
+        } else {
+            k
+        };
+        if ident(setting_at) == "current_setting"
+            && (k == 0 || text(k - 1) != ".")
+            && text(setting_at + 1) == "("
+            && text(setting_at + 2).starts_with('\'')
+        {
+            let name = unquote(text(setting_at + 2)).to_ascii_lowercase();
+            let missing_ok = text(setting_at + 3) == "," && text(setting_at + 5) == ")";
+            let end = if missing_ok { setting_at + 5 } else { setting_at + 3 };
+            let value = match known(&name) {
+                // the engine has a time zone of its own
+                Some(default) if name != "timezone" => {
+                    Some(quote_literal(settings.0.get(&name).map_or(default, String::as_str)))
+                }
+                _ if missing_ok && lower(setting_at + 4) == "true" => Some(format!(
+                    "(SELECT min(value) FROM pintaildb_settings() WHERE lower(name) = {})",
+                    quote_literal(&name)
+                )),
+                _ if missing_ok => Some(format!("current_setting({})", text(setting_at + 2))),
+                _ => None,
+            };
+            if let (Some(value), ")") = (value, text(end)) {
+                let (start, end_at) = span(k, end);
+                edits.push((start, end_at, value));
+                k = end + 1;
                 continue;
             }
         }
@@ -936,7 +1083,15 @@ pub fn setup(database: &str) -> String {
             ),
         )
         // an in-memory database is `memory` in the catalog: clients look for the name they connected with
-        .replace("__DATABASE__", &quote_literal(database));
+        .replace("__DATABASE__", &quote_literal(database))
+        .replace(
+            "__SETTINGS__",
+            &POSTGRES_SETTINGS
+                .iter()
+                .map(|(name, value)| format!("({}, {})", quote_literal(name), quote_literal(value)))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
     for (name, columns) in EMPTY_TABLES {
         let columns: Vec<String> = columns
             .split(", ")
