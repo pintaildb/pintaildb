@@ -1034,15 +1034,55 @@ pub fn column(stored: g::ColumnDefinition) -> Result<(ast::ColumnDefinition, Opt
     ))
 }
 
-/// `AlterInfo` of a write-ahead log (`ReplayAlter`): an ALTER TABLE as the statement says it. The other kinds of
-/// ALTER aren't logged by pintail, nor read.
+/// What a comment is set to: NULL takes it away.
+fn comment(value: &Value) -> Result<Literal> {
+    if value.is_null() {
+        return Ok(Literal::null());
+    }
+    Ok(Literal {
+        kind: LiteralKind::String,
+        text: value.try_to_string()?,
+    })
+}
+
+/// `AlterInfo` of a write-ahead log (`ReplayAlter`): an ALTER or COMMENT ON as the statement says it.
 pub fn alter_info(stored: g::AlterInfo) -> Result<ast::AlterInfo> {
-    let g::AlterInfoKind::AlterTableInfo(table) = stored.kind else {
-        return Err(not_ported("an ALTER of other than a table in a write-ahead log"));
+    use enums::catalog_type::*;
+    let kind = match stored.kind {
+        g::AlterInfoKind::AlterTableInfo(table) => alter_table_kind(table.kind)?,
+        g::AlterInfoKind::AlterViewInfo(view) => match view.kind {
+            g::AlterViewInfoKind::RenameViewInfo(info) => ast::AlterKind::RenameView(info.new_view_name),
+        },
+        g::AlterInfoKind::SetCommentInfo(info) => ast::AlterKind::SetComment {
+            entry_type: match info.entry_catalog_type {
+                TABLE_ENTRY => "TABLE",
+                VIEW_ENTRY => "VIEW",
+                INDEX_ENTRY => "INDEX",
+                SEQUENCE_ENTRY => "SEQUENCE",
+                TYPE_ENTRY => "TYPE",
+                MACRO_ENTRY => "MACRO",
+                TABLE_MACRO_ENTRY => "MACRO TABLE",
+                _ => return Err(not_ported("a comment on this kind of entry in a write-ahead log")),
+            },
+            value: comment(&info.comment_value)?,
+        },
+        g::AlterInfoKind::SetColumnCommentInfo(info) => ast::AlterKind::SetColumnComment {
+            column: info.column_name,
+            value: comment(&info.comment_value)?,
+        },
+        _ => return Err(not_ported("this kind of ALTER in a write-ahead log")),
     };
+    Ok(ast::AlterInfo {
+        name: qualified_name(stored.catalog, stored.schema, stored.name, stored.qualified_name),
+        if_exists: stored.if_not_found == enums::on_entry_not_found::RETURN_NULL,
+        kind,
+    })
+}
+
+fn alter_table_kind(stored: g::AlterTableInfoKind) -> Result<ast::AlterKind> {
     // a column, or a field of one when the path says so
     let path = |name: String, path: Vec<String>| if path.is_empty() { vec![name] } else { path };
-    let kind = match table.kind {
+    Ok(match stored {
         g::AlterTableInfoKind::RenameColumnInfo(info) => ast::AlterKind::RenameColumn {
             path: vec![info.old_name],
             new_name: info.new_name,
@@ -1074,11 +1114,26 @@ pub fn alter_info(stored: g::AlterInfo) -> Result<ast::AlterInfo> {
         g::AlterTableInfoKind::DropNotNullInfo(info) => {
             ast::AlterKind::DropNotNull(path(info.column_name, info.column_path))
         }
+        g::AlterTableInfoKind::AddFieldInfo(info) => ast::AlterKind::AddField {
+            parent: info.column_path,
+            column: column(info.new_field)?.0,
+            if_not_exists: info.if_field_not_exists,
+        },
+        g::AlterTableInfoKind::RemoveFieldInfo(info) => ast::AlterKind::RemoveColumn {
+            path: info.column_path,
+            if_exists: info.if_column_exists,
+            cascade: info.cascade,
+        },
+        g::AlterTableInfoKind::RenameFieldInfo(info) => ast::AlterKind::RenameColumn {
+            path: info.column_path,
+            new_name: info.new_name,
+        },
+        g::AlterTableInfoKind::AddConstraintInfo(g::AddConstraintInfo {
+            constraint: Some(added),
+        }) => {
+            let added = constraint(*added)?;
+            ast::AlterKind::AddConstraint(added.ok_or_else(|| not_ported("this constraint in a write-ahead log"))?)
+        }
         _ => return Err(not_ported("this kind of ALTER TABLE in a write-ahead log")),
-    };
-    Ok(ast::AlterInfo {
-        name: qualified_name(String::new(), stored.schema, stored.name, stored.qualified_name),
-        if_exists: stored.if_not_found == enums::on_entry_not_found::RETURN_NULL,
-        kind,
     })
 }

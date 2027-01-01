@@ -27,7 +27,7 @@ use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::serializer::{BinaryDeserializer, Deserialize};
 use pintaildb_common::storage_version::StorageVersion;
 use pintaildb_common::types::{ListEntry, LogicalType, PhysicalType};
-use pintaildb_common::value::Value;
+use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
 use std::borrow::Cow;
@@ -75,15 +75,19 @@ pub(super) enum Record {
     Insert(DataChunk),
     RowGroups(Vec<PersistentRowGroup>),
     Delete(DataChunk),
-    /// C++ logs an update twice: the values, and with `validity` which of them are NULL.
+    /// C++ logs an update twice: the values, and with `validity` which of them are NULL. That of a STRUCT is logged for
+    /// each of its fields, and which of the STRUCTs are NULL.
     Update {
-        column: usize,
+        place: Place,
         validity: bool,
         chunk: DataChunk,
     },
     /// `ReplayAlter`: an ALTER TABLE, run again
     Alter(pintaildb_parser::ast::AlterInfo),
 }
+
+/// A column, and the way from there to a field of it if there is one: the field of the STRUCT, the field of that, ...
+type Place = (usize, Vec<usize>);
 
 /// What reading an entry leaves besides a `Record`.
 enum Entry {
@@ -618,17 +622,22 @@ impl Reader<'_> {
             UPDATE_TUPLE => {
                 let path: Vec<u64> = d.read_property(101, "column_indexes")?;
                 let chunk = read_chunk(d, 102)?;
-                let (column, validity) = match *path.as_slice() {
-                    [column] => (column, false),
-                    // the first child of a column is its validity
-                    [column, 0] => (column, true),
-                    _ => return Err(not_ported("an update of a nested column in a write-ahead log")),
+                let (column, children) = path.split_first().ok_or_else(|| corrupt("an update names no column"))?;
+                // the first child of a column is its validity, and the others are the fields of a STRUCT
+                let (fields, validity) = match children {
+                    [fields @ .., 0] => (fields, true),
+                    _ => (children, false),
                 };
+                let fields: Option<Vec<usize>> = fields
+                    .iter()
+                    .map(|field| usize::try_from(*field).ok()?.checked_sub(1))
+                    .collect();
+                let fields = fields.ok_or_else(|| corrupt("an update of something below a validity"))?;
                 if chunk.column_count() != 2 {
                     return Err(corrupt("an update needs the values and the row ids"));
                 }
                 Record::Update {
-                    column: column as usize,
+                    place: (*column as usize, fields),
                     validity,
                     chunk,
                 }
@@ -638,13 +647,16 @@ impl Reader<'_> {
                 let Some(g::ParseInfoKind::AlterInfo(alter)) = info.map(|info| info.kind) else {
                     return Err(corrupt("an ALTER of a log is not an ALTER"));
                 };
-                // ADD of a UNIQUE constraint comes with the index it makes (`index_storage_info`)
+                // ADD of a UNIQUE constraint comes with the index it makes, which is made from the rows here
                 if let g::AlterInfoKind::AlterTableInfo(g::AlterTableInfo {
-                    kind: g::AlterTableInfoKind::AddConstraintInfo(_),
+                    kind: g::AlterTableInfoKind::AddConstraintInfo(info),
                     ..
                 }) = &alter.kind
+                    && let Some(constraint) = &info.constraint
+                    && matches!(constraint.kind, g::ConstraintKind::UniqueConstraint(_))
                 {
-                    return Err(not_ported("ADD CONSTRAINT in a write-ahead log"));
+                    let storage: g::IndexStorageInfo = d.read_property(102, "index_storage_info")?;
+                    read_index_data(d, &storage, false)?;
                 }
                 if let g::AlterInfoKind::AlterTableInfo(g::AlterTableInfo { kind, .. }) = &alter.kind {
                     check_altered_type(kind)?;
@@ -1152,8 +1164,8 @@ struct LiveTable {
     /// The ids of those that it did, with the entry of `skipped` they are in.
     changed_skipped: HashSet<(usize, u64)>,
     deleted: HashSet<usize>,
-    /// By position, then column.
-    updates: HashMap<usize, HashMap<usize, UpdatedCell>>,
+    /// By position, then place.
+    updates: HashMap<usize, HashMap<Place, UpdatedCell>>,
 }
 
 /// The last update of a cell. The value of a NULL is whatever the vector held, so `null` decides.
@@ -1602,18 +1614,15 @@ impl<'a> Replay<'a> {
                 Ok(())
             }
             Record::Alter(info) => self.alter(&info),
-            Record::Update {
-                column,
-                validity,
-                chunk,
-            } => {
+            Record::Update { place, validity, chunk } => {
                 let table = self.current_table()?;
                 for row in 0..chunk.len() {
                     let Some(position) = table.position(chunk.column(1).data::<i64>()[row])? else {
                         continue;
                     };
                     let value = chunk.get_value(0, row);
-                    let cell = table.updates.entry(position).or_default().entry(column).or_default();
+                    let cells = table.updates.entry(position).or_default();
+                    let cell = cells.entry(place.clone()).or_default();
                     if validity {
                         cell.null = Some(value.is_null());
                     } else {
@@ -1639,15 +1648,70 @@ impl<'a> Replay<'a> {
         Ok(())
     }
 
+    /// Sets the comment of an entry, or of a column of a view. `false` if `kind` is something else, which changes a table or
+    /// renames a view.
+    fn comment(&self, (schema, name): &EntryName, kind: &pintaildb_parser::ast::AlterKind) -> Result<bool> {
+        use crate::catalog::{IndexCatalogEntry, TableOrView};
+        use pintaildb_parser::ast::{AlterKind, Literal, LiteralKind};
+        let text = |value: &Literal| (!matches!(value.kind, LiteralKind::Null)).then(|| value.text.clone());
+        let entries = self.catalog.schema_for(Some(schema))?;
+        let found = match kind {
+            AlterKind::SetColumnComment { column, value } => {
+                let Some(TableOrView::View(view)) = entries.get_entry(name) else {
+                    return Ok(false);
+                };
+                let mut comments = view.column_comments.clone();
+                comments.retain(|(name, _)| !name.eq_ignore_ascii_case(column));
+                comments.extend(text(value).map(|comment| (column.clone(), comment)));
+                entries.set_view_comments(name, view.comment.clone(), comments)
+            }
+            AlterKind::SetComment { entry_type, value } => match (*entry_type, entries.get_entry(name)) {
+                ("TABLE", Some(TableOrView::Table(table))) => {
+                    *table.comment.lock() = text(value);
+                    true
+                }
+                ("VIEW", Some(TableOrView::View(view))) => {
+                    entries.set_view_comments(name, text(value), view.column_comments.clone())
+                }
+                ("INDEX", _) => entries.get_index(name).is_some_and(|(table, index)| {
+                    let mut indexes = table.indexes.write();
+                    for entry in indexes.iter_mut().filter(|entry| Arc::ptr_eq(entry, &index)) {
+                        *entry = Arc::new(IndexCatalogEntry {
+                            comment: text(value),
+                            ..(*index).clone()
+                        });
+                    }
+                    true
+                }),
+                ("SEQUENCE", _) => entries.set_sequence_comment(name, text(value)),
+                ("TYPE", _) => entries.set_type_comment(name, text(value)),
+                ("MACRO", _) => entries.set_macro_comment(name, false, text(value)),
+                ("MACRO TABLE", _) => entries.set_macro_comment(name, true, text(value)),
+                _ => false,
+            },
+            _ => return Ok(false),
+        };
+        if !found {
+            return Err(corrupt(format!("a log comments on {name}, which does not exist")));
+        }
+        Ok(true)
+    }
+
     /// `ReplayAlter`: the ALTER as the statement did it, on the rows as the log has them so far, whose columns it
     /// may move. A table renamed is the same table under its new name.
     fn alter(&mut self, info: &pintaildb_parser::ast::AlterInfo) -> Result<()> {
+        use pintaildb_parser::ast::AlterKind;
         let name = &info.name;
-        let schema = match name.qualification.last() {
-            Some(schema) => schema.clone(),
-            None => self.catalog.schema_for(None)?.name.clone(),
+        let schema = match name.qualification.as_slice() {
+            [] => self.catalog.schema_for(None)?.name.clone(),
+            [schema] | [_, schema] => schema.clone(),
+            // the database, and the path of a nested schema
+            [_, path @ ..] => crate::catalog::schema_key(path),
         };
         let entry_name = (schema.clone(), name.name.clone());
+        if self.comment(&entry_name, &info.kind)? {
+            return Ok(());
+        }
         let table_key = key(&entry_name);
         if self.disk.contains_key(&table_key) {
             self.forget_trees(&entry_name)?;
@@ -1675,7 +1739,7 @@ impl<'a> Replay<'a> {
             return Ok(());
         }
         let new_name = match &info.kind {
-            pintaildb_parser::ast::AlterKind::RenameTable(new_name) => new_name.clone(),
+            AlterKind::RenameTable(new_name) => new_name.clone(),
             _ => name.name.clone(),
         };
         let table = self.catalog.get_table(Some(&schema), &new_name)?;
@@ -1704,6 +1768,47 @@ impl<'a> Replay<'a> {
         }
         self.finish()
     }
+}
+
+/// `value`, which is `depth` fields deep in its column, after the updates of it and of its fields, in their order.
+fn updated(value: &Value, depth: usize, cells: &[(usize, &[usize], &UpdatedCell)]) -> Result<Value> {
+    let ty = value.logical_type();
+    let (own, fields) = match cells.split_first() {
+        Some(((_, path, cell), fields)) if path.len() == depth => (Some(*cell), fields),
+        _ => (None, cells),
+    };
+    let null = own.and_then(|cell| cell.null);
+    if null == Some(true) {
+        return Ok(Value::null(ty.clone()));
+    }
+    if fields.is_empty() {
+        let Some(new) = own.and_then(|cell| cell.value.as_ref()) else {
+            return Ok(value.clone());
+        };
+        return if new.logical_type() == ty {
+            Ok(new.clone())
+        } else {
+            Value::new(ty.clone(), new.data().clone())
+                .map_err(|_| corrupt("a log updates a column with values of another type"))
+        };
+    }
+    let mut values = match value.data() {
+        ValueData::Struct(values) => values.clone(),
+        // it was NULL
+        _ if null == Some(false) && ty.physical_type() == PhysicalType::Struct => {
+            let types = ty.struct_children().iter();
+            types.map(|(_, ty)| Value::null(ty.clone())).collect()
+        }
+        _ if value.is_null() => return Ok(value.clone()),
+        _ => return Err(corrupt("a log updates fields of a column that has none")),
+    };
+    for cells in fields.chunk_by(|a, b| a.1[depth] == b.1[depth]) {
+        let field = values
+            .get_mut(cells[0].1[depth])
+            .ok_or_else(|| corrupt("a log updates a field that does not exist"))?;
+        *field = updated(field, depth + 1, cells)?;
+    }
+    Value::new(ty.clone(), ValueData::Struct(values))
 }
 
 /// What a log deleted and updated of a table, put into its rows, which it numbers as the log does.
@@ -1741,15 +1846,17 @@ fn settle(table: &TableCatalogEntry, live: &LiveTable) -> Result<()> {
     let mut chunk = DataChunk::new(&types);
     for position in (0..storage.len()).filter(|position| !live.deleted.contains(position)) {
         let mut row = storage.row(position);
-        for (&column, cell) in live.updates.get(&position).into_iter().flatten() {
+        let cells = live.updates.get(&position).into_iter().flatten();
+        let mut cells: Vec<(usize, &[usize], &UpdatedCell)> = cells
+            .map(|((column, fields), cell)| (*column, fields.as_slice(), cell))
+            .collect();
+        // a STRUCT before its fields
+        cells.sort_unstable_by_key(|(column, fields, _)| (*column, *fields));
+        for cells in cells.chunk_by(|a, b| a.0 == b.0) {
             let target = row
-                .get_mut(column)
+                .get_mut(cells[0].0)
                 .ok_or_else(|| corrupt("a log updates a column that does not exist"))?;
-            if cell.null == Some(true) {
-                *target = Value::null(types[column].clone());
-            } else if let Some(value) = &cell.value {
-                *target = value.clone();
-            }
+            *target = updated(target, 0, cells)?;
         }
         chunk.append_row(&row)?;
         if chunk.len() == STANDARD_VECTOR_SIZE {
