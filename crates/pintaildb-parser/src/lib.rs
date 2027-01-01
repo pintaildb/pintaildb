@@ -141,6 +141,18 @@ fn statements_with_text_on_this_thread(
         .collect()
 }
 
+/// `text` without the number in the name of each type that a PIVOT makes: it counts up with every one that is parsed.
+fn without_numbers_of_names(text: &str) -> String {
+    const NAME: &str = "__pivot_enum_";
+    let mut parts = text.split(NAME);
+    let mut result = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        result += NAME;
+        result += part.trim_start_matches(|c: char| c.is_ascii_hexdigit() || c == '-');
+    }
+    result
+}
+
 /// Parses `sql` with and without the short way for values that stand alone (`Matcher::match_lone_value`), and says what
 /// differs: the statements with the locations of all their parts, the error and its position, what [`recognize`] says
 /// and the kinds of [`highlight_tokens`]. For tests; nothing may differ.
@@ -151,7 +163,7 @@ pub fn compare_lone_values(sql: &str, options: &ParserOptions) -> std::result::R
     pool::run(move || {
         let all = || {
             let statements = match statements_with_text_on_this_thread(&sql, &options, true) {
-                Ok(statements) => format!("{statements:?}"),
+                Ok(statements) => without_numbers_of_names(&format!("{statements:?}")),
                 Err(error) => format!("{error:?}\n{error}"),
             };
             [
