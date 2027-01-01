@@ -78,6 +78,14 @@
 - The manual has a page on `MATCH_RECOGNIZE`, which finds runs of rows that follow a pattern, such as a price that falls and then
   rises ([#488](https://github.com/pintaildb/pintaildb/pull/488)).
 
+### Fixes
+
+- Queries no longer miss rows that a `MERGE` added. After a `MERGE` that only added rows, filters, `min`, `max`, `UPDATE` and
+  `DELETE` could skip the new rows. In a table without a key, the same `MERGE` run again could add the same rows a second time,
+  if its `ON` or its source also limits the key, as in `ON t.k = s.k AND t.k >= 20`. All versions tried since 0.2.2 have this.
+  `SELECT k, count(*) FROM t GROUP BY k HAVING count(*) > 1` finds rows that are there twice
+  ([#513](https://github.com/pintaildb/pintaildb/pull/513)).
+
 ## 0.4.3
 
 This release is for people who share database files with older versions of DuckDB, and fixes two smaller faults. The format of database
