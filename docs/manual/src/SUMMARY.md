@@ -70,6 +70,7 @@
   - [Metrics](sql/ml/metrics.md)
 - [INSERT, UPDATE, DELETE and MERGE](sql/dml.md)
 - [CREATE, ALTER and DROP](sql/ddl.md)
+- [Triggers](sql/triggers.md)
 - [Databases and transactions](sql/databases.md)
 - [Other statements](sql/other.md)
 
