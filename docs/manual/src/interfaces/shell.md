@@ -262,7 +262,7 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 The shell also accepts these commands, which do nothing yet, so that scripts with them run: `.auto_format`, `.binary`,
 `.maxbytes`, `.maxcellwidth`, `.progress_bar`, `.read_line_version` and `.render_errors`. At the prompt they say that they have no
 effect. `.connect_command`, `.manual`, `.multiline`, `.serve_command`, `.singleline`, `.ui_command` and `.web` fail with
-"unsupported in the current version of the CLI". `.help` and Tab name none of them; in version 0.4.2 they still do.
+"unsupported in the current version of the CLI". `.help` and Tab name none of them; in version 0.4.3 they still do.
 
 ### Long results: `.pager`
 
@@ -666,7 +666,7 @@ cursor is on, and Ctrl+C drops the whole statement.
 
 When a statement gets nearly as high as the window, the lines so far stay as they are and it goes on below them; `.edit` opens
 all of it.
-In version 0.4.2, each line is fixed once you press Enter; this comes with a later version.
+In version 0.4.3, each line is fixed once you press Enter; this comes with a later version.
 
 ### Keys
 
@@ -720,7 +720,7 @@ prompt.
 Each query is a file of its own, such as `item_count.sql`, in the folder `.pintaildb_queries` in your home folder (set
 `PINTAILDB_QUERIES` to use another one), so you can change it in an editor or copy it to another machine. A statement that
 carries a password or a key is not saved; as with the history, the shell can't recognize every secret.
-Version 0.4.2 doesn't have this yet; it comes with a later version.
+Version 0.4.3 doesn't have this yet; it comes with a later version.
 
 ### Suggestions from the history
 
