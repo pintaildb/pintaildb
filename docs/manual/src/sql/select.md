@@ -2,7 +2,7 @@
 
 `SELECT` reads data and computes results. This page covers every clause of a query in the order it is
 written, from the select list to `WITH`. Joins have their own page, [Joins](joins.md), and so do
-[window functions](window.md) and [PIVOT and UNPIVOT](pivot.md).
+[window functions](window.md), [MATCH_RECOGNIZE](match-recognize.md) and [PIVOT and UNPIVOT](pivot.md).
 
 ## The overall form
 

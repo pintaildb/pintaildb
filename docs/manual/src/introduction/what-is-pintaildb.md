@@ -16,6 +16,8 @@ filter, join and aggregate millions or billions of rows.
 - **Files are tables.** Parquet, CSV and JSON files, local or on HTTP(S), S3, Google Cloud Storage and Azure, can
   be queried where they are, without loading them first.
 
+[How it works](how-it-works.md) explains each of these, and follows a query from the SQL to its result.
+
 ## When to use it
 
 PintailDB fits well when you want to:

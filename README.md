@@ -5,7 +5,9 @@
 
 [![CI](https://github.com/pintaildb/pintaildb/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pintaildb/pintaildb/actions/workflows/ci.yml)
 [![crates.io version](https://img.shields.io/crates/v/pintaildb.svg)](https://crates.io/crates/pintaildb)
+[![Crates.io](https://img.shields.io/crates/d/pintaildb.svg)](https://crates.io/crates/pintaildb)
 [![PyPI version](https://img.shields.io/pypi/v/pintaildb.svg)](https://pypi.org/project/pintaildb/)
+[![PyPI Downloads](https://static.pepy.tech/personalized-badge/pintaildb?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/pintaildb)
 [![Docker image version](https://img.shields.io/docker/v/pintaildb/pintaildb-server.svg?label=docker)](https://hub.docker.com/r/pintaildb/pintaildb-server)
 
 
@@ -247,7 +249,8 @@ clients of the same engine, and they all run it in their own process.
 </picture>
 
 In the code, connections are `pintaildb-database`, parsing is `pintaildb-parser`, and the rest of the engine is
-`pintaildb-core`.
+`pintaildb-core`. [How it works](docs/manual/src/introduction/how-it-works.md) in the manual says more, and
+follows a query from the SQL to its result.
 
 A few ideas shape all of it:
 

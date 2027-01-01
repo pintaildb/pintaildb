@@ -66,8 +66,14 @@
 
 - The manual has a troubleshooting page: common errors, what causes them and what to do
   ([#489](https://github.com/pintaildb/pintaildb/pull/489)).
+- The manual has a page on triggers: how to write one, with examples such as a log of changes, and what is not supported
+  ([#486](https://github.com/pintaildb/pintaildb/pull/486)).
+- The manual has a page "How it works": what happens to a query from the SQL to its result, and how the engine uses columns, cores,
+  memory and the database file ([#481](https://github.com/pintaildb/pintaildb/pull/481)).
 - Homebrew installs the shell and the C library on macOS and Linux: `brew install pintaildb/tap/pintaildb`. Each release
   updates it ([#330](https://github.com/pintaildb/pintaildb/pull/330)).
+- The manual has a page on `MATCH_RECOGNIZE`, which finds runs of rows that follow a pattern, such as a price that falls and then
+  rises ([#488](https://github.com/pintaildb/pintaildb/pull/488)).
 
 ## 0.4.2
 
