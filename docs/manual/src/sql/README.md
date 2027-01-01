@@ -524,5 +524,6 @@ The pages on [CSV](../data/csv.md), [JSON](../data/json.md), [Parquet](../data/p
 | [PIVOT and UNPIVOT](pivot.md) | Turning rows into columns and back |
 | [INSERT, UPDATE, DELETE and MERGE](dml.md) | Changing the data in tables |
 | [CREATE, ALTER and DROP](ddl.md) | Tables, views, indexes, sequences, macros and schemas |
+| [Triggers](triggers.md) | Statements that run on their own when rows change |
 | [Databases and transactions](databases.md) | `ATTACH`, `USE`, and transactions |
 | [Other statements](other.md) | `PREPARE`, `SET`, `DESCRIBE`, `EXPLAIN` and the rest |
