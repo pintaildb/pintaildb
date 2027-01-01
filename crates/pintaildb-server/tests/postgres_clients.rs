@@ -1849,7 +1849,7 @@ async fn metabase_learns_tables_columns_and_keys() {
             "main|orders|placed|timestamp|f|-|f",
             "main|orders|Ship to|varchar|f|-|t",
             "main|orders|total|numeric|f|With tax|f",
-            "main|orders|tags|text|f|-|f",
+            "main|orders|tags|list|f|-|f",
         ]
     );
     assert_eq!(

@@ -62,7 +62,9 @@ CREATE OR REPLACE TEMP MACRO col_description(relation, column_no) AS
     (SELECT min(pintail_c.comment) FROM pintaildb_columns() pintail_c
         WHERE pintail_c.comment IS NOT NULL AND pintail_c.table_oid = relation AND pintail_c.column_index = column_no);
 CREATE OR REPLACE TEMP MACRO pg_column_type(data_type) AS
-    CASE WHEN data_type LIKE '%]' THEN 'text'
+    CASE WHEN data_type LIKE '%]' THEN 'list' -- not text: a client would use text functions on it
+        WHEN data_type LIKE 'STRUCT(%' OR data_type LIKE 'MAP(%' OR data_type LIKE 'UNION(%'
+            THEN lower(regexp_extract(data_type, '^[A-Z]+'))
         WHEN data_type LIKE 'DECIMAL%' OR data_type IN ('UBIGINT', 'HUGEINT', 'UHUGEINT') THEN 'numeric'
         WHEN data_type IN ('TINYINT', 'SMALLINT', 'UTINYINT') THEN 'int2'
         WHEN data_type IN ('INTEGER', 'USMALLINT') THEN 'int4'
