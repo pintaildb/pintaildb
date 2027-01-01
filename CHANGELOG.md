@@ -5,7 +5,7 @@
 ### New features
 
 - SQLite databases can be read: `ATTACH 'app.db' (TYPE sqlite)`, `pintaildb app.db`, or `sqlite_scan('app.db', 'users')` for one
-  table. They are never written.
+  table. They are never written ([#450](https://github.com/pintaildb/pintaildb/pull/450)).
 - The shell no longer writes commands that carry a password or a key, such as `CREATE SECRET`, to its history file. What is in
   the file already stays there ([#398](https://github.com/pintaildb/pintaildb/pull/398)).
 - The shell suggests the rest of an earlier command in grey as you type. Right takes it over, Alt+Right one word of it, and
