@@ -589,6 +589,60 @@ fn without_a_copy_the_database_is_not_written() {
     }
 }
 
+#[cfg(unix)]
+const WITHOUT_ROOM: &str = "PINTAILDB_TEST_NO_ROOM_FOR_LOG";
+
+/// What [`a_copy_without_room_leaves_the_log`] runs with a limit on the size of files: nothing on its own.
+#[cfg(unix)]
+#[test]
+fn process_without_room() {
+    let Some(path) = std::env::var_os(WITHOUT_ROOM) else {
+        return;
+    };
+    let database = Database::open(path, false).unwrap();
+    let warnings = database.take_warnings();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("could not be copied"), "{}", warnings[0]);
+    let mut connection = database.connect().unwrap();
+    assert!(!rows(&mut connection, "t").is_empty());
+    let error = connection.query("INSERT INTO t VALUES (11, 'row 11')").map(drop);
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("could not be copied"), "{error}");
+}
+
+/// A copy that has only a part of the log, as no more could be written, is removed, and the log and the database stay.
+/// With room again, the next open makes the copy. A limit on the size of files stands for a disk that is full.
+#[cfg(unix)]
+#[test]
+fn a_copy_without_room_leaves_the_log() {
+    let files = Files::new("no_room", "");
+    let log = damaged(&files, 4);
+    assert!(log.len() > 1024, "the limit is one block, of 512 or 1024 bytes");
+    std::fs::write(files.path(), &files.database).unwrap();
+    std::fs::write(log_of(&files.path()), &log).unwrap();
+    // with the signal ignored, which the program takes over, a write over the limit is an error
+    let output = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "trap '' XFSZ; ulimit -f 1; exec \"$0\" --exact process_without_room",
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .env(WITHOUT_ROOM, files.path())
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && shown.contains("1 passed"), "{shown}");
+    assert_eq!(files.copies(), Vec::<String>::new());
+    assert!(!files.folder.join("d.db.wal.damaged.tmp").exists());
+    assert_eq!(std::fs::read(log_of(&files.path())).unwrap(), log);
+    assert_eq!(std::fs::read(files.path()).unwrap(), files.database);
+
+    let (_, warnings) = files.open_again().unwrap();
+    assert!(warnings[0].contains("A copy of the log is in"), "{}", warnings[0]);
+    assert_eq!(files.copies(), ["d.db.wal.damaged"]);
+    assert_eq!(std::fs::read(files.folder.join("d.db.wal.damaged")).unwrap(), log);
+}
+
 /// An ATTACH has the warning in the log of the engine as well.
 #[test]
 fn an_attach_logs_the_warning() {
