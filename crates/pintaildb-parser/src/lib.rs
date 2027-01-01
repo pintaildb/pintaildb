@@ -110,29 +110,63 @@ fn parse_statements_with_text(
 ) -> Result<Vec<(ast::Statement, String)>> {
     let sql = sql.to_string();
     let options = options.clone();
+    pool::run(move || statements_with_text_on_this_thread(&sql, &options, own_locations))?
+}
+
+fn statements_with_text_on_this_thread(
+    sql: &str,
+    options: &ParserOptions,
+    own_locations: bool,
+) -> Result<Vec<(ast::Statement, String)>> {
+    let (text, tokens, trees, starts) = parse_statements(sql, options)?;
+    let mut transformer = transformer::Transformer::new(Grammar::pintaildb());
+    transformer.token_offsets = tokens.iter().map(|t| t.offset).collect();
+    transformer.token_ends = tokens.iter().map(|t| t.offset + t.text.len()).collect();
+    transformer.max_expression_depth = options.max_expression_depth;
+    transformer.integer_division = options.integer_division;
+    transformer.regex_full_match = options.regex_full_match;
+    trees
+        .iter()
+        .enumerate()
+        .map(|(i, tree)| {
+            let end = starts.get(i + 1).copied().unwrap_or(text.len());
+            let base = if own_locations { starts[i] } else { 0 };
+            transformer.location_base = base;
+            let statement = transformer.top_level_statement(tree).map_err(|mut error| {
+                error.position = error.position.map(|position| position + base);
+                error
+            })?;
+            Ok((statement, text[starts[i]..end].to_string()))
+        })
+        .collect()
+}
+
+/// Parses `sql` with and without the short way for values that stand alone (`Matcher::match_lone_value`), and says what
+/// differs: the statements with the locations of all their parts, the error and its position, what [`recognize`] says
+/// and the kinds of [`highlight_tokens`]. For tests; nothing may differ.
+#[doc(hidden)]
+pub fn compare_lone_values(sql: &str, options: &ParserOptions) -> std::result::Result<(), String> {
+    let sql = sql.to_string();
+    let options = options.clone();
     pool::run(move || {
-        let (text, tokens, trees, starts) = parse_statements(&sql, &options)?;
-        let mut transformer = transformer::Transformer::new(Grammar::pintaildb());
-        transformer.token_offsets = tokens.iter().map(|t| t.offset).collect();
-        transformer.token_ends = tokens.iter().map(|t| t.offset + t.text.len()).collect();
-        transformer.max_expression_depth = options.max_expression_depth;
-        transformer.integer_division = options.integer_division;
-        transformer.regex_full_match = options.regex_full_match;
-        trees
-            .iter()
-            .enumerate()
-            .map(|(i, tree)| {
-                let end = starts.get(i + 1).copied().unwrap_or(text.len());
-                let base = if own_locations { starts[i] } else { 0 };
-                transformer.location_base = base;
-                let statement = transformer.top_level_statement(tree).map_err(|mut error| {
-                    error.position = error.position.map(|position| position + base);
-                    error
-                })?;
-                Ok((statement, text[starts[i]..end].to_string()))
-            })
-            .collect()
-    })?
+        let all = || {
+            let statements = match statements_with_text_on_this_thread(&sql, &options, true) {
+                Ok(statements) => format!("{statements:?}"),
+                Err(error) => format!("{error:?}\n{error}"),
+            };
+            [
+                statements,
+                format!("{:?}", recognize_on_this_thread(&sql)),
+                format!("{:?}", highlight_on_this_thread(&sql)),
+            ]
+        };
+        let (with, without) = (all(), matcher::without_lone_values(all));
+        match with.iter().zip(&without).find(|(a, b)| a != b) {
+            Some((a, b)) => Err(format!("with lone values: {a}\nwithout: {b}")),
+            None => Ok(()),
+        }
+    })
+    .unwrap_or_else(|error| Err(error.to_string()))
 }
 
 /// What [`parse_expression_with`] parses: `SELECT ` and then the expression.
@@ -443,48 +477,6 @@ mod tests {
         );
     }
 
-    /// The statements of `sql`, or how far the matcher got, with and without [`Matcher::match_lone_value`], and how many
-    /// nodes the parse trees have.
-    fn with_and_without_lone_values(sql: &str) -> [(std::result::Result<String, usize>, usize); 2] {
-        fn nodes(node: &ParseNode) -> usize {
-            1 + match node {
-                ParseNode::Terminal { .. } | ParseNode::Optional(None) => 0,
-                ParseNode::List(items) | ParseNode::Repeat(items) => items.iter().map(nodes).sum(),
-                ParseNode::Choice { child, .. } | ParseNode::Optional(Some(child)) => nodes(child),
-                ParseNode::Rule { child, .. } => nodes(child),
-            }
-        }
-        [true, false].map(|lone_values| {
-            let sql = sql.to_string();
-            pool::run(move || {
-                let grammar = Grammar::pintaildb();
-                let tokens = tokenizer::tokenize(&sql).unwrap();
-                let mut matcher = Matcher::new(grammar, &tokens);
-                assert!(matcher.lone_values.is_some());
-                if !lone_values {
-                    matcher.lone_values = None;
-                }
-                let Some((end, tree)) = matcher.match_rule(grammar.rule("Statement").unwrap(), 0) else {
-                    return (Err(matcher.max_position), 0);
-                };
-                if tokens[end].token_type != TokenType::EndOfInput {
-                    return (Err(matcher.max_position), nodes(&tree));
-                }
-                let mut transformer = transformer::Transformer::new(grammar);
-                transformer.token_offsets = tokens.iter().map(|t| t.offset).collect();
-                transformer.token_ends = tokens.iter().map(|t| t.offset + t.text.len()).collect();
-                // with the locations of all expressions, which two that are equal can differ in
-                let statement = transformer.top_level_statement(&tree);
-                let text = match statement {
-                    Ok(statement) => format!("{statement:?}"),
-                    Err(error) => format!("{error} at {:?}", error.position),
-                };
-                (Ok(text), nodes(&tree))
-            })
-            .unwrap()
-        })
-    }
-
     #[test]
     fn lone_values_are_what_the_rules_of_the_operators_make_of_them() {
         let values = [
@@ -541,6 +533,23 @@ mod tests {
             "x -> x",
             "a IS NULL",
             "'a' COLLATE nocase",
+            "-1::INTEGER",
+            "1 IS NULL",
+            "1 BETWEEN 0 AND 2",
+            "1 IN (1, 2)",
+            "1 AT TIME ZONE 'UTC'",
+            "DATE '2020-01-01' + 1",
+            "5 /* behind */",
+            "/* before */ 5",
+            "5 -- behind\n",
+            "year",
+            "date",
+            "values",
+            "row",
+            "interval",
+            "lambda",
+            "a AS b",
+            "a := 1",
             "",
         ];
         let places = [
@@ -558,12 +567,26 @@ mod tests {
             "INSERT INTO t VALUES (@ 7, 8)",
             "INSERT INTO t VALUES (7, @,, 8)",
             "INSERT INTO t VALUES (@))",
+            "SELECT f(@, ), [@, ], (@, )",
+            "SELECT @; SELECT f(@); SELECT (@)",
+        ];
+        let options = [
+            ParserOptions::default(),
+            ParserOptions {
+                max_expression_depth: 2,
+                integer_division: true,
+                regex_full_match: true,
+                identifier_case: matcher::IdentifierCase::Upper,
+            },
         ];
         for place in places {
             for value in values {
                 let sql = place.replace('@', value);
-                let [with, without] = with_and_without_lone_values(&sql);
-                assert_eq!(with.0, without.0, "{sql}");
+                for options in &options {
+                    if let Err(difference) = compare_lone_values(&sql, options) {
+                        panic!("{sql}\n{difference}");
+                    }
+                }
             }
         }
     }
@@ -572,8 +595,28 @@ mod tests {
     fn a_long_list_of_values_makes_a_small_tree() {
         let row = "(1, 'text', -2.5, DATE '2020-01-01', NULL)";
         let sql = format!("INSERT INTO t VALUES {row}{}", format!(", {row}").repeat(99));
-        let [(with, small), (without, large)] = with_and_without_lone_values(&sql);
-        assert_eq!(with, without);
+        let size = |lone_values: bool| {
+            fn nodes(node: &ParseNode) -> usize {
+                1 + match node {
+                    ParseNode::Terminal { .. } | ParseNode::Optional(None) => 0,
+                    ParseNode::List(items) | ParseNode::Repeat(items) => items.iter().map(nodes).sum(),
+                    ParseNode::Choice { child, .. } | ParseNode::Optional(Some(child)) => nodes(child),
+                    ParseNode::Rule { child, .. } => nodes(child),
+                }
+            }
+            let sql = sql.clone();
+            pool::run(move || {
+                let parse = || parse_on_this_thread(&sql).unwrap().1;
+                let trees = if lone_values {
+                    parse()
+                } else {
+                    matcher::without_lone_values(parse)
+                };
+                trees.iter().map(|tree| nodes(tree)).sum::<usize>()
+            })
+            .unwrap()
+        };
+        let (small, large) = (size(true), size(false));
         assert!(small * 3 < large, "{small} nodes instead of {large}");
     }
 

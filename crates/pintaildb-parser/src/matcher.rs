@@ -56,6 +56,8 @@ pub enum ParseNode {
 }
 
 thread_local! {
+    /// Whether the matchers of the current thread go by [`Matcher::match_lone_value`].
+    static LONE_VALUES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// How deep the current thread is in dropping parse nodes.
     static DROP_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -292,11 +294,23 @@ pub struct Matcher<'a> {
     depth: usize,
     known_depth: usize,
     /// The rules that [`Self::match_lone_value`] goes between, if it is to be tried.
-    pub(crate) lone_values: Option<LoneValueRules>,
+    lone_values: Option<LoneValueRules>,
+}
+
+/// Runs `work` with every value going through all rules of the operators, to compare with.
+pub(crate) fn without_lone_values<R>(work: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LONE_VALUES.set(self.0);
+        }
+    }
+    let _restore = Restore(LONE_VALUES.replace(false));
+    work()
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct LoneValueRules {
+struct LoneValueRules {
     expression: RuleId,
     unary: RuleId,
     single: RuleId,
@@ -350,7 +364,7 @@ impl<'a> Matcher<'a> {
             stack_budget,
             depth: 0,
             known_depth: 0,
-            lone_values: LoneValueRules::of(grammar),
+            lone_values: LONE_VALUES.get().then(|| LoneValueRules::of(grammar)).flatten(),
         }
     }
 
