@@ -209,3 +209,37 @@ fn groups_in_slots_give_the_same_where_they_go_to_files() {
         }
     }
 }
+
+/// Many groups of integers, whose states threads have in slots as well: those take all their memory from the start, so
+/// they don't get too large later.
+#[test]
+fn many_groups_in_slots_give_the_same_within_the_limit() {
+    let of = |aggregate: &str, settings: &[&str]| {
+        let mut connection = connect(1);
+        run(
+            &mut connection,
+            "CREATE TABLE t AS SELECT i AS a, hash(i) % 200000 AS g FROM range(1000000) r(i)",
+        );
+        for setting in settings {
+            run(&mut connection, setting);
+        }
+        run(
+            &mut connection,
+            &format!(
+                "SELECT concat_ws(' ', count(*), sum(n), sum(hash(g, v))) FROM \
+                 (SELECT g, count(*) AS n, {aggregate} AS v FROM t GROUP BY g)"
+            ),
+        )
+    };
+    for aggregate in ["sum(a)", "max(a)", "max('a long text of this row ' || a)"] {
+        let expected = of(aggregate, &[]);
+        for settings in [
+            &["SET debug_force_external = true"][..],
+            &["SET debug_force_external = true", "SET threads = 4"],
+            &["SET memory_limit = '60MB'", "SET threads = 4"],
+            &["SET memory_limit = '150MB'", "SET threads = 4"],
+        ] {
+            assert_eq!(of(aggregate, settings), expected, "{aggregate}, {settings:?}");
+        }
+    }
+}
