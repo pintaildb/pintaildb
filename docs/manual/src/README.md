@@ -19,5 +19,6 @@ Postgres clients and Arrow Flight SQL clients connect to.
 - New to PintailDB? Read [What is PintailDB](introduction/what-is-pintaildb.md), then
   [Install](getting-started/install.md).
 - Looking for a function or a statement? Use the search box (press <kbd>S</kbd>) or the sections on the left.
+- Got an error, or a result you didn't expect? See [Troubleshooting](getting-started/troubleshooting.md).
 - Something wrong or missing in these pages? Every page has an edit button at the top right, and issues go to
   [GitHub](https://github.com/pintaildb/pintaildb/issues).
