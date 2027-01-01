@@ -771,7 +771,9 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token]) -> Cow<'a, str> {
         if !after_dot && (columns || is_table(&name)) && text(name_at + 1) != "(" && text(name_at + 1) != "." {
             // a table, where a FROM or JOIN names one
             let previous = if from > 0 { lower(from - 1) } else { String::new() };
-            if matches!(previous.as_str(), "from" | "join" | ",") {
+            // after a comma, a quoted name alone is rather a column of the client's
+            let column = previous == "," && from == name_at && text(name_at).starts_with('"');
+            if matches!(previous.as_str(), "from" | "join" | ",") && !column {
                 // a call has no name of its own: pg_catalog.pg_class.relname needs one
                 let next = lower(name_at + 1);
                 let aliased = next == "as"
@@ -1017,11 +1019,14 @@ mod tests {
             sql("SELECT columns.udt_name FROM information_schema.columns WHERE true"),
             "SELECT columns.udt_name FROM information_schema_columns() AS columns WHERE true"
         );
+        assert_eq!(
+            sql("CREATE VIEW v AS SELECT CAST(format('%I.%I', a, b) AS regclass)"),
+            "CREATE VIEW v AS SELECT CAST(format('%I.%I', a, b) AS BIGINT)"
+        );
         for unchanged in [
             r#"SELECT "PG_CLASS" FROM "PG_CLASS""#,
             "SELECT * FROM information_schema.tables",
             "CREATE VIEW v AS SELECT format('%s', column_name) FROM information_schema.columns",
-            "CREATE VIEW v AS SELECT CAST(format('%I.%I', a, b) AS regclass)",
         ] {
             assert_eq!(sql(unchanged), unchanged);
         }
