@@ -1,7 +1,7 @@
 # Internals for contributors
 
-This manual is for people who use PintailDB. How the engine works inside, and how to work on it, is in the
-repository:
+This manual is for people who use PintailDB. [How it works](../introduction/how-it-works.md) explains the engine in
+outline. The details, and how to work on it, are in the repository:
 
 | Document | What it covers |
 |---|---|

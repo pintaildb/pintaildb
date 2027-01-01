@@ -215,6 +215,26 @@ pre {
 	margin-bottom: 0;
 }
 
+/* images: on a narrow screen they scroll sideways, so that the text in them stays readable */
+.prose .picture {
+	display: block;
+	overflow-x: auto;
+	margin: 1.25rem 0 1.6rem;
+}
+.prose .picture img {
+	display: block;
+	width: 100%;
+	min-width: 40rem;
+	height: auto;
+}
+.prose .picture .for-dark,
+[data-theme='dark'] .prose .picture .for-light {
+	display: none;
+}
+[data-theme='dark'] .prose .picture .for-dark {
+	display: block;
+}
+
 /* tables */
 .prose .table-wrap {
 	overflow-x: auto;

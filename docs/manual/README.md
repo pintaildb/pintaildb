@@ -20,7 +20,8 @@ npm run build && npm run preview     # the site as published, with search
 The build fails on a link to a page or a heading that doesn't exist. Link to other pages by their file
 (`../data/csv.md#options`); the site turns that into the page's address. Code blocks are highlighted for
 `sql`, `bash`, `rust`, `toml`, `python`, `c` and `json`; a ` ```text ` block is shown as the output of the
-block above it.
+block above it. An image is built into the page (`![what it shows](../../../images/name-light.svg)`, with its path from the page);
+if there is a `name-dark.svg` next to a `name-light.svg`, the dark theme shows that one.
 
 ## Examples are tested
 
@@ -81,4 +82,4 @@ setting, run `python3 tools/settings_page.py --pintail target/release/pintaildb`
 depend on the machine (shown as a note instead of a value), are kept in that script.
 
 Write for people who use PintailDB, not for people who work on it: what it does and how to use it, not how it
-is built.
+is built. The one exception is `src/introduction/how-it-works.md`, which explains the engine to the same readers.
