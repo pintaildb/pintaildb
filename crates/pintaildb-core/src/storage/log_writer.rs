@@ -1433,3 +1433,54 @@ fn alters_since(table: &Arc<TableCatalogEntry>, durable: &Arc<TableCatalogEntry>
         .position(|alter| std::ptr::eq(alter.from.as_ptr(), Arc::as_ptr(durable)))?;
     Some(alters[from..].iter().map(|alter| alter.info.clone()).collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a flat vector of texts is written as: its lengths, then one slice of all their bytes.
+    fn written_as_a_slice(s: &mut BinarySerializer, vector: &Vector, count: usize) {
+        write_validity(s, vector, count);
+        let (mut lengths, mut bytes) = (Vec::new(), Vec::new());
+        for row in 0..count {
+            let text = vector.str_at(row).unwrap_or_default();
+            lengths.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(text);
+        }
+        s.write_property(107, "byte_data_length", &(bytes.len() as u64));
+        s.write_property(108, "length_data", lengths.as_slice());
+        s.write_property(109, "byte_data", bytes.as_slice());
+    }
+
+    #[test]
+    fn texts_are_written_as_one_slice() {
+        let long = "ö".repeat(3000);
+        let columns: [&[Option<&str>]; 7] = [
+            &[],
+            &[Some("")],
+            &[None, None, None],
+            &[Some("a"), None, Some("")],
+            &[Some("twelve bytes"), Some("thirteen byte")],
+            &[Some(&long), None, Some("short"), Some(&long)],
+            &[Some(""), Some(""), None],
+        ];
+        for texts in columns {
+            for ty in [LogicalType::VARCHAR, LogicalType::BLOB] {
+                let mut vector = Vector::new(ty.clone(), texts.len().max(1));
+                for (row, text) in texts.iter().enumerate() {
+                    match text {
+                        Some(text) => vector.set_str(row, text.as_bytes()),
+                        None => vector.set_null(row, true),
+                    }
+                }
+                let (mut new, mut expected) = (
+                    BinarySerializer::new(SerializationOptions::default()),
+                    BinarySerializer::new(SerializationOptions::default()),
+                );
+                write_vector(&mut new, &vector, &ty, texts.len()).unwrap();
+                written_as_a_slice(&mut expected, &vector, texts.len());
+                assert_eq!(new.into_bytes(), expected.into_bytes(), "{ty} {}", texts.len());
+            }
+        }
+    }
+}
