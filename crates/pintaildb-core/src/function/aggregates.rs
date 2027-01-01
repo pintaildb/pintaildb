@@ -6607,10 +6607,10 @@ fn can_be_long(ty: &LogicalType) -> bool {
 }
 
 /// How many texts of a chunk [`long_value_bytes`] looks at.
-const SAMPLED_TEXTS: usize = 64;
+const SAMPLED_TEXTS: usize = 32;
 
 /// About what the values of `rows` rows of `input` take that don't fit into a state themselves. Of many texts only some
-/// are looked at, the same ones each time: looking up each would take longer than `min` of them does.
+/// are looked at: looking up each would take longer than `min` of them does.
 fn long_value_bytes(input: &Vector, rows: Option<&[usize]>, count: usize) -> usize {
     if input.physical_type() == PhysicalType::Varchar {
         let long = |row: usize| {

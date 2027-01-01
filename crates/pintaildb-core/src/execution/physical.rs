@@ -6460,6 +6460,20 @@ struct AggregateInput {
     distinct: Option<DistinctInput>,
     /// with ORDER BY, the sort key of each row
     order_keys: Option<SortKeys>,
+    /// [`Self::kept_bytes`], once asked for
+    kept: std::sync::OnceLock<usize>,
+}
+
+impl AggregateInput {
+    /// [`crate::function::aggregates::AggregateFunction::kept_bytes`] of `aggregate` for the input's `rows` rows, which
+    /// two counts ask for.
+    fn kept_bytes(&self, aggregate: &BoundAggregate, rows: usize) -> usize {
+        *self.kept.get_or_init(|| {
+            self.input.as_ref().map_or(0, |input| {
+                aggregate.function.kept_bytes(input, self.filtered.as_deref(), rows)
+            })
+        })
+    }
 }
 
 /// How many rows of strings or nested values [`DistinctInput::keep_new`] makes the keys of at once: a key is a copy of
@@ -6734,10 +6748,8 @@ impl PhysicalAggregate {
             if let Some(keys) = &input.order_keys {
                 bytes += Self::ordered_bytes(vector, filtered, rows, !self.groups.is_empty())
                     + key_bytes(taken, |row| &keys[filtered.map_or(row, |rows| rows[row])]);
-            } else if let Some(vector) = vector
-                && !aggregate.distinct
-            {
-                bytes += aggregate.function.kept_bytes(vector, filtered, rows);
+            } else if !aggregate.distinct {
+                bytes += input.kept_bytes(aggregate, rows);
             }
         }
         bytes
@@ -6768,10 +6780,7 @@ impl PhysicalAggregate {
                 .filter(|(_, aggregate)| condenses(aggregate))
         };
         for (i, aggregate) in of() {
-            if let Some(vector) = &inputs[i].input {
-                let filtered = inputs[i].filtered.as_deref();
-                state.condensed.bytes += aggregate.function.kept_bytes(vector, filtered, rows);
-            }
+            state.condensed.bytes += inputs[i].kept_bytes(aggregate, rows);
         }
         state.condensed.rows += rows;
         // (looking at the states of many groups takes longer than counting the rows of a chunk)
@@ -8546,6 +8555,7 @@ impl PhysicalAggregate {
                 input: Some(execute(column, chunk)?),
                 distinct: None,
                 order_keys: None,
+                kept: Default::default(),
             });
         }
         let filtered = aggregate
@@ -8600,6 +8610,7 @@ impl PhysicalAggregate {
             input,
             distinct,
             order_keys,
+            kept: Default::default(),
         })
     }
 
