@@ -190,8 +190,8 @@ fn groups_in_slots_give_the_same_where_they_go_to_files() {
         run(
             &mut connection,
             &format!(
-                "SELECT count(*), sum(n), md5(string_agg(v, '|' ORDER BY g)) FROM (SELECT {group} AS g, count(*) AS n, \
-                 concat_ws(',', {aggregate}) AS v FROM t GROUP BY g)"
+                "SELECT concat_ws(' ', count(*), sum(n), md5(string_agg(v, '|' ORDER BY g))) FROM (SELECT {group} AS g, \
+                 count(*) AS n, concat_ws(',', {aggregate}) AS v FROM t GROUP BY g)"
             ),
         )
     };

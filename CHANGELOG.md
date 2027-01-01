@@ -63,13 +63,6 @@
   less memory
   ([#331](https://github.com/pintaildb/pintaildb/pull/331)).
 
-### Fixes
-
-- Long texts that `min`, `max`, `first`, `any_value`, `arg_min` and `arg_max` keep for each group count for `memory_limit`, so such
-  queries go to files instead of taking many times the limit. Where `temp_directory` is empty, a query that passed a low limit
-  before can now end with `Out of Memory`
-  ([#514](https://github.com/pintaildb/pintaildb/pull/514)).
-
 ### Documentation
 
 - The manual has a page on connecting Grafana, Metabase, DBeaver and other SQL tools to `pintaildb-server`: what to enter, and what
@@ -87,6 +80,10 @@
 
 ### Fixes
 
+- Long texts that `min`, `max`, `first`, `any_value`, `arg_min` and `arg_max` keep for each group count for `memory_limit`, so such
+  queries go to files instead of taking many times the limit. Where `temp_directory` is empty, a query that passed a low limit
+  before can now end with `Out of Memory`
+  ([#514](https://github.com/pintaildb/pintaildb/pull/514)).
 - Queries no longer miss rows that a `MERGE` added. After a `MERGE` that only added rows, filters, `min`, `max`, `UPDATE` and
   `DELETE` could skip the new rows. In a table without a key, the same `MERGE` run again could add the same rows a second time,
   if its `ON` or its source also limits the key, as in `ON t.k = s.k AND t.k >= 20`. All versions tried since 0.2.2 have this.
