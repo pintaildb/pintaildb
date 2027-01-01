@@ -4,6 +4,8 @@
 
 ### New features
 
+- SQLite databases can be read: `ATTACH 'app.db' (TYPE sqlite)`, `pintaildb app.db`, or `sqlite_scan('app.db', 'users')` for one
+  table. They are never written ([#450](https://github.com/pintaildb/pintaildb/pull/450)).
 - The shell no longer writes commands that carry a password or a key, such as `CREATE SECRET`, to its history file. What is in
   the file already stays there ([#398](https://github.com/pintaildb/pintaildb/pull/398)).
 - The shell suggests the rest of an earlier command in grey as you type. Right takes it over, Alt+Right one word of it, and
@@ -30,6 +32,8 @@
   ([#344](https://github.com/pintaildb/pintaildb/pull/344)).
 - The website's blog has an article on how a Parquet file is read: what the reader skips, how it decodes the rest, and how to write
   files that are fast to query ([#402](https://github.com/pintaildb/pintaildb/pull/402)).
+- In the notebook, the legend of a chart works from the keyboard and for screen readers: Tab reaches each series, and Enter or
+  Space hides it or shows it again ([#478](https://github.com/pintaildb/pintaildb/pull/478)).
 
 ### Performance
 
@@ -69,8 +73,14 @@
 
 ### Documentation
 
+- The manual has a page on triggers: how to write one, with examples such as a log of changes, and what is not supported
+  ([#486](https://github.com/pintaildb/pintaildb/pull/486)).
+- The manual has a page "How it works": what happens to a query from the SQL to its result, and how the engine uses columns, cores,
+  memory and the database file ([#481](https://github.com/pintaildb/pintaildb/pull/481)).
 - Homebrew installs the shell and the C library on macOS and Linux: `brew install pintaildb/tap/pintaildb`. Each release
   updates it ([#330](https://github.com/pintaildb/pintaildb/pull/330)).
+- The manual has a page on `MATCH_RECOGNIZE`, which finds runs of rows that follow a pattern, such as a price that falls and then
+  rises ([#488](https://github.com/pintaildb/pintaildb/pull/488)).
 
 ## 0.4.2
 

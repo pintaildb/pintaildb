@@ -6,6 +6,9 @@ use pintaildb_database::{ClientContext, DatabaseInstance};
 
 const CLOSED: &str = "file system operations are disabled by configuration";
 
+/// A SQLite database with the table `kinds`.
+const SQLITE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/sqlite/types.db");
+
 fn connection() -> Connection {
     Database::open_in_memory().unwrap().connect().unwrap()
 }
@@ -64,8 +67,8 @@ fn iceberg_table(connection: &mut Connection, dir: &str, list: &str, manifest: &
     std::fs::write(format!("{dir}/metadata/v1.metadata.json"), metadata).unwrap();
 }
 
-/// Folders `open` and `closed`, each with `a.xlsx`, `a.avro`, `a.csv` and the Iceberg table `table`; the path of the
-/// folder they are in.
+/// Folders `open` and `closed`, each with `a.xlsx`, `a.avro`, `a.csv`, the SQLite database `a.sqlite` and the Iceberg
+/// table `table`; the path of the folder they are in.
 fn files(test: &str) -> String {
     let dir = std::env::temp_dir().join(format!("pintail-function-files-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -78,6 +81,7 @@ fn files(test: &str) -> String {
             let sql = format!("COPY (SELECT 42 AS i) TO '{folder}/a.{format}' (FORMAT {format})");
             connection.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
+        std::fs::copy(SQLITE, format!("{folder}/a.sqlite")).unwrap();
         let table = format!("{folder}/table");
         iceberg_table(
             &mut connection,
@@ -107,6 +111,14 @@ fn readers(folder: &str) -> Vec<(String, String)> {
         (format!("read_single_avro_file('{avro}')"), avro.clone()),
         (format!("read_single_avro_file({{'filename': '{avro}'}})"), avro.clone()),
         (format!("avro_metadata('{avro}')"), avro),
+        (
+            format!("sqlite_scan('{folder}/a.sqlite', 'kinds')"),
+            format!("{folder}/a.sqlite"),
+        ),
+        (
+            format!("sqlite_scan('{folder}/a.sqlite', 'kinds', all_varchar = true)"),
+            format!("{folder}/a.sqlite"),
+        ),
     ];
     for function in [
         "iceberg_scan",
@@ -677,6 +689,8 @@ const READ_NO_FILE: &[&str] = &[
     "sql_tokenize",
     "test_vector_types",
     "unnest",
+    // (looks for a secret whose scope the path is in, and not for the file)
+    "which_secret",
 ];
 
 /// Each table function there is, of PintailDB itself or registered, is called with files it may not read. One that is new
@@ -712,9 +726,11 @@ fn no_table_function_answers_about_a_closed_file() {
     assert!(registered.contains(&"read_avro".to_string()), "{registered:?}");
     names.extend(registered);
     let mut calls = Vec::new();
+    let mut arguments: Vec<String> = paths.iter().map(|path| format!("'{path}'")).collect();
+    arguments.push(format!("'{closed}/a.sqlite', 'kinds'"));
     for name in &names {
-        for path in &paths {
-            let sql = format!("FROM \"{name}\"('{path}')");
+        for arguments in &arguments {
+            let sql = format!("FROM \"{name}\"({arguments})");
             let mut fresh = database.connect().unwrap();
             if fresh.query(&sql).is_ok() {
                 calls.push((name, sql));
@@ -727,6 +743,7 @@ fn no_table_function_answers_about_a_closed_file() {
         "read_xlsx",
         "read_avro",
         "iceberg_scan",
+        "sqlite_scan",
         "glob",
     ] {
         assert!(calls.iter().any(|(called, _)| *called == name), "{name} read nothing");

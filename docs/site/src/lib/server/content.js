@@ -68,7 +68,8 @@ function escape(text) {
 
 /** A relative link of the manual (`../data/csv.md#options`, `types/index.html`) as a route of the site. */
 function rewriteLink(href, fromFile) {
-	if (/^[a-z]+:/i.test(href) || href.startsWith('#') || href.startsWith('/')) return href;
+	if (/^[a-z]+:/i.test(href) || href.startsWith('#')) return href;
+	if (href.startsWith('/')) return base + href;
 	const [target, fragment] = href.split('#');
 	if (!/\.(md|html)$/.test(target)) return href;
 	let file = path.posix.normalize(path.posix.join(path.posix.dirname(fromFile), target));
@@ -128,6 +129,26 @@ function markdown(fromFile, toc) {
 			if (/^https?:/.test(href)) tokens[i].attrSet('rel', 'noopener');
 		}
 		return linkOpen(tokens, i, options, env, self);
+	};
+
+	// An image of the repository goes into the page itself. Of `name-light.svg` with a `name-dark.svg` next to it, the
+	// page has both and the theme shows one (app.css).
+	md.renderer.rules.image = (tokens, i) => {
+		const src = tokens[i].attrGet('src');
+		const alt = escape(tokens[i].content);
+		if (/^[a-z]+:/i.test(src)) return `<img src="${escape(src)}" alt="${alt}">`;
+		const file = path.join(SOURCE, path.dirname(fromFile), src);
+		const tag = (name, theme) => {
+			const type = { '.svg': 'image/svg+xml', '.png': 'image/png' }[path.extname(name)];
+			if (!type) throw new Error(`${fromFile}: ${src} is not an SVG or PNG image`);
+			return `<img${theme} src="data:${type};base64,${fs.readFileSync(name).toString('base64')}" alt="${alt}">`;
+		};
+		const dark = file.replace(/-light(\.\w+)$/, '-dark$1');
+		const images =
+			dark !== file && fs.existsSync(dark)
+				? tag(file, ' class="for-light"') + tag(dark, ' class="for-dark"')
+				: tag(file, '');
+		return `<span class="picture">${images}</span>`;
 	};
 
 	md.renderer.rules.table_open = () => '<div class="table-wrap"><table>\n';

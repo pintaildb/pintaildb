@@ -5,7 +5,9 @@
 
 [![CI](https://github.com/pintaildb/pintaildb/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pintaildb/pintaildb/actions/workflows/ci.yml)
 [![crates.io version](https://img.shields.io/crates/v/pintaildb.svg)](https://crates.io/crates/pintaildb)
+[![Crates.io](https://img.shields.io/crates/d/pintaildb.svg)](https://crates.io/crates/pintaildb)
 [![PyPI version](https://img.shields.io/pypi/v/pintaildb.svg)](https://pypi.org/project/pintaildb/)
+[![PyPI Downloads](https://static.pepy.tech/personalized-badge/pintaildb?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/pintaildb)
 [![Docker image version](https://img.shields.io/docker/v/pintaildb/pintaildb-server.svg?label=docker)](https://hub.docker.com/r/pintaildb/pintaildb-server)
 
 
@@ -247,7 +249,8 @@ clients of the same engine, and they all run it in their own process.
 </picture>
 
 In the code, connections are `pintaildb-database`, parsing is `pintaildb-parser`, and the rest of the engine is
-`pintaildb-core`.
+`pintaildb-core`. [How it works](docs/manual/src/introduction/how-it-works.md) in the manual says more, and
+follows a query from the SQL to its result.
 
 A few ideas shape all of it:
 
@@ -288,7 +291,7 @@ Each crate's README shows what it is for and how to use it, with examples, and i
 | [`pintaildb-python`](crates/pintaildb-python/) | the Python package |
 | [`pintaildb-capi`](crates/pintaildb-capi/) | the C API (`pintaildb.h`) |
 | [`pintaildb-httpfs`](crates/pintaildb-httpfs/), [`pintaildb-aws`](crates/pintaildb-aws/), [`pintaildb-azure`](crates/pintaildb-azure/) | remote files and their credentials |
-| [`pintaildb-excel`](crates/pintaildb-excel/), [`pintaildb-avro`](crates/pintaildb-avro/), [`pintaildb-iceberg`](crates/pintaildb-iceberg/), [`pintaildb-inet`](crates/pintaildb-inet/), [`pintaildb-encodings`](crates/pintaildb-encodings/), [`pintaildb-fts`](crates/pintaildb-fts/) | Excel (.xlsx) and Avro files, Iceberg tables, the INET type, text encodings for CSV, full-text search |
+| [`pintaildb-excel`](crates/pintaildb-excel/), [`pintaildb-avro`](crates/pintaildb-avro/), [`pintaildb-sqlite`](crates/pintaildb-sqlite/), [`pintaildb-iceberg`](crates/pintaildb-iceberg/), [`pintaildb-inet`](crates/pintaildb-inet/), [`pintaildb-encodings`](crates/pintaildb-encodings/), [`pintaildb-fts`](crates/pintaildb-fts/) | Excel (.xlsx) and Avro files, SQLite databases, Iceberg tables, the INET type, text encodings for CSV, full-text search |
 | [`pintaildb-ml`](crates/pintaildb-ml/) | machine learning in SQL: fitting models, predicting with them, judging the predictions |
 | [`pintaildb-gpu`](crates/pintaildb-gpu/) | parts of queries on a GPU that shares memory with the processor (experimental) |
 | [`pintaildb-tpch`](crates/pintaildb-tpch/), [`pintaildb-tpcds`](crates/pintaildb-tpcds/) | the TPC-H and TPC-DS generators, queries and answers |

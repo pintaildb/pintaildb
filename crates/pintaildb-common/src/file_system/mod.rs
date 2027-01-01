@@ -17,7 +17,7 @@ pub mod metadata_cache;
 mod virtual_fs;
 
 pub use download_cache::{Download, DownloadCache};
-pub use local::LocalFileSystem;
+pub use local::{LocalFileSystem, shared_local_file};
 pub use metadata_cache::{CachedMetadata, MetadataCache, MetadataCacheMode, ObjectVersion};
 pub use virtual_fs::VirtualFileSystem;
 

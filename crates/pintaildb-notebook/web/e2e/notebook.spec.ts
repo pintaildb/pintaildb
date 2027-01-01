@@ -132,6 +132,14 @@ test('columns and bars stack, also to 100%', async ({ page }) => {
   await expect(stack).toHaveValue('none');
   await first.getByRole('combobox', { name: 'Chart' }).selectOption('column');
   await expect(stack).toHaveValue('percent');
+  // the legend works from the keyboard: Enter hides a series and shows it again
+  const north = first.locator('.chart').getByRole('button', { name: 'north' });
+  await expect(north).toHaveAttribute('aria-pressed', 'true');
+  await north.focus();
+  await page.keyboard.press('Enter');
+  await expect(north).toHaveAttribute('aria-pressed', 'false');
+  await page.keyboard.press('Enter');
+  await expect(north).toHaveAttribute('aria-pressed', 'true');
 });
 
 test('find a column, chart it, see the plan, export it', async ({ page }) => {
@@ -818,7 +826,7 @@ test('the file keeps the tab open and the chart picked, and opens with them', as
   await runIn(first, "SELECT * FROM (VALUES ('a', 1, 10), ('b', 2, 20), ('c', 3, 30)) t(k, n, m)");
   await first.getByRole('tab', { name: 'Chart' }).click();
   await first.getByRole('combobox', { name: 'Chart' }).selectOption('line');
-  await first.getByRole('button', { name: 'm', exact: true }).click();
+  await first.getByRole('group', { name: 'Y columns' }).getByRole('button', { name: 'm', exact: true }).click();
   await expect(page.locator('.save')).toHaveText('Saved');
   const path = `${process.env.NOTEBOOK_DIR}/e2e-view.pnb`;
   await expect.poll(() => readNotebook(path).cells[0].view?.chart?.kind).toBe('line');
@@ -832,7 +840,7 @@ test('the file keeps the tab open and the chart picked, and opens with them', as
   await page.getByRole('button', { name: 'Run all' }).click();
   await expect(first.getByRole('tab', { name: 'Chart' })).toHaveAttribute('aria-selected', 'true');
   await expect(first.getByRole('combobox', { name: 'Chart' })).toHaveValue('line');
-  await expect(first.getByRole('button', { name: 'm', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(first.getByRole('group', { name: 'Y columns' }).getByRole('button', { name: 'm', exact: true })).toHaveAttribute('aria-pressed', 'true');
   // back to Table: the tab is no longer kept, the chart still is
   await first.getByRole('tab', { name: 'Table' }).click();
   await expect.poll(() => readNotebook(path).cells[0].view?.tab ?? 'table').toBe('table');

@@ -431,6 +431,28 @@ mod tests {
     }
 
     #[test]
+    fn a_sqlite_database_that_may_not_be_read_offers_no_columns() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../pintaildb/tests/data/sqlite/types.db");
+        let attach = format!("ATTACH '{file}' AS lite (TYPE sqlite)");
+        let scan = format!("SELECT * FROM sqlite_scan('{file}', 'kinds') WHERE ");
+        let table = "SELECT * FROM lite.kinds WHERE ";
+        for allowed in [true, false] {
+            let db = pintaildb::Database::open_in_memory().unwrap();
+            let (mut conn, mut reader) = (db.connect().unwrap(), db.connect().unwrap());
+            conn.query(&attach).unwrap();
+            if !allowed {
+                conn.query("SET enable_external_access = false").unwrap();
+            }
+            let mut offered = |line: &str| {
+                let found = completions(Some(&mut conn), Some(&mut reader), line);
+                found.iter().any(|c| c.text == "bare")
+            };
+            assert_eq!(offered(table), allowed);
+            assert!(allowed || !offered(&scan));
+        }
+    }
+
+    #[test]
     fn the_columns_of_the_query_are_offered_among_many_others() {
         let mut conn = connection();
         for table in 0..40 {
