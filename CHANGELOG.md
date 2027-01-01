@@ -46,6 +46,8 @@
   and so does choosing a transaction isolation level up to REPEATABLE READ
   ([#517](https://github.com/pintaildb/pintaildb/pull/517)).
 - Grafana's query builder works with `pintaildb-server`: it lists the tables and columns. Until now only panels written in SQL worked.
+- In `pintaildb-server`, `information_schema` lists only the database in use and the session's temporary tables, as in Postgres, so that
+  tools no longer mix up tables of the same name in attached databases. `SHOW ALL TABLES` still lists the tables of all.
 
 ### Performance
 

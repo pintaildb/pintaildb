@@ -57,7 +57,9 @@ CREATE OR REPLACE TEMP MACRO pg_get_indexdef(idx_oid) AS
             FROM pintail_indexes() pintail_i WHERE pintail_i.oid = idx_oid);
 CREATE OR REPLACE TEMP MACRO pg_regclass(rel_name) AS
     coalesce(TRY_CAST(rel_name AS BIGINT), (SELECT c.oid FROM pg_catalog.pg_class c
-        WHERE c.relname = trim(regexp_extract(rel_name, '([^.]+)$', 1), '"') LIMIT 1));
+        WHERE c.relname = trim(regexp_extract(rel_name, '([^.]+)$', 1), '"')
+        -- that of the connected database, where an attached one has the name too
+        ORDER BY c.relnamespace IN (SELECT n.oid FROM pg_catalog.pg_namespace n) DESC LIMIT 1));
 CREATE OR REPLACE TEMP MACRO pg_regclass_in_schema(rel_name) AS
     (SELECT min(pintail_r.oid) FROM (
             SELECT database_name, schema_name, table_name, table_oid AS oid FROM pintaildb_tables()
@@ -277,7 +279,7 @@ CREATE OR REPLACE TEMP MACRO pg_stat_user_tables() AS TABLE
     FROM pintaildb_tables() t WHERE NOT t.internal AND t.database_name = pg_catalog.current_database();
 CREATE OR REPLACE TEMP MACRO information_schema_columns() AS TABLE
     SELECT * REPLACE ('pg_catalog' AS udt_schema, pg_column_type(data_type) AS udt_name, 'NO' AS is_identity)
-    FROM information_schema.columns;
+    FROM information_schema.columns WHERE table_catalog IN (pg_catalog.current_database(), 'temp', 'system');
 CREATE OR REPLACE TEMP MACRO information_schema_postgres_columns() AS TABLE
     SELECT * REPLACE (CASE udt_name WHEN 'bool' THEN 'boolean' WHEN 'int2' THEN 'smallint' WHEN 'int4' THEN 'integer'
         WHEN 'int8' THEN 'bigint' WHEN 'float4' THEN 'real' WHEN 'float8' THEN 'double precision'
@@ -307,6 +309,21 @@ const TABLES: &[&str] = &[
     "pg_description",
     "pg_stat_activity",
     "pg_stat_user_tables",
+];
+
+/// The views of `information_schema` besides `columns`, each with its column that names the database. PintailDB lists every
+/// attached database there, and Postgres only the connected one: its clients don't look at that column, and would take
+/// two tables of the same name for one. The session's temporary tables are in the database `temp`.
+const INFORMATION_SCHEMA: &[(&str, &str)] = &[
+    ("check_constraints", "constraint_catalog"),
+    ("constraint_column_usage", "table_catalog"),
+    ("constraint_table_usage", "table_catalog"),
+    ("key_column_usage", "table_catalog"),
+    ("referential_constraints", "constraint_catalog"),
+    ("schemata", "catalog_name"),
+    ("table_constraints", "table_catalog"),
+    ("tables", "table_catalog"),
+    ("views", "table_catalog"),
 ];
 
 /// The catalog tables PintailDB has nothing for, with their Postgres columns: each is an empty table macro, so the
@@ -1001,19 +1018,25 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token], settings: &Settings) -> Cow
             k += 1;
             continue;
         }
-        // information_schema.columns → information_schema_columns(), which also names the Postgres types
-        let columns = in_information_schema && !keeps_text && !after_dot && ident(k + 2) == "columns";
-        let (name_at, name, function) = if columns {
-            let function = if postgres_types {
-                "information_schema_postgres_columns"
-            } else {
-                "information_schema_columns"
-            };
-            (k + 2, "columns".to_string(), function.to_string())
-        } else {
-            (name_at, name.clone(), name)
+        // information_schema.tables → information_schema_tables(), and columns, which also names the Postgres types
+        let view = (in_information_schema && !keeps_text && !after_dot).then(|| ident(k + 2));
+        let view = view.filter(|view| view == "columns" || INFORMATION_SCHEMA.iter().any(|(known, _)| known == view));
+        let of_information_schema = view.is_some();
+        let (name_at, name, function) = match view {
+            Some(view) if view == "columns" && postgres_types => {
+                (k + 2, view, "information_schema_postgres_columns".to_string())
+            }
+            Some(view) => {
+                let function = format!("information_schema_{view}");
+                (k + 2, view, function)
+            }
+            None => (name_at, name.clone(), name),
         };
-        if !after_dot && (columns || is_table(&name)) && text(name_at + 1) != "(" && text(name_at + 1) != "." {
+        if !after_dot
+            && (of_information_schema || is_table(&name))
+            && text(name_at + 1) != "("
+            && text(name_at + 1) != "."
+        {
             // a table, where a FROM or JOIN names one
             let previous = if from > 0 { lower(from - 1) } else { String::new() };
             // after a comma, a quoted name alone is rather a column of the client's
@@ -1191,6 +1214,12 @@ pub fn setup(database: &str) -> String {
                 .collect::<Vec<_>>()
                 .join(", "),
         );
+    for (view, database) in INFORMATION_SCHEMA {
+        sql.push_str(&format!(
+            "CREATE OR REPLACE TEMP MACRO information_schema_{view}() AS TABLE SELECT * FROM information_schema.{view} \
+             WHERE {database} IN (pg_catalog.current_database(), 'temp', 'system');\n"
+        ));
+    }
     for (name, columns) in EMPTY_TABLES {
         let columns: Vec<String> = columns
             .split(", ")
@@ -1277,9 +1306,14 @@ mod tests {
             sql("CREATE VIEW v AS SELECT CAST(format('%I.%I', a, b) AS regclass)"),
             "CREATE VIEW v AS SELECT CAST(format('%I.%I', a, b) AS BIGINT)"
         );
+        assert_eq!(
+            sql(r#"SELECT t.table_name FROM "information_schema"."tables" t JOIN information_schema.schemata ON true"#),
+            "SELECT t.table_name FROM information_schema_tables() t JOIN information_schema_schemata() AS schemata ON true"
+        );
         for unchanged in [
             r#"SELECT "PG_CLASS" FROM "PG_CLASS""#,
-            "SELECT * FROM information_schema.tables",
+            "SELECT * FROM information_schema.character_sets",
+            "CREATE VIEW v AS SELECT * FROM information_schema.tables",
             "CREATE VIEW v AS SELECT format('%s', column_name) FROM information_schema.columns",
         ] {
             assert_eq!(sql(unchanged), unchanged);
