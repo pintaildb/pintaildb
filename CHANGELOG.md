@@ -78,8 +78,8 @@
 
 ### Fixes
 
-- Queries no longer miss rows that a `MERGE` added. After a `MERGE` that added rows and changed none of the old ones, filters,
-  `min`, `max`, `UPDATE` and `DELETE` could go past the new rows. A later `MERGE` could do so too.
+- Queries no longer miss rows that a `MERGE` added. After a `MERGE` that only added rows, filters, `min`, `max`, `UPDATE` and
+  `DELETE` could skip the new rows.
 
 ## 0.4.2
 
