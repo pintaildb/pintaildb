@@ -488,8 +488,8 @@ fn rows_that_repeat_a_string_share_its_copy() {
     }
 }
 
-/// `each_str` and `each_str_length` give what `str_at` gives for each row: of a flat vector, of a dictionary whole, sliced and over another
-/// one, and of a constant, with NULLs and both inlined and longer strings.
+/// `each_str` and `each_str_length` give what `str_at` gives for each row: of a flat vector, of a dictionary whole,
+/// sliced and over another one, and of a constant, with NULLs and both inlined and longer strings.
 #[test]
 fn each_string_is_that_at_its_row() {
     let mut flat = Vector::new(LogicalType::VARCHAR, 6);
