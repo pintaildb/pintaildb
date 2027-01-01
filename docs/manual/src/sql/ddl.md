@@ -2,7 +2,8 @@
 
 This page covers the statements that create, change and remove tables, views, schemas, sequences, indexes,
 types and macros, and the functions that list them. How to change the rows of a table is in
-[INSERT, UPDATE, DELETE and MERGE](dml.md).
+[INSERT, UPDATE, DELETE and MERGE](dml.md), and statements that run on their own when rows change are in
+[Triggers](triggers.md).
 
 ## CREATE TABLE
 

@@ -5,6 +5,9 @@ rows into groups as `GROUP BY` does. This page covers the `OVER` clause, window 
 `QUALIFY`. The functions themselves are listed in the [window function reference](../functions/window.md),
 and every [aggregate function](../functions/aggregate.md) can be used as a window function too.
 
+To find runs of rows that follow a pattern, such as a price that falls and then rises, see
+[MATCH_RECOGNIZE](match-recognize.md).
+
 The examples use daily sales of two regions:
 
 ```sql

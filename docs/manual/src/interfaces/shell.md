@@ -289,10 +289,10 @@ The prompt shows the database you work in, `memory` when no file is open, with i
 means that a transaction is open (`BEGIN` without `COMMIT` yet), a `!` that it failed and needs `ROLLBACK`:
 
 ```text,no-check
-memory D ATTACH 'shop.db'; USE shop;
-shop D BEGIN;
-shop* D COMMIT;
-shop D 
+memory> ATTACH 'shop.db'; USE shop;
+shop> BEGIN;
+shop*> COMMIT;
+shop> 
 ```
 
 A file's database has the file's name, without folder and ending. One you `ATTACH` appears only once `USE` makes it the current
@@ -317,7 +317,7 @@ first text in brackets are filled in each time:
 Write `\{` for a bracket itself. For example, a prompt with the time:
 
 ```text,no-check
-.prompt "{sql:SELECT strftime(now(), '%H:%M')} {setting:current_database} D "
+.prompt "{sql:SELECT strftime(now(), '%H:%M')} {setting:current_database}> "
 ```
 
 ### Load a file into a table
@@ -477,7 +477,7 @@ After each statement you type at the prompt, the shell prints how many rows it g
 time to show the result:
 
 ```text,no-check
-memory D INSERT INTO items FROM range(5);
+memory> INSERT INTO items FROM range(5);
 5 rows inserted in 3 ms
 ```
 
@@ -675,7 +675,7 @@ completes keywords, table and column names, functions, and file names inside quo
 second Tab lists them, each with its type or with what it is:
 
 ```text,no-check
-D SELECT * FROM items WHERE 
+memory> SELECT * FROM items WHERE 
 id      integer       "name"  varchar       price   decimal(6,2)
 ```
 
