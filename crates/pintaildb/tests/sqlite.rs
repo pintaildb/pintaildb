@@ -297,6 +297,53 @@ fn transactions_in_the_log() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+#[test]
+fn logs_that_are_damaged() {
+    // what counts is the same as for SQLite, and nothing is repaired, truncated or deleted
+    let directory = copies("damaged-log", &["wal.db", "wal.db-wal"]);
+    let (file, log) = (directory.join("wal.db"), directory.join("wal.db-wal"));
+    let (good_file, good) = (std::fs::read(&file).unwrap(), std::fs::read(&log).unwrap());
+    let sql = format!("FROM {} ORDER BY a", scan(&file, "t"));
+    let old: &[&str] = &["1|old", "2|old"];
+    let inserted: &[&str] = &["1|old", "2|old", "3|in the log"];
+    let all: &[&str] = &["1|changed", "2|old", "3|in the log"];
+    // a header of 32 bytes, then frames of 24 bytes and a page; the first two frames are the insert and the update
+    let frame = |number: usize| 32 + number * (24 + 4096);
+    let last = good.len() / (24 + 4096) - 1;
+    let mut con = connect();
+    let mut check = |bytes: &[u8], expected: &[&str], what: &str| {
+        std::fs::write(&log, bytes).unwrap();
+        assert_eq!(rows(&mut con, &sql), expected, "{what}");
+        assert!(std::fs::read(&log).unwrap() == bytes, "{what}: the log was written to");
+        assert!(
+            std::fs::read(&file).unwrap() == good_file,
+            "{what}: the database was written to"
+        );
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2, "{what}");
+    };
+    check(&good, all, "whole");
+    check(&[], old, "empty");
+    for (at, expected, what) in [
+        (1, old, "the mark of a log"),
+        (16, old, "the salt of the log"),
+        (24, old, "the checksum of the header"),
+        (frame(0) + 8, old, "the salt of the first frame"),
+        (frame(0) + 16, old, "the checksum of the first frame"),
+        (frame(0) + 124, old, "the page of the first frame"),
+        (frame(1) + 8, inserted, "the salt of the second frame"),
+        (frame(1) + 16, inserted, "the checksum of the second frame"),
+        (frame(1) + 124, inserted, "the page of the second frame"),
+        (frame(last) + 124, all, "a transaction without its commit"),
+    ] {
+        let mut bytes = good.clone();
+        bytes[at] ^= 1;
+        check(&bytes, expected, what);
+    }
+    check(&good[..frame(1) + 50], inserted, "cut in the second frame");
+    check(&good[..20], old, "cut in the header");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn log_beside_the_file_a_link_names() {
