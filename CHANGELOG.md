@@ -117,8 +117,8 @@
 - **`INSERT ... ON CONFLICT DO UPDATE` and `INSERT OR REPLACE` no longer lose rows that have the same key as an earlier row of the
   same statement.** Only the first row of each key counted, without an error: 1000 rows that each add 1 to a counter added 1. Now
   they are applied in the order of the input. The new values are also no longer calculated for rows that the `WHERE` leaves out,
-  and upserts that update many rows take about half the time
-  ([#550](https://github.com/pintaildb/pintaildb/pull/550)).
+  and upserts that update many rows take about half the time. If rows of the statement share a key, a `SET` that changes the key
+  is now an error ([#550](https://github.com/pintaildb/pintaildb/pull/550)).
 - `INSERT ... ON CONFLICT DO UPDATE` and `INSERT OR REPLACE` now set off the `UPDATE` triggers of the table too. Before, rows were
   updated without them, so a trigger that logs changes missed these
   ([#559](https://github.com/pintaildb/pintaildb/pull/559)).
@@ -134,6 +134,9 @@
   ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
 - A foreign key in a nested schema refers to the table of its own schema. Exports of older versions with such keys can be imported
   ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
+- **Numbers in a JSON column keep all their digits.** `COPY ... TO` a JSON file, `to_json`, `json_extract` and the other JSON
+  functions rounded numbers with more than about 16 digits, without an error: `12345678901234.56789` became
+  `12345678901234.568` ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
 - Views with `PIVOT` or a recursive CTE no longer keep the name of the database they were made in, so they also work when the file is
   attached under another name ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
 - `nextval` is refused in a read-only transaction, except for temporary sequences
