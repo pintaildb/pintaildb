@@ -1055,9 +1055,14 @@ fn pair_keys_of(first: &Vector, second: &Vector, count: usize) -> Vec<Option<Joi
 /// The value of each row of an integer `vector` as a word, or `None` for a NULL.
 fn words_of(vector: &Vector, count: usize) -> Vec<Option<u64>> {
     let format = vector.to_unified(count);
+    // flat values without NULLs, the usual keys: no selection or validity to look at per row
+    let plain = format.validity.all_valid() && matches!(format.sel, SelectionVector::Identity);
     macro_rules! words {
         ($t:ty) => {{
             let data = format.data::<$t>();
+            if plain {
+                return data[..count].iter().map(|&value| Some(value as u64)).collect();
+            }
             (0..count)
                 .map(|row| {
                     let index = format.sel.get(row);
@@ -2286,6 +2291,60 @@ impl FinishedBuild {
             );
         }
         groups
+    }
+
+    /// [`Self::find_all`] of integer keys as their words, of a build whose keys are [`JoinKey::Word`]s that are not in
+    /// an array ([`DenseKeys`]): gives `each` the partition and the group of each row's key in turn, with no
+    /// [`JoinKey`] made. The reads of a block of rows go out together: first those of their slots, then those of the
+    /// keys and the rows of the groups the slots name.
+    fn find_words(&self, words: &[Option<u64>], mut each: impl FnMut(Option<(usize, usize)>)) {
+        const BLOCK: usize = 64;
+        let partition_of = |hash| if self.partitioned { partition_of_hash(hash) } else { 0 };
+        let find = |partition: usize, hash: u64, word: u64| {
+            let Partition { table, keys, .. } = &self.partitions[partition];
+            let keys = keys.words().unwrap_or_default();
+            table.find(hash, |group| keys[group] == word).ok()
+        };
+        if self.cached {
+            for word in words {
+                each(word.and_then(|word| {
+                    let hash = hash_word(word);
+                    let partition = partition_of(hash);
+                    find(partition, hash, word).map(|group| (partition, group))
+                }));
+            }
+            return;
+        }
+        let mut hashes = [0; BLOCK];
+        // the group whose slot has the hash's upper half: nearly always that of the key, if it has one
+        let mut likely = [None; BLOCK];
+        for words in words.chunks(BLOCK) {
+            for (hash, word) in hashes.iter_mut().zip(words) {
+                if let Some(word) = word {
+                    *hash = hash_word(*word);
+                    self.partitions[partition_of(*hash)].table.prefetch(*hash);
+                }
+            }
+            for ((likely, &hash), word) in likely.iter_mut().zip(&hashes).zip(words) {
+                *likely = word.and_then(|_| {
+                    let partition = &self.partitions[partition_of(hash)];
+                    let group = partition.table.find(hash, |_| true).ok()?;
+                    partition.keys.prefetch(group);
+                    partition.prefetch_offsets(group);
+                    Some(group)
+                });
+            }
+            for ((&likely, &hash), word) in likely.iter().zip(&hashes).zip(words) {
+                each(word.zip(likely).and_then(|(word, group)| {
+                    let partition = partition_of(hash);
+                    let keys = self.partitions[partition].keys.words().unwrap_or_default();
+                    if keys[group] == word {
+                        return Some((partition, group));
+                    }
+                    find(partition, hash, word).map(|group| (partition, group))
+                }));
+            }
+        }
     }
 
     /// Asks for what [`Partition::rows`] reads for the probe rows ahead of `row`, whose groups are `groups`: where
@@ -3611,6 +3670,14 @@ impl PhysicalJoin {
     /// kind that is looked up one by one and each has one build row; `None` for the others.
     fn unique_pairs(&self, build: &FinishedBuild, kind: KeyKind, input: &DataChunk) -> Result<Option<MatchedRows>> {
         match (kind, &build.dense) {
+            (KeyKind::Word, None) if build.partitions.iter().all(|partition| partition.offsets.is_empty()) => {
+                let words = words_of(&execute(&self.conditions[0].left, input)?, input.len());
+                let mut right = Vec::with_capacity(words.len());
+                build.find_words(&words, |found| {
+                    right.push(found.map_or(u32::MAX, |(partition, group)| build.partitions[partition].rows[group]));
+                });
+                Ok(Some(matched_rows(right)))
+            }
             (KeyKind::Word, Some(dense)) => {
                 let Some(build_rows) = &dense.rows else {
                     return Ok(None);
@@ -3758,22 +3825,25 @@ impl PhysicalJoin {
                 let mut nulls = vec![false; input.len()];
                 let groups = if self.conditions.is_empty() {
                     Vec::new()
-                } else if let Some(dense) = &build.dense
-                    && key_kind(&self.conditions) == KeyKind::Word
-                    && !(defer && build.spilled.iter().any(|&spilled| spilled))
-                {
-                    // one integer key whose build keys are in an array: each row's word looks its group up there,
-                    // with no key of it made
+                } else if kind == KeyKind::Word && !(defer && build.spilled.iter().any(|&spilled| spilled)) {
+                    // one integer key: each row's word looks its group up, with no key of it made
                     let words = words_of(&execute(&self.conditions[0].left, input)?, input.len());
                     if self.join_type == JoinType::Mark && build.total_count > 0 && !self.refines_marks(build) {
                         for (null, word) in nulls.iter_mut().zip(&words) {
                             *null = word.is_none() || build.has_null_key;
                         }
                     }
-                    words
-                        .iter()
-                        .map(|word| word.and_then(|word| dense.find(word)))
-                        .collect()
+                    match &build.dense {
+                        Some(dense) => words
+                            .iter()
+                            .map(|word| word.and_then(|word| dense.find(word)))
+                            .collect(),
+                        None => {
+                            let mut groups = Vec::with_capacity(words.len());
+                            build.find_words(&words, |found| groups.push(found));
+                            groups
+                        }
+                    }
                 } else {
                     let mut keys = self.keys(input, |c| &c.left)?;
                     if defer && build.spilled.iter().any(|&spilled| spilled) {
@@ -5110,5 +5180,66 @@ mod tests {
         row.push(key.clone(), key_hash(&key), 0);
         assert!(DenseKeys::range(&[(row, Vec::new())]).is_none());
         assert!(DenseKeys::range(&[(keys(&[(0, 0), (1 << 40, 1)]), Vec::new())]).is_none());
+    }
+
+    /// Integer keys looked up as words find the groups that they find as [`JoinKey`]s: keys that are there and that are
+    /// not, NULLs, keys with one row and with several, in builds of few keys and of more than [`CACHED_KEYS`], in
+    /// partitions or not, and keys whose slots cannot be told apart.
+    #[test]
+    fn words_find_the_groups_of_their_keys() {
+        // the word of a hash: the steps of [`hash_word`] backwards
+        fn word_of(mut hash: u64) -> u64 {
+            let inverse = |x: u64| (0..6).fold(x, |y, _| y.wrapping_mul(2u64.wrapping_sub(x.wrapping_mul(y))));
+            hash ^= hash >> 33;
+            hash = hash.wrapping_mul(inverse(0xc4ce_b9fe_1a85_ec53));
+            hash ^= hash >> 33;
+            hash = hash.wrapping_mul(inverse(0xff51_afd7_ed55_8ccd));
+            hash ^ (hash >> 33)
+        }
+        assert_eq!(word_of(hash_word(12_345)), 12_345);
+        // hashes with the same upper half and the same last bits: same partition, first slot and slot contents
+        let alike = |i: u64| word_of((0x1234_5678 << 32) | (i << 24) | 77);
+        for count in [0usize, 1, 3000, CACHED_KEYS + 5000] {
+            for (repeats, partitioned) in [(1, false), (1, true), (3, false), (3, true)] {
+                let spread = |i: u64| hash_word(i + 1);
+                let mut words: Vec<u64> = (0..count as u64).map(|i| spread(i / repeats)).collect();
+                if count > 1 {
+                    words.extend((0..20).map(alike));
+                }
+                let mut build = JoinBuild::new(&[]);
+                build.partitioned = partitioned;
+                build.count = words.len();
+                for (row, &word) in words.iter().enumerate() {
+                    let hash = hash_word(word);
+                    let partition = if partitioned { partition_of_hash(hash) } else { 0 };
+                    build.keys[partition].push(JoinKey::Word(word), hash, row as u32);
+                }
+                let build = PhysicalJoin::finish_build(&mut build, 1, words.len(), false, false);
+                assert!(count < 2 || build.dense.is_none());
+                assert_eq!(build.cached, count <= 3000 || repeats == 3);
+                let probe: Vec<Option<u64>> = (0..5000u64)
+                    .map(|i| match i % 7 {
+                        0 => None,
+                        1 => Some(alike(i % 40)),
+                        2 => Some(i),
+                        _ => Some(spread(i * 31 % (count as u64 + 100))),
+                    })
+                    .collect();
+                let keys: Vec<Option<JoinKey>> = probe.iter().map(|word| word.map(JoinKey::Word)).collect();
+                if build.dense.is_none() {
+                    let mut found = Vec::new();
+                    build.find_words(&probe, |group| found.push(group));
+                    assert_eq!(found, build.find_all(&keys), "{count} keys, {repeats} each");
+                    for (word, group) in probe.iter().zip(&found) {
+                        let rows: Vec<u32> = group.map_or(Vec::new(), |(p, g)| build.partitions[p].rows(g).to_vec());
+                        if let Some(&row) = rows.first() {
+                            assert_eq!(Some(words[row as usize]), *word);
+                        } else {
+                            assert!(word.is_none_or(|word| count > 3000 || !words.contains(&word)));
+                        }
+                    }
+                }
+            }
+        }
     }
 }

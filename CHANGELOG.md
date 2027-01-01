@@ -69,6 +69,8 @@
 
 ### Performance
 
+- Joins on whole numbers that are far apart, such as IDs made from a hash, are faster: with 10,000 or 100,000 rows on the smaller
+  side they take less than half the time ([#515](https://github.com/pintaildb/pintaildb/issues/515)).
 - `GROUP BY` with one or two aggregates, and `COUNT(DISTINCT ...)`, take about half the time again, and much less memory, where
   some values come often and new ones keep coming, as in logs with many different texts. They had been slower since 0.1.5
   ([#558](https://github.com/pintaildb/pintaildb/pull/558)).
