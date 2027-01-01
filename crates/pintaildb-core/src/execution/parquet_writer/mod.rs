@@ -1,9 +1,9 @@
-// Ported from cpp-baseline/extension/parquet/parquet_writer.cpp, column_writer.cpp, writer/*.cpp and
+// Ported from duckdb/extension/parquet/parquet_writer.cpp, column_writer.cpp, writer/*.cpp and
 // include/writer/{templated_column_writer,parquet_write_stats,parquet_write_operators}.hpp @ rust-port-baseline
-// The GEOMETRY columns and GeoParquet metadata: ported from cpp-baseline/extension/parquet/parquet_geometry.cpp and
+// The GEOMETRY columns and GeoParquet metadata: ported from duckdb/extension/parquet/parquet_geometry.cpp and
 // include/parquet_geometry.hpp @ rust-port-baseline
 //
-//! The C++ baseline's own Parquet writer (`ParquetWriter`), so that files come out as C++ writes them: its choice of encodings,
+//! DuckDB's own Parquet writer (`ParquetWriter`), so that files come out as C++ writes them: its choice of encodings,
 //! dictionaries, pages, statistics and bloom filters, and its footer. A row group is written in the passes of
 //! `PrepareRowGroup`: analyze (build the dictionaries), prepare (levels and pages), write, and finalize.
 //!
@@ -298,7 +298,7 @@ impl Target {
     }
 }
 
-/// How a C++ baseline value becomes a [`Target`] (the operators of `parquet_write_operators.hpp`).
+/// How a DuckDB value becomes a [`Target`] (the operators of `parquet_write_operators.hpp`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Convert {
     I32,

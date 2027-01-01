@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/extension/tpcds @ rust-port-baseline
+// Ported from duckdb/extension/tpcds @ rust-port-baseline
 
-//! TPC-DS for pintail: a pure-Rust port of the C++ baseline's `tpcds` extension — the dsdgen data
-//! generator, the schema it fills, and the 99 queries with the answers the C++ baseline ships.
+//! TPC-DS for pintail: a pure-Rust port of DuckDB's `tpcds` extension — the dsdgen data
+//! generator, the schema it fills, and the 99 queries with the answers DuckDB ships.
 //!
 //! The crate has no SQL side; `CALL dsdgen(...)`, `PRAGMA tpcds(n)`, `tpcds_queries()` and
 //! `tpcds_answers()` are built on it elsewhere.
@@ -30,7 +30,7 @@
 //!   [`query_for_scale(n, sf)`](query_for_scale) (`GetQuery(query, sf)`, which scales the
 //!   thresholds of query 9 to the scale factor).
 //! - [`answer(sf, n)`](answer) (`DSDGenWrapper::GetAnswer`): the expected result of query `n` as
-//!   the pipe-separated text the C++ baseline embeds, for scale factors 0.01 and 1.
+//!   the pipe-separated text DuckDB embeds, for scale factors 0.01 and 1.
 //!   [`TPCDS_ANSWERS_SCALE_FACTORS`] are the scale factors C++'s `tpcds_answers()` lists.
 //!
 //! [`STANDARD_VECTOR_SIZE`]: pintaildb_common::STANDARD_VECTOR_SIZE

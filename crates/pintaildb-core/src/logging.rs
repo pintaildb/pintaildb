@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/src/logging/{log_manager,logger,log_storage,log_types}.cpp and
-// cpp-baseline/src/include/pintaildb/logging/{logging,log_type}.hpp @ rust-port-baseline
+// Ported from duckdb/src/logging/{log_manager,logger,log_storage,log_types}.cpp and
+// duckdb/src/include/duckdb/logging/{logging,log_type}.hpp @ rust-port-baseline
 //
-//! The C++ baseline's logging: a log manager per database holds the configuration and the storage of the
+//! DuckDB's logging: a log manager per database holds the configuration and the storage of the
 //! log, and loggers write entries to it under a registered context (database, connection or
 //! thread). A connection's logger is made anew for every statement, with the configuration of
 //! that moment, so a statement that turns logging on is not logged itself.

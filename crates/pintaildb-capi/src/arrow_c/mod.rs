@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/src/main/capi/v1/arrow-c.cpp, and pintaildb-c.cpp / result-c.cpp (the arrow options)
+// Ported from duckdb/src/main/capi/v1/arrow-c.cpp, and pintaildb-c.cpp / result-c.cpp (the arrow options)
 // @ rust-port-baseline
 
-//! The Arrow functions of the C API: results as Arrow arrays, the C++ baseline types and chunks to Arrow and back, and Arrow
+//! The Arrow functions of the C API: results as Arrow arrays, DuckDB types and chunks to Arrow and back, and Arrow
 //! streams and arrays registered as views a query can read.
 //!
 //! What pintail hands C is built with arrow-rs and passed through `arrow::ffi` (`FFI_ArrowSchema`,
@@ -116,7 +116,7 @@ pub unsafe extern "C" fn pintaildb_result_get_arrow_options(result: *mut pintail
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pintaildb_destroy_arrow_options(arrow_options: *mut pintaildb_arrow_options) {
-    // SAFETY: C passes options the C++ baseline made.
+    // SAFETY: C passes options DuckDB made.
     drop(unsafe { ffi::take(arrow_options) });
 }
 

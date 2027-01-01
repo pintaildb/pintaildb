@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/relation.cpp and cpp-baseline/src/main/relation/*.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/relation.cpp and duckdb/src/main/relation/*.cpp @ rust-port-baseline
 //
 //! Relations (`Relation`): queries built a step at a time, each step a query over the one before it, which run
 //! on a connection when asked for their rows.

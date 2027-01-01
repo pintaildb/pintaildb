@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/planner/binder/statement/bind_create_table.cpp (BindGeneratedColumns),
-// cpp-baseline/src/catalog/catalog_entry/column_dependency_manager.cpp and
-// cpp-baseline/src/parser/column_definition.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/binder/statement/bind_create_table.cpp (BindGeneratedColumns),
+// duckdb/src/catalog/catalog_entry/column_dependency_manager.cpp and
+// duckdb/src/parser/column_definition.cpp @ rust-port-baseline
 //
 //! Generated columns. They are not stored: a reference to one binds its expression instead.
 
@@ -132,8 +132,8 @@ impl Binder<'_> {
     }
 
     /// The generated columns of a table of `database` use its macros and types without its name. A statement binds
-    /// them where it reads the column, so they get the name unless that is the connection's default database. (The C++
-    /// baseline does not find them there.)
+    /// them where it reads the column, so they get the name unless that is the connection's default database. (DuckDB
+    /// does not find them there.)
     pub(super) fn name_own_entries(
         &self,
         binding: &mut Binding,

@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/planner/expression/*.cpp and
-// cpp-baseline/src/include/pintaildb/planner/{column_binding,expression}.hpp @ rust-port-baseline
+// Ported from duckdb/src/planner/expression/*.cpp and
+// duckdb/src/include/duckdb/planner/{column_binding,expression}.hpp @ rust-port-baseline
 //
 //! Bound expressions (`Expression` and its `Bound*Expression` subclasses): resolved names, a
 //! known return type, and functions and casts chosen. Like the AST, the C++ class hierarchy is
@@ -78,7 +78,7 @@ pub enum SubqueryKind {
     Any(ComparisonOp),
 }
 
-/// A subquery (`BoundSubqueryExpression`). The C++ baseline plans it into the query with a join, which
+/// A subquery (`BoundSubqueryExpression`). DuckDB plans it into the query with a join, which
 /// for a correlated one takes flattening it. `planner::subquery` does that where it can. The rest
 /// stay a plan of their own, which runs once for each combination of values of its correlated
 /// columns, with them as constants.

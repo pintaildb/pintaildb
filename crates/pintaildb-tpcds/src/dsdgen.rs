@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen.cpp and dsdgen_helpers.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen.cpp and dsdgen_helpers.cpp @ rust-port-baseline
 
 //! `DSDGenWrapper::DSDGen`: generates the rows of every table, in order, as `DataChunk`s.
 

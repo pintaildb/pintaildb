@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/extension/core_functions/scalar/{list/list_value,array/array_value,map/map}.cpp
-// and cpp-baseline/src/function/scalar/{struct/struct_pack,struct/struct_extract,list/list_extract}.cpp
+// Ported from duckdb/extension/core_functions/scalar/{list/list_value,array/array_value,map/map}.cpp
+// and duckdb/src/function/scalar/{struct/struct_pack,struct/struct_extract,list/list_extract}.cpp
 // @ rust-port-baseline
 //
 //! The functions that build nested values and take them apart. Their types depend on their

@@ -402,7 +402,7 @@ fn attaches_remote_database_files_read_only() {
     }
     let server = TestServer::start();
     server.put("bucket/db/big.pintaildb", std::fs::read(&local).unwrap());
-    // (data/storage/block_size_16kb.db of the C++ baseline)
+    // (data/storage/block_size_16kb.db of DuckDB)
     server.put(
         "bucket/db/cpp.db",
         include_bytes!("fixtures/block_size_16kb.db").to_vec(),
@@ -1927,7 +1927,7 @@ fn sse_c_keys_go_with_object_requests_only() {
     assert!(take().is_empty());
 }
 
-/// `s3_url_scheme_aliases` (the C++ baseline's `test/sql/secrets/s3_url_scheme_aliases.test` and
+/// `s3_url_scheme_aliases` (DuckDB's `test/sql/secrets/s3_url_scheme_aliases.test` and
 /// `scheme_alias_isolation_test.cpp`): schemes served as plain S3, which need a secret scoped to them and an endpoint.
 #[test]
 fn url_scheme_aliases_are_served_as_s3() {

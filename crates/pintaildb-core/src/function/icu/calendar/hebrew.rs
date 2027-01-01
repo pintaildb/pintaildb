@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/datetime/hebrew.cpp and include/hebrew.hpp @ rust-port-baseline
+// Ported from duckdb/extension/icu/datetime/hebrew.cpp and include/hebrew.hpp @ rust-port-baseline
 
 //! The Hebrew calendar (`HebrewCalendar`): a lunisolar calendar in which seven years of every nineteen gain a leap
 //! month, and in which the length of two of the months varies so that the year does not start on a day the

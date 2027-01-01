@@ -1,4 +1,4 @@
-//! The C++ baseline's tests call its functions and expect its messages by the baseline's own names
+//! DuckDB's tests call its functions and expect its messages by its own names
 //! (its system functions, its C API, its product name); PintailDB has renamed them. The map is
 //! `tools/sqllogictest/names.tsv`: before a test runs on pintail, the names it lists are
 //! replaced by PintailDB's in the test's SQL, its expected errors and its expected results.
@@ -9,7 +9,7 @@
 //!   (`.<name>_extension`), which is the engine's, nor the files the engine names itself, such as the
 //!   `<name>_log_entries.csv` that file log storage writes in the directory it is given;
 //! - the product name on its own, written as a value: in a string literal of the SQL, or in an
-//!   expected result (`SELECT 'name'`, the `created_by` of a Parquet file the baseline wrote). Only
+//!   expected result (`SELECT 'name'`, the `created_by` of a Parquet file DuckDB wrote). Only
 //!   names made with it (`<name>_tables`) are values that come from the engine. One value names the
 //!   engine all the same: the `<name>:` prefix of a path, which ATTACH reads as the type of the
 //!   database (`DBPathAndType::ExtractExtensionPrefix`); at the start of a string literal it is
@@ -152,7 +152,7 @@ fn translate_into(text: &str, words: Words, out: &mut String) -> bool {
     changed
 }
 
-/// `text` with the baseline's names replaced by PintailDB's.
+/// `text` with DuckDB's names replaced by PintailDB's.
 pub fn translate(text: &str, words: Words) -> Cow<'_, str> {
     let mut out = String::with_capacity(text.len());
     if translate_into(text, words, &mut out) {
@@ -176,7 +176,7 @@ pub fn reads_user_name(sql: &str) -> bool {
     })
 }
 
-/// A line of a query's expected result with the baseline's names replaced ([`Words::Compound`]),
+/// A line of a query's expected result with DuckDB's names replaced ([`Words::Compound`]),
 /// and, when the query reads the user name, the product name in a value of its own too.
 pub fn translate_result(line: &str, user_name: bool) -> Cow<'_, str> {
     let line = translate(line, Words::Compound);
@@ -214,7 +214,7 @@ fn is_storage_type(before: &str, literal: &str) -> bool {
     before[name_start..].to_ascii_lowercase().ends_with("type")
 }
 
-/// SQL text with the baseline's names replaced: all of them outside string literals, only
+/// SQL text with DuckDB's names replaced: all of them outside string literals, only
 /// [`Words::Literal`] inside them.
 pub fn translate_sql(sql: &str) -> Cow<'_, str> {
     let mut out = String::with_capacity(sql.len());
@@ -246,7 +246,7 @@ pub fn translate_sql(sql: &str) -> Cow<'_, str> {
 mod tests {
     use super::*;
 
-    /// The baseline's spelling of a PintailDB name, from the map itself, so this file names none.
+    /// DuckDB's spelling of a PintailDB name, from the map itself, so this file names none.
     fn baseline(pintail: &str) -> &'static str {
         names()
             .iter()

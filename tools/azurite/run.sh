@@ -4,7 +4,7 @@
 # its scripts/env_azurite.
 #
 # Usage: tools/azurite/run.sh <azure extension checkout> [test file ...]
-#   The checkout is the azure extension's repository at the commit cpp-baseline/.github/config/extensions/azure.cmake
+#   The checkout is the azure extension's repository at the commit duckdb/.github/config/extensions/azure.cmake
 #   pins (it has test/sql and data/). Azurite must already listen on 127.0.0.1:28000, for example:
 #     npm install --prefix <dir> azurite
 #     <dir>/node_modules/.bin/azurite-blob --blobHost 127.0.0.1 --blobPort 28000 --location <dir>/data \

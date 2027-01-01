@@ -1,4 +1,4 @@
-// Ported from cpp-baseline-httpfs/src/s3/s3_provider.cpp (`ReadObjectVersion`, `ParseVersionValue`,
+// Ported from duckdb-httpfs/src/s3/s3_provider.cpp (`ReadObjectVersion`, `ParseVersionValue`,
 // `GetVersionQueryParameter`, `ApplyReadCondition`, `GetVersionTag`), s3fs.cpp (`S3FileHandle::BuildReadConfig`,
 // `S3FileHandle::ReadObjectVersion`), s3_request.cpp (`S3FileSystem::ValidateResponseVersion`, the read condition of
 // `CreateHeaders`) and src/http/http_request.cpp (`ThrowIfReadConditionFailed`) @ rust-port-baseline

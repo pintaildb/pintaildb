@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/json/json_functions/json_serialize_plan.cpp @ rust-port-baseline
+// Ported from duckdb/extension/json/json_functions/json_serialize_plan.cpp @ rust-port-baseline
 //
 //! `json_serialize_plan`: the logical plans of the statements of a SQL text, as JSON. Planning needs the
 //! catalog, which function callbacks do not have, so a constant SQL text is planned while binding the call,
@@ -113,7 +113,7 @@ impl Binder<'_> {
                 logical = stack::with_levels(binder.levels_below(), || optimize(logical, self.options.optimizer));
                 crate::optimizer::join_order::take_error()?;
             }
-            // what the C++ baseline's projection pushdown leaves of a scan of a collection
+            // what DuckDB's projection pushdown leaves of a scan of a collection
             let chunk_columns = if optimize_plan {
                 plan::compact_table_scans(&mut logical);
                 plan::chunk_get_columns(&mut logical)

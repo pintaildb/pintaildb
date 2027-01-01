@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/catalog/catalog_entry/trigger_catalog_entry.cpp and
-// cpp-baseline/src/include/pintaildb/common/enums/trigger_type.hpp @ rust-port-baseline
+// Ported from duckdb/src/catalog/catalog_entry/trigger_catalog_entry.cpp and
+// duckdb/src/include/duckdb/common/enums/trigger_type.hpp @ rust-port-baseline
 //
 //! `TriggerCatalogEntry`: a trigger, kept in the schema of its table.
 

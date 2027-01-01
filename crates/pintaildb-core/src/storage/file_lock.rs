@@ -1,5 +1,5 @@
 //! The lock a database file is held with while it is open: `FileSystem::OpenFile` with `FileLockType::WRITE_LOCK`
-//! (or `READ_LOCK` read-only) in cpp-baseline/src/common/local_file_system.cpp @ rust-port-baseline.
+//! (or `READ_LOCK` read-only) in duckdb/src/common/local_file_system.cpp @ rust-port-baseline.
 //!
 //! Another process can't open the file for writing while it is open here, nor at all while it is open here for
 //! writing: two writers would each write blocks the other thinks are free, and the file would be corrupt. C++ takes a

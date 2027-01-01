@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/w_customer.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/w_customer.cpp @ rust-port-baseline
 
 //! The `customer` table.
 

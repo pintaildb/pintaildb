@@ -1,4 +1,4 @@
-//! The transformer and the C++ baseline-style SQL rendering (`ToString`).
+//! The transformer and DuckDB-style SQL rendering (`ToString`).
 
 fn render(sql: &str) -> String {
     let statements = pintaildb_parser::parse_ast(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));

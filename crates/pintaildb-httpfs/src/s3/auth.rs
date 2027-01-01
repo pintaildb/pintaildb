@@ -1,6 +1,6 @@
-// Ported from cpp-baseline-httpfs/src/s3/s3_auth.cpp, s3_provider.cpp and s3_request.cpp (`S3HeaderBuilder`,
-// `S3RequestUtil::CreateHeaders`, `GetError`), and cpp-baseline/src/main/http/http_util.cpp (`CreateSignatureV4`), at the
-// commit ../cpp-baseline pins (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
+// Ported from duckdb-httpfs/src/s3/s3_auth.cpp, s3_provider.cpp and s3_request.cpp (`S3HeaderBuilder`,
+// `S3RequestUtil::CreateHeaders`, `GetError`), and duckdb/src/main/http/http_util.cpp (`CreateSignatureV4`), at the
+// commit DuckDB pins (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
 //
 //! Who an S3 request is from and where it goes: the provider of a URL's scheme (S3, GCS, R2), the credentials and
 //! endpoint read from the best secret for the path and the `s3_*` settings (`S3AuthResolver`), and the headers that
@@ -142,7 +142,7 @@ fn match_routed_url(url: &str) -> Result<Route> {
     })
 }
 
-/// `EXTENSION_FILE_PREFIXES` of the C++ baseline: the schemes another file system (or extension) serves.
+/// `EXTENSION_FILE_PREFIXES` of DuckDB: the schemes another file system (or extension) serves.
 const EXTENSION_FILE_PREFIXES: [&str; 12] = [
     "http://", "https://", "s3://", "s3a://", "s3n://", "gcs://", "gs://", "r2://", "azure://", "az://", "abfss://",
     "hf://",

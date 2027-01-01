@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/core_functions/scalar/debug/index_key.cpp @ rust-port-baseline
+// Ported from duckdb/extension/core_functions/scalar/debug/index_key.cpp @ rust-port-baseline
 //
 //! `index_key(path, keys...)`: the ART key that an index of a table makes of the key values.
 

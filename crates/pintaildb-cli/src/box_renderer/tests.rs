@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/box_renderer.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/box_renderer.cpp @ rust-port-baseline
 //
 //! The box renderer's output compared with that of the C++ shell (`pintaildb --batch`, v1.5.6), with the
 //! settings the shell passes in batch mode.

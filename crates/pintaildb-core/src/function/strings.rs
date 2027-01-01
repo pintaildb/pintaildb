@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/function/scalar/string/*.cpp and
-// cpp-baseline/extension/core_functions/scalar/string/*.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/scalar/string/*.cpp and
+// duckdb/extension/core_functions/scalar/string/*.cpp @ rust-port-baseline
 //
 //! The string functions. They run row by row over `Value`s; the vectorized loops come with
 //! Phase 13. Lengths count characters, except in the `_grapheme` functions.
@@ -461,7 +461,7 @@ fn ascii(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
-// Ported from cpp-baseline/extension/core_functions/scalar/string/parse_formatted_bytes.cpp @ rust-port-baseline
+// Ported from duckdb/extension/core_functions/scalar/string/parse_formatted_bytes.cpp @ rust-port-baseline
 /// `parse_formatted_bytes('1.5 KiB')`: the bytes a size as `memory_limit` spells it stands for.
 fn parse_formatted_bytes(args: &DataChunk, result: &mut Vector) -> Result<()> {
     strict_rows(args, result, |row| {

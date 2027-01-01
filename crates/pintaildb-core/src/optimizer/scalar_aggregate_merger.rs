@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/scalar_aggregate_merger.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/scalar_aggregate_merger.cpp @ rust-port-baseline
 //
 //! `ScalarAggregateMerger` (`SCALAR_AGGREGATE_MERGE`): sibling leaves of a cross product that are
 //! ungrouped aggregates over filters over the same table(s) become one aggregate over one scan,

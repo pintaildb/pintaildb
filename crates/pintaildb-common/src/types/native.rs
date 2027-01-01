@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/include/pintaildb/common/types.hpp (GetTypeId / list_entry_t)
+// Ported from duckdb/src/include/duckdb/common/types.hpp (GetTypeId / list_entry_t)
 // @ rust-port-baseline
 
 use super::{Date, Interval, PhysicalType, StringT, Time, TimeTz, Timestamp};

@@ -1,5 +1,5 @@
 //! `md5`, `md5_number`, `sha1`, `sha256`, `hex` and `to_base64`: around the sizes where a digest takes another block, and
-//! over the kinds of vectors an argument comes in. The expected text comes from the C++ baseline v2.0.1.
+//! over the kinds of vectors an argument comes in. The expected text comes from DuckDB v2.0.1.
 
 use pintaildb::Database;
 

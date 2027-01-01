@@ -1,4 +1,4 @@
-//! Reads files written by the real the C++ baseline and compares every row with what the C++ baseline read from them.
+//! Reads files written by the real DuckDB and compares every row with what DuckDB read from them.
 //! `tests/fixtures/generate.sh` makes both.
 
 mod common;
@@ -26,7 +26,7 @@ fn connect(file: &str) -> Connection {
     Database::open(fixture(file), true).unwrap().connect().unwrap()
 }
 
-/// `SELECT *` as text, with the C++ baseline's `-list` format.
+/// `SELECT *` as text, with DuckDB's `-list` format.
 fn rows(connection: &mut Connection, table: &str) -> Vec<String> {
     let columns = connection.query(&format!("SELECT * FROM {table} LIMIT 0")).unwrap();
     let casts: Vec<String> = columns.names.iter().map(|c| format!("\"{c}\"::VARCHAR")).collect();
@@ -162,12 +162,12 @@ fn column(connection: &mut Connection, sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// What `pintaildb_views()` says is the query rendered from what the file holds. The C++ baseline renders that
+/// What `pintaildb_views()` says is the query rendered from what the file holds. DuckDB renders that
 /// from its own reading of the file, so the two agree only if the trees do. Files for v1.0.0 don't
 /// say all of what this compares, such as which joins are explicit or the syntax of a lambda.
 #[test]
 fn stored_queries_render_as_in_pintaildb() {
-    // the CLI that writes the fixtures is older than the baseline, whose `ToString` differs here
+    // the CLI that writes the fixtures is older than the pinned DuckDB, whose `ToString` differs here
     const RENDERING: [(&str, &str); 10] = [
         ("\"DATE\"", "DATE"),
         ("\"mood\"", "mood"),
@@ -190,7 +190,7 @@ fn stored_queries_render_as_in_pintaildb() {
             "FROM base AS a NATURAL INNER JOIN other",
             "FROM (base AS a NATURAL INNER JOIN other)",
         ),
-        // the literal of a DOUBLE constant reads back as a DECIMAL (`LiteralOrCast` of the baseline)
+        // the literal of a DOUBLE constant reads back as a DECIMAL (`LiteralOrCast` of the pinned DuckDB)
         (" 1000.0 AS e", " CAST(1000.0 AS DOUBLE) AS e"),
     ];
     let bytes = std::fs::read_to_string(fixture("views_sql.expected")).unwrap();
@@ -292,7 +292,7 @@ fn expected_rows(name: &str) -> Vec<String> {
     bytes.lines().map(String::from).collect()
 }
 
-/// The tables as the C++ baseline has them after it replays the same log: inserts, deletes and updates, large
+/// The tables as DuckDB has them after it replays the same log: inserts, deletes and updates, large
 /// inserts that went to the file ahead of the commit, and every column type.
 #[test]
 fn write_ahead_logs_are_replayed() {

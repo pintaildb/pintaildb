@@ -1,4 +1,4 @@
-//! Renders generated chunks as the pipe-separated text the C++ baseline's dsdgen writes: one line
+//! Renders generated chunks as the pipe-separated text DuckDB's dsdgen writes: one line
 //! per row, columns separated by `|`, NULL as nothing.
 
 use pintaildb_common::types::Date;

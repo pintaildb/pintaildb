@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/core_functions/scalar/generic/binning.cpp @ rust-port-baseline
+// Ported from duckdb/extension/core_functions/scalar/generic/binning.cpp @ rust-port-baseline
 //
 //! `equi_width_bins(min, max, bin_count, nice_rounding)`: the upper boundaries of `bin_count` bins
 //! of equal width between `min` and `max`, made round when `nice_rounding` asks for it.

@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/src/execution/operator/join/{physical_cross_product,physical_hash_join,
+// Ported from duckdb/src/execution/operator/join/{physical_cross_product,physical_hash_join,
 // physical_blockwise_nl_join,physical_nested_loop_join,physical_piecewise_merge_join,
 // physical_iejoin,physical_range_join,physical_comparison_join}.cpp and
-// cpp-baseline/src/execution/physical_plan/plan_comparison_join.cpp @ rust-port-baseline
+// duckdb/src/execution/physical_plan/plan_comparison_join.cpp @ rust-port-baseline
 //
 //! Joins. The right child is the build side: it is gathered first (sink), and then the left
 //! child's chunks stream through the join (operator). RIGHT and FULL joins emit the build rows
@@ -3912,7 +3912,7 @@ impl PhysicalJoin {
                     Some((sel, matched)) => (0..*matched).map(|i| (left[sel.get(i)], right[sel.get(i)])).collect(),
                     None => left.iter().copied().zip(right.iter().copied()).collect(),
                 };
-                // the baseline's chains put the last row built first, so the match it keeps is the last one
+                // DuckDB's chains put the last row built first, so the match it keeps is the last one
                 for (left, right) in pairs_found {
                     let slot = &mut probe.single[left as usize];
                     if slot.is_some() && self.error_on_multiple_rows {

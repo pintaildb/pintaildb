@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/src/optimizer/compressed_materialization.cpp,
-// cpp-baseline/src/optimizer/compressed_materialization/compress_order.cpp,
-// cpp-baseline/src/optimizer/compressed_materialization/compress_aggregate.cpp and
-// cpp-baseline/src/function/scalar/compressed_materialization/compress_integral.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/compressed_materialization.cpp,
+// duckdb/src/optimizer/compressed_materialization/compress_order.cpp,
+// duckdb/src/optimizer/compressed_materialization/compress_aggregate.cpp and
+// duckdb/src/function/scalar/compressed_materialization/compress_integral.cpp @ rust-port-baseline
 //
 //! `CompressedMaterialization` (`COMPRESSED_MATERIALIZATION`): an operator that materializes its
 //! input (an ORDER BY, the groups of an aggregate) does so on narrower values where the statistics

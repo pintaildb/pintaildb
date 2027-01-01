@@ -2,7 +2,7 @@
 //! server (`pintaildb_azure::test_server`), which checks every request's Shared Key signature or bearer token: the
 //! connection string as a setting and in a secret, a secret's scope, the `azure` secret's providers and their
 //! output, globs over paged listings, block blob writes and ADLS Gen2 appends, tokens of a service principal and a
-//! managed identity, and the C++ baseline's errors.
+//! managed identity, and DuckDB's errors.
 
 use pintaildb::Database;
 use pintaildb_azure::test_server::{CLIENT_SECRET, TestServer};

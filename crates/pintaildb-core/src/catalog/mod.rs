@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/src/catalog/{catalog,catalog_set}.cpp,
-// cpp-baseline/src/catalog/catalog_entry/{duck_schema_entry,macro_catalog_entry,sequence_catalog_entry,
+// Ported from duckdb/src/catalog/{catalog,catalog_set}.cpp,
+// duckdb/src/catalog/catalog_entry/{duck_schema_entry,macro_catalog_entry,sequence_catalog_entry,
 // table_catalog_entry,view_catalog_entry}.cpp and
-// cpp-baseline/src/common/exception/catalog_exception.cpp @ rust-port-baseline
+// duckdb/src/common/exception/catalog_exception.cpp @ rust-port-baseline
 //
 //! The catalog: schemas with their tables and views, in memory. Names are case-insensitive and keep the
 //! case they were created with. A transaction works on a copy of all of it: see `fork`.
@@ -142,7 +142,7 @@ pub fn default_schema() -> String {
 pub fn search_schemas() -> Vec<String> {
     SEARCH_PATH.with(|path| path.borrow().schemas.clone())
 }
-/// Where temporary objects live, ahead of the other schemas on the search path. The C++ baseline has a
+/// Where temporary objects live, ahead of the other schemas on the search path. DuckDB has a
 /// `temp` catalog per connection; here it is one schema, which connections share.
 pub const TEMP_SCHEMA: &str = "temp";
 /// `DEFAULT_ROW_GROUP_SIZE`.
@@ -2654,7 +2654,7 @@ pub struct SequenceData {
     pub start_value: i64,
 }
 
-/// A sequence (`SequenceCatalogEntry`). Its values are not transactional, as in the C++ baseline.
+/// A sequence (`SequenceCatalogEntry`). Its values are not transactional, as in DuckDB.
 #[derive(Debug)]
 pub struct SequenceCatalogEntry {
     pub name: String,

@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/function/table/query_function.cpp,
-// cpp-baseline/src/function/table/repeat.cpp, cpp-baseline/src/function/table/repeat_row.cpp,
-// cpp-baseline/src/function/table/unnest.cpp and cpp-baseline/src/function/table/checkpoint.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/table/query_function.cpp,
+// duckdb/src/function/table/repeat.cpp, duckdb/src/function/table/repeat_row.cpp,
+// duckdb/src/function/table/unnest.cpp and duckdb/src/function/table/checkpoint.cpp @ rust-port-baseline
 //
 //! The table functions that are a query in disguise. C++ gives several of them a `bind_replace`
 //! that turns the call into a subquery; the rest are the same here, because a subquery brings

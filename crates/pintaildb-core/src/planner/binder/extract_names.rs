@@ -1,6 +1,6 @@
 // Ported from the `BindingMode::EXTRACT_NAMES` and `EXTRACT_QUALIFIED_NAMES` parts of
-// cpp-baseline/src/planner/binder/tableref/bind_basetableref.cpp, cpp-baseline/src/planner/binder.cpp (`AddTableName`) and
-// cpp-baseline/src/planner/binder/expression/bind_{columnref,function}_expression.cpp @ rust-port-baseline
+// duckdb/src/planner/binder/tableref/bind_basetableref.cpp, duckdb/src/planner/binder.cpp (`AddTableName`) and
+// duckdb/src/planner/binder/expression/bind_{columnref,function}_expression.cpp @ rust-port-baseline
 //
 //! Binding a statement only for the names of the tables it reads (`ClientContext::GetTableNames`, which
 //! `pintaildb_get_table_names` calls): each table, or name the catalog does not have, is noted and bound as a dummy

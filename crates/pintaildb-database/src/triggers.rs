@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/planner/binder/statement/bind_create.cpp (`BindCreateTriggerInfo`),
-// cpp-baseline/src/planner/binder/query_node/bind_trigger_expansion.cpp and
-// cpp-baseline/src/catalog/catalog_entry/trigger_catalog_entry.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/binder/statement/bind_create.cpp (`BindCreateTriggerInfo`),
+// duckdb/src/planner/binder/query_node/bind_trigger_expansion.cpp and
+// duckdb/src/catalog/catalog_entry/trigger_catalog_entry.cpp @ rust-port-baseline
 //
 //! Triggers: CREATE TRIGGER and DROP TRIGGER, and running them around an INSERT, UPDATE or DELETE.
 //!

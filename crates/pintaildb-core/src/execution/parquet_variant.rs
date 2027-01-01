@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/common/types/variant/{variant_binary_decoder,parquet_variant_iterator}.cpp and
-// cpp-baseline/extension/parquet/reader/variant_column_reader.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/types/variant/{variant_binary_decoder,parquet_variant_iterator}.cpp and
+// duckdb/extension/parquet/reader/variant_column_reader.cpp @ rust-port-baseline
 //
 //! Reading the Parquet VARIANT encoding: a `metadata` dictionary of keys and a `value` in the binary
 //! encoding of the spec, which shredding splits into `typed_value` columns.
@@ -355,7 +355,7 @@ fn bytes_at(array: &dyn Array, row: usize) -> Option<&[u8]> {
     })
 }
 
-/// The C++ baseline type of a shredded leaf: as the reader has it, but a TIMESTAMP_NS in UTC keeps its nanoseconds.
+/// The DuckDB type of a shredded leaf: as the reader has it, but a TIMESTAMP_NS in UTC keeps its nanoseconds.
 fn leaf_type(field: &Field) -> Result<LogicalType> {
     if let DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) = field.data_type() {
         return Ok(LogicalType::new(LogicalTypeId::TimestampTzNs));

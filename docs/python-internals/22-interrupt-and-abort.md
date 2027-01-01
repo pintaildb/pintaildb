@@ -188,7 +188,7 @@ after 22005 rows: InterruptException INTERRUPT Error: Interrupted!
 ## Step 6: `con.abort()`
 
 [`abort` in lib.rs](../../crates/pintaildb-python/src/lib.rs) calls `stop_stream`, then drops the result. It
-follows the C++ baseline's `DbapiResult::Abort`. `stop_stream` takes the active stream and calls
+follows DuckDB's `DbapiResult::Abort`. `stop_stream` takes the active stream and calls
 [`ActiveStream::stop` in stream.rs](../../crates/pintaildb-python/src/stream.rs). If the query thread has not
 finished, `stop` closes the channel and then joins the thread with the GIL released. The query's next send fails
 with `reader_stopped`, the engine's error for "the reader went away", which ends the query **without** failing

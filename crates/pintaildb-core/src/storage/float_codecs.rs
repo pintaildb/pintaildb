@@ -1,5 +1,5 @@
-//! Ported from cpp-baseline/src/include/pintaildb/storage/compression/{chimp,patas}/ (chimp_scan.hpp,
-//! patas_scan.hpp, algorithm/*.hpp) and cpp-baseline/src/storage/compression/{chimp/chimp.cpp,patas.cpp}
+//! Ported from duckdb/src/include/duckdb/storage/compression/{chimp,patas}/ (chimp_scan.hpp,
+//! patas_scan.hpp, algorithm/*.hpp) and duckdb/src/storage/compression/{chimp/chimp.cpp,patas.cpp}
 //! @ rust-port-baseline.
 //!
 //! The scans of the Chimp and Patas segments of FLOAT and DOUBLE columns. C++ no longer writes

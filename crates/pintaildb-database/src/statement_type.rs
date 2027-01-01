@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/include/pintaildb/common/enums/statement_type.hpp @ rust-port-baseline
+// Ported from duckdb/src/include/duckdb/common/enums/statement_type.hpp @ rust-port-baseline
 
 //! The type of a statement (`StatementType`) and what its result holds (`StatementReturnType`), as the C API
 //! reports them for a result or a prepared statement.

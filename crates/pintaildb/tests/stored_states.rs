@@ -152,7 +152,7 @@ fn combined_bits_and_top_values() {
     );
 }
 
-/// As the C++ baseline does: such a state could be stored, but not read.
+/// As DuckDB does: such a state could be stored, but not read.
 #[test]
 fn states_without_a_type_are_not_exported() {
     let mut c = Database::open_in_memory().unwrap().connect().unwrap();
@@ -307,7 +307,7 @@ fn collated_states_have_their_key() {
     // the result keeps its collation
     let result = "SELECT finalize(max(x COLLATE NOCASE) EXPORT_STATE) = 'z' FROM t";
     assert_eq!(rows(&mut c, result), [["true"]]);
-    // the types are those of the C++ baseline
+    // the types are those of DuckDB
     for (aggregate, signature) in [
         ("max(x::VARIANT)", "get_type(NULL::VARIANT), get_type(NULL::BLOB)"),
         (
@@ -341,7 +341,7 @@ fn collated_states_have_their_key() {
     assert_eq!(rows(&mut c, default), [["a", "a"]]);
 }
 
-/// The keys version 2.0.1 of the C++ baseline gives numbers in VARIANTs differ from those of later versions.
+/// The keys version 2.0.1 of DuckDB gives numbers in VARIANTs differ from those of later versions.
 #[test]
 fn variant_keys_of_2_0_1_combine_with_new_ones() {
     let mut c = Database::open_in_memory().unwrap().connect().unwrap();

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/types/vector_buffer.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/types/vector_buffer.cpp @ rust-port-baseline
 
 use crate::types::{NativeType, StringHeap, StringT};
 use parking_lot::Mutex;

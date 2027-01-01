@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/threading-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/threading-c.cpp @ rust-port-baseline
 
 //! Running the tasks of a database on threads of the client (`pintaildb_execute_tasks`, `pintaildb_task_state`).
 //!

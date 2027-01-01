@@ -1,23 +1,23 @@
-// Ported from cpp-baseline/src/storage/serialization/serialize_logical_operator.cpp,
-// serialize_expression.cpp, serialize_nodes.cpp, cpp-baseline/src/planner/operator/logical_get.cpp,
+// Ported from duckdb/src/storage/serialization/serialize_logical_operator.cpp,
+// serialize_expression.cpp, serialize_nodes.cpp, duckdb/src/planner/operator/logical_get.cpp,
 // logical_column_data_get.cpp, logical_copy_to_file.cpp and
-// cpp-baseline/src/include/pintaildb/function/function_serialization.hpp @ rust-port-baseline
+// duckdb/src/include/duckdb/function/function_serialization.hpp @ rust-port-baseline
 //
-//! What `json_serialize_plan` writes: a logical plan in the form of the C++ baseline's `LogicalOperator::Serialize`, with
+//! What `json_serialize_plan` writes: a logical plan in the form of DuckDB's `LogicalOperator::Serialize`, with
 //! the bound expressions of `Expression::Serialize` and the functions of `FunctionSerializer`, as JSON.
 //!
-//! pintail's operators differ from the C++ baseline's classes, so each is written as the C++ baseline operator it stands for:
+//! pintail's operators differ from DuckDB's classes, so each is written as the DuckDB operator it stands for:
 //! - `Get` (a base table), `Range`, `CsvScan`, `JsonScan`, `ParquetScan`: `LOGICAL_GET` of `seq_scan`, `range` or
 //!   `generate_series`, and the file readers. Only `seq_scan` writes its bind data (`TableScanSerialize`); the
 //!   readers write their name, files and columns, not their options.
 //! - `ChunkGet`, and an `ExpressionGet` of rows known while binding (SHOW, DESCRIBE): `LOGICAL_CHUNK_GET`.
-//! - `ColumnSelect` has no operator of its own in the C++ baseline (it is a projection map there): its child stands in for it.
+//! - `ColumnSelect` has no operator of its own in DuckDB (it is a projection map there): its child stands in for it.
 //! - `Join` is `LOGICAL_COMPARISON_JOIN` with conditions and `LOGICAL_ANY_JOIN` without; a residual predicate
-//!   next to conditions is written under the field that held it before the C++ baseline split it into conditions.
+//!   next to conditions is written under the field that held it before DuckDB split it into conditions.
 //! - `MarkJoin` is a join of type MARK, `WorkingTable` a `LOGICAL_CTE_REF` of its recursive CTE.
-//! - casts, comparisons and BETWEEN are function expressions (`__cast`, `=`, `__between`), as in the C++ baseline now.
+//! - casts, comparisons and BETWEEN are function expressions (`__cast`, `=`, `__between`), as in DuckDB now.
 //!
-//! `LateralJoin`, `MatchRecognize` and subquery expressions (the C++ baseline plans none of them) are errors, like an
+//! `LateralJoin`, `MatchRecognize` and subquery expressions (DuckDB plans none of them) are errors, like an
 //! operator that does not support serialization.
 
 use super::generated as g;
@@ -60,10 +60,10 @@ impl PlanJsonOptions {
     }
 }
 
-/// The columns of each `LOGICAL_CHUNK_GET` (by table index) that the plan above it reads, which the C++ baseline's
+/// The columns of each `LOGICAL_CHUNK_GET` (by table index) that the plan above it reads, which DuckDB's
 /// `RemoveUnusedColumns` leaves as its `column_ids`. The plan must not have its bindings resolved yet.
 pub fn chunk_get_columns(plan: &mut LogicalOperator) -> HashMap<usize, Vec<usize>> {
-    // the rows whose unread columns were dropped are written whole, as the baseline keeps its collection
+    // the rows whose unread columns were dropped are written whole, as DuckDB keeps its collection
     let mut restored = HashMap::new();
     restore_pruned_rows(plan, &mut restored);
     if !restored.is_empty() {
@@ -90,7 +90,7 @@ pub fn chunk_get_columns(plan: &mut LogicalOperator) -> HashMap<usize, Vec<usize
 
 /// What `RemoveUnusedColumns` leaves of a table scan: `column_ids` only the columns it outputs or filters on, and
 /// the bindings of the plan above renumbered to them. pintail keeps all of a scan's `column_ids` and says which it
-/// outputs, since subquery plans refer to them; a plan without those gets the scans the C++ baseline serializes. The plan
+/// outputs, since subquery plans refer to them; a plan without those gets the scans DuckDB serializes. The plan
 /// must not have its bindings resolved yet.
 pub fn compact_table_scans(plan: &mut LogicalOperator) {
     if has_unrenumberable(plan) {
@@ -521,7 +521,7 @@ struct FunctionInfo<'a> {
     data: Option<&'a dyn Fn(&mut BinarySerializer)>,
 }
 
-/// The names a call of `struct_pack` or `union_value` gives its arguments, which the C++ baseline keeps as named
+/// The names a call of `struct_pack` or `union_value` gives its arguments, which DuckDB keeps as named
 /// arguments (`SetCaptureArgumentAliases`); every other function is called by position.
 fn named_arguments(name: &str, return_type: &LogicalType, count: usize) -> Vec<String> {
     let children = return_type.struct_children();
@@ -658,7 +658,7 @@ impl PlanWriter {
         let alias = expr.alias.as_str();
         let return_type = &expr.return_type;
         match &expr.kind {
-            // the filters that joins and Top-Ns give scans are not part of a C++ baseline plan
+            // the filters that joins and Top-Ns give scans are not part of a DuckDB plan
             BoundExprKind::JoinFilter { child, .. } | BoundExprKind::TopNFilter { child, .. } => {
                 self.expr_body(s, child)
             }
@@ -1041,7 +1041,7 @@ impl PlanWriter {
     // ---------------------------------------------------------------------------------------------
 
     fn op(&self, s: &mut BinarySerializer, op: &LogicalOperator) {
-        // `ColumnSelect` is a projection map of the operator above in the C++ baseline
+        // `ColumnSelect` is a projection map of the operator above in DuckDB
         if let K::ColumnSelect { .. } = &op.kind
             && let [child] = op.children.as_slice()
         {
@@ -2074,7 +2074,7 @@ impl PlanWriter {
         });
     }
 
-    /// A join of the C++ baseline's: by its comparisons, or by an arbitrary condition without any.
+    /// A join of DuckDB's: by its comparisons, or by an arbitrary condition without any.
     fn join(
         &self,
         s: &mut BinarySerializer,

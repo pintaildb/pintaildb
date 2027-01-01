@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/tdefs.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/tdefs.cpp @ rust-port-baseline
 
 //! Table definitions (`tdef`) and the lookups of `tdefs.cpp`.
 

@@ -1,6 +1,6 @@
 //! A local disk cache of the blocks of remote database files (`ATTACH 's3://…'`, a server's remote `[[databases]]`),
 //! so a database read again, by this process or a later one, reads its blocks from local disk instead of the network.
-//! The C++ baseline has no such cache: there a remote database's blocks are read through the file system each time
+//! DuckDB has no such cache: there a remote database's blocks are read through the file system each time
 //! they are not in memory.
 //!
 //! It is off until `remote_block_cache_directory` names a folder. Blocks then go under

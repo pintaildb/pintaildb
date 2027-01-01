@@ -1,4 +1,4 @@
-//! Runs the 99 TPC-DS queries and compares them with the C++ baseline's answers.
+//! Runs the 99 TPC-DS queries and compares them with DuckDB's answers.
 //!
 //! ```text
 //! cargo run --release -p pintaildb --example tpcds -- <dir with .tbl files> <extension/tpcds/dsdgen> <sf> [query numbers]

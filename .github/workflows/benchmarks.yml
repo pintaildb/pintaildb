@@ -1,6 +1,6 @@
 name: Benchmarks
 
-# Times pintail against the C++ baseline library on the same .benchmark files (item 46 of
+# Times pintail against the DuckDB library on the same .benchmark files (item 46 of
 # docs/REMAINING_WORK.md). The comparison ends with the v1 gate of item 48.
 # Run by hand only (Actions > Benchmarks > Run workflow): Actions minutes are limited.
 on:
@@ -12,7 +12,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  CPP_BASELINE: d4eea3f208d42ca4ee522aca23f5ea76f902b0ca
+  DUCKDB_BASELINE: d4eea3f208d42ca4ee522aca23f5ea76f902b0ca
 
 jobs:
   compare:
@@ -27,22 +27,22 @@ jobs:
           - "benchmark/micro/(aggregate|join|filter|order)/.*"
     steps:
       - uses: actions/checkout@v4
-      - name: Check out the C++ baseline (benchmark files, queries, answers, generators)
+      - name: Check out DuckDB (benchmark files, queries, answers, generators)
         uses: actions/checkout@v4
         with:
           repository: jmishra01/duckdb
-          ref: ${{ env.CPP_BASELINE }}
-          path: cpp-baseline
+          ref: ${{ env.DUCKDB_BASELINE }}
+          path: duckdb
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
       - uses: actions/cache@v4
         with:
-          path: cpp-baseline/duckdb_benchmark_data
-          key: benchmark-data-${{ env.CPP_BASELINE }}-${{ strategy.job-index }}
+          path: duckdb/duckdb_benchmark_data
+          key: benchmark-data-${{ env.DUCKDB_BASELINE }}-${{ strategy.job-index }}
       - run: cargo build --release -p benchmark --features reference
       - name: Run on both engines
         run: >
-          ./target/release/benchmark_runner --root-dir cpp-baseline --engine=both --threads=4
+          ./target/release/benchmark_runner --root-dir duckdb --engine=both --threads=4
           --out=timings.tsv '${{ github.event.inputs.pattern || matrix.suite }}' | tee comparison.txt
       - uses: actions/upload-artifact@v4
         if: always()

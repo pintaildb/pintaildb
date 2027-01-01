@@ -4,7 +4,7 @@ Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phas
 
 ## 1. Goal
 
-PintailDB reads and writes data on object storage the way the C++ baseline does with its `httpfs` extension:
+PintailDB reads and writes data on object storage the way DuckDB does with its `httpfs` extension:
 
 - `read_parquet`, `read_csv`, `read_json`, `read_text`/`read_blob` and `glob` take `https://` and `s3://` paths
   (and `r2://`, `gcs://`/`gs://`, which C++ serves as S3 with other endpoints);
@@ -19,7 +19,7 @@ Out of scope: writable database files on object storage (C++ does not do it eith
 read-only), Azure (C++ has it in a separate extension), `hf://`, distributed queries. (The `aws` extension's
 `credential_chain` provider was first left out; it is done in phase 375, at the end of §6.)
 
-## 2. What C++ does (the baseline)
+## 2. What DuckDB does
 
 - **`FileSystem` and `FileHandle`** (`common/file_system.hpp`): open with flags, positional `Read`/`Write`,
   `GetFileSize`, `GetLastModifiedTime`, `GetVersionTag` (the ETag, for the cache), `Glob`, `ListFiles`,
@@ -115,7 +115,7 @@ pub trait FileHandle: Send + Sync {
   and a read blocks its engine thread on the request (`Runtime::block_on` from a non-runtime thread). This is
   the one place the engine waits on the network; the Parquet prefetch already reads ahead on its own threads.
 - Not `object_store`: its credential chain, its listing and its retry and error behaviour are its own, not
-  The C++ baseline's, and every setting and error message here has to match C++. Its crate is in the local registry, so
+  DuckDB's, and every setting and error message here has to match C++. Its crate is in the local registry, so
   it can be tried if porting `httpfs` turns out to be the slower road.
 
 `pintaildb-database` registers the two file systems in each new instance's `VirtualFileSystem`, behind a cargo
@@ -176,8 +176,8 @@ Every `std::fs` call outside `LocalFileSystem` becomes a call on the instance's 
   and checks each request's SigV4 signature. SigV4 is also checked against the AWS documentation's published
   example signatures.
 - **SQL tests:** the `httpfs` repository's `test/sql` files that use S3 run against the fake server (or MinIO,
-  below) through the corpus runner. They are not in `../cpp-baseline`: `pintaildb-httpfs` is its own repository, so a
-  copy of it at the commit `../cpp-baseline`'s extension config names is needed (a download: to be asked for).
+  below) through the corpus runner. They are not in `../duckdb-pinned`: `duckdb-httpfs` is its own repository, so a
+  copy of it at the commit `../duckdb-pinned`'s extension config names is needed (a download: to be asked for).
 - **Acceptance:** `tools/s3_acceptance/run.sh`, as `tools/oidc_acceptance/run.sh`: MinIO, a binary built from a
   release tag (MinIO publishes no images any more: its releases are source only; a local Docker image still works,
   `--pull never`), PintailDB and the C++ build with `httpfs` both reading the same
@@ -220,7 +220,7 @@ for later steps: COPY's writes and its directory checks (4e), the database file,
 local-only), and the cache key of a Parquet footer (`canonicalize`, local paths only).
 
 **Done, 4c (phase 281):** `crates/pintaildb-httpfs` (about 1.2k lines) reads `http://` and `https://` files, ported
-from `pintaildb-httpfs` (cloned to `../cpp-baseline-httpfs` as the baseline). `client.rs` is the client of §4.2: a tokio
+from `duckdb-httpfs` (cloned to `../duckdb-httpfs` as the baseline). `client.rs` is the client of §4.2: a tokio
 runtime of two workers, `hyper` 1 over `tokio-rustls` (Mozilla's roots, or `ca_cert_file` in their place), a pool of idle
 keep-alive connections per origin, a timeout per attempt, redirects (up to 10), and C++'s retries
 (`wait * backoff^tries`; 408, 418, 429 and 5xx other than 501, 505 and 511). `HttpFileSystem` sizes a file with
@@ -817,7 +817,7 @@ of `pintaildb-database`.
   - The `config` provider still refuses `REFRESH`.
   - The `aws_default` storage is listed after the other storages.
 
-**Done, phase 376:** Azure Blob Storage and ADLS Gen2, ported from the C++ baseline's azure extension into the
+**Done, phase 376:** Azure Blob Storage and ADLS Gen2, ported from DuckDB's azure extension into the
 crate `pintaildb-azure` (a default feature `azure` of `pintaildb-database`, as httpfs and excel are).
 - File systems: `AzureBlobStorageFileSystem` (`az://`, `azure://`) and `AzureDfsStorageFileSystem` (`abfss://`,
   `abfs://`). They read in concurrent range GETs, glob over paged listings a path segment at a time (`**` only at
@@ -844,7 +844,7 @@ crate `pintaildb-azure` (a default feature `azure` of `pintaildb-database`, as h
   - `tools/azurite/run.sh <azure extension checkout>` runs the extension's sqllogictest files against Azurite
     (3.35.0, on 127.0.0.1:28000). `azure_secret`, `azure_glob`, `azure_writes` and `azure_scope_and_full_path`
     pass; `azure`, `azure_etag`, `azure_vfs_ops` and `http` fail on one statement each, for the reasons below.
-  - The same queries in the pintaildb shell and in the C++ baseline's 2.0.1 CLI with the azure extension, against
+  - The same queries in the pintaildb shell and in DuckDB's 2.0.1 CLI with the azure extension, against
     Azurite, give the same output.
 - What differs from C++, and why:
   - No HTTP proxy: an `azure_http_proxy` setting or a secret's `http_proxy` is a "not supported yet" error.
@@ -861,7 +861,7 @@ crate `pintaildb-azure` (a default feature `azure` of `pintaildb-database`, as h
   - Azurite has no DFS endpoint, so abfss is tested against the mock only; `test/sql/cloud` needs a real account
     and was not run.
   - The C++ extension compared against is the one 2.0.1 installs (bf93a0af8f), not the commit
-    `cpp-baseline/.github/config/extensions/azure.cmake` pins.
+    `duckdb/.github/config/extensions/azure.cmake` pins.
 
 **Done, phase 391:** HTTP proxies, as C++'s curl client uses them.
 - The database's `http_proxy`, `http_proxy_username` and `http_proxy_password` reach the file systems
@@ -1271,9 +1271,9 @@ needed first: the trait sits in `pintaildb-common`, below every module that uses
 ## 7. Open questions
 
 1. Settled in phase 281: port `httpfs`. Port `httpfs` (recommended above) or wrap `object_store`? The cost of the first is SigV4, listing XML and
-   multipart, about 2–3k lines; the cost of the second is matching the C++ baseline's settings and errors around a library
+   multipart, about 2–3k lines; the cost of the second is matching DuckDB's settings and errors around a library
    that has its own.
-2. Settled in phase 281: yes, cloned to `../cpp-baseline-httpfs`. The `pintaildb-httpfs` source and tests: may it be fetched (a clone of a public GitHub repository) as the baseline
+2. Settled in phase 281: yes, cloned to `../duckdb-httpfs`. The `duckdb-httpfs` source and tests: may it be fetched (a clone of a public GitHub repository) as the baseline
    for 4c–4e?
 3. Settled in phase 329: MinIO's images are gone from Docker Hub and quay.io (its releases are source only), so it is
    built from the tag `RELEASE.2025-10-15T17-29-55Z` with Go into `~/.local/share/pintail-acceptance/bin/minio`,

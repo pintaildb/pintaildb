@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/parallel.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/parallel.cpp @ rust-port-baseline
 
 //! Keeping the random streams in step from row to row, and splitting a table between parallel
 //! children.

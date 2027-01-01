@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/tools/shell/shell.cpp @ rust-port-baseline
+// Ported from duckdb/tools/shell/shell.cpp @ rust-port-baseline
 //
-//! The pintaildb shell: the C++ baseline's command-line interface over the pintail engine.
+//! The pintaildb shell: DuckDB's command-line interface over the pintail engine.
 
 mod box_renderer;
 mod commands;
@@ -1748,7 +1748,7 @@ fn usage(program: &str) -> String {
         };
         text += &format!("   {head:<22}{}\n", option.description);
     }
-    // PintailDB's own, after the shell's options as the C++ baseline prints them
+    // PintailDB's own, after the shell's options as DuckDB prints them
     text += &format!(
         "\n{program} notebook [FILE] opens the notebook web app; '{program} notebook --help' lists its options.\n"
     );

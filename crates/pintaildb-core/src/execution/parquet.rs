@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/parquet @ rust-port-baseline
+// Ported from duckdb/extension/parquet @ rust-port-baseline
 //
 //! Reading and writing Parquet: the plan's v1, through the `parquet` crate's Arrow reader and writer.
 //! Rows pass as `Value`s between Arrow and vectors, so this is complete rather than fast, and
@@ -1051,7 +1051,7 @@ enum Special {
     None,
     /// INT96 (Impala timestamps), which the crate reads as nanoseconds
     Int96,
-    /// a TIME adjusted to UTC, which the C++ baseline reads as TIMETZ
+    /// a TIME adjusted to UTC, which DuckDB reads as TIMETZ
     TimeUtc,
     /// a group annotated as VARIANT
     Variant,
@@ -1095,7 +1095,7 @@ fn is_json_list(field: &parquet::schema::types::Type) -> bool {
     matches!(repeated.get_fields(), [element] if is_json_leaf(element))
 }
 
-// Ported from cpp-baseline/extension/parquet/parquet_reader.cpp (IsGeometryType) @ rust-port-baseline
+// Ported from duckdb/extension/parquet/parquet_reader.cpp (IsGeometryType) @ rust-port-baseline
 fn special_columns(builder: &ParquetRecordBatchReaderBuilder<PrefetchFile>, geoparquet: bool) -> Result<Vec<Special>> {
     use parquet::basic::LogicalType as L;
     // `GeoParquetFileMetadata::TryRead`
@@ -1158,7 +1158,7 @@ fn special_columns(builder: &ParquetRecordBatchReaderBuilder<PrefetchFile>, geop
         .collect())
 }
 
-/// The C++ baseline type of top-level column `index` of a file: INT96 by `int96_as`, the rest by [`logical_type`].
+/// The DuckDB type of top-level column `index` of a file: INT96 by `int96_as`, the rest by [`logical_type`].
 fn column_type(
     field: &Field,
     special: &[Special],
@@ -1374,7 +1374,7 @@ fn decimal_value(unscaled: i128, ty: &LogicalType) -> Result<Value> {
 }
 
 /// The value of `row` of `array`, as a `ty`.
-/// The C++ baseline type of a field of a file, read as is.
+/// The DuckDB type of a field of a file, read as is.
 pub(super) fn field_type(field: &Field) -> Result<LogicalType> {
     logical_type(field, false)
 }
@@ -3718,7 +3718,7 @@ fn to_compact(expr: &mut crate::planner::expression::BoundExpr, needed: &[bool])
     }
 }
 
-// Ported from cpp-baseline/extension/parquet/parquet_geometry.cpp (GeometryColumnReader) @ rust-port-baseline
+// Ported from duckdb/extension/parquet/parquet_geometry.cpp (GeometryColumnReader) @ rust-port-baseline
 /// `GeometryColumnReader`: the BLOBs of a GEOMETRY column through `ST_GeomFromWKB`, into a vector of `ty`.
 fn geometry_vector(wkb: &arrow::array::BinaryArray, ty: &LogicalType, count: usize) -> Result<Vector> {
     let mut vector = Vector::new(ty.clone(), count);
@@ -7513,7 +7513,7 @@ fn element_leaf(
     Some((leaf, element))
 }
 
-/// The C++ baseline type the file at `path` stores its top-level column `name` as.
+/// The DuckDB type the file at `path` stores its top-level column `name` as.
 fn stored_type(scan: &ParquetScanData, path: &str, name: &str) -> Option<LogicalType> {
     let builder = open_builder(path).ok()?;
     let special = special_columns(&builder, scan.geoparquet_conversion).ok()?;
@@ -7533,7 +7533,7 @@ fn stored_type(scan: &ParquetScanData, path: &str, name: &str) -> Option<Logical
 }
 
 /// What the statistics of row group `group` say of the scan's column `column`, stored in `leaf`: `None` where
-/// there are none, `unknown` where they have no bounds the C++ baseline can use.
+/// there are none, `unknown` where they have no bounds DuckDB can use.
 fn group_zone(
     metadata: &ParquetMetaData,
     group: &parquet::file::metadata::RowGroupMetaData,
@@ -7601,7 +7601,7 @@ fn group_zone_of(
     }
     // INT96 bounds compare bytes
     let bounded = descriptor.physical_type() != Physical::INT96;
-    // NaNs are left out of float bounds, but are the largest values to the C++ baseline: where the column chunk may hold one
+    // NaNs are left out of float bounds, but are the largest values to DuckDB: where the column chunk may hold one
     // (`CanHaveNaN`: its nan_count says, else the scan's option), the max is NaN (`CreateFloatingPointStats`)
     let nan_max = !within_bounds
         && matches!(ty.id(), LogicalTypeId::Float | LogicalTypeId::Double)
@@ -7652,7 +7652,7 @@ fn group_zone_of(
     Some(zone)
 }
 
-/// `ParquetStatisticsUtils::ConvertValueInternal`, as text: a statistic of a column, by the C++ baseline type that the
+/// `ParquetStatisticsUtils::ConvertValueInternal`, as text: a statistic of a column, by the DuckDB type that the
 /// column reads as. `None` where C++ gives NULL: values that don't fit the type, or infinities.
 fn statistic_text(column: &parquet::schema::types::ColumnDescriptor, bytes: &[u8]) -> Option<String> {
     use parquet::basic::{ConvertedType, LogicalType as Logical, TimeUnit as Unit, Type as Physical};
@@ -7940,7 +7940,7 @@ pub fn metadata_rows(path: &str) -> Result<Vec<String>> {
     Ok(rows)
 }
 
-// Ported from cpp-baseline/extension/parquet/parquet_metadata.cpp (ConvertParquetGeoStatsBBOX and
+// Ported from duckdb/extension/parquet/parquet_metadata.cpp (ConvertParquetGeoStatsBBOX and
 // ConvertParquetGeoStatsTypes) @ rust-port-baseline
 /// `geo_bbox` and `geo_types` of a column chunk, as SQL.
 fn geo_statistics_text(
@@ -8265,7 +8265,7 @@ fn root_repetition(path: &str) -> Option<String> {
     )
 }
 
-/// `CollectElementTypes`: the C++ baseline type of each element of the schema, in its order, a group collapsed into
+/// `CollectElementTypes`: the DuckDB type of each element of the schema, in its order, a group collapsed into
 /// its only child having the type of that child.
 fn element_types(root: &Type, types: &[LogicalType], fields: &[Field]) -> Vec<Option<String>> {
     fn children(ty: &Type) -> &[parquet::schema::types::TypePtr] {
@@ -9022,7 +9022,7 @@ pub fn bloom_probe_rows(path: &str, column: &str, value: &Value) -> Result<Vec<S
 
 /// A bloom filter of a file: its `BloomFilterHeader`, then `numBytes` of bits.
 /// The bloom filter at `offset`, of `length` bytes with its header where the column says so; `None` where it is
-/// not one the C++ baseline can use or doesn't fit in the file (the checks of `ParquetStatisticsUtils::BloomFilterExcludes`).
+/// not one DuckDB can use or doesn't fit in the file (the checks of `ParquetStatisticsUtils::BloomFilterExcludes`).
 fn read_bloom_filter(
     input: &PrefetchFile,
     offset: u64,
@@ -9660,7 +9660,7 @@ mod variant_stats {
         if nulls >= rows {
             return Some(zone);
         }
-        // NaNs are left out of float bounds, but are the largest values to the C++ baseline; INT96 bounds compare bytes
+        // NaNs are left out of float bounds, but are the largest values to DuckDB; INT96 bounds compare bytes
         let float = matches!(descriptor.physical_type(), Physical::FLOAT | Physical::DOUBLE)
             || matches!(ty.id(), LogicalTypeId::Float | LogicalTypeId::Double);
         let bounded = descriptor.physical_type() != Physical::INT96 && (!float || float_bounds);

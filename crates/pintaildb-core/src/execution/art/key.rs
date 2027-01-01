@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/execution/index/art/art_key.cpp and cpp-baseline/src/include/pintaildb/common/radix.hpp
+// Ported from duckdb/src/execution/index/art/art_key.cpp and duckdb/src/include/duckdb/common/radix.hpp
 // @ rust-port-baseline
 //
 //! What an ART sorts by: values as bytes that compare, one by one, as the values do.

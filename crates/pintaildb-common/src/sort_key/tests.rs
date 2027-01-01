@@ -14,7 +14,7 @@ fn key(values: &[(Value, &str)]) -> Vec<u8> {
     create_sort_keys(&columns, 1).unwrap().remove(0)
 }
 
-/// The C++ baseline returns keys of up to 8 bytes as a BIGINT: the bytes left-aligned, big-endian.
+/// DuckDB returns keys of up to 8 bytes as a BIGINT: the bytes left-aligned, big-endian.
 fn as_bigint(key: &[u8]) -> u64 {
     assert!(key.len() <= 8);
     let mut b = [0u8; 8];
@@ -22,7 +22,7 @@ fn as_bigint(key: &[u8]) -> u64 {
     u64::from_be_bytes(b)
 }
 
-/// Expected values come from `create_sort_key(...)` in the C++ baseline.
+/// Expected values come from `create_sort_key(...)` in DuckDB.
 #[test]
 fn keys_match_pintaildb() {
     let i = |v| Value::integer(v);
@@ -163,7 +163,7 @@ proptest! {
         prop_assert_eq!(ks.cmp(&kt), expected);
     }
 
-    /// Lists compare element-wise, shorter first (ASC), like the C++ baseline's list ordering.
+    /// Lists compare element-wise, shorter first (ASC), like DuckDB's list ordering.
     #[test]
     fn list_keys_order_lexicographically(a in prop::collection::vec(-5i32..5, 0..4), b in prop::collection::vec(-5i32..5, 0..4)) {
         let lv = |v: &Vec<i32>| Value::list(LogicalType::INTEGER, v.iter().map(|x| Value::integer(*x)).collect()).unwrap();

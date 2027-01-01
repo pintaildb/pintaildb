@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/src/planner/binder/query_node/{bind_select_node,plan_select_node}.cpp,
-// cpp-baseline/src/planner/binder/tableref/{bind_basetableref,bind_expressionlistref,
-// bind_emptytableref}.cpp, cpp-baseline/src/planner/binder/statement/{bind_select,bind_insert,
-// bind_create_table}.cpp and cpp-baseline/src/planner/bind_context.cpp (alias and star expansion)
+// Ported from duckdb/src/planner/binder/query_node/{bind_select_node,plan_select_node}.cpp,
+// duckdb/src/planner/binder/tableref/{bind_basetableref,bind_expressionlistref,
+// bind_emptytableref}.cpp, duckdb/src/planner/binder/statement/{bind_select,bind_insert,
+// bind_create_table}.cpp and duckdb/src/planner/bind_context.cpp (alias and star expansion)
 // @ rust-port-baseline
 //
 //! Binding SELECT (one table or VALUES, WHERE, a select list, ORDER BY, LIMIT/OFFSET and
@@ -5119,7 +5119,7 @@ impl Binder<'_> {
     }
 
     /// What a table of a file being opened says as `expression`, which was bound to `bound`. Where that failed, as what
-    /// it names is gone or was only found along the search path of who made the table, the C++ baseline opens the file
+    /// it names is gone or was only found along the search path of who made the table, DuckDB opens the file
     /// all the same, as it binds the expression only when a statement needs it. So this is an expression that fails when
     /// it is evaluated; a checkpoint writes what was parsed.
     pub(super) fn or_unresolved(
@@ -5393,7 +5393,7 @@ impl Binder<'_> {
     }
 }
 
-/// Fails like the C++ baseline would for a cast that is not implemented here yet.
+/// Fails like DuckDB would for a cast that is not implemented here yet.
 /// `LogicalSample` (the physical plan refuses a BERNOULLI sample of a count: `execution::check_plan`).
 fn bind_sample(options: &ast::SampleOptions, plan: LogicalOperator) -> Result<LogicalOperator> {
     Ok(LogicalOperator::new(

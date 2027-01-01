@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/deliminator.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/deliminator.cpp @ rust-port-baseline
 //
 //! `Deliminator`: a flattened subquery reads the distinct values of its correlated columns through
 //! `DelimGet`, and an equality join with those keeps the rows of the subquery that the join around

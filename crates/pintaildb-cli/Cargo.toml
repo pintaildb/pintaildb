@@ -1,6 +1,6 @@
 [package]
 name = "pintaildb-cli"
-description = "The pintaildb shell, ported from the C++ baseline's CLI"
+description = "The pintaildb shell, ported from DuckDB's CLI"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

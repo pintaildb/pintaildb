@@ -372,7 +372,7 @@ mod tests {
         assert!(to(SqlSupportsConvert::SqlConvertDate).contains(&(SqlSupportsConvert::SqlConvertTimestamp as i32)));
     }
 
-    /// The casts among `CONVERT`'s engine types that C++ baseline 2.0.1 refuses with "Unimplemented type for cast".
+    /// The casts among `CONVERT`'s engine types that DuckDB 2.0.1 refuses with "Unimplemented type for cast".
     const CPP_REFUSES: &str = "
 BIGINT -> BLOB
 BIGINT -> DATE

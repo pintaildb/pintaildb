@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/storage/statistics/distinct_statistics.cpp,
-// cpp-baseline/src/include/pintaildb/common/types/hyperloglog.hpp, cpp-baseline/src/common/types/hyperloglog.cpp,
-// cpp-baseline/src/common/random_engine.cpp and third_party/pcg @ rust-port-baseline
+// Ported from duckdb/src/storage/statistics/distinct_statistics.cpp,
+// duckdb/src/include/duckdb/common/types/hyperloglog.hpp, duckdb/src/common/types/hyperloglog.cpp,
+// duckdb/src/common/random_engine.cpp and third_party/pcg @ rust-port-baseline
 //
 //! `DistinctStatistics`: the distinct values of a column as C++ keeps them with its statistics, a
 //! HyperLogLog of 64 registers over a sample of the rows, and the Good-Turing estimate of the

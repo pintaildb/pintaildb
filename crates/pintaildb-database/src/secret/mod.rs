@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/main/secret/secret_manager.cpp, cpp-baseline/src/main/secret/secret_storage.cpp
-// and cpp-baseline/src/include/pintaildb/main/secret/{secret_manager,secret_storage}.hpp @ rust-port-baseline
+// Ported from duckdb/src/main/secret/secret_manager.cpp, duckdb/src/main/secret/secret_storage.cpp
+// and duckdb/src/include/duckdb/main/secret/{secret_manager,secret_storage}.hpp @ rust-port-baseline
 //
 //! The secret manager of a database (`SecretManager`): the secret types and their providers, and
 //! the storages that hold the secrets. `memory` holds temporary secrets, `local_file` persistent

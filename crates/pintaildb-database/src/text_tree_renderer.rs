@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/tree_renderer/text_tree_renderer.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/tree_renderer/text_tree_renderer.cpp @ rust-port-baseline
 //
 //! `TextTreeRenderer`: the boxes of EXPLAIN. Each operator is a box with its name in the top border
 //! and its details inside, its first child stacks under it and the others stand to the right of the

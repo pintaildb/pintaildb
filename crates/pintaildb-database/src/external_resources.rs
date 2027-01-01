@@ -1,8 +1,8 @@
-// Ported from cpp-baseline/src/main/external_resources_manager.cpp,
-// cpp-baseline/src/main/external_resource_type_registry.cpp,
-// cpp-baseline/src/function/table/system/external_resource_types.cpp,
-// cpp-baseline/src/function/table/system/external_resources.cpp and
-// cpp-baseline/src/function/table/system/create_external_resource.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/external_resources_manager.cpp,
+// duckdb/src/main/external_resource_type_registry.cpp,
+// duckdb/src/function/table/system/external_resource_types.cpp,
+// duckdb/src/function/table/system/external_resources.cpp and
+// duckdb/src/function/table/system/create_external_resource.cpp @ rust-port-baseline
 //
 //! External resources: the kinds of resource the instance can provision and reap (`ExternalResourceTypeRegistry`),
 //! the resources it manages (`ExternalResourcesManager`), and the table functions over them. The lifecycle

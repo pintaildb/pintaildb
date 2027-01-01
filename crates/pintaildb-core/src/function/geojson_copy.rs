@@ -1,4 +1,4 @@
-// Ported from the GeoJSON Feature writer of cpp-baseline/extension/json/json_functions/json_create.cpp
+// Ported from the GeoJSON Feature writer of duckdb/extension/json/json_functions/json_create.cpp
 // (`JSONCopyToGeoJSONBind`, `JSONCopyToGeoJSONFunction`, `AddGeoJSONBoundingBoxes`) @ rust-port-baseline
 //
 //! What `COPY ... TO ... (FORMAT GEOJSON)` writes of a row: a GeoJSON Feature, with the geometry column as its

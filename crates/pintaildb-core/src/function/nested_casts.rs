@@ -1,8 +1,8 @@
-// Ported from cpp-baseline/src/function/cast/{list_casts,array_casts,struct_cast,tuple_cast,map_cast,
+// Ported from duckdb/src/function/cast/{list_casts,array_casts,struct_cast,tuple_cast,map_cast,
 // union_casts,string_cast}.cpp @ rust-port-baseline
 //
-//! Casts of the nested types. Unlike the C++ baseline's they work value by value, recursing into the
-//! children: a row of a TRY_CAST loses only what failed, as in the C++ baseline. An ARRAY read as a LIST of the same
+//! Casts of the nested types. Unlike DuckDB's they work value by value, recursing into the
+//! children: a row of a TRY_CAST loses only what failed, as in DuckDB. An ARRAY read as a LIST of the same
 //! elements shares them instead ([`array_as_list`]), and most casts of a LIST or an ARRAY to another and of a STRUCT to
 //! another cast the elements or a field of all rows as one vector ([`cast_elements`], [`cast_fields`]).
 

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/tools/shell/shell_highlight.cpp (+ include/shell_highlight.hpp), the error
+// Ported from duckdb/tools/shell/shell_highlight.cpp (+ include/shell_highlight.hpp), the error
 // tokenizer `Parser::TokenizeError` / `Parser::Tokenize` in src/parser/parser.cpp, the highlight
 // tokenizer behavior of src/parser/peg/tokenizer/{base,highlight}_tokenizer.cpp, the statement
 // highlighting of tools/shell/linenoise/highlighting.cpp, and the highlighting dot commands of

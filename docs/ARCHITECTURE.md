@@ -1,6 +1,6 @@
 # Architecture
 
-pintail keeps the C++ baseline's design: columnar storage, vectorized execution over 2048-row vectors,
+pintail keeps DuckDB's design: columnar storage, vectorized execution over 2048-row vectors,
 push-based pipelines with morsel-driven parallelism, MVCC transactions, and a single-file database.
 
 ## Query path
@@ -13,8 +13,8 @@ SQL ─► parser (PEG grammar) ─► AST ─► binder ─► logical plan ─
 ## Crates
 
 Today the workspace has five members. Following the plan, the engine starts as one crate,
-`pintaildb-core`, with a module per the C++ baseline `src/` directory; each module becomes its own crate
-once its boundaries settle. The target layout follows the C++ baseline's `src/` modules, so any C++ file
+`pintaildb-core`, with a module per DuckDB `src/` directory; each module becomes its own crate
+once its boundaries settle. The target layout follows DuckDB's `src/` modules, so any C++ file
 has an obvious Rust home:
 
 | Crate (target) | C++ source | Phase | Today |
@@ -47,7 +47,7 @@ storage), the lower crate defines a trait and the higher crate implements it.
   for all rows), dictionary (a `SelectionVector` over a child vector) or sequence. Buffers are
   shared through `Arc` and copied on write, so cloning a vector is cheap and clones never see
   each other's writes.
-- `StringT` is the C++ baseline's 16-byte `string_t`. Reading a non-inlined string is `unsafe` because the
+- `StringT` is DuckDB's 16-byte `string_t`. Reading a non-inlined string is `unsafe` because the
   bytes live in a `StringBuffer` owned by a vector; the vector accessors (`str_at`,
   `UnifiedFormat::str_at`) tie the bytes to the vector's lifetime and are safe. Writing raw
   strings is `unsafe` (`string_data_mut`), so safe code cannot store a dangling pointer.
@@ -56,21 +56,21 @@ storage), the lower crate defines a trait and the higher crate implements it.
 
 ## Parser (`pintaildb-parser`)
 
-The parser runs the C++ baseline's grammar unchanged: the `.gram` rules are vendored and interpreted at
+The parser runs DuckDB's grammar unchanged: the `.gram` rules are vendored and interpreted at
 run time, so grammar changes upstream are picked up by re-syncing, not re-porting. The C++
 matcher is an explicit-stack machine; the Rust one is a recursive interpreter with the same
 semantics (ordered choice, greedy repetition, case-insensitive literals). Like C++, it memoizes
-(packrat) only the rules the C++ baseline marks — Expression, TableRef, Identifier, ColId and the catalog and
+(packrat) only the rules DuckDB marks — Expression, TableRef, Identifier, ColId and the catalog and
 schema qualifications — and shares memoized subtrees (`Arc`) instead of copying them. Parsing
 runs on a small pool of reused threads with 512 MB stacks. Instead of a recursion count, the
 matcher and the transformer measure the stack they use and stop at a 448 MB budget, reporting
-The C++ baseline's `Max expression depth` error (input that deep is far past any depth limit); parse trees
+DuckDB's `Max expression depth` error (input that deep is far past any depth limit); parse trees
 deeper than a few hundred levels drop iteratively, so returning one to a small-stack thread is
-safe. Like the C++ baseline, the transformer limits expression depth (`ParserOptions::max_expression_depth`,
+safe. Like DuckDB, the transformer limits expression depth (`ParserOptions::max_expression_depth`,
 default 1000): nested expressions, types and subqueries add one level each, every link of an
 operator chain one more. On the corpus (`--dump` it, then run the `bench` example) a statement
 takes about 54 µs to match and 75 µs to become an AST on one thread, against 24.5 µs for
-The C++ baseline's release-built `Parser::ParseQuery` on the same statements. Most of the gap is matching:
+DuckDB's release-built `Parser::ParseQuery` on the same statements. Most of the gap is matching:
 C++ skips choice alternatives, optionals and repetitions whose FIRST set rules out the next
 token (`matcher_first_set.cpp`), which the Rust matcher does not do yet.
 
@@ -79,14 +79,14 @@ has one function per rule plus ~20k lines of generated trampolines that unpack e
 sequence by position; the Rust one handles each rule by name and finds its parts by sub-rule
 name (`sub`/`subs`), so it does not depend on how a rule's sequence nests. The AST is a set of
 enums (`ExprKind`, `TableRefKind`, `QueryNodeKind`) instead of a class hierarchy, and `Display`
-reproduces the C++ baseline's `ToString` byte for byte. Rendering is not idempotent in the C++ baseline either:
+reproduces DuckDB's `ToString` byte for byte. Rendering is not idempotent in DuckDB either:
 VALUES lists gain a subquery level, GROUPING SETS renumber, `UNNEST` is lowercased, and SET
 VARIABLE prints its name unquoted (so `"my var"` does not read back). The corpus
 tool therefore checks that every rendering parses again and reports identical renderings
 separately. Known deviation: STAR EXCLUDE/REPLACE/RENAME lists keep input order, where C++
 uses unordered sets, and WITH, ATTACH and CREATE SECRET options and EXECUTE parameters keep
-input order (COPY sorts its options, as the C++ baseline does). A PIVOT whose values come from the data is
-preceded by a `CREATE TYPE` of an ENUM; the C++ baseline names it with a random UUID, pintail with a
+input order (COPY sorts its options, as DuckDB does). A PIVOT whose values come from the data is
+preceded by a `CREATE TYPE` of an ENUM; DuckDB names it with a random UUID, pintail with a
 process-wide counter formatted as one, so renderings are reproducible. Statement transformers
 live in `transformer/statements.rs` (ALTER, COMMENT and SHOW in `statements/alter.rs`, COPY and the other option-driven statements
 in `statements/utility.rs`, PIVOT, MERGE and NEAREST in `statements/pivot.rs`, MATCH_RECOGNIZE in
@@ -106,7 +106,7 @@ A statement goes `parse_ast` → `Binder` (bound expressions, `LogicalOperator` 
   casts the arguments to the parameter types, like `FunctionBinder`.
 - **Bound expressions and logical operators** are enums (`BoundExprKind`,
   `LogicalOperatorKind`); each operator reports its types and column bindings.
-- **Physical operators** implement a trait with the C++ baseline's source/operator/sink roles. Pipelines
+- **Physical operators** implement a trait with DuckDB's source/operator/sink roles. Pipelines
   are built from those roles as in `PhysicalOperator::BuildPipelines` and run in dependency order
   on the calling thread; the task scheduler and parallelism arrive with Phase 8.
 - **The catalog** is in memory, and tables hold their rows in a `ColumnDataCollection`. A table
@@ -120,7 +120,7 @@ A statement goes `parse_ast` → `Binder` (bound expressions, `LogicalOperator` 
   per sort key. Select list entries and WHERE may use select list aliases.
 - **Aggregates** bind like `BaseSelectBinder`: groups naming a select list entry swap places with
   it, expressions matching a group or an aggregate become column references of the aggregate
-  operator, equal aggregates are computed once, and a column outside of them is the C++ baseline's "must
+  operator, equal aggregates are computed once, and a column outside of them is DuckDB's "must
   appear in the GROUP BY clause" error. `PhysicalAggregate` keeps a state per group and aggregate
   (`function::aggregates`). With one grouping set and no DISTINCT or ORDER BY aggregate it finds
   groups in a `GroupTable` (`execution::group_table`, C++'s `GroupedAggregateHashTable`): the hash of
@@ -135,27 +135,27 @@ A statement goes `parse_ast` → `Binder` (bound expressions, `LogicalOperator` 
   meets its rows twice or more on average (`PhysicalOperator::set_groups_joined`), as told from the sizes of the
   tables: with each row met once, that cost more than it saved. Where the plan narrows the values
   for the lower aggregate and widens them again above it, the two aggregates stay.
-- **Settings** are generated from the C++ baseline's `settings.json` (`tools/generate_settings.py`) with
+- **Settings** are generated from DuckDB's `settings.json` (`tools/generate_settings.py`) with
   their aliases, types, scopes and defaults, and kept per database and per connection.
   Settings that only tune performance, storage, extensions or logging are stored; the
   default sort order and the expression depth limit take effect; the settings that would
   change results in ways pintail does not implement yet (`integer_division`, `search_path`,
   `default_collation`, ...) fail as not yet ported when set to anything but their default.
-  Pragmas that only switch the C++ baseline's debug verification, profiling or progress output are
+  Pragmas that only switch DuckDB's debug verification, profiling or progress output are
   no-ops.
 
 Deliberate gaps so far: no DECIMAL arithmetic (a DECIMAL meets a number in DOUBLE, which loses
 digits), no table options, no collations. The expression executor evaluates a filter's
-condition to a BOOLEAN vector rather than using the C++ baseline's specialized `Select`, and casts to
+condition to a BOOLEAN vector rather than using DuckDB's specialized `Select`, and casts to
 VARCHAR and from or to DECIMAL, CASE and COALESCE write row by row through `Value`. Tables and
 blocking operators are capped at about 2 GiB and fail as not yet ported beyond that, until
 out-of-core operators (Phase 8) and the rest of storage (Phase 9) exist. Errors for SQL beyond the slice
-say it `is not yet ported to pintaildb`, wording the C++ baseline never uses, so that no test expecting an
+say it `is not yet ported to pintaildb`, wording DuckDB never uses, so that no test expecting an
 error passes because a feature is missing.
 
 ## Phase 6
 
-- **Temporary objects** live in a `temp` schema ahead of the search path. The C++ baseline has a `temp`
+- **Temporary objects** live in a `temp` schema ahead of the search path. DuckDB has a `temp`
   catalog per connection; this one is shared, so connections see each other's.
 - **PIVOT** is always a set of filtered aggregates. C++ switches to a `PhysicalPivot` over `list()`
   past `pivot_filter_threshold` values, which is only faster. **UNPIVOT** is `unpivot_list` and
@@ -221,7 +221,7 @@ while binding, so the binder optimizes those itself. `PRAGMA disable_optimizer` 
   a multiplicative hash and not SipHash. Other operators use the slower `group_keys`.
 - The **deliminator** (`optimizer/deliminator.rs`) runs right after filter pushdown. An equality
   join with `DelimGet` only filters, so it goes, and an IS NOT NULL stands in for what `=` dropped.
-  When the query filters the outer rows the deepest such join stays, as the C++ baseline does: the distinct
+  When the query filters the outer rows the deepest such join stays, as DuckDB does: the distinct
   values make the subquery read less. That is not so for `EXISTS` and `NOT EXISTS` in a WHERE
   clause with only filters and projections above the join: without `DelimGet` they are SEMI and
   ANTI joins, whose join filter cuts the scan of the subquery the same way, so that join goes too
@@ -251,7 +251,7 @@ while binding, so the binder optimizes those itself. `PRAGMA disable_optimizer` 
   another relation, so a set with two columns of one relation is left as written.
   Column positions change, so a tree stays as it is under what reads its columns by position
   (set operations, DML, `DISTINCT`, the root); those have a projection below them in practice.
-  Estimates use the total domain of each equivalence class and the C++ baseline's selectivities, from
+  Estimates use the total domain of each equivalence class and DuckDB's selectivities, from
   `approx_count_distinct` on the first 100,000 rows of a table, per state of its rows, except that
   integer and date columns are counted in all rows with a sketch, as a sample says little of keys. Those counts
   only steer the order, so being stale or uncommitted can make a plan slower but not wrong.
@@ -351,14 +351,14 @@ so that it can go down to that table. It leaves out what can fail, where C++ doe
 conjuncts of a filter are split before rewriting so that each is such a root. `DatePartSimplificationRule`
 leaves `date_part` alone where the function would need a cast, as `TIMESTAMP_NS` to microseconds rounds.
 
-Most of the C++ baseline's pruning tests start with `ATTACH ... (ROW_GROUP_SIZE 2048)`, so they cannot run
+Most of DuckDB's pruning tests start with `ATTACH ... (ROW_GROUP_SIZE 2048)`, so they cannot run
 until Phase 9; the others want statistics per function (`contains`, `substr`, `length`, ...).
 
-TPC-H gives all 22 answers right at SF 0.01, 0.1 and 1, with `examples/tpch.rs` against the C++ baseline's
-answer files. Data comes from pintail's own `dbgen` (`pintaildb-tpch`), written out as `.tbl` files. At SF 1 it is 6.5 times slower than the C++ baseline on one thread, by the geometric mean, and no
+TPC-H gives all 22 answers right at SF 0.01, 0.1 and 1, with `examples/tpch.rs` against DuckDB's
+answer files. Data comes from pintail's own `dbgen` (`pintaildb-tpch`), written out as `.tbl` files. At SF 1 it is 6.5 times slower than DuckDB on one thread, by the geometric mean, and no
 query is more than 15 times slower. Phase 8 brings parallelism.
 
-TPC-DS gives all 99 answers right at SF 0.01 and 1, with `examples/tpcds.rs` against the C++ baseline's
+TPC-DS gives all 99 answers right at SF 0.01 and 1, with `examples/tpcds.rs` against DuckDB's
 answer files, within a relative tolerance of 1e-9. Data comes from pintail's own `dsdgen` (`pintaildb-tpcds`),
 written out as `.tbl` files. At SF 1 the 99 queries take 82 s, and loading
 takes 26 minutes through INSERT, as there is no COPY yet.
@@ -477,13 +477,13 @@ What spills:
   vector of the chunk's dictionary and a NULL (`parquet_typed::dictionary_vector`), as C++'s `ColumnReader` reads
   a dictionary page into a `DictionaryVector`. A column with a plain page somewhere is read as plain strings:
   parquet-rs would hash that chunk's plain values back into a dictionary. `SELECT * FROM 'lineitem.parquet'` of
-  TPC-H SF1 written by the C++ baseline 2.0.1 takes about 0.68 s of CPU and 850 MB, as the C++ baseline takes
+  TPC-H SF1 written by DuckDB 2.0.1 takes about 0.68 s of CPU and 850 MB, as DuckDB takes
   0.74 s and 1.2–1.5 GB; before, 1.03 s and 1.3 GB.
 - **Virtual columns of a Parquet scan**: the binder offers every virtual column (`filename`, `file_index`,
   `file_row_number`, `file_row_group_number`), and the scan makes only those its output, filter or pushed fields
   read (`PhysicalParquetScan::virtual_needed`); the others are constant NULLs. Working them all out for every batch
-  took about 1 s of the 7.8 s of CPU `SELECT *` of TPC-H SF10 lineitem took; it now takes about 6.8 s, as the C++
-  baseline 2.0.1 takes 7.3–7.7 s.
+  took about 1 s of the 7.8 s of CPU `SELECT *` of TPC-H SF10 lineitem took; it now takes about 6.8 s, as DuckDB
+  2.0.1 takes 7.3–7.7 s.
 
 `examples/out_of_core.rs` sorts and groups 10 million rows with and without `memory_limit='100MB'`: the answers are
 the same, and the time is 0.7x to 1.4x. The process takes about 1.5 GB for a sort that takes 2.2 GB without the limit,
@@ -500,8 +500,8 @@ Windows with PARTITION BY spill by a hash of their partition (`execution/row_spi
 
 ## Phase 9
 
-Files stay byte-compatible with the C++ baseline, the choice the plan recommends: `storage` reads what the C++ baseline
-writes, and block-level files that it makes open in the C++ baseline, which went on to store and checkpoint a
+Files stay byte-compatible with DuckDB, the choice the plan recommends: `storage` reads what DuckDB
+writes, and block-level files that it makes open in DuckDB, which went on to store and checkpoint a
 table in one. What exists so far reads a database into memory at open, with its views, macros,
 sequences and types; tables are not scanned in place yet and nothing but the block layer writes.
 
@@ -680,14 +680,14 @@ with one without. A segment where nothing repeats and with no NULLs in the row g
 (`FSST_ONLY`). There is no FSST segment on its own: v2.0.0 doesn't write those, in C++ either, and
 they are only read. C++ picks with an analysis of its own, so its choice can
 differ. A segment of one value is Constant, whatever was chosen, as in C++, except that one value here means
-its bits: the C++ baseline's statistics hold -0.0 and 0.0 as equal, which must not make a column of both one zero. BitPacking uses frames of
+its bits: DuckDB's statistics hold -0.0 and 0.0 as equal, which must not make a column of both one zero. BitPacking uses frames of
 reference and constants, not deltas, and not HUGEINT; Roaring uses arrays and bitsets, not runs. Those
 are smaller or faster at times, but what is written is valid either way. ALP takes five pairs of
 exponent and factor from a sample of the row group, and has each vector pick
 among them on 32 of its values; a value is an exception unless it decodes to the same bits. A row
 group has one ALPRD dictionary, so the vectors of its segments share it. ZSTD, Chimp and Patas are read
 and not written. Segments share blocks, as a block per column would make small tables
-large, which the C++ baseline has to be told of in `multi_use_blocks`. After the free list a file has the list of
+large, which DuckDB has to be told of in `multi_use_blocks`. After the free list a file has the list of
 metadata blocks with their free sub-blocks: nothing in `pintaildb` reads it, but C++ doesn't find them
 otherwise. Numeric columns have bounds; strings say that nothing is known of them.
 
@@ -789,7 +789,7 @@ last checkpoint knows of, and the log says where (`ROW_GROUP_DATA`).
 `ALTER` is an error for now: it takes the `ParseInfo` specs, and replaying it has to change rows.
 
 **Parsed objects** (`serialization`): `tools/generate_serialization.py` is the counterpart of
-The C++ baseline's generator. It reads the JSON specs and the enums of the C++ headers and writes
+DuckDB's generator. It reads the JSON specs and the enums of the C++ headers and writes
 `generated.rs`, so field ids stay in step with upstream by running it again. C++ deserializes into
 the classes of its parser, but the AST here has a shape of its own, so the generated structs mirror
 the specs and `convert.rs` turns them into the AST by hand. `custom.rs` has what C++ reads by hand
@@ -808,20 +808,20 @@ Where this differs from C++: `lead` and `lag` from before v2.0.0 keep their offs
 which the C++ reader drops. A constant from before v2.0.0 is a value and not text, so a type that
 no literal reads back as, like DOUBLE, becomes a cast of its text.
 
-`crates/pintaildb/tests/read_database_file.rs` compares every row of files from the real the C++ baseline with what
-The C++ baseline reads from them; `tests/fixtures/generate.sh` makes both. `damaged_database_file.rs` changes
+`crates/pintaildb/tests/read_database_file.rs` compares every row of files from the real DuckDB with what
+DuckDB reads from them; `tests/fixtures/generate.sh` makes both. `damaged_database_file.rs` changes
 bytes of a block and fixes its checksum, to get past that to the decoders. Layout checks match C++
 exactly and not just bounds: an FSST symbol table in the wrong place is corruption even if it is in
 bounds, as otherwise strings decode to garbage without an error.
 
-Of the 25 database files under the C++ baseline's `data` and `test`, 15 open, the Patas and Chimp ones (`float_codecs`)
-among them. The rest fail on encryption (2), and 8 are refused as the C++ baseline refuses them: damaged, of another
+Of the 25 database files under DuckDB's `data` and `test`, 15 open, the Patas and Chimp ones (`float_codecs`)
+among them. The rest fail on encryption (2), and 8 are refused as DuckDB refuses them: damaged, of another
 vector size, or too old.
 
 `stored_queries.txt` is one query per line, stored as a view in files for v1.0.0, v1.5.0 and v2.0.0.
-Every view gives the rows that the C++ baseline gives, and on the v1.5.0 file `pintaildb_views()` renders each
-query as the C++ baseline does, apart from the differences between the `ToString` of the 1.5.6 CLI that writes
-the fixtures and the baseline, which the test lists. The v2.0.0 file comes from the reference engine
+Every view gives the rows that DuckDB gives, and on the v1.5.0 file `pintaildb_views()` renders each
+query as DuckDB does, apart from the differences between the `ToString` of the 1.5.6 CLI that writes
+the fixtures and the pinned DuckDB, which the test lists. The v2.0.0 file comes from the reference engine
 of the test runner, as the CLI is too old for it; its rendering isn't compared. Writes aren't ported, so
 `storage::tests` looks at the catalog for keys, foreign keys and indexes.
 
@@ -831,11 +831,11 @@ deleted rows. On a file of 1.1 GB, 40 million rows of four columns, `sum` of an 
 0.7 s and 180 MB of memory, and a filter on the first column 5 ms and 13 MB.
 
 `wal_checkpointed.sql` and `wal_logged.sql` make files whose changes are partly only in a log, for
-the same three versions, and every table has to come out as the C++ baseline has it after replaying that log.
+the same three versions, and every table has to come out as DuckDB has it after replaying that log.
 Replay only needs a log, so these are `.wal` files in `tests/fixtures`, which `.gitignore` lets through.
-The C++ baseline 1.5.6 can't replay a logged index read-only, so `generate.sh` has it read a copy.
+DuckDB 1.5.6 can't replay a logged index read-only, so `generate.sh` has it read a copy.
 
-The tests compare every column as the text that the C++ baseline prints, FLOAT and DOUBLE included.
+The tests compare every column as the text that DuckDB prints, FLOAT and DOUBLE included.
 
 ## Phase 5
 
@@ -964,16 +964,16 @@ Opening or attaching a Parquet, CSV or JSON file makes an in-memory database wit
 and the file's stem (`OpenFileStorageExtension`), in `DatabaseInstance::open_with`.
 
 Interactive input goes through `rustyline`, with the history in `~/.pintaildb_history` (or
-`$PINTAILDB_HISTORY`). The shell's pytest suite (`cpp-baseline/tools/shell/tests`) runs against the binary:
+`$PINTAILDB_HISTORY`). The shell's pytest suite (`duckdb/tools/shell/tests`) runs against the binary:
 
 ```
-cd ../cpp-baseline && PYTHONPATH=. pytest tools/shell/tests --shell-binary ../duckrs/target/release/pintaildb
+cd ../duckdb-pinned && PYTHONPATH=. pytest tools/shell/tests --shell-binary ../duckrs/target/release/pintaildb
 ```
 
 ## Benchmarks (`tools/benchmark`)
 
 `benchmark_runner` ports `benchmark/benchmark_runner.cpp` and `interpreted_benchmark.cpp`. It runs in a
-The C++ baseline checkout (`--root-dir`, `../cpp-baseline` by default), finds the `.benchmark` files whose path or group
+DuckDB checkout (`--root-dir`, `../duckdb-pinned` by default), finds the `.benchmark` files whose path or group
 matches the pattern, and for each: opens the database (or its cache under `duckdb_benchmark_data/<engine>/`),
 runs `load`, a cold run and `--timed-runs` timed runs of `run`, and checks each result. It drives the
 engines of the sqllogictest crate; `Connection::query_timed` times the engine and not the conversion of
@@ -995,17 +995,17 @@ engine once (`--engine=reference --sf 10`), copy `duckdb_benchmark_data/referenc
 `duckdb_benchmark_data/pintail/`, then `--engine=both --sf 10`. pintail can load SF10 into a file of its own too
 (CREATE TABLE and `COPY ... FROM` the `.tbl` files, about 35 seconds, under 800MB at the most, as appends write
 their full row groups to blocks as they fill), and `TPCH_DATABASE=<file> cargo run --release -p pintaildb --example
-tpch -- - ../cpp-baseline/extension/tpch/dbgen 10` checks the 22 queries on it against `answers/sf10`.
+tpch -- - ../duckdb-pinned/extension/tpch/dbgen 10` checks the 22 queries on it against `answers/sf10`.
 
 ## Testing
 
-The C++ baseline sqllogictest corpus is the acceptance oracle. `tools/sqllogictest` runs it against
+The DuckDB sqllogictest corpus is the acceptance oracle. `tools/sqllogictest` runs it against
 pintail, or against the C++ library (`--engine reference`, behind the `reference` cargo feature).
 CI fails when a file in `tools/sqllogictest/known_passing.txt` stops passing.
 
 `--diff-against` is the plan's differential tester, as a mode of the runner and not a crate of its
 own: every statement also runs on a second engine, either pintail with the optimizer off
-(`unoptimized`) or C++ (`reference`, which is v2.0.0 and not the baseline), and differences go to
+(`unoptimized`) or C++ (`reference`, which is v2.0.0 and not the pinned commit), and differences go to
 `--diff-out`. It needs `--isolate`. Rows are sorted unless the query has ORDER BY, LIMIT without
 ORDER BY is skipped, and floats compare within 1e-6. Tests with `random()` or concurrent loops
 differ between any two runs, so read those as noise.

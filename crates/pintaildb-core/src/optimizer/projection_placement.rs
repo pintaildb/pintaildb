@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/projection_placement.cpp and expression_heuristics.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/projection_placement.cpp and expression_heuristics.cpp @ rust-port-baseline
 //
 //! `ProjectionPlacementOptimizer`: where a computed expression of a projection runs, around inner
 //! joins, by cost. An expression above a join that reads one side only moves below it when that

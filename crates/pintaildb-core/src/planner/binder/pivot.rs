@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/planner/binder/tableref/bind_pivot.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/binder/tableref/bind_pivot.cpp @ rust-port-baseline
 //
 //! PIVOT and UNPIVOT, as queries over their source. A PIVOT of up to `pivot_filter_threshold` values is a set of
 //! filtered aggregates; one of more is a pivot operator over `list()` aggregates.

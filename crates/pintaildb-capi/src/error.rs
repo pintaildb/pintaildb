@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/error_data-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/error_data-c.cpp @ rust-port-baseline
 
 //! `pintaildb_error_data` (`ErrorDataWrapper`).
 

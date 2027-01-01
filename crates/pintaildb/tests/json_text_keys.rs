@@ -144,7 +144,7 @@ fn nocase_and_ilike_over_a_saved_table() {
     ] {
         assert_eq!(one(&mut conn, sql), value, "{sql}");
     }
-    // a key compares the texts as they are, without the collation, as in the C++ baseline
+    // a key compares the texts as they are, without the collation, as in DuckDB
     run(&mut conn, "INSERT INTO k VALUES ('i')");
     assert_eq!(one(&mut conn, "SELECT count(*) FROM k WHERE s = 'i'"), "2");
     drop(conn);

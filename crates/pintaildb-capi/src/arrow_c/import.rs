@@ -1,10 +1,10 @@
-// Ported from cpp-baseline/src/function/table/arrow/arrow_duck_schema.cpp (ArrowType::GetTypeFromFormat),
+// Ported from duckdb/src/function/table/arrow/arrow_duck_schema.cpp (ArrowType::GetTypeFromFormat),
 // src/function/table/arrow.cpp (PopulateArrowTableSchema) and src/function/table/arrow_conversion.cpp
 // (ArrowToPintailDBConversion) @ rust-port-baseline
 
-//! Arrow schemas and arrays C hands in, as the C++ baseline types and vectors.
+//! Arrow schemas and arrays C hands in, as DuckDB types and vectors.
 //!
-//! A schema becomes an [`ArrowType`] per column (`ArrowType::GetArrowLogicalType`): the C++ baseline type and how its
+//! A schema becomes an [`ArrowType`] per column (`ArrowType::GetArrowLogicalType`): the DuckDB type and how its
 //! Arrow array is laid out. An array is read a whole column at a time into a vector of that type, its buffers read
 //! as bytes, so they need not be aligned (the C data interface allows that, and C++ reads them as they are). The
 //! values are copied: a vector does not point into the Arrow array, which [`import_chunk`] keeps alive only as long
@@ -53,7 +53,7 @@ pub enum Layout {
     Bool,
     /// `arrow.bool8`: a byte per boolean
     Bool8,
-    /// values of `width` bytes, the same as the vector's (integers, floats, HUGEINT and TIME_TZ of the C++ baseline's
+    /// values of `width` bytes, the same as the vector's (integers, floats, HUGEINT and TIME_TZ of DuckDB's
     /// extension types)
     Fixed(usize),
     /// a decimal of `bits` bits, into the vector's decimal of its width
@@ -62,7 +62,7 @@ pub enum Layout {
     Date64,
     /// TIME of `unit`, in 32 bits for seconds and milliseconds
     Time(Unit),
-    /// TIMESTAMP of `unit`; `to_micros` for a time zone, which the C++ baseline keeps in microseconds
+    /// TIMESTAMP of `unit`; `to_micros` for a time zone, which DuckDB keeps in microseconds
     Timestamp {
         unit: Unit,
         to_micros: bool,
@@ -93,7 +93,7 @@ pub enum Layout {
     },
 }
 
-/// A column's C++ baseline type and the layout of its Arrow array (`ArrowType`); `children` are those of a nested type.
+/// A column's DuckDB type and the layout of its Arrow array (`ArrowType`); `children` are those of a nested type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArrowType {
     pub ty: LogicalType,
@@ -247,7 +247,7 @@ fn type_from_format(format: &str) -> Result<Option<ArrowType>> {
         )));
     }
     if let Some(rest) = format.strip_prefix("ts") {
-        // a timestamp with a time zone: the C++ baseline keeps the instant
+        // a timestamp with a time zone: DuckDB keeps the instant
         let unit = match rest.as_bytes().first() {
             Some(b'n') => {
                 return leaf(
@@ -299,7 +299,7 @@ pub fn deduplicate(names: &mut [String]) {
 }
 
 /// The extension a field's metadata names: its `ARROW:extension:name`, and for `arrow.opaque` the `type_name` of
-/// The C++ baseline's vendor.
+/// DuckDB's vendor.
 fn extension(schema: &SchemaView<'_>) -> Option<(String, Option<String>)> {
     let metadata = schema.metadata();
     let name = metadata.iter().find(|(k, _)| k == "ARROW:extension:name")?.1.clone();

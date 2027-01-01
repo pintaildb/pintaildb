@@ -1,4 +1,4 @@
-// Ported in spirit from cpp-baseline/src/optimizer/unnest_rewriter.cpp @ rust-port-baseline
+// Ported in spirit from duckdb/src/optimizer/unnest_rewriter.cpp @ rust-port-baseline
 //
 //! `UnnestRewriter`: a LATERAL subquery that only unnests columns of the row it is joined to,
 //! `FROM t, (SELECT UNNEST(t.l))`, is an UNNEST over `t`. C++ finds it as a DELIM join over a

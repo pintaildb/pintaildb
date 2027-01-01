@@ -1,4 +1,4 @@
-//! The table functions of the C++ baseline's autocomplete extension (`extension/autocomplete`):
+//! The table functions of DuckDB's autocomplete extension (`extension/autocomplete`):
 //! `check_peg_parser`, `sql_tokenize` and `sql_auto_complete`.
 
 use super::{Binder, binder_error};
@@ -141,11 +141,11 @@ fn check_peg_parser(sql: &str) -> Result<()> {
     )))
 }
 
-/// The built-in functions of the baseline's catalog, as `set<TAB>name` lines: the scalar set
+/// The built-in functions of DuckDB's catalog, as `set<TAB>name` lines: the scalar set
 /// (scalar, aggregate, window functions and macros), the table set (table functions and table
-/// macros) and the pragmas. Made with the baseline's `pintaildb_functions()`, plus the four functions of
+/// macros) and the pragmas. Made with DuckDB's `pintaildb_functions()`, plus the four functions of
 /// its autocomplete extension (`check_peg_parser`, `sql_auto_complete`, `sql_tokenize`,
-/// `pintaildb_format_sql`), which PintailDB has built in and the baseline lists once the extension is loaded.
+/// `pintaildb_format_sql`), which PintailDB has built in and DuckDB lists once the extension is loaded.
 const BUILTIN_FUNCTION_NAMES: &str = include_str!("builtin_function_names.tsv");
 
 /// `ClientContextCatalogProvider`: the names of the catalog, read from the system tables.
@@ -187,7 +187,7 @@ impl BinderProvider<'_, '_> {
     }
 
     /// `Catalog::GetAllEntries` of a catalog set of functions (`scalar`, `table` or `pragma`):
-    /// (name, internal) of each one. The built-in ones are those of the baseline's catalog.
+    /// (name, internal) of each one. The built-in ones are those of DuckDB's catalog.
     fn functions(&mut self, kind: &str) -> Vec<(String, bool)> {
         let mut result: Vec<(String, bool)> = BUILTIN_FUNCTION_NAMES
             .lines()

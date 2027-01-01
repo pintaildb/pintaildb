@@ -1,9 +1,9 @@
-// Ported from cpp-baseline/src/parser/peg/{matcher,matcher_stack,parser_packrat}.cpp and the terminal
+// Ported from duckdb/src/parser/peg/{matcher,matcher_stack,parser_packrat}.cpp and the terminal
 // matchers in include/pintaildb/parser/peg/matcher/ @ rust-port-baseline
 //
 // The C++ matcher is an explicit-stack machine with packrat caching and autocomplete hooks.
 // This is a recursive interpreter with the same matching semantics: ordered choice, greedy
-// repetition, case-insensitive literals, and packrat memoization of the rules the C++ baseline memoizes
+// repetition, case-insensitive literals, and packrat memoization of the rules DuckDB memoizes
 // (`Grammar::memoized`), whose results are shared rather than copied.
 
 use crate::grammar::{Grammar, Node, RuleId, Terminal};

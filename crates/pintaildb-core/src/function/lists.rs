@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/function/scalar/list/*.cpp and
-// cpp-baseline/extension/core_functions/scalar/list/*.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/scalar/list/*.cpp and
+// duckdb/extension/core_functions/scalar/list/*.cpp @ rust-port-baseline
 //
 //! The list functions. The searches and the aggregates of lists read the entries and the elements of a vector of LISTs
 //! as they lie ([`Lists`]); the others go row by row over `Value`s.

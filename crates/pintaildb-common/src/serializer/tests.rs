@@ -27,7 +27,7 @@ fn varints_match_leb128() {
     }
 }
 
-/// Byte layouts derived from the C++ baseline's BinarySerializer rules.
+/// Byte layouts derived from DuckDB's BinarySerializer rules.
 #[test]
 fn type_bytes() {
     // { 100: id=13 } terminator

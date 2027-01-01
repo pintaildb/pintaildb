@@ -1,10 +1,10 @@
-// Ported from cpp-baseline/extension/tpch/tpch_extension.cpp, include/tpch_extension.hpp and
+// Ported from duckdb/extension/tpch/tpch_extension.cpp, include/tpch_extension.hpp and
 // dbgen/include/dbgen/dbgen.hpp @ rust-port-baseline
 
-//! TPC-H for pintail: a pure-Rust port of the C++ baseline's `tpch` extension data generator (dbgen), with
-//! the 22 queries and the answers the C++ baseline embeds.
+//! TPC-H for pintail: a pure-Rust port of DuckDB's `tpch` extension data generator (dbgen), with
+//! the 22 queries and the answers DuckDB embeds.
 //!
-//! The generator writes exactly the rows the C++ baseline's `CALL dbgen(sf = ...)` writes (checked byte for
+//! The generator writes exactly the rows DuckDB's `CALL dbgen(sf = ...)` writes (checked byte for
 //! byte against the C++ dbgen at SF 0.01 and 0.1). This crate only
 //! generates data; creating the tables and appending the chunks is up to the caller.
 //!

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/path.cpp and cpp-baseline/src/include/pintaildb/common/path.hpp
+// Ported from duckdb/src/common/path.cpp and duckdb/src/include/duckdb/common/path.hpp
 // @ rust-port-baseline (the parts that are not Windows-only)
 //
 //! A path parsed into a scheme, an authority, an anchor and normalized segments, which joins onto

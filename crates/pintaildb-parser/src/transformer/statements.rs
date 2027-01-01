@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/parser/peg/transformer/{transform_insert,transform_update,transform_delete,
+// Ported from duckdb/src/parser/peg/transformer/{transform_insert,transform_update,transform_delete,
 // transform_create_table,transform_create_index,transform_drop,transform_transaction,
 // transform_checkpoint,transform_call,transform_set,transform_pragma,transform_explain}.cpp
 // @ rust-port-baseline
@@ -461,7 +461,7 @@ impl Transformer<'_> {
         let temporary = self.sub(node, "Temporary").is_some() && !persistent;
         if persistent && self.name(variation) != "CreateSecretStmt" {
             if self.name(variation) == "CreateTriggerStmt" {
-                // the trigger body is transformed first in the C++ baseline, so its errors win
+                // the trigger body is transformed first in DuckDB, so its errors win
                 self.create_trigger(variation)?;
             }
             return Err(parser_error("PERSISTENT is only supported for CREATE SECRET"));

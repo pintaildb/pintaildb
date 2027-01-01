@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/function/table/glob.cpp (`GlobFunction`) and `LazyMultiFileList` of
-// cpp-baseline/src/common/multi_file/multi_file_list.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/table/glob.cpp (`GlobFunction`) and `LazyMultiFileList` of
+// duckdb/src/common/multi_file/multi_file_list.cpp @ rust-port-baseline
 //
 //! `glob(...)` in a FROM clause: the files of its patterns, found while the scan runs. A remote file system that lists
 //! a page at a time (S3) is asked for the next page only when the scan has given every file found so far, so a query

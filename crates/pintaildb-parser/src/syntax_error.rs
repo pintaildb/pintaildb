@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/parser/peg/syntax_error.cpp @ rust-port-baseline
+// Ported from duckdb/src/parser/peg/syntax_error.cpp @ rust-port-baseline
 
 //! `PEGSyntaxError`: the syntax error of a statement, with a hint found by re-parsing it with
 //! small edits ("Did you mean", "Missing", "Unexpected", "Expected").

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/client_context.cpp (`ClientContext::Interrupt`, `IsInterrupted`, `InterruptCheck`)
+// Ported from duckdb/src/main/client_context.cpp (`ClientContext::Interrupt`, `IsInterrupted`, `InterruptCheck`)
 // @ rust-port-baseline
 //
 //! What stops the query running on this thread: its connection's interrupt flag (`Connection::Interrupt`) and its

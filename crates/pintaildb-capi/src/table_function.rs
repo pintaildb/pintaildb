@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/main/capi/v1/table_function-c.cpp and
-// cpp-baseline/src/include/pintaildb/main/capi/capi_internal_table.hpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/table_function-c.cpp and
+// duckdb/src/include/duckdb/main/capi/capi_internal_table.hpp @ rust-port-baseline
 
 //! User-defined table functions (`pintaildb_table_function`).
 //!

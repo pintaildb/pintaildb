@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/include/pintaildb/common/types/validity_mask.hpp @ rust-port-baseline
+// Ported from duckdb/src/include/duckdb/common/types/validity_mask.hpp @ rust-port-baseline
 
 use std::sync::Arc;
 

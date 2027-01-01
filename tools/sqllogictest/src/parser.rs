@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/test/sqlite/sqllogic_parser.cpp and the parsing half of
+// Ported from duckdb/test/sqlite/sqllogic_parser.cpp and the parsing half of
 // sqllogic_test_runner.cpp (ExecuteScript) @ rust-port-baseline.
 //
 // Unlike the C++ runner, which parses and executes in one streaming pass, this parses a whole
@@ -782,7 +782,7 @@ impl FileParser {
     }
 }
 
-/// Whose names a test's text is read with: the C++ baseline's own, or PintailDB's (see
+/// Whose names a test's text is read with: DuckDB's own, or PintailDB's (see
 /// [`crate::baseline_names`]), for the engine that runs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Names {
@@ -828,7 +828,7 @@ fn to_pintail_names(records: &mut [Record]) {
     }
 }
 
-/// Parses `text` as the test file `name` (a path relative to `root`, the C++ baseline checkout).
+/// Parses `text` as the test file `name` (a path relative to `root`, the DuckDB checkout).
 pub fn parse_str(name: &str, text: &str, root: &Path) -> Result<TestFile, ParseError> {
     parse_str_as(name, text, root, Names::Baseline)
 }

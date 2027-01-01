@@ -97,7 +97,7 @@ class IOException(OperationalError):
 
 
 class ConnectionException(OperationalError, ProgrammingError):
-    """A connection that was closed. An OperationalError as in the C++ baseline's package, and a ProgrammingError as
+    """A connection that was closed. An OperationalError as in DuckDB's package, and a ProgrammingError as
     PEP 249 (and pintaildb before it had this class) gives a closed connection."""
 
 

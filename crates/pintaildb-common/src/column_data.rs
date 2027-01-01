@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/types/column/column_data_collection.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/types/column/column_data_collection.cpp @ rust-port-baseline
 //
 // This is the in-memory allocator variant (`ColumnDataAllocatorType::IN_MEMORY_ALLOCATOR`).
 // Spilling through the buffer manager comes with the storage engine (Phase 9).

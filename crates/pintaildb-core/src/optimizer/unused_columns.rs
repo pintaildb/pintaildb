@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/remove_unused_columns.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/remove_unused_columns.cpp @ rust-port-baseline
 //
 //! `RemoveUnusedColumns`: what nothing reads is not computed, also not when computing it would
 //! fail, and a scan does not output what nothing above it reads, so that joins do not copy it. C++

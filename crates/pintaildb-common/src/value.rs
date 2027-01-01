@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/types/value.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/types/value.cpp @ rust-port-baseline
 
 use crate::string_cast::{escape_nested_string, format_blob, format_decimal, format_double, format_float};
 use crate::types::{

@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/execution/physical_plan_generator.cpp, cpp-baseline/src/execution/
-// physical_plan/plan_*.cpp and cpp-baseline/src/parallel/{pipeline,meta_pipeline,
+// Ported from duckdb/src/execution/physical_plan_generator.cpp, duckdb/src/execution/
+// physical_plan/plan_*.cpp and duckdb/src/parallel/{pipeline,meta_pipeline,
 // pipeline_executor,executor}.cpp @ rust-port-baseline
 //
 //! Execution: turning a logical plan into physical operators, splitting those into pipelines

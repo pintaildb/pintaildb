@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/execution/operator/persistent/physical_copy_to_file.cpp (the parts a copy function of
-// cpp-baseline/src/main/capi/v1/copy_function-c.cpp uses: one global state, sink, finalize) @ rust-port-baseline
+// Ported from duckdb/src/execution/operator/persistent/physical_copy_to_file.cpp (the parts a copy function of
+// duckdb/src/main/capi/v1/copy_function-c.cpp uses: one global state, sink, finalize) @ rust-port-baseline
 
 //! `PhysicalCopyToFile` of a copy function a client registered ([`crate::function::udf::UserCopyTo`]).
 

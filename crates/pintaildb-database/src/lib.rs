@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/src/main/{database,client_context,materialized_query_result}.cpp
+// Ported from duckdb/src/main/{database,client_context,materialized_query_result}.cpp
 // @ rust-port-baseline
 //
-//! Databases and client contexts (the C++ baseline's `src/main`): running SQL text statement by statement through the
+//! Databases and client contexts (DuckDB's `src/main`): running SQL text statement by statement through the
 //! parser, binder, planner and executor.
 
 #[cfg(test)]
@@ -168,7 +168,7 @@ pub struct DatabaseInstance {
     hidden: bool,
     /// the options of its ATTACH that went to its storage, by name, as given
     attach_options: Vec<(String, String)>,
-    /// the functions the client registered (`pintaildb_register_scalar_function`, ...), which the C++ baseline keeps in its
+    /// the functions the client registered (`pintaildb_register_scalar_function`, ...), which DuckDB keeps in its
     /// system catalog
     user_functions: Arc<pintaildb_core::function::udf::UserFunctions>,
     /// `DBConfig::replacement_scans`: those the client registered on the database, which every connection to it
@@ -218,7 +218,7 @@ const SQLITE_READ_ONLY: &str = "SQLite databases can only be read. Attach it wit
 #[derive(Debug, Default)]
 pub struct AttachOptions {
     pub read_only: bool,
-    /// `TYPE pintaildb` or a `pintaildb:` prefix: a C++ baseline database, whatever the file looks like
+    /// `TYPE pintaildb` or a `pintaildb:` prefix: a DuckDB database, whatever the file looks like
     pub pintaildb_type: bool,
     /// `TYPE sqlite` or a `sqlite:` prefix: a SQLite database. Without it, a local file is one by its first bytes.
     pub sqlite_type: bool,
@@ -2124,7 +2124,7 @@ const UNIQUE_CHECK_MEMORY_PART: usize = 32;
 /// How the reason of a database starts that was invalidated as a commit could not be written to its log.
 const LOG_FAILED: &str = "Failed to write the WAL";
 
-/// Pragmas that only switch the C++ baseline's debug verification, profiling, progress output or
+/// Pragmas that only switch DuckDB's debug verification, profiling, progress output or
 /// checkpointing, none of which changes a result; pintail runs them as no-ops.
 /// The pragma functions C++ registers (`PragmaFunctions` and `PragmaQueries`).
 const PRAGMA_FUNCTIONS: &[&str] = &[
@@ -11388,7 +11388,7 @@ mod tests {
             run(&mut c, "SELECT k FROM t SEMI JOIN (l JOIN r USING (k)) ON true"),
             rows(&[&["2"]])
         );
-        // nested loops run in the order of the C++ baseline's cross product
+        // nested loops run in the order of DuckDB's cross product
         assert_eq!(
             run(
                 &mut c,
@@ -11783,7 +11783,7 @@ mod tests {
                 .to_string()
                 .contains("does not exist")
         );
-        // the grammar has no PREPARE ... AS EXPLAIN, as the C++ baseline's hasn't
+        // the grammar has no PREPARE ... AS EXPLAIN, as DuckDB's hasn't
         let error = c.query("PREPARE e AS EXPLAIN SELECT 1").unwrap_err().to_string();
         assert!(
             error.contains("EXPLAIN_STATEMENT is not a preparable statement"),
@@ -13888,7 +13888,7 @@ mod tests {
         );
         let plan = explain(&mut context, "SELECT * FROM l, r, mid WHERE a = b");
         assert!(plan.contains("Cross Product"), "{plan}");
-        // off under the name the C++ baseline has for it: the query stays as it is written
+        // off under the name DuckDB has for it: the query stays as it is written
         run(&mut context, "SET disabled_optimizers = 'join_order'");
         let plan = json(&mut context, "SELECT count(*) FROM mid, big WHERE big.mid_id = mid.id");
         assert!(at(&plan, "mid") < at(&plan, "big"), "{plan}");
@@ -15781,7 +15781,7 @@ fn configuring_select(statement: &Statement) -> Option<Expr> {
 
 /// What a database file can't hold is refused before it is created: the log is written from what the catalog has, so an
 /// entry that can't be written would keep everything after it out of the file too. An older storage version holds less,
-/// as the baseline's serializer has it (`JoinRef::SerializedRefType` of a NEAREST join before v2.0.0); a database in
+/// as DuckDB's serializer has it (`JoinRef::SerializedRefType` of a NEAREST join before v2.0.0); a database in
 /// memory (`in_file` is false) refuses only that.
 pub(crate) fn check_storable_in(
     catalog: &pintaildb_core::catalog::Catalog,

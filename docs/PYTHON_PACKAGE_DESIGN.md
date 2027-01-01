@@ -4,7 +4,7 @@ Status, 2026-12-06: phases 1 to 6 (§7) are built, as phases 282, 283, 288, 290,
 stream while their query runs since phase 313 (§6, Results out):
 `crates/pintaildb-python`, with its tests in `crates/pintaildb-python/tests`. §8 item 1 is decided
 (`pyo3-arrow`). Two parts of phase 2 are simpler than §6 describes; §6 says which. Phase 3 has
-`con.append` (the C++ baseline's API) in place of an appender object; §6 says why. Phase 4 has no progress
+`con.append` (DuckDB's API) in place of an appender object; §6 says why. Phase 4 has no progress
 callback: the engine doesn't track query progress yet (§6, The GIL). Phase 5 has the wheel workflow
 (`.github/workflows/python.yml`), checked stubs and the user guide (`docs/PYTHON.md`). It has not yet
 published to PyPI. That waits for a `v*` tag, and for PyPI's trusted publisher to be set up for the project (§8 item 2).
@@ -13,7 +13,7 @@ can't hold twice anyway: there a scan used to add a second 1.6 GB, and now adds 
 
 ## 1. Goal
 
-Let Python developers use PintailDB in-process, the way they use the C++ baseline or SQLite: `pip install`,
+Let Python developers use PintailDB in-process, the way they use DuckDB or SQLite: `pip install`,
 `import pintaildb`, run SQL against files and dataframes, and get results back as pandas, Polars or
 pyarrow without copying.
 
@@ -39,13 +39,13 @@ Out of scope: the remote case. A Python client of `pintaildb-server` uses Arrow 
 
 **Not in this version**
 - Being a drop-in replacement for the `pintaildb` module. The API follows its shape where it can
-  (§5), but the module is `pintaildb` and nothing pretends to be the C++ baseline.
+  (§5), but the module is `pintaildb` and nothing pretends to be DuckDB.
 - Python table functions, filesystem hooks, extensions written in Python.
 
 ## 3. Why not the existing `pintaildb` package on `libpintaildb_capi`
 
 `pintaildb-capi` implements `pintaildb.h` (C API v1), but the `pintaildb` Python package is built on
-The C++ baseline's C++ API (`PintailDB`, `Connection`, `Relation` classes, pybind11), not on `pintaildb.h`.
+DuckDB's C++ API (`DuckDB`, `Connection`, `Relation` classes, pybind11), not on `duckdb.h`.
 It can't load our library. A native binding over the Rust API is less work than a C++ shim.
 
 ## 4. Where it sits in the crate graph
@@ -110,7 +110,7 @@ con.append("t", [(1, "a"), (2, "b")])
 ```
 
 Every result object also implements the Arrow PyCapsule interface (`__arrow_c_stream__`), so any
-library that accepts Arrow streams (Polars, pyarrow, the C++ baseline, DataFusion, ...) reads it directly.
+library that accepts Arrow streams (Polars, pyarrow, DuckDB, DataFusion, ...) reads it directly.
 
 ### Type mapping (`fetchone` / `fetchall`)
 
@@ -123,7 +123,7 @@ library that accepts Arrow streams (Polars, pyarrow, the C++ baseline, DataFusio
 | VARCHAR | `str` |
 | BLOB, BIT | `bytes` |
 | DATE, TIME, TIMESTAMP (all precisions), TIMESTAMP WITH TIME ZONE | `datetime.date` / `time` / `datetime` (aware for TZ) |
-| INTERVAL | `datetime.timedelta` (months as 30 days, as the C++ baseline's Python package does) |
+| INTERVAL | `datetime.timedelta` (months as 30 days, as DuckDB's Python package does) |
 | UUID | `uuid.UUID` |
 | LIST, ARRAY | `list` |
 | STRUCT | `dict` |
@@ -138,7 +138,7 @@ The Arrow path uses the Arrow types `arrow_export.rs` already gives (`arrow_type
 
 **Connections.** `pintaildb.connect` opens a `pintaildb::Database` and one `Connection`. The Python
 object holds `Arc` handles, and is `Send` but used under a `Mutex` so two Python threads on one
-connection take turns (as in the C++ baseline). `con.cursor()` makes another `Connection` on the same database.
+connection take turns (as in DuckDB). `con.cursor()` makes another `Connection` on the same database.
 
 **The GIL.** Every engine call (`PyConnection::engine`) runs on a thread of its own, scoped to the
 call, while the calling thread waits without the GIL, so other Python threads run meanwhile. Every
@@ -190,12 +190,12 @@ LazyFrame after `collect()`, and turns its batches into chunks with `arrow_chunk
 of that name are ignored, so the query fails as it would without them.
 
 A `pintaildb.Relation` of that name is not read through its Arrow stream: that would run it on its connection, which
-may be the one binding, and so wait for itself (it hung until phase 369). As the C++ baseline's `PythonRelationRef`
+may be the one binding, and so wait for itself (it hung until phase 369). As DuckDB's `PythonRelationRef`
 does, the scan gives `Replacement::Query { sql, scope }`: the relation's SQL, which the binder binds as a subquery of
 the name. `scope` is a replacement scan of the objects the relation read when it was made; the binder tries it first,
 for the names inside that subquery only (child binders inherit it, `Binder::replacement_scope`), so a name reused for
 a relation over the old one keeps its meaning. A relation of another database or of a closed connection is refused
-with the baseline's message. Queries nested this way stop at 32 levels with an error, before the stack does.
+with DuckDB's message. Queries nested this way stop at 32 levels with an error, before the stack does.
 
 Up to phase 6 the scan gave `Replacement::Rows`: every row converted to chunks while the query bound, so a
 dataframe was in memory twice. Since phase 6 (phase 299 of the work) it gives `Replacement::TableFunction`, a call
@@ -241,9 +241,9 @@ dataframe still runs after that function returns. A relation runs on its connect
 own result: `fetchone` / `fetchmany` read a pending result (run when there is none, dropped when
 used up); the other outputs run it again. A join keeps its FROM clause, so the filters, projection,
 aggregate or order right after it can name either side's columns by alias (`a.id`). `con.sql` runs
-statements that return no rows at once and gives `None`, as the C++ baseline does.
+statements that return no rows at once and gives `None`, as DuckDB does.
 
-**Bulk inserts.** `con.append(table, data, by_name=False)` (the C++ baseline's name) takes a dataframe, sent as
+**Bulk inserts.** `con.append(table, data, by_name=False)` (DuckDB's name) takes a dataframe, sent as
 Arrow chunks through `Connection::append_query` (`INSERT INTO t [BY NAME] SELECT * FROM
 appended_data`, so the columns are cast as an INSERT casts them), or a list of row tuples, which go
 through `pintaildb::Appender`. An appender object would hold the connection's lock between calls from
@@ -256,7 +256,7 @@ lock.
 |---|---|---|
 | 1 | Crate, maturin, `pyproject.toml`, `connect`, `execute` with parameters, `fetch*`, `description`, DB-API cursor, errors, type mapping | `pip install -e` works; a PEP 249 compliance test and the type round-trip tests pass |
 | 2 | Arrow out (`arrow`, `fetch_record_batch`, `__arrow_c_stream__`, `df`, `pl`); dataframes in by name and `register` | TPC-H SF1 Q1 result into Polars without per-row Python objects; a Polars frame joined in SQL |
-| 3 | `Relation` API over `pintaildb::Relation`, prepared statements, appender, `read_csv` / `read_parquet` helpers | relation tests adapted from `cpp-baseline/tools/pythonpkg/tests/fast/relational_api` pass |
+| 3 | `Relation` API over `pintaildb::Relation`, prepared statements, appender, `read_csv` / `read_parquet` helpers | relation tests adapted from `duckdb/tools/pythonpkg/tests/fast/relational_api` pass |
 | 4 | Python scalar UDFs, interrupt, progress callback | Ctrl-C stops a long query within 100 ms; UDF tests pass |
 | 5 | Wheels in CI (`maturin-action`, abi3), type stubs, docs page, PyPI release | `pip install pintaildb` on a clean machine of each platform |
 | 6 | `arrow_scan` streaming table function for dataframes, with projection pushdown | scanning a 10 GB Arrow dataset doesn't hold it twice in memory |
@@ -293,7 +293,7 @@ Each phase is its own branch, with the next free phase number.
 ## 9. Testing
 
 - `pytest` suite in `crates/pintaildb-python/tests`, run in CI against the built wheel on each platform.
-- The C++ baseline's own Python tests (`tests/fast` of its Python package, kept in a repository of their own), run
+- DuckDB's own Python tests (`tests/fast` of its Python package, kept in a repository of their own), run
   unchanged against `pintaildb` as a parity check, by a runner of phase 360 that is no longer in the repository
   (phase 505). The first run (2026-12-08) passed 1,961 of
   7,266 tests; after phases 369 (a relation named in its own connection's query) and 383 (ICU loaded, so `TimeZone`;

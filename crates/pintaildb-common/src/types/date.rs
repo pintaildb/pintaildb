@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/types/date.cpp and cast_helpers.hpp (DateToStringCast)
+// Ported from duckdb/src/common/types/date.cpp and cast_helpers.hpp (DateToStringCast)
 // @ rust-port-baseline
 //
 // The C++ code converts days <-> (year, month, day) with 400-year lookup tables; this uses
@@ -68,7 +68,7 @@ impl Date {
         NORMAL_DAYS[month as usize] + i32::from((month == 2) & Self::is_leap_year(year))
     }
 
-    /// Whether `(year, month, day)` is a real date within the C++ baseline's range (`Date::IsValid`).
+    /// Whether `(year, month, day)` is a real date within DuckDB's range (`Date::IsValid`).
     #[inline]
     pub fn is_valid(year: i32, month: i32, day: i32) -> bool {
         if !(1..=12).contains(&month) || day < 1 {
@@ -233,7 +233,7 @@ impl Date {
         })
     }
 
-    /// Parses a complete date string (`Date::FromCString`), with the C++ baseline's error messages.
+    /// Parses a complete date string (`Date::FromCString`), with DuckDB's error messages.
     pub fn parse(s: &str, strict: bool) -> crate::Result<Date> {
         Self::try_convert(s.as_bytes(), strict)
             .map(|parsed| parsed.date)
@@ -315,7 +315,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    /// Expected output of `SELECT d::VARCHAR, d - DATE '1970-01-01'` in the C++ baseline.
+    /// Expected output of `SELECT d::VARCHAR, d - DATE '1970-01-01'` in DuckDB.
     #[test]
     fn matches_pintaildb() {
         let cases = [

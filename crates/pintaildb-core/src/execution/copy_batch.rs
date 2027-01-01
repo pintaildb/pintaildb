@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/src/execution/operator/persistent/copy_batch_slicer.cpp (CopyBatchSlicer),
-// cpp-baseline/src/function/copy_function.cpp (CopyFunctionBatchAnalyzer), the batch planning of
+// Ported from duckdb/src/execution/operator/persistent/copy_batch_slicer.cpp (CopyBatchSlicer),
+// duckdb/src/function/copy_function.cpp (CopyFunctionBatchAnalyzer), the batch planning of
 // PartitionedCopyHashGroup::Plan in physical_copy_to_file.cpp, and the heap sizes of
-// cpp-baseline/src/common/types/row/tuple_data_scatter_gather.cpp (TupleDataCollection::ComputeHeapSizes)
+// duckdb/src/common/types/row/tuple_data_scatter_gather.cpp (TupleDataCollection::ComputeHeapSizes)
 // @ rust-port-baseline
 
 use pintaildb_common::types::{ListEntry, LogicalType, PhysicalType, StringT};

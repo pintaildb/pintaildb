@@ -1,5 +1,5 @@
 //! The views of the system catalog in `pintaildb_views()` and the views over it (`pg_class`, `pg_views`,
-//! `information_schema.tables`), as the C++ baseline lists them: `SystemCatalogScanner::GetEntries` scans every
+//! `information_schema.tables`), as DuckDB lists them: `SystemCatalogScanner::GetEntries` scans every
 //! schema of `GetAllSchemas`, those of the system catalog too, and `CatalogSet::Scan` makes their default
 //! views first (`CreateDefaultEntries`). They are internal temporary views, not bound until used.
 
@@ -29,7 +29,7 @@ fn system_views_are_listed_as_internal_temporary_views() {
     let mut connection = database.connect().unwrap();
     let mut query = |sql: &str| rows(&connection.query(sql).unwrap());
 
-    // the counts of the C++ baseline in a new in-memory database
+    // the counts of DuckDB in a new in-memory database
     assert_eq!(query("SELECT count(*) FROM pg_catalog.pg_class"), ["47"]);
     assert_eq!(query("SELECT count(*) FROM pg_views"), ["47"]);
     assert_eq!(

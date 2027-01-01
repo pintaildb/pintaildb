@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/include/pintaildb/common/types/hyperloglog.hpp, cpp-baseline/src/common/types/hyperloglog.cpp and
-// cpp-baseline/extension/core_functions/aggregate/distributive/approx_count.cpp @ rust-port-baseline
+// Ported from duckdb/src/include/duckdb/common/types/hyperloglog.hpp, duckdb/src/common/types/hyperloglog.cpp and
+// duckdb/extension/core_functions/aggregate/distributive/approx_count.cpp @ rust-port-baseline
 //
 //! `approx_count_distinct`'s sketch: `HyperLogLogP<10>`, with the estimator of Otmar Ertl's "New cardinality
 //! estimation algorithms for HyperLogLog sketches" (arXiv:1702.01284).

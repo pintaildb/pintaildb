@@ -1,11 +1,11 @@
-// Ported from cpp-baseline/src/optimizer/statistics/operator/propagate_aggregate.cpp (`TryExecuteAggregates`)
+// Ported from duckdb/src/optimizer/statistics/operator/propagate_aggregate.cpp (`TryExecuteAggregates`)
 // @ rust-port-baseline
 //
 //! An ungrouped aggregate of only `count_star()`, `min` and `max` of a column of a table or a Parquet file
 //! is worked out from the statistics of its row groups, where they are exact, and becomes one row of
 //! constants. A filter on the scan may leave out row groups that it is never true for, and keep those it
 //! is always true for; one that it is neither for has to be scanned, which C++ does not do yet
-//! (partial precomputation is off at the baseline).
+//! (partial precomputation is off in DuckDB).
 
 use super::scan_filters::{TablePushdown, table_pushdown};
 use crate::catalog::{ColumnZone, TableCatalogEntry, TableCursor};

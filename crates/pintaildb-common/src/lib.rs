@@ -1,4 +1,4 @@
-//! Core building blocks shared by every pintaildb crate (port of `cpp-baseline/src/common`):
+//! Core building blocks shared by every pintaildb crate (port of `duckdb/src/common`):
 //! the type system, `string_t`, validity masks, selection vectors, vectors, data chunks, the
 //! vectorized executors, and scalar values.
 

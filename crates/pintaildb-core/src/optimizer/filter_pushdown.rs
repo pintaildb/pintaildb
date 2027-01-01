@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/filter_pushdown.cpp and cpp-baseline/src/optimizer/pushdown/
+// Ported from duckdb/src/optimizer/filter_pushdown.cpp and duckdb/src/optimizer/pushdown/
 // {pushdown_aggregate,pushdown_cross_product,pushdown_distinct,pushdown_filter,pushdown_inner_join,
 // pushdown_left_join,pushdown_limit,pushdown_projection,pushdown_semi_anti_join,
 // pushdown_set_operation,pushdown_unnest}.cpp @ rust-port-baseline

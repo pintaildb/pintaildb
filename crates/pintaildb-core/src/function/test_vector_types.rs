@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/function/table/system/test_vector_types.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/table/system/test_vector_types.cpp @ rust-port-baseline
 //
 //! `test_vector_types(...)`: the values of `test_all_types()` for the given types, in chunks of
 //! each kind of vector: flat, constant, dictionary and sequence. Tests use it to run functions

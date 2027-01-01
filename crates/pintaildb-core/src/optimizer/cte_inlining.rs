@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/cte_inlining.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/cte_inlining.cpp @ rust-port-baseline
 //
 //! `CTEInlining`: a materialized CTE that is read once, or that is cheap to run again, becomes
 //! its definition in place of each scan of it.

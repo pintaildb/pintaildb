@@ -1,8 +1,8 @@
-// Ported from cpp-baseline/extension/tpch/dbgen/build.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpch/dbgen/build.cpp @ rust-port-baseline
 //
 // Copyright owned by the Transaction Processing Performance Council; see LICENSE in this crate.
 //
-// Only `mk_sparse` is ported: the C++ baseline generator writes rows straight from dbgen.cpp
+// Only `mk_sparse` is ported: the DuckDB generator writes rows straight from dbgen.cpp
 // (`GenerateOrderLine`, `GenerateSupplier`, ...), so the `mk_*` row builders, `gen_phone`,
 // `rpb_routine` (dbgen.cpp's `RetailPrice`) and `mk_time` are not used.
 

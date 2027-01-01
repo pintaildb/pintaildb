@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/query_profiler.cpp and cpp-baseline/src/main/profiler/gathered_metrics.cpp
+// Ported from duckdb/src/main/query_profiler.cpp and duckdb/src/main/profiler/gathered_metrics.cpp
 // @ rust-port-baseline
 //
 //! The query profiler: what each operator of a query did, gathered while the pipelines run, and

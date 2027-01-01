@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/types/timestamp.cpp and string_cast.cpp (StringFromTimestamp)
+// Ported from duckdb/src/common/types/timestamp.cpp and string_cast.cpp (StringFromTimestamp)
 // @ rust-port-baseline
 
 use super::date::{Date, DateCastError, is_space, write_ymd};
@@ -80,7 +80,7 @@ impl Timestamp {
         }
     }
 
-    /// Parses a complete TIMESTAMP string (`Timestamp::FromCString`) with the C++ baseline's errors.
+    /// Parses a complete TIMESTAMP string (`Timestamp::FromCString`) with DuckDB's errors.
     pub fn parse(s: &str) -> crate::Result<Timestamp> {
         Self::try_convert(s.as_bytes(), None).map_err(|e| timestamp_error(s, e))
     }

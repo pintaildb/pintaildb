@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/types.cpp and cpp-baseline/src/include/pintaildb/common/types.hpp
+// Ported from duckdb/src/common/types.cpp and duckdb/src/include/duckdb/common/types.hpp
 // @ rust-port-baseline
 
 pub mod bignum;

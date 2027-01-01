@@ -1,8 +1,8 @@
-// Ported from cpp-baseline/src/function/macro_function.cpp,
-// cpp-baseline/src/planner/binder/expression/bind_macro_expression.cpp,
-// cpp-baseline/src/planner/binder/query_node/bind_table_macro_node.cpp and the macro parts of
-// cpp-baseline/src/planner/binder/statement/bind_create.cpp and
-// cpp-baseline/src/planner/binder/tableref/bind_table_function.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/macro_function.cpp,
+// duckdb/src/planner/binder/expression/bind_macro_expression.cpp,
+// duckdb/src/planner/binder/query_node/bind_table_macro_node.cpp and the macro parts of
+// duckdb/src/planner/binder/statement/bind_create.cpp and
+// duckdb/src/planner/binder/tableref/bind_table_function.cpp @ rust-port-baseline
 //
 //! Macros. A call expands into the macro's parsed body with the arguments put in place of the
 //! parameters, and that binds like anything the query could have spelled out itself.
@@ -25,7 +25,7 @@ use pintaildb_parser::ast::{
 use pintaildb_parser::transformer::{visit_all_query_node_exprs_mut as visit_query_node_exprs_mut, visit_expr_mut};
 use std::sync::Arc;
 
-/// How deep macros may nest. The C++ baseline counts expression depth against `max_expression_depth`,
+/// How deep macros may nest. DuckDB counts expression depth against `max_expression_depth`,
 /// which also ends a macro calling itself; this limit keeps the recursion within the stack.
 const MAX_MACRO_DEPTH: usize = 32;
 

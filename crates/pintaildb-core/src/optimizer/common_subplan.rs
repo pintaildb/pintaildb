@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/common_subplan_optimizer.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/common_subplan_optimizer.cpp @ rust-port-baseline
 //
 //! `CommonSubplanOptimizer`: subplans that occur more than once in a plan (a view or a CTE that
 //! a query reads twice) run once, as a materialized CTE that each occurrence scans.

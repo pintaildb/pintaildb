@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/function/aggregate/distributive/{count,minmax,first_last_any}.cpp and
-// cpp-baseline/extension/core_functions/aggregate/{distributive/sum,algebraic/avg}.cpp
+// Ported from duckdb/src/function/aggregate/distributive/{count,minmax,first_last_any}.cpp and
+// duckdb/extension/core_functions/aggregate/{distributive/sum,algebraic/avg}.cpp
 // @ rust-port-baseline
 //
 //! The aggregate functions: `count`, `count_star`, `sum`, `avg`, `min`, `max`, `first`, `last`
@@ -2919,9 +2919,9 @@ impl AggregateKind {
     }
 }
 
-// The state layouts below are ported from the `STATE_TYPE`s of cpp-baseline/src/function/aggregate/
+// The state layouts below are ported from the `STATE_TYPE`s of duckdb/src/function/aggregate/
 // distributive/{count,minmax,first_last_any}.cpp, extension/core_functions/aggregate/
-// {distributive/sum.cpp,algebraic/avg.cpp} and cpp-baseline/src/include/pintaildb/function/aggregate/
+// {distributive/sum.cpp,algebraic/avg.cpp} and duckdb/src/include/duckdb/function/aggregate/
 // list_aggregate.hpp, and the field rules of aggregate_state_layout.hpp @ rust-port-baseline
 
 /// Whether `sum` or `avg` of `argument` keeps an `int64_t` (`SumState<int64_t>`,
@@ -5028,7 +5028,7 @@ pub fn export_state(
 }
 
 // Ported from `BindToAggregateState` and `BindExportedAggregate` of
-// cpp-baseline/src/function/scalar/system/aggregate_export.cpp @ rust-port-baseline
+// duckdb/src/function/scalar/system/aggregate_export.cpp @ rust-port-baseline
 
 /// The checks of `BindExportedAggregate` of a signature with ANY in it, for an aggregate `name` that is made for the
 /// type of its argument, or whose result or state holds a value of it.
@@ -7440,7 +7440,7 @@ fn add_state(kind: AggregateKind, state: &mut AggregateState, added: &AggregateS
 }
 
 /// The values of `input` into the least (`least`) or greatest of the groups of their rows, as keys
-/// ([`StateList::Extremes`]): `MinMaxState<T>` of the C++ baseline, one compare a row.
+/// ([`StateList::Extremes`]): `MinMaxState<T>` of DuckDB, one compare a row.
 fn update_extremes<T: ExtremeKey, R: GroupedRows + ?Sized>(
     input: &Vector,
     count: usize,

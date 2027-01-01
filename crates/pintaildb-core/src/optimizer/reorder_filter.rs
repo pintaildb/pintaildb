@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/expression_heuristics.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/expression_heuristics.cpp @ rust-port-baseline
 //
 //! `ExpressionHeuristics` (`REORDER_FILTER`): the expressions of a filter and the children of a
 //! conjunction run cheapest first, by a cost of what they compute. Nothing moves where one of them

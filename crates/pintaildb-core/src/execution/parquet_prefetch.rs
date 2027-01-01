@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/extension/parquet/include/thrift_tools.hpp (`ReadHead`, `ReadHeadComparator`,
-// `ReadAheadBuffer`, `ThriftFileTransport`), cpp-baseline/extension/parquet/parquet_prefetch_cost_model.cpp,
-// cpp-baseline/src/storage/external_file_cache/caching_file_system.cpp (`ReadThroughputEstimator`) and the prefetch
-// parts of cpp-baseline/extension/parquet/parquet_reader.cpp @ rust-port-baseline
+// Ported from duckdb/extension/parquet/include/thrift_tools.hpp (`ReadHead`, `ReadHeadComparator`,
+// `ReadAheadBuffer`, `ThriftFileTransport`), duckdb/extension/parquet/parquet_prefetch_cost_model.cpp,
+// duckdb/src/storage/external_file_cache/caching_file_system.cpp (`ReadThroughputEstimator`) and the prefetch
+// parts of duckdb/extension/parquet/parquet_reader.cpp @ rust-port-baseline
 //
 //! Prefetching the byte ranges of a row group. The ranges the scan will read are registered first, ranges
 //! closer than the accepted gap merging into one read head; the heads are then read whole, each with one read,

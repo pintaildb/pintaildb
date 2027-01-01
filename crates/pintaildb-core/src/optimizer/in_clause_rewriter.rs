@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/in_clause_rewriter.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/in_clause_rewriter.cpp @ rust-port-baseline
 //
 //! `InClauseRewriter` (`IN_CLAUSE`): `x IN (c1, ..., cn)` with many constants in a filter or a
 //! projection becomes a MARK join of the operator's child with the constants, and the IN the

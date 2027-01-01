@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/parser/peg/transformer/{transform_alter,transform_comment,transform_describe}.cpp
+// Ported from duckdb/src/parser/peg/transformer/{transform_alter,transform_comment,transform_describe}.cpp
 // @ rust-port-baseline
 //
 //! ALTER, COMMENT ON and SHOW / DESCRIBE / SUMMARIZE.

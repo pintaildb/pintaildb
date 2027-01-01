@@ -124,9 +124,9 @@ Each item gives the number of failing files in `test/` that it should fix, where
     lengths), unknown ones where none; JSON the file marks as such keeps them under a repairing `utf8_validation`
   - [ ] float statistics of Parquet columns by `nan_count` and `can_have_nan` (`parquet_stats_function`,
     `parquet_nan_setting`)
-  - [x] `parquet_metadata` stats in the column's C++ baseline type (decimals, UUID, TIMETZ, INT96, blobs; NULL for infinities and out-of-range values)
+  - [x] `parquet_metadata` stats in the column's DuckDB type (decimals, UUID, TIMETZ, INT96, blobs; NULL for infinities and out-of-range values)
   - [x] `int96_as` (`timestamp` by default, `timestamp_ns`, `struct`)
-  - [x] the native Parquet writer (`execution/parquet_writer`): the C++ baseline's encodings, dictionaries, pages, statistics, bloom filters and footer, written with our own Thrift; TIMETZ as TIME in UTC
+  - [x] the native Parquet writer (`execution/parquet_writer`): DuckDB's encodings, dictionaries, pages, statistics, bloom filters and footer, written with our own Thrift; TIMETZ as TIME in UTC
   - [x] NOT NULL columns (by the optimizer's statistics) written REQUIRED; uncompressed sizes now match C++ byte for byte
   - [x] fallback bloom filters (sortedness, distinct estimate, 64 MiB budget, folding), interval bloom hashes, `parquet_bloom_probe`
   - [x] the page index (`write_page_index`), and `parquet_page_index` / the index columns of `parquet_metadata`
@@ -217,7 +217,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
     theirs (`MarkBlockAsUsed`). An append of 80M rows takes 90MB rather than refusing to keep more than 2 GiB.
     `enable_optimistic_write` turns it off. Not for tables with a key or an index, nor in an explicit
     transaction, whose appends go in at the commit
-  - [x] a one-row VARCHAR column is UNCOMPRESSED, as the baseline scores it (DICT_FSST's analyze charges a segment
+  - [x] a one-row VARCHAR column is UNCOMPRESSED, as DuckDB scores it (DICT_FSST's analyze charges a segment
     as the partial block manager stores it, 48 bytes against 9 for one 5-byte string). The 2.0.0 release
     (`d54cbbe3df`) stores it as DICT_FSST: its analyze predates that change (`1ed7c0e2b03`, `9cd38959030`)
   - [x] the ART layouts of files before v2.0.0, in checkpoints and the WAL: from v1.2.0 the current nodes with
@@ -395,9 +395,9 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] `RECOVERY_MODE` (`NO_WAL_WRITES` keeps commits out of the log until a checkpoint)
   - [x] `ENCRYPTION_KEY`, `COMPRESS`, `IO_MODE` and the other ATTACH options: `DEFAULT_TABLE`, `HIDDEN`, `COMPRESS`,
     `IO_MODE` and `MMAP_RESERVE_SIZE` (part 74); encrypted files, GCM and CTR, readable and writable both ways with
-    The C++ baseline 1.4 and 2.0, their logs and temporary files (part 75). Writing them needs httpfs loaded, or
+    DuckDB 1.4 and 2.0, their logs and temporary files (part 75). Writing them needs httpfs loaded, or
     autoloading on (httpfs is compiled in), or `force_mbedtls_unsafe`, as in C++'s `GetEncryptionUtil` (phase 375)
-- [x] 11. Files that C++ baseline v69 can read and write (`sql/storage_version`: all pass)
+- [x] 11. Files that DuckDB v69 can read and write (`sql/storage_version`: all pass)
 - [x] 12. `VACUUM` (`sql/vacuum`: both pass)
   - [x] `VACUUM t` and `ANALYZE t` count the distinct values of all rows of the columns, kept with the table's
     statistics and merged with what is appended later (phase 519)
@@ -589,7 +589,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
     `prefix` decided by statistics only in a one-column filter on a scan; empty statistics fold no `constant_or_null`
   - [x] count/min/max from row group statistics (`TryExecuteAggregates`), of tables and single Parquet files, with
     the row groups a scan filter is never or always true for; counts not exact with uncommitted changes or deletes
-    the file had at open, bounds not with any delete (partial precomputation is off at the baseline too)
+    the file had at open, bounds not with any delete (partial precomputation is off in DuckDB too)
   - [x] windows and aggregates whose outputs nothing reads are removed, volatile projections too
     (`ClearUnusedExpressions`); a LIMIT above fewer rows than it lets through (`PropagateStatistics(LogicalLimit)`,
     with the row bounds of `range` and Parquet row groups); `ArrayGenericFoldStats`; large INs of an inner
@@ -621,11 +621,11 @@ Each item gives the number of failing files in `test/` that it should fix, where
     test fails there too. Only `deliminator` and `current_domain_semi_anti` of the failing files depend on it.
     One gap in either mode: C++ groups the correlated columns `ps_suppkey, ps_partkey`, pintail
     `ps_partkey, ps_suppkey`
-  - C++ reference CLI for plan comparisons: `../cpp-baseline-build/release/pintaildb`, built from `../cpp-baseline` (d4eea3f208)
+  - C++ reference CLI for plan comparisons: `../duckdb-build/release/duckdb`, built from `../duckdb-pinned` (d4eea3f208)
     with CMake and Ninja from a scratch venv (`cmake -G Ninja -DBUILD_EXTENSIONS="parquet;json;tpch"`, then
     `ninja pintaildb tpch_loadable_extension`). Run it with `-unsigned` and
-    `LOAD '../cpp-baseline-build/release/extension/tpch/tpch.pintaildb_extension'`. The sqllogictest `reference` feature
-    bundles the C++ baseline v2.0.0, whose `flatten_dependent_join.cpp` differs from the baseline, so it is not a substitute
+    `LOAD '../duckdb-build/release/extension/tpch/tpch.duckdb_extension'`. The sqllogictest `reference` feature
+    bundles DuckDB v2.0.0, whose `flatten_dependent_join.cpp` differs from the pinned commit, so it is not a substitute
   - [x] `pintaildb_extensions()`: the default extensions with their aliases, and parquet, json and core_functions as
     statically linked and loaded; an ungrouped aggregate none of whose aggregates are read computes a
     COUNT(*) of its own (`catalog_function_binding`)
@@ -756,7 +756,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
 - [ ] 25. Joins: ASOF, positional, lateral (`sql/join`: 10 failing; phase 537)
   - [x] `JOIN BY (TYPE single)`: bound as a SINGLE join, NULL-extending its right side, refusing more than one match
     under `scalar_subquery_error_on_multiple_rows` and exported as `JOIN BY (TYPE SINGLE)`; a SINGLE join that does
-    not refuse keeps the last match built, as the baseline's chains give it (`antijoin`, `test_join_by`)
+    not refuse keeps the last match built, as DuckDB's chains give it (`antijoin`, `test_join_by`)
   - [x] a hash join whose build side is empty gives nothing for INNER, RIGHT, SEMI, RIGHT SEMI and RIGHT ANTI without
     evaluating the probe keys (`EmptyResultIfRHSIsEmpty`, `natural_join`)
   - [x] a NEAREST join in a view or macro of a file before v2.0.0 is refused when it is created
@@ -981,7 +981,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
 - [ ] 40. Logging and error messages (`sql/logging`: 3 failing, `test/logging` passes; phase 523)
   - [x] `warnings_as_errors` refused without a logger; the warning for OFFSET on rows with no order; a failed
     LOAD logged (`Failed to load extension`); FileSystem trace entries of the database file (open, writes,
-    close); file log storage's `pintaildb_log_entries.csv` (the runner renames the baseline's file name); the
+    close); file log storage's `pintaildb_log_entries.csv` (the runner renames DuckDB's file name); the
     runner opens a database per `database:connection` label, as C++ does
   - [ ] `http_url_log_redaction`, `http_response_log_redaction`: need `INSTALL` from a URL (item 49d) and the network
   - [ ] `file_system_logging_attach_deadlock`: the in-memory log storage is not counted against `memory_limit`
@@ -1007,7 +1007,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
     `pintaildb_value_*`, data chunks and vectors, logical types, prepared statements and binding, extracted statements,
     appender, `pintaildb_value`, date/time helpers, pending results, error data); `unsafe` only at the FFI boundary
     (`src/ffi.rs`), struct layouts checked against `pintaildb.h` (`tests/layout.rs`)
-  - [x] a runner (no longer in the repository since phase 505) built the C++ baseline's Catch2 C API tests against `libpintaildb_capi` (missing functions are
+  - [x] a runner (no longer in the repository since phase 505) built DuckDB's Catch2 C API tests against `libpintaildb_capi` (missing functions are
     weak stubs that fail only the cases calling them): 101 of 115 test cases of the 11 core files pass; 6 cases that
     read C++ internals were excluded
   - [x] parameter types before binding: while preparing, a parameter is a `BoundExprKind::Parameter` that the first
@@ -1120,7 +1120,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
     `.progress_bar`, `.prompt`, highlighting of duckbox results, the `.help` layout,
     `pragma_version` / `version()` (the shell prints the crate version)
   - [x] autocomplete: Tab completes dot commands from the command table and SQL with `sql_auto_complete`
-    (the baseline's autocomplete extension, built in: all 27 files of `test/sql/function/autocomplete` pass)
+    (DuckDB's autocomplete extension, built in: all 27 files of `test/sql/function/autocomplete` pass)
   - [ ] the shell's grammar extension (`shell_grammar_extension.cpp`: a bare expression list or table name
     runs as a query, `tbl;` is `SELECT * FROM tbl`); without it Tab offers no `;` after a bare name.
     linenoise cycles through tied completions in place, rustyline lists them on a second Tab
@@ -1140,11 +1140,11 @@ Each item gives the number of failing files in `test/` that it should fix, where
 
 ## Phase 13: Performance (under way)
 
-- [x] 45. Benchmarks: `tools/benchmark` (`benchmark_runner`) ports the C++ baseline's runner and reads its
+- [x] 45. Benchmarks: `tools/benchmark` (`benchmark_runner`) ports DuckDB's runner and reads its
   `.benchmark` files (templates, includes, arguments, caches, `result`/`result_query`/`assert`); the
   Criterion benches `pintaildb-common/benches/executor.rs` (vector kernels) and `pintaildb/benches/kernels.rs`
   (scan, filter, aggregates, join, sort, top-N, window, casts on a million rows)
-- [ ] 46. Runs against C++ baseline: `.github/workflows/benchmarks.yml` (started by hand since 2026-12-11, to save
+- [ ] 46. Runs against DuckDB: `.github/workflows/benchmarks.yml` (started by hand since 2026-12-11, to save
   Actions minutes) times TPC-H SF1, TPC-DS SF1 and micro benchmarks on both engines (`--engine=both`, the `reference` feature); `CALL dbgen` / `CALL dsdgen`
   are carried out with pintail's own generators (`tools/benchmark/src/datagen.rs`)
   - [ ] ClickBench (its data is downloaded) and storing the numbers of each run over time
@@ -1161,8 +1161,8 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [ ] the rest of the hash join probe (C++'s salted pointers, prefetching), group keys without a byte
     key per row, aggregate states not behind an enum per row, selective reads of dictionary strings and of
     DELTA_FOR / RLE / ALP segments, morsels smaller than a row group
-- [ ] 48. v1 gate: TPC-H SF10 geometric mean ≤ 1.5× C++ baseline, and no query slower than 3×. The runner
-  prints the gate after `--engine=both`. Latest (phase 495, 2026-12-11, SF1 against the C++ baseline's 2.0.1 build on a file it
+- [ ] 48. v1 gate: TPC-H SF10 geometric mean ≤ 1.5× DuckDB, and no query slower than 3×. The runner
+  prints the gate after `--engine=both`. Latest (phase 495, 2026-12-11, SF1 against DuckDB's 2.0.1 build on a file it
   wrote): TPC-H 0.65× at 1 thread and 0.76× at 8; TPC-DS 0.97× at 1 thread and 1.24× at 8.
   Earlier numbers: on TPC-H SF1 (8 threads, all 22 answers correct) pintail is at
   1.53× (none above 3×: Q21 2.7×; Q02 0.5×, Q08 0.95×), from 12.7× at the start of item 47.
@@ -1236,7 +1236,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
 
 ## Phase 14: Extensions (49a–49c done, phase 421)
 
-PintailDB has its own extension system, not compatible with the C++ baseline's (decided 2026-12-08). The design is in
+PintailDB has its own extension system, not compatible with DuckDB's (decided 2026-12-08). The design is in
 [`RUST_PORT_PLAN.md`](../../RUST_PORT_PLAN.md) §6, Phase 14: a versioned C ABI of PintailDB's own
 (`pintaildb-extension-abi`), a Rust SDK for extension authors (`pintaildb-extension`) and a loader
 (`pintaildb-ext-host`). Extensions PintailDB ships stay compiled in; those built on the SDK (excel) register through
@@ -1273,7 +1273,7 @@ the same ABI as a loaded one.
   - [ ] 49e. an extension repository for `INSTALL x` and `UPDATE EXTENSIONS`, and a PintailDB key in
     `signing::BUILT_IN_KEYS` for its own extensions. Signatures themselves are done (phase 518): ed25519 in the
     footer's signature slot, `pintaildb-pack keygen`/`sign`/`info`, and `trusted_extension_keys`
-  - [x] the C++ baseline's own extension tests marked as not applying (phase 516). 36 of the 40 failing files in
+  - [x] DuckDB's own extension tests marked as not applying (phase 516). 36 of the 40 failing files in
     `test/extension` and `sql/extensions` load test extensions of the C++ build, test its extension repositories,
     or expect json, parquet or core_functions to be missing; the runner skips them as "not applicable", from the
     list in `tools/sqllogictest/src/not_applicable.rs`. The other 4 now pass: `LOAD` of a file that is not a
@@ -1291,7 +1291,7 @@ the same ABI as a loaded one.
     (`year`, `decade`, `century`, `millennium`, `yearweek`; `date_trunc`, `date_diff`, `date_sub` of those units);
     calendar fields that pass `i64` at the ends of the range (`isoyear` of the largest TIMESTAMPTZ in a zone east
     of UTC)
-  - `time_bucket` of TIMESTAMPTZ_NS with an offset as the C++ baseline computes it, `range` of TIMESTAMPTZ that
+  - `time_bucket` of TIMESTAMPTZ_NS with an offset as DuckDB computes it, `range` of TIMESTAMPTZ that
     overflows failing at bind
   - [ ] `test/sql/optimizer/consistent_within_query_optimizations.test`: needs functions that are consistent within
     a query (`age`, `now`, `date_diff(.., now())`) folded at plan time, with prepared statements planned again at
@@ -1305,16 +1305,16 @@ the same ABI as a loaded one.
   COPY TO/FROM xlsx, `text`/`excel_text`) as `pintaildb-excel` (phase 342), aws (the `credential_chain` secret
   provider, the `aws_default` secret storage, `load_aws_credentials()` and credential refresh) as `pintaildb-aws`
   (phase 375; what it leaves out is in `docs/OBJECT_STORAGE_DESIGN.md`, "Done, phase 375"), azure (`az://`,
-  `azure://`, `abfss://`, the `azure` secret and its settings) as `pintaildb-azure` (phase 376; what differs from the
-  C++ baseline is in [`OBJECT_STORAGE_DESIGN.md`](OBJECT_STORAGE_DESIGN.md) §6), and inet (the INET type, its casts,
+  `azure://`, `abfss://`, the `azure` secret and its settings) as `pintaildb-azure` (phase 376; what differs from
+  DuckDB is in [`OBJECT_STORAGE_DESIGN.md`](OBJECT_STORAGE_DESIGN.md) §6), and inet (the INET type, its casts,
   `host`, `family`, `netmask`, `network`, `broadcast`, `+`/`-`, `<<=`/`>>=`, `html_escape`/`html_unescape`) as
   `pintaildb-inet` (phase 377). INET is the extension's STRUCT under the name INET, registered with
   `UserFunctions::register_type`; its casts to and from VARCHAR are registered for the process
   (`pintaildb_common::types::register_extension_type`), so nested casts and result text use them; `+`/`-` are
   overloads of the built-in operators that a call with an INET argument binds among. All 12 upstream test files
-  pass, and 44 probes give what the C++ baseline 2.0.1 gives with the extension loaded, but for one: an IPv4 address
+  pass, and 44 probes give what DuckDB 2.0.1 gives with the extension loaded, but for one: an IPv4 address
   that adds too many quibbles to an IPv6 one (`'1:2:3:4:5:6:7:1.2.3.4'`) is an error here, where the extension
-  writes past its array and the C++ baseline aborts.
+  writes past its array and DuckDB aborts.
   - [x] azure: requests through an HTTP proxy, and HTTP logging with its redaction (phase 780)
   - [ ] azure: the `test/sql/proxy` files with squid, and `http.test`, `fs_logs.test` and `http_log_redaction.test`
     against Azurite
@@ -1343,8 +1343,8 @@ the same ABI as a loaded one.
   three. The tables are data read out of the extension's generated maps by `tools/generate.py`
   (`data/tables.zst`, 260 KB); a table is unpacked the first time a file is read in it. The CSV reader takes
   encodings from outside through `ExternalEncodings` in `execution/csv.rs`. All 9 upstream test files pass (with
-  the baseline's name for `pintaildb_encodings()` read as ours), and the 990 sample files decode byte for byte as the
-  extension's `Decode` does over its own maps. Against the C++ baseline 2.0.1 with the extension loaded, files in
+  DuckDB's name for `pintaildb_encodings()` read as ours), and the 990 sample files decode byte for byte as the
+  extension's `Decode` does over its own maps. Against DuckDB 2.0.1 with the extension loaded, files in
   Shift-JIS, GBK, Big5, EUC-JP, KOI8-R, windows-1251, cp037 and latin1 read the same, `pintaildb_encodings()` lists
   the same 1,351 names and sizes, and a byte a table does not map gives the same "This file is not <encoding>
   encoded" error (which now names the encoding the options give, not always utf-8). Left:
@@ -1352,9 +1352,9 @@ the same ABI as a loaded one.
     utf-16; a file larger than memory in one of them is not streamed
   - [ ] `test/sql/copy/csv/test_encodings.test_slow:21` expects 'Shift-JIS' to be refused, which holds only
     without the extension; with it built in, `shift-jis` is one of its names
-  - [ ] the error for an unknown encoding does not list the encodings there are, as the C++ baseline's does
+  - [ ] the error for an unknown encoding does not list the encodings there are, as DuckDB's does
   - [ ] (not from this port) the invalid-unicode error of the scan shows the row it is on as "Original Line",
-    where the C++ baseline shows the line before it; with `header=true` and a bad header the C++ baseline gives
+    where DuckDB shows the line before it; with `header=true` and a bad header DuckDB gives
     "CSV Error on Line: 1" where pintail gives "File: <path>"; both are the same for utf-8
 - [x] 51b. avro (phase 379): `pintaildb-avro`, compiled in behind the default `avro` feature of `pintaildb-database`.
   `read_avro(path or list, ...)` with the multi-file options (globs, lists of paths or of file structs, `filename`,
@@ -1365,18 +1365,18 @@ the same ABI as a loaded one.
   the iceberg manifests). Engine changes: a COPY without FORMAT takes a copy function an extension registered from
   the file's extension, as `ExtractFormat` does (`planner/binder/user_functions.rs`), and `reader_hive_columns`
   gives extensions the hive partitions of their files (`planner/binder/copy.rs`). Of the 30 upstream test files,
-  26 pass, `write_failure.test` needs Linux (`/dev/full`), and 3 fail on what is listed below. Against the C++
-  baseline 2.0.1 with the extension loaded, DESCRIBE, the rows and `count(*)` of all 50 test files are the same
+  26 pass, `write_failure.test` needs Linux (`/dev/full`), and 3 fail on what is listed below. Against DuckDB
+  2.0.1 with the extension loaded, DESCRIBE, the rows and `count(*)` of all 50 test files are the same
   (the two TIMESTAMPTZ files in UTC: 2.0.1 shows them in the local time zone through ICU), and so are the errors
   of 13 failing calls. Left:
   - [ ] `RETURN_STATS` and `PARTITION_BY` for copy functions an extension registers (`execution/user_copy.rs`):
     `written_statistics.test`, `block_boundary.test:35`
   - [ ] `read_avro`'s `hive_types`, `schema` and `column_statistics` are refused as not implemented
-  - [ ] a table function's error has no `LINE 1:` position under it, as the C++ baseline's has
-  - [ ] the `*.avro` replacement scan is ours: the C++ baseline's extension registers none, so there
+  - [ ] a table function's error has no `LINE 1:` position under it, as DuckDB's has
+  - [ ] the `*.avro` replacement scan is ours: DuckDB's extension registers none, so there
     `FROM 'x.avro'` fails
-  - [ ] `sanitize_field_names.test:88`: the extension expects `SANITIZE_FIELD_NAMES NULL` to reach it; the C++
-    baseline's `BindCopyOption` (which pintail follows) refuses a NULL COPY option first
+  - [ ] `sanitize_field_names.test:88`: the extension expects `SANITIZE_FIELD_NAMES NULL` to reach it; DuckDB's
+    `BindCopyOption` (which pintail follows) refuses a NULL COPY option first
   - [ ] the installed 2.0.1 extension is older than the source ported (4d95356): it writes schema fields as
     `{"name":..,"type":..}` without field ids first and has no `SANITIZE_FIELD_NAMES`; pintail follows the source
 - [x] 51c. fts (phase 423): `pintaildb-fts`, compiled in behind the default `fts` feature of `pintaildb-database` (and in
@@ -1387,7 +1387,7 @@ the same ABI as a loaded one.
   tables, `match_bm25`, the field-scoring, layered and JSON boolean query macros, and the triggers that keep an
   incremental index up to date. Also ported: `stem` with all 36 of Snowball's languages and their aliases, and
   `fts_tokenize_opensearch_standard`. The stemmers are libstemmer's generated C, translated to safe Rust by
-  `tools/translate_snowball.py`, and stem byte for byte as the C++ baseline 2.0.1 with fts loaded does in every
+  `tools/translate_snowball.py`, and stem byte for byte as DuckDB 2.0.1 with fts loaded does in every
   language. Engine changes:
   - extensions can register pragma functions (`UserPragma`, `PragmaUdf`, `PragmaContext` in `function/udf.rs`). The
     statements a pragma gives run as statements of their own, each taking its database's locks and routed to the
@@ -1439,7 +1439,7 @@ the same ABI as a loaded one.
   the identity, year, month, day, hour, truncate and bucket transforms (`prune.rs`); a constant is used only where
   casting it to the column's type changes nothing the comparison gives. Of the 58 upstream files under
   `test/sql/local` that need only local data, 39 pass, 4 are skipped by their `require` lines and 15 fail on what
-  is listed below. The comparison against the C++ baseline 2.0.1 with the extension
+  is listed below. The comparison against DuckDB 2.0.1 with the extension
   loaded was not run (installing the extension was not allowed here); the upstream expected results stand in for
   it. Left:
   - [ ] `ATTACH ... (TYPE iceberg)`: the REST, Glue and S3 Tables catalogs, and the catalog tests
@@ -1479,9 +1479,9 @@ the same ABI as a loaded one.
 
 ## Upstream since the baseline (C++ main `b7012bb2ec9`, 2026-12-11)
 
-What the C++ baseline gained after `d4eea3f208d`: 901 merged PRs (5,497 commits), 889 new and 1,286 changed test
+What DuckDB gained after `d4eea3f208d`: 901 merged PRs (5,497 commits), 889 new and 1,286 changed test
 files, 13 new settings. Sorted from the PR titles, not from a read of the code, so each item starts with reading its
-PRs (numbers below). Port a module's diff with `git diff rust-port-baseline..main -- src/<module>` in `../cpp-baseline`,
+PRs (numbers below). Port a module's diff with `git diff rust-port-baseline..main -- src/<module>` in `../duckdb-pinned`,
 and move the marker only after catching up ([`UPSTREAM_SYNC.md`](UPSTREAM_SYNC.md)). Moving it changes the test corpus:
 `known_passing.txt` and `STATUS.md` follow.
 
@@ -1515,14 +1515,14 @@ Functions and I/O
 - [ ] 67. Encodings: every encoding in `encode` / `decode` (29117), CSV encodings as scalar functions (28997),
   compressed CSV (29930) and JSON (30088) read through a block reader with codecs as scalar functions. Related to the
   streamed compressed CSV of item 1
-- [ ] 68. The C++ baseline's own DEFLATE/gzip in place of miniz (29654), and CRC32C / CRC-64 / CRC-32 in common
+- [ ] 68. DuckDB's own DEFLATE/gzip in place of miniz (29654), and CRC32C / CRC-64 / CRC-32 in common
   (30047)
   - [x] the encoder (phase 511): `pintaildb_common::gzip::DeflateCompressor`, byte for byte the C++ one, one-shot
     and streamed, levels 1–9 (tests against the output of C++ main's `deflate.cpp`). `GzipWriter` and
     `gzip_writer::compress` take a `Deflater`; C++ main's `copy_blob.test` and `gzip_roundtrip.test` pass with
     `Deflater::InHouse`
   - [ ] make `Deflater::InHouse` the `DEFAULT_DEFLATER` when `rust-port-baseline` moves past `b1464baa23c`; until
-    then miniz stays, as the baseline's `copy_blob.test` expects its 26 bytes
+    then miniz stays, as DuckDB's `copy_blob.test` expects its 26 bytes
   - [ ] the decoder (`inflate.cpp`): reading stays on flate2, which gives the same bytes; only for speed
   - [ ] the CRC functions of `crc.cpp` (CRC32C, CRC-64/NVMe); gzip's CRC-32 is flate2's
 - [ ] 69. `json_normalize` returns JSON and keeps duplicate key order (29808, 29803); `json_serialize_plan` is
@@ -1580,7 +1580,7 @@ casts removed, the file system API taking a `Context`, LogStorage renamed LogSin
 
 ## Phase plan (2026-12-11)
 
-The order agreed on 2026-12-11 for closing the gap with the C++ baseline. P1–P22 are labels, not phase numbers:
+The order agreed on 2026-12-11 for closing the gap with DuckDB. P1–P22 are labels, not phase numbers:
 each phase takes the next free number (highest + 1) when it starts. Failing-file counts are from
 [`STATUS.md`](STATUS.md) of 2026-12-11. Sizes: S a day or less, M a few days, L a week or more.
 
@@ -1588,7 +1588,7 @@ Stage 1, quick wins on the current baseline
 
 | # | Phase | Items | Failing files | Size |
 |---|---|---|---|---|
-| P1 | ✅ The C++ baseline's own extension tests (`test/extension`, `sql/extensions`) marked as not applying (phase 516) | 49 | 40 out of the count: 36 skipped, 4 pass | S |
+| P1 | ✅ DuckDB's own extension tests (`test/extension`, `sql/extensions`) marked as not applying (phase 516) | 49 | 40 out of the count: 36 skipped, 4 pass | S |
 | P2 | ✅ Small directories: secrets, settings, vacuum, progress, `multi_file`, connect (phase 519) | 37, 38, 12, 29, 7, 44 | 12 failing: 8 pass, 1 skipped, 3 left in their items | M |
 | P3 | ✅ Parser and errors: syntax error hints, AT clauses, `@`, UNPACK (phase 521) | 29a | 13 failing: 10 pass, 1 skipped, 2 left in their item | M |
 | P4 | ✅ Logging and the profiler: `query_tree`, the metrics functions, profile formats other than JSON (phase 523) | 40, 40a, 28 | 17 failing: 13 pass, 4 left in their items | M |
@@ -1631,4 +1631,4 @@ finish, CTE finish; P13 and P16 feed it), and items 52–53 (Miri and ThreadSani
 
 Why this order: stages 1 and 2 remove most of the 382 failing files on the baseline the port already has. Stage 3
 changes how data and plans are held, which is easier before about 1,300 test files change upstream. Stage 4 ends with
-the marker move, so it happens once, on code that is already close to the C++ baseline.
+the marker move, so it happens once, on code that is already close to DuckDB.

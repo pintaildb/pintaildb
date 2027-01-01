@@ -231,7 +231,7 @@ fn lists_and_arrays_round_trip_and_match() {
 }
 
 proptest! {
-    /// Matching lists through sort keys agrees with the C++ baseline's list order (`[1, NULL] > [1, 2]`,
+    /// Matching lists through sort keys agrees with DuckDB's list order (`[1, NULL] > [1, 2]`,
     /// shorter lists first), which is the order of Vec<Option<i32>> with None greatest.
     #[test]
     fn list_comparisons_follow_pintaildb_order(

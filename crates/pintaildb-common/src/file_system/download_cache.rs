@@ -1,4 +1,4 @@
-// Ported from cpp-baseline-httpfs/src/include/http/http_state.hpp (`HTTPState`, `HTTPFileState`, `CachedFileHandle`)
+// Ported from duckdb-httpfs/src/include/http/http_state.hpp (`HTTPState`, `HTTPFileState`, `CachedFileHandle`)
 // @ rust-port-baseline
 
 //! Whole files a remote file system downloaded during one query (`force_download`, small files), by path, so that

@@ -1,5 +1,5 @@
 // Ported from azure-ext/src/azure_parsed_url.cpp (`ParseUrl`), at the commit
-// cpp-baseline/.github/config/extensions/azure.cmake pins @ rust-port-baseline
+// duckdb/.github/config/extensions/azure.cmake pins @ rust-port-baseline
 //
 //! The paths of the azure file systems: `(azure|az)://<container>/<path>`, or the fully qualified
 //! `(abfs[s]|azure|az)://<account>.<endpoint>/<container>/<path>` and `abfs[s]://<container>@<account>.<endpoint>/<path>`.

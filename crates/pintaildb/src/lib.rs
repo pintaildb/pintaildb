@@ -1,4 +1,4 @@
-//! pintail: an analytical SQL database engine, ported from the C++ baseline.
+//! pintail: an analytical SQL database engine, ported from DuckDB.
 //!
 //! A [`Database`] is in memory or in a file; a [`Connection`] runs SQL on it ([`Connection::query`],
 //! [`Connection::prepare`]), adds rows with an [`Appender`], gives results as Arrow record batches
@@ -158,7 +158,7 @@ impl Database {
     }
 
     /// [`Database::open`], unless this process has the file open already: then that database, so that every
-    /// connection to the file sees the same tables and commits (`DBInstanceCache`, which the C++ baseline's Python
+    /// connection to the file sees the same tables and commits (`DBInstanceCache`, which DuckDB's Python
     /// package opens files through). Asking for it with another `read_only` than it was opened with is an error.
     pub fn open_shared(path: impl AsRef<Path>, read_only: bool) -> Result<Self> {
         instance_cache::open_shared(path.as_ref(), read_only)

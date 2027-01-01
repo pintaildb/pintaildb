@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/partitioned_execution.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/partitioned_execution.cpp @ rust-port-baseline
 //
 //! `PartitionedExecution` (`PARTITIONED_EXECUTION`): a large aggregate, ORDER BY or window over a
 //! table scan runs once per range of one of its columns, the ranges cut where the row groups'

@@ -1,6 +1,6 @@
-// Ported from the C++ baseline's aws extension: src/aws_secret.cpp (`CreateAWSSecretFromCredentialChain`,
+// Ported from DuckDB's aws extension: src/aws_secret.cpp (`CreateAWSSecretFromCredentialChain`,
 // `CreateAWSSecretWithoutCredentials`, `CreateAwsSecretFunctions::Register`) and src/aws_default_secret_storage.cpp
-// (`AwsDefaultSecretStorage`), at the commit ../cpp-baseline pins in .github/config/extensions/aws.cmake.
+// (`AwsDefaultSecretStorage`), at the commit DuckDB pins in .github/config/extensions/aws.cmake.
 //
 //! The secrets of the aws extension, which is compiled in (feature `aws`, crate `pintaildb-aws`): the
 //! `credential_chain` provider of the `s3`, `r2`, `gcs`, `aws` and `rds` types, the `none` provider (a secret without

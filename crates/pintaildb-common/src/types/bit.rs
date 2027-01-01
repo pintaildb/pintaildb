@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/types/bit.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/types/bit.cpp @ rust-port-baseline
 //
 //! BIT values. The first byte counts the padding bits, which are the high bits of the second
 //! byte and are all 1. The bits follow, most significant first.

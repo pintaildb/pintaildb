@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/planner/collation_binding.cpp and the collations of
-// cpp-baseline/src/function/function.cpp (`AddCollation`) @ rust-port-baseline
+// Ported from duckdb/src/planner/collation_binding.cpp and the collations of
+// duckdb/src/function/function.cpp (`AddCollation`) @ rust-port-baseline
 //
 //! Collations: a VARCHAR compares, groups and sorts by what its collation functions make of it.
 //! `nocase` lowers it and `noaccent` strips its accents (both combinable), `nfc` normalizes it. Once ICU is loaded

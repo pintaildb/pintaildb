@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/include/dsdgen-c/w_tdefs.h and s_tdefs.h @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/include/dsdgen-c/w_tdefs.h and s_tdefs.h @ rust-port-baseline
 // Generated from the C header; do not edit by hand.
 
 //! The table definitions of the warehouse (`w_tdefs`) and source (`s_tdefs`) tables.

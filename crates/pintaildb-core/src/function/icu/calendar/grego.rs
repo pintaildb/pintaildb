@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/datetime/grego.cpp and include/grego.hpp @ rust-port-baseline
+// Ported from duckdb/extension/icu/datetime/grego.cpp and include/grego.hpp @ rust-port-baseline
 
 //! Proleptic Gregorian calendar arithmetic shared by the calendar systems (`Grego`, `FloorDiv`).
 //! Years are extended years, i.e. 0 is 1 BCE, -1 is 2 BCE, and so on.

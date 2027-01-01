@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/w_household_demographics.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/w_household_demographics.cpp @ rust-port-baseline
 
 //! The `household_demographics` table: every combination of the household values, in order.
 

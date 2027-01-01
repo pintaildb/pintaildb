@@ -1,4 +1,4 @@
-//! Ported from cpp-baseline/src/storage/compression/{rle,bitpacking}.cpp @ rust-port-baseline.
+//! Ported from duckdb/src/storage/compression/{rle,bitpacking}.cpp @ rust-port-baseline.
 //!
 //! The encoders of the codecs that `compression.rs` decodes. Each takes the fixed-size values of
 //! rows and makes segments that fit in a block, with how many rows each holds.

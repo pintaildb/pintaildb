@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/arrow/arrow_converter.cpp and arrow_appender.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/arrow/arrow_converter.cpp and arrow_appender.cpp @ rust-port-baseline
 //
 //! Results as Arrow record batches (`QueryResult::FetchArrowTable`), with the types C++ gives them by default:
 //! HUGEINT and UHUGEINT as DECIMAL(38, 0), TIME WITH TIME ZONE as its time of day, an ENUM as a dictionary, an

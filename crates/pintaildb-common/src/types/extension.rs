@@ -1,12 +1,12 @@
-// Ported from cpp-baseline/src/main/extension/extension_loader.cpp (`ExtensionLoader::RegisterType`,
-// `ExtensionLoader::RegisterCastFunction`) and cpp-baseline/src/function/cast/cast_function_set.cpp
+// Ported from duckdb/src/main/extension/extension_loader.cpp (`ExtensionLoader::RegisterType`,
+// `ExtensionLoader::RegisterCastFunction`) and duckdb/src/function/cast/cast_function_set.cpp
 // (`CastFunctionSet::GetCastFunction` consulting `map_info`) @ rust-port-baseline
 //
 //! Types an extension adds: a type of the engine under an alias of its own (the inet extension's INET is a
 //! `STRUCT(ip_type UTINYINT, address HUGEINT, mask USMALLINT)` named INET), whose casts to and from VARCHAR only
 //! the extension knows.
 //!
-//! The C++ baseline keeps those casts in the cast function set of the database, which every cast consults, the
+//! DuckDB keeps those casts in the cast function set of the database, which every cast consults, the
 //! casts of nested values and the text of a result included. Here the casts of a database's clients
 //! ([`UserCast`](../../pintaildb_core/function/udf/struct.UserCast.html)) are only seen where a statement binds, so
 //! the text casts of an extension's type are registered here instead, once for the process: the engine's vector

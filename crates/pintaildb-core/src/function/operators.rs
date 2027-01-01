@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/function/scalar/operator/arithmetic.cpp and
-// cpp-baseline/src/include/pintaildb/common/operator/{add,subtract,multiply,negate}.hpp @ rust-port-baseline
+// Ported from duckdb/src/function/scalar/operator/arithmetic.cpp and
+// duckdb/src/include/duckdb/common/operator/{add,subtract,multiply,negate}.hpp @ rust-port-baseline
 //
 //! The arithmetic operators `+`, `-`, `*`, `/`, `//` and `%` over the numeric types. Integer
 //! arithmetic checks for overflow; floating point does not. `/` is floating point, and division

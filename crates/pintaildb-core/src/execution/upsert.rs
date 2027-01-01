@@ -1,6 +1,6 @@
-// Ported from the conflict handling of cpp-baseline/src/execution/operator/persistent/physical_insert.cpp
+// Ported from the conflict handling of duckdb/src/execution/operator/persistent/physical_insert.cpp
 // and the semantics of the MERGE INTO that
-// cpp-baseline/src/planner/binder/statement/bind_insert.cpp generates @ rust-port-baseline
+// duckdb/src/planner/binder/statement/bind_insert.cpp generates @ rust-port-baseline
 //
 //! INSERT ... ON CONFLICT. Rows with the same key in the input count once, the first of them;
 //! each of the others then updates the row it conflicts with, or goes in as a new row.

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/planner/binder/statement/bind_merge_into.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/binder/statement/bind_merge_into.cpp @ rust-port-baseline
 //
 //! MERGE INTO. The source joins the target, and each action is bound against what its condition
 //! makes visible: the source, the target, or both.

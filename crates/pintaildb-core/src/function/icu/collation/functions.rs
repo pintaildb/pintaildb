@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/icu_extension.cpp (`IcuBindData`, `ICUCollateFunction`, `ICUSortKeyBind` and the
+// Ported from duckdb/extension/icu/icu_extension.cpp (`IcuBindData`, `ICUCollateFunction`, `ICUSortKeyBind` and the
 // collations of `LoadInternal`) @ rust-port-baseline
 
 //! The functions the ICU collations push into a query: `collate_<name>` writes the sort key as a BLOB, and

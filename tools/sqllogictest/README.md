@@ -2,7 +2,7 @@
 
 PintailDB's SQL test runner. It runs `.test` files, which hold SQL statements and queries with their expected
 results and errors, against PintailDB and records which files pass. The files are read from a checkout at
-`../cpp-baseline` (set another path with `--baseline-root`). [`known_passing.txt`](known_passing.txt) is the CI
+`../duckdb-pinned` (set another path with `--baseline-root`). [`known_passing.txt`](known_passing.txt) is the CI
 regression gate: every file listed there must still pass. The runner uses only the public API of `pintaildb`, behind
 an `Engine` trait of its own, so the same runner can drive a second engine or two engines at once.
 
@@ -134,8 +134,8 @@ Every source and test file.
 | `src/report.rs` | `totals`, `status_markdown`, `passing_list`, `regressions`, `reason`: the summary, the per-directory status table and the known-passing check |
 | `src/downloads.rs` | `is_tried_again`, `last_requests`: the files that download from a public server, and their HTTP requests in short |
 | `src/baseline_names.rs` | `translate_sql`, `translate_result`: renames function and product names in a test's SQL, expected errors and expected results to PintailDB's, as `names.tsv` lists them |
-| `src/reference_ffi.rs` | the C++ baseline's C API names the `reference` engine calls in `libduckdb-sys`, under the `pintaildb_*` names `engine.rs` uses |
+| `src/reference_ffi.rs` | DuckDB's C API names the `reference` engine calls in `libduckdb-sys`, under the `pintaildb_*` names `engine.rs` uses |
 | `tests/mock_engine.rs` | drives the runner end to end with a scripted engine |
 | `known_passing.txt` | the sorted list of test files that must pass in CI |
 | `known_passing_slow.txt` | the sorted list of `.test_slow` files with several connections at once that must pass in CI |
-| `names.tsv` | every name the rename of 2026-12-08 changed (the baseline's, PintailDB's, occurrences); `src/baseline_names.rs` and `tools/function_docs.py` read it |
+| `names.tsv` | every name the rename of 2026-12-08 changed (DuckDB's, PintailDB's, occurrences); `src/baseline_names.rs` and `tools/function_docs.py` read it |

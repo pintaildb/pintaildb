@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/json/json_functions/json_geojson.cpp @ rust-port-baseline
+// Ported from duckdb/extension/json/json_functions/json_geojson.cpp @ rust-port-baseline
 //
 //! GeoJSON of a GEOMETRY (`JSONGeometry::ToGeoJSON`), and the GEOMETRY of GeoJSON (`JSONGeometry::FromGeoJSON`).
 

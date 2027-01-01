@@ -1,5 +1,5 @@
-// Generated from cpp-baseline/src/main/profiler/metrics_manager.cpp (`internal_metrics`) and the metric definitions of
-// cpp-baseline/src/include/pintaildb/main/profiler/metrics.hpp @ rust-port-baseline
+// Generated from duckdb/src/main/profiler/metrics_manager.cpp (`internal_metrics`) and the metric definitions of
+// duckdb/src/include/duckdb/main/profiler/metrics.hpp @ rust-port-baseline
 //
 //! The metrics the profiler of C++ knows, as `pintaildb_available_metrics()` lists them, before the optimizer metrics.
 

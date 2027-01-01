@@ -1,5 +1,5 @@
 // Ported from `InternalApproxTopKState` and `ApproxTopKOperation` of
-// cpp-baseline/extension/core_functions/aggregate/holistic/approx_top_k.cpp @ rust-port-baseline
+// duckdb/extension/core_functions/aggregate/holistic/approx_top_k.cpp @ rust-port-baseline
 //
 //! The state `approx_top_k` exports: up to three times as many values as it is asked for, each with its count, and a
 //! filter that counts the values it does not keep, by their hashes ("A parallel space saving algorithm for frequent

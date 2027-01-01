@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/function/scalar/string/regexp.cpp and regexp/*.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/scalar/string/regexp.cpp and regexp/*.cpp @ rust-port-baseline
 //
 //! The regular expression functions, over the `regex` crate instead of RE2. Both are linear-time
 //! engines without backreferences, and their syntax mostly agrees. They match bytes, as RE2 does, so

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/genrand.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/genrand.cpp @ rust-port-baseline
 
 //! The random number streams: a Lehmer generator per column, which can be skipped ahead.
 

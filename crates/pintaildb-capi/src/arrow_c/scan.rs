@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/arrow-c.cpp (pintaildb_arrow_scan, pintaildb_arrow_array_scan,
+// Ported from duckdb/src/main/capi/v1/arrow-c.cpp (pintaildb_arrow_scan, pintaildb_arrow_array_scan,
 // arrow_array_stream_wrapper) and src/function/table/arrow.cpp (arrow_scan) @ rust-port-baseline
 
 //! Arrow streams as views: `pintaildb_arrow_scan` makes a temporary view that reads a stream C keeps.

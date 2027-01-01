@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/append_info-c.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/append_info-c.cpp @ rust-port-baseline
 
 //! Collects the rows the table builders append into `DataChunk`s of at most
 //! [`STANDARD_VECTOR_SIZE`] rows: column by column, in typed buffers, which become flat vectors
@@ -11,7 +11,7 @@ use pintaildb_common::types::{Date, LogicalType, PhysicalType};
 use pintaildb_common::vector::{DataChunk, Vector};
 use std::collections::VecDeque;
 
-/// The Julian day of 1970-01-01, which the C++ baseline dates count from.
+/// The Julian day of 1970-01-01, which DuckDB dates count from.
 const UNIX_EPOCH_JULIAN: i64 = 2440588;
 
 /// The values of one column of the chunk being built.

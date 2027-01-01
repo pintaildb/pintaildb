@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/icu-datefunc.cpp, icu-datepart.cpp, icu-datetrunc.cpp, icu-datesub.cpp,
+// Ported from duckdb/extension/icu/icu-datefunc.cpp, icu-datepart.cpp, icu-datetrunc.cpp, icu-datesub.cpp,
 // icu-dateadd.cpp, icu-makedate.cpp, icu-strptime.cpp and icu-timezone.cpp @ rust-port-baseline
 
 //! The functions of TIMESTAMPTZ in a calendar other than the Gregorian one (`SET Calendar`): what the C++ does with

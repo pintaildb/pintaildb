@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/remove_unused_columns.cpp (`HandleExtractExpression`,
+// Ported from duckdb/src/optimizer/remove_unused_columns.cpp (`HandleExtractExpression`,
 // `WritePushdownExtractColumns`, `RemoveColumnsFromLogicalGet`) @ rust-port-baseline
 //
 //! Pushdown extract: where a STRUCT or VARIANT column of a table is only read through fields of it

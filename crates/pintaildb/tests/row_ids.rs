@@ -273,7 +273,7 @@ fn a_vacuum_only_renumbers() {
     assert_eq!(rows(connection, "SELECT count(*) FROM f.t WHERE k = -7"), [["1"]]);
 }
 
-/// For `tools/check_written.py`: rows with gaps of each kind that the C++ baseline has to read, by id.
+/// For `tools/check_written.py`: rows with gaps of each kind that DuckDB has to read, by id.
 #[test]
 fn gaps_for_pintaildb() {
     let Some(target) = std::env::var_os("PINTAILDB_KEEP_GAPS") else {
@@ -324,6 +324,6 @@ fn gaps_for_pintaildb() {
     }
     report += "\n";
     std::fs::write(format!("{}.expected", target.display()), report).unwrap();
-    // the log stays for the C++ baseline to replay
+    // the log stays for DuckDB to replay
     std::mem::forget(db);
 }

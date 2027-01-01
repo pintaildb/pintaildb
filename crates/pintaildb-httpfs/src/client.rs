@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/main/http/http_util.cpp (`HTTPUtil::Request`, its retries) and
-// cpp-baseline-httpfs/src/http/httpfs_httplib_client.cpp, at the pintaildb-httpfs commit ../cpp-baseline pins
+// Ported from duckdb/src/main/http/http_util.cpp (`HTTPUtil::Request`, its retries) and
+// duckdb-httpfs/src/http/httpfs_httplib_client.cpp, at the duckdb-httpfs commit DuckDB pins
 // @ rust-port-baseline
 //
 //! The HTTP client of the file systems: HTTP/1.1 over TCP, or over TLS (`tokio-rustls`; the Mozilla roots, or those

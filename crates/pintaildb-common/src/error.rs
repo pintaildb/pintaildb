@@ -1,8 +1,8 @@
-// Ported from cpp-baseline/src/common/exception.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/exception.cpp @ rust-port-baseline
 
 use std::fmt;
 
-/// Mirrors the C++ baseline's `ExceptionType`. The display name must match the C++ `ExceptionTypeToString`
+/// Mirrors DuckDB's `ExceptionType`. The display name must match the C++ `ExceptionTypeToString`
 /// output, because sqllogictest `statement error` blocks match on the rendered message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ErrorKind {

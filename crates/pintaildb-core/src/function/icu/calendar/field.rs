@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/datetime/calendar.cpp and include/calendar.hpp @ rust-port-baseline
+// Ported from duckdb/extension/icu/datetime/calendar.cpp and include/calendar.hpp @ rust-port-baseline
 
 //! `FieldCalendar`: a calendar whose fields are computed lazily. Setting a field records the order in which it was
 //! set, and the time is recomputed from the most recently set combination of fields that describes a date. Every

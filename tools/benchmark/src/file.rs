@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/benchmark/interpreted_benchmark.cpp @ rust-port-baseline
+// Ported from duckdb/benchmark/interpreted_benchmark.cpp @ rust-port-baseline
 //
 //! The `.benchmark` file format (`InterpretedBenchmark::ProcessFile`): the queries a benchmark loads
 //! and runs, the result it checks, and the templates, includes and arguments that build it.
@@ -127,7 +127,7 @@ struct Parser<'a> {
     handled_arguments: HashSet<String>,
 }
 
-/// Reads the benchmark at `path` (relative to the current directory, the C++ baseline root), with the
+/// Reads the benchmark at `path` (relative to the current directory, the DuckDB root), with the
 /// values of its `argument`s given in `arguments` (`--name value` on the command line).
 pub fn load(path: &str, arguments: &HashMap<String, String>) -> Result<Benchmark, String> {
     let mut parser = Parser {

@@ -212,7 +212,7 @@ impl ResultSet {
     }
 }
 
-/// Rows per record batch of `fetch_record_batch` and the Arrow stream, by default (as in the C++ baseline).
+/// Rows per record batch of `fetch_record_batch` and the Arrow stream, by default (as in DuckDB).
 pub(crate) const ARROW_BATCH_ROWS: usize = 1_000_000;
 
 /// A connection to a PintailDB database, which is also its own DB-API cursor: `execute` runs a statement on it, and
@@ -752,7 +752,7 @@ impl PyConnection {
         Ok(Some(PyList::new(py, columns)?))
     }
 
-    /// Always -1, as in the C++ baseline: a result's row count is known only once it is fetched.
+    /// Always -1, as in DuckDB: a result's row count is known only once it is fetched.
     #[getter]
     fn rowcount(&self) -> i64 {
         -1
@@ -869,13 +869,13 @@ impl PyConnection {
         self.arrow(py, rows_per_batch)
     }
 
-    /// The same as `arrow` (the C++ baseline's newer name).
+    /// The same as `arrow` (DuckDB's newer name).
     #[pyo3(signature = (batch_size = 1000000))] // ARROW_BATCH_ROWS, as a literal so the signature Python sees shows it
     fn to_arrow_table<'py>(&self, py: Python<'py>, batch_size: usize) -> PyResult<Bound<'py, PyAny>> {
         self.arrow(py, batch_size)
     }
 
-    /// The same as `fetch_record_batch` (the C++ baseline's newer name).
+    /// The same as `fetch_record_batch` (DuckDB's newer name).
     #[pyo3(signature = (batch_size = 1000000))] // ARROW_BATCH_ROWS, as a literal so the signature Python sees shows it
     fn to_arrow_reader<'py>(&self, py: Python<'py>, batch_size: usize) -> PyResult<Bound<'py, PyAny>> {
         self.fetch_record_batch(py, batch_size)
@@ -1377,7 +1377,7 @@ fn connect(
         let mut connection = database.connect()?;
         // the table function the replacement scan reads Python objects with, for every connection of the database
         scan::register(&mut connection)?;
-        // ICU, which the C++ baseline's package builds in: the `TimeZone` and `Calendar` settings, for the database
+        // ICU, which DuckDB's package builds in: the `TimeZone` and `Calendar` settings, for the database
         connection.query("LOAD icu")?;
         Ok((database, connection))
     });

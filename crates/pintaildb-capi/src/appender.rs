@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/appender-c.cpp and cpp-baseline/src/main/appender.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/appender-c.cpp and duckdb/src/main/appender.cpp @ rust-port-baseline
 
 //! `pintaildb_appender` (`AppenderWrapper` around a table `Appender`, or a `QueryAppender`): rows go into a chunk of
 //! the table's types a value at a time, full chunks into a collection, and the collection into the table on a flush,

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/function/scalar/create_sort_key.cpp and include/pintaildb/common/radix.hpp
+// Ported from duckdb/src/function/scalar/create_sort_key.cpp and include/pintaildb/common/radix.hpp
 // @ rust-port-baseline
 //
 // A sort key is a byte string whose `memcmp` order equals the SQL order of the values it
@@ -923,8 +923,8 @@ pub fn sort_collection(
 #[cfg(test)]
 mod tests;
 
-// Ported from cpp-baseline/src/function/scalar/variant/variant_comparator.cpp and
-// cpp-baseline/src/include/pintaildb/common/types/variant_comparison.hpp @ rust-port-baseline
+// Ported from duckdb/src/function/scalar/variant/variant_comparator.cpp and
+// duckdb/src/include/duckdb/common/types/variant_comparison.hpp @ rust-port-baseline
 
 /// `VariantComparisonType`: the rank of a value, which orders values of different types.
 #[derive(Clone, Copy)]
@@ -953,7 +953,7 @@ pub fn variant_comparator_key(bytes: &[u8]) -> Result<Vec<u8>> {
     variant_key(bytes, Exponent::Short)
 }
 
-/// [`variant_comparator_key`] as version 2.0.1 of the C++ baseline made it, with 8 bytes for each exponent.
+/// [`variant_comparator_key`] as version 2.0.1 of DuckDB made it, with 8 bytes for each exponent.
 pub fn variant_comparator_key_2_0_1(bytes: &[u8]) -> Result<Vec<u8>> {
     variant_key(bytes, Exponent::Long)
 }

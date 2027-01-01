@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/join.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/join.cpp @ rust-port-baseline
 
 //! Foreign keys: `mk_join` picks the row of another table that a column refers to.
 

@@ -1,4 +1,4 @@
-// The schema `read_json` infers from a sample of records: cpp-baseline/extension/json/json_schema_inference.cpp
+// The schema `read_json` infers from a sample of records: duckdb/extension/json/json_schema_inference.cpp
 // (`JSONStructureNode`, `JSONStructure::ExtractStructure`, `MergeNodes` and `StructureToType`). Each node counts the
 // values it saw and the NULLs among them, which decides whether an object is a STRUCT or a MAP.
 

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/profiling_info-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/profiling_info-c.cpp @ rust-port-baseline
 
 //! The profile of a connection's last statement (`pintaildb_profiling_info`): a node of its `QueryProfileResult` tree.
 //!

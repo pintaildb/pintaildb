@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/filter_combiner.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/filter_combiner.cpp @ rust-port-baseline
 //
 //! `FilterCombiner`: the filters on their way down, as equivalence sets of the expressions that
 //! are equal to each other, each with the comparisons with constants that hold for it, which

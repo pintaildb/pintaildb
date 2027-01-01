@@ -809,7 +809,7 @@ fn fields_in_subqueries_that_are_no_group() {
 }
 
 /// `m.a` in `lambda m: m.a` is a field of the parameter in every clause, also where a column or a table is called `m`.
-/// The C++ baseline differs here on purpose; the design notes of `pintaildb-core` say why.
+/// DuckDB differs here on purpose; the design notes of `pintaildb-core` say why.
 #[test]
 fn a_field_of_a_lambda_parameter_named_like_a_column_or_table() {
     each_way(|conn| {

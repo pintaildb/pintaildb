@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/main/secret/default_secrets.cpp and
-// cpp-baseline/src/include/pintaildb/main/secret/default_secrets.hpp @ rust-port-baseline
+// Ported from duckdb/src/main/secret/default_secrets.cpp and
+// duckdb/src/include/duckdb/main/secret/default_secrets.hpp @ rust-port-baseline
 //
 //! The secret types and providers C++ core registers itself: the `http` type, with the `config`
 //! and `env` providers. Every other type lives in an extension; httpfs's S3 types are compiled in

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/core_functions/scalar and cpp-baseline/src/function/scalar @ rust-port-baseline
+// Ported from duckdb/extension/core_functions/scalar and duckdb/src/function/scalar @ rust-port-baseline
 //
 //! The scalar functions that came late: their arguments decide their types, so they bind by name,
 //! and each works a row at a time through `Value`s.
@@ -703,7 +703,7 @@ fn fmod(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
-// Ported from `BinomOperator` of cpp-baseline/extension/core_functions/scalar/math/numeric.cpp @ rust-port-baseline
+// Ported from `BinomOperator` of duckdb/extension/core_functions/scalar/math/numeric.cpp @ rust-port-baseline
 /// `binom(n, k)`: the binomial coefficient, with the common factors taken out before each multiplication.
 fn binom(args: &DataChunk, result: &mut Vector) -> Result<()> {
     fn gcd(mut a: i128, mut b: i128) -> i128 {
@@ -1145,7 +1145,7 @@ fn time_bucket(args: &DataChunk, result: &mut Vector) -> Result<()> {
     if args.columns()[1].logical_type().id() == LogicalTypeId::TimestampTzNs {
         let mut columns = args.columns().to_vec();
         // `ICUTimeBucketOffsetFunction` with a width that is not constant reads the nanoseconds as they are, as
-        // microseconds (it has no `TruncCast` there); the baseline's results are those
+        // microseconds (it has no `TruncCast` there); DuckDB's results are those
         let raw = columns.len() == 3
             && columns[2].logical_type().id() == LogicalTypeId::Interval
             && columns[0].vector_type() != pintaildb_common::vector::VectorType::Constant;
@@ -1501,7 +1501,7 @@ fn rebuild_struct(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
-// Ported from cpp-baseline/extension/core_functions/aggregate/nested/binned_histogram.cpp @ rust-port-baseline
+// Ported from duckdb/extension/core_functions/aggregate/nested/binned_histogram.cpp @ rust-port-baseline
 /// `IsHistogramOtherBinFunction`: whether a value is the key of the "other values" bucket of a histogram.
 fn is_histogram_other_bin(args: &DataChunk, result: &mut Vector) -> Result<()> {
     let ty = args.column(0).logical_type().clone();
@@ -2197,7 +2197,7 @@ pub fn bind_function(name: &str, names: &[String], mut children: Vec<BoundExpr>)
             }
             simple(1, 1, list_of_text, struct_keys, children)
         }
-        // Ported from cpp-baseline/extension/core_functions/scalar/struct/struct_values.cpp @ rust-port-baseline
+        // Ported from duckdb/extension/core_functions/scalar/struct/struct_values.cpp @ rust-port-baseline
         "struct_values" => {
             count_args(&lower, &children, 1, 1)?;
             let ty = children[0].return_type.clone();
@@ -2387,7 +2387,7 @@ pub fn bind_function(name: &str, names: &[String], mut children: Vec<BoundExpr>)
             }
             Ok(cast)
         }
-        // Ported from cpp-baseline/extension/core_functions/scalar/generic/replace_type.cpp @ rust-port-baseline
+        // Ported from duckdb/extension/core_functions/scalar/generic/replace_type.cpp @ rust-port-baseline
         // `replace_type(x, from, to)`: x cast to its type with every `from` in it made `to`
         "replace_type" => {
             count_args(&lower, &children, 3, 3)?;
@@ -2411,7 +2411,7 @@ pub fn bind_function(name: &str, names: &[String], mut children: Vec<BoundExpr>)
     }
 }
 
-// Ported from cpp-baseline/src/function/scalar/create_sort_key.cpp
+// Ported from duckdb/src/function/scalar/create_sort_key.cpp
 
 /// `CreateSortKeyBind`: pairs of a key and a constant sort specifier. Keys of a constant size that
 /// fit in 8 bytes (with a validity byte each) make a BIGINT, anything else a BLOB.
@@ -2497,7 +2497,7 @@ fn create_sort_key(args: &DataChunk, result: &mut Vector) -> Result<()> {
     Ok(())
 }
 
-// Ported from cpp-baseline/src/function/scalar/operator/decimal_division.cpp
+// Ported from duckdb/src/function/scalar/operator/decimal_division.cpp
 
 /// `LogicalType::GetDecimalProperties`: a DECIMAL's width and scale, an integer's as `DECIMAL(p, 0)`.
 fn decimal_properties_of(ty: &LogicalType) -> Option<(u8, u8)> {

@@ -1,6 +1,6 @@
 // Ported from azure-ext/src/azure_blob_filesystem.cpp (`AzureBlobStorageFileSystem::Glob`) and
 // azure-ext/src/azure_dfs_filesystem.cpp (`AzureDfsStorageFileSystem::Glob`, `Walk`), at the commit
-// cpp-baseline/.github/config/extensions/azure.cmake pins @ rust-port-baseline
+// duckdb/.github/config/extensions/azure.cmake pins @ rust-port-baseline
 //
 //! [`Glob`]: the files a glob names, found by listing, for both of Azure's services. `az://` lists every name from the
 //! pattern's prefix up to its first wildcard; `abfss://` walks the directories that the pattern's segments match, and

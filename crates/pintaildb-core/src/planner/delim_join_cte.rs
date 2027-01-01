@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/planner/subquery/delim_join_cte_rewriter.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/subquery/delim_join_cte_rewriter.cpp @ rust-port-baseline
 //
 //! `DelimJoinCTERewriter` (`delim_join_as_cte`): a flattened subquery's duplicate eliminated join
 //! becomes a materialized CTE of its left side, `__pintaildb_delim_N`, around a CTE of the distinct

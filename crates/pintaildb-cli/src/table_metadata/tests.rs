@@ -1,4 +1,4 @@
-//! The expected outputs are the C++ baseline 1.5.6's (`pintaildb --batch --no-init`, stdin not a terminal, so a
+//! The expected outputs are DuckDB 1.5.6's (`pintaildb --batch --no-init`, stdin not a terminal, so a
 //! render width of 120 unless `.maxwidth` says otherwise), with the colours stripped.
 
 use super::*;
@@ -154,7 +154,7 @@ fn tpch_supplier() -> Vec<ColumnInfo> {
     ])
 }
 
-/// The TPC-H tables in the order the C++ baseline's query returned them (C++ sorts ties in `orders` and `part`
+/// The TPC-H tables in the order DuckDB's query returned them (C++ sorts ties in `orders` and `part`
 /// unstably; the order here gives the same result with the stable sort).
 fn tpch_tables(orders_first: bool) -> Vec<TableInfo> {
     let mut tables = vec![

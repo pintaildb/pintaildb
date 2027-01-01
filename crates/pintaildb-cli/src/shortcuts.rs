@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/tools/shell/linenoise/linenoise.cpp (GetShellShortcuts) @ rust-port-baseline
+// Ported from duckdb/tools/shell/linenoise/linenoise.cpp (GetShellShortcuts) @ rust-port-baseline
 //
 //! The keyboard shortcuts of the line editor: the table `.help shortcuts` prints, and the
 //! rustyline bindings that make the keys do what it says. Keep the two in step.

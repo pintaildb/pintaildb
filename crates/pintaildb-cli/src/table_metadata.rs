@@ -1,4 +1,4 @@
-//! The shell's table-metadata renderer, ported from the C++ baseline's `tools/shell/shell_render_table_metadata.cpp`
+//! The shell's table-metadata renderer, ported from DuckDB's `tools/shell/shell_render_table_metadata.cpp`
 //! (`ShellState::RenderTableMetadata` and its helpers).
 //!
 //! It draws a box per table (name, columns with their types and constraints, estimated row count),

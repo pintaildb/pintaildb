@@ -1,4 +1,4 @@
-// Ported from cpp-baseline-httpfs/src/include/http/http_metadata_cache.hpp (`HTTPMetadataCache`) @ rust-port-baseline
+// Ported from duckdb-httpfs/src/include/http/http_metadata_cache.hpp (`HTTPMetadataCache`) @ rust-port-baseline
 
 //! What remote file systems learned of a file (its size, ETag, last-modified time and object version) kept by its
 //! path, so that opening it again needs no HEAD request.

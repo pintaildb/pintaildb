@@ -1,4 +1,4 @@
-//! Snappy decompression, as the C++ baseline's bundled snappy does it (`RawUncompress`,
+//! Snappy decompression, as DuckDB's bundled snappy does it (`RawUncompress`,
 //! `DecompressBranchless`): while there are at least two rounds of slop on either side, tags are decoded through a
 //! table and each one's copy is made as the next is decoded, 32 or 64 bytes at a time; the rest, and the tags the
 //! fast loop leaves (long literals, copies with a 4-byte offset, anything that does not look right), one at a time

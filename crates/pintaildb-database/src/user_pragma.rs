@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/function/pragma_function.cpp, the PRAGMA cases of
-// cpp-baseline/src/parser/transform/statement/transform_pragma.cpp and PragmaHandler::HandlePragma of
-// cpp-baseline/src/main/client_context.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/pragma_function.cpp, the PRAGMA cases of
+// duckdb/src/parser/transform/statement/transform_pragma.cpp and PragmaHandler::HandlePragma of
+// duckdb/src/main/client_context.cpp @ rust-port-baseline
 //
 //! The PRAGMAs of functions an extension registered ([`UserPragma`]): their arguments are bound, the function gives
 //! the SQL the pragma stands for, and that runs, one statement after the other.

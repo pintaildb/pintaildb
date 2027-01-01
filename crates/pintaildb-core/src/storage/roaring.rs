@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/storage/compression/roaring/{analyze,common,metadata}.cpp @ rust-port-baseline
+// Ported from duckdb/src/storage/compression/roaring/{analyze,common,metadata}.cpp @ rust-port-baseline
 //
 //! `RoaringAnalyzeState`: what Roaring compression estimates a column of bits to take. The bits are
 //! cut into containers of 2048; each is an array of the positions of its zeros or of its ones, a list

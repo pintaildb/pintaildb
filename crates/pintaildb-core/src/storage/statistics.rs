@@ -1,4 +1,4 @@
-//! Ported from cpp-baseline/src/storage/statistics/*.cpp @ rust-port-baseline.
+//! Ported from duckdb/src/storage/statistics/*.cpp @ rust-port-baseline.
 //!
 //! Serialized properties have no length, so to get past statistics they have to be read. What the
 //! scans need of them is whether a segment has NULLs and, for a constant segment, its value.

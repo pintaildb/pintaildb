@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/cte_filter_pusher.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/cte_filter_pusher.cpp @ rust-port-baseline
 //
 //! `CTEFilterPusher`: where every scan of a materialized CTE has a filter right above it, the CTE
 //! need not compute the rows none of them keep. The OR of their filters goes on its definition,

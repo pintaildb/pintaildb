@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/datetime/chinese.cpp and include/chinese.hpp @ rust-port-baseline
+// Ported from duckdb/extension/icu/datetime/chinese.cpp and include/chinese.hpp @ rust-port-baseline
 
 //! The Chinese calendar (`ChineseCalendar`) and the Korean one (`DangiCalendar`): a lunisolar calendar in which a
 //! month starts on the day of a new moon and the year on the second new moon after the winter solstice, with a leap

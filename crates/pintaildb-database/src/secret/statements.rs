@@ -1,7 +1,7 @@
-// Ported from the SECRET_ENTRY cases of cpp-baseline/src/planner/binder/statement/bind_create.cpp and
-// bind_drop.cpp, cpp-baseline/src/execution/operator/helper/physical_create_secret.cpp, the SECRET_ENTRY
-// case of cpp-baseline/src/execution/operator/schema/physical_drop.cpp and the scans of
-// cpp-baseline/src/function/table/system/pintaildb_{secrets,secret_types,secret_type_parameters,
+// Ported from the SECRET_ENTRY cases of duckdb/src/planner/binder/statement/bind_create.cpp and
+// bind_drop.cpp, duckdb/src/execution/operator/helper/physical_create_secret.cpp, the SECRET_ENTRY
+// case of duckdb/src/execution/operator/schema/physical_drop.cpp and the scans of
+// duckdb/src/function/table/system/duckdb_{secrets,secret_types,secret_type_parameters,
 // which_secret}.cpp @ rust-port-baseline
 //
 //! `CREATE SECRET`, `DROP SECRET`, and what the secret table functions read.

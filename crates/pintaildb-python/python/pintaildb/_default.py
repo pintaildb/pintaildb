@@ -2,7 +2,7 @@
 
 `pintaildb.sql(...)`, `pintaildb.execute(...)` and the rest call the method of the same name on a connection: the one
 passed as `connection=`, or else the default connection, a connection to a database in memory that is opened the first
-time it is needed (as in the C++ baseline's package, `DefaultConnectionHolder`). `connect(":default:")` gives it,
+time it is needed (as in DuckDB's package, `DefaultConnectionHolder`). `connect(":default:")` gives it,
 `set_default_connection` replaces it, and a default connection that was closed is replaced by a new one when it is
 next needed.
 """

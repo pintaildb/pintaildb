@@ -1,4 +1,4 @@
-//! Writes the TPC-H tables of a scale factor as pipe-delimited `.tbl` files, like the C++ baseline's
+//! Writes the TPC-H tables of a scale factor as pipe-delimited `.tbl` files, like DuckDB's
 //! dbgen:
 //!
 //!     cargo run --release -p pintaildb-tpch --example dbgen_tbl -- <sf> <directory>

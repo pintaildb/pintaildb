@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/main/capi/v1/expression-c.cpp, the client context functions of pintaildb-c.cpp, and the
+// Ported from duckdb/src/main/capi/v1/expression-c.cpp, the client context functions of pintaildb-c.cpp, and the
 // info structures of scalar_function-c.cpp, aggregate_function-c.cpp, table_function-c.cpp and
-// cpp-baseline/src/include/pintaildb/main/capi/capi_internal_table.hpp @ rust-port-baseline
+// duckdb/src/include/duckdb/main/capi/capi_internal_table.hpp @ rust-port-baseline
 
 //! What the callbacks of user-defined functions are given: `pintaildb_function_info`, `pintaildb_bind_info` and
 //! `pintaildb_init_info`, which point to an info of the function kind that calls the callback, and
@@ -244,7 +244,7 @@ pub unsafe extern "C" fn pintaildb_client_context_get_connection_id(context: pin
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pintaildb_destroy_client_context(context: *mut pintaildb_client_context) {
-    // SAFETY: C passes a context the C++ baseline made.
+    // SAFETY: C passes a context DuckDB made.
     drop(unsafe { ffi::take(context) });
 }
 
@@ -258,7 +258,7 @@ impl Handle for _pintaildb_expression {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pintaildb_destroy_expression(expr: *mut pintaildb_expression) {
-    // SAFETY: C passes an expression the C++ baseline made.
+    // SAFETY: C passes an expression DuckDB made.
     drop(unsafe { ffi::take(expr) });
 }
 

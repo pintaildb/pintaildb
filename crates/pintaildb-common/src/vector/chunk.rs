@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/types/data_chunk.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/types/data_chunk.cpp @ rust-port-baseline
 
 use super::{SelectionVector, Vector};
 use crate::STANDARD_VECTOR_SIZE;

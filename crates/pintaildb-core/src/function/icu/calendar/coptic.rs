@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/datetime/coptic.cpp and include/coptic.hpp @ rust-port-baseline
+// Ported from duckdb/extension/icu/datetime/coptic.cpp and include/coptic.hpp @ rust-port-baseline
 
 //! The calendar that the Coptic and the Ethiopic calendars share (`CopticEthiopicCalendar`): twelve months of
 //! thirty days followed by a thirteenth month of five days, or six in every fourth year. The systems differ only

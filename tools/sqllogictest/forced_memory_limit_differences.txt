@@ -2,7 +2,7 @@
 # isn't a bug: the runner leaves them out of the regressions against --known-passing in that mode. Give each its reason.
 # Checked at 16MiB, the size CI and docs/DISTRIBUTED.md use.
 
-# need more than 16 MiB: the C++ baseline also runs out of memory at that limit
+# need more than 16 MiB: DuckDB also runs out of memory at that limit
 test/issues/general/test_24936.test
 test/sql/copy/partitioned/partitioned_written_batch_bytes.test
 test/sql/cte/recursive_cte_key_finalize_reads.test

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/planner/{binder,bind_context,table_binding,planner}.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/{binder,bind_context,table_binding,planner}.cpp @ rust-port-baseline
 //
 //! The binder: resolves the names in a parsed statement against the catalog, types its
 //! expressions and plans it as a tree of logical operators.
@@ -898,7 +898,7 @@ pub struct SessionValues {
     pub connection_count: u64,
     /// `pintaildb_approx_database_count()`
     pub approx_database_count: u64,
-    /// the functions the client registered (`pintaildb_register_scalar_function`, ...), which the C++ baseline has in its
+    /// the functions the client registered (`pintaildb_register_scalar_function`, ...), which DuckDB has in its
     /// system catalog
     pub user_functions: Option<Arc<crate::function::udf::UserFunctions>>,
     /// what runs `dbgen(...)` / `dsdgen(...)` in a FROM clause, which the client gives (generating data runs
@@ -939,7 +939,7 @@ pub enum Replacement {
     /// `TableFunctionRef`: a call of the table function `name`, with constants for its arguments
     /// (`ConstantExpression::FromValue` of each)
     TableFunction { name: String, parameters: Vec<Value> },
-    /// a SELECT, bound in place of the table as a subquery (`SubqueryRef`), as the C++ baseline's Python package
+    /// a SELECT, bound in place of the table as a subquery (`SubqueryRef`), as DuckDB's Python package
     /// reads a relation of the same database by its SQL. While it binds, a name in it that the catalog doesn't have
     /// is looked up in `scope` first (the objects the relation read when it was made), then in the session's scans.
     Query {

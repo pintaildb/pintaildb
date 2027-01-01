@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/function/cast_rules.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/cast_rules.cpp @ rust-port-baseline
 //
 //! Implicit cast costs (`CastRules::ImplicitCast`): how cheaply a value of one type can be
 //! converted to another without an explicit CAST, or -1 if it cannot. Function overload

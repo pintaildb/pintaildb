@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/local_file_system.cpp
+// Ported from duckdb/src/common/local_file_system.cpp
 // @ rust-port-baseline
 //
 //! `LocalFileSystem`: the files of the local disk.

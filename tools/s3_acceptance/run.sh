@@ -1,6 +1,6 @@
 #!/bin/zsh
 # The object-storage check of PintailDB against a real S3 (docs/OBJECT_STORAGE_DESIGN.md §5, phase 4g): MinIO, in
-# Docker. C++ baseline writes a database file and Parquet files locally; they go into a bucket; then it checks that:
+# Docker. DuckDB writes a database file and Parquet files locally; they go into a bucket; then it checks that:
 #   - the pintaildb shell reads the Parquet files from s3:// (one, and a glob) with C++'s results on the local files;
 #   - the pintaildb shell ATTACHes C++'s database file from s3://, read-only, with C++'s results;
 #   - a COPY TO s3:// of more than 5 MiB (a multipart upload) is there whole: C++ reads the object back;
@@ -17,14 +17,14 @@
 #   (cd <dir> && go build -trimpath -o ~/.local/share/pintail-acceptance/bin/minio .)
 # An argument that is not a file is a docker image already there: the script pulls nothing (docker run --pull
 # never). C++'s httpfs is only used if it is installed. Needs psql, curl (for --aws-sigv4) and nc, and the C++
-# shell at $PINTAILDB (default ../cpp-baseline-build/release/pintaildb). It builds pintaildb and pintaildb-server in
+# shell at $PINTAILDB (default ../duckdb-build/release/duckdb). It builds pintaildb and pintaildb-server in
 # $CARGO_TARGET_DIR or target/ (release), works in a temporary directory, and stops MinIO at the end.
 set -eu
 here=${0:a:h}
 root=${here:h:h}
 minio=${1:-${MINIO:-$HOME/.local/share/pintail-acceptance/bin/minio}}
 target=${CARGO_TARGET_DIR:-$root/target}
-pintaildb=${PINTAILDB:-$root/../cpp-baseline-build/release/duckdb}
+pintaildb=${PINTAILDB:-$root/../duckdb-build/release/duckdb}
 s3_port=19000
 pg_port=15443
 http_port=19187

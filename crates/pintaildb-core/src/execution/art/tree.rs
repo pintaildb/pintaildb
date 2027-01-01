@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/execution/index/art/{node,base_node,base_leaf,node48,node256,node256_leaf,prefix,
-// prefix_handle,leaf}.cpp and cpp-baseline/src/include/pintaildb/execution/index/art/art_operator.hpp
+// Ported from duckdb/src/execution/index/art/{node,base_node,base_leaf,node48,node256,node256_leaf,prefix,
+// prefix_handle,leaf}.cpp and duckdb/src/include/duckdb/execution/index/art/art_operator.hpp
 // @ rust-port-baseline
 //
 //! The tree itself. C++ passes references to the pointers inside nodes around; here a [`Slot`] says

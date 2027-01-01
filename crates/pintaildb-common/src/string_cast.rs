@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/operator/string_cast.cpp, cast_helpers.hpp (DecimalToString) and
+// Ported from duckdb/src/common/operator/string_cast.cpp, cast_helpers.hpp (DecimalToString) and
 // types/blob.cpp (Blob::ToString) @ rust-port-baseline
 
 pub use crate::fmt_float::{FloatFormat, FloatSpec, format_hex_float, format_with_spec};
@@ -639,7 +639,7 @@ mod tests {
         }
     }
 
-    /// Expected strings come from `SELECT x::VARCHAR` in the C++ baseline.
+    /// Expected strings come from `SELECT x::VARCHAR` in DuckDB.
     #[test]
     fn doubles_match_pintaildb() {
         let cases: &[(f64, &str)] = &[
@@ -674,7 +674,7 @@ mod tests {
     }
 
     #[test]
-    // 3.14159 is a captured the C++ baseline test vector, not an approximation of PI.
+    // 3.14159 is a captured DuckDB test vector, not an approximation of PI.
     #[allow(clippy::approx_constant)]
     fn floats_match_pintaildb() {
         let cases: &[(f32, &str)] = &[
@@ -695,7 +695,7 @@ mod tests {
         }
     }
 
-    /// Bit patterns, and what the C++ baseline v1.5.6 prints for them: awkward cases of fmt's digit generation.
+    /// Bit patterns, and what DuckDB v1.5.6 prints for them: awkward cases of fmt's digit generation.
     #[test]
     fn awkward_floats_match_pintaildb() {
         let cases: &[(u32, &str)] = &[

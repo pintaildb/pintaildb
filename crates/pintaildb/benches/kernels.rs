@@ -1,6 +1,6 @@
 //! The engine's kernels, each through the SQL that reaches it on a million rows: scans and filters,
 //! hash aggregates of few and many groups, the hash join, sorting, top-N, windows, string matching
-//! and casts. `benchmark_runner` (tools/benchmark) times the C++ baseline's own `.benchmark` files; these are
+//! and casts. `benchmark_runner` (tools/benchmark) times DuckDB's own `.benchmark` files; these are
 //! the quick loop for working on one kernel.
 //!
 //! ```text

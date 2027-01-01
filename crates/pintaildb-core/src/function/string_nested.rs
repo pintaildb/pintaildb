@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/function/cast/vector_cast_helpers.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/cast/vector_cast_helpers.cpp @ rust-port-baseline
 //
 //! Splits the VARCHAR form of a LIST, MAP or STRUCT into the strings of its parts. A part is
 //! `None` for NULL. Every function gives `None` for text that is not of the form it expects.

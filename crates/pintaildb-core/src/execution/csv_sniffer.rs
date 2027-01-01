@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/execution/operator/csv_scanner/sniffer/ and util/csv_error.cpp
+// Ported from duckdb/src/execution/operator/csv_scanner/sniffer/ and util/csv_error.cpp
 // @ rust-port-baseline
 //
 //! `CSVSniffer`: finds the dialect of a CSV file, then its types, then whether it has a header.

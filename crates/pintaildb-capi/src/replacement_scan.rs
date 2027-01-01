@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/replacement_scan-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/replacement_scan-c.cpp @ rust-port-baseline
 
 //! Replacement scans (`pintaildb_add_replacement_scan`): a C callback that, for a table name the catalog does not
 //! have, names a table function to call in its place, with its parameters.

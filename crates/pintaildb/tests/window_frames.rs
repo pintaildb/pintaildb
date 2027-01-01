@@ -148,7 +148,7 @@ fn ranks_by_their_own_order() {
     ]);
 }
 
-/// They round, and the segment tree puts them together in another order than the rows have, as the C++ baseline does.
+/// They round, and the segment tree puts them together in another order than the rows have, as DuckDB does.
 #[test]
 fn variances_are_near_those_of_the_rows() {
     let mut connection = connection();

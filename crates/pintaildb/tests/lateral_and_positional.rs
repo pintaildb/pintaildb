@@ -1,6 +1,6 @@
 //! LATERAL joins that become a duplicate eliminated join, subqueries in the groups and aggregates of a GROUP BY, which
 //! are joined below the aggregate, and POSITIONAL joins, which gather their right side on all threads. The expected rows
-//! are those of the C++ baseline.
+//! are those of DuckDB.
 
 use pintaildb::{Connection, Database};
 

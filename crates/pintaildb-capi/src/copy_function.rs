@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/copy_function-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/copy_function-c.cpp @ rust-port-baseline
 
 //! User-defined copy functions (`pintaildb_copy_function`): what `COPY ... TO ... (FORMAT name)` and
 //! `COPY ... FROM ... (FORMAT name)` run.

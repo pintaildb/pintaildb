@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/catalog/catalog_entry/duck_table_entry.cpp (AddField, RemoveField,
+// Ported from duckdb/src/catalog/catalog_entry/duck_table_entry.cpp (AddField, RemoveField,
 // RenameField, RemapStructDefault) @ rust-port-baseline
 //
 //! ALTER of the fields of a STRUCT column, also inside LISTs and MAPs: the column changes type, its

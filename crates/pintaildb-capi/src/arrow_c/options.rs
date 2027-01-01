@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/include/pintaildb/main/client_properties.hpp @ rust-port-baseline
+// Ported from duckdb/src/include/duckdb/main/client_properties.hpp @ rust-port-baseline
 
 //! `ClientProperties`, as far as the Arrow conversion reads them (`CClientArrowOptionsWrapper`).
 

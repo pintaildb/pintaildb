@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/execution/column_binding_resolver.cpp @ rust-port-baseline
+// Ported from duckdb/src/execution/column_binding_resolver.cpp @ rust-port-baseline
 //
 //! Turns the column references of a plan (table index, column index) into positions in each
 //! operator's input chunk (`BoundReferenceExpression`), which is what execution reads.

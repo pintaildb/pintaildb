@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/expression_rewriter.cpp and cpp-baseline/src/optimizer/rule/
+// Ported from duckdb/src/optimizer/expression_rewriter.cpp and duckdb/src/optimizer/rule/
 // {constant_folding,conjunction_simplification,arithmetic_simplification,case_simplification,
 // constant_order_normalization,empty_needle_removal,like_optimizations,move_constants,
 // comparison_simplification,distributivity,not_comparison_simplification,

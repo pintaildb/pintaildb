@@ -186,7 +186,7 @@ pub(crate) fn free<T>(ptr: *mut T) {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CPointer(pub *mut c_void);
 
-// SAFETY: pintail only passes the pointer back to C's callbacks, and the C++ baseline's C API runs those on any of its threads,
+// SAFETY: pintail only passes the pointer back to C's callbacks, and DuckDB's C API runs those on any of its threads,
 // so what the pointer points to is C's to make usable from any thread (as it must be with libpintaildb).
 unsafe impl Send for CPointer {}
 

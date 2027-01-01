@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/storage/buffer/buffer_pool.cpp, cpp-baseline/src/storage/buffer/buffer_pool_reservation.cpp and
+// Ported from duckdb/src/storage/buffer/buffer_pool.cpp, duckdb/src/storage/buffer/buffer_pool_reservation.cpp and
 // `EvictBlocksOrThrow`, `SetMemoryLimit`, `GetMemoryUsageInfo` and `InMemoryWarning` of
-// cpp-baseline/src/storage/standard_buffer_manager.cpp @ rust-port-baseline
+// duckdb/src/storage/standard_buffer_manager.cpp @ rust-port-baseline
 //
 //! The memory of a database instance, which `memory_limit` bounds: one pool that the files' cached
 //! blocks ([`BufferManager`]) and the operators' reservations (`QueryMemory`) all take from, by

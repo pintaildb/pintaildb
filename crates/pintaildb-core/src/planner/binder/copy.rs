@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/planner/binder/statement/bind_copy.cpp,
-// cpp-baseline/src/function/table/copy_csv.cpp and cpp-baseline/src/function/table/read_csv.cpp
+// Ported from duckdb/src/planner/binder/statement/bind_copy.cpp,
+// duckdb/src/function/table/copy_csv.cpp and duckdb/src/function/table/read_csv.cpp
 // @ rust-port-baseline
 //
 //! `read_csv` and `COPY`. COPY FROM is an INSERT from `read_csv`, as C++ plans it. Only CSV is here

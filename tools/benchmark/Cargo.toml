@@ -1,6 +1,6 @@
 [package]
 name = "benchmark"
-description = "Runs the C++ baseline's .benchmark files against PintailDB or the C++ reference engine"
+description = "Runs DuckDB's .benchmark files against PintailDB or the C++ reference engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,9 +9,9 @@ publish = false
 
 [features]
 default = []
-# Time the C++ baseline library as well (compiles the C++ baseline from source on first build).
+# Time the DuckDB library as well (compiles DuckDB from source on first build).
 reference = ["reference-api", "sqllogictest/reference"]
-# The reference engine's code without the C++ baseline library, for `cargo check` and clippy (see sqllogictest).
+# The reference engine's code without the DuckDB library, for `cargo check` and clippy (see sqllogictest).
 reference-api = ["sqllogictest/reference-api"]
 
 [[bin]]

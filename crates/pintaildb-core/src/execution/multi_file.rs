@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/multi_file/multi_file_reader.cpp (`GetVirtualColumns`) @ rust-port-baseline
+// Ported from duckdb/src/common/multi_file/multi_file_reader.cpp (`GetVirtualColumns`) @ rust-port-baseline
 //
 //! The virtual columns of the scans that read several files (`read_csv`, `read_json`, `read_parquet`):
 //! columns that `*` leaves out, but that a query can name. The scans put them after their other columns.

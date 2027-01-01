@@ -2,7 +2,7 @@
 //! IGNORE_METADATA_CHECKSUMS)`).
 //!
 //! A checkpoint adds what it writes of the metadata to blocks that have room, in the places the last checkpoint left
-//! free, and leaves the rest of such a block as it is. Up to 0.2.0, and in the C++ baseline, one that was stopped in the
+//! free, and leaves the rest of such a block as it is. Up to 0.2.0, and in DuckDB, one that was stopped in the
 //! middle of that left a block that is partly new: all that the last checkpoint wrote is there, but the checksum is of
 //! the whole block, and so the file doesn't open. The file says which places the last checkpoint uses, and those are all
 //! that is read here. A block can also be damaged in those, by a failing disk for example, which nothing tells apart

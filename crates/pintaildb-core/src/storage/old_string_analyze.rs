@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/storage/compression/dictionary_compression.cpp, dictionary/analyze.cpp and fsst.cpp
+// Ported from duckdb/src/storage/compression/dictionary_compression.cpp, dictionary/analyze.cpp and fsst.cpp
 // @ rust-port-baseline
 //
 //! The `final_analyze` scores of DICTIONARY and FSST, the string compressions of files before v1.3.0, which

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/types/geometry.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/types/geometry.cpp @ rust-port-baseline
 //
 //! GEOMETRY values. They are WKB, always little endian and in ISO form (Z and M by adding 1000
 //! and 2000 to the type), which is what `FromString` writes and `FromBinary` turns other WKB into.

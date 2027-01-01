@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/storage/compression/dict_fsst/compression.cpp @ rust-port-baseline
+// Ported from duckdb/src/storage/compression/dict_fsst/compression.cpp @ rust-port-baseline
 //
 //! `DictFSSTCompressionState`: how DICT_FSST fills its segments. A segment starts as a plain dictionary; when
 //! that fills the block, the dictionary is FSST encoded if that saves enough (`TryEncode`), and the segment goes

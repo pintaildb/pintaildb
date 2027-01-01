@@ -1,8 +1,8 @@
-// Ported from cpp-baseline/extension/tpch/dbgen/include/dbgen/dss.h, shared.h and config.h @ rust-port-baseline
+// Ported from duckdb/extension/tpch/dbgen/include/dbgen/dss.h, shared.h and config.h @ rust-port-baseline
 //
 // Copyright owned by the Transaction Processing Performance Council; see LICENSE in this crate.
 //
-// The definitions and control information of the DSS generator. Only what the C++ baseline generator
+// The definitions and control information of the DSS generator. Only what the DuckDB generator
 // path uses is kept; the flags the C++ keeps in globals (`table`, `set_seeds`, `verbose`, ...) are
 // constants here, set the way `TPCHDBGenGenerator::InitializeBaseContext` sets them.
 
@@ -31,7 +31,7 @@ pub const SPARSE_KEEP: u32 = 3;
 pub const RNG_A: u64 = 6364136223846793005;
 pub const RNG_C: u64 = 1;
 
-/// `set_seeds`: always 0 in the C++ baseline's dbgen
+/// `set_seeds`: always 0 in DuckDB's dbgen
 pub const SET_SEEDS: bool = false;
 
 // text.c

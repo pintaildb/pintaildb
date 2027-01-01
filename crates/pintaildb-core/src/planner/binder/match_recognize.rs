@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/planner/binder/tableref/bind_match_recognize_ref.cpp and
-// cpp-baseline/src/planner/expression_binder/match_recognize_binder.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/binder/tableref/bind_match_recognize_ref.cpp and
+// duckdb/src/planner/expression_binder/match_recognize_binder.cpp @ rust-port-baseline
 //
 //! `Binder::Bind(MatchRecognizeRef)`. What a condition or a measure reads of the match - a column at a row
 //! a navigation reaches, an aggregate over the rows mapped to a variable, CLASSIFIER(), MATCH_NUMBER() - is a

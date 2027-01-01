@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/remove_redundant_order.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/remove_redundant_order.cpp @ rust-port-baseline
 //
 //! `RemoveRedundantOrder`: an ORDER BY whose order nothing above it reads (a hash aggregate, a
 //! join, a hash-based set operation, another sort) is left out.

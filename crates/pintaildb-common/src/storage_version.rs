@@ -1,6 +1,6 @@
-//! Ported from cpp-baseline/src/storage/storage_info.cpp and storage_info.hpp @ rust-port-baseline.
+//! Ported from duckdb/src/storage/storage_info.cpp and storage_info.hpp @ rust-port-baseline.
 //!
-//! `StorageVersion`: the version of the file format a database is written in, and the names the C++ baseline gives the
+//! `StorageVersion`: the version of the file format a database is written in, and the names DuckDB gives the
 //! releases that write each one. Releases that share a format share its number, so comparisons go by number.
 
 /// The storage format version being written; older versions get backwards-compatible output.

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/scd.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/scd.cpp @ rust-port-baseline
 
 //! Slowly changing dimensions: the type 2 tables keep up to three revisions of each business key,
 //! with the date range each revision is current in.

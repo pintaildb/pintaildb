@@ -56,7 +56,7 @@ proptest = "1.12.0"
 criterion = "0.8.2"
 clap = { version = "4.6.10", features = ["derive"] }
 flate2 = "1.1.11"
-# the deflate of the gzip files the C++ baseline writes (its miniz, ported)
+# the deflate of the gzip files DuckDB writes (its miniz, ported)
 miniz_oxide = "0.9.1"
 snap = "1.1.2"
 simdutf8 = "0.1.5"

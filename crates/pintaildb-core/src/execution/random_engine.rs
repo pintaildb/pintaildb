@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/random_engine.cpp and third_party/pcg/pcg_random.hpp
+// Ported from duckdb/src/common/random_engine.cpp and third_party/pcg/pcg_random.hpp
 // @ rust-port-baseline
 //
 //! `RandomEngine`: the `pcg32` generator C++ uses (`setseq_xsh_rr_64_32` with its default stream),

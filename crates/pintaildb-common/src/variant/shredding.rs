@@ -1,5 +1,5 @@
-//! Ported from cpp-baseline/src/storage/table/variant/variant_shredding.cpp, cpp-baseline/src/function/variant/
-//! variant_shredding.cpp and cpp-baseline/src/common/types/variant/variant_iterator.cpp @ rust-port-baseline.
+//! Ported from duckdb/src/storage/table/variant/variant_shredding.cpp, duckdb/src/function/variant/
+//! variant_shredding.cpp and duckdb/src/common/types/variant/variant_iterator.cpp @ rust-port-baseline.
 //!
 //! VARIANT shredding: what a checkpoint stores a VARIANT column as when its values have a common
 //! shape. Next to the unshredded VARIANT, a "shredded" column holds the values that have the shape's

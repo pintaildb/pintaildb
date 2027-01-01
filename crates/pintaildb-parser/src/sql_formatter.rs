@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/parser/peg/sql_formatter.cpp, the HighlightTokenizerBehavior of
-// cpp-baseline/src/parser/peg/tokenizer/{base_tokenizer,highlight_tokenizer}.cpp @ rust-port-baseline
+// Ported from duckdb/src/parser/peg/sql_formatter.cpp, the HighlightTokenizerBehavior of
+// duckdb/src/parser/peg/tokenizer/{base_tokenizer,highlight_tokenizer}.cpp @ rust-port-baseline
 
 //! The SQL pretty-printer behind `pintaildb_format_sql` and `EXPLAIN (SQL)` output (`FormatSQL`).
 //!

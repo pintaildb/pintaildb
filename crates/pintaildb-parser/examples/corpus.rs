@@ -1,6 +1,6 @@
-//! Measures how much of the C++ baseline's sqllogictest corpus the parser accepts.
+//! Measures how much of DuckDB's sqllogictest corpus the parser accepts.
 //!
-//! `cargo run --release -p pintaildb-parser --example corpus -- [../cpp-baseline] [--show N] [--min-parse PCT]
+//! `cargo run --release -p pintaildb-parser --example corpus -- [../duckdb-pinned] [--show N] [--min-parse PCT]
 //! [--min-transform PCT] [--min-reject PCT] [--dump FILE]`
 //!
 //! `--dump FILE` writes every statement expected to parse, NUL-separated (the `bench` example's input).
@@ -9,15 +9,15 @@
 //!
 //! Statements that parse are also transformed into the AST. Those the transformer covers are
 //! rendered back to SQL, and the rendering must parse and transform again (round trip). Like
-//! The C++ baseline's own `ToString`, the second rendering is not always identical: VALUES lists nest one
+//! DuckDB's own `ToString`, the second rendering is not always identical: VALUES lists nest one
 //! level deeper, GROUPING SETS renumber their expressions and `UNNEST` is lowercased, so identical
 //! renderings are reported separately. With `--min-transform PCT`, exits with an error if fewer
 //! parsed statements than PCT percent transform and round trip, and with `--min-reject PCT` if
 //! fewer of the statements expecting a parser error than PCT percent are rejected. Rejection
 //! goes through the transformer too, and follows a file's `SET max_expression_depth`; the
-//! statements still accepted fail in the C++ baseline's binder or at run time.
+//! statements still accepted fail in DuckDB's binder or at run time.
 //!
-//! Statements the C++ baseline must accept (`statement ok`, `query`) should parse; statements whose
+//! Statements DuckDB must accept (`statement ok`, `query`) should parse; statements whose
 //! expected error is a parser/syntax error should not. Loop bodies use their first iteration.
 
 use pintaildb_common::ErrorKind;
@@ -195,14 +195,14 @@ fn main() {
         .iter()
         .find(|a| !a.starts_with("--"))
         .cloned()
-        .unwrap_or_else(|| "../cpp-baseline".into());
+        .unwrap_or_else(|| "../duckdb-pinned".into());
     let show: usize = args
         .iter()
         .position(|a| a == "--show")
         .and_then(|i| args.get(i + 1))
         .and_then(|n| n.parse().ok())
         .unwrap_or(0);
-    let root = Path::new(&root).canonicalize().expect("C++ baseline checkout");
+    let root = Path::new(&root).canonicalize().expect("DuckDB checkout");
     let files = sqllogictest::discover(&root, &[], true);
     let mut stats = Stats::default();
     // Files under test/extension exercise grammar that loadable extensions add at run time.

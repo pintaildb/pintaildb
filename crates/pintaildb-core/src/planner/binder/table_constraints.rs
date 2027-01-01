@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/planner/binder/statement/bind_create_table.cpp and
-// cpp-baseline/src/planner/expression_binder/check_binder.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/binder/statement/bind_create_table.cpp and
+// duckdb/src/planner/expression_binder/check_binder.cpp @ rust-port-baseline
 //
 //! Binds the constraints of CREATE TABLE.
 

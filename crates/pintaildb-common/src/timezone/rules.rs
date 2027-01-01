@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/datetime/timezone.cpp (SimpleTimeZone, OlsonTimeZone) and grego.cpp
+// Ported from duckdb/extension/icu/datetime/timezone.cpp (SimpleTimeZone, OlsonTimeZone) and grego.cpp
 // @ rust-port-baseline
 
 //! The offsets of a zone: those of the database's transitions, and after the last of them, those of its recurring

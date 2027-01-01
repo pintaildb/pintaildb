@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/execution/operator/persistent/physical_merge_into.cpp @ rust-port-baseline
+// Ported from duckdb/src/execution/operator/persistent/physical_merge_into.cpp @ rust-port-baseline
 //
 //! `PhysicalMergeInto`: sends each row of the join to the first action that takes it. C++ runs
 //! the actions as operators of their own; here their changes come together in one rewrite of

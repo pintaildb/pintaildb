@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/optimizer/window_join_pushdown.cpp and
-// cpp-baseline/src/optimizer/apply_functional_dependencies.cpp (`GetUniqueColumnCombinations`) @ rust-port-baseline
+// Ported from duckdb/src/optimizer/window_join_pushdown.cpp and
+// duckdb/src/optimizer/apply_functional_dependencies.cpp (`GetUniqueColumnCombinations`) @ rust-port-baseline
 //
 //! `WindowJoinPushdown` (`WINDOW_JOIN_PUSHDOWN`): a join of a window with a table on one equality
 //! goes below the window when it keeps the partitions as they are. The window side's key must be

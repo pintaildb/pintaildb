@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/planner/binder/tableref/{bind_joinref,plan_joinref}.cpp and
-// cpp-baseline/src/planner/operator/logical_comparison_join.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/binder/tableref/{bind_joinref,plan_joinref}.cpp and
+// duckdb/src/planner/operator/logical_comparison_join.cpp @ rust-port-baseline
 //
 //! Binding and planning JOIN: each side binds on its own, so that ON sees only this join's
 //! columns, and USING and NATURAL become equality conditions plus [`UsingColumnSet`]s that say

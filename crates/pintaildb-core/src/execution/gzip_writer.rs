@@ -1,7 +1,7 @@
-//! Ported from cpp-baseline/src/common/gzip_file_system.cpp and cpp-baseline/third_party/miniz/miniz_wrapper.hpp
-//! @ rust-port-baseline, and from cpp-baseline/src/common/gzip/gzip_stream.cpp @ b7012bb2ec9 (C++ main)
+//! Ported from duckdb/src/common/gzip_file_system.cpp and duckdb/third_party/miniz/miniz_wrapper.hpp
+//! @ rust-port-baseline, and from duckdb/src/common/gzip/gzip_stream.cpp @ b7012bb2ec9 (C++ main)
 //!
-//! The gzip the C++ baseline writes: a COPY to a `.gz` file (`MiniZStreamWrapper`, later `GZipStreamWrapper`)
+//! The gzip DuckDB writes: a COPY to a `.gz` file (`MiniZStreamWrapper`, later `GZipStreamWrapper`)
 //! and a GZIP Parquet page (`MiniZStream::Compress`, later `GZipStream::Compress`). At `rust-port-baseline` both
 //! deflate with miniz at its default level, so the bytes are miniz's: miniz_oxide, its port, with the one place
 //! it differs put back (see [`stored_if_expanded`]). C++ main replaced miniz with its own encoder (PR 29654),
@@ -16,9 +16,9 @@ use std::io::{self, Write};
 /// The DEFLATE encoder of a gzip stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Deflater {
-    /// miniz at level 6, as the C++ baseline at `rust-port-baseline` (`d4eea3f208d`) writes.
+    /// miniz at level 6, as DuckDB at `rust-port-baseline` (`d4eea3f208d`) writes.
     Miniz,
-    /// The C++ baseline's own encoder at level 6, from C++ main `b1464baa23c` (PR 29654) on.
+    /// DuckDB's own encoder at level 6, from C++ main `b1464baa23c` (PR 29654) on.
     InHouse,
 }
 
@@ -34,7 +34,7 @@ const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
 /// The input of a block that miniz_oxide never sends as stored, which miniz does.
 const OXIDE_STORED_MIN: u64 = 33;
 
-/// The level of the gzip the C++ baseline writes (`MZ_DEFAULT_LEVEL`, `GZIP_DEFAULT_LEVEL`).
+/// The level of the gzip DuckDB writes (`MZ_DEFAULT_LEVEL`, `GZIP_DEFAULT_LEVEL`).
 const LEVEL: i32 = 6;
 
 /// `mz_deflateInit2(MZ_DEFAULT_LEVEL, MZ_DEFLATED, -MZ_DEFAULT_WINDOW_BITS, 1, 0)`: a raw deflate stream at
@@ -180,7 +180,7 @@ impl<W: Write> Write for GzipWriter<W> {
         Ok(bytes.len())
     }
 
-    /// The file is flushed; the stream is not, as the baseline only flushes it at the end.
+    /// The file is flushed; the stream is not, as DuckDB only flushes it at the end.
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
@@ -319,14 +319,14 @@ mod tests {
 
     #[test]
     fn short_input_is_stored_as_the_baseline_stores_it() {
-        // `COPY (SELECT 'ab') TO 'x.csv.gz' (HEADER false)` in the baseline: 26 bytes
+        // `COPY (SELECT 'ab') TO 'x.csv.gz' (HEADER false)` in DuckDB: 26 bytes
         let file = compress(b"ab\n").unwrap();
         assert_eq!(hex(&file), "1f8b08000000000000ff010300fcff61620a3e984a0103000000");
     }
 
     #[test]
     fn deflated_as_the_baseline_deflates() {
-        // the body of the baseline's file of "abc" 100 times and a newline: a dynamic block
+        // the body of DuckDB's file of "abc" 100 times and a newline: a dynamic block
         let mut data = b"abc".repeat(100);
         data.push(b'\n');
         let file = compress(&data).unwrap();

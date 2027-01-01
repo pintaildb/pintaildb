@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/icu-datepart.cpp, icu-datetrunc.cpp and icu-dateadd.cpp @ rust-port-baseline
+// Ported from duckdb/extension/icu/icu-datepart.cpp, icu-datetrunc.cpp and icu-dateadd.cpp @ rust-port-baseline
 
 //! The functions ICU gives TIMESTAMPTZ: the parts and truncations of its local time in the session's zone, and the
 //! intervals added to it by the calendar. Typed kernels, which the core functions hand a TIMESTAMPTZ to when ICU is

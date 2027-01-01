@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/parser/peg/transformer/{transform_pivot,transform_merge_into}.cpp, the pivot and
+// Ported from duckdb/src/parser/peg/transformer/{transform_pivot,transform_merge_into}.cpp, the pivot and
 // NEAREST parts of transform_select.cpp and PEGTransformer::CreatePivotStatement @ rust-port-baseline
 //
 //! PIVOT / UNPIVOT (statements and table operators), MERGE INTO and NEAREST joins.
@@ -21,7 +21,7 @@ pub(in crate::transformer) struct PivotEntry {
     has_parameters: bool,
 }
 
-/// A unique name for a pivot ENUM. The C++ baseline uses a random UUID; a process-wide counter formatted as
+/// A unique name for a pivot ENUM. DuckDB uses a random UUID; a process-wide counter formatted as
 /// one keeps the names unique and the output reproducible.
 fn pivot_enum_name() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(1);

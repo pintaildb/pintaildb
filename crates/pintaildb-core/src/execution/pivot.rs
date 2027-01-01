@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/execution/operator/projection/physical_pivot.cpp @ rust-port-baseline
+// Ported from duckdb/src/execution/operator/projection/physical_pivot.cpp @ rust-port-baseline
 //
 //! `PhysicalPivot`: the last stage of a PIVOT past `pivot_filter_threshold` values. Its input has a row per group:
 //! the groups, a list of the values of each aggregate, and the list of the pivot keys those values belong to. Each

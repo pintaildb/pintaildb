@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/w_catalog_returns.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/w_catalog_returns.cpp @ rust-port-baseline
 
 //! The `catalog_returns` table: the return of a catalog sales line, which `mk_detail` of
 //! `catalog_sales` makes.

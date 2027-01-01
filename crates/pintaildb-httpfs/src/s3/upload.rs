@@ -1,5 +1,5 @@
-// Ported from cpp-baseline-httpfs/src/s3/s3_upload_session.cpp (`S3UploadSession`), s3_settings.cpp (`S3UploadConfig`,
-// `S3UploadSizing`) and s3_provider.cpp (`S3MultipartUploadPolicy`), at the commit ../cpp-baseline pins
+// Ported from duckdb-httpfs/src/s3/s3_upload_session.cpp (`S3UploadSession`), s3_settings.cpp (`S3UploadConfig`,
+// `S3UploadSizing`) and s3_provider.cpp (`S3MultipartUploadPolicy`), at the commit DuckDB pins
 // (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
 //
 //! An object written to S3 from its start (`S3UploadSession`). Writes come in order; they fill a buffered part, and a

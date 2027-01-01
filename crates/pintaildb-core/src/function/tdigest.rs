@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/third_party/tdigest/t_digest.hpp @ rust-port-baseline
+// Ported from duckdb/third_party/tdigest/t_digest.hpp @ rust-port-baseline
 //
-//! Merging t-digest (Derrick R. Burns' implementation, as vendored by the C++ baseline), used by
+//! Merging t-digest (Derrick R. Burns' implementation, as vendored by DuckDB), used by
 //! `approx_quantile`.
 //!
 //! The arithmetic is kept in the same order and in `f64` throughout so results match the C++
@@ -175,7 +175,7 @@ pub fn sort_block(values: &mut [f64]) {
 /// the left child on ties. The order in which equal-priority elements leave the queue is what
 /// makes this matter: it decides how equal-mean centroids of different weight are interleaved.
 /// libstdc++ breaks child ties towards the right child, so merges of three or more equal-mean
-/// lists can differ between C++ standard libraries; with at most two entries (the C++ baseline's only use:
+/// lists can differ between C++ standard libraries; with at most two entries (DuckDB's only use:
 /// merging one digest into another) both libraries behave identically.
 struct StdPriorityQueue<T, F: Fn(&T, &T) -> bool> {
     heap: Vec<T>,
@@ -286,7 +286,7 @@ impl Default for TDigest {
     reason = "the whole API of C++'s `TDigest`, of which the quantile functions use a part"
 )]
 impl TDigest {
-    /// `TDigest(allocator, compression)` (the C++ baseline's `approx_quantile` uses compression 100).
+    /// `TDigest(allocator, compression)` (DuckDB's `approx_quantile` uses compression 100).
     pub fn new(compression: f64) -> Self {
         TDigest::with_sizes(compression, 0, 0)
     }
@@ -334,7 +334,7 @@ impl TDigest {
     /// Import path used by `ApproxQuantileImportState`: `TDigest(std::move(centroids), {},
     /// compression, 0, 0)` followed by `setMinMax(min, max)`.
     ///
-    /// Before 0.3.0, as in the C++ baseline, an empty digest started with the smallest positive number as its `max`, so
+    /// Before 0.3.0, as in DuckDB, an empty digest started with the smallest positive number as its `max`, so
     /// saved states without a value above zero have that. For them the mean of the last centroid is the `max`: the
     /// largest value itself if that centroid has only one, else an estimate below it. A state whose largest value really
     /// is that number can't be told apart only where it shares the last centroid with values below zero.
@@ -654,7 +654,7 @@ impl TDigest {
     /// buffer, processing each time it fills up.
     ///
     /// Faithful to the C++, this does **not** add the centroids' weight to the unprocessed weight,
-    /// so the processed weight ends up too small. The C++ baseline does not call it.
+    /// so the processed weight ends up too small. DuckDB does not call it.
     pub fn add_centroids(&mut self, centroids: &[Centroid]) {
         let mut iter = 0usize;
         let end = centroids.len();
@@ -766,7 +766,7 @@ impl TDigest {
     /// Sorting: C++ uses `std::sort` (unstable) on the unprocessed buffer, then `std::inplace_merge`
     /// (stable; on ties the sorted unprocessed centroids precede the processed ones). A stable sort
     /// is used here. Elements that compare equal have the same mean; unprocessed centroids added by
-    /// The C++ baseline all have weight 1, so equal-mean elements are indistinguishable and any sort gives
+    /// DuckDB all have weight 1, so equal-mean elements are indistinguishable and any sort gives
     /// the same result. The one exception is `-0.0` vs `0.0` (equal under `<`), whose relative
     /// order after `std::sort` is unspecified; this port keeps insertion order.
     ///

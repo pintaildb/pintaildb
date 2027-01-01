@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/datetime-c.cpp and hugeint-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/datetime-c.cpp and hugeint-c.cpp @ rust-port-baseline
 
 //! Dates, times and timestamps taken apart and put together, and the conversions of HUGEINT and DECIMAL values.
 

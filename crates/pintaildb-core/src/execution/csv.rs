@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/execution/operator/csv_scanner/ and cpp-baseline/src/common/csv_writer.cpp
+// Ported from duckdb/src/execution/operator/csv_scanner/ and duckdb/src/common/csv_writer.cpp
 // @ rust-port-baseline
 //
 //! Reading and writing CSV. A file is scanned a row at a time through C++'s state machine (`csv_state_machine`):

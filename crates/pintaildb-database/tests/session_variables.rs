@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 /// Runs `work` on a connection of its own while another connection's streamed result is paused halfway, as a notebook
-/// keeps a result page open: in the C++ baseline it does not wait for that result to end. What `work` gave.
+/// keeps a result page open: in DuckDB it does not wait for that result to end. What `work` gave.
 fn beside_a_paused_stream(work: impl FnOnce(&mut ClientContext) -> Result<String> + Send + 'static) -> String {
     let db = DatabaseInstance::new();
     ClientContext::new(db.clone())

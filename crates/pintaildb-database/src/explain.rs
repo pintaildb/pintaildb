@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/render_tree.cpp, cpp-baseline/src/common/tree_renderer/
+// Ported from duckdb/src/common/render_tree.cpp, duckdb/src/common/tree_renderer/
 // {text_tree_renderer,json_tree_renderer}.cpp and the ParamsToString methods of the operators
 // @ rust-port-baseline
 //

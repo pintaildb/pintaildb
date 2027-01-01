@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/include/dsdgen-c/tables.h @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/include/dsdgen-c/tables.h @ rust-port-baseline
 // Generated from the C header; do not edit by hand.
 
 //! Table numbers: the 24 warehouse tables, the source tables and the pseudo tables.

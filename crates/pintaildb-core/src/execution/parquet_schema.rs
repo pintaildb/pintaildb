@@ -379,7 +379,7 @@ fn arrow_children(field: &Field) -> Vec<&Field> {
     }
 }
 
-/// The transform of a column of `schema` over the file column `field`, of the C++ baseline type `file_type`.
+/// The transform of a column of `schema` over the file column `field`, of the DuckDB type `file_type`.
 pub fn build_transform(column: &SchemaColumn, field: &Field, file_type: &LogicalType) -> Result<Transform> {
     // a file column that is not nested (a column of NULLs, say) is cast as it is
     if column.children.is_empty() || named_children(file_type).is_empty() {

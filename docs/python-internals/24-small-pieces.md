@@ -92,7 +92,7 @@ con.read_json("nofile.json")   # IOException: No files found that match the patt
 
 ## `rowcount`
 
-[`rowcount` in lib.rs](../../crates/pintaildb-python/src/lib.rs) is always `-1`, as in the C++ baseline: a streaming
+[`rowcount` in lib.rs](../../crates/pintaildb-python/src/lib.rs) is always `-1`, as in DuckDB: a streaming
 result's size is not known until it has been read. To get the number of rows an `INSERT`, `UPDATE` or `DELETE`
 changed, fetch its `Count` row:
 
@@ -212,7 +212,7 @@ TransactionException TransactionContext Error: Cannot CHECKPOINT: the current tr
 
 ## Gotchas
 
-**`con.checkpoint()` is missing.** The C++ baseline's connection has it. Here
+**`con.checkpoint()` is missing.** DuckDB's connection has it. Here
 `con.checkpoint()` raises `AttributeError: 'pintaildb.Connection' object has no attribute 'checkpoint'`. Use
 `pintaildb.checkpoint(connection=con)` or `con.execute("CHECKPOINT")`.
 

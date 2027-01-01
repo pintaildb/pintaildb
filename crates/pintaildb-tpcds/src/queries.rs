@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen.cpp (GetQuery, GetAnswer) and
-// cpp-baseline/extension/tpcds/tpcds_extension.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen.cpp (GetQuery, GetAnswer) and
+// duckdb/extension/tpcds/tpcds_extension.cpp @ rust-port-baseline
 
-//! The 99 TPC-DS queries and their answers, as the C++ baseline embeds them (`tpcds_constants.hpp`, made
+//! The 99 TPC-DS queries and their answers, as DuckDB embeds them (`tpcds_constants.hpp`, made
 //! from `dsdgen/queries/*.sql` and `dsdgen/answers/sf*/*.csv`).
 
 use pintaildb_common::platform::needs_tpc;

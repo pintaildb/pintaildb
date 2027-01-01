@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/row_operations/row_matcher.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/row_operations/row_matcher.cpp @ rust-port-baseline
 
 use super::collection::{NestedStores, RowPtr, TupleDataCollection, load, row_is_valid};
 use super::layout::TupleDataLayout;
@@ -231,7 +231,7 @@ enum Prepared {
         children: Vec<Prepared>,
     },
     /// LIST/ARRAY values compare through their sort keys (`ASC NULLS LAST`), whose byte order is
-    /// The C++ baseline's nested-value order: element-wise, NULL elements largest, shorter lists first.
+    /// DuckDB's nested-value order: element-wise, NULL elements largest, shorter lists first.
     Nested {
         validity: UnifiedFormat,
         keys: Vec<Vec<u8>>,

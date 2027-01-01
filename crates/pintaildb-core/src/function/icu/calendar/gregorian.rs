@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/datetime/gregorian.cpp and include/gregorian.hpp @ rust-port-baseline
+// Ported from duckdb/extension/icu/datetime/gregorian.cpp and include/gregorian.hpp @ rust-port-baseline
 
 //! The Gregorian calendar and the calendars that only rename its years: Buddhist, Republic of China, ISO 8601 and
 //! (in [`super::japanese`]) Japanese. In C++ these are subclasses of `GregorianCalendar`; here they are one

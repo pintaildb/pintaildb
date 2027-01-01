@@ -410,7 +410,7 @@ mod tests {
         let (block, _) = file.read_block(file.first_block()).unwrap().unwrap();
         assert_eq!(block.count, 1);
         assert_eq!(block.data.as_ref(), rows.as_slice());
-        // the baseline writes 138 bytes for the header of `COPY (SELECT 1 a) TO 'x.avro'`
+        // DuckDB writes 138 bytes for the header of `COPY (SELECT 1 a) TO 'x.avro'`
         let int_schema = r#"{"type":"record","name":"root","fields":[{"name":"a","type":["null",{"type":"int"}]}]}"#;
         assert_eq!(header(int_schema, Codec::Null, &[], &sync).len(), 138);
     }

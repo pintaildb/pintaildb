@@ -1,4 +1,4 @@
-// Ported from the C++ baseline's avro extension @ 4d95356, src/avro_type.cpp (`TransformSchema`, `TransformAvroType`).
+// Ported from DuckDB's avro extension @ 4d95356, src/avro_type.cpp (`TransformSchema`, `TransformAvroType`).
 
 //! The SQL columns an Avro schema is read as, and how each value of it is decoded.
 

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/text.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/text.cpp @ rust-port-baseline
 
 //! Random English-like text, made of sentences drawn from the grammar distributions.
 

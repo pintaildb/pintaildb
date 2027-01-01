@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/planner/binder/tableref/plan_joinref.cpp (ExtractJoinConditions),
-// cpp-baseline/src/planner/operator/logical_comparison_join.cpp (HasEquality) and
-// cpp-baseline/src/execution/physical_plan/plan_comparison_join.cpp (PlanComparisonJoin) @ rust-port-baseline
+// Ported from duckdb/src/planner/binder/tableref/plan_joinref.cpp (ExtractJoinConditions),
+// duckdb/src/planner/operator/logical_comparison_join.cpp (HasEquality) and
+// duckdb/src/execution/physical_plan/plan_comparison_join.cpp (PlanComparisonJoin) @ rust-port-baseline
 //
 //! The comparisons of joins. C++ keeps every comparison between the two sides of a join as a join
 //! condition from the binder on; pintail keeps only the equalities there while the optimizer runs,

@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/extension/parquet/parquet_timestamp.cpp (`ImpalaTimestampToMicroseconds`,
+// Ported from duckdb/extension/parquet/parquet_timestamp.cpp (`ImpalaTimestampToMicroseconds`,
 // `ImpalaTimestampToNanoseconds`, `ImpalaTimestampToDate`, `ImpalaTimestampToTimeNs`) and
-// cpp-baseline/extension/parquet/parquet_int96.cpp (`Int96AsStructFunction`) @ rust-port-baseline
+// duckdb/extension/parquet/parquet_int96.cpp (`Int96AsStructFunction`) @ rust-port-baseline
 //
 //! INT96 (Impala) timestamps of a Parquet file, from their raw day and nanoseconds. The `parquet` crate turns them
 //! into Arrow timestamps with wrapping arithmetic, which neither keeps the day and the nanoseconds apart nor tells

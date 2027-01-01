@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/common_aggregate_optimizer.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/common_aggregate_optimizer.cpp @ rust-port-baseline
 //
 //! `CommonAggregateOptimizer` (`COMMON_AGGREGATE`): an aggregate that computes the same aggregate twice keeps it
 //! once, and what read the other reads it. Duplicates come from queries (`sum(x)` and `sum(x) AS total`) and from

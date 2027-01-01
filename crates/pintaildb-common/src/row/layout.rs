@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/types/row/tuple_data_layout.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/types/row/tuple_data_layout.cpp @ rust-port-baseline
 
 use crate::types::{LogicalType, PhysicalType};
 use std::collections::HashMap;

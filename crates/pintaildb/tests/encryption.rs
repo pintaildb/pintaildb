@@ -1,7 +1,7 @@
 //! Encrypted database files (`ENCRYPTION_KEY`): what goes into one comes back through its log and its checkpoints, under
 //! both ciphers, with the errors of C++ for a wrong or missing key, a key for a file that isn't encrypted, a cipher
 //! other than the file's, and writing without `force_mbedtls_unsafe` (with httpfs, or read-only without it). Files
-//! the C++ baseline 1.4 encrypted open too.
+//! DuckDB 1.4 encrypted open too.
 
 use pintaildb::{Connection, Database};
 use std::path::{Path, PathBuf};
@@ -166,12 +166,12 @@ fn keys_and_ciphers_are_checked_as_in_pintaildb() {
 
 #[test]
 fn files_pintaildb_1_4_encrypted_open_and_take_writes() {
-    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../cpp-baseline/data/attach_test");
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../duckdb-pinned/data/attach_test");
     let directory = directory("pintaildb_files");
     for (name, cipher) in [("gcm", "GCM"), ("ctr", "CTR")] {
         let source = data.join(format!("encrypted_{name}_key=abcde.db"));
         if !source.exists() {
-            // (the files are in the C++ baseline checkout next to this one)
+            // (the files are in the DuckDB checkout next to this one)
             continue;
         }
         let file = directory.join(format!("{name}.db"));

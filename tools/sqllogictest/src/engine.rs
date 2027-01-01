@@ -1,10 +1,10 @@
 //! The database interface the runner drives. One implementation wraps pintail; the optional
-//! `reference` feature adds one backed by the C++ baseline library.
+//! `reference` feature adds one backed by the DuckDB library.
 
 use std::path::Path;
 
 /// The result-column categories the comparison logic cares about (see `CompareValues` in
-/// cpp-baseline/test/sqlite/result_helper.cpp).
+/// duckdb/test/sqlite/result_helper.cpp).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnType {
     Boolean,
@@ -45,7 +45,7 @@ impl QueryOutput {
 pub trait Engine: Send + Sync {
     fn name(&self) -> &str;
 
-    /// Whose names the engine knows the baseline's functions and messages by (pintail renamed them).
+    /// Whose names the engine knows DuckDB's functions and messages by (pintail renamed them).
     fn names(&self) -> crate::parser::Names {
         crate::parser::Names::Pintail
     }
@@ -72,7 +72,7 @@ pub trait Database: Send + Sync {
 
 pub trait Connection: Send {
     /// Runs one or more `;`-separated statements and returns the last result. The error string
-    /// must be rendered like the C++ baseline's `ErrorData::Message()`, e.g. `Binder Error: ...`.
+    /// must be rendered like DuckDB's `ErrorData::Message()`, e.g. `Binder Error: ...`.
     fn query(&mut self, sql: &str) -> Result<QueryOutput, String>;
 
     /// [`Connection::query`], with how long the engine took to run it (not counting turning the
@@ -247,7 +247,7 @@ pub use reference::ReferenceEngine;
 
 #[cfg(feature = "reference-api")]
 mod reference {
-    //! The C++ baseline engine, linked through its C API.
+    //! The DuckDB engine, linked through its C API.
 
     use super::{ColumnType, Connection, Database, Engine, QueryOutput};
     use crate::reference_ffi as ffi;
@@ -317,7 +317,7 @@ mod reference {
 
     struct ReferenceDatabase(ffi::pintaildb_database);
 
-    // SAFETY: a C++ baseline database handle may be used from any thread; connections are created
+    // SAFETY: a DuckDB database handle may be used from any thread; connections are created
     // per thread and the database itself is internally synchronized.
     unsafe impl Send for ReferenceDatabase {}
     // SAFETY: see above.
@@ -326,7 +326,7 @@ mod reference {
     impl Drop for ReferenceDatabase {
         fn drop(&mut self) {
             // SAFETY: the handle came from pintaildb_open_ext and all connections borrow nothing
-            // from it at the Rust level, but the C++ baseline keeps the instance alive until they close.
+            // from it at the Rust level, but DuckDB keeps the instance alive until they close.
             unsafe { ffi::pintaildb_close(&mut self.0) };
         }
     }

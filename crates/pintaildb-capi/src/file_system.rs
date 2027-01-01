@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/file_system-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/file_system-c.cpp @ rust-port-baseline
 
 //! The file system of a client context (`pintaildb_file_system`), its open options and its file handles.
 //!

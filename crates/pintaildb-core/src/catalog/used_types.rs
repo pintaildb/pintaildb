@@ -160,7 +160,7 @@ impl Catalog {
     }
 
     /// The types of `uses` that a file lists, each once with its schema. One that is only maybe used is not listed: with
-    /// a schema it would be certain once the file is read, and without one the C++ baseline doesn't open the file.
+    /// a schema it would be certain once the file is read, and without one DuckDB doesn't open the file.
     pub(crate) fn stored_types(&self, uses: &[(String, UsedType)]) -> Vec<(Arc<SchemaCatalogEntry>, String)> {
         let mut found: Vec<(Arc<SchemaCatalogEntry>, String)> = Vec::new();
         for (_, used) in uses.iter().filter(|(_, used)| used.known != Known::Maybe) {

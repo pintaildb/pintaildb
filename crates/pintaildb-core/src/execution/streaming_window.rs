@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/execution/operator/aggregate/physical_streaming_window.cpp and the streaming
-// APIs of cpp-baseline/src/function/window/*.cpp @ rust-port-baseline
+// Ported from duckdb/src/execution/operator/aggregate/physical_streaming_window.cpp and the streaming
+// APIs of duckdb/src/function/window/*.cpp @ rust-port-baseline
 //
 //! `PhysicalStreamingWindow`: windows over all rows in the order they come, with no PARTITION BY
 //! or ORDER BY, whose values depend only on the rows so far (`IsStreamingFunction`). They are

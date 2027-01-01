@@ -1,4 +1,4 @@
-// Ported from the appends of cpp-baseline/src/storage/local_storage.cpp and optimistic_data_writer.cpp @ rust-port-baseline
+// Ported from the appends of duckdb/src/storage/local_storage.cpp and optimistic_data_writer.cpp @ rust-port-baseline
 //
 //! A table whose rows are parts one after another: rows of another source (a file, or a layer over one), row groups
 //! that an append wrote to blocks ahead of a checkpoint (`OptimisticDataWriter`), and rows still in memory. C++ keeps

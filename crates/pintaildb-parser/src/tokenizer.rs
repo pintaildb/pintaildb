@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/parser/peg/tokenizer/{base_tokenizer,parser_tokenizer}.cpp @ rust-port-baseline
+// Ported from duckdb/src/parser/peg/tokenizer/{base_tokenizer,parser_tokenizer}.cpp @ rust-port-baseline
 
 use crate::keywords;
 use pintaildb_common::{Error, ErrorKind, Result};

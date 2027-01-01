@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/datetime/calendar.cpp and include/calendar.hpp @ rust-port-baseline
+// Ported from duckdb/extension/icu/datetime/calendar.cpp and include/calendar.hpp @ rust-port-baseline
 
 //! The calendar library of the ICU extension: a calendar system combined with a time zone, which converts between
 //! an instant (whole milliseconds since 1970-01-01 UTC) and the fields (year, month, day, ...) that describe it, and

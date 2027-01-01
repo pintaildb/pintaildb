@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/include/dsdgen-c/constants.h @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/include/dsdgen-c/constants.h @ rust-port-baseline
 
 //! The generator's constants (`constants.h`), plus the few per-table ones from the `w_*.h`
 //! headers, `dist.h`, `tpcds.idx.h` and `genrand.h`. Only the constants the port uses are here.

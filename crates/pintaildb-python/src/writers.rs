@@ -1,5 +1,5 @@
 //! `Relation.write_csv` / `to_csv` and `write_parquet` / `to_parquet`: the relation's query written to a file with
-//! `COPY (query) TO 'file' (options)`, its keyword arguments made `COPY` options as the C++ baseline's package makes
+//! `COPY (query) TO 'file' (options)`, its keyword arguments made `COPY` options as DuckDB's package makes
 //! them, with the same checks of their types and the same messages.
 
 use crate::error;

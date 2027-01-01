@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/optimizer/pushdown/pushdown_get.cpp and the table filter part of
-// cpp-baseline/src/optimizer/filter_combiner.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/pushdown/pushdown_get.cpp and the table filter part of
+// duckdb/src/optimizer/filter_combiner.cpp @ rust-port-baseline
 //
 //! Moves filters on one column into the scan below them (`TableFilterSet`), where they run on each
 //! chunk as it is read. In-memory scans have no zone maps yet, so all this gains is that no

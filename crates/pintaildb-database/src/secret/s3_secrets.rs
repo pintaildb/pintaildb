@@ -1,5 +1,5 @@
-// Ported from cpp-baseline-httpfs/src/create_secret_functions.cpp (`CreateS3SecretFunctions`, `S3SecretBuilder`) and
-// cpp-baseline-httpfs/src/s3/s3_provider.cpp (`S3SecretConfig`), at the commit ../cpp-baseline pins
+// Ported from duckdb-httpfs/src/create_secret_functions.cpp (`CreateS3SecretFunctions`, `S3SecretBuilder`) and
+// duckdb-httpfs/src/s3/s3_provider.cpp (`S3SecretConfig`), at the commit DuckDB pins
 // (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
 //
 //! The secret types of httpfs's S3 file system, which is compiled in (feature `httpfs`): `s3`, `r2`, `gcs` and `aws`,

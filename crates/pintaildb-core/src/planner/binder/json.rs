@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/json/json_functions/read_json.cpp and copy_json.cpp @ rust-port-baseline
+// Ported from duckdb/extension/json/json_functions/read_json.cpp and copy_json.cpp @ rust-port-baseline
 //
 //! `read_json`, `read_ndjson`, `read_json_objects` and their `_auto` forms.
 

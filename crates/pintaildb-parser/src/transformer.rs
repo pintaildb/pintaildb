@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/parser/peg/transformer/{transform_expression,transform_select,transform_common,
+// Ported from duckdb/src/parser/peg/transformer/{transform_expression,transform_select,transform_common,
 // transform_create_view}.cpp and peg_transformer_factory.cpp @ rust-port-baseline
 //
 //! Turns parse trees into the AST.

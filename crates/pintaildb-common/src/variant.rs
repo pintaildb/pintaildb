@@ -1,8 +1,8 @@
-// Ported from cpp-baseline/src/function/cast/variant/to_variant.cpp and
-// cpp-baseline/src/function/scalar/variant/variant_typeof.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/cast/variant/to_variant.cpp and
+// duckdb/src/function/scalar/variant/variant_typeof.cpp @ rust-port-baseline
 //
-//! VARIANT values. The C++ baseline stores them in a nested columnar layout, with shredding. Here a value
-//! is a self-contained byte string: this is never persisted yet, and the C++ baseline's layout belongs with
+//! VARIANT values. DuckDB stores them in a nested columnar layout, with shredding. Here a value
+//! is a self-contained byte string: this is never persisted yet, and DuckDB's layout belongs with
 //! the storage work of Phase 9.
 
 use crate::string_cast::escape_nested_string;
@@ -542,7 +542,7 @@ impl Reader<'_> {
     }
 }
 
-/// `VariantLogicalType`: how the C++ baseline's physical layout tags a value.
+/// `VariantLogicalType`: how DuckDB's physical layout tags a value.
 pub mod shredding;
 
 mod physical_type {
@@ -633,7 +633,7 @@ fn corrupt_variant() -> Error {
     )
 }
 
-/// The type the C++ baseline stores a VARIANT as (`VariantShredding::GetUnshreddedType`): per row its keys, the children
+/// The type DuckDB stores a VARIANT as (`VariantShredding::GetUnshreddedType`): per row its keys, the children
 /// of its objects and arrays, its values, and their data.
 pub fn unshredded_type() -> LogicalType {
     LogicalType::struct_type(vec![
@@ -656,7 +656,7 @@ pub fn unshredded_type() -> LogicalType {
     ])
 }
 
-/// What one row of a VARIANT holds in the C++ baseline's layout.
+/// What one row of a VARIANT holds in DuckDB's layout.
 #[derive(Debug, Default)]
 struct Physical {
     keys: Vec<String>,
@@ -892,7 +892,7 @@ impl VariantNode {
         }
     }
 
-    /// The row of [`unshredded_type`] that the C++ baseline stores this value as. A NULL at the top is a NULL row.
+    /// The row of [`unshredded_type`] that DuckDB stores this value as. A NULL at the top is a NULL row.
     pub fn to_unshredded(&self) -> Result<Value> {
         if *self == Self::Null {
             return Ok(Value::null(unshredded_type()));
@@ -1066,7 +1066,7 @@ mod tests {
         assert_eq!(VariantNode::decode(&node.encode()).unwrap(), node);
         assert_eq!(node.render().unwrap(), "{'a': 'x, y', 'b': [1, NULL], 'c': 12.34}");
         assert_eq!(node.describe(), "OBJECT(a, b, c)");
-        // as the C++ baseline stores it, and back
+        // as DuckDB stores it, and back
         let stored = node.to_unshredded().unwrap();
         assert_eq!(VariantNode::from_unshredded(&stored).unwrap(), node);
         let nested = VariantNode::Array(vec![node.clone(), VariantNode::Null, VariantNode::Object(Vec::new())]);

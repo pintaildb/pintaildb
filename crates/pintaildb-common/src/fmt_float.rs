@@ -1,9 +1,9 @@
-// Ported from cpp-baseline/third_party/fmt/include/fmt/format-inl.h and format.h (fmt 6.1.2 as the C++ baseline
+// Ported from duckdb/third_party/fmt/include/fmt/format-inl.h and format.h (fmt 6.1.2 as DuckDB
 // bundles it) @ rust-port-baseline
 
 //! What `pintaildb_fmt::format` prints for a finite FLOAT or DOUBLE.
 //!
-//! This is Grisu with fmt's quirks, kept on purpose, as these are the digits the C++ baseline prints:
+//! This is Grisu with fmt's quirks, kept on purpose, as these are the digits DuckDB prints:
 //!
 //! - Grisu walks down from the upper boundary, so of two shortest forms it can pick the one that
 //!   is not closest (`8.124038696289062`, whose exact value ends in ...0625).

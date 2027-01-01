@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/planner/binder/expression/bind_star_expression.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/binder/expression/bind_star_expression.cpp @ rust-port-baseline
 //
 //! `*`, `COLUMNS(...)` and `*COLUMNS(...)`: what they stand for in a select list.
 

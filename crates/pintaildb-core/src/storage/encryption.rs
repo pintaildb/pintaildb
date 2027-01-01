@@ -1,12 +1,12 @@
-// Ported from cpp-baseline/src/common/encryption_types.cpp, encryption_functions.cpp, encryption_key_manager.cpp, the
-// encryption of cpp-baseline/src/storage/single_file_block_manager.cpp and the AES, GCM and CTR of mbedtls (through
-// cpp-baseline/third_party/mbedtls/mbedtls_wrapper.cpp) @ rust-port-baseline
+// Ported from duckdb/src/common/encryption_types.cpp, encryption_functions.cpp, encryption_key_manager.cpp, the
+// encryption of duckdb/src/storage/single_file_block_manager.cpp and the AES, GCM and CTR of mbedtls (through
+// duckdb/third_party/mbedtls/mbedtls_wrapper.cpp) @ rust-port-baseline
 //
 //! Encrypted database files (`ENCRYPTION_KEY`). The key a file is encrypted with is the SHA-256 of its database
 //! identifier and the key given (base64-decoded if it decodes). The main header stays as it is, and says how the file
 //! is encrypted; a canary, the encryption of `DUCKKEY`, tells a wrong key. Every other block, the database headers
 //! included, keeps a nonce and a tag in front and has its checksum and data encrypted with AES-256, in GCM (with a tag)
-//! or CTR (without). Files of encryption version 0 (the C++ baseline 1.4) have nonces of 16 bytes, which GCM hashes into its
+//! or CTR (without). Files of encryption version 0 (DuckDB 1.4) have nonces of 16 bytes, which GCM hashes into its
 //! counter; later ones have 12, which `ring` takes for GCM.
 
 use pintaildb_common::{Error, ErrorKind, Result};
@@ -71,7 +71,7 @@ impl Cipher {
 /// `EncryptionTypes::EncryptionVersion`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Version {
-    /// The C++ baseline 1.4: nonces of 16 bytes, and a canary without a tag
+    /// DuckDB 1.4: nonces of 16 bytes, and a canary without a tag
     V0 = 0,
     V1 = 1,
 }
@@ -747,9 +747,9 @@ mod tests {
     fn the_canary_and_headers_of_files_pintaildb_1_4_encrypted_open() {
         for (name, expected) in [("gcm", Cipher::Gcm), ("ctr", Cipher::Ctr)] {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-                "../../../cpp-baseline/data/attach_test/encrypted_{name}_key=abcde.db"
+                "../../../duckdb-pinned/data/attach_test/encrypted_{name}_key=abcde.db"
             ));
-            // (the files are in the C++ baseline checkout next to this one)
+            // (the files are in the DuckDB checkout next to this one)
             if let Ok(file) = std::fs::read(&path) {
                 check_pintaildb_file(&file, expected);
             }

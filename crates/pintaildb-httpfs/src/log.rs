@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/logging/log_types.cpp (`HTTPLogType::ConstructLogMessage`), cpp-baseline/src/main/http/
-// http_util.cpp (`HTTPUtil::LogRequest`) and cpp-baseline-httpfs/src/http/httpfs.cpp (`HTTPFSUtil::LogRequest`)
+// Ported from duckdb/src/logging/log_types.cpp (`HTTPLogType::ConstructLogMessage`), duckdb/src/main/http/
+// http_util.cpp (`HTTPUtil::LogRequest`) and duckdb-httpfs/src/http/httpfs.cpp (`HTTPFSUtil::LogRequest`)
 // @ rust-port-baseline
 
 //! The `HTTP` log entries of the requests the client sends: one per attempt, as `HTTPLogType::ConstructLogMessage`

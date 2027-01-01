@@ -1,6 +1,6 @@
 [package]
 name = "pintaildb-capi"
-description = "the C++ baseline's C API (pintaildb.h, v1) over PintailDB"
+description = "DuckDB's C API (pintaildb.h, v1) over PintailDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

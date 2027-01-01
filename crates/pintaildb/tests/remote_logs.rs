@@ -15,7 +15,7 @@ fn with(path: &Path, suffix: &str) -> PathBuf {
 type Files = Vec<(&'static str, Vec<u8>)>;
 
 /// A file with row 1, whose log has the others; and one with the rows 1 and 2, the marker of a checkpoint that didn't
-/// finish in its log, and row 3 in the second log, as the baseline leaves one that is killed.
+/// finish in its log, and row 3 in the second log, as DuckDB leaves one that is killed.
 fn databases(name: &str) -> (Files, Files) {
     let dir = std::env::temp_dir().join(format!("pintail-remote-logs-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

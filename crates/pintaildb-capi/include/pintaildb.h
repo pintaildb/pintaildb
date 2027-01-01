@@ -441,7 +441,7 @@ typedef union pintaildb_string_t_value {
 } pintaildb_string_t_value;
 
 /**
- * `pintaildb_string_t`: the C++ baseline's 16-byte string, the layout of `pintaildb_common::types::StringT`.
+ * `pintaildb_string_t`: DuckDB's 16-byte string, the layout of `pintaildb_common::types::StringT`.
  */
 typedef struct pintaildb_string_t {
   union pintaildb_string_t_value value;

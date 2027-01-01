@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/storage/temporary_file_manager.cpp, cpp-baseline/src/storage/temporary_memory_manager.cpp,
-// `DBConfig::ParseMemoryLimit` of cpp-baseline/src/main/config.cpp and `StringUtil::TryParseFormattedBytes` of
-// cpp-baseline/src/common/string_util.cpp @ rust-port-baseline
+// Ported from duckdb/src/storage/temporary_file_manager.cpp, duckdb/src/storage/temporary_memory_manager.cpp,
+// `DBConfig::ParseMemoryLimit` of duckdb/src/main/config.cpp and `StringUtil::TryParseFormattedBytes` of
+// duckdb/src/common/string_util.cpp @ rust-port-baseline
 //
 //! Memory and temporary files of a query. C++ tracks every block through the buffer manager and
 //! evicts what is not pinned, so any operator spills. Here the data of operators is not in blocks:

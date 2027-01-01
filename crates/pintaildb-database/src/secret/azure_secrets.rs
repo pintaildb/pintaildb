@@ -1,5 +1,5 @@
 // Ported from azure-ext/src/azure_secret.cpp (`CreateAzureSecretFunctions`), at the commit
-// cpp-baseline/.github/config/extensions/azure.cmake pins @ rust-port-baseline
+// duckdb/.github/config/extensions/azure.cmake pins @ rust-port-baseline
 //
 //! The `azure` secret type of the azure extension, which is compiled in (feature `azure`), with its providers:
 //! `config` (the default: a connection string, or an account read anonymously), `credential_chain`,

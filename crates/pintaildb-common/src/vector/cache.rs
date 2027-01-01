@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/types/vector_cache.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/types/vector_cache.cpp @ rust-port-baseline
 
 use super::{Aux, Repr, ValidityMask, Vector};
 use crate::types::LogicalType;

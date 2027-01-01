@@ -1,4 +1,4 @@
-//! Ported in spirit from cpp-baseline/src/transaction/{duck_transaction,duck_transaction_manager,
+//! Ported in spirit from duckdb/src/transaction/{duck_transaction,duck_transaction_manager,
 //! commit_state,cleanup_state}.cpp and storage/table/row_version_manager.cpp @ rust-port-baseline.
 //!
 //! C++ keeps versions in the rows and in the catalog sets, with an undo buffer to get back. Here

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/aggregate_reuse.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/aggregate_reuse.cpp @ rust-port-baseline
 //
 //! `AggregateReuseOptimizer::TryReuseSemiAggregate`: an aggregate of a table joined by its key,
 //! where the rows are filtered by a SEMI join with the same aggregate of the same table grouped by

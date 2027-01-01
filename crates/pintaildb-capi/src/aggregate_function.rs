@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/aggregate_function-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/aggregate_function-c.cpp @ rust-port-baseline
 
 //! User-defined aggregate functions (`pintaildb_aggregate_function`, `pintaildb_aggregate_function_set`).
 //!

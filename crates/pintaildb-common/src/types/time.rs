@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/types/time.cpp, datetime.hpp (dtime_tz_t), and string_cast.cpp /
+// Ported from duckdb/src/common/types/time.cpp, datetime.hpp (dtime_tz_t), and string_cast.cpp /
 // cast_helpers.hpp (TimeToStringCast) @ rust-port-baseline
 
 use super::date::{is_space, parse_double_digit};

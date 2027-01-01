@@ -1,5 +1,5 @@
-// Ported in spirit from cpp-baseline/src/optimizer/join_filter_pushdown_optimizer.cpp and the min/max and
-// Bloom filters of cpp-baseline/src/execution/operator/join/physical_hash_join.cpp @ rust-port-baseline
+// Ported in spirit from duckdb/src/optimizer/join_filter_pushdown_optimizer.cpp and the min/max and
+// Bloom filters of duckdb/src/execution/operator/join/physical_hash_join.cpp @ rust-port-baseline
 //
 //! Join filters: a hash join whose probe rows without a match go nowhere tells a scan below its
 //! probe side which keys its build side has, as a range and a Bloom filter, so that the scan drops

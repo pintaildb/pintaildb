@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/w_customer_demographics.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/w_customer_demographics.cpp @ rust-port-baseline
 
 //! The `customer_demographics` table: every combination of the demographic values, in order.
 

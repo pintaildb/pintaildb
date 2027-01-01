@@ -1,5 +1,5 @@
-// Ported from what the C++ baseline's aws extension (src/aws_secret.cpp: `GetAwsProfile`, at the commit
-// ../cpp-baseline pins in .github/config/extensions/aws.cmake) uses of the AWS SDK for C++: `GetConfigProfileName`,
+// Ported from what DuckDB's aws extension (src/aws_secret.cpp: `GetAwsProfile`, at the commit
+// DuckDB pins in .github/config/extensions/aws.cmake) uses of the AWS SDK for C++: `GetConfigProfileName`,
 // `GetConfigProfileFilename`, `GetCredentialsProfileFilename` and `AWSConfigFileProfileConfigLoader`.
 //
 //! The shared AWS files: `~/.aws/config` (`AWS_CONFIG_FILE`), whose sections are `[default]`, `[profile name]` and

@@ -1,6 +1,6 @@
 //! Measures parser throughput over a statement corpus.
 //!
-//! `cargo run --release -p pintaildb-parser --example corpus -- ../cpp-baseline --dump /tmp/stmts`
+//! `cargo run --release -p pintaildb-parser --example corpus -- ../duckdb-pinned --dump /tmp/stmts`
 //! `cargo run --release -p pintaildb-parser --example bench -- /tmp/stmts`
 //!
 //! The input is NUL-separated SQL. Reports the time per statement to parse and to parse and

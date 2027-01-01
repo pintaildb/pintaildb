@@ -1,4 +1,4 @@
-// Ported from the C++ baseline's avro extension @ 4d95356, src/avro_reader.cpp (the `ValueReader`s and `CreateReader`).
+// Ported from DuckDB's avro extension @ 4d95356, src/avro_reader.cpp (the `ValueReader`s and `CreateReader`).
 
 //! Decoding Avro values into typed vectors. The extension has avro-c decode a row into a generic value, then copies
 //! each field into its vector; here each column's decoder reads its values straight from the bytes of the block into

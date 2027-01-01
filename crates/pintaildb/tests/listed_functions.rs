@@ -1,5 +1,5 @@
 //! `pintaildb_functions()` lists every function the binder knows: those of the typed registry, and the ones bound by
-//! name that `listed_functions.tsv` holds. Each listed one binds, and each of the baseline's functions that isn't
+//! name that `listed_functions.tsv` holds. Each listed one binds, and each of DuckDB's functions that isn't
 //! listed doesn't, so a function ported later fails here until it is listed.
 
 use pintaildb::Database;

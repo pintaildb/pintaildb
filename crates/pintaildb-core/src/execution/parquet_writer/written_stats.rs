@@ -406,7 +406,7 @@ impl StatsAccumulator {
                 stats.insert("has_nan".to_string(), Value::boolean(unifier.has_nan));
                 stats.insert("nan_count".to_string(), ubigint(unifier.nan_count));
             }
-            // Ported from cpp-baseline/extension/parquet/parquet_writer.cpp (GatherWrittenStatistics of the
+            // Ported from duckdb/extension/parquet/parquet_writer.cpp (GatherWrittenStatistics of the
             // `GeoStatsUnifier`) @ rust-port-baseline
             if let Some(geo) = &unifier.geo_stats {
                 let bbox = &geo.extent;

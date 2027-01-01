@@ -1,4 +1,4 @@
-//! `DBInstanceCache` (cpp-baseline/src/main/db_instance_cache.cpp): the databases this process has open, by file, so
+//! `DBInstanceCache` (duckdb/src/main/db_instance_cache.cpp): the databases this process has open, by file, so
 //! that opening a file that is open already gives the same database rather than a second one. Two databases on one
 //! file would each keep their own catalog and log, and the one to write its checkpoint last would undo the other's
 //! commits; the file's lock can't tell them apart, since it belongs to the process.

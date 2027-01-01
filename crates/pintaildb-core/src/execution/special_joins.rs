@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/execution/operator/join/physical_positional_join.cpp
+// Ported from duckdb/src/execution/operator/join/physical_positional_join.cpp
 // and the MARK handling of physical_hash_join.cpp @ rust-port-baseline
 //
 //! The joins that are not about pairs of equal keys: POSITIONAL and MARK (ASOF is in `asof_join`). They keep the

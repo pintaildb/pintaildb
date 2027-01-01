@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/storage/table/row_group.cpp (CheckZonemapSegments) and
-// cpp-baseline/src/planner/filter/expression_filter.cpp (CheckStatistics) @ rust-port-baseline
+// Ported from duckdb/src/storage/table/row_group.cpp (CheckZonemapSegments) and
+// duckdb/src/planner/filter/expression_filter.cpp (CheckStatistics) @ rust-port-baseline
 //
 //! Zone maps: the smallest and largest value of a column per row group, which tell a scan with
 //! filters which groups it need not read. A table in a database file has them in its metadata.

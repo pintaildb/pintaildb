@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/vector_operations/vector_copy.cpp (VectorOperations::Copy)
+// Ported from duckdb/src/common/vector_operations/vector_copy.cpp (VectorOperations::Copy)
 // @ rust-port-baseline
 
 use super::{Repr, SelectionVector, Vector};

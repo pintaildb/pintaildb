@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/main/capi/v1/pintaildb-c.cpp and config-c.cpp, and the parts of
-// cpp-baseline/src/main/db_instance_cache.cpp the instance cache uses @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/duckdb-c.cpp and config-c.cpp, and the parts of
+// duckdb/src/main/db_instance_cache.cpp the instance cache uses @ rust-port-baseline
 
 //! Databases, the instance cache, connections, configurations and `pintaildb_query`.
 

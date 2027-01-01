@@ -31,8 +31,8 @@ impl<'py> PyTypes<'py> {
         })
     }
 
-    /// These types, with TIMESTAMP WITH TIME ZONE values given in the zone `name` (the session's `TimeZone`), as the
-    /// C++ baseline gives them; in UTC without a name.
+    /// These types, with TIMESTAMP WITH TIME ZONE values given in the zone `name` (the session's `TimeZone`), as
+    /// DuckDB gives them; in UTC without a name.
     pub fn in_zone(&self, name: Option<&str>) -> PyResult<Self> {
         let zone = match name {
             None => None,

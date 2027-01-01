@@ -1,13 +1,13 @@
-// Ported from cpp-baseline/third_party/snappy/snappy.cc and snappy-internal.h (Snappy 1.2.1, the version the C++
-// baseline builds with clang) @ rust-port-baseline
+// Ported from duckdb/third_party/snappy/snappy.cc and snappy-internal.h (Snappy 1.2.1, the version DuckDB
+// builds with clang) @ rust-port-baseline
 // Snappy is Copyright 2005 and 2011 Google Inc., under the 3-clause BSD licence in
-// cpp-baseline/third_party/snappy/LICENSE.
+// duckdb/third_party/snappy/LICENSE.
 
 //! Snappy compression of Parquet pages, as Snappy 1.2.1 compresses them at its default level 1.
 //!
 //! The `snap` crate is a port of Snappy 1.1.7. Its output is valid Snappy, but Snappy 1.2.1 looks for matches
 //! differently and finds a few more of them, so pages come out about 0.4% smaller. This port gives the same bytes
-//! as the C++ baseline. Decompression is the same for both versions and stays with `snap`.
+//! as DuckDB. Decompression is the same for both versions and stays with `snap`.
 
 /// `kBlockSize`: input is compressed in fragments of this size, each with a fresh hash table.
 const BLOCK_SIZE: usize = 1 << 16;
@@ -51,7 +51,7 @@ fn hash_table_size(input_size: usize) -> usize {
         .next_power_of_two()
 }
 
-/// `TableEntry` without a CRC instruction (the baseline leaves `SNAPPY_HAVE_NEON` off): the index of `bytes` in a
+/// `TableEntry` without a CRC instruction (DuckDB leaves `SNAPPY_HAVE_NEON` off): the index of `bytes` in a
 /// table of `table_size` entries.
 #[inline(always)]
 fn table_index(bytes: u32, table_size: usize) -> usize {
@@ -254,7 +254,7 @@ mod tests {
         }
     }
 
-    /// Bytes the C++ baseline's Snappy 1.2.1 gives for the same input (`duckdb_snappy::RawCompress`). Snappy 1.1.7
+    /// Bytes DuckDB's Snappy 1.2.1 gives for the same input (`duckdb_snappy::RawCompress`). Snappy 1.1.7
     /// and the `snap` crate give 1697 bytes here.
     #[test]
     fn matches_snappy_1_2_1() {

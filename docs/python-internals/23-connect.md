@@ -77,7 +77,7 @@ Still without the GIL, `connect` then:
 2. registers the table function the replacement scan reads Python objects with
    ([`scan::register` in scan.rs](../../crates/pintaildb-python/src/scan.rs)). A replacement scan lets a query name
    a pandas, Polars or pyarrow variable as if it were a table;
-3. runs `LOAD icu`, as the C++ baseline's package has ICU built in. This makes the `TimeZone` and `Calendar`
+3. runs `LOAD icu`, as DuckDB's package has ICU built in. This makes the `TimeZone` and `Calendar`
    settings exist.
 
 Any engine error here becomes the matching Python exception. Then `PyConnection::new` wraps the connection. It adds
@@ -128,7 +128,7 @@ Errors are those of `SET`:
 ## Step 5: More connections to the same database
 
 The process keeps a cache of the databases it has open, by file
-([`instance_cache.rs`](../../crates/pintaildb/src/instance_cache.rs), the C++ baseline's `DBInstanceCache`):
+([`instance_cache.rs`](../../crates/pintaildb/src/instance_cache.rs), DuckDB's `DBInstanceCache`):
 
 | Call | Database instance |
 | --- | --- |
@@ -152,7 +152,7 @@ cur.execute("SELECT 5").fetchall()      # [(5,)]
 ```
 
 Two `connect` calls on one file see each other's commits, as two cursors do. `config` given to the second applies
-global settings to the shared database; the C++ baseline's package refuses a `connect` whose configuration differs
+global settings to the shared database; DuckDB's package refuses a `connect` whose configuration differs
 from the open database's, but here only `read_only` is compared.
 
 Before Phase 513 each `connect` opened a new instance on the file, with no lock between instances of one process.

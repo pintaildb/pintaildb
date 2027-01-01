@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/decimal.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/decimal.cpp @ rust-port-baseline
 
 //! Fixed-point decimals as dsdgen keeps them. As in the C code, `precision` is the number of
 //! digits after the point and `scale` the number before it.

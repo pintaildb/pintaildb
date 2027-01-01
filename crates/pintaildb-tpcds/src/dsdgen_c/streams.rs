@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/include/dsdgen-c/streams.h @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/include/dsdgen-c/streams.h @ rust-port-baseline
 // Generated from the C header; do not edit by hand.
 
 //! The initial random streams, one per column: `(nUsedPerRow, nColumn, nTable, nDuplicateOf)`.

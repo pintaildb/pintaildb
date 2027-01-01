@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/table_description-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/table_description-c.cpp @ rust-port-baseline
 
 //! `pintaildb_table_description` (`TableDescriptionWrapper`): the columns of a table, as `Connection::TableInfo` reads
 //! them from the catalog.

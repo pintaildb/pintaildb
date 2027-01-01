@@ -1,5 +1,5 @@
 // Ported from `Binder::GenerateMergeInto` and `DoUpdateSetQualify` of
-// cpp-baseline/src/planner/binder/statement/bind_insert.cpp @ rust-port-baseline
+// duckdb/src/planner/binder/statement/bind_insert.cpp @ rust-port-baseline
 //
 //! Binds ON CONFLICT and INSERT OR REPLACE. C++ turns them into a MERGE INTO, which this port
 //! doesn't have yet; `execution::upsert` does what that MERGE comes down to.

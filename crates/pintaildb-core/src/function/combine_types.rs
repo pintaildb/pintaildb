@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/common/types.cpp (TryGetMaxLogicalType, ForceMaxLogicalType and
-// helpers) and cpp-baseline/src/function/combine_types_rules.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/types.cpp (TryGetMaxLogicalType, ForceMaxLogicalType and
+// helpers) and duckdb/src/function/combine_types_rules.cpp @ rust-port-baseline
 //
 //! Unifying two types into one both can be cast to (`LogicalType::MaxLogicalType`): the type of
 //! a comparison, a CASE, a set operation or a VALUES column. Registered extension casts are not

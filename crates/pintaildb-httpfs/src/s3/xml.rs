@@ -1,4 +1,4 @@
-// Ported from cpp-baseline-httpfs/src/s3/s3_xml_response.cpp (`S3XMLResponseParser`), at the commit ../cpp-baseline pins
+// Ported from duckdb-httpfs/src/s3/s3_xml_response.cpp (`S3XMLResponseParser`), at the commit DuckDB pins
 // (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
 //
 //! The XML S3 answers with: an `<Error>` (its code, message, access key and region) and a `ListBucketResult`

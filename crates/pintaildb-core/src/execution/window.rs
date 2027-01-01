@@ -1,5 +1,5 @@
-// Ported from the semantics of cpp-baseline/src/execution/operator/aggregate/physical_window.cpp and
-// cpp-baseline/src/function/window/*.cpp @ rust-port-baseline
+// Ported from the semantics of duckdb/src/execution/operator/aggregate/physical_window.cpp and
+// duckdb/src/function/window/*.cpp @ rust-port-baseline
 //
 //! `PhysicalWindow`. This operator gathers its input and sorts it per window. Frames are answered by what
 //! [`frame_index`] builds over the sorted rows ([`indexed`]), as C++ does with its segment and merge sort trees: for

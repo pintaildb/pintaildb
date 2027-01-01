@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/test/sqlite/result_helper.cpp @ rust-port-baseline.
+// Ported from duckdb/test/sqlite/result_helper.cpp @ rust-port-baseline.
 
 use crate::engine::{ColumnType, QueryOutput};
 use crate::parser::SortStyle;
@@ -14,7 +14,7 @@ pub fn convert_value(cell: Option<&str>, ty: ColumnType, original_sqlite_test: b
         && matches!(ty, ColumnType::Float | ColumnType::Double | ColumnType::Decimal { .. })
         && let Ok(f) = value.trim().parse::<f64>()
     {
-        // The C++ baseline's DOUBLE -> BIGINT cast rounds half away from zero.
+        // DuckDB's DOUBLE -> BIGINT cast rounds half away from zero.
         return format!("{}", f.round() as i64);
     }
     match ty {
@@ -149,7 +149,7 @@ fn literal_braces(pattern: &str) -> String {
     result
 }
 
-/// `ApproxEqual` from cpp-baseline/src/common/types.cpp. `expected` sets the tolerance.
+/// `ApproxEqual` from duckdb/src/common/types.cpp. `expected` sets the tolerance.
 fn approx_equal(actual: f64, expected: f64) -> bool {
     if actual.is_nan() && expected.is_nan() {
         return true;

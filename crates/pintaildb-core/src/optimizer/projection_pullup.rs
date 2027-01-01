@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/projection_pullup.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/projection_pullup.cpp @ rust-port-baseline
 //
 //! `ProjectionPullup`: a projection below a run of joins and filters goes away when it only
 //! passes columns on, and otherwise moves above the run, so that the join order optimizer sees

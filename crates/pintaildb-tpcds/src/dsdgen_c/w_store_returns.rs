@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/w_store_returns.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/w_store_returns.cpp @ rust-port-baseline
 
 //! The `store_returns` table: the return of a store sales line, which `mk_detail` of
 //! `store_sales` makes.

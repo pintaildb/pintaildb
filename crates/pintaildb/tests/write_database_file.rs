@@ -1,4 +1,4 @@
-//! Writes files and logs, reads them back, and kills what writes them. `tools/check_written.py` has the real the C++ baseline read one of them.
+//! Writes files and logs, reads them back, and kills what writes them. `tools/check_written.py` has the real DuckDB read one of them.
 
 mod common;
 
@@ -250,7 +250,7 @@ fn keys_and_indexes_come_back() {
         run(&mut connection, "CHECKPOINT");
         check_keys(&mut connection);
     }
-    // for `tools/check_written.py`: the C++ baseline holds the ART of each of these to their rows
+    // for `tools/check_written.py`: DuckDB holds the ART of each of these to their rows
     if let Some(target) = std::env::var_os("PINTAILDB_KEEP_KEYS") {
         std::fs::copy(&file, target).unwrap();
     }

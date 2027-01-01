@@ -1,6 +1,6 @@
 // Ported from azure-ext/src/azure_blob_filesystem.cpp (`AzureBlobStorageFileSystem`, `AzureBlobStorageFileHandle`)
 // and the open and read parts of azure-ext/src/azure_filesystem.cpp, at the commit
-// cpp-baseline/.github/config/extensions/azure.cmake pins @ rust-port-baseline
+// duckdb/.github/config/extensions/azure.cmake pins @ rust-port-baseline
 //
 //! [`AzureBlobFileSystem`]: `az://` and `azure://` paths, blobs of Blob Storage. A blob opens with its properties
 //! (HEAD), reads with range GETs, and is written as block blob: each `azure_write_block_size` bytes become a staged

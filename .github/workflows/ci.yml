@@ -16,9 +16,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # The C++ baseline commit the port follows, which `known_passing.txt` and docs/STATUS.md are measured against
+  # The DuckDB commit the port follows, which `known_passing.txt` and docs/STATUS.md are measured against
   # (`Baseline:` in docs/STATUS.md). Move it with them.
-  CPP_BASELINE: d4eea3f208d42ca4ee522aca23f5ea76f902b0ca
+  DUCKDB_BASELINE: d4eea3f208d42ca4ee522aca23f5ea76f902b0ca
 
 jobs:
   lint:
@@ -30,7 +30,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      # reference-api type-checks the reference engine (built with the C++ baseline by benchmarks.yml)
+      # reference-api type-checks the reference engine (built with DuckDB by benchmarks.yml)
       # against the C API bindings alone, without compiling the C++ library.
       - run: cargo clippy --workspace --all-targets --features sqllogictest/reference-api,benchmark/reference-api -- -D warnings
 
@@ -109,12 +109,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check out the C++ baseline test corpus
+      - name: Check out the DuckDB test corpus
         uses: actions/checkout@v4
         with:
           repository: jmishra01/duckdb
-          ref: ${{ env.CPP_BASELINE }}
-          path: cpp-baseline
+          ref: ${{ env.DUCKDB_BASELINE }}
+          path: duckdb
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p sqllogictest
@@ -130,14 +130,14 @@ jobs:
           ( while sleep 60; do echo "[monitor] $(free -m | awk '/^Mem:/ {print "mem used " $3 " MiB of " $2 ", available " $7}'); $(df -h . | awk 'NR==2 {print "disk used " $3 " of " $2}')"; done ) &
           sudo systemd-run --scope --quiet -p MemoryMax=12G -p MemorySwapMax=0 -p OOMPolicy=continue \
             --uid="$(id -u)" --gid="$(id -g)" --same-dir --setenv=HOME="$HOME" \
-            "$PWD/target/release/sqllogictest" -j 2 --baseline-root cpp-baseline --allow-failures --isolate --timeout 60 \
+            "$PWD/target/release/sqllogictest" -j 2 --baseline-root duckdb --allow-failures --isolate --timeout 60 \
             --known-passing tools/sqllogictest/known_passing.txt \
             --status-out STATUS.md
       - name: Run the slow files with several connections at once (each must pass)
         run: |
           sudo systemd-run --scope --quiet -p MemoryMax=12G -p MemorySwapMax=0 -p OOMPolicy=continue \
             --uid="$(id -u)" --gid="$(id -g)" --same-dir --setenv=HOME="$HOME" \
-            "$PWD/target/release/sqllogictest" -j 2 --baseline-root cpp-baseline --isolate \
+            "$PWD/target/release/sqllogictest" -j 2 --baseline-root duckdb --isolate \
             --known-passing tools/sqllogictest/known_passing_slow.txt \
             $(grep -v '^#' tools/sqllogictest/known_passing_slow.txt)
       - name: Memory and disk after a failure
@@ -147,7 +147,7 @@ jobs:
           df -h
           sudo dmesg | grep -i -E 'killed process|out of memory' | tail -20 || true
       - name: Parse and transform the corpus (parse rate >= 99.9%, every transformed SELECT round trips)
-        run: cargo run --release -q -p pintaildb-parser --example corpus -- cpp-baseline --min-parse 99.9 --min-transform 99.99 --min-reject 88
+        run: cargo run --release -q -p pintaildb-parser --example corpus -- duckdb --min-parse 99.9 --min-transform 99.99 --min-reject 88
       - name: Run the user manual's examples (docs/manual; tools/doccheck.py)
         run: |
           cargo build --release -p pintaildb-cli
@@ -178,12 +178,12 @@ jobs:
             flags: --force-exchange 3 --force-spill --force-memory-limit 16MiB
     steps:
       - uses: actions/checkout@v4
-      - name: Check out the C++ baseline test corpus
+      - name: Check out the DuckDB test corpus
         uses: actions/checkout@v4
         with:
           repository: jmishra01/duckdb
-          ref: ${{ env.CPP_BASELINE }}
-          path: cpp-baseline
+          ref: ${{ env.DUCKDB_BASELINE }}
+          path: duckdb
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p sqllogictest
@@ -191,7 +191,7 @@ jobs:
         run: |
           sudo systemd-run --scope --quiet -p MemoryMax=12G -p MemorySwapMax=0 -p OOMPolicy=continue \
             --uid="$(id -u)" --gid="$(id -g)" --same-dir --setenv=HOME="$HOME" \
-            "$PWD/target/release/sqllogictest" -j 2 --baseline-root cpp-baseline --allow-failures --isolate --timeout 60 \
+            "$PWD/target/release/sqllogictest" -j 2 --baseline-root duckdb --allow-failures --isolate --timeout 60 \
             ${{ matrix.flags }} --known-passing tools/sqllogictest/known_passing.txt
       - name: Memory and disk after a failure
         if: failure()

@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/extension/icu/icu_extension.cpp (the time zones and calendars) and
-// cpp-baseline/extension/icu/datetime/timezone.cpp (the offsets of a zone) @ rust-port-baseline
+// Ported from duckdb/extension/icu/icu_extension.cpp (the time zones and calendars) and
+// duckdb/extension/icu/datetime/timezone.cpp (the offsets of a zone) @ rust-port-baseline
 //
 //! The time zones of the ICU extension: once `LOAD icu` ran, TIMESTAMPTZ values are seen in the session's `TimeZone`
 //! (and `Calendar`), as ICU's calendars see them. The time zones are those of the extension's own copy of the IANA

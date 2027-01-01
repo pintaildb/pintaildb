@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/partial_aggregate_pushdown.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/partial_aggregate_pushdown.cpp @ rust-port-baseline
 //
 //! `PartialAggregatePushdown`: an aggregate over a join can aggregate what the join reads first.
 //!

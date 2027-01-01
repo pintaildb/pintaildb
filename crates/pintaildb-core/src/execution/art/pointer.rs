@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/include/pintaildb/execution/index/index_pointer.hpp and
-// cpp-baseline/src/include/pintaildb/execution/index/art/node.hpp @ rust-port-baseline
+// Ported from duckdb/src/include/duckdb/execution/index/index_pointer.hpp and
+// duckdb/src/include/duckdb/execution/index/art/node.hpp @ rust-port-baseline
 //
 //! The 8 bytes that point at a node. They go into the file as they are.
 

@@ -1,4 +1,4 @@
-//! Ported from cpp-baseline/src/common/checksum.cpp @ rust-port-baseline.
+//! Ported from duckdb/src/common/checksum.cpp @ rust-port-baseline.
 //!
 //! The checksum of a block or header in a database file, which is part of the file format.
 
@@ -53,7 +53,7 @@ pub fn checksum(data: &[u8]) -> u64 {
 mod tests {
     use super::checksum;
 
-    /// From the C++ baseline: both cover whole words and a remainder, which take different paths.
+    /// From DuckDB: both cover whole words and a remainder, which take different paths.
     #[test]
     fn matches_the_values_in_a_database_file() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../pintaildb/tests/fixtures/compressed.db");

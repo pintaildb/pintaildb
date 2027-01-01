@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/planner/operator/*.cpp and cpp-baseline/src/planner/logical_operator.cpp
+// Ported from duckdb/src/planner/operator/*.cpp and duckdb/src/planner/logical_operator.cpp
 // @ rust-port-baseline
 //
 //! Logical operators (`LogicalOperator` and its subclasses), as an enum. Each operator knows
@@ -436,7 +436,7 @@ pub enum LogicalOperatorKind {
         error_on_multiple_rows: bool,
     },
     /// A join whose right side reads columns of its left side: `right` runs for each combination
-    /// of values of `correlated`, as constants for the columns `bindings`. The C++ baseline flattens these,
+    /// of values of `correlated`, as constants for the columns `bindings`. DuckDB flattens these,
     /// which `planner::subquery` does not do yet.
     LateralJoin {
         join_type: JoinType,

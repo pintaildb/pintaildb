@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/parser/peg/autocomplete_core.cpp @ rust-port-baseline
+// Ported from duckdb/src/parser/peg/autocomplete_core.cpp @ rust-port-baseline
 //
 //! SQL autocompletion (`GenerateAutoCompleteSuggestions`): the grammar says what may follow the
 //! end of the input, a [`CatalogProvider`] turns that into names, and the names are ranked

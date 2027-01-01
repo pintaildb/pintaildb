@@ -1,6 +1,6 @@
-// Ported from the C++ baseline's avro extension @ 4d95356, src/avro_reader.cpp (`AvroFile`, `AvroScanState`, `read_single_avro_file`) and
-// src/avro_metadata.cpp, with `read_avro` as the C++ baseline's `MultiFileFunction` makes it of the single-file
-// function (cpp-baseline/src/common/multi_file: globbing, `filename`, `union_by_name`, hive partitions, and
+// Ported from DuckDB's avro extension @ 4d95356, src/avro_reader.cpp (`AvroFile`, `AvroScanState`, `read_single_avro_file`) and
+// src/avro_metadata.cpp, with `read_avro` as DuckDB's `MultiFileFunction` makes it of the single-file
+// function (duckdb/src/common/multi_file: globbing, `filename`, `union_by_name`, hive partitions, and
 // `MultiFileColumnMapper` by name).
 
 //! Reading Avro files: [`AvroReader`] reads the chunks of one file, from Rust; the table functions `read_avro`,

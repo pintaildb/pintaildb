@@ -1,4 +1,4 @@
-# Slow test files (`.test_slow`, relative to the C++ baseline checkout) that must pass: those in which several
+# Slow test files (`.test_slow`, relative to the DuckDB checkout) that must pass: those in which several
 # connections work at once, also while a checkpoint runs, fails or is cut short. A plain run leaves out every slow file,
 # so CI and tools/ci_local.sh run these in a step of their own:
 #   ./target/release/sqllogictest -j 2 --isolate --known-passing tools/sqllogictest/known_passing_slow.txt \
