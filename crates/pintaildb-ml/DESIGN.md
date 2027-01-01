@@ -16,6 +16,7 @@ many times, so they keep them with the engine's `KeptRows`. The reasons are in [
 | `src/bayes.rs` | `naive_bayes`, `naive_bayes_predict` and `naive_bayes_proba` |
 | `src/imported.rs` | `import_model`, `predict`, `predict_class` and `predict_proba` |
 | `src/xgboost.rs` | the models that XGBoost saves |
+| `src/lightgbm.rs` | the models that LightGBM saves |
 | `src/document.rs` | JSON and UBJSON, for model files |
 | `src/lda.rs` | `lda`, `lda_predict`, `lda_proba` and `lda_transform` |
 | `src/logistic.rs` | `logistic_regression`, `logistic_predict` and `logistic_proba` |

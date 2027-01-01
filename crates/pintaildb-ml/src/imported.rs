@@ -16,9 +16,13 @@ use crate::forest::{Field, set_integers};
 use crate::label::{Label, write_maps};
 use crate::logistic::exp_of_negative;
 use crate::rows::{Lists, Taken, add_list, by_state, inputs_type, invalid, set_list};
-use crate::xgboost;
+use crate::{lightgbm, xgboost};
 
 const IMPORT: &str = "import_model";
+/// The most classes of a model.
+pub const MAX_CLASSES: usize = 1000;
+/// The most trees of a model.
+pub const MAX_TREES: usize = 100_000;
 
 /// What turns the scores of a model into its answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -277,9 +281,10 @@ impl ScalarUdfExecutor for Import {
 fn import(content: &[u8]) -> Result<Model> {
     match content.first() {
         Some(b'{') => xgboost::import(content),
+        _ if content.starts_with(lightgbm::START) => lightgbm::import(content),
         _ => Err(invalid(format!(
             "{IMPORT}: this is not a model that XGBoost saved as JSON or UBJSON, with save_model('model.json') or \
-             save_model('model.ubj')"
+             save_model('model.ubj'), or LightGBM as text, with save_model('model.txt')"
         ))),
     }
 }

@@ -12,7 +12,7 @@ and the [complete tutorial](../blog/machine-learning-tutorial.md) goes from a ra
 | predict a number | [Linear regression](ml/linear-regression.md) (with ridge), or the `_regression` forms of the tree models |
 | tell classes apart | [Logistic regression](ml/logistic-regression.md), [Naive Bayes](ml/naive-bayes.md), [Linear discriminant analysis](ml/lda.md) |
 | find effects that a straight line can't | [Decision trees](ml/decision-tree.md), [Random forests](ml/random-forest.md), [Gradient boosting](ml/gradient-boosting.md) |
-| use a model trained in Python | [Models from XGBoost](ml/import-model.md) |
+| use a model trained in Python | [Models from XGBoost and LightGBM](ml/import-model.md) |
 | find groups of rows, without a label | [k-means clustering](ml/kmeans.md) |
 | turn many inputs into a few | [Principal component analysis](ml/pca.md) |
 

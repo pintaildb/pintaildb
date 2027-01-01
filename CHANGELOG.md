@@ -4,6 +4,8 @@
 
 ### New features
 
+- `import_model` also reads the models that LightGBM saves as text, and `predict`, `predict_class` and `predict_proba` give what
+  LightGBM gives.
 - SQLite databases can be read: `ATTACH 'app.db' (TYPE sqlite)`, `pintaildb app.db`, or `sqlite_scan('app.db', 'users')` for one
   table. They are never written ([#450](https://github.com/pintaildb/pintaildb/pull/450)).
 - The shell no longer writes commands that carry a password or a key, such as `CREATE SECRET`, to its history file. What is in
