@@ -64,6 +64,8 @@
 
 ### Documentation
 
+- The manual has a troubleshooting page: common errors, what causes them and what to do
+  ([#489](https://github.com/pintaildb/pintaildb/pull/489)).
 - Homebrew installs the shell and the C library on macOS and Linux: `brew install pintaildb/tap/pintaildb`. Each release
   updates it ([#330](https://github.com/pintaildb/pintaildb/pull/330)).
 
