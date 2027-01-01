@@ -1951,8 +1951,8 @@ async fn jdbc_learns_keys_indexes_types_and_functions() {
     assert_eq!(
         read("primary keys", &[3, 4, 5]).await,
         [
-            "year|1|orders_year_Order no_pkey",
-            "Order no|2|orders_year_Order no_pkey"
+            "year|1|orders_year_order no_pkey",
+            "Order no|2|orders_year_order no_pkey"
         ]
     );
     // whether it repeats, the index's name, the column's place in it, the column
@@ -1960,8 +1960,8 @@ async fn jdbc_learns_keys_indexes_types_and_functions() {
         read("indexes", &[3, 5, 7, 8]).await,
         [
             "f|orders_code_key|1|code",
-            "f|orders_year_Order no_pkey|1|year",
-            "f|orders_year_Order no_pkey|2|Order no",
+            "f|orders_year_order no_pkey|1|year",
+            "f|orders_year_order no_pkey|2|Order no",
             "t|by_city|1|city",
             "t|by_city|2|year",
         ]
@@ -1985,7 +1985,7 @@ async fn jdbc_learns_keys_indexes_types_and_functions() {
     let some = |s: &str| Some(s.to_string());
     assert_eq!(
         rows("SELECT conname, conkey::VARCHAR, confkey::VARCHAR, confrelid = 'orders'::regclass FROM pg_constraint WHERE contype = 'f'").await,
-        [[some("items_y_no_year_Order no_fkey"), some("[2, 1]"), some("[3, 2]"), some("t")]]
+        [[some("items_y_no_year_order no_fkey"), some("[2, 1]"), some("[3, 2]"), some("t")]]
     );
     // a column whose type Postgres doesn't have is listed too
     assert_eq!(
