@@ -1188,6 +1188,47 @@ mod tests {
     }
 
     #[test]
+    fn current_setting_knows_the_postgres_settings() {
+        assert_eq!(
+            sql("SELECT current_setting('server_version_num')::int, pg_catalog.current_setting('Max_Index_Keys')"),
+            "SELECT '160000'::int, '32'"
+        );
+        assert_eq!(
+            sql("SELECT current_setting('nope', true), current_setting('threads', false), current_setting('threads')"),
+            "SELECT (SELECT min(value) FROM pintaildb_settings() WHERE lower(name) = 'nope'), current_setting('threads'), \
+             current_setting('threads')"
+        );
+        let mut settings = Settings::default();
+        translate("SET application_name = 'it''s'", &mut settings);
+        assert_eq!(
+            translate("SELECT current_setting('application_name')", &mut settings),
+            Translated::Sql(Cow::Borrowed("SELECT 'it''s'"))
+        );
+        // the engine's own
+        assert_eq!(
+            sql("SELECT current_setting('TimeZone')"),
+            "SELECT current_setting('TimeZone')"
+        );
+    }
+
+    #[test]
+    fn a_session_keeps_to_the_isolation_levels_up_to_repeatable_read() {
+        let run = |statement: &str| translate(statement, &mut Settings::default()) == Translated::Done("SET");
+        for level in ["READ UNCOMMITTED", "READ COMMITTED", "REPEATABLE READ"] {
+            assert!(run(&format!(
+                "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL {level};"
+            )));
+        }
+        assert!(run(
+            "set session characteristics as transaction isolation level read committed, read write"
+        ));
+        assert!(!run(
+            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+        ));
+        assert!(!run("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"));
+    }
+
+    #[test]
     fn format_with_percent_signs_is_postgres_s() {
         assert_eq!(
             sql("SELECT FORMAT('%I.%I', a, b), format('{} %s', a), format('{}', a), s.format('%s')"),

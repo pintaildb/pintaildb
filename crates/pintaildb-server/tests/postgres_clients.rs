@@ -1912,6 +1912,101 @@ async fn metabase_reads_the_database_it_is_connected_to() {
     assert_eq!(comments, [("total".to_string(), "right".to_string())]);
 }
 
+/// What the Postgres JDBC driver reads about keys, indexes, types and functions, by the queries it sends.
+#[tokio::test]
+async fn jdbc_learns_keys_indexes_types_and_functions() {
+    let client = connect(start().await).await;
+    client
+        .batch_execute(
+            "CREATE TABLE orders (city VARCHAR, \"Order no\" INTEGER, year INTEGER, tags VARCHAR[], code VARCHAR UNIQUE, \
+             PRIMARY KEY (year, \"Order no\")); CREATE INDEX by_city ON orders (city, year); \
+             CREATE TABLE items (no INTEGER, y INTEGER, FOREIGN KEY (y, no) REFERENCES orders(year, \"Order no\"))",
+        )
+        .await
+        .unwrap();
+    let queries =
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/catalog_queries.sql")).unwrap();
+    // the named columns of a result, NULL as "-"
+    let read = |name: &'static str, columns: &'static [usize]| {
+        let title = format!("-- JDBC: {name}\n");
+        let query = (queries
+            .split("\n-- next\n")
+            .find_map(|block| block.strip_prefix(&title)))
+        .unwrap();
+        let client = &client;
+        async move {
+            let rows = simple_rows(client, query).await;
+            (rows.into_iter())
+                .map(|row| {
+                    columns
+                        .iter()
+                        .map(|&c| row[c].clone().unwrap_or("-".into()))
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    // column, its place in the key, the key's name
+    assert_eq!(
+        read("primary keys", &[3, 4, 5]).await,
+        [
+            "year|1|orders_year_Order no_pkey",
+            "Order no|2|orders_year_Order no_pkey"
+        ]
+    );
+    // whether it repeats, the index's name, the column's place in it, the column
+    assert_eq!(
+        read("indexes", &[3, 5, 7, 8]).await,
+        [
+            "f|orders_code_key|1|code",
+            "f|orders_year_Order no_pkey|1|year",
+            "f|orders_year_Order no_pkey|2|Order no",
+            "t|by_city|1|city",
+            "t|by_city|2|year",
+        ]
+    );
+    assert_eq!(read("row identifier", &[0]).await, ["Order no", "year"]);
+    let types = read("types", &[0, 1]).await;
+    for known in ["int4|23", "varchar|1043", "text|25", "name|19"] {
+        assert_eq!(types.iter().filter(|t| *t == known).count(), 1, "{known} in {types:?}");
+    }
+    assert!(
+        read("functions", &[1, 2])
+            .await
+            .contains(&"pg_catalog|substring".to_string())
+    );
+    assert!(
+        read("function columns", &[2, 4])
+            .await
+            .contains(&"substring|1043 20".to_string())
+    );
+    let rows = |sql: &'static str| simple_rows(&client, sql);
+    let some = |s: &str| Some(s.to_string());
+    assert_eq!(
+        rows("SELECT conname, conkey::VARCHAR, confkey::VARCHAR, confrelid = 'orders'::regclass FROM pg_constraint WHERE contype = 'f'").await,
+        [[some("items_y_no_year_Order no_fkey"), some("[2, 1]"), some("[3, 2]"), some("t")]]
+    );
+    // a column whose type Postgres doesn't have is listed too
+    assert_eq!(
+        rows("SELECT t.typname FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid WHERE a.attname = 'tags'")
+            .await,
+        [[some("list")]]
+    );
+    assert_eq!(
+        rows("SELECT current_setting('server_version_num')::INT >= 160000, (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'max_index_keys')").await,
+        [[some("t"), some("32")]]
+    );
+    client
+        .batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .await
+        .unwrap();
+    for refused in ["ISOLATION LEVEL SERIALIZABLE", "READ ONLY"] {
+        let set = format!("SET SESSION CHARACTERISTICS AS TRANSACTION {refused}");
+        assert!(client.batch_execute(&set).await.is_err(), "{refused}");
+    }
+}
+
 /// The SQL of Metabase's query builder: dates by day, week and month, and the days before today.
 #[tokio::test]
 async fn questions_of_metabase_s_query_builder_run() {
