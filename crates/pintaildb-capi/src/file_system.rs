@@ -82,6 +82,7 @@ fn open(files: &StatementFiles, path: &str, flags: CFileOpenOptions) -> Result<C
         create_new: flags.create_new,
         append: flags.append,
     };
+    files.check_access(path).map_err(|error| describe(&error))?;
     let file = files
         .file_system
         .open(path, open_flags, &*files.opener)

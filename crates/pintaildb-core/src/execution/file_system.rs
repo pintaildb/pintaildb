@@ -8,10 +8,14 @@
 //! compressed in a way nothing here reads fails instead of reading as garbage.
 
 use super::file_versions::{SeenFiles, SeenVersion};
+use parking_lot::Mutex;
 pub use pintaildb_common::file_system::FileStats;
-use pintaildb_common::file_system::{FileHandle, FileOpener, FileSystem, NoOpener, OpenFlags, VirtualFileSystem};
+use pintaildb_common::file_system::{
+    DirectoryFilter, FileHandle, FileOpener, FileSystem, GlobFiles, NoOpener, OpenFlags, VirtualFileSystem,
+};
 pub use pintaildb_common::file_system::{glob_match, has_glob};
 use pintaildb_common::{Error, ErrorKind, Result};
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 /// The files of a statement: the file system of its database, the opener of its client (`FileOpener`), which gives
@@ -27,6 +31,12 @@ pub struct StatementFiles {
     pub search_path: Arc<[String]>,
     /// On a worker, the files the fragments of the run opened: all have to find the same version of a file.
     pub seen: Option<Arc<SeenFiles>>,
+    /// The only files the statement may open, list or look up, with `enable_external_access` off; None for all.
+    pub access: Option<Arc<FileAccess>>,
+    /// The files that the patterns (or folders) of `allowed_paths` found, once the statement named them. The statement
+    /// may open them, but not name them by themselves. What opens a file that another file names, such as a manifest of
+    /// an Iceberg table, may be given one of these too: the statement reads it anyway.
+    listed: Arc<Mutex<HashSet<String>>>,
 }
 
 impl StatementFiles {
@@ -38,6 +48,43 @@ impl StatementFiles {
             home_directory: None,
             search_path: Arc::from([]),
             seen: None,
+            access: None,
+            listed: Arc::default(),
+        }
+    }
+
+    /// These files, of which the statement may only read those of `access`, if there is one.
+    pub fn with_access(mut self, access: Option<FileAccess>) -> Self {
+        self.access = access.map(Arc::new);
+        self.listed = Arc::default();
+        self
+    }
+
+    /// `OpenerFileSystem::VerifyCanAccessFile`: the error of a file the statement may not open.
+    pub fn check_access(&self, path: &str) -> Result<()> {
+        match &self.access {
+            Some(access)
+                if !access.can_access(path, false) && !self.listed.lock().contains(&sanitize_allowed_path(path)) =>
+            {
+                Err(access.refused(path, false))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The error of a path or pattern that the statement may not name.
+    fn check_named(&self, name: &str) -> Result<()> {
+        self.access.as_ref().map_or(Ok(()), |access| access.check(name, false))
+    }
+
+    /// Lets the statement open the files `found`, which `name` stands for, if `allowed_paths` has `name` itself.
+    fn note_listed(&self, name: &str, found: &[String]) {
+        if let Some(access) = &self.access
+            && access.lists(name)
+        {
+            let found = found.iter().filter(|path| !access.can_access(path, false));
+            let found: Vec<String> = found.map(|path| sanitize_allowed_path(path)).collect();
+            self.listed.lock().extend(found);
         }
     }
 
@@ -89,6 +136,32 @@ pub fn with_file_system<T>(file_system: Option<StatementFiles>, f: impl FnOnce()
     f()
 }
 
+/// `OpenerFileSystem::VerifyCanAccessFile` of the statement this thread runs. What reads files by the paths a query, a
+/// function or another file names asks it first: the binder checks only the paths that stand in the query. The functions
+/// here that open, list or look up files do so themselves.
+pub fn check_access(path: &str) -> Result<()> {
+    restricted_files().map_or(Ok(()), |files| files.check_access(path))
+}
+
+/// The files of this thread, if its statement may not read all there are. (A copy: the checks read `home_directory` of
+/// the same thread-local.)
+fn restricted_files() -> Option<StatementFiles> {
+    FILE_SYSTEM.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .filter(|files| files.access.is_some())
+            .cloned()
+    })
+}
+
+/// Runs `f` without [`check_access`], for the files of a database that may be opened itself: its log has a name of its
+/// own, which `allowed_paths` need not list.
+pub fn with_database_files<T>(f: impl FnOnce() -> T) -> T {
+    let files = current_file_system().map(|files| StatementFiles { access: None, ..files });
+    with_file_system(files, f)
+}
+
 /// A file opened for reading through the statement's file system, read as a stream (`Read` and `Seek`, each reader
 /// with a position of its own) or at offsets. Clones share the open file.
 #[derive(Clone)]
@@ -111,6 +184,7 @@ impl std::fmt::Debug for FileReader {
 impl FileReader {
     /// `OpenFile` with `FILE_FLAGS_READ`; the error is C++'s "Cannot open file".
     pub fn open(path: &str) -> Result<Self> {
+        check_access(path)?;
         let handle: Arc<dyn FileHandle> = Arc::from(file_system().open(path, OpenFlags::READ, &*opener())?);
         let size = handle.size()?;
         let file = Self {
@@ -200,8 +274,10 @@ impl std::io::Seek for FileReader {
     }
 }
 
-/// `GetStatsIfExists` of the statement's file system: the size and time of what is at `path`, if anything is.
+/// `GetStatsIfExists` of the statement's file system: the size and time of what is at `path`, if anything is. Of a file
+/// the statement may not open, nothing.
 pub fn file_stats(path: &str) -> Option<FileStats> {
+    check_access(path).ok()?;
     file_system().stats(path, &*opener()).ok().flatten()
 }
 
@@ -386,7 +462,7 @@ fn is_file(path: &str) -> bool {
 /// `FileSystem::Glob`: the files that `pattern` names, sorted.
 /// `LocalFileSystem::IsPipe`.
 pub fn is_pipe(path: &str) -> bool {
-    file_system().is_pipe(path, &*opener()).unwrap_or(false)
+    check_access(path).is_ok() && file_system().is_pipe(path, &*opener()).unwrap_or(false)
 }
 
 pub fn glob(pattern: &str) -> Vec<String> {
@@ -395,22 +471,83 @@ pub fn glob(pattern: &str) -> Vec<String> {
 
 /// [`glob`], with the error of a remote file system's `Glob` (a `*` in an `http://` URL).
 pub fn try_glob(pattern: &str) -> Result<Vec<String>> {
-    // a remote file system globs (or not) on its own: `HTTPFileSystem::Glob` gives the URL as it is
-    if pintaildb_common::file_system::is_remote(pattern) {
-        return file_system().glob(pattern, &*opener());
+    glob_for(pattern, pattern)
+}
+
+/// [`try_glob`] of a `pattern` that lists what the statement named `name`: the pattern itself, or a folder.
+fn glob_for(pattern: &str, name: &str) -> Result<Vec<String>> {
+    let files = restricted_files();
+    if let Some(files) = &files {
+        files.check_named(name)?;
     }
-    Ok(local_glob(pattern))
+    // a remote file system globs (or not) on its own: `HTTPFileSystem::Glob` gives the URL as it is
+    let remote = pintaildb_common::file_system::is_remote(pattern);
+    let found = if remote {
+        file_system().glob(pattern, &*opener())?
+    } else {
+        local_glob(pattern)
+    };
+    if let Some(files) = files
+        && let Some(access) = &files.access
+    {
+        // a directory of `file_search_path` can lead elsewhere than `name` says
+        let path = expand_path(pattern);
+        let absolute = path.starts_with('/') || std::path::Path::new(&path).is_absolute();
+        if remote || absolute || files.search_path.is_empty() {
+            files.note_listed(name, &found);
+        }
+        if !remote && found.iter().any(|path| files.check_access(path).is_err()) {
+            return Err(access.refused(name, false));
+        }
+    }
+    Ok(found)
 }
 
 /// [`try_glob`] as the files are found (`GlobMultiFileList`): a remote file system's listing a page at a time, the
 /// local files at once.
-pub fn try_glob_files(pattern: &str) -> Result<Box<dyn pintaildb_common::file_system::GlobFiles>> {
-    if pintaildb_common::file_system::is_remote(pattern) {
-        return file_system().glob_files(pattern, &*opener());
+pub fn try_glob_files(pattern: &str) -> Result<Box<dyn GlobFiles>> {
+    if !pintaildb_common::file_system::is_remote(pattern) {
+        return Ok(Box::new(pintaildb_common::file_system::FoundFiles(Some(try_glob(
+            pattern,
+        )?))));
     }
-    Ok(Box::new(pintaildb_common::file_system::FoundFiles(Some(local_glob(
-        pattern,
-    )))))
+    let Some(files) = restricted_files() else {
+        return file_system().glob_files(pattern, &*opener());
+    };
+    files.check_named(pattern)?;
+    Ok(Box::new(ListedFiles {
+        found: file_system().glob_files(pattern, &*opener())?,
+        pattern: pattern.to_string(),
+        files,
+    }))
+}
+
+/// The files of a remote `pattern` as they are found, each noted for the statement that may open them.
+struct ListedFiles {
+    found: Box<dyn GlobFiles>,
+    pattern: String,
+    files: StatementFiles,
+}
+
+impl GlobFiles for ListedFiles {
+    fn next_files(&mut self) -> pintaildb_common::Result<Option<Vec<String>>> {
+        let found = self.found.next_files()?;
+        self.files
+            .note_listed(&self.pattern, found.as_deref().unwrap_or_default());
+        Ok(found)
+    }
+
+    fn pruned(&self, wanted: &DirectoryFilter) -> Option<Box<dyn GlobFiles>> {
+        Some(Box::new(Self {
+            found: self.found.pruned(wanted)?,
+            pattern: self.pattern.clone(),
+            files: self.files.clone(),
+        }))
+    }
+
+    fn left_out(&self) -> bool {
+        self.found.left_out()
+    }
 }
 
 fn local_glob(pattern: &str) -> Vec<String> {
@@ -467,13 +604,16 @@ pub fn try_glob_or_directory(pattern: &str, extension: &str) -> Result<Vec<Strin
     if !found.is_empty() || has_glob(pattern) {
         return Ok(found);
     }
-    try_glob(&join(&join(pattern, "**"), &format!("*.{extension}")))
+    glob_for(&join(&join(pattern, "**"), &format!("*.{extension}")), pattern)
 }
 
 /// The files of `pattern`, or the file itself when it is taken as it is (`GlobMultiFileList::ExpandNextPath`).
 pub fn expand_file(pattern: &str, literal: bool, extension: &str) -> Result<Vec<String>> {
     if !literal {
         return try_glob_or_directory(pattern, extension);
+    }
+    if let Some(files) = restricted_files() {
+        files.check_named(pattern)?;
     }
     if pintaildb_common::file_system::is_remote(pattern) || std::path::Path::new(pattern).is_file() {
         return Ok(vec![pattern.to_string()]);
@@ -572,6 +712,7 @@ pub fn try_plain_file_size(path: &str, compression: Compression) -> Result<Optio
         return Ok(None);
     }
     let path = expand_path(path);
+    check_access(&path)?;
     if pintaildb_common::file_system::is_remote(&path) {
         if let Some((size, _)) = cached_file_stats(&path) {
             return Ok(Some(size));
@@ -647,7 +788,7 @@ pub(crate) fn reconcile_after_read(
 /// and does not validate: the size and modification time it was cached at, without opening the file. `None` where
 /// the file has to be opened to know them.
 pub fn cached_file_stats(path: &str) -> Option<(u64, Option<i64>)> {
-    if !pintaildb_common::file_system::is_remote(path) {
+    if !pintaildb_common::file_system::is_remote(path) || check_access(path).is_err() {
         return None;
     }
     let (entry, size) = external_file_cache().open_cached(path)?;
@@ -670,6 +811,8 @@ struct CachingFile {
 
 impl CachingFile {
     fn open(path: &str, cached: bool) -> Result<Self> {
+        // what the cache holds is not opened again
+        check_access(path)?;
         let instance = (cached && pintaildb_common::file_system::is_remote(path)).then(external_file_cache);
         if let Some(instance) = &instance
             && let Some((entry, size)) = instance.open_cached(path)
@@ -764,6 +907,7 @@ pub fn read_file_cached(path: &str, compression: Compression) -> Result<Vec<u8>>
 fn read_file_through(path: &str, compression: Compression, cached: bool) -> Result<Vec<u8>> {
     check_compression(path, compression)?;
     let expanded = expand_path(path);
+    check_access(&expanded)?;
     let data = if pintaildb_common::file_system::is_remote(&expanded) || is_file(&expanded) {
         let file = CachingFile::open(&expanded, cached)?;
         let mut data = vec![0; usize::try_from(file.size).unwrap_or(usize::MAX)];
@@ -926,18 +1070,28 @@ impl FileAccess {
             .any(|allowed| path.starts_with(allowed.as_str()))
     }
 
+    /// Whether `allowed_paths` has `name` itself: a file, or a pattern or folder that stands for what it finds.
+    fn lists(&self, name: &str) -> bool {
+        self.paths.contains(&sanitize_allowed_path(name))
+    }
+
     /// `OpenerFileSystem::VerifyCanAccessFile` and `VerifyCanAccessDirectory`.
     pub fn check(&self, path: &str, directory: bool) -> Result<()> {
         if self.can_access(path, directory) {
             return Ok(());
         }
-        Err(Error::new(
+        Err(self.refused(path, directory))
+    }
+
+    /// The error of `path`, which may not be read or written.
+    fn refused(&self, path: &str, directory: bool) -> Error {
+        Error::new(
             ErrorKind::Permission,
             format!(
                 "Cannot access {} \"{path}\" - file system operations are disabled by configuration",
                 if directory { "directory" } else { "file" }
             ),
-        ))
+        )
     }
 }
 

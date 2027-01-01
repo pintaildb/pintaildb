@@ -480,6 +480,45 @@ async fn clients_cannot_reach_the_servers_files() {
     assert!(client.simple_query("SET threads = 1").await.is_err());
 }
 
+/// Nor through the table functions that extensions register, which the server's default settings close too.
+#[tokio::test]
+async fn clients_cannot_reach_the_servers_files_through_extensions() {
+    let dir = std::env::temp_dir().join(format!("pintail-server-function-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.display().to_string();
+    {
+        let database = pintaildb::Database::open_in_memory().unwrap();
+        let mut connection = database.connect().unwrap();
+        for format in ["xlsx", "avro"] {
+            let write = format!("COPY (SELECT 42 AS i) TO '{dir}/a.{format}' (FORMAT {format})");
+            connection.query(&write).unwrap();
+            connection.query(&format!("FROM '{dir}/a.{format}'")).unwrap();
+        }
+    }
+    let client = connect(start().await).await;
+    for reader in [
+        format!("read_csv('{dir}/a.csv')"),
+        format!("read_xlsx('{dir}/a.xlsx')"),
+        format!("'{dir}/a.xlsx'"),
+        format!("read_avro('{dir}/a.avro')"),
+        format!("read_avro('{dir}/*.avro')"),
+        format!("'{dir}/a.avro'"),
+        format!("read_single_avro_file('{dir}/a.avro')"),
+        format!("avro_metadata('{dir}/a.avro')"),
+        format!("iceberg_scan('{dir}/table')"),
+        format!("iceberg_metadata('{dir}/table')"),
+    ] {
+        let sql = format!("SELECT * FROM {reader}");
+        for error in [
+            client.simple_query(&sql).await.unwrap_err(),
+            client.query(&sql, &[]).await.unwrap_err(),
+        ] {
+            assert_eq!(sqlstate(&error), "42501", "{sql}: {error:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// With `external_access`, a client may attach files, but not one that the server has open: two databases on one file
 /// would undo each other's commits.
 #[tokio::test]

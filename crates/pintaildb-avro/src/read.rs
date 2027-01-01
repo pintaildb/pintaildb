@@ -293,6 +293,21 @@ fn varchar_of(value: &Value) -> Result<String> {
     value.try_to_string()
 }
 
+/// The files an argument names: a path, a file struct, or a list of either. What is none of them is the bind's error.
+fn named_files(value: &Value) -> Vec<String> {
+    match value.data() {
+        _ if value.is_null() => Vec::new(),
+        ValueData::List(items) => items.iter().flat_map(named_files).collect(),
+        ValueData::Struct(_) => file_from_struct(value).map(|file| file.path).into_iter().collect(),
+        _ => varchar_of(value).into_iter().collect(),
+    }
+}
+
+/// [`TableUdf::files`] of the functions here, whose first argument names their files.
+fn files_of(input: &TableUdfBindInput) -> Vec<String> {
+    input.parameters.first().map(named_files).unwrap_or_default()
+}
+
 /// A file given as a struct: `filename` and the options to open it with, which are checked as the file system
 /// checks them.
 fn file_from_struct(value: &Value) -> Result<FileEntry> {
@@ -457,6 +472,10 @@ fn union_columns(files: &[FileEntry], first: &AvroFile) -> Result<Vec<(String, L
 }
 
 impl TableUdf for ReadAvro {
+    fn files(&self, input: &TableUdfBindInput) -> Vec<String> {
+        files_of(input)
+    }
+
     fn bind(&self, input: TableUdfBindInput) -> Result<TableUdfBinding> {
         let mut filename_column = None;
         let mut union_by_name = false;
@@ -713,6 +732,10 @@ impl TableUdfRun for AvroScanRun {
 pub struct ReadSingleAvroFile;
 
 impl TableUdf for ReadSingleAvroFile {
+    fn files(&self, input: &TableUdfBindInput) -> Vec<String> {
+        files_of(input)
+    }
+
     fn bind(&self, input: TableUdfBindInput) -> Result<TableUdfBinding> {
         let value = &input.parameters[0];
         let path = match value.logical_type().id() {
@@ -762,6 +785,10 @@ struct AvroMetadataRun {
 }
 
 impl TableUdf for AvroMetadata {
+    fn files(&self, input: &TableUdfBindInput) -> Vec<String> {
+        files_of(input)
+    }
+
     fn bind(&self, input: TableUdfBindInput) -> Result<TableUdfBinding> {
         let path = varchar_of(&input.parameters[0])?;
         let file = AvroFile::open(&path).map_err(|e| invalid(format!("Failed to read Avro file: {}", e.message)))?;
