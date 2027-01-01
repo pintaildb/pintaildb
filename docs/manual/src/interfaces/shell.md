@@ -376,7 +376,7 @@ is shown, with the first and last file of each:
 For Parquet files it then prints the `read_parquet(..., union_by_name = true)` query that reads them together.
 
 `.files *.db` lists database files. One with a single table is compared by the columns of that table. One with several is listed
-with their names and not compared; `.open` it and use `.tables` to see what is inside. Version 0.4.2 gives only the number of
+with their names and not compared; `.open` it and use `.tables` to see what is inside. Version 0.4.3 gives only the number of
 files, and stops at a database with several tables.
 
 ## Output modes
