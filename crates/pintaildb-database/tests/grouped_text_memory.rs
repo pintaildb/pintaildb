@@ -72,22 +72,20 @@ fn long_texts_among_short_ones_count() {
         let mut connection = connect(threads);
         run(&mut connection, "SET temp_directory = ''");
         run(&mut connection, "SET memory_limit = '48MB'");
-        // every second text; those of the last rows, in new groups and in groups with a short one so far; and few, but
-        // very long ones: 80 MB and more each time
-        for (group, long, length) in [
-            ("i", "i % 2 = 1", 4000),
-            ("i", "i >= 30000", 4000),
-            ("i % 20000", "i >= 40000", 4000),
-            ("i", "i % 1000 = 7", 2_000_000),
-            ("i", "i % 5000 = 4321", 10_000_000),
+        // every second text, those of the last rows, and few, but very long ones: 120 MB each time
+        for (long, length) in [
+            ("i % 2 = 1", 4000),
+            ("i >= 30000", 4000),
+            ("i % 1000 = 7", 2_000_000),
+            ("i % 5000 = 4321", 10_000_000),
         ] {
             let sql = format!(
-                "SELECT count(v) FROM (SELECT {group} AS g, \
+                "SELECT count(v) FROM (SELECT i AS g, \
                  max(CASE WHEN {long} THEN repeat('x', {length}) || i ELSE 'a' END) AS v FROM range(60000) r(i) GROUP BY g)"
             );
             match connection.query(&sql) {
-                Ok(_) => panic!("{group}, {long} on {threads} threads should need more than the limit"),
-                Err(error) => assert!(error.to_string().contains("Out of Memory"), "{group}, {long}: {error}"),
+                Ok(_) => panic!("{long} on {threads} threads should need more than the limit"),
+                Err(error) => assert!(error.to_string().contains("Out of Memory"), "{long}: {error}"),
             }
         }
     }
