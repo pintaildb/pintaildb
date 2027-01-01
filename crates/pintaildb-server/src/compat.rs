@@ -230,33 +230,39 @@ CREATE OR REPLACE TEMP MACRO pg_index() AS TABLE
         FROM pintaildb_indexes() x JOIN (SHOW ALL TABLES) t
             ON t.database = x.database_name AND t.schema = x.schema_name AND t.name = x.table_name) c ON c.index_oid = i.oid;
 CREATE OR REPLACE TEMP MACRO pg_constraint() AS TABLE
-    WITH known AS MATERIALIZED (
-        SELECT *, table_oid * 1000000 + constraint_index AS oid,
+    WITH known AS (
+        SELECT *, table_oid * 1000000 + constraint_index AS oid, constraint_type IN ('PRIMARY KEY', 'UNIQUE') AS is_key,
             list_transform(constraint_column_names, lambda pintail_x: lower(pintail_x)) AS names,
             list_transform(referenced_column_names, lambda pintail_x: lower(pintail_x)) AS referenced_names
         FROM pintaildb_constraints()),
-    -- a foreign key references the columns of a primary key or a unique constraint
-    referenced AS (
-        SELECT f.database_oid, f.oid, min(u.table_oid) AS confrelid, min(u.oid) AS conindid,
-            arg_min(list_transform(f.referenced_names,
-                lambda pintail_x: u.constraint_column_indexes[list_position(u.names, pintail_x)] + 1), u.oid) AS confkey
-        FROM known f JOIN known u ON u.database_oid = f.database_oid AND u.schema_oid = f.schema_oid
-            AND lower(u.table_name) = lower(f.referenced_table) AND list_sort(u.names) = list_sort(f.referenced_names)
-        WHERE f.constraint_type = 'FOREIGN KEY' AND u.constraint_type IN ('PRIMARY KEY', 'UNIQUE')
-        GROUP BY f.database_oid, f.oid)
+    -- A foreign key references the columns of a primary key or a unique constraint, which stands in the same partition.
+    -- (a join of the constraints with themselves takes several times as long to plan)
+    r AS (
+        SELECT *, min(table_oid) FILTER (is_key) OVER same AS key_table, min(oid) FILTER (is_key) OVER same AS key_oid,
+            arg_min({'names': names, 'indexes': constraint_column_indexes}, oid) FILTER (is_key) OVER same AS key_columns
+        FROM known
+        WINDOW same AS (PARTITION BY database_oid, schema_oid,
+            lower(CASE WHEN constraint_type = 'FOREIGN KEY' THEN referenced_table ELSE table_name END),
+            list_sort(CASE WHEN constraint_type = 'FOREIGN KEY' THEN referenced_names ELSE names END))),
+    k AS (
+        SELECT *, CASE WHEN constraint_type = 'FOREIGN KEY' THEN key_table END AS confrelid,
+            CASE WHEN constraint_type = 'FOREIGN KEY' THEN key_oid END AS conindid,
+            CASE WHEN constraint_type = 'FOREIGN KEY' THEN list_transform(referenced_names,
+                lambda pintail_x: key_columns.indexes[list_position(key_columns.names, pintail_x)] + 1) END AS confkey
+        FROM r)
     SELECT k.oid, k.constraint_name AS conname, k.schema_oid AS connamespace,
         CASE k.constraint_type WHEN 'CHECK' THEN 'c' WHEN 'UNIQUE' THEN 'u' WHEN 'PRIMARY KEY' THEN 'p'
             WHEN 'FOREIGN KEY' THEN 'f' ELSE 'x' END AS contype,
         k.constraint_check_mode = 'DEFERRED' AS condeferrable, k.constraint_check_mode = 'DEFERRED' AS condeferred,
         true AS convalidated, k.table_oid AS conrelid, 0 AS contypid,
-        CASE WHEN k.constraint_type IN ('PRIMARY KEY', 'UNIQUE') THEN k.oid ELSE coalesce(r.conindid, 0) END AS conindid, 0 AS conparentid,
-        coalesce(r.confrelid, 0) AS confrelid, CASE WHEN k.constraint_type = 'FOREIGN KEY' THEN 'a' END AS confupdtype,
+        CASE WHEN k.constraint_type IN ('PRIMARY KEY', 'UNIQUE') THEN k.oid ELSE coalesce(k.conindid, 0) END AS conindid, 0 AS conparentid,
+        coalesce(k.confrelid, 0) AS confrelid, CASE WHEN k.constraint_type = 'FOREIGN KEY' THEN 'a' END AS confupdtype,
         CASE WHEN k.constraint_type = 'FOREIGN KEY' THEN 'a' END AS confdeltype,
         CASE WHEN k.constraint_type = 'FOREIGN KEY' THEN 's' END AS confmatchtype,
         true AS conislocal, 0 AS coninhcount, false AS connoinherit,
-        list_transform(k.constraint_column_indexes, lambda pintail_x: pintail_x + 1) AS conkey, r.confkey,
+        list_transform(k.constraint_column_indexes, lambda pintail_x: pintail_x + 1) AS conkey, k.confkey,
         NULL AS conpfeqop, NULL AS conppeqop, NULL AS conffeqop, NULL AS conexclop, k.expression AS conbin
-    FROM known k LEFT JOIN referenced r ON r.database_oid = k.database_oid AND r.oid = k.oid;
+    FROM k;
 CREATE OR REPLACE TEMP MACRO pg_description() AS TABLE
     SELECT * REPLACE (pg_regclass('pg_class') AS classoid) FROM pg_catalog.pg_description WHERE description IS NOT NULL;
 CREATE OR REPLACE TEMP MACRO pg_stat_user_tables() AS TABLE
