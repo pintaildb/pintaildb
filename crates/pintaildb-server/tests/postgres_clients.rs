@@ -2001,9 +2001,14 @@ async fn jdbc_learns_keys_indexes_types_and_functions() {
         .batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .await
         .unwrap();
-    for refused in ["ISOLATION LEVEL SERIALIZABLE", "READ ONLY"] {
+    for (refused, why) in [
+        ("ISOLATION LEVEL SERIALIZABLE", "the strongest is REPEATABLE READ"),
+        ("READ ONLY", "BEGIN TRANSACTION READ ONLY"),
+    ] {
         let set = format!("SET SESSION CHARACTERISTICS AS TRANSACTION {refused}");
-        assert!(client.batch_execute(&set).await.is_err(), "{refused}");
+        let error = client.batch_execute(&set).await.unwrap_err();
+        let message = error.as_db_error().unwrap().message();
+        assert!(message.contains(why), "{message}");
     }
 }
 

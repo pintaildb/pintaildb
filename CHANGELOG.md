@@ -39,6 +39,9 @@
 - In `pintaildb-server`, named time zones work without `LOAD icu`, as in `now() AT TIME ZONE 'Asia/Kolkata'`, and TIMESTAMPTZ can
   be cast to DATE. Times are in UTC, also where a client runs `LOAD icu` itself: until now that switched the whole database to
   the time zone of the server's computer.
+- SQL tools that connect to `pintaildb-server` with the Postgres JDBC driver, such as DBeaver, see primary and foreign keys, indexes,
+  types and functions, and columns of types Postgres doesn't have, such as lists. `current_setting('server_version_num')` works,
+  and so does choosing a transaction isolation level up to REPEATABLE READ.
 
 ### Performance
 

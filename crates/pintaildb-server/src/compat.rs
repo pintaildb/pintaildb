@@ -189,7 +189,10 @@ CREATE OR REPLACE TEMP MACRO pg_proc() AS TABLE
     SELECT * REPLACE (
         CASE WHEN pronamespace IN (SELECT oid FROM pg_catalog.pg_namespace) THEN pronamespace ELSE 4294960000 END AS pronamespace,
         pg_type_oid(prorettype) AS prorettype,
-        array_to_string(list_transform(proargtypes, lambda pintail_x: pg_type_oid(pintail_x)), ' ') AS proargtypes)
+        array_to_string(list_transform(proargtypes, lambda pintail_x: pg_type_oid(pintail_x)), ' ') AS proargtypes,
+        -- an array as Postgres writes it
+        '{' || array_to_string(list_transform(proargnames,
+            lambda pintail_x: '"' || replace(pintail_x, '"', '') || '"'), ',') || '}' AS proargnames)
     FROM pg_catalog.pg_proc;
 CREATE OR REPLACE TEMP MACRO pg_attribute() AS TABLE
     SELECT * REPLACE (coalesce(nullif(attstorage, ''), 'p') AS attstorage, NULL::INTEGER AS attstattarget)
@@ -633,30 +636,37 @@ fn setting<'a>(statement: &str, words: &[&Token], settings: &mut Settings) -> Op
 }
 
 /// `SET SESSION CHARACTERISTICS AS TRANSACTION ...`, as JDBC's `setTransactionIsolation` sends it. Every transaction
-/// reads one snapshot, which is Postgres' REPEATABLE READ and keeps what the weaker levels ask for. What sessions don't
-/// keep to, SERIALIZABLE and READ ONLY, goes on to the parser, whose error the client sees.
+/// reads one snapshot, which is Postgres' REPEATABLE READ and keeps what the weaker levels ask for. What a session
+/// can't keep to is an error.
 fn session_isolation<'a>(statement: &str, words: &[&Token]) -> Option<Translated<'a>> {
     let words: Vec<String> = words
         .iter()
         .map(|t| t.text(statement).to_ascii_lowercase())
         .filter(|w| w != ";")
         .collect();
-    let modes = words
-        .join(" ")
-        .strip_prefix("set session characteristics as transaction ")?
-        .to_string();
-    modes
-        .split(',')
-        .all(|mode| {
-            matches!(
-                mode.trim(),
-                "isolation level read uncommitted"
-                    | "isolation level read committed"
-                    | "isolation level repeatable read"
-                    | "read write"
-            )
-        })
-        .then_some(Translated::Done("SET"))
+    let words = words.join(" ");
+    let modes = words.strip_prefix("set session characteristics as transaction ")?;
+    for mode in modes.split(',').map(str::trim) {
+        let refused = match mode {
+            "isolation level read uncommitted"
+            | "isolation level read committed"
+            | "isolation level repeatable read"
+            | "read write" => continue,
+            "isolation level serializable" => {
+                "the isolation level SERIALIZABLE is not supported: the strongest is REPEATABLE READ"
+            }
+            "read only" => {
+                "a session cannot be made read-only: begin each transaction with BEGIN TRANSACTION READ ONLY"
+            }
+            // a syntax error, which the parser reports
+            _ => return None,
+        };
+        return Some(Translated::Sql(Cow::Owned(format!(
+            "SELECT error({})",
+            quote_literal(refused)
+        ))));
+    }
+    Some(Translated::Done("SET"))
 }
 
 /// The default of a Postgres setting, if `name` is one.
@@ -1146,7 +1156,7 @@ mod tests {
         // a table that becomes a call keeps its name for the columns that use it
         assert_eq!(
             sql("SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON true"),
-            "SELECT pg_class.relname FROM pg_class() AS pg_class JOIN pg_catalog.pg_namespace ON true"
+            "SELECT pg_class.relname FROM pg_class() AS pg_class JOIN pg_namespace() AS pg_namespace ON true"
         );
         assert_eq!(sql("DESCRIBE pg_catalog.pg_class"), "DESCRIBE pg_catalog.pg_class");
         // what is not a catalog name stays as it is
@@ -1228,6 +1238,7 @@ mod tests {
             "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE"
         ));
         assert!(!run("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"));
+        assert!(!run("SET SESSION CHARACTERISTICS AS TRANSACTION READ COMMITTED"));
     }
 
     #[test]
