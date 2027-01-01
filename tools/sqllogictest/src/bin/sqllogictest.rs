@@ -402,6 +402,14 @@ fn main() -> ExitCode {
         "{} statements executed, {} passed",
         totals.executed, totals.passed_statements
     );
+    let left_out = report::without_internet(&reports);
+    if !left_out.is_empty() {
+        println!(
+            "NOT COMPLETE: {} files that download were left out, as there is no internet: {}",
+            left_out.len(),
+            left_out.join(", ")
+        );
+    }
 
     let write = |path: &PathBuf, contents: String| {
         if let Err(e) = std::fs::write(path, contents) {

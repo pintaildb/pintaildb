@@ -99,7 +99,7 @@ makes more files pass, regenerate the list with `--passing-out` (the command is 
 while. If one of them runs out of time or is refused (status 429 or 5xx, or no connection) with `--isolate`, it is tried
 once more at the end of the run, after `--retry-pause` seconds (60 by default), and the output says so: `RETRY <file>:
 timed out after 60s, tried again: passed`. Where none of these servers can be reached at all, the file is left out, which
-is no regression: `LEFT OUT <file>: no internet`. Don't regenerate the list from such a run. No other file is tried again:
+is no regression: `LEFT OUT <file>: no internet`. The summary then says `NOT COMPLETE` with their number. Don't regenerate the list from such a run. No other file is tried again:
 the list is only for files that need a public server. The error of a file that ran out of time
 shows its last HTTP requests with their status and the wait the server asked for, but for
 `http_request_log_redaction.test`, which reads the log of requests itself.

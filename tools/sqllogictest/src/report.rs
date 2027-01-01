@@ -119,6 +119,12 @@ pub fn passing_list(reports: &[FileReport]) -> String {
     out
 }
 
+/// The files left out because there was no internet: a run with any of them is not a complete one.
+pub fn without_internet(reports: &[FileReport]) -> Vec<&str> {
+    let left_out = |r: &&FileReport| matches!(&r.outcome, Outcome::Skip(reason) if reason.starts_with(NO_INTERNET));
+    reports.iter().filter(left_out).map(|r| r.path.as_str()).collect()
+}
+
 /// Files listed as known-passing that did not pass in this run, but for those left out as there was no internet.
 pub fn regressions<'a>(known_passing: &'a str, reports: &[FileReport]) -> Vec<&'a str> {
     let passing: BTreeSet<&str> = reports
@@ -194,6 +200,7 @@ mod tests {
         assert!(md.contains("| `test/sql/select` | 2 | 1 | 0 | 1 | 0 | 100.0 |"));
         let known = "test/sql/select/a.test\ntest/sql/join/c.test\ntest/sql/other.test\ntest/sql/attach/d.test\n";
         assert_eq!(regressions(known, &reports), ["test/sql/join/c.test"]);
+        assert_eq!(without_internet(&reports), ["test/sql/attach/d.test"]);
         // any other reason to leave a listed file out is a regression
         let skipped = regressions("test/sql/select/b.test\n", &reports);
         assert_eq!(skipped, ["test/sql/select/b.test"]);
