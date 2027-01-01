@@ -436,8 +436,13 @@ fn contents(connection: &mut Connection, random: &mut Random) -> Vec<String> {
     contents
 }
 
+fn directory_path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("random_crashes_{name}"))
+}
+
+/// A new, empty directory.
 fn directory(name: &str) -> PathBuf {
-    let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("random_crashes_{name}"));
+    let directory = directory_path(name);
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     directory
@@ -623,8 +628,9 @@ fn crashes(seed: u64, kills: usize, deadline: Option<Instant>) -> (usize, i64) {
         let mut found = open(Some(&path), seed);
         assert_eq!(contents_of(&mut found), expected, "{whence}: closed and opened again");
     }
+    // a failure doesn't come here: its files stay
     for name in [format!("{seed}"), format!("{seed}_copy"), format!("{seed}_killed")] {
-        let _ = std::fs::remove_dir(directory(&name));
+        std::fs::remove_dir_all(directory_path(&name)).unwrap();
     }
     (round, model.done)
 }
