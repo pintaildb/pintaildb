@@ -401,7 +401,10 @@ Each item gives the number of failing files in `test/` that it should fix, where
 - [x] 12. `VACUUM` (`sql/vacuum`: both pass)
   - [x] `VACUUM t` and `ANALYZE t` count the distinct values of all rows of the columns, kept with the table's
     statistics and merged with what is appended later (phase 519)
-- [ ] 13. Crash-recovery fuzzing: kill the process during writes, then reopen and verify
+- [x] 13. Crash-recovery fuzzing: kill the process during writes, then reopen and verify. `random_crashes` in
+  `crates/pintaildb/tests` runs statements that come from a seed in a process that it kills at random moments, and compares
+  the file with a database in memory that ran the same ones. Three files in every test run; for 20 minutes each week
+  (`crashes.yml`). Left out: sequences, several connections at once, and power cuts (`interrupted_checkpoint` has those)
 
 ## Phase 7: Optimizer
 

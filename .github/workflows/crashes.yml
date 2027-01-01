@@ -1,0 +1,47 @@
+name: Crashes
+
+# Kills a process that writes to a database file at random moments, and checks what the file holds after each
+# (crates/pintaildb/tests/random_crashes.rs). The tests of a pull request do this for three files with seeds that stay the
+# same. Here it goes on for 20 minutes, with other statements each time.
+on:
+  schedule:
+    - cron: "23 3 * * 1"
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "The seed to start from, to repeat the statements of an earlier run"
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  crashes:
+    # a fork's copy of this file runs nothing by itself
+    if: github.event_name != 'schedule' || github.repository == 'pintaildb/pintaildb'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Kill, open and compare
+        run: |
+          if [ -n "$SEED" ]; then export PINTAILDB_CRASH_SEED="$SEED"; fi
+          cargo test -p pintaildb --test random_crashes -- --ignored --nocapture
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+          PINTAILDB_CRASH_SECONDS: "1200"
+          SEED: ${{ inputs.seed }}
+      - name: Keep the files of a failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crashed-files
+          path: target/tmp/random_crashes_*
+          if-no-files-found: ignore
