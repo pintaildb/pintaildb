@@ -30,7 +30,8 @@
   `.pager off` turns this off; `.pager` did nothing until now
   ([#393](https://github.com/pintaildb/pintaildb/pull/393)).
 - The shell's prompt shows the database in use, and `*` while a transaction is open: `shop*> `. It was `D ` before, and
-  `.prompt 'D '` brings that back; `.prompt` did nothing until now ([#394](https://github.com/pintaildb/pintaildb/pull/394)).
+  `.prompt 'D '` brings that back; `.prompt` did nothing until now
+  ([#394](https://github.com/pintaildb/pintaildb/pull/394), [#503](https://github.com/pintaildb/pintaildb/pull/503)).
 - The shell shows a picture of a pintail when it starts in a terminal with colors. `.startup_text version` or
   `.startup_text none` in `~/.pintaildbrc` turns it off; the command did nothing until now
   ([#344](https://github.com/pintaildb/pintaildb/pull/344)).
@@ -74,6 +75,10 @@
 
 ### Documentation
 
+- The manual has a page on connecting Grafana, Metabase, DBeaver and other SQL tools to `pintaildb-server`: what to enter, and what
+  works with each ([#509](https://github.com/pintaildb/pintaildb/pull/509)).
+- The manual has a troubleshooting page: common errors, what causes them and what to do
+  ([#489](https://github.com/pintaildb/pintaildb/pull/489)).
 - The manual has a page on triggers: how to write one, with examples such as a log of changes, and what is not supported
   ([#486](https://github.com/pintaildb/pintaildb/pull/486)).
 - The manual has a page "How it works": what happens to a query from the SQL to its result, and how the engine uses columns, cores,
@@ -82,6 +87,39 @@
   updates it ([#330](https://github.com/pintaildb/pintaildb/pull/330)).
 - The manual has a page on `MATCH_RECOGNIZE`, which finds runs of rows that follow a pattern, such as a price that falls and then
   rises ([#488](https://github.com/pintaildb/pintaildb/pull/488)).
+
+### Fixes
+
+- Queries no longer miss rows that a `MERGE` added. After a `MERGE` that only added rows, filters, `min`, `max`, `UPDATE` and
+  `DELETE` could skip the new rows. In a table without a key, the same `MERGE` run again could add the same rows a second time,
+  if its `ON` or its source also limits the key, as in `ON t.k = s.k AND t.k >= 20`. All versions tried since 0.2.2 have this.
+  `SELECT k, count(*) FROM t GROUP BY k HAVING count(*) > 1` finds rows that are there twice
+  ([#513](https://github.com/pintaildb/pintaildb/pull/513)).
+- The shell no longer refuses a `MATCH_RECOGNIZE` whose pattern has a `?`, such as `PATTERN (a? b)`. It took the `?` for a
+  parameter ([#505](https://github.com/pintaildb/pintaildb/pull/505)).
+
+## 0.4.3
+
+This release is for people who share database files with older versions of DuckDB, and fixes two smaller faults. The format of database
+files stays the same.
+
+### Fixes
+
+- **Files that you share with DuckDB 1.0 to 1.5 can be used there again after PintailDB changed them.** This is about files with
+  a storage version before `v2.0.0` that have views, or a cast in a view, macro, index, generated column, `DEFAULT` or `CHECK`.
+  DuckDB refused the file or its views, and comments on the columns of views could get lost or appear on another column. Your
+  rows were not affected. **What to do:** open the file with this version, query each view once (not between `BEGIN` and
+  `COMMIT`), make any change, and save it with `CHECKPOINT`. Comments that got lost don't come back
+  ([#476](https://github.com/pintaildb/pintaildb/pull/476)).
+- DuckDB 1.0 and 1.2 can read large tables with list, array or map columns that PintailDB writes to files of storage versions 1.0
+  and 1.2. They stopped with `Could not find node in column segment tree!` if the table had more than 122,880 rows. No rows were
+  lost. To repair a table in a file you already have, copy it to a new table with this version. Do this before you use the table
+  in DuckDB 1.0 or 1.2 again: if rows are added to such a table that 0.4.2 or earlier wrote, they can show wrong lists without an
+  error. PintailDB and DuckDB 2.0.1 read it correctly ([#476](https://github.com/pintaildb/pintaildb/pull/476)).
+- `ROLLBACK` now also undoes `ALTER SEQUENCE ... OWNED BY`. Before, the sequence kept the new owner, and dropping that table deleted
+  the sequence too ([#476](https://github.com/pintaildb/pintaildb/pull/476)).
+- `COMMENT ON COLUMN` works for a view in an attached database that isn't the current one. Since 0.3.0 it gave an error such as
+  `Table with name t does not exist!` ([#476](https://github.com/pintaildb/pintaildb/pull/476)).
 
 ## 0.4.2
 
@@ -367,6 +405,29 @@ This release fixes two faults that could give wrong rows or lose a change, so pl
   back, and give it back to the system afterwards ([#221](https://github.com/pintaildb/pintaildb/pull/221)).
 - **Joining every row with one large value:** a query such as `FROM houses, models`, where the model is large (a random forest, say),
   no longer copies it for every 2048 rows ([#230](https://github.com/pintaildb/pintaildb/pull/230)).
+
+## 0.3.6
+
+This release is for people who share database files with older versions of DuckDB, and fixes two smaller faults. The format of database
+files stays the same.
+
+### Fixes
+
+- **Files that you share with DuckDB 1.0 to 1.5 can be used there again after PintailDB changed them.** This is about files with
+  a storage version before `v2.0.0` that have views, or a cast in a view, macro, index, generated column, `DEFAULT` or `CHECK`.
+  DuckDB refused the file or its views, and comments on the columns of views could get lost or appear on another column. Your
+  rows were not affected. **What to do:** open the file with this version, query each view once (not between `BEGIN` and
+  `COMMIT`), make any change, and save it with `CHECKPOINT`. Comments that got lost don't come back
+  ([#477](https://github.com/pintaildb/pintaildb/pull/477)).
+- DuckDB 1.0 and 1.2 can read large tables with list, array or map columns that PintailDB writes to files of storage versions 1.0
+  and 1.2. They stopped with `Could not find node in column segment tree!` if the table had more than 122,880 rows. No rows were
+  lost. To repair a table in a file you already have, copy it to a new table with this version. Do this before you use the table
+  in DuckDB 1.0 or 1.2 again: if rows are added to such a table that 0.3.5 or earlier wrote, they can show wrong lists without an
+  error. PintailDB and DuckDB 2.0.1 read it correctly ([#477](https://github.com/pintaildb/pintaildb/pull/477)).
+- `ROLLBACK` now also undoes `ALTER SEQUENCE ... OWNED BY`. Before, the sequence kept the new owner, and dropping that table deleted
+  the sequence too ([#477](https://github.com/pintaildb/pintaildb/pull/477)).
+- `COMMENT ON COLUMN` works for a view in an attached database that isn't the current one. Since 0.3.0 it gave an error such as
+  `Table with name t does not exist!` ([#477](https://github.com/pintaildb/pintaildb/pull/477)).
 
 ## 0.3.5
 

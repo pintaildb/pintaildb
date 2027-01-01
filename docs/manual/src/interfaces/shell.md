@@ -13,13 +13,13 @@ pintaildb
 ```
 
 ```text
-v0.4.2 (pintaildb)
+v0.4.3 (pintaildb)
 Enter ".help" for usage hints.
 ```
 
 In a terminal with colors, a picture of a pintail comes first. To leave it out, put `.startup_text version` (only the
 version) or `.startup_text none` (nothing) into the file `.pintaildbrc` in your home folder.
-Version 0.4.2 doesn't have this yet; it comes with a later version.
+Version 0.4.3 doesn't have this yet; it comes with a later version.
 
 Type a statement and end it with a semicolon. A statement can span several lines: the shell runs it when you press
 Enter after the semicolon, and until then you can [change all of its lines](#statements-of-several-lines).
@@ -283,7 +283,7 @@ shortened to 40 rows, so it is printed as always; `.last` shows all of it in the
 Without a command set here, the shell runs what `PINTAILDB_PAGER` or `PAGER` names, or `less -SRX`. On Windows, and where
 `less` is not installed, there is no default: results are printed until you set one. Scripts, pipes, `-c` and `-safe` never use
 a pager.
-Version 0.4.2 doesn't have this yet; it comes with a later version.
+Version 0.4.3 doesn't have this yet; it comes with a later version.
 
 ### The prompt: `.prompt`
 
@@ -298,12 +298,11 @@ shop>
 ```
 
 A file's database has the file's name, without folder and ending. One you `ATTACH` appears only once `USE` makes it the current
-one; until then the prompt stays as it was. `memory` means that nothing is saved. Version 0.4.2 always shows `D`; this comes with a
+one; until then the prompt stays as it was. `memory` means that nothing is saved. Version 0.4.3 always shows `D`; this comes with a
 later version.
 
-`.prompt MAIN CONTINUE` sets other texts. The second one shows only where a statement gets higher than the window.
-Put it in `~/.pintaildbrc` to keep
-it. `.prompt 'D '` gives the short prompt of version 0.4.2 and before, and `.prompt` alone shows the texts in use. Parts of the
+`.prompt MAIN CONTINUE` sets other texts. The second one shows only where a statement gets higher than the window. Put it in
+`~/.pintaildbrc` to keep it. `.prompt 'D '` gives the short prompt of version 0.4.3 and before, and `.prompt` alone shows the texts in use. Parts of the
 first text in brackets are filled in each time:
 
 | Part | What it shows |
@@ -485,7 +484,7 @@ memory> INSERT INTO items FROM range(5);
 
 Only a terminal gets this line, not a file, a pipe, `-c` or `.read`. In modes such as `csv` or `json` it follows only statements
 that give no rows, so you can copy a result as it is. `.status off` turns it off.
-Version 0.4.2 doesn't have this yet; it comes with a later version.
+Version 0.4.3 doesn't have this yet; it comes with a later version.
 
 `.timer on` prints the time each statement took: the wall-clock time (`real`) and the CPU time of the process
 (`user`, `sys`), in seconds. `.timer on DIGITS` sets how many decimals the real time has (default 3).
@@ -645,14 +644,14 @@ A command that carries a password or a key is not written to that file: `CREATE 
 `password`, `token` or `secret_access_key`, or an address like `postgres://user:password@host`. Up and `.history` still have it
 until you leave the shell. A command that only mentions such a word, such as `SELECT password_hash FROM users`, is saved. The
 shell can't recognize every secret, for example one in the `VALUES` of an `INSERT`, and what is already in the file stays there
-until you delete it. Version 0.4.2 saves every command; this comes with a later version.
+until you delete it. Version 0.4.3 saves every command; this comes with a later version.
 
 `.history` lists them with numbers, and `.history 10` only the last ten. `.edit` opens the statement you are typing, or else the
 last one, in a text editor, and `.edit 12` opens number 12 of that list; `\e` is short for `.edit`. Save and close the editor, and
 the text is back at the prompt: change it further, or press Enter to run it. If the editor ends with an error (`:cq` in vi), the
 statement stays as it was. The editor is the one that `PINTAILDB_EDITOR`, `EDITOR` or `VISUAL` names, with its options, such as
 `code --wait`; `vi` when none is set.
-Version 0.4.2 has neither command yet and keeps 100 commands; this comes with a later version.
+Version 0.4.3 has neither command yet and keeps 100 commands; this comes with a later version.
 
 Ctrl+C stops the query or dot command that is running, and the shell goes on with your data in place. If the work does not
 stop, pressing Ctrl+C three times quits the shell. In a script, or with `-c` or `-f`, Ctrl+C ends the program.
@@ -732,7 +731,7 @@ password, token or access key, or have an address with a password (`postgres://u
 
 `.render_completion off` turns the suggestions off; put it in `~/.pintaildbrc` to keep them off. They need color, so they are
 off as well with `.highlight off` or `NO_COLOR`.
-Version 0.4.2 doesn't have this yet, nor the hints for `exit` and `help` without the dot; both come with a later version.
+Version 0.4.3 doesn't have this yet, nor the hints for `exit` and `help` without the dot; both come with a later version.
 
 ### Completion
 
@@ -750,7 +749,7 @@ Your own columns and tables come first. Once the query names its tables, only th
 typed yet, functions are left out: type the first letters to see them. Names that only resemble what you typed are offered
 when none starts with it.
 
-Version 0.4.2 lists more, in alphabetical order; this comes with a later version.
+Version 0.4.3 lists more, in alphabetical order; this comes with a later version.
 
 The shell also completes:
 
