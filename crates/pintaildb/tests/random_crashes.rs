@@ -11,7 +11,7 @@
 //! For longer runs, with other seeds each time:
 //! `PINTAILDB_CRASH_SECONDS=600 cargo test -p pintaildb --test random_crashes -- --ignored --nocapture`.
 //! `PINTAILDB_CRASH_SEED` repeats one. The statements are the same then, the moments of the kills are not; a failure
-//! names a copy of the files as the kill left them.
+//! names a copy of the files as the kill left them, with the statements of all steps in `statements.sql`.
 
 use pintaildb::{Connection, Database};
 use std::io::{BufRead, BufReader, Read};
@@ -563,6 +563,17 @@ fn copy_files(from: &Path, to: &Path) {
     }
 }
 
+/// Writes what the first `count` steps of `seed` run to `file`, one step after the other.
+fn write_statements(seed: u64, count: i64, file: &Path) {
+    let mut steps = Steps::new(seed);
+    let mut text = String::new();
+    while steps.number < count {
+        let statements = steps.next().statements.join(";\n");
+        text += &format!("-- step {}\n{statements};\n", steps.number);
+    }
+    std::fs::write(file, text).unwrap();
+}
+
 /// Kills the writer of one file `kills` times, or until `deadline`. Returns how many kills and steps there were.
 fn crashes(seed: u64, kills: usize, deadline: Option<Instant>) -> (usize, i64) {
     let files = directory(&format!("{seed}"));
@@ -586,6 +597,8 @@ fn crashes(seed: u64, kills: usize, deadline: Option<Instant>) -> (usize, i64) {
         let (copy, kept) = (directory(&format!("{seed}_copy")), directory(&format!("{seed}_killed")));
         copy_files(&files, &copy);
         copy_files(&files, &kept);
+        // (with the two steps that the writer can have been at)
+        write_statements(seed, confirmed + 2, &kept.join("statements.sql"));
         let whence = format!(
             "seed {seed}, kill {round}, step {confirmed} confirmed, files as the kill left them: {}",
             kept.display()
