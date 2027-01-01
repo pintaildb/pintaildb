@@ -454,6 +454,24 @@ type SharedSchema<'a> = (
     Option<Arc<SchemaCatalogEntry>>,
 );
 
+/// The sequences of a schema by their names.
+type Sequences = BTreeMap<String, Arc<SequenceCatalogEntry>>;
+
+/// Whether `schema` has the very entries of `saved`: what almost every commit finds, which then has nothing to check.
+/// Without a look at the names, as this is done for all sequences at every commit.
+fn has_sequences(schema: &Option<Arc<SchemaCatalogEntry>>, saved: &Sequences) -> bool {
+    let Some(schema) = schema else {
+        return saved.is_empty();
+    };
+    let now = schema.sequences.read();
+    now.len() == saved.len() && now.values().zip(saved.values()).all(|(a, b)| Arc::ptr_eq(a, b))
+}
+
+/// The sequences of `list`, whose entries an ALTER may have replaced, by what stays ([`SequenceCatalogEntry::identity`]).
+fn by_identity(list: &Sequences) -> HashMap<usize, &Arc<SequenceCatalogEntry>> {
+    list.values().map(|sequence| (sequence.identity(), sequence)).collect()
+}
+
 /// Whether `new` is what `old` is, changed rows aside.
 fn same_table_entry(old: &TableOrView, new: &TableOrView) -> bool {
     match (old, new) {
@@ -1228,12 +1246,21 @@ impl Fork {
         let (mut own_tables, mut live_tables) = (None, None);
         for (saved, own, live) in &schemas {
             let schema = saved.schema.ident();
-            let sequence_in = |schema: &Option<Arc<SchemaCatalogEntry>>, sequence: &SequenceCatalogEntry| {
+            let identities = |schema: &Option<Arc<SchemaCatalogEntry>>| -> HashSet<usize> {
                 let schema = schema.as_ref();
-                schema.is_some_and(|schema| schema.sequences.read().values().any(|s| s.is_same(sequence)))
+                schema.map_or_else(HashSet::new, |schema| {
+                    let sequences = schema.sequences.read();
+                    sequences.values().map(|sequence| sequence.identity()).collect()
+                })
             };
-            for (key, sequence) in &saved.sequences {
-                let (in_own, in_live) = (sequence_in(own, sequence), sequence_in(live, sequence));
+            let changed = !has_sequences(own, &saved.sequences) || !has_sequences(live, &saved.sequences);
+            let (own_ids, live_ids) = match changed {
+                true => (identities(own), identities(live)),
+                false => Default::default(),
+            };
+            for (key, sequence) in saved.sequences.iter().filter(|_| changed) {
+                let id = sequence.identity();
+                let (in_own, in_live) = (own_ids.contains(&id), live_ids.contains(&id));
                 if in_own && !in_live {
                     let tables = own_tables.get_or_insert_with(|| new_tables(true));
                     if tables.iter().any(|(_, table)| table.uses_sequence(sequence)) {
@@ -1350,13 +1377,21 @@ impl Fork {
     fn check_owners(&self) -> Result<Vec<(String, Arc<SequenceCatalogEntry>)>> {
         let mut changed = Vec::new();
         for (saved, own, live) in self.shared_schemas() {
+            if has_sequences(&own, &saved.sequences) && has_sequences(&live, &saved.sequences) {
+                continue;
+            }
             let own_sequences = own.as_ref().map(|own| own.sequences.read().clone()).unwrap_or_default();
             let live_sequences = live
                 .as_ref()
                 .map(|live| live.sequences.read().clone())
                 .unwrap_or_default();
-            let same_as = |list: &BTreeMap<String, Arc<SequenceCatalogEntry>>, sequence: &SequenceCatalogEntry| {
-                list.values().find(|s| s.is_same(sequence)).cloned()
+            let (saved_by_id, own_by_id, live_by_id) = (
+                by_identity(&saved.sequences),
+                by_identity(&own_sequences),
+                by_identity(&live_sequences),
+            );
+            let same_as = |list: &HashMap<usize, &Arc<SequenceCatalogEntry>>, sequence: &SequenceCatalogEntry| {
+                list.get(&sequence.identity()).copied().cloned()
             };
             let table_of = |schema: &Option<Arc<SchemaCatalogEntry>>, lineage: u64| {
                 let schema = schema.as_ref();
@@ -1368,12 +1403,12 @@ impl Fork {
                 })
             };
             for sequence in own_sequences.values() {
-                let before = same_as(&saved.sequences, sequence);
                 let Some((kind, owner)) = &sequence.owner else { continue };
+                let before = same_as(&saved_by_id, sequence);
                 if before.as_ref().is_some_and(|before| before.owner == sequence.owner) {
                     continue;
                 }
-                let current = same_as(&live_sequences, sequence);
+                let current = same_as(&live_by_id, sequence);
                 if let Some(before) = &before {
                     let Some(current) = &current else {
                         let again = live_sequences.contains_key(&key(&sequence.name));
@@ -1392,8 +1427,8 @@ impl Fork {
                     let Some(owning) = own_sequences.get(&owner_key) else {
                         continue;
                     };
-                    let now = same_as(&live_sequences, owning);
-                    if now.is_none() && same_as(&saved.sequences, owning).is_some() {
+                    let now = same_as(&live_by_id, owning);
+                    if now.is_none() && same_as(&saved_by_id, owning).is_some() {
                         return Err(gone_subject(owner, live_sequences.contains_key(&owner_key)));
                     }
                     if let Some((_, by)) = now.as_ref().and_then(|now| now.owner.as_ref()) {
@@ -1433,7 +1468,7 @@ impl Fork {
             // what others gave to a table or sequence that this transaction dropped
             for sequence in live_sequences.values() {
                 let Some((kind, owner)) = &sequence.owner else { continue };
-                let before = same_as(&saved.sequences, sequence);
+                let before = same_as(&saved_by_id, sequence);
                 if before.is_some_and(|before| before.owner == sequence.owner) {
                     continue;
                 }
@@ -1441,7 +1476,7 @@ impl Fork {
                 let dropped = if *kind == "sequence" {
                     let owning = live_sequences.get(&owner_key);
                     owning.is_some_and(|owning| {
-                        same_as(&saved.sequences, owning).is_some() && same_as(&own_sequences, owning).is_none()
+                        same_as(&saved_by_id, owning).is_some() && same_as(&own_by_id, owning).is_none()
                     })
                 } else {
                     matches!(saved.tables.get(&owner_key), Some(TableOrView::Table(table))

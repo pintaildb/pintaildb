@@ -2733,6 +2733,11 @@ impl SequenceCatalogEntry {
         Arc::ptr_eq(&self.data, &other.data)
     }
 
+    /// The same number for entries of one sequence ([`Self::is_same`]), as long as one of them exists.
+    pub(crate) fn identity(&self) -> usize {
+        Arc::as_ptr(&self.data) as usize
+    }
+
     /// Whether what a file says of `other` is what it says of this one, the state aside: who owns it is not saved.
     pub fn is_stored_as(&self, other: &Self) -> bool {
         self.is_same(other) && self.comment == other.comment
