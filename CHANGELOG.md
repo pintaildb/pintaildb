@@ -70,7 +70,8 @@
   `temp_directory` is empty, a query that finished before by passing a low limit can now end with `Out of Memory`; a higher limit
   helps. Rows with long texts that go to files, of groups and of joins, also wait in much less memory for it. Still not counted are
   texts that only get longer in the groups a query already has when it reaches the limit
-  ([#479](https://github.com/pintaildb/pintaildb/issues/479)).
+  ([#479](https://github.com/pintaildb/pintaildb/issues/479))
+  ([#514](https://github.com/pintaildb/pintaildb/pull/514)).
 
 ### Documentation
 
