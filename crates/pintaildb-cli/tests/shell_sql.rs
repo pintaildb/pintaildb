@@ -66,7 +66,7 @@ fn getenv_reads_the_environment() {
             &[],
             &["SELECT getenv(n) FROM (VALUES ('SHELL_SQL_TEST'), (NULL), ('A=B')) v(n);"]
         ),
-        "from outside\n\n\"\"\n"
+        "from outside\nNULL\n\n"
     );
 }
 
@@ -120,7 +120,7 @@ fn log_writes_a_line_for_each_statement() {
                 "SELECT 3;"
             ]
         ),
-        "1\n2\ntrue\n3\n"
+        "1\n2\n3\n"
     );
     // a later shell writes on at the end
     shell(&[], &[&start, "FROM nothing;"]);

@@ -14,6 +14,8 @@ fn a_command_without_effect_says_so() {
     terminal.wait_for(".maxbytes has no effect in this version");
     // Tab doesn't offer .binary, so it takes the other command that starts so
     terminal.enter(".b\t off");
-    terminal.wait_for(".bail off");
+    // (the line editor moves the cursor between the two)
+    terminal.wait_for(".bail");
+    terminal.wait_for(" off");
     terminal.quit();
 }
