@@ -127,3 +127,4 @@ Every source and test file.
 |---|---|
 | `tests/command_help.rs` | Runs the binary and checks `.help` and the help a dot command prints after a bad option. |
 | `tests/excel_output.rs` | Runs the binary and checks that `.excel` and `.once -e` write the next result to a temporary file and open it. |
+| `tests/without_effect.rs` | Types dot commands that do nothing yet on a pseudo-terminal, where they say so. |

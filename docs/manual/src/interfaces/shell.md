@@ -256,10 +256,10 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 | `.highlight_colors COMPONENT COLOR` | the color of one element (keywords, strings, ...) |
 | `.display_colors` | show the colors you can use and their names |
 
-`.help` also lists commands that the shell accepts but that do nothing yet, or that print "unsupported in the current
-version of the CLI": `.auto_format`, `.binary`, `.connect_command`, `.log`, `.manual`, `.maxbytes`, `.maxcellwidth`,
-`.multiline`, `.progress_bar`, `.read_line_version`, `.render_errors`, `.serve_command`, `.singleline`, `.ui_command`
-and `.web`.
+The shell also accepts these commands, which do nothing yet, so that scripts with them run: `.auto_format`, `.binary`, `.log`,
+`.maxbytes`, `.maxcellwidth`, `.progress_bar`, `.read_line_version` and `.render_errors`. At the prompt they say that they have no
+effect. `.connect_command`, `.manual`, `.multiline`, `.serve_command`, `.singleline`, `.ui_command` and `.web` fail with
+"unsupported in the current version of the CLI". `.help` and Tab name none of them; in version 0.4.2 they still do.
 
 ### Long results: `.pager`
 

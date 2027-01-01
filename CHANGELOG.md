@@ -34,6 +34,8 @@
   files that are fast to query ([#402](https://github.com/pintaildb/pintaildb/pull/402)).
 - In the notebook, the legend of a chart works from the keyboard and for screen readers: Tab reaches each series, and Enter or
   Space hides it or shows it again ([#478](https://github.com/pintaildb/pintaildb/pull/478)).
+- In the shell, `.help` and Tab no longer name the commands that do nothing yet, such as `.binary`. They are still accepted, and
+  at the prompt they say that they have no effect.
 
 ### Performance
 
