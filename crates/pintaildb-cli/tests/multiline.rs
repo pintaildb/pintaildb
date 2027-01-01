@@ -31,7 +31,8 @@ fn up_goes_through_the_lines_and_then_the_history() {
     // from the second line to the first, to the last command, and back to what was typed
     terminal.enter(&format!("SELECT 5\r{UP}{UP}{DOWN}{DOWN}AS b;"));
     terminal.wait_for("│     5 │");
-    terminal.enter(&format!("SELECT 6\r{UP}{UP}"));
+    // the last command has two lines as well, which Up goes through before it gives the one before
+    terminal.enter(&format!("SELECT 6\r{UP}{UP}{UP}{UP}"));
     terminal.wait_for("│  4711 │");
     terminal.quit();
 }
@@ -46,7 +47,8 @@ fn words_for_the_shell_keep_the_statement() {
     // and a dot command at an empty prompt runs at once
     terminal.enter(".mode csv");
     terminal.enter("SELECT 6 * 7 AS\ra;");
-    terminal.wait_for("a\r\n42\r\n");
+    // (CSV has `\r\n` itself, and the terminal adds another `\r`)
+    terminal.wait_for("a\r\r\n42\r\r\n");
     terminal.quit();
 }
 
