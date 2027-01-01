@@ -443,6 +443,140 @@ mod tests {
         );
     }
 
+    /// The statements of `sql`, or how far the matcher got, with and without [`Matcher::match_lone_value`], and how many
+    /// nodes the parse trees have.
+    fn with_and_without_lone_values(sql: &str) -> [(std::result::Result<String, usize>, usize); 2] {
+        fn nodes(node: &ParseNode) -> usize {
+            1 + match node {
+                ParseNode::Terminal { .. } | ParseNode::Optional(None) => 0,
+                ParseNode::List(items) | ParseNode::Repeat(items) => items.iter().map(nodes).sum(),
+                ParseNode::Choice { child, .. } | ParseNode::Optional(Some(child)) => nodes(child),
+                ParseNode::Rule { child, .. } => nodes(child),
+            }
+        }
+        [true, false].map(|lone_values| {
+            let sql = sql.to_string();
+            pool::run(move || {
+                let grammar = Grammar::pintaildb();
+                let tokens = tokenizer::tokenize(&sql).unwrap();
+                let mut matcher = Matcher::new(grammar, &tokens);
+                assert!(matcher.lone_values.is_some());
+                if !lone_values {
+                    matcher.lone_values = None;
+                }
+                let Some((end, tree)) = matcher.match_rule(grammar.rule("Statement").unwrap(), 0) else {
+                    return (Err(matcher.max_position), 0);
+                };
+                if tokens[end].token_type != TokenType::EndOfInput {
+                    return (Err(matcher.max_position), nodes(&tree));
+                }
+                let mut transformer = transformer::Transformer::new(grammar);
+                transformer.token_offsets = tokens.iter().map(|t| t.offset).collect();
+                transformer.token_ends = tokens.iter().map(|t| t.offset + t.text.len()).collect();
+                // with the locations of all expressions, which two that are equal can differ in
+                let statement = transformer.top_level_statement(&tree);
+                let text = match statement {
+                    Ok(statement) => format!("{statement:?}"),
+                    Err(error) => format!("{error} at {:?}", error.position),
+                };
+                (Ok(text), nodes(&tree))
+            })
+            .unwrap()
+        })
+    }
+
+    #[test]
+    fn lone_values_are_what_the_rules_of_the_operators_make_of_them() {
+        let values = [
+            "5",
+            "1.5e-3",
+            ".5",
+            "1_000",
+            "-5",
+            "+5",
+            "-.5",
+            "- x",
+            "'text'",
+            "'it''s'",
+            "E'a\\nb'",
+            "x'41'",
+            "$$a$$",
+            "NULL",
+            "true",
+            "FALSE",
+            "col",
+            "\"Quoted\"",
+            "?",
+            "$1",
+            "$name",
+            "#1",
+            "*",
+            "DEFAULT",
+            "DATE '2020-01-01'",
+            "timestamp '2020-01-01 00:00:00'",
+            "INTERVAL '1 day'",
+            "my_type 'x'",
+            "'a'\n'b'",
+            "NOT",
+            "NOT 'a'",
+            "-",
+            "--5\n",
+            "~5",
+            "- -5",
+            "-'a'",
+            "1 2",
+            "a 'b' 'c'",
+            "current_date",
+            "select",
+            "'a' 'b'",
+            "5::INTEGER",
+            "1 + 2",
+            "NOT a",
+            "a.b",
+            "f(1)",
+            "(1)",
+            "(1, -2)",
+            "[1, 'a']",
+            "{'a': 1}",
+            "x -> x",
+            "a IS NULL",
+            "'a' COLLATE nocase",
+            "",
+        ];
+        let places = [
+            "INSERT INTO t VALUES (@)",
+            "INSERT INTO t VALUES (@, 2), (1, @)",
+            "SELECT @",
+            "SELECT (@), @, [@, @], f(@), f(a := @, @), {'k': @}",
+            "SELECT a IN (@, @), a IN (@), x[@], CAST(@ AS INTEGER), (@)::VARCHAR, -(@)",
+            "SELECT count(DISTINCT @) FILTER (@), list_transform([@], x -> @)",
+            "SELECT * FROM f(@) WHERE a IN (1, @) GROUP BY (@), ROLLUP (@, a) ORDER BY (@), @",
+            "FROM (VALUES (@, @)) v(a, b), g(@, k = @)",
+            "CREATE TABLE t (a INTEGER DEFAULT (@), b VARCHAR CHECK (@))",
+            "INSERT INTO t VALUES (@",
+            "INSERT INTO t VALUES (@,",
+            "INSERT INTO t VALUES (@ 7, 8)",
+            "INSERT INTO t VALUES (7, @,, 8)",
+            "INSERT INTO t VALUES (@))",
+        ];
+        for place in places {
+            for value in values {
+                let sql = place.replace('@', value);
+                let [with, without] = with_and_without_lone_values(&sql);
+                assert_eq!(with.0, without.0, "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_list_of_values_makes_a_small_tree() {
+        let row = "(1, 'text', -2.5, DATE '2020-01-01', NULL)";
+        let sql = format!("INSERT INTO t VALUES {row}{}", format!(", {row}").repeat(99));
+        let [(with, small), (without, large)] = with_and_without_lone_values(&sql);
+        assert_eq!(with, without);
+        assert!(small * 3 < large, "{small} nodes instead of {large}");
+    }
+
     #[test]
     fn deep_nesting_does_not_overflow() {
         let depth = 2000;

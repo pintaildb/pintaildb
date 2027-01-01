@@ -291,6 +291,25 @@ pub struct Matcher<'a> {
     /// ([`crate::stack::is_full`]).
     depth: usize,
     known_depth: usize,
+    /// The rules that [`Self::match_lone_value`] goes between, if it is to be tried.
+    pub(crate) lone_values: Option<LoneValueRules>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LoneValueRules {
+    expression: RuleId,
+    unary: RuleId,
+    single: RuleId,
+}
+
+impl LoneValueRules {
+    fn of(grammar: &Grammar) -> Option<Self> {
+        Some(Self {
+            expression: grammar.rule("Expression")?,
+            unary: grammar.rule("UnaryExpression")?,
+            single: grammar.rule("SingleExpression")?,
+        })
+    }
 }
 
 /// How many rules deeper the matcher goes before it looks again whether the stack is full.
@@ -331,6 +350,7 @@ impl<'a> Matcher<'a> {
             stack_budget,
             depth: 0,
             known_depth: 0,
+            lone_values: LoneValueRules::of(grammar),
         }
     }
 
@@ -364,7 +384,8 @@ impl<'a> Matcher<'a> {
         let result = if self.cursor.is_some() {
             self.match_rule_at_cursor(rule, pos)
         } else {
-            self.match_part(&grammar.rules[rule].node, pos)
+            self.match_lone_value(rule, pos)
+                .or_else(|| self.match_part(&grammar.rules[rule].node, pos))
         };
         self.depth -= 1;
         let result = result.map(|(end, child)| (end, Arc::new(child)));
@@ -380,6 +401,32 @@ impl<'a> Matcher<'a> {
             self.memo.insert((rule, pos), result.clone());
         }
         result
+    }
+
+    /// An `Expression` that is one value and nothing else, as most are in a long `VALUES` or `IN` list: `5`, `'text'`,
+    /// `-5`, `DATE '2020-01-01'`, `col`. The comma or bracket right after it says that no operator follows, so the rules
+    /// of the operators, about twenty levels from `OR` to `COLLATE`, would only pass the value on. It goes straight
+    /// into the `Expression` here, which saves most of the time and memory that it takes.
+    #[inline]
+    fn match_lone_value(&mut self, rule: RuleId, pos: usize) -> Option<(usize, ParseNode)> {
+        let rules = self.lone_values.filter(|rules| rules.expression == rule)?;
+        let tokens = self.tokens.get(pos..)?;
+        let ends = |at: usize| {
+            tokens
+                .get(at)
+                .is_some_and(|token| matches!(token.text.as_str(), "," | ")" | "]"))
+        };
+        let (inner, end) = if ends(1) {
+            (rules.single, pos + 1)
+        } else if ends(2) && matches!(tokens[0].text.as_str(), "-" | "+") {
+            (rules.unary, pos + 2)
+        } else if ends(2) && tokens[1].token_type == TokenType::StringLiteral {
+            (rules.single, pos + 2)
+        } else {
+            return None;
+        };
+        let (matched, child) = self.match_rule_body(inner, pos)?;
+        (matched == end).then_some((end, ParseNode::Rule { rule: inner, child }))
     }
 
     /// [`Self::match_node`] without its place on the stack for the two kinds that most levels of nesting are made of.
