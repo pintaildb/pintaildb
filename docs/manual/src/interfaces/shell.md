@@ -569,7 +569,7 @@ instead, and `.log off` stops it.
 ```
 
 A statement that carries a password or a key, such as `CREATE SECRET`, is not written out, as far as the shell recognizes it (see
-[Editing, history and keys](#editing-history-and-keys)). In version 0.4.2, `.log` does nothing.
+[Editing, history and keys](#editing-history-and-keys)). In version 0.4.3, `.log` does nothing.
 
 ## SQL that only the shell has
 
@@ -598,7 +598,7 @@ with the columns `id`, the number that `.history` shows, and `sql`. In a script 
 SELECT id, sql FROM shell_history() WHERE sql ILIKE '%orders%';
 ```
 
-Version 0.4.2 has none of these three.
+Version 0.4.3 has none of these three.
 
 ## The init file
 
