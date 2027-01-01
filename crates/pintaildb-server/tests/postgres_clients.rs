@@ -2012,6 +2012,64 @@ async fn jdbc_learns_keys_indexes_types_and_functions() {
     }
 }
 
+/// What Grafana's query builder lists: the tables, with the schema of those outside the search path, and the columns of
+/// one, with the type names of Postgres, by which it chooses its filters.
+#[tokio::test]
+async fn grafana_s_query_builder_lists_tables_and_columns() {
+    let client = connect(start().await).await;
+    client
+        .batch_execute(
+            "CREATE TABLE orders (at_time TIMESTAMP, \"Ship to\" VARCHAR, total DECIMAL(10,2), n INTEGER, paid BOOLEAN); \
+             CREATE TABLE \"Old orders\" (x DOUBLE); CREATE SCHEMA hr; CREATE TABLE hr.staff (born DATE, orders BIGINT); \
+             CREATE VIEW big AS SELECT * FROM orders",
+        )
+        .await
+        .unwrap();
+    let queries =
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/catalog_queries.sql")).unwrap();
+    let query = |name: &str| {
+        let title = format!("-- Grafana: {name}\n");
+        let block = queries
+            .split("\n-- next\n")
+            .find_map(|block| block.strip_prefix(&title));
+        block.unwrap().to_string()
+    };
+    let read = |query: String| {
+        let client = &client;
+        async move {
+            let rows = simple_rows(client, &query).await;
+            (rows.into_iter())
+                .map(|row| {
+                    row.into_iter()
+                        .map(|value| value.unwrap())
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        read(query("tables")).await,
+        ["\"Old orders\"", "big", "orders", "hr.staff"]
+    );
+    let orders = [
+        "at_time|timestamp without time zone",
+        "\"Ship to\"|character varying",
+        "total|numeric",
+        "n|integer",
+        "paid|boolean",
+    ];
+    assert_eq!(read(query("columns")).await, orders);
+    let of = |table: &str| query("columns").replace("'orders'", &format!("'{table}'"));
+    assert_eq!(read(of("hr.staff")).await, ["born|date", "orders|bigint"]);
+    assert_eq!(read(of("\"Old orders\"")).await, ["x|double precision"]);
+    client.batch_execute("SET search_path = 'hr'").await.unwrap();
+    assert_eq!(
+        read(query("tables")).await,
+        ["staff", "main.\"Old orders\"", "main.big", "main.orders"]
+    );
+}
+
 /// The SQL of Metabase's query builder: dates by day, week and month, and the days before today.
 #[tokio::test]
 async fn questions_of_metabase_s_query_builder_run() {

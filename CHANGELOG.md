@@ -45,6 +45,7 @@
   types and functions, and columns of types Postgres doesn't have, such as lists. `current_setting('server_version_num')` works,
   and so does choosing a transaction isolation level up to REPEATABLE READ
   ([#517](https://github.com/pintaildb/pintaildb/pull/517)).
+- Grafana's query builder works with `pintaildb-server`: it lists the tables and columns. Until now only panels written in SQL worked.
 
 ### Performance
 
