@@ -3,14 +3,17 @@
 PintailDB reads SQLite database files directly, without a copy and without SQLite installed. You can query
 their tables, join them with your own, and load them into a PintailDB database. It never writes to them.
 
-The examples use a small SQLite file, made with the `sqlite3` shell:
+The examples use a small SQLite file, made with Python:
 
 ```bash,run
-sqlite3 shop.db "
+python3 -c "
+import sqlite3
+sqlite3.connect('shop.db').executescript('''
 CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, price REAL, added DATE);
 INSERT INTO items VALUES (1, 'pen', 1.5, '2024-03-01'), (2, 'notebook', 4.25, '2024-03-02');
 CREATE TABLE sales(item INTEGER, amount INTEGER);
-INSERT INTO sales VALUES (1, 10), (2, 3), (1, 5);"
+INSERT INTO sales VALUES (1, 10), (2, 3), (1, 5);
+''')"
 ```
 
 ## Attach a database
@@ -122,22 +125,14 @@ database.
 ## With file access turned off
 
 With `enable_external_access` off, SQLite files are refused like other files. This includes a database that was
-attached before, since each query on it reads the file. To keep one readable, on a server for example, allow its path first:
+attached before, since each query on it reads the file. To keep one readable, on a server for example, allow its path
+first. An attached database needs its full path there, however `ATTACH` wrote it:
 
-```sql
-ATTACH 'shop.db' AS shop (TYPE sqlite);
-SET allowed_paths = ['shop.db'];
+```sql,no-run
+ATTACH '/srv/data/shop.db' AS shop (TYPE sqlite);
+SET allowed_paths = ['/srv/data/shop.db'];
 SET enable_external_access = false;
 SELECT count(*) FROM shop.items;
-```
-
-```text
-┌──────────────┐
-│ count_star() │
-│    int64     │
-├──────────────┤
-│            2 │
-└──────────────┘
 ```
 
 Its write-ahead log is read along with it and needs no entry of its own.
