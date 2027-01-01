@@ -53,6 +53,8 @@
 
 ### Performance
 
+- Queries on the system tables, such as `pintaildb_columns()` and those that SQL tools send to `pintaildb-server`, plan much faster
+  in databases with many tables. With 1,000 tables, a typical set of such queries takes about a seventh of the time.
 - On Macs with Apple silicon, the shell starts the GPU in the background when you open a database file of 256 MB or more at its
   prompt, so your first large query doesn't wait for it: TPC-H Q1 at scale factor 10 takes 75 ms instead of 117 with 8 threads
   ([#343](https://github.com/pintaildb/pintaildb/pull/343)).
