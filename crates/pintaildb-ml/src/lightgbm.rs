@@ -195,20 +195,23 @@ pub fn import(content: &[u8]) -> Result<Model> {
     if names.len() != inputs {
         return Err(damaged("the names of its inputs do not fit their number"));
     }
-    // a file that was cut lacks trees
+    // a file that was cut lacks trees, or the list of their sizes as well
     let sizes = head
         .get("tree_sizes")
         .ok_or_else(|| damaged("it has no 'tree_sizes'"))?;
     if sizes.split_ascii_whitespace().count() != trees.len() {
         return Err(damaged("it doesn't have all of its trees"));
     }
-    if trees.len() % outputs != 0 {
+    if trees.is_empty() {
+        return Err(damaged("it has no trees"));
+    }
+    if !trees.len().is_multiple_of(outputs) {
         return Err(damaged("its last round is not complete"));
     }
     let rounds = trees.len() / outputs;
     // a random forest gives the mean of its rounds
     let factor = match head.get("average_output") {
-        Some(_) => factor / rounds.max(1) as f64,
+        Some(_) => factor / rounds as f64,
         None => factor,
     };
     let trees: Result<Vec<_>> = trees.iter().map(|fields| tree(fields, inputs, factor)).collect();
