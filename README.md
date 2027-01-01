@@ -56,7 +56,7 @@ Rust, C and the server, with tested examples. Its source is [`docs/manual/`](doc
 
 ## Performance
 
-TPC-H, all 22 queries, at scale factors 1 and 10 (1 GB and 10 GB of data): PintailDB 0.4.2 against DuckDB 2.0.1 on the
+TPC-H, all 22 queries, at scale factors 1 and 10 (1 GB and 10 GB of data): PintailDB 0.4.3 against DuckDB 2.0.1 on the
 same database files, measured on 2027-01-01. Times are milliseconds on one processor thread, without the GPU
 (`SET threads = 1`, `SET gpu = 'off'`), the startup of the shell taken out, on an Apple M1 Pro (8 cores, 16 GB). At
 SF1 each query runs ten times in one shell, best of five shells; at SF10 each query runs once in a fresh shell, best
@@ -64,39 +64,82 @@ of three. Speed above 1 means PintailDB is faster.
 
 | Query | SF1 PintailDB | SF1 DuckDB 2.0.1 | SF1 speed | SF10 PintailDB | SF10 DuckDB 2.0.1 | SF10 speed |
 |---|--:|--:|--:|--:|--:|--:|
-| Q1 | 61 | 72 | 1.18× | 718 | 831 | 1.16× |
-| Q2 | 4 | 6 | 1.50× | 34 | 53 | 1.56× |
-| Q3 | 21 | 33 | 1.57× | 358 | 502 | 1.40× |
-| Q4 | 16 | 28 | 1.75× | 267 | 376 | 1.41× |
-| Q5 | 25 | 36 | 1.44× | 408 | 513 | 1.26× |
-| Q6 | 10 | 19 | 1.90× | 192 | 273 | 1.42× |
-| Q7 | 23 | 37 | 1.61× | 406 | 549 | 1.35× |
-| Q8 | 19 | 36 | 1.89× | 338 | 525 | 1.55× |
-| Q9 | 65 | 118 | 1.82× | 950 | 1,830 | 1.93× |
-| Q10 | 47 | 63 | 1.34× | 716 | 856 | 1.20× |
-| Q11 | 3 | 6 | 2.00× | 46 | 68 | 1.48× |
-| Q12 | 25 | 37 | 1.48× | 335 | 449 | 1.34× |
-| Q13 | 77 | 173 | 2.25× | 1,076 | 2,094 | 1.95× |
-| Q14 | 13 | 26 | 2.00× | 258 | 471 | 1.83× |
-| Q15 | 10 | 22 | 2.20× | 217 | 338 | 1.56× |
-| Q16 | 19 | 21 | 1.11× | 191 | 216 | 1.13× |
-| Q17 | 14 | 35 | 2.50× | 254 | 474 | 1.87× |
-| Q18 | 60 | 137 | 2.28× | 812 | 1,952 | 2.40× |
-| Q19 | 13 | 29 | 2.23× | 258 | 413 | 1.60× |
-| Q20 | 19 | 40 | 2.11× | 316 | 539 | 1.71× |
-| Q21 | 48 | 85 | 1.77× | 635 | 1,019 | 1.60× |
-| Q22 | 17 | 21 | 1.24× | 186 | 232 | 1.25× |
-| **Total** | **609** | **1,080** | **1.77×** | **8,971** | **14,573** | **1.62×** |
+| Q1 | 62 | 74 | 1.19× | 772 | 885 | 1.15× |
+| Q2 | 4 | 6 | 1.50× | 37 | 58 | 1.57× |
+| Q3 | 21 | 34 | 1.62× | 407 | 551 | 1.35× |
+| Q4 | 17 | 29 | 1.71× | 284 | 400 | 1.41× |
+| Q5 | 25 | 37 | 1.48× | 460 | 566 | 1.23× |
+| Q6 | 10 | 19 | 1.90× | 205 | 294 | 1.43× |
+| Q7 | 25 | 40 | 1.60× | 440 | 602 | 1.37× |
+| Q8 | 21 | 38 | 1.81× | 382 | 569 | 1.49× |
+| Q9 | 71 | 124 | 1.75× | 1,044 | 2,000 | 1.92× |
+| Q10 | 50 | 67 | 1.34× | 738 | 884 | 1.20× |
+| Q11 | 4 | 7 | 1.75× | 44 | 66 | 1.50× |
+| Q12 | 26 | 40 | 1.54× | 341 | 455 | 1.33× |
+| Q13 | 86 | 186 | 2.16× | 1,073 | 2,124 | 1.98× |
+| Q14 | 15 | 29 | 1.93× | 262 | 486 | 1.85× |
+| Q15 | 11 | 24 | 2.18× | 222 | 340 | 1.53× |
+| Q16 | 22 | 24 | 1.09× | 196 | 221 | 1.13× |
+| Q17 | 16 | 38 | 2.38× | 258 | 480 | 1.86× |
+| Q18 | 68 | 155 | 2.28× | 823 | 2,009 | 2.44× |
+| Q19 | 14 | 30 | 2.14× | 262 | 416 | 1.59× |
+| Q20 | 20 | 42 | 2.10× | 316 | 547 | 1.73× |
+| Q21 | 50 | 91 | 1.82× | 638 | 1,025 | 1.61× |
+| Q22 | 17 | 22 | 1.29× | 181 | 228 | 1.26× |
+| **Total** | **655** | **1,156** | **1.76×** | **9,385** | **15,206** | **1.62×** |
 
-PintailDB takes 44% less time than DuckDB 2.0.1 at SF1 (1.77× faster) and 38% less at SF10 (1.62×). It is faster on
-all 22 queries at both sizes, most of all on Q18 (2.3× and 2.4×), Q17 (2.5× and 1.9×) and Q13 (2.2× and 1.9×). The
-closest are Q16 (1.11× and 1.13×) and Q1 (1.18× and 1.16×). On Apple silicon, PintailDB uses the GPU by default: Q1 at
-SF1 then takes 19 ms once it has run a few times. To run the queries yourself: `CALL dbgen(sf = 1)`, then
-`PRAGMA tpch(1)` ... `PRAGMA tpch(22)` in the shell, with `.timer on`.
+PintailDB takes 43% less time than DuckDB 2.0.1 at SF1 (1.76× faster) and 38% less at SF10 (1.62×). It is faster on
+all 22 queries at both sizes, most of all on Q18 (2.3× and 2.4×), Q17 (2.4× and 1.9×) and Q13 (2.2× and 2.0×). The
+closest are Q16 (1.09× and 1.13×) and Q1 (1.19× and 1.15×). On Apple silicon, PintailDB uses the GPU by default: the
+times with it are below. To run the queries yourself: `CALL dbgen(sf = 1)`, then `PRAGMA tpch(1)` ...
+`PRAGMA tpch(22)` in the shell, with `.timer on`.
+
+### With the GPU
+
+On Macs with Apple silicon, PintailDB uses the GPU by default (`SET gpu = 'auto'`) for large aggregates over one table.
+In TPC-H these are Q1, Q6 and Q15; joins, texts and sorts stay on the CPU, so the other queries take the same time. The
+first runs of a query stay on the CPU too, until its data is in memory and the GPU is ready.
+
+CPU and GPU were timed in turns on the same computer, one thread, each query ten times in one shell, so the SF10 times are
+those of data already in memory and lower than in the table above. At SF1, all 22 queries (* uses the GPU):
+
+| Query | SF1 CPU | SF1 GPU on | SF1 DuckDB 2.0.1 | SF1 speed with GPU on |
+|---|--:|--:|--:|--:|
+| Q1 * | 62 | 19 | 73 | 3.84× |
+| Q2 | 4 | 4 | 7 | 1.75× |
+| Q3 | 22 | 22 | 35 | 1.59× |
+| Q4 | 17 | 17 | 30 | 1.76× |
+| Q5 | 25 | 25 | 38 | 1.52× |
+| Q6 * | 10 | 10 | 20 | 2.00× |
+| Q7 | 24 | 24 | 38 | 1.58× |
+| Q8 | 20 | 20 | 37 | 1.85× |
+| Q9 | 68 | 67 | 121 | 1.81× |
+| Q10 | 49 | 49 | 65 | 1.33× |
+| Q11 | 3 | 3 | 7 | 2.33× |
+| Q12 | 25 | 25 | 38 | 1.52× |
+| Q13 | 79 | 79 | 177 | 2.24× |
+| Q14 | 14 | 14 | 27 | 1.93× |
+| Q15 * | 11 | 11 | 23 | 2.09× |
+| Q16 | 20 | 20 | 22 | 1.10× |
+| Q17 | 15 | 15 | 36 | 2.40× |
+| Q18 | 64 | 64 | 143 | 2.23× |
+| Q19 | 13 | 13 | 31 | 2.38× |
+| Q20 | 20 | 20 | 40 | 2.00× |
+| Q21 | 49 | 49 | 86 | 1.76× |
+| Q22 | 17 | 17 | 21 | 1.24× |
+| **Total** | **631** | **587** | **1,115** | **1.90×** |
+
+At SF10, the three queries that use the GPU:
+
+| Query | SF10 CPU | SF10 GPU on | SF10 DuckDB 2.0.1 | SF10 speed with GPU on |
+|---|--:|--:|--:|--:|
+| Q1 | 626 | 159 | 742 | 4.67× |
+| Q6 | 99 | 45 | 184 | 4.09× |
+| Q15 | 119 | 57 | 263 | 4.61× |
 
 ## Status
 
-Version 0.4.2. 6,042 of the 6,291 files of the SQL test suite that run pass (**96.0%**); the numbers per
+Version 0.4.3. 6,042 of the 6,291 files of the SQL test suite that run pass (**96.0%**); the numbers per
 directory are in [`docs/STATUS.md`](docs/STATUS.md). What is left is in
 [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md), and what changed in [`CHANGELOG.md`](CHANGELOG.md). To help, see
 [`CONTRIBUTING.md`](CONTRIBUTING.md).
