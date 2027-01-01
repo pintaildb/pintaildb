@@ -73,6 +73,12 @@ result".
 `.last` draws the last result again without those limits. The last result is also kept for SQL: a replacement scan
 on the connection makes the table name `_` read it.
 
+**An unfinished statement stays in the line editor.** `EditorHelper`'s `validate` decides what Enter does: `goes_on` in
+`src/multiline.rs` says whether the input is an unfinished statement, which gets another line, or something for the shell (a
+finished statement, a dot command, `.edit`, `exit` without the dot). rustyline draws no prompt before the further lines and can't
+draw an input higher than the window. So an input with no room left (`Window::has_room`) goes to the shell unfinished, which
+keeps it in `sql` and reads on with the continuation prompt.
+
 **Completion asks the engine.** Tab on a dot command completes from `COMMANDS`; Tab in SQL runs
 `CALL sql_auto_complete(...)` on the shell's own connection, which the shell lends to the line editor while it
 waits for a line. So completion knows the tables, columns and functions of the open database and the keywords that
@@ -114,6 +120,7 @@ Every source and test file.
 | `src/box_renderer.rs` | The default box table: `render` lays out a result with box characters, `BoxRendererConfig` holds the row and width limits, columns and rows that don't fit are elided, and `try_format_large_number` writes a large number in words ("1.23 million"). |
 | `src/box_renderer/json.rs` | `format_value`: pretty-prints a nested or JSON value over several lines when its column is too narrow for it. |
 | `src/box_renderer/tests.rs` | Tests of the box renderer's output for many result shapes and width limits. |
+| `src/multiline.rs` | What Enter does to a statement of several lines: `goes_on`, and `Window::has_room` for the height of the input. |
 | `src/shortcuts.rs` | Keyboard shortcuts: `SHELL_SHORTCUTS` is the table `.help shortcuts` prints, and `bind_shortcuts` binds the same keys in rustyline. |
 | `src/table_metadata.rs` | `render_table_metadata`: draws a box per table (columns, types, constraints, estimated rows) grouped by database and schema, packed side by side, from `TableInfo`s and a `MetadataConfig`; used by `.tables`, `.databases` and `DESCRIBE`. |
 | `src/table_metadata/tests.rs` | Tests of the table-metadata renderer against the expected outputs in the `.txt` files beside it. |
@@ -127,3 +134,4 @@ Every source and test file.
 |---|---|
 | `tests/command_help.rs` | Runs the binary and checks `.help` and the help a dot command prints after a bad option. |
 | `tests/excel_output.rs` | Runs the binary and checks that `.excel` and `.once -e` write the next result to a temporary file and open it. |
+| `tests/multiline.rs` | Types statements of several lines on a pseudo-terminal: changing an earlier line, the history, a paste, one higher than the window. |
