@@ -69,6 +69,11 @@
 - Homebrew installs the shell and the C library on macOS and Linux: `brew install pintaildb/tap/pintaildb`. Each release
   updates it ([#330](https://github.com/pintaildb/pintaildb/pull/330)).
 
+### Fixes
+
+- The shell no longer refuses a `MATCH_RECOGNIZE` whose pattern has a `?`, such as `PATTERN (a? b)`. It took the `?` for a
+  parameter.
+
 ## 0.4.2
 
 This release closes a security gap in `enable_external_access` and fixes three faults. Please update, above all if you run
