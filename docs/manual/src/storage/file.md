@@ -280,6 +280,17 @@ An older version can mean less compression: some methods only exist in newer ver
 `v0.10.0` on, and keeps the version of a file it opens. A name it doesn't know is an error that lists the
 known names.
 
+### Files shared with DuckDB
+
+PintailDB uses the same file format as DuckDB, and the version it is tested with is DuckDB 2.0.1:
+
+- PintailDB opens files that DuckDB 2.0.1 wrote, and the other way round.
+- PintailDB also opens files in the older formats listed above, and a file keeps its format when PintailDB changes it.
+- A new file has the newest format, which DuckDB 1.x can't open. If such a version has to read the file, create it with
+  `STORAGE_VERSION`. Older versions of DuckDB are not tested regularly, so try this with a copy first.
+
+If a file doesn't open in one of the two, please [report it](https://github.com/pintaildb/pintaildb/issues).
+
 ## Encryption
 
 A file can be encrypted with AES-256. Give a key with the `ENCRYPTION_KEY` option when the file is created; the
