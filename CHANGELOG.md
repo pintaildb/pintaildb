@@ -62,6 +62,8 @@
 
 ### Documentation
 
+- The manual has a page on triggers: how to write one, with examples such as a log of changes, and what is not supported
+  ([#486](https://github.com/pintaildb/pintaildb/pull/486)).
 - Homebrew installs the shell and the C library on macOS and Linux: `brew install pintaildb/tap/pintaildb`. Each release
   updates it ([#330](https://github.com/pintaildb/pintaildb/pull/330)).
 
