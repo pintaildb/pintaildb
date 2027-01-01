@@ -1500,7 +1500,7 @@ async fn sessions_are_in_utc_whatever_the_zone_of_the_computer() {
         let database = pintaildb::Database::open(&file, false).unwrap();
         let mut connection = database.connect().unwrap();
         connection
-            .query("CREATE TABLE seen AS SELECT to_timestamp(1772407800) AS at") // 2026-03-01 23:30 UTC
+            .query("CREATE TABLE seen AS SELECT to_timestamp(1772407800) AS ts") // 2026-03-01 23:30 UTC
             .unwrap();
     }
     for (read_only, external_access) in [(true, false), (false, false), (false, true)] {
@@ -1539,7 +1539,7 @@ async fn sessions_are_in_utc_whatever_the_zone_of_the_computer() {
                 Err(error) => panic!("the server did not start: {error}"),
             }
         };
-        let times = "SELECT at, at::VARCHAR, at::DATE, at::TIMESTAMP, date_trunc('day', at)::VARCHAR, hour(at), \
+        let times = "SELECT ts, ts::VARCHAR, ts::DATE, ts::TIMESTAMP, date_trunc('day', ts)::VARCHAR, hour(ts), \
                      now()::VARCHAR LIKE '%+00', current_date = now()::DATE FROM seen";
         let expected = [[
             "2026-03-01 23:30:00+00",
@@ -1564,7 +1564,7 @@ async fn sessions_are_in_utc_whatever_the_zone_of_the_computer() {
         assert_eq!(set.is_ok(), external_access, "{set:?}");
         if external_access {
             assert_eq!(
-                simple_rows(&client, "SELECT at::DATE FROM seen").await,
+                simple_rows(&client, "SELECT ts::DATE FROM seen").await,
                 [[Some("2026-03-02".to_string())]]
             );
         }
@@ -1901,7 +1901,10 @@ async fn metabase_reads_the_database_it_is_connected_to() {
         simple_rows(&client, &query("foreign keys")).await,
         [["main", "items", "order_id", "main", "orders", "id"].map(some)]
     );
-    let fields = simple_rows(&client, &query("fields")).await;
+    // information_schema.columns has the columns of both, so those of the other table come too
+    let fields: Vec<_> = (simple_rows(&client, &query("fields")).await.into_iter())
+        .filter(|row| matches!(row[0].as_deref(), Some("id" | "total" | "order_id")))
+        .collect();
     let comments: Vec<_> = fields
         .iter()
         .filter_map(|row| Some((row[0].clone()?, row[6].clone()?)))
@@ -1916,7 +1919,7 @@ async fn questions_of_metabase_s_query_builder_run() {
     let client = connect(address).await;
     client
         .batch_execute(
-            "CREATE TABLE orders (at TIMESTAMP, seen TIMESTAMPTZ, amount DECIMAL(10,2)); INSERT INTO orders VALUES \
+            "CREATE TABLE orders (placed TIMESTAMP, seen TIMESTAMPTZ, amount DECIMAL(10,2)); INSERT INTO orders VALUES \
              ('2026-03-01 10:00', '2026-03-01 23:30+00', 10), ('2026-03-09 11:00', '2026-03-10 00:30+00', 20), \
              (now()::TIMESTAMP - INTERVAL 1 DAY, now() - INTERVAL 1 DAY, 30)",
         )
@@ -1926,9 +1929,9 @@ async fn questions_of_metabase_s_query_builder_run() {
     let some = |s: &str| Some(s.to_string());
     assert_eq!(
         rows(
-            r#"SELECT CAST(DATE_TRUNC('month', "main"."orders"."at") AS date) AS "at", AVG("main"."orders"."amount") AS "avg"
-            FROM "main"."orders" WHERE "main"."orders"."at" < date '2026-04-01'
-            GROUP BY CAST(DATE_TRUNC('month', "main"."orders"."at") AS date) ORDER BY 1"#
+            r#"SELECT CAST(DATE_TRUNC('month', "main"."orders"."placed") AS date) AS "placed", AVG("main"."orders"."amount") AS "avg"
+            FROM "main"."orders" WHERE "main"."orders"."placed" < date '2026-04-01'
+            GROUP BY CAST(DATE_TRUNC('month', "main"."orders"."placed") AS date) ORDER BY 1"#
         )
         .await,
         [[some("2026-03-01"), some("15")]]
@@ -1936,7 +1939,7 @@ async fn questions_of_metabase_s_query_builder_run() {
     assert_eq!(
         rows(
             r#"SELECT CAST("main"."orders"."seen" AS date) AS "seen", COUNT(*) AS "count" FROM "main"."orders"
-            WHERE "main"."orders"."at" < date '2026-04-01' GROUP BY CAST("main"."orders"."seen" AS date) ORDER BY 1"#
+            WHERE "main"."orders"."placed" < date '2026-04-01' GROUP BY CAST("main"."orders"."seen" AS date) ORDER BY 1"#
         )
         .await,
         [[some("2026-03-01"), some("1")], [some("2026-03-10"), some("1")]]
@@ -1944,7 +1947,7 @@ async fn questions_of_metabase_s_query_builder_run() {
     assert_eq!(
         rows(
             r#"SELECT SUM("main"."orders"."amount") FROM "main"."orders"
-            WHERE ("main"."orders"."at" >= CAST((NOW() + INTERVAL '-30 day') AS date)) AND ("main"."orders"."at" < CAST((NOW() + INTERVAL '1 day') AS date))"#
+            WHERE ("main"."orders"."placed" >= CAST((NOW() + INTERVAL '-30 day') AS date)) AND ("main"."orders"."placed" < CAST((NOW() + INTERVAL '1 day') AS date))"#
         )
         .await,
         [[some("30.00")]]
