@@ -5370,7 +5370,8 @@ pub struct PhysicalAggregate {
     /// than what pipelines on one thread sank
     merged_locals: AtomicBool,
     /// whether a state left its slots, as the limit gave it no more ([`Self::leave_slots`]): those of other threads have
-    /// to be groups as well then, to be put together with its
+    /// to be groups as well then, to be put together with its, and no state starts with slots any more, such as that of
+    /// the rows of a file
     slots_left: AtomicBool,
     /// of an aggregate that goes by the order of its rows ([`Self::merges_in_order`]), the states of the morsels that
     /// are done
@@ -7644,7 +7645,7 @@ impl PhysicalAggregate {
             return Ok(false);
         }
         if state.slots.is_none() && state.is_fresh() {
-            if !self.slots_chosen(ranges, set, vectors, count) {
+            if self.slots_left.load(Ordering::Acquire) || !self.slots_chosen(ranges, set, vectors, count) {
                 return Ok(false);
             }
             self.start_slots(ranges, state)?;
@@ -7745,7 +7746,11 @@ impl PhysicalAggregate {
             return Ok(RowGroups::ungrouped(count));
         }
         if let Some(ranges) = self.slot_ranges().or_else(|| self.dense_ranges(state)) {
-            if state.slots.is_none() && state.is_fresh() && self.slots_chosen(ranges, set, vectors, count) {
+            if state.slots.is_none()
+                && state.is_fresh()
+                && !self.slots_left.load(Ordering::Acquire)
+                && self.slots_chosen(ranges, set, vectors, count)
+            {
                 self.start_slots(ranges, state)?;
             }
             if let Some(slots) = &mut state.slots {
