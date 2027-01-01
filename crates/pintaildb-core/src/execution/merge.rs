@@ -264,6 +264,10 @@ impl PhysicalMergeInto {
             .filter_map(|position| Some(position - removed.binary_search(position).err()?))
             .collect();
         let left = count - removed.len();
+        // what is known of the values doesn't cover the rows after those
+        if !changes.inserts.is_empty() {
+            table.rows_appended(left);
+        }
         let columns: Vec<usize> = updates
             .values()
             .flat_map(|update| update.iter().map(|(c, _)| *c))
