@@ -615,6 +615,15 @@ const COMMANDS: &[Command] = &[
         Some(""),
     ),
     cmd(
+        "run",
+        0,
+        Some(crate::saved::run),
+        "?NAME?",
+        "Run the query saved as NAME, or list the saved queries",
+        0,
+        Some(""),
+    ),
+    cmd(
         "safe_mode",
         0,
         Some(enable_safe_mode),
@@ -622,6 +631,18 @@ const COMMANDS: &[Command] = &[
         "Enable safe-mode",
         0,
         Some(""),
+    ),
+    cmd(
+        "save",
+        0,
+        Some(crate::saved::save),
+        "?OPTIONS? NAME",
+        "Save the last statement as NAME, for .run",
+        0,
+        Some(concat!(
+            "Options:\n\t--replace\tOverwrite the query that has this name\n\t--delete\tDelete it\n",
+            "The queries are files in ~/.pintaildb_queries, or in the folder that\nPINTAILDB_QUERIES names."
+        )),
     ),
     cmd(
         "separator",

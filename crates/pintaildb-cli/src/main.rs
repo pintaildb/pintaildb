@@ -15,6 +15,7 @@ mod pager;
 mod prompt;
 mod ranking;
 mod renderers;
+mod saved;
 mod secrets;
 mod shortcuts;
 mod startup;

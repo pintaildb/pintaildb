@@ -234,6 +234,7 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 | Command | What it does |
 |---|---|
 | `.read FILE` | run the commands in FILE |
+| `.save NAME`, `.run NAME` | keep the last statement under a name, and run it again (see [Saved queries](#saved-queries)) |
 | `.print TEXT` | print TEXT |
 | `.echo on\|off` | print each command before it runs |
 | `.bail on\|off` | stop at the first error |
@@ -577,7 +578,7 @@ exits.
 ## Safe mode
 
 `-safe` or `.safe_mode` turns on safe mode, for running SQL you don't trust. The shell then refuses `.open`,
-`.read`, `.import`, `.output`, `.once`, `.excel`, `.cd` and `.log`, and SQL can't read or write files. Safe mode can't
+`.read`, `.import`, `.output`, `.once`, `.excel`, `.cd`, `.save`, `.run` and `.log`, and SQL can't read or write files. Safe mode can't
 be turned off in the session.
 
 ```bash,run
@@ -640,6 +641,28 @@ In version 0.4.1 and before, Ctrl+C ends the shell.
 | Ctrl+Up, Ctrl+Down | the first or last command in the history |
 | Right, End | take over the grey suggestion (at the end of the input) |
 | Alt+Right, Alt+F | take over one word of the grey suggestion |
+
+### Saved queries
+
+`.save NAME` keeps the last statement you typed, and `.run NAME` runs it again, also in a later session and on another database:
+
+```text,no-check
+shop D SELECT count(*) AS items FROM items;
+shop D .save item_count
+Saved item_count: SELECT count(*) AS items FROM items;
+shop D .run item_count
+```
+
+`.run` alone lists the saved queries, and Tab completes their names. `.save --replace NAME` overwrites one, and
+`.save --delete NAME` deletes it. A name has letters, digits, `_` and `-`; capitals make no difference.
+
+`.run` also works in a script or from the command line: `pintaildb shop.db -c ".run item_count"`. `.save` works only at the
+prompt.
+
+Each query is a file of its own, such as `item_count.sql`, in the folder `.pintaildb_queries` in your home folder (set
+`PINTAILDB_QUERIES` to use another one), so you can change it in an editor or copy it to another machine. A statement that
+carries a password or a key is not saved; as with the history, the shell can't recognize every secret.
+Version 0.4.2 doesn't have this yet; it comes with a later version.
 
 ### Suggestions from the history
 
