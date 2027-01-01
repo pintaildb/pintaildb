@@ -741,6 +741,14 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token], settings: &Settings) -> Cow
             None
         }) == Some(true)
     };
+    // the ")" of the "(" at `open`
+    let closing = |open: usize| {
+        let mut depth = 0;
+        (open..significant.len()).find(|&j| {
+            depth += i32::from(text(j) == "(") - i32::from(text(j) == ")");
+            depth == 0
+        })
+    };
     // The alias of the function at `at`, as in `FROM string_to_array(...) AS s`, with the ")" before it
     let function_alias = |at: usize| {
         let close = closing(at + 1)?;
@@ -760,14 +768,6 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token], settings: &Settings) -> Cow
     // (start, end, replacement) in `statement`, in order
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let span = |from: usize, to: usize| (tokens[significant[from]].start, tokens[significant[to]].end);
-    // the ")" of the "(" at `open`
-    let closing = |open: usize| {
-        let mut depth = 0;
-        (open..significant.len()).find(|&j| {
-            depth += i32::from(text(j) == "(") - i32::from(text(j) == ")");
-            depth == 0
-        })
-    };
     let mut k = 0;
     while k < significant.len() {
         let word = lower(k);
