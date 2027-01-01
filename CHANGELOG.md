@@ -4,6 +4,10 @@
 
 ### New features
 
+- In the shell, `.save NAME` keeps the last statement, and `.run NAME` runs it again, also in a later session. `.run` lists the
+  saved queries.
+- At the shell's prompt, all lines of a statement can be changed until it runs: Up and Down move between them. Further lines no
+  longer start with `‣`.
 - SQLite databases can be read: `ATTACH 'app.db' (TYPE sqlite)`, `pintaildb app.db`, or `sqlite_scan('app.db', 'users')` for one
   table. They are never written ([#450](https://github.com/pintaildb/pintaildb/pull/450)).
 - The shell no longer writes commands that carry a password or a key, such as `CREATE SECRET`, to its history file. What is in
@@ -38,6 +42,8 @@
   `shell_history()` gives what you typed to a query.
 - The shell's `.log FILE` writes a line for each statement, with its time and how it ended; it did nothing until now. Statements
   that carry a password or a key are not written out.
+- In the shell, `.help` and Tab no longer name the commands that do nothing yet, such as `.binary`. They are still accepted, and
+  at the prompt they say that they have no effect.
 
 ### Performance
 
