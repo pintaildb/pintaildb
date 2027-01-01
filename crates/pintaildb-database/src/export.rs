@@ -252,6 +252,7 @@ fn schema_statements(
     let mut macros = Vec::new();
     let mut views = Vec::new();
     let mut indexes = Vec::new();
+    let mut triggers = Vec::new();
     for schema in &schemas {
         if !schema.name.eq_ignore_ascii_case(DEFAULT_SCHEMA) {
             let mut path = schema.path.clone();
@@ -309,6 +310,14 @@ fn schema_statements(
                 ));
             }
         }
+        for trigger in schema.trigger_entries() {
+            let mut trigger = (*trigger).clone();
+            // without the name of this database, which the statement may have given
+            let table = qualified(schema, &trigger.table);
+            trigger.table_written = table.qualification;
+            trigger.table_written.push(table.name);
+            triggers.push(trigger.to_sql());
+        }
         for entry in schema.tables_and_views() {
             match entry {
                 pintaildb_core::catalog::TableOrView::View(view) => views.push(view.to_sql()),
@@ -349,6 +358,8 @@ fn schema_statements(
     statements.extend(order_macros(late));
     statements.extend(views);
     statements.extend(indexes);
+    // what their bodies use is there by now
+    statements.extend(triggers);
     Ok(statements)
 }
 
@@ -539,7 +550,10 @@ impl ClientContext {
         })?;
         let previous = std::mem::replace(&mut self.db, source.clone());
         self.start_on_database();
+        // the rows are copied as they are: what the triggers did for them is among them
+        let fired = std::mem::replace(&mut self.triggers_off, true);
         let result = self.copy_database_from(&target, schema_only);
+        self.triggers_off = fired;
         self.db = previous;
         result
     }
@@ -647,7 +661,7 @@ impl ClientContext {
     }
 
     /// `PragmaImportDatabase`: the statements of `schema.sql`, then the COPY statements of `load.sql` on the
-    /// files next to it.
+    /// files next to it. The triggers are created last: what they did for the rows is in the files.
     pub(super) fn import_statements(&self, directory: &str) -> Result<Vec<Statement>> {
         let access = self.file_access();
         let read = |name: &str| -> Result<String> {
@@ -660,7 +674,9 @@ impl ClientContext {
         };
         let schema = read("schema.sql")?;
         let load = read("load.sql")?;
-        let mut statements = pintaildb_parser::parse_ast(&schema)?;
+        let (triggers, mut statements): (Vec<_>, Vec<_>) = pintaildb_parser::parse_ast(&schema)?
+            .into_iter()
+            .partition(|s| matches!(s, Statement::Create(info) if matches!(info.kind, CreateKind::Trigger { .. })));
         statements.iter_mut().for_each(refer_to_own_schema);
         for statement in pintaildb_parser::parse_ast(&load)? {
             let Statement::Copy(mut copy) = statement else {
@@ -678,6 +694,7 @@ impl ClientContext {
             copy.file_path = join_path(directory, &name);
             statements.push(Statement::Copy(copy));
         }
+        statements.extend(triggers);
         // they run as one, in one transaction, which a transaction statement would end or take over
         if statements.len() > 1
             && let Some(statement) = statements.iter().find(|s| matches!(s, Statement::Transaction { .. }))

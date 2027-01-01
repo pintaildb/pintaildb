@@ -330,7 +330,7 @@ EXPORT DATABASE 'folder' [(FORMAT csv | parquet | json, option value, ...)];
 ```
 
 `EXPORT DATABASE` writes the whole database into a folder: a `schema.sql` file with the statements that create
-its schemas, tables, views, sequences, types and macros, a `load.sql` file with a `COPY ... FROM` per table, and
+its schemas, tables, views, sequences, types, macros and triggers, a `load.sql` file with a `COPY ... FROM` per table, and
 one data file per table. The folder is created if it does not exist.
 
 ```sql
@@ -405,7 +405,8 @@ IMPORT DATABASE 'folder';
 ```
 
 `IMPORT DATABASE` runs the `schema.sql` and then the `load.sql` of a folder written by `EXPORT DATABASE`, which
-recreates the database's objects and loads their data. Import into an empty database: a table that already
+recreates the database's objects and loads their data. Triggers are created at the end, so they don't run for the
+rows that are loaded. Import into an empty database: a table that already
 exists is an error. The import is one statement: if anything in the two files fails, nothing of the import stays, and
 between `BEGIN` and `COMMIT` it is part of that transaction. The files cannot have a `BEGIN`, `COMMIT` or
 `ROLLBACK` of their own.

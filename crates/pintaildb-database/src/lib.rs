@@ -2889,6 +2889,8 @@ pub struct ClientContext {
     metric_bounds: Vec<(&'static str, std::time::Instant, std::time::Instant)>,
     /// the rows of an `Appender` that is flushing
     appended: Option<pintaildb_core::planner::binder::AppendedRows>,
+    /// while COPY FROM DATABASE copies rows, for which no trigger runs
+    triggers_off: bool,
     /// the name the statement an appender flushes with reads its rows under (`BaseAppender::ParseStatement`'s CTE)
     appended_name: Option<String>,
     /// `DBConfig::replacement_scans` of this connection
@@ -3323,6 +3325,7 @@ impl ClientContext {
             parse_span: None,
             metric_bounds: Vec::new(),
             appended: None,
+            triggers_off: false,
             appended_name: None,
             replacement_scans: Default::default(),
             connection_secrets: Arc::default(),
