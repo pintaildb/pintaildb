@@ -153,9 +153,7 @@ CREATE OR REPLACE TEMP MACRO pg_database() AS TABLE
     FROM pg_catalog.pg_database d
     WHERE d.datname NOT IN ('system', 'temp');
 CREATE OR REPLACE TEMP MACRO pg_class() AS TABLE
-    SELECT * REPLACE (CASE WHEN relkind = 'i' THEN relam END AS relam, coalesce(nullif(relreplident, ''), 'd') AS relreplident,
-            relhasindex OR (relkind = 'r' AND oid IN (SELECT table_oid FROM pintaildb_constraints()
-                WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE'))) AS relhasindex),
+    SELECT * REPLACE (CASE WHEN relkind = 'i' THEN relam END AS relam, coalesce(nullif(relreplident, ''), 'd') AS relreplident),
         false AS relforcerowsecurity
     FROM pg_catalog.pg_class
     UNION ALL BY NAME
@@ -220,16 +218,17 @@ CREATE OR REPLACE TEMP MACRO pg_index() AS TABLE
         i.is_unique AS indisunique, i.is_primary AS indisprimary, false AS indisexclusion, true AS indimmediate,
         false AS indisclustered, true AS indisvalid, false AS indcheckxmin, true AS indisready, true AS indislive,
         false AS indisreplident, coalesce(i.positions, list_transform(i.parts,
-            lambda pintail_x: coalesce(c.indexes[lower(pintail_x)], 0)::INTEGER)) AS indkey,
+            lambda pintail_x: coalesce(list_position(c.names, lower(pintail_x)), 0)::INTEGER)) AS indkey,
         list_transform(i.parts, lambda pintail_x: 0::BIGINT) AS indcollation,
         list_transform(i.parts, lambda pintail_x: 0::BIGINT) AS indclass,
         list_transform(i.parts, lambda pintail_x: 0) AS indoption,
         nullif(array_to_string(list_filter(i.parts, lambda pintail_x: pintail_x LIKE '(%'), ', '), '') AS indexprs,
         NULL::VARCHAR AS indpred, false AS indnullsnotdistinct
     FROM pintail_indexes() i
-    LEFT JOIN (SELECT table_oid, map_from_entries(list((lower(column_name), column_index))) AS indexes
-        FROM pintaildb_columns() WHERE table_oid IN (SELECT table_oid FROM pintaildb_indexes())
-        GROUP BY table_oid) c ON c.table_oid = i.table_oid;
+    -- (pintaildb_columns() would read every column of every table)
+    LEFT JOIN (SELECT x.index_oid, list_transform(t.column_names, lambda pintail_x: lower(pintail_x)) AS names
+        FROM pintaildb_indexes() x JOIN (SHOW ALL TABLES) t
+            ON t.database = x.database_name AND t.schema = x.schema_name AND t.name = x.table_name) c ON c.index_oid = i.oid;
 CREATE OR REPLACE TEMP MACRO pg_constraint() AS TABLE
     WITH known AS MATERIALIZED (
         SELECT *, table_oid * 1000000 + constraint_index AS oid,
