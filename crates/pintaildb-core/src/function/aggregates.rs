@@ -6606,17 +6606,26 @@ fn can_be_long(ty: &LogicalType) -> bool {
     }
 }
 
-/// About what the values of `rows` rows of `input` take that don't fit into a state themselves.
+/// How many texts of a chunk [`long_value_bytes`] looks at.
+const SAMPLED_TEXTS: usize = 64;
+
+/// About what the values of `rows` rows of `input` take that don't fit into a state themselves. Of many texts only some
+/// are looked at, the same ones each time: looking up each would take longer than `min` of them does.
 fn long_value_bytes(input: &Vector, rows: Option<&[usize]>, count: usize) -> usize {
     if input.physical_type() == PhysicalType::Varchar {
         let long = |row: usize| {
             let length = input.str_at(row).map_or(0, <[u8]>::len);
             if length > ExtremeText::INLINE { length } else { 0 }
         };
-        return match rows {
-            Some(rows) => rows.iter().map(|&row| long(row)).sum(),
-            None => (0..count).map(long).sum(),
-        };
+        let taken = rows.map_or(count, <[usize]>::len);
+        let at = |i: usize| long(rows.map_or(i, |rows| rows[i]));
+        if taken <= SAMPLED_TEXTS {
+            return (0..taken).map(at).sum();
+        }
+        // (one of each `step` rows, not always the same one of them, as the lengths may follow a pattern)
+        let step = taken / SAMPLED_TEXTS;
+        let sampled: usize = (0..SAMPLED_TEXTS).map(|i| at(i * step + i * 7919 % step)).sum();
+        return sampled * taken / SAMPLED_TEXTS;
     }
     if input.physical_type() == PhysicalType::Struct {
         let fields = packed_arguments(input, count);

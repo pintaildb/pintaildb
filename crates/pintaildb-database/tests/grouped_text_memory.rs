@@ -67,6 +67,26 @@ fn a_text_for_each_group_does_not_pass_the_limit() {
 }
 
 #[test]
+fn long_texts_among_short_ones_count() {
+    for threads in [1, 4] {
+        let mut connection = connect(threads);
+        run(&mut connection, "SET temp_directory = ''");
+        run(&mut connection, "SET memory_limit = '48MB'");
+        // (every second text, all in one place, a few very long ones: 120 MB each time)
+        for (long, length) in [("i % 2 = 1", 4000), ("i >= 30000", 4000), ("i % 1000 = 7", 2000000)] {
+            let sql = format!(
+                "SELECT count(v) FROM (SELECT i AS g, min(CASE WHEN {long} THEN repeat('x', {length}) || i ELSE 'a' END) \
+                 AS v FROM range(60000) r(i) GROUP BY g)"
+            );
+            match connection.query(&sql) {
+                Ok(_) => panic!("{long} on {threads} threads should need more than the limit"),
+                Err(error) => assert!(error.to_string().contains("Out of Memory"), "{long}: {error}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn the_groups_go_to_files_where_they_can() {
     for threads in [1, 4] {
         let mut connection = connect(threads);

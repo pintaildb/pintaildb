@@ -6379,6 +6379,12 @@ const RECOUNT_BYTES: usize = 1 << 20;
 /// The same for each group, about as much as its state takes besides.
 const RECOUNT_GROUP_BYTES: usize = 64;
 
+/// After how many rows for each group it is looked up in any case, as what is counted is an estimate.
+const RECOUNT_GROUP_ROWS: usize = 4;
+
+/// How many rows there are at least between two looks that the bytes don't ask for.
+const RECOUNT_ROWS: usize = 4 * STANDARD_VECTOR_SIZE;
+
 /// How far the input of an aggregate is, as one thread knows it when it takes a morsel of it.
 #[derive(Debug, Clone, Copy)]
 struct Morsels {
@@ -6407,14 +6413,18 @@ impl Morsels {
     }
 }
 
-/// What the states that keep less than their rows ([`crate::function::aggregates::AggregateFunction::is_recounted`]) were counted
-/// to take, by the rows they saw, since what they do take was last looked up.
+/// What the states that keep less than their rows ([`crate::function::aggregates::AggregateFunction::is_recounted`])
+/// were counted to take, by the rows they saw, since what they do take was last looked up.
 #[derive(Debug, Default)]
 struct CondensedRows {
     groups: usize,
     bytes: usize,
     /// at how many `bytes` to look again
     look_at: usize,
+    /// the rows since the last look
+    rows: usize,
+    /// the groups at the last look
+    groups_then: usize,
 }
 
 /// The condition and the column of an aggregate of `CASE WHEN condition THEN column END`, where it is the aggregate of
@@ -6733,8 +6743,8 @@ impl PhysicalAggregate {
         bytes
     }
 
-    /// Takes off what `state` was counted to take for states that keep less than their rows, once that has
-    /// grown by a quarter and some more. The bytes of the last chunk, whose inputs are `inputs`, are not part of `state.bytes` yet.
+    /// Corrects what `state` was counted to take for states that keep less than their rows, once that has grown by a
+    /// quarter and some more. The bytes of the last chunk, whose inputs are `inputs`, are not part of `state.bytes` yet.
     fn recount_condensed(&self, state: &mut AggregateSinkState, inputs: &[AggregateInput], rows: usize) {
         let condenses = |aggregate: &BoundAggregate| {
             let input = aggregate.children.first();
@@ -6763,23 +6773,29 @@ impl PhysicalAggregate {
                 state.condensed.bytes += aggregate.function.kept_bytes(vector, filtered, rows);
             }
         }
+        state.condensed.rows += rows;
         // (looking at the states of many groups takes longer than counting the rows of a chunk)
-        if state.condensed.bytes
-            < state
-                .condensed
-                .look_at
-                .max(RECOUNT_BYTES)
-                .max(groups * RECOUNT_GROUP_BYTES)
-        {
+        let group_bytes = groups * RECOUNT_GROUP_BYTES;
+        let CondensedRows {
+            bytes,
+            look_at,
+            rows: seen,
+            groups_then,
+            ..
+        } = state.condensed;
+        let few_rows =
+            seen < RECOUNT_ROWS || seen < groups * RECOUNT_GROUP_ROWS && groups < groups_then + groups_then / 2;
+        if bytes < look_at.max(RECOUNT_BYTES).max(group_bytes) && few_rows {
             return;
         }
+        (state.condensed.rows, state.condensed.groups_then) = (0, groups);
         let taken: usize = of()
             .map(|(i, _)| crate::function::aggregates::AggregateFunction::condensed_bytes(&state.states[i]))
             .sum();
         let counted = std::mem::replace(&mut state.condensed.bytes, taken);
         // (soon enough that a query isn't refused memory for much that its states don't have)
-        state.condensed.look_at = taken + taken / 4 + RECOUNT_BYTES;
-        state.bytes = state.bytes.saturating_sub(counted.saturating_sub(taken));
+        state.condensed.look_at = taken + (taken / 4).max(group_bytes) + RECOUNT_BYTES;
+        state.bytes = (state.bytes + taken).saturating_sub(counted);
     }
 
     /// What `rows` rows add to those that states of `state` have yet to fold.
