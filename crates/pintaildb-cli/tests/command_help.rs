@@ -99,7 +99,9 @@ fn help_shortcuts_lists_the_keys_by_category() {
              Ctrl+R                   Reverse search history\n  \
              Ctrl+S                   Forward search history\n  \
              Ctrl+Up                  Jump to first history entry\n  \
-             Ctrl+Down                Jump to last history entry\n"
+             Ctrl+Down                Jump to last history entry\n  \
+             Right / End              Take over the grey suggestion (at the end of the input)\n  \
+             Alt+Right / Alt+F        Take over one word of the grey suggestion\n"
         ),
         "{shortcuts}"
     );

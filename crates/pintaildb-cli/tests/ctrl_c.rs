@@ -2,135 +2,18 @@
 //! terminal would send.
 #![cfg(unix)]
 
-use nix::pty::openpty;
+mod terminal;
+
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
-use std::fs::File;
-use std::io::{Read, Write};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use terminal::Terminal;
 
 /// Runs far longer than any test waits.
 const ENDLESS: &str = "SELECT count(*) FROM range(3000000) a(i), range(3000000) b(j) WHERE (i * j) % 7 = 3;";
-const PATIENCE: Duration = Duration::from_secs(30);
-
-struct Terminal {
-    shell: Child,
-    keys: File,
-    shown: Arc<Mutex<String>>,
-    /// how much of `shown` was waited for
-    seen: usize,
-    folder: PathBuf,
-}
-
-impl Terminal {
-    fn open(name: &str) -> Self {
-        let folder = std::env::temp_dir().join(format!("pintaildb-ctrl-c-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let pty = openpty(None, None).unwrap();
-        let screen = File::from(pty.slave);
-        let shell = Command::new(env!("CARGO_BIN_EXE_pintaildb"))
-            .args(["-no-init"])
-            .env("TERM", "xterm")
-            .env("NO_COLOR", "1")
-            .env("PINTAILDB_HISTORY", folder.join("history"))
-            .current_dir(&folder)
-            .stdin(screen.try_clone().unwrap())
-            .stdout(screen.try_clone().unwrap())
-            .stderr(screen)
-            .spawn()
-            .unwrap();
-        let keys = File::from(pty.master);
-        let shown = Arc::new(Mutex::new(String::new()));
-        let (mut output, text) = (keys.try_clone().unwrap(), shown.clone());
-        std::thread::spawn(move || {
-            let mut buffer = [0; 4096];
-            while let Ok(read @ 1..) = output.read(&mut buffer) {
-                text.lock().unwrap().push_str(&String::from_utf8_lossy(&buffer[..read]));
-                // a slow terminal: a long result is still being printed when Ctrl+C comes
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        });
-        let mut terminal = Self {
-            shell,
-            keys,
-            shown,
-            seen: 0,
-            folder,
-        };
-        terminal.wait_for("usage hints");
-        terminal
-    }
-
-    /// Waits until `text` is shown after what was waited for before; gives what came up to it.
-    fn wait_for(&mut self, text: &str) -> String {
-        let start = Instant::now();
-        loop {
-            {
-                let shown = self.shown.lock().unwrap();
-                let rest = &shown[self.seen..];
-                if let Some(at) = rest.find(text) {
-                    let part = rest[..at + text.len()].to_string();
-                    self.seen += part.len();
-                    return part;
-                }
-                if start.elapsed() > PATIENCE {
-                    let end: String = rest.chars().rev().take(500).collect();
-                    panic!("no {text:?}; the end: {:?}", end.chars().rev().collect::<String>());
-                }
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    /// Waits for the next prompt, which drops the keys typed before it; gives what was shown up to it.
-    fn wait_for_prompt(&mut self) -> String {
-        // the line editor turns bracketed paste on once it reads keys
-        self.wait_for("\u{1b}[?2004h")
-    }
-
-    /// Types `line` at the next prompt; gives what was shown up to that prompt.
-    fn enter(&mut self, line: &str) -> String {
-        let shown = self.wait_for_prompt();
-        self.keys.write_all(format!("{line}\r").as_bytes()).unwrap();
-        shown
-    }
-
-    /// Enters `line`, and gives it time to run once the history has it.
-    fn start(&mut self, line: &str) {
-        self.enter(line);
-        let start = Instant::now();
-        while !self.history().contains(line) {
-            assert!(start.elapsed() < PATIENCE, "{line} did not start");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    }
-
-    fn history(&self) -> String {
-        std::fs::read_to_string(self.folder.join("history")).unwrap_or_default()
-    }
-
-    fn ctrl_c(&self) {
-        kill(Pid::from_raw(self.shell.id().cast_signed()), Signal::SIGINT).unwrap();
-    }
-
-    fn quit(mut self) {
-        self.enter(".quit");
-        self.shell.wait().unwrap();
-    }
-}
-
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        let _ = self.shell.kill();
-        let _ = self.shell.wait();
-        let _ = std::fs::remove_dir_all(&self.folder);
-    }
-}
-
 #[test]
 fn ctrl_c_stops_the_query_and_the_shell_goes_on() {
     let mut terminal = Terminal::open("query");
@@ -245,6 +128,7 @@ fn ctrl_c_stops_the_rest_of_a_file() {
 #[test]
 fn ctrl_c_stops_a_long_result() {
     let mut terminal = Terminal::open("result");
+    terminal.enter(".pager off");
     terminal.enter(".mode list");
     terminal.enter("SELECT range AS counted FROM range(1000000);");
     terminal.wait_for("\n1000\r\n");

@@ -68,6 +68,16 @@ pub const SHELL_SHORTCUTS: &[ShortcutEntry] = &[
     entry("Ctrl+S", "Forward search history", "History"),
     entry("Ctrl+Up", "Jump to first history entry", "History"),
     entry("Ctrl+Down", "Jump to last history entry", "History"),
+    entry(
+        "Right / End",
+        "Take over the grey suggestion (at the end of the input)",
+        "History",
+    ),
+    entry(
+        "Alt+Right / Alt+F",
+        "Take over one word of the grey suggestion",
+        "History",
+    ),
 ];
 
 /// Binds the keys whose rustyline (emacs mode) default differs from linenoise. The others in

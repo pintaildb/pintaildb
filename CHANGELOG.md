@@ -4,12 +4,36 @@
 
 ### New features
 
+- The shell no longer writes commands that carry a password or a key, such as `CREATE SECRET`, to its history file. What is in
+  the file already stays there ([#398](https://github.com/pintaildb/pintaildb/pull/398)).
+- The shell suggests the rest of an earlier command in grey as you type. Right takes it over, Alt+Right one word of it, and
+  `.render_completion off` turns this off. `.highlight off` now also applies to what is typed after it
+  ([#352](https://github.com/pintaildb/pintaildb/pull/352)).
+- `exit`, `quit` or `help` typed without the dot at the prompt now says which command to use. In an unfinished statement, the
+  shell says that the statement has to end first
+  ([#352](https://github.com/pintaildb/pintaildb/pull/352)).
+- In the shell, Tab offers what fits: your columns and tables come first, only the columns of the tables the query names, and no
+  operators or functions of the system before you type their first letters. The list shows the type of each column
+  ([#347](https://github.com/pintaildb/pintaildb/pull/347)).
+- In the shell, `.edit` (or `\e`) opens a statement in your text editor and brings it back to the prompt, and `.history` lists
+  earlier commands, of which the shell now keeps 1000 instead of 100
+  ([#396](https://github.com/pintaildb/pintaildb/pull/396)).
+- After each statement typed at the shell's prompt, a line says how many rows it gave or wrote and how long it took, such as
+  `5 rows inserted in 3 ms`. `.status off` turns it off ([#395](https://github.com/pintaildb/pintaildb/pull/395)).
+- A long result at the prompt opens in a pager, `less` or what `PAGER` names, so that you can scroll and search it.
+  `.pager off` turns this off; `.pager` did nothing until now
+  ([#393](https://github.com/pintaildb/pintaildb/pull/393)).
+- The shell's prompt shows the database in use, and `*` while a transaction is open: `shop* D `. `.prompt` sets another one;
+  it did nothing until now ([#394](https://github.com/pintaildb/pintaildb/pull/394)).
 - The shell shows a picture of a pintail when it starts in a terminal with colors. `.startup_text version` or
   `.startup_text none` in `~/.pintaildbrc` turns it off; the command did nothing until now
   ([#344](https://github.com/pintaildb/pintaildb/pull/344)).
 
 ### Performance
 
+- On Macs with Apple silicon, the shell starts the GPU in the background when you open a database file of 256 MB or more at its
+  prompt, so your first large query doesn't wait for it: TPC-H Q1 at scale factor 10 takes 75 ms instead of 117 with 8 threads
+  ([#343](https://github.com/pintaildb/pintaildb/pull/343)).
 - On Macs with Apple silicon, large aggregates over a table in a database file use the GPU from their first run on, where that
   is faster: the first run of TPC-H Q1 at scale 10 takes 168 instead of 759 ms
   with one thread, and 110 instead of 147 with eight
@@ -43,6 +67,10 @@
   with many groups could take many times the limit before; now its groups go to files. Where they can't, because
   `temp_directory` is empty, a query that finished before by passing a low limit can now end with `Out of Memory`; a higher limit
   helps. Rows with long texts that go to files, of groups and of joins, also wait in much less memory for it.
+- A database file of DuckDB 1.5 could be changed only once and was read-only after that ("This database can only be read"), if a view,
+  macro, generated column, `DEFAULT` or `CHECK` in it casts to an `ENUM` with its values, such as `x::ENUM('a', 'b')`, or, in a file
+  with storage version v1.5.0, to an array of fixed size, such as `x::FLOAT[3]`. No rows were lost: opening the file with this version
+  repairs it ([#375](https://github.com/pintaildb/pintaildb/pull/375)).
 
 ### Documentation
 
