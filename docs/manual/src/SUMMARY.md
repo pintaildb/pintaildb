@@ -53,6 +53,7 @@
 - [SELECT](sql/select.md)
 - [Joins](sql/joins.md)
 - [Window functions](sql/window.md)
+- [Patterns across rows (MATCH_RECOGNIZE)](sql/match-recognize.md)
 - [PIVOT and UNPIVOT](sql/pivot.md)
 - [Machine learning](sql/machine-learning.md)
   - [Linear regression](sql/ml/linear-regression.md)
