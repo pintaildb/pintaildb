@@ -757,8 +757,13 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token], settings: &Settings) -> Cow
         (named && !CLAUSE_WORDS.contains(&lower(alias).as_str()) && text(alias + 1) != "(").then_some((close, alias))
     };
     // string_to_array in FROM, which only Postgres has: there, the alias of a function is its column too
-    let arrays_in_from = (0..significant.len())
-        .any(|k| lower(k) == "string_to_array" && text(k + 1) == "(" && in_from(k) && function_alias(k).is_some());
+    let arrays_in_from = (0..significant.len()).any(|k| {
+        lower(k) == "string_to_array"
+            && text(k + 1) == "("
+            && in_from(k)
+            && text(k - 1) != "."
+            && function_alias(k).is_some()
+    });
     // what goes behind a token further on
     let mut behind: HashMap<usize, String> = HashMap::new();
     // parse_ident, which only Postgres has, comes with Postgres' names of types
@@ -781,6 +786,7 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token], settings: &Settings) -> Cow
         // → FROM generate_series(1, 2) AS i(i), (SELECT string_to_array(x, ',')) s(s)
         if arrays_in_from
             && matches!(word.as_str(), "string_to_array" | "generate_series")
+            && text(k - 1) != "."
             && text(k + 1) == "("
             && in_from(k)
             && let Some((close, alias)) = function_alias(k)
@@ -1031,6 +1037,7 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token], settings: &Settings) -> Cow
         }
         k += 1;
     }
+    debug_assert!(behind.is_empty(), "not written: {behind:?} in {statement}");
     if edits.is_empty() {
         return Cow::Borrowed(statement);
     }
@@ -1285,7 +1292,32 @@ mod tests {
             sql("SELECT s[i] FROM generate_series(1, 2) as i, string_to_array('a,b', ',') s WHERE true"),
             "SELECT s[i] FROM generate_series(1, 2) as i(i), (SELECT string_to_array('a,b', ',')) s(s) WHERE true"
         );
+        // what is rewritten inside the brackets doesn't swallow the one that closes them
+        for (argument, rewritten) in [
+            (
+                "current_setting('search_path')",
+                "coalesce(nullif(current_setting('search_path'), ''), current_schema())",
+            ),
+            ("current_setting('server_version_num')", "'160000'"),
+            ("x::pg_catalog.text", "x::text"),
+            ("'t'::regclass", "pg_regclass('t')"),
+            ("pg_catalog.pg_get_userbyid(10)", "pg_get_userbyid(10)"),
+            (
+                "(SELECT max(relname) FROM pg_class)",
+                "(SELECT max(relname) FROM pg_class() AS pg_class)",
+            ),
+        ] {
+            assert_eq!(
+                sql(&format!("SELECT s[1] FROM string_to_array({argument}, ',') s")),
+                format!("SELECT s[1] FROM (SELECT string_to_array({rewritten}, ',')) s(s)")
+            );
+            assert_eq!(
+                sql(&format!("SELECT s[1] FROM string_to_array(',', {argument}) AS s, t")),
+                format!("SELECT s[1] FROM (SELECT string_to_array(',', {rewritten})) AS s(s), t")
+            );
+        }
         for unchanged in [
+            "SELECT s FROM main.string_to_array('a', ',') s",
             "SELECT generate_series FROM generate_series(1, 2) AS i",
             "SELECT 1, string_to_array('a,b', ',') s FROM t",
             "SELECT * FROM t JOIN u ON t.a = u.a WHERE x IN (1, 2) ORDER BY 1, string_to_array(b, ',') s",
