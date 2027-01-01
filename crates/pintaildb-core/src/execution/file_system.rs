@@ -191,6 +191,7 @@ impl FileReader {
     /// [`FileReader::open`] of a SQLite database, without closing the file afterwards: that would take from SQLite the
     /// locks it holds in this process ([`crate::storage::sqlite_files`]).
     pub fn open_sqlite(path: &str) -> Result<Self> {
+        check_access(path)?;
         if pintaildb_common::file_system::is_remote(path) || !std::path::Path::new(path).is_file() {
             return Self::open(path);
         }

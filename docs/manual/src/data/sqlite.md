@@ -119,6 +119,34 @@ same process. Don't read or copy the database file itself in that program while 
 example with `read_blob`: that does close it, and another program could then write at the same time and damage the
 database.
 
+## With file access turned off
+
+With `enable_external_access` off, SQLite files are refused like other files. This includes a database that was
+attached before, since each query on it reads the file. To keep one readable, on a server for example, allow its path first:
+
+```sql
+ATTACH 'shop.db' AS shop (TYPE sqlite);
+SET allowed_paths = ['shop.db'];
+SET enable_external_access = false;
+SELECT count(*) FROM shop.items;
+```
+
+```text
+┌──────────────┐
+│ count_star() │
+│    int64     │
+├──────────────┤
+│            2 │
+└──────────────┘
+```
+
+Its write-ahead log is read along with it and needs no entry of its own.
+
+`allowed_paths` lets queries write to a file as well as read it: `COPY ... TO 'shop.db'` would replace the database. Let
+PintailDB run as a system user that may only read the file if others can send it queries.
+
+`pintaildb -safe shop.db` turns file access off after opening the database, so its tables are refused too.
+
 ## What is not read
 
 - **Views, virtual tables** (such as FTS5 and R-Tree) **and triggers.** They are not listed.

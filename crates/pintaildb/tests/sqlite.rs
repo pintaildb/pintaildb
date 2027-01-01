@@ -476,14 +476,67 @@ fn errors() {
 }
 
 #[test]
+fn log_of_a_file_that_may_be_read() {
+    // only the database is allowed: its log is read with it, never left out
+    let directory = copies("allowed", &["wal.db", "wal.db-wal", "types.db"]);
+    let file = directory.join("wal.db");
+    let mut con = connect();
+    con.query(&format!("SET allowed_paths = ['{}']", file.display()))
+        .unwrap();
+    con.query("SET enable_external_access = false").unwrap();
+    let rows_of = |con: &mut Connection, from: &str| rows(con, &format!("SELECT count(*) FROM {from}"));
+    assert_eq!(rows_of(&mut con, &scan(&file, "t")), ["3"]);
+    con.query(&format!("ATTACH '{}' AS s", file.display())).unwrap();
+    assert_eq!(rows_of(&mut con, "s.t"), ["3"]);
+    let message = error(
+        &mut con,
+        &format!("FROM {}", scan(&directory.join("types.db"), "kinds")),
+    );
+    assert!(message.contains("Permission"), "{message}");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn attached_before_access_was_turned_off() {
+    let mut con = connect();
+    con.query(&format!("ATTACH '{}' AS s", data("types.db").display()))
+        .unwrap();
+    con.query("SET enable_external_access = false").unwrap();
+    // a view over a file reads it with each query, as one over a CSV file does
+    for sql in ["FROM s.kinds", "DESCRIBE s.kinds", "DESCRIBE FROM s.kinds"] {
+        let message = error(&mut con, sql);
+        assert!(message.contains("Permission"), "{sql}: {message}");
+    }
+
+    // allowed_paths, which has to be set before access is turned off, keeps it readable
+    let mut con = connect();
+    let file = data("types.db");
+    con.query(&format!("ATTACH '{}' AS s", file.display())).unwrap();
+    con.query(&format!("SET allowed_paths = ['{}']", file.display()))
+        .unwrap();
+    con.query("SET enable_external_access = false").unwrap();
+    assert_eq!(rows(&mut con, "SELECT count(*) FROM s.kinds"), ["4"]);
+}
+
+#[test]
 fn files_that_may_not_be_read() {
     let mut con = connect();
     con.query("SET enable_external_access = false").unwrap();
-    for sql in [
-        format!("FROM {}", scan(&data("types.db"), "kinds")),
-        format!("ATTACH '{}' AS s", data("types.db").display()),
-    ] {
-        let message = error(&mut con, &sql);
-        assert!(message.contains("Permission"), "{message}");
+    // one that is missing gives the same error, so that none tells which files there are
+    for file in [data("types.db"), data("missing.db")] {
+        let (from, path) = (scan(&file, "kinds"), file.display().to_string());
+        for sql in [
+            format!("FROM {from}"),
+            format!("DESCRIBE FROM {from}"),
+            format!("CREATE VIEW v AS FROM {from}"),
+            format!("ATTACH '{path}' AS s"),
+            format!("ATTACH '{path}' AS s (TYPE sqlite)"),
+            format!("ATTACH '{path}' AS s (TYPE sqlite, ALL_VARCHAR, READ_ONLY)"),
+            format!("ATTACH 'sqlite:{path}' AS s"),
+        ] {
+            let message = error(&mut con, &sql);
+            let refused = format!("Permission Error: Cannot access file \"{path}\"");
+            assert!(message.starts_with(&refused), "{sql}: {message}");
+        }
     }
 }

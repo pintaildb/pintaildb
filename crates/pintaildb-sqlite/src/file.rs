@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use pintaildb_common::file_system::{FileSystem, is_remote};
 use pintaildb_common::{Error, ErrorKind, Result};
-use pintaildb_core::execution::file_system::{FileReader, file_system, opener};
+use pintaildb_core::execution::file_system::{FileReader, file_system, opener, with_database_files};
 
 pub const MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// The first bytes of a rollback journal that has something to roll back.
@@ -280,8 +280,8 @@ fn real_path(path: &str) -> String {
     std::fs::canonicalize(path).map_or_else(|_| path.to_string(), |real| real.to_string_lossy().into_owned())
 }
 
-/// The size of a log or journal, 0 if there is none. One that may not be read is not taken for none: that would leave
-/// out what it holds.
+/// The size of a log or journal beside a database that may be read, 0 if there is none. One that may not be read is
+/// not taken for none: that would leave out what it holds.
 fn size_beside(path: &str) -> Result<u64> {
     if is_remote(path) {
         return Ok(file_system().stats(path, &*opener())?.map_or(0, |stats| stats.size));
@@ -327,7 +327,7 @@ fn check_journal(path: &str, real_path: &str) -> std::result::Result<(), Failure
         )))
     };
     let mut magic = [0u8; 8];
-    let reader = FileReader::open(&journal).map_err(beside_failure)?;
+    let reader = with_database_files(|| FileReader::open(&journal)).map_err(beside_failure)?;
     match reader.read_exact_at(&mut magic, 0) {
         Ok(()) if magic != JOURNAL_MAGIC => Ok(()),
         _ => Err(busy()),
@@ -358,7 +358,7 @@ impl Wal {
         if size_beside(&log)? < WAL_HEADER_SIZE as u64 {
             return Ok(None);
         }
-        let reader = FileReader::open(&log).map_err(beside_failure)?;
+        let reader = with_database_files(|| FileReader::open(&log)).map_err(beside_failure)?;
         let failed = |e: std::io::Error| Failure::Busy(io_error(format!("Cannot read \"{log}\": {e}")));
         let mut header = [0u8; WAL_HEADER_SIZE];
         reader.read_exact_at(&mut header, 0).map_err(failed)?;

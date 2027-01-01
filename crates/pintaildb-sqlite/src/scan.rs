@@ -37,6 +37,12 @@ fn read_table(file: &SqliteFile, name: &str, all_varchar: bool) -> Result<Table>
 }
 
 impl TableUdf for SqliteScan {
+    fn files(&self, input: &TableUdfBindInput) -> Vec<String> {
+        // the second argument is the table
+        let path = input.parameters.first().filter(|path| !path.is_null());
+        path.and_then(|path| path.try_to_string().ok()).into_iter().collect()
+    }
+
     fn bind(&self, input: TableUdfBindInput) -> Result<TableUdfBinding> {
         if input.parameters.iter().any(Value::is_null) {
             return Err(Error::new(
