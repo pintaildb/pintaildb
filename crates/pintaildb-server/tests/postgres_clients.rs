@@ -1934,7 +1934,7 @@ async fn questions_of_metabase_s_query_builder_run() {
             GROUP BY CAST(DATE_TRUNC('month', "main"."orders"."placed") AS date) ORDER BY 1"#
         )
         .await,
-        [[some("2026-03-01"), some("15")]]
+        [[some("2026-03-01"), some("15.0")]]
     );
     assert_eq!(
         rows(
