@@ -1554,15 +1554,13 @@ pub fn estimated_bytes(chunk: &DataChunk) -> usize {
             let ty: &LogicalType = column.logical_type();
             match ty.physical_type() {
                 PhysicalType::Varchar => {
-                    let mut flat = column.clone();
-                    flat.flatten(count);
-                    let strings = flat.data::<StringT>();
-                    let heap: usize = strings
-                        .iter()
-                        .take(count)
-                        .map(|s| s.len())
-                        .filter(|&len| len > StringT::INLINE_LENGTH)
-                        .sum();
+                    let mut heap = 0;
+                    column.each_str(count, |_, text| {
+                        let length = text.map_or(0, <[u8]>::len);
+                        if length > StringT::INLINE_LENGTH {
+                            heap += length;
+                        }
+                    });
                     count * std::mem::size_of::<StringT>() + heap
                 }
                 PhysicalType::List | PhysicalType::Struct | PhysicalType::Array => count * 64,
