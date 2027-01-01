@@ -204,3 +204,34 @@ fn others_and_the_next_merge_find_them() {
         }
     }
 }
+
+/// Where a condition limits the keys that are looked at, the rows of the MERGE before have to be among them: it would add
+/// them again.
+#[test]
+fn the_same_merge_again_adds_nothing() {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("merge_new_again.db");
+    for (source, condition) in [
+        ("SELECT i FROM range(50, 53) r(i)", "k = i AND k >= 20"),
+        ("SELECT i FROM range(50, 53) r(i) WHERE i >= 50", "k = i"),
+        ("SELECT 50 AS i", "k = 50"),
+        ("SELECT i FROM range(50, 53) r(i)", "k = i"),
+    ] {
+        for path in [None, path.to_str()] {
+            if let Some(path) = path {
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(format!("{path}.wal"));
+            }
+            let mut connection = open(path);
+            rows(&mut connection, "CREATE TABLE t AS SELECT i AS k FROM range(10) r(i)");
+            let merge = format!("MERGE INTO t USING ({source}) ON {condition} WHEN NOT MATCHED THEN INSERT VALUES (i)");
+            assert_ne!(rows(&mut connection, &merge), ["0"], "{merge}");
+            assert_eq!(rows(&mut connection, &merge), ["0"], "{merge}");
+            if path.is_some() {
+                drop(connection);
+                connection = open(path);
+            }
+            let twice = "SELECT k FROM t GROUP BY k HAVING count(*) > 1";
+            assert!(rows(&mut connection, twice).is_empty(), "{merge}");
+        }
+    }
+}
