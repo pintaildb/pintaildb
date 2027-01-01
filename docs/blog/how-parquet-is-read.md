@@ -25,7 +25,7 @@ COPY (SELECT * FROM lineitem ORDER BY l_shipdate) TO 'sorted.parquet';
 Each file is 2.4 GB, compressed with Snappy. The first has 489 row groups and the second 485, of at most 122,880 rows each.
 
 All numbers below are from PintailDB 0.4.1 on a laptop with an Apple M1 Pro (8 cores, 16 GB). "Bytes read" is what the reader
-asked the file system for, taken from PintailDB's own log. Times are the median of three runs after one that is not counted, so
+asked the file system for, taken from PintailDB's own log. Times are the median of five runs after one that is not counted, so
 the file is already in the operating system's cache: they show the work of the reader, not the speed of the disk.
 
 ## Step 1: the footer
@@ -70,7 +70,7 @@ WHERE l_shipdate = DATE '1995-06-15';
 
 | File | Row groups read | Bytes read | Time, 1 thread |
 |---|---:|---:|---:|
-| `lineitem.parquet` (by order) | 489 of 489 | 489 MB | 439 ms |
+| `lineitem.parquet` (by order) | 489 of 489 | 489 MB | 426 ms |
 | `sorted.parquet` (by ship date) | 1 of 485 | 1.8 MB | 9 ms |
 
 The two files hold the same rows, and the answer is the same. In the first, every row group has orders from all years, so its
@@ -164,10 +164,10 @@ To see what the decoder is worth, turn it off with `SET parquet_native_decoder =
 
 | Query on `lineitem.parquet` | Own decoder | `parquet` crate |
 |---|---:|---:|
-| `sum(l_quantity)`: dictionary codes | 72 ms | 85 ms |
-| `sum(l_extendedprice)`: plain numbers | 365 ms | 438 ms |
-| `max(l_comment)`: long texts | 2,207 ms | 2,732 ms |
-| `max(l_comment)` of 0.6% of the rows | 1,291 ms | 2,676 ms |
+| `sum(l_quantity)`: dictionary codes | 66 ms | 82 ms |
+| `sum(l_extendedprice)`: plain numbers | 343 ms | 431 ms |
+| `max(l_comment)`: long texts | 2,151 ms | 2,679 ms |
+| `max(l_comment)` of 0.6% of the rows | 1,272 ms | 2,527 ms |
 
 ## Step 8: rows that are dropped early
 
@@ -182,7 +182,7 @@ WHERE l_shipdate < DATE '1992-03-01';
 The decoder runs the filter itself. It decodes `l_shipdate` for 2,048 rows, compares, and then builds values of `l_comment` only
 for the rows that passed. With several filters, each one looks only at the rows that the filters before it kept.
 
-It also shows the limit of this. 0.6% of the rows are kept, but the query takes 58% of the time of the one without a
+It also shows the limit of this. 0.6% of the rows are kept, but the query takes 59% of the time of the one without a
 filter, because a compressed page has to be decompressed whole, even for one row of it. Skipping rows inside a page saves work.
 Skipping the page or the row group saves much more, which is why steps 3 to 5 come first.
 
@@ -201,8 +201,8 @@ group by those codes and hands on one row per group. For 60 million rows, the `G
 of the 489 row groups. `l_quantity` has a dictionary as well, so the scan doesn't even look up its values. It counts how often each
 one occurs, and multiplies.
 
-This takes 148 ms on one thread. With `SET parquet_aggregate_in_scan = false`, when all rows are handed on, it takes
-311 ms. It applies to `count`, `sum` and `avg` of integers and decimals, grouped by text columns, without a filter.
+This takes 146 ms on one thread. With `SET parquet_aggregate_in_scan = false`, when all rows are handed on, it takes
+299 ms. It applies to `count`, `sum` and `avg` of integers and decimals, grouped by text columns, without a filter.
 
 ## All cores
 
@@ -211,9 +211,9 @@ keeps all cores busy, and a file with a single large one keeps one.
 
 | Query | 1 thread | 2 | 4 | 8 |
 |---|---:|---:|---:|---:|
-| `sum(l_extendedprice)` | 365 ms | 178 ms | 94 ms | 78 ms |
-| `max(l_comment)` | 2,207 ms | 1,096 ms | 572 ms | 462 ms |
-| TPC-H Q6: filters on three columns, and a sum | 779 ms | 403 ms | 211 ms | 185 ms |
+| `sum(l_extendedprice)` | 343 ms | 176 ms | 92 ms | 65 ms |
+| `max(l_comment)` | 2,151 ms | 1,085 ms | 557 ms | 392 ms |
+| TPC-H Q6: filters on three columns, and a sum | 762 ms | 397 ms | 205 ms | 147 ms |
 
 The step from 4 to 8 threads gives less than the ones before it. Two of this processor's eight cores are slower ones,
 and all of them share the same memory.
