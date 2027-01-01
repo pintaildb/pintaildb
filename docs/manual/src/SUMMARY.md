@@ -25,6 +25,7 @@
 - [C API](interfaces/c-api.md)
 - [Browser (WebAssembly)](interfaces/browser.md)
 - [Server](interfaces/server.md)
+  - [Connect dashboards and SQL tools](interfaces/connect-tools.md)
   - [Set up a cluster](interfaces/cluster.md)
   - [Set up a cluster with Docker](interfaces/cluster-docker.md)
 
