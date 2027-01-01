@@ -13,6 +13,7 @@
 - [Install](getting-started/install.md)
 - [Quick start](getting-started/quick-start.md)
 - [Tutorial: analyse a dataset](getting-started/tutorial.md)
+- [Troubleshooting](getting-started/troubleshooting.md)
 
 # Interfaces
 
