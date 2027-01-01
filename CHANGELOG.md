@@ -77,7 +77,7 @@
 ### Fixes
 
 - The shell no longer refuses a `MATCH_RECOGNIZE` whose pattern has a `?`, such as `PATTERN (a? b)`. It took the `?` for a
-  parameter.
+  parameter ([#505](https://github.com/pintaildb/pintaildb/pull/505)).
 
 ## 0.4.2
 
