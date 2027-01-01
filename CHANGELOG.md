@@ -62,6 +62,12 @@
   less memory
   ([#331](https://github.com/pintaildb/pintaildb/pull/331)).
 
+### Fixes
+
+- Database files that DuckDB left with changes still in their log now open when that log has a comment, a renamed view, a primary
+  key or unique constraint added to a table, a changed field of a `STRUCT` or an update of one, or a
+  changed table in a nested schema. They were refused until now.
+
 ### Documentation
 
 - The manual has a page on triggers: how to write one, with examples such as a log of changes, and what is not supported
