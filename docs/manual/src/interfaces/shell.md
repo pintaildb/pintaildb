@@ -261,7 +261,7 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 The shell also accepts these commands, which do nothing yet, so that scripts with them run: `.auto_format`, `.binary`, `.log`,
 `.maxbytes`, `.maxcellwidth`, `.progress_bar`, `.read_line_version` and `.render_errors`. At the prompt they say that they have no
 effect. `.connect_command`, `.manual`, `.multiline`, `.serve_command`, `.singleline`, `.ui_command` and `.web` fail with
-"unsupported in the current version of the CLI". `.help` and Tab name none of them; in version 0.4.2 they still do.
+"unsupported in the current version of the CLI". `.help` and Tab name none of them; in version 0.4.3 they still do.
 
 ### Long results: `.pager`
 
