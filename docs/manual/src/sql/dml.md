@@ -458,6 +458,11 @@ WHEN MATCHED THEN ERROR 'id ' || d.id || ' is already in stock';
 Constraint Error: Merge error condition WHEN MATCHED: id 1 is already in stock
 ```
 
+## Run a statement on every change
+
+A [trigger](triggers.md) runs a statement of yours whenever rows of a table are inserted, updated or deleted, for example to
+keep a log.
+
 ## Rows changed
 
 `INSERT`, `UPDATE`, `DELETE` and `MERGE` without `RETURNING` print nothing in the shell. To see how many rows
