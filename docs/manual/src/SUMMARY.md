@@ -14,6 +14,7 @@
 - [Install](getting-started/install.md)
 - [Quick start](getting-started/quick-start.md)
 - [Tutorial: analyse a dataset](getting-started/tutorial.md)
+- [Troubleshooting](getting-started/troubleshooting.md)
 
 # Interfaces
 
@@ -70,6 +71,7 @@
   - [Metrics](sql/ml/metrics.md)
 - [INSERT, UPDATE, DELETE and MERGE](sql/dml.md)
 - [CREATE, ALTER and DROP](sql/ddl.md)
+- [Triggers](sql/triggers.md)
 - [Databases and transactions](sql/databases.md)
 - [Other statements](sql/other.md)
 

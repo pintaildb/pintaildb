@@ -12,13 +12,13 @@ pintaildb
 ```
 
 ```text
-v0.4.2 (pintaildb)
+v0.4.3 (pintaildb)
 Enter ".help" for usage hints.
 D
 ```
 
-`D` is the prompt. Type a SQL statement, end it with `;` and press Enter. Type `.quit` to leave. A database
-in memory is gone when you quit.
+`D` is the prompt; a later version shows `memory>` instead. Type a SQL statement, end it with `;` and press Enter.
+Type `.quit` to leave. A database in memory is gone when you quit.
 
 To keep your data, give the shell a file name. The file is created if it does not exist:
 
