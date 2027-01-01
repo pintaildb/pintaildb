@@ -6382,8 +6382,10 @@ const RECOUNT_GROUP_BYTES: usize = 64;
 /// After how many rows for each group it is looked up in any case, as what is counted is an estimate.
 const RECOUNT_GROUP_ROWS: usize = 4;
 
-/// How many rows there are at least between two looks that the bytes don't ask for.
+/// How many rows there are at least between two looks that the bytes don't ask for: while the groups grow in number,
+/// and while they don't.
 const RECOUNT_ROWS: usize = 4 * STANDARD_VECTOR_SIZE;
+const RECOUNT_ROWS_OF_SAME: usize = 16 * STANDARD_VECTOR_SIZE;
 
 /// How far the input of an aggregate is, as one thread knows it when it takes a morsel of it.
 #[derive(Debug, Clone, Copy)]
@@ -6792,9 +6794,11 @@ impl PhysicalAggregate {
             groups_then,
             ..
         } = state.condensed;
-        let few_rows =
-            seen < RECOUNT_ROWS || seen < groups * RECOUNT_GROUP_ROWS && groups < groups_then + groups_then / 2;
-        if bytes < look_at.max(RECOUNT_BYTES).max(group_bytes) && few_rows {
+        let enough_rows = match groups < groups_then + groups_then / 2 {
+            true => RECOUNT_ROWS_OF_SAME.max(groups * RECOUNT_GROUP_ROWS),
+            false => RECOUNT_ROWS,
+        };
+        if bytes < look_at.max(RECOUNT_BYTES).max(group_bytes) && seen < enough_rows {
             return;
         }
         (state.condensed.rows, state.condensed.groups_then) = (0, groups);
