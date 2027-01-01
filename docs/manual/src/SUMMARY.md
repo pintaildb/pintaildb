@@ -6,6 +6,7 @@
 
 - [What is PintailDB](introduction/what-is-pintaildb.md)
 - [Features at a glance](introduction/features.md)
+- [How it works](introduction/how-it-works.md)
 - [Status and compatibility](introduction/status.md)
 
 # Getting started

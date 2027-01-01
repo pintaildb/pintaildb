@@ -50,6 +50,7 @@ apart until they commit, so a reader never sees half of a change. The database i
 
 ## Where to look next
 
+- [How it works](../introduction/how-it-works.md) in the manual follows a query with its plans, and explains memory and storage.
 - The [SQL reference](../sql/README.md) lists the statements and their options.
 - The [functions](../functions/README.md) are the built-in calls the binder checks.
 - The full design, with the crates and the data structures behind each step, is in

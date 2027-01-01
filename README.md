@@ -247,7 +247,8 @@ clients of the same engine, and they all run it in their own process.
 </picture>
 
 In the code, connections are `pintaildb-database`, parsing is `pintaildb-parser`, and the rest of the engine is
-`pintaildb-core`.
+`pintaildb-core`. [How it works](docs/manual/src/introduction/how-it-works.md) in the manual says more, and
+follows a query from the SQL to its result.
 
 A few ideas shape all of it:
 
