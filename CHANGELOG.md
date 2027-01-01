@@ -11,7 +11,9 @@
   `COMMIT`), make any change, and save it with `CHECKPOINT`. Comments that got lost don't come back.
 - DuckDB 1.0 and 1.2 can read large tables with list, array or map columns that PintailDB writes to files of storage versions 1.0
   and 1.2. They stopped with `Could not find node in column segment tree!` if the table had more than 122,880 rows. No rows were
-  lost. To repair a table in a file you already have, copy it to a new table with this version.
+  lost. To repair a table in a file you already have, copy it to a new table with this version. Do this before you use the table
+  in DuckDB 1.0 or 1.2 again: if rows are added to such a table that 0.3.5 or earlier wrote, they can show wrong lists without an
+  error. PintailDB and DuckDB 2.0.1 read it correctly.
 - `ROLLBACK` now also undoes `ALTER SEQUENCE ... OWNED BY`. Before, the sequence kept the new owner, and dropping that table deleted
   the sequence too.
 - `COMMENT ON COLUMN` works for a view in an attached database that isn't the current one. Since 0.3.0 it gave an error such as
