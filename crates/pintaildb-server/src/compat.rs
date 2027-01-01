@@ -17,7 +17,8 @@ use std::collections::HashMap;
 /// The Postgres version clients are told (`server_version`, `version()`); what PintailDB is goes after it.
 pub const POSTGRES_VERSION: &str = "16.0";
 
-/// The TEMP macros of a session.
+/// The TEMP macros of a session. The arguments of a macro are put into its text as the client wrote them, so a table in
+/// a macro that takes arguments needs an alias no client uses: with `c`, a client's `c.table_name` would mean it.
 pub const SETUP: &str = r#"
 CREATE OR REPLACE TEMP MACRO pg_get_userbyid(role_oid) AS 'pintaildb';
 CREATE OR REPLACE TEMP MACRO pg_encoding_to_char(encoding) AS 'UTF8';
@@ -39,6 +40,41 @@ CREATE OR REPLACE TEMP MACRO quote_ident(ident) AS
 CREATE OR REPLACE TEMP MACRO pg_regclass(rel_name) AS
     coalesce(TRY_CAST(rel_name AS BIGINT), (SELECT c.oid FROM pg_catalog.pg_class c
         WHERE c.relname = trim(regexp_extract(rel_name, '([^.]+)$', 1), '"') LIMIT 1));
+CREATE OR REPLACE TEMP MACRO pg_regclass_in_schema(rel_name) AS
+    (SELECT min(pintail_r.oid) FROM (
+            SELECT database_name, schema_name, table_name, table_oid AS oid FROM pintaildb_tables()
+            UNION ALL SELECT database_name, schema_name, view_name, view_oid FROM pintaildb_views()) pintail_r
+        WHERE pintail_r.database_name = pg_catalog.current_database()
+            AND quote_ident(pintail_r.schema_name) || '.' || quote_ident(pintail_r.table_name) = rel_name);
+CREATE OR REPLACE TEMP MACRO pg_format_value(kind, value) AS
+    CASE kind WHEN '%I' THEN quote_ident(value::VARCHAR)
+        WHEN '%L' THEN coalesce('''' || replace(value::VARCHAR, '''', '''''') || '''', 'NULL')
+        ELSE coalesce(value::VARCHAR, '') END;
+CREATE OR REPLACE TEMP MACRO pg_format(pattern, a) AS
+        string_split_regex(pattern, '%[sIL]')[1] || pg_format_value(regexp_extract_all(pattern, '%[sIL]')[1], a)
+        || coalesce(string_split_regex(pattern, '%[sIL]')[2], ''),
+    (pattern, a, b) AS
+        string_split_regex(pattern, '%[sIL]')[1] || pg_format_value(regexp_extract_all(pattern, '%[sIL]')[1], a)
+        || coalesce(string_split_regex(pattern, '%[sIL]')[2], '')
+        || pg_format_value(regexp_extract_all(pattern, '%[sIL]')[2], b)
+        || coalesce(string_split_regex(pattern, '%[sIL]')[3], '');
+CREATE OR REPLACE TEMP MACRO col_description(relation, column_no) AS
+    (SELECT min(pintail_c.comment) FROM pintaildb_columns() pintail_c
+        WHERE pintail_c.comment IS NOT NULL AND pintail_c.table_oid = relation AND pintail_c.column_index = column_no);
+CREATE OR REPLACE TEMP MACRO pg_column_type(data_type) AS
+    CASE WHEN data_type LIKE '%]' THEN 'text'
+        WHEN data_type LIKE 'DECIMAL%' OR data_type IN ('UBIGINT', 'HUGEINT', 'UHUGEINT') THEN 'numeric'
+        WHEN data_type IN ('TINYINT', 'SMALLINT', 'UTINYINT') THEN 'int2'
+        WHEN data_type IN ('INTEGER', 'USMALLINT') THEN 'int4'
+        WHEN data_type IN ('BIGINT', 'UINTEGER') THEN 'int8'
+        WHEN data_type = 'BOOLEAN' THEN 'bool'
+        WHEN data_type = 'FLOAT' THEN 'float4'
+        WHEN data_type = 'DOUBLE' THEN 'float8'
+        WHEN data_type = 'BLOB' THEN 'bytea'
+        WHEN data_type = 'TIMESTAMP WITH TIME ZONE' THEN 'timestamptz'
+        WHEN data_type IN ('TIMESTAMP', 'TIMESTAMP_S', 'TIMESTAMP_MS', 'TIMESTAMP_NS') THEN 'timestamp'
+        WHEN data_type IN ('VARCHAR', 'DATE', 'TIME', 'INTERVAL', 'UUID') THEN lower(data_type)
+        ELSE 'text' END;
 CREATE OR REPLACE TEMP MACRO pg_partition_ancestors(relation) AS NULL::BIGINT;
 CREATE OR REPLACE TEMP MACRO pg_get_triggerdef(trigger_oid) AS NULL, (trigger_oid, pretty) AS NULL;
 CREATE OR REPLACE TEMP MACRO pg_get_viewdef(view_oid) AS
@@ -112,6 +148,43 @@ CREATE OR REPLACE TEMP MACRO pg_get_keywords() AS TABLE
     FROM pintaildb_keywords();
 CREATE OR REPLACE TEMP MACRO pg_index() AS TABLE
     SELECT *, false AS indnullsnotdistinct FROM pg_catalog.pg_index;
+CREATE OR REPLACE TEMP MACRO pg_constraint() AS TABLE
+    WITH known AS MATERIALIZED (
+        SELECT *, table_oid * 1000000 + constraint_index AS oid,
+            list_transform(constraint_column_names, lambda pintail_x: lower(pintail_x)) AS names,
+            list_transform(referenced_column_names, lambda pintail_x: lower(pintail_x)) AS referenced_names
+        FROM pintaildb_constraints()),
+    -- a foreign key references the columns of a primary key or a unique constraint
+    referenced AS (
+        SELECT f.database_oid, f.oid, min(u.table_oid) AS confrelid,
+            min(list_transform(f.referenced_names,
+                lambda pintail_x: u.constraint_column_indexes[list_position(u.names, pintail_x)] + 1)) AS confkey
+        FROM known f JOIN known u ON u.database_oid = f.database_oid AND u.schema_oid = f.schema_oid
+            AND lower(u.table_name) = lower(f.referenced_table) AND list_sort(u.names) = list_sort(f.referenced_names)
+        WHERE f.constraint_type = 'FOREIGN KEY' AND u.constraint_type IN ('PRIMARY KEY', 'UNIQUE')
+        GROUP BY f.database_oid, f.oid)
+    SELECT k.oid, k.constraint_text AS conname, k.schema_oid AS connamespace,
+        CASE k.constraint_type WHEN 'CHECK' THEN 'c' WHEN 'UNIQUE' THEN 'u' WHEN 'PRIMARY KEY' THEN 'p'
+            WHEN 'FOREIGN KEY' THEN 'f' ELSE 'x' END AS contype,
+        k.constraint_check_mode = 'DEFERRED' AS condeferrable, k.constraint_check_mode = 'DEFERRED' AS condeferred,
+        true AS convalidated, k.table_oid AS conrelid, 0 AS contypid, 0 AS conindid, 0 AS conparentid,
+        coalesce(r.confrelid, 0) AS confrelid, NULL AS confupdtype, NULL AS confdeltype, NULL AS confmatchtype,
+        true AS conislocal, 0 AS coninhcount, false AS connoinherit,
+        list_transform(k.constraint_column_indexes, lambda pintail_x: pintail_x + 1) AS conkey, r.confkey,
+        NULL AS conpfeqop, NULL AS conppeqop, NULL AS conffeqop, NULL AS conexclop, k.expression AS conbin
+    FROM known k LEFT JOIN referenced r ON r.database_oid = k.database_oid AND r.oid = k.oid;
+CREATE OR REPLACE TEMP MACRO pg_description() AS TABLE
+    SELECT * REPLACE (pg_regclass('pg_class') AS classoid) FROM pg_catalog.pg_description WHERE description IS NOT NULL;
+CREATE OR REPLACE TEMP MACRO pg_stat_user_tables() AS TABLE
+    SELECT t.table_oid AS relid, t.schema_name AS schemaname, t.table_name AS relname, 0::BIGINT AS seq_scan,
+        0::BIGINT AS seq_tup_read, 0::BIGINT AS idx_scan, 0::BIGINT AS idx_tup_fetch, 0::BIGINT AS n_tup_ins,
+        0::BIGINT AS n_tup_upd, 0::BIGINT AS n_tup_del, t.estimated_size::BIGINT AS n_live_tup, 0::BIGINT AS n_dead_tup,
+        NULL::TIMESTAMPTZ AS last_vacuum, NULL::TIMESTAMPTZ AS last_autovacuum, NULL::TIMESTAMPTZ AS last_analyze,
+        NULL::TIMESTAMPTZ AS last_autoanalyze
+    FROM pintaildb_tables() t WHERE NOT t.internal AND t.database_name = pg_catalog.current_database();
+CREATE OR REPLACE TEMP MACRO information_schema_columns() AS TABLE
+    SELECT * REPLACE ('pg_catalog' AS udt_schema, pg_column_type(data_type) AS udt_name, 'NO' AS is_identity)
+    FROM information_schema.columns;
 CREATE OR REPLACE TEMP MACRO pg_stat_activity() AS TABLE
     SELECT NULL::BIGINT AS datid, NULL::VARCHAR AS datname, NULL::INTEGER AS pid, NULL::VARCHAR AS usename,
         NULL::VARCHAR AS application_name, NULL::VARCHAR AS state, NULL::VARCHAR AS query
@@ -127,7 +200,10 @@ const TABLES: &[&str] = &[
     "pg_attribute",
     "pg_index",
     "pg_settings",
+    "pg_constraint",
+    "pg_description",
     "pg_stat_activity",
+    "pg_stat_user_tables",
 ];
 
 /// The catalog tables PintailDB has nothing for, with their Postgres columns: each is an empty table macro, so the
@@ -181,6 +257,10 @@ const EMPTY_TABLES: &[(&str, &str)] = &[
     (
         "pg_rewrite",
         "oid BIGINT, rulename VARCHAR, ev_class BIGINT, ev_type VARCHAR, ev_enabled VARCHAR, is_instead BOOLEAN, ev_qual VARCHAR, ev_action VARCHAR",
+    ),
+    (
+        "pg_matviews",
+        "schemaname VARCHAR, matviewname VARCHAR, matviewowner VARCHAR, tablespace VARCHAR, hasindexes BOOLEAN, ispopulated BOOLEAN, definition VARCHAR",
     ),
     (
         "pg_rules",
@@ -494,9 +574,26 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token]) -> Cow<'a, str> {
     let significant: Vec<usize> = (0..tokens.len()).filter(|&i| !tokens[i].is_blank()).collect();
     let text = |k: usize| significant.get(k).map_or("", |&i| tokens[i].text(statement));
     let lower = |k: usize| text(k).to_ascii_lowercase();
+    // a name as the catalog has it: tools such as Metabase quote every one ("pg_catalog"."pg_class")
+    let ident = |k: usize| match text(k).strip_prefix('"').and_then(|name| name.strip_suffix('"')) {
+        Some(name) => name.to_string(),
+        None => lower(k),
+    };
+    // a view keeps its text, and must work where the TEMP macros are not
+    let keeps_text = lower(0) == "create";
+    // the AS of each CAST(format(...) AS regclass), which goes with its type
+    let mut casts: Vec<usize> = Vec::new();
     // (start, end, replacement) in `statement`, in order
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let span = |from: usize, to: usize| (tokens[significant[from]].start, tokens[significant[to]].end);
+    // the ")" of the "(" at `open`
+    let closing = |open: usize| {
+        let mut depth = 0;
+        (open..significant.len()).find(|&j| {
+            depth += i32::from(text(j) == "(") - i32::from(text(j) == ")");
+            depth == 0
+        })
+    };
     let mut k = 0;
     while k < significant.len() {
         let word = lower(k);
@@ -565,6 +662,42 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token]) -> Cow<'a, str> {
             k = close + 1;
             continue;
         }
+        // CAST(format('%I.%I', schema, name) AS regclass) → pg_regclass_in_schema(format(...))
+        if word == "cast"
+            && !keeps_text
+            && text(k + 1) == "("
+            && lower(k + 2) == "format"
+            && let Some(close) = closing(k + 1)
+            && lower(close - 1) == "regclass"
+            && lower(close - 2) == "as"
+        {
+            let (start, end) = span(k, k);
+            edits.push((start, end, "pg_regclass_in_schema".into()));
+            casts.push(close - 2);
+            k += 1;
+            continue;
+        }
+        if casts.last() == Some(&k) {
+            casts.pop();
+            let (start, end) = span(k, k + 1);
+            edits.push((start, end, String::new()));
+            k += 2;
+            continue;
+        }
+        // format('%s', x) → pg_format('%s', x): PintailDB's own format has {} where Postgres has %s, %I and %L
+        if word == "format"
+            && !keeps_text
+            && text(k + 1) == "("
+            && (k == 0 || text(k - 1) != ".")
+            && text(k + 2).starts_with('\'')
+            && ["%s", "%I", "%L"].iter().any(|kind| text(k + 2).contains(kind))
+            && !text(k + 2).contains('{')
+        {
+            let (start, end) = span(k, k);
+            edits.push((start, end, "pg_format".into()));
+            k += 1;
+            continue;
+        }
         // CAST(x AS pg_catalog.text) → CAST(x AS text); CAST(x AS regclass) → CAST(x AS BIGINT)
         if word == "as" {
             let qualified = lower(k + 1) == "pg_catalog" && text(k + 2) == ".";
@@ -583,9 +716,9 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token]) -> Cow<'a, str> {
                 continue;
             }
         }
-        let qualified = word == "pg_catalog" && text(k + 1) == "." && k + 2 < significant.len();
+        let qualified = ident(k) == "pg_catalog" && text(k + 1) == "." && k + 2 < significant.len();
         let (name_at, from) = if qualified { (k + 2, k) } else { (k, k) };
-        let name = lower(name_at);
+        let name = ident(name_at);
         let after_dot = !qualified && k > 0 && text(k - 1) == ".";
         let called = text(name_at + 1) == "(";
         // pg_catalog.pg_class.relname → pg_class.relname: the table may have become pg_class()
@@ -596,7 +729,8 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token]) -> Cow<'a, str> {
             continue;
         }
         // information_schema._pg_expandarray( → _pg_expandarray(
-        if word == "information_schema" && text(k + 1) == "." && lower(k + 2) == "_pg_expandarray" {
+        let in_information_schema = ident(k) == "information_schema" && text(k + 1) == ".";
+        if in_information_schema && ident(k + 2) == "_pg_expandarray" {
             let (start, end) = span(k, k + 2);
             edits.push((start, end, "_pg_expandarray".into()));
             k += 3;
@@ -627,7 +761,14 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token]) -> Cow<'a, str> {
             k += 1;
             continue;
         }
-        if !after_dot && is_table(&name) && !called && text(name_at + 1) != "." {
+        // information_schema.columns → information_schema_columns(), which also names the Postgres types
+        let columns = in_information_schema && !keeps_text && !after_dot && ident(k + 2) == "columns";
+        let (name_at, name, function) = if columns {
+            (k + 2, "columns".to_string(), "information_schema_columns".to_string())
+        } else {
+            (name_at, name.clone(), name)
+        };
+        if !after_dot && (columns || is_table(&name)) && text(name_at + 1) != "(" && text(name_at + 1) != "." {
             // a table, where a FROM or JOIN names one
             let previous = if from > 0 { lower(from - 1) } else { String::new() };
             if matches!(previous.as_str(), "from" | "join" | ",") {
@@ -638,9 +779,9 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token]) -> Cow<'a, str> {
                         && !CLAUSE_WORDS.contains(&next.as_str()));
                 let (start, end) = span(from, name_at);
                 let call = if aliased {
-                    format!("{name}()")
+                    format!("{function}()")
                 } else {
-                    format!("{name}() AS {name}")
+                    format!("{function}() AS {name}")
                 };
                 edits.push((start, end, call));
                 k = name_at + 1;
@@ -858,6 +999,44 @@ mod tests {
         ] {
             assert_eq!(sql(unchanged), unchanged);
         }
+    }
+
+    #[test]
+    fn quoted_catalog_names_are_found() {
+        assert_eq!(
+            sql(
+                r#"SELECT "pg_catalog"."pg_get_expr"(a, b) FROM "pg_catalog"."pg_class" AS "c" JOIN "pg_constraint" ON true"#
+            ),
+            r#"SELECT "pg_get_expr"(a, b) FROM pg_class() AS "c" JOIN pg_constraint() AS pg_constraint ON true"#
+        );
+        assert_eq!(
+            sql(r#"SELECT ("information_schema"."_pg_expandarray"(k))."n" FROM "information_schema"."columns" AS "c""#),
+            r#"SELECT (_pg_expandarray(k))."n" FROM information_schema_columns() AS "c""#
+        );
+        assert_eq!(
+            sql("SELECT columns.udt_name FROM information_schema.columns WHERE true"),
+            "SELECT columns.udt_name FROM information_schema_columns() AS columns WHERE true"
+        );
+        for unchanged in [
+            r#"SELECT "PG_CLASS" FROM "PG_CLASS""#,
+            "SELECT * FROM information_schema.tables",
+            "CREATE VIEW v AS SELECT format('%s', column_name) FROM information_schema.columns",
+            "CREATE VIEW v AS SELECT CAST(format('%I.%I', a, b) AS regclass)",
+        ] {
+            assert_eq!(sql(unchanged), unchanged);
+        }
+    }
+
+    #[test]
+    fn format_with_percent_signs_is_postgres_s() {
+        assert_eq!(
+            sql("SELECT FORMAT('%I.%I', a, b), format('{} %s', a), format('{}', a), s.format('%s')"),
+            "SELECT pg_format('%I.%I', a, b), format('{} %s', a), format('{}', a), s.format('%s')"
+        );
+        assert_eq!(
+            sql("SELECT CAST(CAST(format('%I.%I', CAST(s AS TEXT), t) AS REGCLASS) AS OID), x"),
+            "SELECT CAST(pg_regclass_in_schema(pg_format('%I.%I', CAST(s AS TEXT), t) ) AS OID), x"
+        );
     }
 
     #[test]
