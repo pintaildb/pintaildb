@@ -63,7 +63,8 @@ for name, objective, label, more in cases:
         stop = {"callbacks": [lgb.early_stopping(3, verbose=False)]} if hasattr(lgb, "early_stopping") else {}
         stop = stop if int(version.split(".")[0]) >= 4 else {"early_stopping_rounds": 3, "verbose_eval": False}
         model = lgb.train(parameters, train, 60, valid_sets=[lgb.Dataset(X[200:], label[200:], reference=train)], **stop)
-        assert model.best_iteration < model.current_iteration()
+        # (some versions drop the trees after the best one at once, others when the file is written)
+        assert 0 < model.best_iteration < 60, model.best_iteration
     else:
         model = lgb.train(parameters, lgb.Dataset(X, label, feature_name=names), 4)
     path = os.path.join(folder, f"{version}_{name}.txt")
