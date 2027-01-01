@@ -5,9 +5,9 @@ use crate::Shell;
 use crate::highlight::{HighlightElementType, PrintColor, PrintIntensity, terminal_code};
 use pintaildb_common::render_width::render_width;
 
-/// The prompt until `.prompt` sets another: `shop D `, and `shop* D ` in a transaction.
+/// The prompt until `.prompt` sets another: `shop> `, and `shop*> ` in a transaction.
 pub const DEFAULT_PROMPT: &str = "{max_length:50}{highlight_element:prompt}{setting:current_database_and_schema}\
-     {setting:transaction}{color:reset} D ";
+     {setting:transaction}{color:reset}> ";
 const DEFAULT_CONTINUATION: &str = "‣ ";
 
 const SETTINGS: [&str; 4] = [
@@ -17,7 +17,7 @@ const SETTINGS: [&str; 4] = [
     "transaction",
 ];
 /// What a text too long ends with.
-const CUT: &str = "... D ";
+const CUT: &str = "...> ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Part {
@@ -43,9 +43,9 @@ pub struct Prompt {
 impl Default for Prompt {
     fn default() -> Self {
         Self::parse(DEFAULT_PROMPT).unwrap_or_else(|_| Self {
-            template: "D ".into(),
+            template: "> ".into(),
             continuation: DEFAULT_CONTINUATION.into(),
-            parts: vec![Part::Text("D ".into())],
+            parts: vec![Part::Text("> ".into())],
             max_length: None,
         })
     }
@@ -307,15 +307,15 @@ mod tests {
     fn a_long_text_is_cut() {
         let mut shown = Shown::default();
         shown.add("0123456789abcdef", Some(12));
-        shown.add(" D ", Some(12));
-        assert_eq!(shown.plain, "012345... D ");
+        shown.add("> ", Some(12));
+        assert_eq!(shown.plain, "0123456...> ");
         let mut shown = Shown::default();
         shown.add("数据库数据库数据库", Some(12));
-        assert_eq!(shown.plain, "数据库... D ");
+        assert_eq!(shown.plain, "数据库...> ");
         let mut shown = Shown::default();
         shown.add("shop", Some(12));
-        shown.add(" D ", Some(12));
-        assert_eq!(shown.plain, "shop D ");
+        shown.add("> ", Some(12));
+        assert_eq!(shown.plain, "shop> ");
     }
 
     #[test]
