@@ -662,10 +662,10 @@ In version 0.4.2, each line is fixed once you press Enter; this comes with a lat
 `.save NAME` keeps the last statement you typed, and `.run NAME` runs it again, also in a later session and on another database:
 
 ```text,no-check
-shop D SELECT count(*) AS items FROM items;
-shop D .save item_count
+shop> SELECT count(*) AS items FROM items;
+shop> .save item_count
 Saved item_count: SELECT count(*) AS items FROM items;
-shop D .run item_count
+shop> .run item_count
 ```
 
 `.run` alone lists the saved queries, and Tab completes their names. `.save --replace NAME` overwrites one, and
