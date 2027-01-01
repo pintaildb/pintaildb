@@ -18,7 +18,8 @@ process at a time can have a file open for writing, and meanwhile no other can e
   program it is.
 - If all of them only read, open the file read-only in each: `pintaildb -readonly shop.db`, or
   `pintaildb.connect("shop.db", read_only=True)`.
-- If several programs have to write, let one own the file, such as the [server](../interfaces/server.md).
+- If several programs have to write, let one own the file, such as the [server](../interfaces/server.md). Dashboards and SQL
+  tools [connect to it](../interfaces/connect-tools.md) too.
 
 Within one process, any number of connections can read and write. See
 [Several processes](../storage/file.md#several-processes).
