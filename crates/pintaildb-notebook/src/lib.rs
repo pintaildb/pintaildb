@@ -424,6 +424,9 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
             return 1;
         }
     };
+    for warning in database.take_warnings() {
+        eprintln!("pintaildb notebook: warning: {warning}");
+    }
     let name = shown_name(&database);
     let token = match new_token() {
         Some(token) => token,

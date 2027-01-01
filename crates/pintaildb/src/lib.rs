@@ -201,6 +201,14 @@ impl Database {
         })
     }
 
+    /// Warnings since the last call, which gives each of them once. So far there is one: a part of the
+    /// write-ahead log of the file, or of a database attached to this one, could not be read when it was opened, and the
+    /// changes in it were left out.
+    /// Ask after opening a database and after an `ATTACH`.
+    pub fn take_warnings(&self) -> Vec<String> {
+        self.instance.take_warnings()
+    }
+
     /// What the database's remote file systems read and wrote, and their requests, so far.
     pub fn remote_stats(&self) -> Arc<RemoteStats> {
         self.instance.remote_stats().clone()

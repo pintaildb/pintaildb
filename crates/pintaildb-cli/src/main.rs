@@ -397,7 +397,15 @@ impl Shell {
         }
         self.conn = Some(conn);
         self.db = Some(db);
+        self.show_warnings();
         Ok(())
+    }
+
+    /// Shows what the database warns of since the last time.
+    fn show_warnings(&mut self) {
+        for warning in self.db.iter().flat_map(Database::take_warnings).collect::<Vec<_>>() {
+            self.eprint(&format!("WARNING: {warning}\n"));
+        }
     }
 
     /// The highlighter for help text: colors only when the output is a terminal, so a pipe or a file gets
@@ -618,6 +626,7 @@ impl Shell {
             Some(keep) => self.conn().query_parsed_ends(statement.clone(), text, keep),
             None => self.conn().query_parsed(statement.clone(), text),
         };
+        self.show_warnings();
         let statement = &statement;
         let result = match result {
             Ok(result) => result,

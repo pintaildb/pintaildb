@@ -472,6 +472,9 @@ impl Server {
             (None, Some(dir)) => Database::open(dir.join(format!("{name}.db")), false)?,
             (None, None) => Database::open_in_memory()?,
         };
+        for warning in database.take_warnings() {
+            tracing::warn!(target: "pintaildb_server::database", database = %name, "{warning}");
+        }
         // its users' statements have no credentials of their own, nor those of this machine; what `[[remote_files]]`
         // lists for the database is read with the server's
         database.refuse_client_credentials();

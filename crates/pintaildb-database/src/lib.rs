@@ -143,6 +143,8 @@ pub struct DatabaseInstance {
     closed: AtomicBool,
     /// `DatabaseInstance::GetLogManager`
     log_manager: pintaildb_core::logging::SharedLogManager,
+    /// see [`DatabaseInstance::take_warnings`]
+    warnings: Mutex<Vec<String>>,
     /// `DBConfig::secret_manager`: the secrets and their storages
     secrets: secret::SecretManager,
     /// What its connections may read with rights that are not theirs ([`DatabaseInstance::grant_remote_files`]), the
@@ -831,6 +833,7 @@ impl DatabaseInstance {
             detached: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             log_manager: Arc::default(),
+            warnings: Mutex::default(),
             secrets: secret::SecretManager::default(),
             remote_grants: RwLock::default(),
             file_system: new_file_system(),
@@ -1072,6 +1075,12 @@ impl DatabaseInstance {
         with_file_system(Some(StatementFiles::new(file_system, opener)), || {
             Self::open_with(path, &options)
         })
+    }
+
+    /// What whoever uses the database should hear of although no statement failed, such as a damaged log of its file or
+    /// of one attached to it: each is given once.
+    pub fn take_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut *self.warnings.lock())
     }
 
     /// The counters of what this database's remote file systems read and wrote.
@@ -1390,6 +1399,16 @@ impl DatabaseInstance {
             no_wal_writes: options.no_wal_writes,
             vacuum_rebuild_indexes: options.vacuum_rebuild_indexes,
         });
+        // what follows removes the log, so one with changes that are not in the database is kept
+        let mut damaged_logs = std::mem::take(&mut *db.catalog.damaged_logs.lock());
+        for log in &mut damaged_logs {
+            if db.file_access.is_none()
+                && let Err(error) = log.keep()
+            {
+                db.file_access = Some(FileAccess::NotWritten(error.message));
+            }
+        }
+        *db.warnings.lock() = damaged_logs.iter().map(ToString::to_string).collect();
         // `WriteAheadLog::ReplayInternal` of a log that is in the file already: done with it. Another one is marked
         // where what it committed ends by the checkpoint below.
         if db.file_access.is_none()
@@ -7595,6 +7614,11 @@ impl ClientContext {
         database.catalog.set_database_list(self.database_list());
         self.warn_of_skipped_rows(&name, &database)?;
         self.warn_of_unverified_blocks(&name, &database)?;
+        let warnings = database.take_warnings();
+        self.home.warnings.lock().extend(warnings.iter().cloned());
+        for warning in &warnings {
+            self.log("", pintaildb_core::logging::LogLevel::Warning, warning)?;
+        }
         if let Some((schema, table)) = options.default_table.clone() {
             database.catalog.set_default_table(schema, table);
         }

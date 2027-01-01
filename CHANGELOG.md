@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A database no longer opens without a word when a part of its write-ahead log can't be read, other than the unfinished commit that a crash leaves: a warning says how much was left out and where, and the log is first copied to `<database>.wal.damaged`. The shell, Python and the server show the warning, and Rust programs get it from `Database::take_warnings`.
+
 ## 0.4.0
 
 **Highlights**

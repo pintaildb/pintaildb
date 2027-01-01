@@ -87,7 +87,7 @@ goes to the log as well.
   database is then as of its last checkpoint.
 
 All that the metadata says is read right away, and the `ATTACH` fails if it makes no sense. The checksums of the blocks
-with rows are checked as always. A damaged log is an error too, never fewer commits without a word.
+with rows are checked as always. A damaged log is an error too, or gives [a warning](#part-of-the-log-was-left-out).
 
 If rows are damaged as well (`block ... is past the end of the file`), add `SKIP_DAMAGED_ROWS`. The result is then the
 list of the rows left out, and the blocks are in the log.
@@ -131,3 +131,45 @@ wrong or the disk may be failing, trust a backup more.
 
 Then use the new file in place of the old one, and **keep the damaged file with its log** until you are sure that nothing
 is missing.
+
+## Part of the log was left out
+
+A database can also open with a warning like this one:
+
+```text,no-check
+WARNING: Part of the write-ahead log "shop.db.wal" could not be read. Its last 825 of 1386 bytes, from byte 561 on, were left out, and with them the changes of at least 6 commits. Damage to the file or a power cut can be the reason. A copy of the log is in "shop.db.wal.damaged". See https://pintaildb.github.io/pintaildb/storage/damaged/#part-of-the-log-was-left-out
+```
+
+The write-ahead log has the changes since the last checkpoint. Somewhere in it is an entry that can't be read, with the
+end of a commit behind it. The database has every commit before that entry; **the changes from there on are missing**. A
+failing disk, a copy that went wrong or another program that wrote to the file can do this. A crash of PintailDB does not:
+it leaves only the last commit unfinished, which was never confirmed, and that gives no warning. A power cut
+can be the reason if another program that uses this file format wrote the log: it may write the commits of several
+connections together, and then some that it never confirmed can be among those missing.
+
+If you have a backup from after the changes, use it. Otherwise look at what your last changes were, and make those that
+are missing again.
+
+### The copy of the log
+
+Opening the database for writing puts what could be read into the database file and removes the log. So before that, the
+log is copied, to its name with `.damaged` (`.damaged2` and so on if there are others).
+
+- **It holds data of the database**: the rows of the changes since the last checkpoint. It has the permissions of the log,
+  and that of an encrypted database is encrypted.
+- PintailDB doesn't read it again, and never deletes it. **You can delete it** once you are sure that you don't need
+  what is missing.
+- If the log can't be copied, because the disk is full or the folder can't be written, the database can only be read, and
+  the log stays as it is. The warning says why, and so does the error of a statement that writes. Free some space or allow
+  writing to the folder, then open it again.
+- Opened with `READ_ONLY`, nothing is removed, so nothing is copied.
+
+### Where the warning shows
+
+The shell prints it to standard error, Python raises a `RuntimeWarning`, and the server writes it to its log. An `ATTACH`
+also writes it to the [log of the engine](../config/pragmas.md), if that is on. Rust programs ask for it with
+`Database::take_warnings`.
+
+Some damage looks the same as a crash and gives no warning: a log that was cut off, one that has only zeros from the end
+of a commit on, and some damage of the last commit. Logs of very old versions, which have no checksums, are not checked for
+this either.

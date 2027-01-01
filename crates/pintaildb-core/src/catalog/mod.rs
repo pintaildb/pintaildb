@@ -3764,6 +3764,8 @@ pub struct Catalog {
     pub skipped_rows: Mutex<Option<Vec<crate::storage::damaged::DamagedRows>>>,
     /// Of a database attached with `IGNORE_METADATA_CHECKSUMS`: what was read although its checksum is wrong.
     pub unverified: Mutex<Option<crate::storage::unverified::Unverified>>,
+    /// The logs beside the file of which a part could not be read as it was opened, other than after a crash.
+    pub damaged_logs: Mutex<Vec<crate::storage::wal::DamagedLog>>,
 }
 
 thread_local! {
@@ -4102,6 +4104,7 @@ impl Catalog {
             rejects_pairs: Arc::default(),
             skipped_rows: Mutex::new(None),
             unverified: Mutex::new(None),
+            damaged_logs: Mutex::default(),
         };
         for name in [DEFAULT_SCHEMA, TEMP_SCHEMA] {
             // temporary tables aren't in the file

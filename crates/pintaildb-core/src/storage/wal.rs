@@ -11,7 +11,7 @@
 use super::block_manager::{DB_IDENTIFIER_LEN, corrupt};
 use super::buffer_manager::BufferManager;
 use super::checkpoint::{self, Converted, StoredEntry, StoredSequence, StoredTable};
-use super::checksum::checksum;
+use super::checksum::{checksum, length_of_checksum};
 use super::index_data::SavedTree;
 use super::metadata::MetaBlockPointer;
 use super::serialization::custom::QualifiedName;
@@ -24,7 +24,7 @@ use crate::catalog::{Catalog, OnCreateConflict, RowIds, SequenceData, TableCatal
 use crate::planner::binder::Binder;
 use crate::planner::logical::LogicalOperatorKind;
 use pintaildb_common::column_data::ColumnDataCollection;
-use pintaildb_common::serializer::{BinaryDeserializer, Deserialize};
+use pintaildb_common::serializer::{BinaryDeserializer, BinarySerializer, Deserialize, SerializationOptions};
 use pintaildb_common::storage_version::StorageVersion;
 use pintaildb_common::types::{ListEntry, LogicalType, PhysicalType};
 use pintaildb_common::value::Value;
@@ -692,6 +692,87 @@ impl Reader<'_> {
         false
     }
 
+    /// How many commits end behind an entry at `position` that can't be read, if that is not what a crash leaves; `None`
+    /// where it can be.
+    ///
+    /// A commit is written in one piece that ends with a `WAL_FLUSH`, once the one before it is on the disk. So a
+    /// process that stops leaves the start of the last commit, without that end. After a power cut, parts of the last
+    /// commit can be missing (zeros) before others, its end among them. Neither leaves the end of a commit with more
+    /// behind it, nor a wrong size in front of one. (The C++ baseline writes the commits of several connections before
+    /// it has the disk take them all, so a power cut can leave zeros before the ends of several.) A log that was cut
+    /// off, or has only zeros from the end of a commit on, can be either, and so can one of version 1, without
+    /// checksums.
+    fn commits_left_out(&self, data: &[u8], mut position: usize) -> Option<u64> {
+        let framed = self.version >= FRAMED_VERSION;
+        if framed {
+            while let Ok((_, end)) = self.frame(data, position) {
+                position = end;
+            }
+        } else if position != 0 {
+            return None;
+        }
+        let (mut commits, mut last_end) = (0, 0);
+        for end in self.commit_ends(data, position) {
+            commits += 1;
+            last_end = end;
+        }
+        if commits == 0 {
+            return None;
+        }
+        // the first entry, the version, has no size; without it, none of the others can be read
+        let size = data.get(position..position + 8).filter(|_| position != 0);
+        let size = size.map_or(0, |size| u64::from_le_bytes(size.try_into().expect("8 bytes")));
+        let overhead = match &self.file.encryption {
+            Some(encryption) => 8 + encryption.log_entry_overhead(),
+            None => FRAME_HEADER_SIZE,
+        };
+        if size.saturating_add(overhead as u64) <= (data.len() - position) as u64 {
+            return (commits > 1 || last_end < data.len()).then_some(commits);
+        }
+        if self.file.encryption.is_some() {
+            return Some(commits);
+        }
+        // an entry that a crash cut off has the right size, and what looks like the end of a commit can be in its
+        // rows: a BLOB with a copy of a log. If the checksum is that of a part of what there is, the size is wrong.
+        let entry = data.get(position + FRAME_HEADER_SIZE..)?;
+        let stored = u64::from_le_bytes(
+            data[position + 8..position + FRAME_HEADER_SIZE]
+                .try_into()
+                .expect("8 bytes"),
+        );
+        let starts_as_an_entry = matches!(entry, [100, 0, ty, ..] if u64::from(*ty) <= wal_type::WAL_FLUSH);
+        (!starts_as_an_entry || length_of_checksum(entry, stored).is_some()).then_some(commits)
+    }
+
+    /// Where the `WAL_FLUSH` entries from `position` on end, wherever they start.
+    fn commit_ends<'b>(&'b self, data: &'b [u8], position: usize) -> impl Iterator<Item = usize> + 'b {
+        let payload = flush_payload();
+        // all there is to look for in an encrypted log is the size, which stays plain
+        let mut pattern = (payload.len() as u64).to_le_bytes().to_vec();
+        let encryption = self.file.encryption.as_ref();
+        if encryption.is_none() {
+            pattern.extend_from_slice(&checksum(&payload).to_le_bytes());
+            pattern.extend_from_slice(&payload);
+        }
+        let mut from = position;
+        std::iter::from_fn(move || {
+            loop {
+                let start = from + memchr::memmem::find(data.get(from..)?, &pattern)?;
+                let Some(encryption) = encryption else {
+                    from = start + pattern.len();
+                    return Some(from);
+                };
+                let end = start + pattern.len() + encryption.log_entry_overhead() + payload.len();
+                from = start + 1;
+                let entry = encryption.decrypt_log_entry(data.get(start + pattern.len()..end)?);
+                if entry.is_ok_and(|(stored, entry)| entry == payload && stored == checksum(&payload)) {
+                    from = end;
+                    return Some(end);
+                }
+            }
+        })
+    }
+
     /// The bytes of the entry at `position`, whose checksum is right, and where the next one starts.
     fn frame<'b>(&self, data: &'b [u8], position: usize) -> Result<(Cow<'b, [u8]>, usize)> {
         // the size of the entry stays plain, then come the nonce, the encrypted checksum and entry, and GCM's tag
@@ -754,6 +835,153 @@ impl Reader<'_> {
     }
 }
 
+/// A `WAL_FLUSH` entry without what goes in front of it.
+fn flush_payload() -> Vec<u8> {
+    let mut s = BinarySerializer::new(SerializationOptions::default());
+    s.write_object_value(|s| s.write_property(100, "wal_type", &wal_type::WAL_FLUSH));
+    s.into_bytes()
+}
+
+/// A log of which a part could not be read and was left out, although it is not what a crash leaves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamagedLog {
+    path: PathBuf,
+    size: u64,
+    /// Where the part starts, which goes to the end of the log.
+    position: u64,
+    /// How many commits have their end in it. The one with the entry that can't be read may have lost its own.
+    commits: u64,
+    /// What came of [`Self::keep`]: the copy, or why there is none.
+    copy: Option<std::result::Result<PathBuf, String>>,
+}
+
+impl DamagedLog {
+    /// Copies the log beside itself, as the next checkpoint removes it: to its name with `.damaged`, or with a number
+    /// after that if another log is there. One that was copied before is not copied again. The copy gets its name once
+    /// all of it is on the disk, so a crash leaves the log, a whole copy or both.
+    pub fn keep(&mut self) -> Result<()> {
+        let copied = self.copied();
+        self.copy = Some(copied.clone());
+        copied.map(drop).map_err(|error| {
+            let message = format!("the write-ahead log could not be copied, a part of which can't be read: {error}");
+            Error::new(ErrorKind::Io, message)
+        })
+    }
+
+    fn copied(&self) -> std::result::Result<PathBuf, String> {
+        let failed = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
+        let mut number = 1;
+        let copy = loop {
+            let suffix = match number {
+                1 => ".damaged".to_string(),
+                _ => format!(".damaged{number}"),
+            };
+            let copy = with_suffix(&self.path, &suffix);
+            match std::fs::symlink_metadata(&copy) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break copy,
+                Err(error) => return Err(failed(&copy, error)),
+                Ok(_) => {
+                    if same_contents(&self.path, &copy).map_err(|error| failed(&copy, error))? {
+                        return Ok(copy);
+                    }
+                }
+            }
+            number += 1;
+        };
+        let unfinished = with_suffix(&self.path, ".damaged.tmp");
+        let written = self.write_copy(&unfinished, &copy);
+        if written.is_err() {
+            let _ = std::fs::remove_file(&unfinished);
+        }
+        written.map_err(|error| failed(&copy, error))?;
+        Ok(copy)
+    }
+
+    fn write_copy(&self, unfinished: &Path, copy: &Path) -> std::io::Result<()> {
+        // one that a crash left
+        match std::fs::remove_file(unfinished) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // for nobody else until it has the permissions of the log
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(unfinished)?;
+        let mut log = std::fs::File::open(&self.path)?;
+        std::io::copy(&mut log, &mut file)?;
+        #[cfg(unix)]
+        file.set_permissions(log.metadata()?.permissions())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(unfinished, copy)?;
+        // the name has to be on the disk as well before the log goes; elsewhere a folder can't be opened as a file
+        #[cfg(unix)]
+        {
+            let folder = copy.parent().filter(|folder| !folder.as_os_str().is_empty());
+            std::fs::File::open(folder.unwrap_or(Path::new(".")))?.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether two files have the same bytes, read a piece at a time. What is no file has none.
+fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (there, size) = (std::fs::metadata(b)?, std::fs::metadata(a)?.len());
+    if !there.is_file() || there.len() != size {
+        return Ok(false);
+    }
+    const PIECE: u64 = 1 << 20;
+    let (mut a, mut b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    let (mut of_a, mut of_b) = (Vec::new(), Vec::new());
+    loop {
+        of_a.clear();
+        of_b.clear();
+        (&mut a).take(PIECE).read_to_end(&mut of_a)?;
+        (&mut b).take(PIECE).read_to_end(&mut of_b)?;
+        if of_a != of_b {
+            return Ok(false);
+        }
+        if of_a.is_empty() {
+            return Ok(true);
+        }
+    }
+}
+
+impl std::fmt::Display for DamagedLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let commits = if self.commits == 1 { "commit" } else { "commits" };
+        write!(
+            f,
+            "Part of the write-ahead log \"{}\" could not be read. Its last {} of {} bytes, from byte {} on, were left \
+             out, and with them the changes of at least {} {commits}. Damage to the file or a power cut can be the \
+             reason.",
+            // the parameters of an address can have a token
+            split_parameters(&self.path.to_string_lossy()).0,
+            self.size - self.position,
+            self.size,
+            self.position,
+            self.commits,
+        )?;
+        match &self.copy {
+            None => {}
+            Some(Ok(copy)) => write!(f, " A copy of the log is in \"{}\".", copy.display())?,
+            Some(Err(error)) => write!(
+                f,
+                " The log could not be copied, so it stays as it is and the database can only be read. Free some space, \
+                 or allow writing to its folder, then open it again. ({error})"
+            )?,
+        }
+        write!(
+            f,
+            " See {}#part-of-the-log-was-left-out",
+            super::unverified::MANUAL_PAGE
+        )
+    }
+}
+
 /// What C++ takes for a log that a crash cut off.
 fn torn(message: &str) -> Error {
     Error::new(ErrorKind::Serialization, message)
@@ -777,6 +1005,8 @@ struct Scan {
     expected_iteration: Option<u64>,
     /// `replay_entry_count`: the entries read, of every kind, where the log did not end torn
     entries: Option<u64>,
+    /// see [`Reader::commits_left_out`]
+    unread_commits: Option<u64>,
 }
 
 impl Scan {
@@ -802,6 +1032,7 @@ fn scan(data: &[u8], file: &FileState, kind: LogKind, abort: bool) -> Result<Sca
     let (mut header_end, mut committed_end) = (0, 0);
     let (mut before_marker, mut marker_start) = (0, 0);
     let mut entries = Some(0u64);
+    let mut unread_commits = None;
     loop {
         match reader.next(data, position) {
             Ok((entry, next)) => {
@@ -829,6 +1060,7 @@ fn scan(data: &[u8], file: &FileState, kind: LogKind, abort: bool) -> Result<Sca
             // what a crash leaves at the end of a log
             Err(error) if error.kind == ErrorKind::Serialization && !abort && !reader.commits_after(data, position) => {
                 entries = None;
+                unread_commits = reader.commits_left_out(data, position);
                 break;
             }
             Err(error) => return Err(error),
@@ -845,6 +1077,7 @@ fn scan(data: &[u8], file: &FileState, kind: LogKind, abort: bool) -> Result<Sca
         version: reader.version,
         expected_iteration: reader.expected_iteration,
         entries,
+        unread_commits,
     })
 }
 
@@ -972,6 +1205,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// `ReplayLog` of a connection that can't change the log.
+#[allow(clippy::too_many_arguments)]
 fn replay_log(
     data: &[u8],
     path: &Path,
@@ -980,10 +1214,26 @@ fn replay_log(
     kind: LogKind,
     abort: bool,
     read: &mut LogRead,
+    damaged: &mut Vec<DamagedLog>,
 ) -> Result<Vec<Record>> {
     let scanned = scan(data, file, kind, abort)?;
     read.bytes += data.len() as u64;
     read.left_out += (data.len() - scanned.committed_end) as u64;
+    if let Some(commits) = scanned.unread_commits {
+        damaged.push(DamagedLog {
+            path: with_suffix(
+                path,
+                match kind {
+                    LogKind::Main => ".wal",
+                    LogKind::Checkpoint => ".wal.checkpoint",
+                },
+            ),
+            size: data.len() as u64,
+            position: scanned.committed_end as u64,
+            commits,
+            copy: None,
+        });
+    }
     if let Some(entries) = scanned.entries {
         crate::execution::profiler::add_counter("storage.wal_replay_entry_count", entries);
     }
@@ -1001,7 +1251,9 @@ fn replay_log(
                 return Err(corrupt("WAL checkpoint marker must be at the end of the WAL"));
             }
             (None, false) => {}
-            (Some(log), true) => return replay_log(&log, path, buffer, file, LogKind::Checkpoint, abort, read),
+            (Some(log), true) => {
+                return replay_log(&log, path, buffer, file, LogKind::Checkpoint, abort, read, damaged);
+            }
             (Some(log), false) => after = Some(log),
         }
     }
@@ -1010,7 +1262,16 @@ fn replay_log(
     }
     let mut records = scanned.records;
     if let Some(log) = after {
-        records.extend(replay_log(&log, path, buffer, file, LogKind::Checkpoint, abort, read)?);
+        records.extend(replay_log(
+            &log,
+            path,
+            buffer,
+            file,
+            LogKind::Checkpoint,
+            abort,
+            read,
+            damaged,
+        )?);
     }
     Ok(records)
 }
@@ -1029,12 +1290,14 @@ fn behind_marker(mut scanned: Scan) -> Result<Vec<Record>> {
 }
 
 /// `WriteAheadLog::Replay`: the committed records of the log of the file at `path`. With `abort`
-/// (`abort_on_wal_failure`), a torn log is an error rather than what a crash left. `read` gets how much there was.
+/// (`abort_on_wal_failure`), a torn log is an error rather than what a crash left. `read` gets how much there was, and `damaged` the logs of which
+/// a part was left out that no crash explains.
 pub(super) fn read_records(
     path: &Path,
     buffer: &BufferManager,
     abort: bool,
     read: &mut Option<LogRead>,
+    damaged: &mut Vec<DamagedLog>,
 ) -> Result<Vec<Record>> {
     let wal = with_suffix(path, ".wal");
     let Some(data) = read_log(path, ".wal", buffer)? else {
@@ -1049,6 +1312,7 @@ pub(super) fn read_records(
         LogKind::Main,
         abort,
         read.insert(LogRead::default()),
+        damaged,
     )
     .map_err(|error| {
         if error.kind == ErrorKind::Serialization {

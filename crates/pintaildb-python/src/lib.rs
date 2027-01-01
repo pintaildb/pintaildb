@@ -522,7 +522,21 @@ impl PyConnection {
             }
             // the engine streams prepared statements with values by position only
             Parameters::Named(_) => self.run_many(py, sql, vec![parameters]),
+        }?;
+        self.warn(py)
+    }
+
+    /// Raises what the database warns of since the last time as `RuntimeWarning`s.
+    fn warn(&self, py: Python<'_>) -> PyResult<()> {
+        let warnings = lock(&self.database)
+            .as_ref()
+            .map(|database| database.take_warnings())
+            .unwrap_or_default();
+        for warning in warnings {
+            let message = std::ffi::CString::new(warning.replace('\0', ""))?;
+            PyErr::warn(py, &py.get_type::<pyo3::exceptions::PyRuntimeWarning>(), &message, 1)?;
         }
+        Ok(())
     }
 
     /// Runs `sql` with each of `parameters` in turn (prepared once), and keeps the last result for fetching.
@@ -571,7 +585,7 @@ impl PyConnection {
         match outcome {
             Err(e) if Some(e.kind) == quiet => Ok(()),
             Err(e) => Err(error::engine(py, &e, Some(sql))),
-            Ok(()) => Ok(()),
+            Ok(()) => self.warn(py),
         }
     }
 
@@ -1383,6 +1397,7 @@ fn connect(
     });
     let (database, connection) = opened.map_err(|e| error::engine(py, &e, None))?;
     let connection = PyConnection::new(Arc::new(database), connection);
+    connection.warn(py)?;
     if let Some(config) = config {
         for (name, value) in config.iter() {
             let name: String = name.extract()?;

@@ -101,7 +101,13 @@ pub fn load_database(
     buffer.prefetch_metadata();
     let mut log = None;
     let records = time_metric("storage.attach_replay_wal_latency", || {
-        wal::read_records(path, &buffer, abort_on_wal_failure, &mut log)
+        wal::read_records(
+            path,
+            &buffer,
+            abort_on_wal_failure,
+            &mut log,
+            &mut catalog.damaged_logs.lock(),
+        )
     })?;
     let mut stored = time_metric("storage.attach_load_storage_latency", || {
         checkpoint::read_catalog(&buffer)

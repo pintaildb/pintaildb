@@ -49,9 +49,40 @@ pub fn checksum(data: &[u8]) -> u64 {
     result
 }
 
+/// The first length of a start of `data`, but none, that has the checksum `wanted`. It reads `data` once.
+pub(super) fn length_of_checksum(data: &[u8], wanted: u64) -> Option<usize> {
+    let mut words = 5381u64;
+    for start in (0..data.len()).step_by(8) {
+        let word = &data[start..data.len().min(start + 8)];
+        for length in 1..=word.len() {
+            let part = match word[..length].try_into() {
+                Ok(word) => checksum_word(u64::from_le_bytes(word)),
+                Err(_) => checksum_remainder(&word[..length]),
+            };
+            if words ^ part == wanted {
+                return Some(start + length);
+            }
+            if length == 8 {
+                words ^= part;
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::checksum;
+    use super::{checksum, length_of_checksum};
+
+    #[test]
+    fn the_length_is_found_by_the_checksum() {
+        let data: Vec<u8> = (0..100u8).map(|i| i.wrapping_mul(37) ^ 11).collect();
+        for length in 1..=data.len() {
+            assert_eq!(length_of_checksum(&data, checksum(&data[..length])), Some(length));
+        }
+        assert_eq!(length_of_checksum(&data[..50], checksum(&data[..51])), None);
+        assert_eq!(length_of_checksum(&[], checksum(&[])), None);
+    }
 
     /// From the C++ baseline: both cover whole words and a remainder, which take different paths.
     #[test]

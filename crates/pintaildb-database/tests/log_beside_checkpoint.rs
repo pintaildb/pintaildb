@@ -46,6 +46,11 @@ fn reopened(path: &Path, context: &str) -> Vec<usize> {
     for read_only in [true, false, false] {
         let db = DatabaseInstance::open_file(path, read_only).unwrap_or_else(|error| panic!("{context}: {error}"));
         found.push(numbers(&db));
+        assert_eq!(
+            db.take_warnings(),
+            Vec::<String>::new(),
+            "{context}: a crash is no damage"
+        );
     }
     assert!(found[0] == found[1] && found[1] == found[2], "{context}: {found:?}");
     assert!(!with(path, ".wal.checkpoint").exists(), "{context}");
