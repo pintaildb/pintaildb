@@ -6613,18 +6613,21 @@ const SAMPLED_TEXTS: usize = 32;
 /// are looked at: looking up each would take longer than `min` of them does.
 fn long_value_bytes(input: &Vector, rows: Option<&[usize]>, count: usize) -> usize {
     if input.physical_type() == PhysicalType::Varchar {
-        let long = |row: usize| {
-            let length = input.str_at(row).map_or(0, <[u8]>::len);
-            if length > ExtremeText::INLINE { length } else { 0 }
+        let long = |picked: usize, at: &dyn Fn(usize) -> usize| {
+            let mut bytes = 0;
+            let rows = (0..picked).map(|i| rows.map_or(at(i), |rows| rows[at(i)]));
+            input.each_str_length(rows, |length| {
+                bytes += if length > ExtremeText::INLINE { length } else { 0 }
+            });
+            bytes
         };
         let taken = rows.map_or(count, <[usize]>::len);
-        let at = |i: usize| long(rows.map_or(i, |rows| rows[i]));
         if taken <= SAMPLED_TEXTS {
-            return (0..taken).map(at).sum();
+            return long(taken, &|i| i);
         }
         // (one of each `step` rows, not always the same one of them, as the lengths may follow a pattern)
         let step = taken / SAMPLED_TEXTS;
-        let sampled: usize = (0..SAMPLED_TEXTS).map(|i| at(i * step + i * 7919 % step)).sum();
+        let sampled = long(SAMPLED_TEXTS, &|i| i * step + i * 7919 % step);
         return sampled * taken / SAMPLED_TEXTS;
     }
     if input.physical_type() == PhysicalType::Struct {

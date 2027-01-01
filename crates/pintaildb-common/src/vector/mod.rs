@@ -880,6 +880,27 @@ impl Vector {
         }
     }
 
+    /// `visit(length)` for each of `rows` of a VARCHAR/BLOB vector that isn't NULL: [`Self::str_at`] of each, with the
+    /// vector's type and form looked at once rather than per row.
+    pub fn each_str_length(&self, rows: impl Iterator<Item = usize>, mut visit: impl FnMut(usize)) {
+        let (flat, sel) = match &self.repr {
+            Repr::Flat(flat) => (flat, None),
+            Repr::Dictionary { sel, child, .. } if matches!(child.repr, Repr::Flat(_)) => {
+                let Repr::Flat(flat) = &child.repr else { unreachable!() };
+                (flat, Some(sel))
+            }
+            _ => return rows.filter_map(|row| self.str_at(row)).for_each(|s| visit(s.len())),
+        };
+        self.check_native::<StringT>();
+        let strings = flat.data.as_slice::<StringT>();
+        for row in rows {
+            let index = sel.map_or(row, |sel| sel.get(row));
+            if flat.validity.is_valid(index) {
+                visit(strings[index].len());
+            }
+        }
+    }
+
     /// The string buffer of a flat VARCHAR/BLOB vector, for writing strings into it.
     pub fn string_buffer(&self) -> Arc<StringBuffer> {
         match &self.flat_ref().aux {
