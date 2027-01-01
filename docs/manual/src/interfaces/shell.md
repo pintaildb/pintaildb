@@ -676,7 +676,7 @@ prompt.
 Each query is a file of its own, such as `item_count.sql`, in the folder `.pintaildb_queries` in your home folder (set
 `PINTAILDB_QUERIES` to use another one), so you can change it in an editor or copy it to another machine. A statement that
 carries a password or a key is not saved; as with the history, the shell can't recognize every secret.
-Version 0.4.2 doesn't have this yet; it comes with a later version.
+Version 0.4.3 doesn't have this yet; it comes with a later version.
 
 ### Suggestions from the history
 
