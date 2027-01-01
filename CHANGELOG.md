@@ -4,8 +4,6 @@
 
 ### New features
 
-- The manual has a page "How it works": what happens to a query from the SQL to its result, and how the engine uses columns, cores,
-  memory and the database file ([#481](https://github.com/pintaildb/pintaildb/pull/481)).
 - SQLite databases can be read: `ATTACH 'app.db' (TYPE sqlite)`, `pintaildb app.db`, or `sqlite_scan('app.db', 'users')` for one
   table. They are never written ([#450](https://github.com/pintaildb/pintaildb/pull/450)).
 - The shell no longer writes commands that carry a password or a key, such as `CREATE SECRET`, to its history file. What is in
@@ -64,6 +62,8 @@
 
 ### Documentation
 
+- The manual has a page "How it works": what happens to a query from the SQL to its result, and how the engine uses columns, cores,
+  memory and the database file ([#481](https://github.com/pintaildb/pintaildb/pull/481)).
 - Homebrew installs the shell and the C library on macOS and Linux: `brew install pintaildb/tap/pintaildb`. Each release
   updates it ([#330](https://github.com/pintaildb/pintaildb/pull/330)).
 
