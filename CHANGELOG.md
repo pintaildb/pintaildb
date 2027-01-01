@@ -76,6 +76,11 @@
 - The manual has a page on `MATCH_RECOGNIZE`, which finds runs of rows that follow a pattern, such as a price that falls and then
   rises ([#488](https://github.com/pintaildb/pintaildb/pull/488)).
 
+### Fixes
+
+- Queries no longer miss rows that a `MERGE` added. After a `MERGE` that added rows and changed none of the old ones, filters,
+  `min`, `max`, `UPDATE` and `DELETE` could go past the new rows. A later `MERGE` could do so too.
+
 ## 0.4.2
 
 This release closes a security gap in `enable_external_access` and fixes three faults. Please update, above all if you run
