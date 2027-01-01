@@ -65,6 +65,8 @@
 
 ### Documentation
 
+- The manual has a page on connecting Grafana, Metabase, DBeaver and other SQL tools to `pintaildb-server`: what to enter, and what
+  works with each ([#509](https://github.com/pintaildb/pintaildb/pull/509)).
 - The manual has a troubleshooting page: common errors, what causes them and what to do
   ([#489](https://github.com/pintaildb/pintaildb/pull/489)).
 - The manual has a page on triggers: how to write one, with examples such as a log of changes, and what is not supported
