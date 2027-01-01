@@ -521,6 +521,7 @@ The pages on [CSV](../data/csv.md), [JSON](../data/json.md), [Parquet](../data/p
 | [SELECT](select.md) | Queries: `FROM`, `WHERE`, `GROUP BY`, `ORDER BY`, `LIMIT`, set operations, CTEs |
 | [Joins](joins.md) | Inner, outer, cross, semi, anti, `ASOF` and `LATERAL` joins |
 | [Window functions](window.md) | `OVER`, partitions, frames and `QUALIFY` |
+| [Patterns across rows](match-recognize.md) | `MATCH_RECOGNIZE`, for runs of rows that follow a pattern |
 | [PIVOT and UNPIVOT](pivot.md) | Turning rows into columns and back |
 | [INSERT, UPDATE, DELETE and MERGE](dml.md) | Changing the data in tables |
 | [CREATE, ALTER and DROP](ddl.md) | Tables, views, indexes, sequences, macros and schemas |
