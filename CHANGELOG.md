@@ -81,6 +81,18 @@
   less memory
   ([#331](https://github.com/pintaildb/pintaildb/pull/331)).
 
+### Fixes
+
+- What a table or a trigger uses, such as a macro, a sequence or another table, can no longer be dropped by a transaction that overlaps
+  with the one creating it: the second commit fails. A macro that a table uses can only be dropped with `CASCADE`.
+- `ROLLBACK` also undoes `ALTER SEQUENCE ... OWNED BY`.
+- A foreign key in a nested schema refers to the table of its own schema. Exports of older versions with such keys can be imported.
+- Views with `PIVOT` or a recursive CTE no longer keep the name of the database they were made in, so they also work when the file is
+  attached under another name.
+- `nextval` is refused in a read-only transaction, except for temporary sequences.
+- `ALTER TABLE ... ALTER ... TYPE ... USING` can read a field of a lambda parameter, and `DROP NOT NULL` of a generated column is no
+  longer an error.
+
 ### Documentation
 
 - The manual has a page on connecting Grafana, Metabase, DBeaver and other SQL tools to `pintaildb-server`: what to enter, and what
