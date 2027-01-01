@@ -241,19 +241,13 @@ are shown, `.timer on` times each statement and `.read file.sql` runs a script.
 PintailDB is a library first. The shell, the notebook, the server and the Python and C bindings are thin
 clients of the same engine, and they all run it in their own process.
 
-```
- pintaildb shell   notebook   pintaildb-server   Python   C API   Rust
-        └───────────┴────────────┴───────────┴────────┴───────┘
-                                 │
-                pintaildb-database  (databases, connections, settings, transactions)
-                                 │
-   SQL text ─► pintaildb-parser ─► pintaildb-core: bind ─► optimize ─► pipelines on all cores ─► result
-                                 │
-           storage: one database file, buffer pool, write-ahead log, temporary files
-                                 │
-    extensions: built in (httpfs, Azure, AWS, Excel, Avro, Iceberg, INET, encodings, TPC-H, TPC-DS),
-                or loaded at run time from a .pintaildb_extension file through the extension ABI
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-dark.svg">
+  <img src="docs/images/how-it-works-light.svg" width="960" alt="How PintailDB works: SQL goes from the shell, notebook, server, Python, Rust or C to a connection; the engine parses, binds and optimizes it and runs it on every core, and the result goes back. Below the engine are the write-ahead log, memory with the database file and temporary files, other files such as Parquet, and extensions.">
+</picture>
+
+In the code, connections are `pintaildb-database`, parsing is `pintaildb-parser`, and the rest of the engine is
+`pintaildb-core`.
 
 A few ideas shape all of it:
 
@@ -275,6 +269,8 @@ A few ideas shape all of it:
 - **One file per database.** Row groups of compressed column segments in checksummed blocks, a write-ahead
   log for commits, and checkpoints that never overwrite the blocks the last one uses, so a crash leaves a
   readable file. Scans read only the columns and row groups a query needs.
+- **Extensions.** Some are built in (httpfs, Azure, AWS, Excel, Avro, Iceberg, INET, encodings, TPC-H, TPC-DS);
+  others are loaded at run time from a `.pintaildb_extension` file through the extension ABI.
 
 Each crate's README shows what it is for and how to use it, with examples, and its `DESIGN.md` how it works inside:
 
