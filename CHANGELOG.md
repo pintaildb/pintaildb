@@ -2,19 +2,6 @@
 
 ## Unreleased
 
-### Security
-
-- **With `enable_external_access` off, queries could still read Excel and Avro files and the metadata of Iceberg tables.** `read_xlsx`,
-  `read_avro`, `read_single_avro_file`, `avro_metadata`, the `iceberg_...` functions and `FROM 'file.xlsx'` or `FROM 'file.avro'` did not
-  check the setting, nor `allowed_paths` and `allowed_directories`. All versions from 0.1.0 up to 0.4.1, 0.3.4 and 0.2.9 are affected.
-  pintaildb-server is too, with its default settings: users who can log in could read every such file that the server process can
-  read. Now these functions give the same Permission error as `read_csv`, also for files that the metadata of an Iceberg table names.
-  A relative path or pattern in `allowed_paths` no longer reaches files that `file_search_path` finds in a folder that isn't allowed
-  ([#445](https://github.com/pintaildb/pintaildb/pull/445)).
-
-  **What to do:** update. **Until you can update:** let only people you trust run SQL or log in to the server, and run the program or
-  server as a system user that can read only the files it needs. The setting `disabled_filesystems` is not enough.
-
 ### New features
 
 - SQLite databases can be read: `ATTACH 'app.db' (TYPE sqlite)`, `pintaildb app.db`, or `sqlite_scan('app.db', 'users')` for one
@@ -73,6 +60,29 @@
   less memory
   ([#331](https://github.com/pintaildb/pintaildb/pull/331)).
 
+### Documentation
+
+- Homebrew installs the shell and the C library on macOS and Linux: `brew install pintaildb/tap/pintaildb`. Each release
+  updates it ([#330](https://github.com/pintaildb/pintaildb/pull/330)).
+
+## 0.4.2
+
+This release closes a security gap in `enable_external_access` and fixes three faults. Please update, above all if you run
+pintaildb-server, or run SQL of people you don't trust with that setting off. The format of database files stays the same.
+
+### Security
+
+- **With `enable_external_access` off, queries could still read Excel and Avro files and the metadata of Iceberg tables.** `read_xlsx`,
+  `read_avro`, `read_single_avro_file`, `avro_metadata`, the `iceberg_...` functions and `FROM 'file.xlsx'` or `FROM 'file.avro'` did not
+  check the setting, nor `allowed_paths` and `allowed_directories`. All versions from 0.1.0 up to 0.4.1, 0.3.4 and 0.2.9 are affected.
+  pintaildb-server is too, with its default settings: users who can log in could read every such file that the server process can
+  read. Now these functions give the same Permission error as `read_csv`, also for files that the metadata of an Iceberg table names.
+  A relative path or pattern in `allowed_paths` no longer reaches files that `file_search_path` finds in a folder that isn't allowed
+  ([#445](https://github.com/pintaildb/pintaildb/pull/445)).
+
+  **What to do:** update. **Until you can update:** let only people you trust run SQL or log in to the server, and run the program or
+  server as a system user that can read only the files it needs. The setting `disabled_filesystems` is not enough.
+
 ### Fixes
 
 - In the shell, Ctrl+C stops the query or dot command that is running, and the shell goes on. It ended the whole shell, and a
@@ -84,11 +94,6 @@
   macro, generated column, `DEFAULT` or `CHECK` in it casts to an `ENUM` with its values, such as `x::ENUM('a', 'b')`, or, in a file
   with storage version v1.5.0, to an array of fixed size, such as `x::FLOAT[3]`. No rows were lost: opening the file with this version
   repairs it ([#375](https://github.com/pintaildb/pintaildb/pull/375)).
-
-### Documentation
-
-- Homebrew installs the shell and the C library on macOS and Linux: `brew install pintaildb/tap/pintaildb`. Each release
-  updates it ([#330](https://github.com/pintaildb/pintaildb/pull/330)).
 
 ## 0.4.1
 
@@ -344,6 +349,33 @@ This release fixes two faults that could give wrong rows or lose a change, so pl
   back, and give it back to the system afterwards ([#221](https://github.com/pintaildb/pintaildb/pull/221)).
 - **Joining every row with one large value:** a query such as `FROM houses, models`, where the model is large (a random forest, say),
   no longer copies it for every 2048 rows ([#230](https://github.com/pintaildb/pintaildb/pull/230)).
+
+## 0.3.5
+
+This release closes a security gap in `enable_external_access` and fixes two faults. Please update, above all if you run
+pintaildb-server, or run SQL of people you don't trust with that setting off. The format of database files stays the same.
+
+### Security
+
+- **With `enable_external_access` off, queries could still read Excel and Avro files and the metadata of Iceberg tables.** `read_xlsx`,
+  `read_avro`, `read_single_avro_file`, `avro_metadata`, the `iceberg_...` functions and `FROM 'file.xlsx'` or `FROM 'file.avro'` did not
+  check the setting, nor `allowed_paths` and `allowed_directories`. All versions from 0.1.0 up to 0.4.1, 0.3.4 and 0.2.9 are affected.
+  pintaildb-server is too, with its default settings: users who can log in could read every such file that the server process can
+  read. Now these functions give the same Permission error as `read_csv`, also for files that the metadata of an Iceberg table names.
+  A relative path or pattern in `allowed_paths` no longer reaches files that `file_search_path` finds in a folder that isn't allowed
+  ([#445](https://github.com/pintaildb/pintaildb/pull/445)).
+
+  **What to do:** update. **Until you can update:** let only people you trust run SQL or log in to the server, and run the program or
+  server as a system user that can read only the files it needs. The setting `disabled_filesystems` is not enough.
+
+### Fixes
+
+- With a low `memory_limit` and several threads, a query no longer ends with `Out of Memory` when another thread is faster to
+  take the memory that cached blocks of a file made free ([#345](https://github.com/pintaildb/pintaildb/pull/345)).
+- A database file of DuckDB 1.5 could be changed only once and was read-only after that ("This database can only be read"), if a view,
+  macro, generated column, `DEFAULT` or `CHECK` in it casts to an `ENUM` with its values, such as `x::ENUM('a', 'b')`, or, in a file
+  with storage version v1.5.0, to an array of fixed size, such as `x::FLOAT[3]`. No rows were lost: opening the file with this version
+  repairs it ([#375](https://github.com/pintaildb/pintaildb/pull/375)).
 
 ## 0.3.4
 
@@ -1030,6 +1062,36 @@ stays the same.
 - `GROUP BY` and `DISTINCT` of Parquet columns are planned with the counts of distinct values that the files store. Until now a
   text column was taken to have as many values as rows, so four groups of 60 million rows looked like 60 million
   ([#191](https://github.com/pintaildb/pintaildb/pull/191)).
+
+## 0.2.10
+
+This release closes a security gap in `enable_external_access` and fixes two faults. Please update, above all if you run
+pintaildb-server, or run SQL of people you don't trust with that setting off. The format of database files stays the same.
+
+**This is the last version of the 0.2 line; please move to 0.4.** Version 0.4 opens the database files of 0.2 without a change. If a
+file wasn't closed cleanly, for example after a crash, open and close it with 0.2 first.
+
+### Security
+
+- **With `enable_external_access` off, queries could still read Excel and Avro files and the metadata of Iceberg tables.** `read_xlsx`,
+  `read_avro`, `read_single_avro_file`, `avro_metadata`, the `iceberg_...` functions and `FROM 'file.xlsx'` or `FROM 'file.avro'` did not
+  check the setting, nor `allowed_paths` and `allowed_directories`. All versions from 0.1.0 up to 0.4.1, 0.3.4 and 0.2.9 are affected.
+  pintaildb-server is too, with its default settings: users who can log in could read every such file that the server process can
+  read. Now these functions give the same Permission error as `read_csv`, also for files that the metadata of an Iceberg table names.
+  A relative path or pattern in `allowed_paths` no longer reaches files that `file_search_path` finds in a folder that isn't allowed
+  ([#445](https://github.com/pintaildb/pintaildb/pull/445)).
+
+  **What to do:** update. **Until you can update:** let only people you trust run SQL or log in to the server, and run the program or
+  server as a system user that can read only the files it needs. The setting `disabled_filesystems` is not enough.
+
+### Fixes
+
+- With a low `memory_limit` and several threads, a query no longer ends with `Out of Memory` when another thread is faster to
+  take the memory that cached blocks of a file made free ([#345](https://github.com/pintaildb/pintaildb/pull/345)).
+- A database file of DuckDB 1.5 could be changed only once and was read-only after that ("This database can only be read"), if a view,
+  macro, generated column, `DEFAULT` or `CHECK` in it casts to an `ENUM` with its values, such as `x::ENUM('a', 'b')`, or, in a file
+  with storage version v1.5.0, to an array of fixed size, such as `x::FLOAT[3]`. No rows were lost: opening the file with this version
+  repairs it ([#375](https://github.com/pintaildb/pintaildb/pull/375)).
 
 ## 0.2.9
 
