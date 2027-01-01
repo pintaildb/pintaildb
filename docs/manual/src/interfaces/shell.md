@@ -228,7 +228,7 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 | `.import FILE TABLE` | load a CSV, JSON or Parquet file into TABLE, creating it if needed |
 | `.dump ?TABLE?` | print the database (or a table) as SQL |
 | `.summary TABLE\|FILE` | show each column's type, share of NULLs, minimum and maximum |
-| `.files PATTERN` | show in which columns the files matching PATTERN differ |
+| `.files PATTERN` | list the files matching PATTERN and the columns in which they differ |
 
 ### Scripts and the system
 
@@ -366,14 +366,19 @@ CREATE TABLE cities(
 `.summary` takes a table, a file or a pattern of files, and reads Parquet files by column name. It is a short form of
 `SUMMARIZE`.
 
-`.files` helps when reading several files fails because their columns differ. It counts the matching files and lists
-each column that is missing from some of them or has more than one type, with the first and last file of each:
+`.files` lists the files that match a pattern, the first 20 by name, and says whether they have the same columns. That helps when
+reading several files fails because their columns differ: each column that is missing from some of them or has more than one type
+is shown, with the first and last file of each:
 
 ```text
 .files 'trips/*.parquet'
 ```
 
 For Parquet files it then prints the `read_parquet(..., union_by_name = true)` query that reads them together.
+
+`.files *.db` lists database files. One with a single table is compared by the columns of that table. One with several is listed
+with their names and not compared; `.open` it and use `.tables` to see what is inside. Version 0.4.2 gives only the number of
+files, and stops at a database with several tables.
 
 ## Output modes
 

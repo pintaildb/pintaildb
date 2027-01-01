@@ -44,6 +44,8 @@
   that carry a password or a key are not written out.
 - In the shell, `.help` and Tab no longer name the commands that do nothing yet, such as `.binary`. They are still accepted, and
   at the prompt they say that they have no effect.
+- The shell's `.files PATTERN` names the files it finds, also database files with several tables and files that can't be read,
+  which stopped it until now.
 
 ### Performance
 
