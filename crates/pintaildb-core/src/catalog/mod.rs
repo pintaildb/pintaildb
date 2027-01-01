@@ -1847,6 +1847,13 @@ impl TableCatalogEntry {
         Ok(self.write_loaded_storage())
     }
 
+    /// `write_storage` for a statement that has to look at the rows, which nobody else writes meanwhile, to know whether
+    /// it changes any: it calls [`Self::rows_will_change`] before it does. Without that the table counts as unchanged.
+    pub fn lock_storage(&self) -> Result<parking_lot::RwLockWriteGuard<'_, ColumnDataCollection>> {
+        self.load_rows()?;
+        Ok(self.storage.write())
+    }
+
     /// `write_storage` for what only adds rows at the end. Rows in a file stay there and the new ones come after
     /// them in memory, unless something checks those against all the others.
     pub fn append_storage(&self) -> Result<parking_lot::RwLockWriteGuard<'_, ColumnDataCollection>> {
@@ -2313,6 +2320,12 @@ impl TableCatalogEntry {
 
     fn write_loaded_storage(&self) -> parking_lot::RwLockWriteGuard<'_, ColumnDataCollection> {
         let storage = self.storage.write();
+        self.rows_will_change();
+        storage
+    }
+
+    /// Whoever holds `storage` is about to write to it.
+    pub fn rows_will_change(&self) {
         *self.read_from.write() = None;
         let mut statistics = self.statistics.lock();
         // a write before this one that nobody said the rows of (a commit that replaces them all): what is known
@@ -2323,7 +2336,6 @@ impl TableCatalogEntry {
         statistics.version += 1;
         statistics.unreported = true;
         statistics.distinct = None;
-        storage
     }
 
     /// Whoever calls `write_storage` says what became of the rows, for what is known of them to

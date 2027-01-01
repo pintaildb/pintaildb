@@ -93,6 +93,8 @@ pintaildb-server, or run SQL of people you don't trust with that setting off. Th
 
 ### Fixes
 
+- A `MERGE` or `INSERT ... ON CONFLICT` that changes no row no longer counts as a change of the table: an `ALTER TABLE` of another
+  connection at the same time is no longer refused because of it.
 - In the shell, Ctrl+C stops the query or dot command that is running, and the shell goes on. It ended the whole shell, and a
   database in memory with it. Commands are also saved to the history as they start, not only when the shell is left
   ([#346](https://github.com/pintaildb/pintaildb/pull/346)).

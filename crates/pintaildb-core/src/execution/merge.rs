@@ -174,6 +174,10 @@ impl PhysicalMergeInto {
 
     /// Rewrites the table. Rows that change keys move to the end, like a DELETE and an INSERT.
     fn apply_changes(&self, changes: MergeChanges) -> Result<()> {
+        if changes.updates.is_empty() && changes.deletes.is_empty() && changes.inserts.is_empty() {
+            // the table isn't written to: to other transactions that would be a change of its rows
+            return self.set_output(&[]);
+        }
         let table = &self.table;
         let types = table.types();
         let mut storage = table.write_storage()?;
@@ -275,7 +279,11 @@ impl PhysicalMergeInto {
         if !has_keys {
             table.rows_updated(updated, &columns, left);
         }
+        self.set_output(&returned)
+    }
 
+    /// What the statement gives: the rows it changed, and how, or only their number.
+    fn set_output(&self, returned: &[(Vec<Value>, &'static str)]) -> Result<()> {
         let mut output = self.output.lock();
         if self.returning {
             for rows in returned.chunks(STANDARD_VECTOR_SIZE) {

@@ -30,7 +30,7 @@ pub fn upsert(
     input: &ColumnDataCollection,
     returning: bool,
 ) -> Result<(u64, ColumnDataCollection)> {
-    let mut storage = table.write_storage()?;
+    let mut storage = table.lock_storage()?;
     let input_chunks: Vec<&DataChunk> = input.chunks().collect();
     let (matched, inserts) = split_input(table, action, &storage, &input_chunks)?;
 
@@ -43,6 +43,11 @@ pub fn upsert(
     } else {
         HashMap::new()
     };
+    if inserts.is_empty() && updates.is_empty() {
+        // the table isn't written to, as for a DELETE of no rows
+        return Ok((0, ColumnDataCollection::new(types)));
+    }
+    table.rows_will_change();
 
     let mut new_rows = ColumnDataCollection::new(types.clone());
     let mut results: Vec<(InputRow, Vec<Value>)> = Vec::new();
