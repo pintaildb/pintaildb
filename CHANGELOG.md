@@ -65,12 +65,9 @@
 
 ### Fixes
 
-- Long texts that `min`, `max`, `first`, `any_value`, `arg_min` and `arg_max` keep for each group count for `memory_limit`. A query
-  with many groups could take many times the limit before; now its groups go to files. Where they can't, because
-  `temp_directory` is empty, a query that finished before by passing a low limit can now end with `Out of Memory`; a higher limit
-  helps. Rows with long texts that go to files, of groups and of joins, also wait in much less memory for it. Still not counted are
-  texts that only get longer in the groups a query already has when it reaches the limit
-  ([#479](https://github.com/pintaildb/pintaildb/issues/479))
+- Long texts that `min`, `max`, `first`, `any_value`, `arg_min` and `arg_max` keep for each group count for `memory_limit`, so such
+  queries go to files instead of taking many times the limit. Where `temp_directory` is empty, a query that passed a low limit
+  before can now end with `Out of Memory`
   ([#514](https://github.com/pintaildb/pintaildb/pull/514)).
 
 ### Documentation
