@@ -149,3 +149,63 @@ fn the_memory_is_given_back_at_the_end() {
         }
     }
 }
+
+/// Groups of integers with a small range have their states in slots, which can't go to files: a state that gets too large
+/// for the limit gives them up, on one thread or on some of several, and no row is lost for it.
+#[test]
+fn groups_in_slots_give_the_same_where_they_go_to_files() {
+    const AGGREGATES: [&str; 21] = [
+        "min(x)",
+        "max(x)",
+        "min([a])",
+        "max([a])",
+        "max({'i': a, 'x': x})",
+        "min(b)",
+        "max(d)",
+        "arg_min(x, a)",
+        "arg_max(x, a)",
+        "arg_min(a, x)",
+        "arg_max([a], x)",
+        "min(x, 3)",
+        "arg_max(x, a, 2)",
+        "first(x ORDER BY a)",
+        "last(x ORDER BY a)",
+        "max(x) FILTER (a % 3 = 1)",
+        "mode(a % 7 = 1)",
+        "count(DISTINCT x)",
+        "sum(a)",
+        "min(x), sum(a), max([a])",
+        "median(a)",
+    ];
+    let of = |aggregate: &str, group: &str, settings: &[&str]| {
+        let mut connection = connect(1);
+        run(
+            &mut connection,
+            "CREATE TABLE t AS SELECT i AS a, 'a long text of this row ' || i AS x, encode('bytes of a row ' || i) AS b, \
+             [i, i + 1] AS d FROM range(30000) r(i)",
+        );
+        for setting in settings {
+            run(&mut connection, setting);
+        }
+        run(
+            &mut connection,
+            &format!(
+                "SELECT count(*), sum(n), md5(string_agg(v, '|' ORDER BY g)) FROM (SELECT {group} AS g, count(*) AS n, \
+                 concat_ws(',', {aggregate}) AS v FROM t GROUP BY g)"
+            ),
+        )
+    };
+    for group in ["a % 2", "a % 500", "a // 20", "a % 5000"] {
+        for aggregate in AGGREGATES {
+            let expected = of(aggregate, group, &[]);
+            for settings in [
+                &["SET debug_force_external = true"][..],
+                &["SET debug_force_external = true", "SET threads = 4"],
+                &["SET memory_limit = '24MB'", "SET threads = 4"],
+            ] {
+                let found = of(aggregate, group, settings);
+                assert_eq!(found, expected, "{aggregate} by {group}, {settings:?}");
+            }
+        }
+    }
+}
