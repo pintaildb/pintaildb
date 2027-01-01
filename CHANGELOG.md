@@ -2,31 +2,132 @@
 
 ## Unreleased
 
-### Changes that may need attention
+### Security
 
-- In the shell, `help`, `exit` and `quit` need the dot again: `.help`, `.exit`, `.quit`. In 0.4.0 they also worked without it
-  ([#324](https://github.com/pintaildb/pintaildb/pull/324)).
+- **With `enable_external_access` off, queries could still read Excel and Avro files and the metadata of Iceberg tables.** `read_xlsx`,
+  `read_avro`, `read_single_avro_file`, `avro_metadata`, the `iceberg_...` functions and `FROM 'file.xlsx'` or `FROM 'file.avro'` did not
+  check the setting, nor `allowed_paths` and `allowed_directories`. All versions from 0.1.0 up to 0.4.1, 0.3.4 and 0.2.9 are affected.
+  pintaildb-server is too, with its default settings: users who can log in could read every such file that the server process can
+  read. Now these functions give the same Permission error as `read_csv`, also for files that the metadata of an Iceberg table names.
+  A relative path or pattern in `allowed_paths` no longer reaches files that `file_search_path` finds in a folder that isn't allowed
+  ([#445](https://github.com/pintaildb/pintaildb/pull/445)).
+
+  **What to do:** update. **Until you can update:** let only people you trust run SQL or log in to the server, and run the program or
+  server as a system user that can read only the files it needs. The setting `disabled_filesystems` is not enough.
 
 ### New features
 
 - SQLite databases can be read: `ATTACH 'app.db' (TYPE sqlite)`, `pintaildb app.db`, or `sqlite_scan('app.db', 'users')` for one
   table. They are never written.
+- The shell no longer writes commands that carry a password or a key, such as `CREATE SECRET`, to its history file. What is in
+  the file already stays there ([#398](https://github.com/pintaildb/pintaildb/pull/398)).
+- The shell suggests the rest of an earlier command in grey as you type. Right takes it over, Alt+Right one word of it, and
+  `.render_completion off` turns this off. `.highlight off` now also applies to what is typed after it
+  ([#352](https://github.com/pintaildb/pintaildb/pull/352)).
+- `exit`, `quit` or `help` typed without the dot at the prompt now says which command to use. In an unfinished statement, the
+  shell says that the statement has to end first
+  ([#352](https://github.com/pintaildb/pintaildb/pull/352)).
+- In the shell, Tab offers what fits: your columns and tables come first, only the columns of the tables the query names, and no
+  operators or functions of the system before you type their first letters. The list shows the type of each column
+  ([#347](https://github.com/pintaildb/pintaildb/pull/347)).
+- In the shell, `.edit` (or `\e`) opens a statement in your text editor and brings it back to the prompt, and `.history` lists
+  earlier commands, of which the shell now keeps 1000 instead of 100
+  ([#396](https://github.com/pintaildb/pintaildb/pull/396)).
+- After each statement typed at the shell's prompt, a line says how many rows it gave or wrote and how long it took, such as
+  `5 rows inserted in 3 ms`. `.status off` turns it off ([#395](https://github.com/pintaildb/pintaildb/pull/395)).
+- A long result at the prompt opens in a pager, `less` or what `PAGER` names, so that you can scroll and search it.
+  `.pager off` turns this off; `.pager` did nothing until now
+  ([#393](https://github.com/pintaildb/pintaildb/pull/393)).
+- The shell's prompt shows the database in use, and `*` while a transaction is open: `shop* D `. `.prompt` sets another one;
+  it did nothing until now ([#394](https://github.com/pintaildb/pintaildb/pull/394)).
+- The shell shows a picture of a pintail when it starts in a terminal with colors. `.startup_text version` or
+  `.startup_text none` in `~/.pintaildbrc` turns it off; the command did nothing until now
+  ([#344](https://github.com/pintaildb/pintaildb/pull/344)).
+- The website's blog has an article on how a Parquet file is read: what the reader skips, how it decodes the rest, and how to write
+  files that are fast to query ([#402](https://github.com/pintaildb/pintaildb/pull/402)).
 
 ### Performance
 
+- On Macs with Apple silicon, the shell starts the GPU in the background when you open a database file of 256 MB or more at its
+  prompt, so your first large query doesn't wait for it: TPC-H Q1 at scale factor 10 takes 75 ms instead of 117 with 8 threads
+  ([#343](https://github.com/pintaildb/pintaildb/pull/343)).
+- On Macs with Apple silicon, large aggregates over a table in a database file use the GPU from their first run on, where that
+  is faster: the first run of TPC-H Q1 at scale 10 takes 168 instead of 759 ms
+  with one thread, and 110 instead of 147 with eight
+  ([#323](https://github.com/pintaildb/pintaildb/pull/323)).
+- A query with `GROUP BY` of a key and other columns of the same table, then `ORDER BY` and a small `LIMIT`, groups by the key
+  alone and reads the other columns only for the rows it keeps, where no two rows of the table share a key. TPC-H Q10 takes
+  about half the time
+  ([#319](https://github.com/pintaildb/pintaildb/pull/319)).
 - The rows of a query over a materialized CTE go straight on to the join, aggregate or table that reads them, where they were
   stored first and then read by one thread. TPC-H Q22 takes less time on several threads
   ([#318](https://github.com/pintaildb/pintaildb/pull/318)).
+- Joins with a table on a key that another, filtered table also limits read less: the suppliers of the nations of one region,
+  not all suppliers. TPC-H Q5 at SF10 takes about 22% less time on 1 thread and 14% less on 8
+  ([#322](https://github.com/pintaildb/pintaildb/pull/322)).
 - A query that filters a table by the same long `IN` list twice, once with more conditions, reads the table once. With faster
   `substring(x, 1, 2)`, semi and anti joins and reading of compressed texts, TPC-H Q22 takes about half the time on one thread
   ([#313](https://github.com/pintaildb/pintaildb/pull/313)).
+- `count(DISTINCT x)` of an integer by columns of a joined table takes about half the time where each of that table's rows matches
+  several rows: TPC-H Q16 at scale 10 takes 100 instead of 182 ms with one thread and 29 instead of 51 with eight, with
+  less memory
+  ([#331](https://github.com/pintaildb/pintaildb/pull/331)).
 
 ### Fixes
 
+- In the shell, Ctrl+C stops the query or dot command that is running, and the shell goes on. It ended the whole shell, and a
+  database in memory with it. Commands are also saved to the history as they start, not only when the shell is left
+  ([#346](https://github.com/pintaildb/pintaildb/pull/346)).
+- With a low `memory_limit` and several threads, a query no longer ends with `Out of Memory` when another thread is faster to
+  take the memory that cached blocks of a file made free ([#345](https://github.com/pintaildb/pintaildb/pull/345)).
+- A database file of DuckDB 1.5 could be changed only once and was read-only after that ("This database can only be read"), if a view,
+  macro, generated column, `DEFAULT` or `CHECK` in it casts to an `ENUM` with its values, such as `x::ENUM('a', 'b')`, or, in a file
+  with storage version v1.5.0, to an array of fixed size, such as `x::FLOAT[3]`. No rows were lost: opening the file with this version
+  repairs it ([#375](https://github.com/pintaildb/pintaildb/pull/375)).
+
+### Documentation
+
+- Homebrew installs the shell and the C library on macOS and Linux: `brew install pintaildb/tap/pintaildb`. Each release
+  updates it ([#330](https://github.com/pintaildb/pintaildb/pull/330)).
+
+## 0.4.1
+
+This release fixes two faults that could give wrong rows or lose a change, so please update, above all if you use `ATTACH` or change
+`INTERVAL` values. Both are older than 0.4.0. The format of database files stays the same.
+
+### Fixes
+
+- **A statement that reads a second database could return, store, change or delete the wrong rows, in versions up to 0.4.0
+  (seen in 0.1.5, 0.2.8, 0.3.3 and 0.4.0).** It took a statement that reads an attached database besides the one it works on,
+  and another connection of the same program that saved a change to one of them while the statement was starting. `SELECT`,
+  `INSERT ... SELECT`, `CREATE TABLE ... AS`, `COPY ... TO`, `UPDATE`, `DELETE` and `MERGE` were all affected, also inside
+  `BEGIN` and `COMMIT`; after a `DELETE`, a lookup by a key could end with an internal error. Statements that use a single
+  database aren't affected. An `INSERT` into a temporary table that reads an attached database counts as two databases. Now a
+  statement reads each of the other databases as it was at one moment, however much is saved meanwhile.
+
+  **What to check:** every table that such a statement filled or changed, and every file it wrote with `COPY`, while another
+  connection wrote to one of the databases. Compare them with their source, or make them again. Rows that were deleted by
+  mistake can only be found by comparing with a backup or the source. **Until you can update,** don't let other connections
+  write while a statement reads several databases. Or copy the other table first, as a statement of its own, and query the
+  copy: `CREATE TEMP TABLE x AS SELECT * FROM other.d`. All tables in that `SELECT` have to be in one database, also those
+  behind a view, so make one new temporary table for each database. `INSERT INTO` a temporary table that exists already isn't
+  safe ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
+
+  Two things change with this fix:
+  - An explicit `CHECKPOINT` of a database fails if another connection's query still reads that database beside a second one
+    and an `UPDATE` was committed there since the query began, as it did before beside an open transaction. Run it again
+    later, or use `FORCE CHECKPOINT`, which waits. Automatic checkpoints are left to a later commit then.
+  - In rare nested statements, such as a query that a callback or a function runs inside another one, waiting for a busy
+    database ends after about 10 seconds with an error; the statement can then be run again.
 - An `UPDATE` of an `INTERVAL`, also one in a `STRUCT`, to one that counts as equal, such as from `1 month` to `30 days`, is no longer lost
   when the database is saved. The old value could be back after the file was opened again (seen in 0.2.2, 0.2.8, 0.3.3 and 0.4.0). If you
   changed intervals in this way, look at them after updating PintailDB, and run the `UPDATE` again where the old value is back
   ([#333](https://github.com/pintaildb/pintaildb/pull/333)).
+
+### Changes that may need attention
+
+- In the shell, `help`, `exit` and `quit` need the dot again: `.help`, `.exit`, `.quit`. In 0.4.0 they also worked without it
+  ([#324](https://github.com/pintaildb/pintaildb/pull/324)).
 
 ## 0.4.0
 
@@ -243,6 +344,53 @@
   back, and give it back to the system afterwards ([#221](https://github.com/pintaildb/pintaildb/pull/221)).
 - **Joining every row with one large value:** a query such as `FROM houses, models`, where the model is large (a random forest, say),
   no longer copies it for every 2048 rows ([#230](https://github.com/pintaildb/pintaildb/pull/230)).
+
+## 0.3.4
+
+This release fixes faults that could give wrong rows or lose changes, so please update, above all if you use `ATTACH` or change
+`INTERVAL` values. The format of database files stays the same.
+
+### Fixes
+
+- **A statement that reads a second database could return, store, change or delete the wrong rows, in versions up to 0.3.3
+  (seen in 0.1.5, 0.2.8, 0.3.3 and 0.4.0).** It took a statement that reads an attached database besides the one it works on,
+  and another connection of the same program that saved a change to one of them while the statement was starting. `SELECT`,
+  `INSERT ... SELECT`, `CREATE TABLE ... AS`, `COPY ... TO`, `UPDATE`, `DELETE` and `MERGE` were all affected, also inside
+  `BEGIN` and `COMMIT`; after a `DELETE`, a lookup by a key could end with an internal error. Statements that use a single
+  database aren't affected. An `INSERT` into a temporary table that reads an attached database counts as two databases. Now a
+  statement reads each of the other databases as it was at one moment, however much is saved meanwhile.
+
+  **What to check:** every table that such a statement filled or changed, and every file it wrote with `COPY`, while another
+  connection wrote to one of the databases. Compare them with their source, or make them again. Rows that were deleted by
+  mistake can only be found by comparing with a backup or the source. **Until you can update,** don't let other connections
+  write while a statement reads several databases. Or copy the other table first, as a statement of its own, and query the
+  copy: `CREATE TEMP TABLE x AS SELECT * FROM other.d`. All tables in that `SELECT` have to be in one database, also those
+  behind a view, so make one new temporary table for each database. `INSERT INTO` a temporary table that exists already isn't
+  safe ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
+
+  Two things change with this fix:
+  - An explicit `CHECKPOINT` of a database fails if another connection's query still reads that database beside a second one
+    and an `UPDATE` was committed there since the query began, as it did before beside an open transaction. Run it again
+    later, or use `FORCE CHECKPOINT`, which waits. Automatic checkpoints are left to a later commit then.
+  - In rare nested statements, such as a query that a callback or a function runs inside another one, waiting for a busy
+    database ends after about 10 seconds with an error; the statement can then be run again.
+- An `UPDATE` of an `INTERVAL`, also one in a `STRUCT`, to one that counts as equal, such as from `1 month` to `30 days`, is no longer lost
+  when the database is saved. The old value could be back after the file was opened again (seen in 0.2.2, 0.2.8, 0.3.3 and 0.4.0). If you
+  changed intervals in this way, look at them after updating PintailDB, and run the `UPDATE` again where the old value is back
+  ([#333](https://github.com/pintaildb/pintaildb/pull/333)).
+- A saved view or macro with `lag(x, 2)` or `lead(x, 2)` keeps its result in files of a storage version before `v2.0.0`,
+  which includes files made by DuckDB 1.x. After a save, it gave the offset, here `2`, instead of `NULL` for rows without a
+  value; with a default as well, it ended with an error. Table data was never affected. Views damaged by earlier versions work
+  again when the file is opened, except those that still say "No function matches ... 'lag(...)'": create these again with
+  `CREATE OR REPLACE` and the text you first wrote, not the one the database shows, which has wrong arguments
+  ([#321](https://github.com/pintaildb/pintaildb/pull/321)).
+- **Generated columns read the wrong column after an earlier column was dropped,** until the file was opened again. `INSERT` failed
+  with an internal error or checked another column, so it could refuse good rows and store rows from which the generated column
+  can't be computed. **What to check:** if reading the generated column fails, correct or delete such rows by their other columns
+  ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- **A committed change in the write-ahead log that can't be read is no longer dropped silently.** Opening the file ends with an error
+  now, and leaves the file and its log as they are. A log that a crash cut off opens as before
+  ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
 
 ## 0.3.3
 
@@ -882,6 +1030,65 @@ stays the same.
 - `GROUP BY` and `DISTINCT` of Parquet columns are planned with the counts of distinct values that the files store. Until now a
   text column was taken to have as many values as rows, so four groups of 60 million rows looked like 60 million
   ([#191](https://github.com/pintaildb/pintaildb/pull/191)).
+
+## 0.2.9
+
+This release fixes faults that could give wrong rows or lose changes, so please update, above all if you use `ATTACH`, change
+`INTERVAL` values, or open files that 0.3 or later has written. The format of database files stays the same.
+
+### Changes that may need attention
+
+- **Changes that 0.2 can't read are no longer lost.** This took a file that PintailDB 0.3 or later, or DuckDB, had written, whose
+  program ended before it could save everything, with values of `EXPORT_STATE` among the changes. Up to 0.2.8, such a file opened
+  without the changes after them, and closing it deleted these for good. Now it is refused with an error and left as it is. A log
+  that a crash cut off opens as before.
+
+  **What to do:** open the file with 0.3 or later, which reads all the rows, and remove the values of `EXPORT_STATE` there:
+  `ALTER TABLE t DROP COLUMN s; CHECKPOINT;`, or drop the table that has them. To keep the results, first save them in a column of
+  their own with `finalize(s)`. Then 0.2 opens the file. Opening and closing it with 0.3 alone isn't enough
+  ([#244](https://github.com/pintaildb/pintaildb/pull/244)).
+
+### Fixes
+
+- **A statement that reads a second database could return, store, change or delete the wrong rows, in versions up to 0.2.8
+  (seen in 0.1.5, 0.2.8, 0.3.3 and 0.4.0).** It took a statement that reads an attached database besides the one it works on,
+  and another connection of the same program that saved a change to one of them while the statement was starting. `SELECT`,
+  `INSERT ... SELECT`, `CREATE TABLE ... AS`, `COPY ... TO`, `UPDATE`, `DELETE` and `MERGE` were all affected, also inside
+  `BEGIN` and `COMMIT`; after a `DELETE`, a lookup by a key could end with an internal error. Statements that use a single
+  database aren't affected. An `INSERT` into a temporary table that reads an attached database counts as two databases. Now a
+  statement reads each of the other databases as it was at one moment, however much is saved meanwhile.
+
+  **What to check:** every table that such a statement filled or changed, and every file it wrote with `COPY`, while another
+  connection wrote to one of the databases. Compare them with their source, or make them again. Rows that were deleted by
+  mistake can only be found by comparing with a backup or the source. **Until you can update,** don't let other connections
+  write while a statement reads several databases. Or copy the other table first, as a statement of its own, and query the
+  copy: `CREATE TEMP TABLE x AS SELECT * FROM other.d`. All tables in that `SELECT` have to be in one database, also those
+  behind a view, so make one new temporary table for each database. `INSERT INTO` a temporary table that exists already isn't
+  safe ([#328](https://github.com/pintaildb/pintaildb/pull/328)).
+
+  Two things change with this fix:
+  - An explicit `CHECKPOINT` of a database fails if another connection's query still reads that database beside a second one
+    and an `UPDATE` was committed there since the query began, as it did before beside an open transaction. Run it again
+    later, or use `FORCE CHECKPOINT`, which waits. Automatic checkpoints are left to a later commit then.
+  - In rare nested statements, such as a query that a callback or a function runs inside another one, waiting for a busy
+    database ends after about 10 seconds with an error; the statement can then be run again.
+- An `UPDATE` of an `INTERVAL`, also one in a `STRUCT`, to one that counts as equal, such as from `1 month` to `30 days`, is no longer lost
+  when the database is saved. The old value could be back after the file was opened again (seen in 0.2.2, 0.2.8, 0.3.3 and 0.4.0). If you
+  changed intervals in this way, look at them after updating PintailDB, and run the `UPDATE` again where the old value is back
+  ([#333](https://github.com/pintaildb/pintaildb/pull/333)).
+- A saved view or macro with `lag(x, 2)` or `lead(x, 2)` keeps its result in files of a storage version before `v2.0.0`,
+  which includes files made by DuckDB 1.x. After a save, it gave the offset, here `2`, instead of `NULL` for rows without a
+  value; with a default as well, it ended with an error. Table data was never affected. Views damaged by earlier versions work
+  again when the file is opened, except those that still say "No function matches ... 'lag(...)'": create these again with
+  `CREATE OR REPLACE` and the text you first wrote, not the one the database shows, which has wrong arguments
+  ([#321](https://github.com/pintaildb/pintaildb/pull/321)).
+- **Generated columns read the wrong column after an earlier column was dropped,** until the file was opened again. `INSERT` failed
+  with an internal error or checked another column, so it could refuse good rows and store rows from which the generated column
+  can't be computed. **What to check:** if reading the generated column fails, correct or delete such rows by their other columns
+  ([#238](https://github.com/pintaildb/pintaildb/pull/238)).
+- With a low `memory_limit` and several threads, a query that read Parquet files could end with `Out of Memory` now and then,
+  although tables in memory could have made room for it. No results were wrong. This affects all versions up to 0.2.8
+  ([#325](https://github.com/pintaildb/pintaildb/pull/325)).
 
 ## 0.2.8
 

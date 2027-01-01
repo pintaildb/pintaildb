@@ -6,23 +6,35 @@ mod box_renderer;
 mod commands;
 mod completion;
 mod context_completion;
+mod edit;
 mod file_columns;
 mod highlight;
+mod hints;
+mod interrupt;
+mod pager;
+mod prompt;
+mod ranking;
 mod renderers;
+mod secrets;
 mod shortcuts;
+mod startup;
+mod status;
 mod table_metadata;
+mod words;
 
 use pintaildb::{Connection, Database, Error, QueryResult};
 
 /// Small blocks are cached per thread, large ones mappings of their own ([`pintaildb_common::alloc`]).
 #[global_allocator]
 static GLOBAL: pintaildb_common::alloc::PintailAllocator = pintaildb_common::alloc::PintailAllocator;
+use pintaildb_core::execution::gpu_scan;
 use pintaildb_parser::ast::Statement;
+use rustyline::history::History as _;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// `RenderMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +158,12 @@ pub struct Shell {
     /// `SHFLG_Newlines`: `.mode insert` writes newlines as they are
     pub newlines: bool,
     pub timer: bool,
+    /// `.status`: the rows and the time after a statement typed at the prompt
+    pub status: bool,
+    /// a line typed at the prompt runs
+    typed: bool,
+    /// what was typed at the prompt, for `.history`; `None` in a script
+    pub history: Option<Vec<String>>,
     /// `timerDigits`: the decimals of the real time
     pub timer_digits: usize,
     /// the files `.read` is reading, innermost last
@@ -157,6 +175,8 @@ pub struct Shell {
     /// `-unsigned`: LOAD takes extension files that are not signed
     pub allow_unsigned: bool,
     pub stdin_is_interactive: bool,
+    /// whether someone is typing at the prompt by now: what runs before it (files, commands) is over
+    pub at_prompt: bool,
     pub stdout_is_console: bool,
     /// the last result, which `.last` renders and the `_` replacement scan reads (`ShellScanLastResult`)
     pub last_result: Arc<Mutex<Option<Arc<QueryResult>>>>,
@@ -164,6 +184,18 @@ pub struct Shell {
     /// `ShellHighlight`'s settings
     pub highlighter: highlight::Highlighter,
     pub stderr_is_console: bool,
+    /// `.render_completion`: the rest of a command of the history is suggested as one types
+    pub suggestions: bool,
+    /// `.pager`
+    pub pager: pager::Pager,
+    /// how long the pager was open in the line that runs, which the timer leaves out
+    pub time_in_pager: std::time::Duration,
+    /// `.prompt`
+    pub prompt: prompt::Prompt,
+    /// Ctrl+C while a typed line runs
+    pub interrupts: interrupt::Interrupts,
+    /// `.startup_text`: what is shown before the first prompt
+    pub startup_text: startup::StartupText,
 }
 
 /// The output settings `PushOutputMode` saves: the mode, the shell flags it changes and the separators.
@@ -174,6 +206,9 @@ pub struct OutputMode {
     col_separator: String,
     row_separator: String,
 }
+
+/// How many bytes are printed between two looks at whether Ctrl+C was pressed.
+const PRINTED_AT_ONCE: usize = 16 * 1024;
 
 /// The program that opens a file with its default application.
 const OPEN_COMMAND: &str = if cfg!(windows) {
@@ -258,6 +293,9 @@ impl Shell {
             echo: false,
             newlines: false,
             timer: false,
+            status: true,
+            typed: false,
+            history: None,
             timer_digits: 3,
             active_read_files: Vec::new(),
             count_changes: false,
@@ -266,6 +304,7 @@ impl Shell {
             safe_mode: false,
             allow_unsigned: false,
             stdin_is_interactive: std::io::stdin().is_terminal(),
+            at_prompt: false,
             stdout_is_console: std::io::stdout().is_terminal(),
             last_result: Arc::new(Mutex::new(None)),
             program_name,
@@ -275,6 +314,12 @@ impl Shell {
                 highlighter
             },
             stderr_is_console: std::io::stderr().is_terminal(),
+            suggestions: true,
+            pager: pager::Pager::default(),
+            time_in_pager: std::time::Duration::ZERO,
+            prompt: prompt::Prompt::default(),
+            interrupts: interrupt::Interrupts::default(),
+            startup_text: startup::StartupText::All,
         }
     }
 
@@ -283,7 +328,15 @@ impl Shell {
         let result = match &mut self.out {
             Output::Stdout => {
                 let mut stdout = std::io::stdout().lock();
-                stdout.write_all(text.as_bytes())
+                // in pieces, so that Ctrl+C stops a long result; a short text, such as the time, is still printed
+                let mut pieces = text.as_bytes().chunks(PRINTED_AT_ONCE).enumerate();
+                pieces.try_for_each(|(index, piece)| {
+                    if index > 0 && self.interrupts.is_stopped() {
+                        self.interrupts.cut_output();
+                        return Ok(());
+                    }
+                    stdout.write_all(piece)
+                })
             }
             Output::File(file, _) => file.write_all(text.as_bytes()),
             Output::Off => Ok(()),
@@ -352,6 +405,15 @@ impl Shell {
         false
     }
 
+    /// At the prompt, has the GPU opened while the first query is typed, where the database is large enough for one to use
+    /// it: opening takes longer than many such queries. Tells whether it does.
+    pub fn open_gpu_ahead(&mut self) -> bool {
+        // (what is not a file is in memory, or on a network)
+        self.at_prompt
+            && self.conn().gpu_is_automatic()
+            && std::fs::metadata(&self.db_filename).is_ok_and(|file| gpu_scan::open_ahead(file.len()))
+    }
+
     /// `ShellState::OpenDB`.
     pub fn open_db(&mut self) -> Result<(), Error> {
         let db = if self.db_filename.is_empty() || self.db_filename == ":memory:" {
@@ -418,6 +480,12 @@ impl Shell {
             std::process::exit(1);
         }
         self.conn.as_mut().expect("opened above")
+    }
+
+    /// Runs `sql` for a dot command. Ctrl+C stops it, and those the command would run after it.
+    pub fn query(&mut self, sql: &str) -> Result<QueryResult, Error> {
+        let handle = self.interrupts.statement()?;
+        self.conn().with_interrupt(&handle, |conn| conn.query(sql))
     }
 
     /// `ShellState::SetOutputMode`.
@@ -522,7 +590,9 @@ impl Shell {
             None if to_console => LargeNumberRendering::Footer,
             None => LargeNumberRendering::None,
         };
-        config.hidden_rows_hint = "use .last to show entire result".to_string();
+        if self.pager.mode != pager::PagerMode::Off {
+            config.hidden_rows_hint = "use .last to show entire result".to_string();
+        }
         if remove_limits {
             config.max_rows = usize::MAX;
             config.max_width = usize::MAX;
@@ -540,7 +610,16 @@ impl Shell {
             }
             _ => renderers::render(self, mode, result),
         };
-        self.print(&text);
+        if self.interrupts.is_stopped() {
+            self.interrupts.cut_output();
+            return;
+        }
+        let kind = match mode {
+            RenderMode::DuckBox | RenderMode::Explain | RenderMode::Pretty if remove_limits => pager::Kind::Drawn,
+            RenderMode::DuckBox | RenderMode::Explain | RenderMode::Pretty => self.pager.box_of(self.max_rows),
+            _ => pager::Kind::Text,
+        };
+        self.show(&text, kind);
     }
 
     /// `ShellState::ExecuteSQL`: runs each statement of `sql`, stopping at the first that fails.
@@ -614,10 +693,14 @@ impl Shell {
         }
         let ends = if exits { self.shown_ends(&statement) } else { None };
         // the shell reads the statement again to draw its result
-        let result = match ends {
-            Some(keep) => self.conn().query_parsed_ends(statement.clone(), text, keep),
-            None => self.conn().query_parsed(statement.clone(), text),
-        };
+        let start = Instant::now();
+        let result = self.interrupts.statement().and_then(|handle| {
+            self.conn().with_interrupt(&handle, |conn| match ends {
+                Some(keep) => conn.query_parsed_ends(statement.clone(), text, keep),
+                None => conn.query_parsed(statement.clone(), text),
+            })
+        });
+        let elapsed = start.elapsed();
         let statement = &statement;
         let result = match result {
             Ok(result) => result,
@@ -644,9 +727,11 @@ impl Shell {
                     self.total_changes += count;
                 }
             }
+            self.print_status(written(statement, &result), elapsed);
             return true;
         }
         if result.column_count() == 0 || !returns_rows(statement, &result) {
+            self.print_status(written(statement, &result), elapsed);
             return true;
         }
         if self.mode == RenderMode::DuckBox
@@ -657,6 +742,7 @@ impl Shell {
         {
             self.render_describe(&table_name, &result);
             self.set_last_result(result);
+            self.print_status(status::Outcome::Done, elapsed);
             return true;
         }
         let rendered = match statement {
@@ -673,8 +759,26 @@ impl Shell {
         } else {
             self.render_result(mode, &result, false);
         }
+        let rows = result.row_count();
         self.set_last_result(result);
+        match mode {
+            RenderMode::Explain => self.print_status(status::Outcome::Done, elapsed),
+            RenderMode::DuckBox | RenderMode::Pretty => self.print_status(status::Outcome::Rows(rows), elapsed),
+            // the result as it is, to copy it
+            _ => {}
+        }
         true
+    }
+
+    /// The line after a statement typed at the prompt; `.timer on` prints its own.
+    fn print_status(&mut self, outcome: status::Outcome, elapsed: Duration) {
+        let to_console = matches!(self.out, Output::Stdout) && self.stdout_is_console;
+        if !self.typed || !self.status || self.timer || !to_console || self.interrupts.is_stopped() {
+            return;
+        }
+        let line = status::line(outcome, elapsed);
+        let line = self.highlighter.text(&line, highlight::HighlightElementType::Footer);
+        self.print(&format!("{line}\n"));
     }
 
     fn set_last_result(&mut self, result: QueryResult) {
@@ -714,7 +818,7 @@ impl Shell {
             compact: false,
         };
         let text = table_metadata::render_table_metadata(&config, tables);
-        self.print(&text);
+        self.show(&text, pager::Kind::Drawn);
     }
 
     /// `ModeExplainRenderer`: the plan text of each row.
@@ -726,7 +830,7 @@ impl Shell {
                 text.push_str(&value.try_to_string().unwrap_or_default());
                 text.push('\n');
             }
-            self.print(&text);
+            self.show(&text, pager::Kind::Drawn);
         } else {
             self.render_result(RenderMode::DuckBox, result, false);
         }
@@ -735,6 +839,7 @@ impl Shell {
     /// `ShellState::RunOneSqlLine`.
     fn run_one_sql_line(&mut self, sql: &str) -> usize {
         let start = (Instant::now(), cpu_times());
+        self.time_in_pager = std::time::Duration::ZERO;
         let success = self.execute_sql(sql);
         self.end_timer(start);
         if !success {
@@ -752,7 +857,7 @@ impl Shell {
 
     fn end_timer(&mut self, start: (Instant, (f64, f64))) {
         if self.timer {
-            let elapsed = start.0.elapsed().as_secs_f64();
+            let elapsed = start.0.elapsed().saturating_sub(self.time_in_pager).as_secs_f64();
             let (user, sys) = cpu_times();
             let (user, sys) = (user - start.1.0, sys - start.1.1);
             let digits = self.timer_digits;
@@ -779,6 +884,17 @@ impl Shell {
             if errors > 0 && self.bail_on_error(mode) && !interactive {
                 break;
             }
+            if interactive {
+                if self.interrupts.end_line() {
+                    self.eprint("\nInterrupted: the output is not complete.\n");
+                }
+            } else if self.interrupts.is_stopped() {
+                // Ctrl+C in a `.read` stops the file, also with `.bail off`
+                return InputOutcome {
+                    errors: errors.max(1),
+                    exit: false,
+                };
+            }
             self.flush();
             let Some(line) = input.next_line_in(self, &sql) else {
                 if interactive {
@@ -790,6 +906,20 @@ impl Shell {
                 // Ctrl-C: the statement typed so far is dropped
                 sql.clear();
                 continue;
+            }
+            if interactive && let Some(request) = edit::request(&line) {
+                let edited = edit::text_of(request, &sql, &input.history()).and_then(|text| edit::edit(self, &text));
+                match edited {
+                    Ok(text) => {
+                        sql.clear();
+                        input.start_with(text);
+                    }
+                    Err(message) => self.eprint(&format!("{message}\n")),
+                }
+                continue;
+            }
+            if interactive {
+                self.interrupts.begin_line();
             }
             if sql.is_empty() && all_whitespace(&line) {
                 if self.echo {
@@ -803,12 +933,22 @@ impl Shell {
                 }
                 if line.starts_with('.') {
                     input.add_history(&line);
-                    match commands::do_meta_command(self, &line) {
+                    self.history = interactive.then(|| input.history());
+                    let outcome = commands::do_meta_command(self, &line);
+                    self.history = None;
+                    match outcome {
                         MetaOutcome::Exit => return InputOutcome { errors, exit: true },
                         MetaOutcome::Error => errors += 1,
                         MetaOutcome::Ok => {}
                     }
                 }
+                continue;
+            }
+            if interactive
+                && sql.is_empty()
+                && let Some(hint) = words::hint(&line)
+            {
+                println!("{hint}");
                 continue;
             }
             let prior = sql.len();
@@ -820,9 +960,16 @@ impl Shell {
             }
             if sql[prior..].contains(';') && sql_is_complete(&sql) {
                 input.add_history(&sql);
+                self.typed = interactive;
                 errors += self.run_one_sql_line(&sql);
+                self.typed = false;
                 sql.clear();
                 self.after_command();
+            } else if interactive
+                && prior > 0
+                && let Some(hint) = words::hint_in_statement(&line)
+            {
+                println!("{hint}");
             } else if all_whitespace(&sql) {
                 if self.echo {
                     self.print(&format!("{sql}\n"));
@@ -853,7 +1000,11 @@ impl Shell {
         if self.do_xdg_open {
             let mut command = open_command(&self.temp_file);
             let shown = format!("{} {}", OPEN_COMMAND, self.temp_file);
-            if command.status().is_ok_and(|status| status.success()) {
+            if self
+                .interrupts
+                .with_program(|| command.status())
+                .is_ok_and(|status| status.success())
+            {
                 // give the program time to read the file before the next command may delete it
                 std::thread::sleep(std::time::Duration::from_secs(2));
             } else {
@@ -897,12 +1048,14 @@ impl Shell {
         self.temp_file.clear();
     }
 
-    /// `ShellState::NewTempFile`: a new temporary file name ending in `.suffix`, in $TEMP, $TMP or /tmp.
+    /// `ShellState::NewTempFile`: a new temporary file name ending in `.suffix`, in $TEMP, $TMP, $TMPDIR (a folder of the user's own on
+    /// a Mac) or /tmp.
     pub fn new_temp_file(&mut self, suffix: &str) {
         use std::hash::{BuildHasher, Hasher};
         self.clear_temp_file();
         let directory = std::env::var("TEMP")
             .or_else(|_| std::env::var("TMP"))
+            .or_else(|_| std::env::var("TMPDIR"))
             .unwrap_or_else(|_| if cfg!(windows) { "\\tmp" } else { "/tmp" }.to_string());
         // `GenerateRandomBytes`: the standard library's random hash keys
         let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
@@ -945,11 +1098,31 @@ impl Shell {
         0
     }
 
+    /// Whether the start shows the bird: on a terminal that has colors and room for it.
+    fn shows_bird(&self) -> bool {
+        self.stdout_is_console
+            && self.highlighter.is_enabled()
+            && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
+            && box_renderer::terminal_width() >= startup::BIRD_WIDTH
+    }
+
     /// `PintailDB::LibraryVersion` and `ReleaseCodename`: the engine has no version functions yet, so
     /// this is the crate's version.
     pub fn version() -> String {
         format!("v{} (pintaildb)", env!("CARGO_PKG_VERSION"))
     }
+}
+
+/// What a statement whose result isn't shown did: the rows it counted, if it counts them.
+fn written(statement: &Statement, result: &QueryResult) -> status::Outcome {
+    if result.names.len() == 1
+        && result.names[0] == "Count"
+        && result.row_count() == 1
+        && let Ok(count) = result.value(0, 0).try_to_string().unwrap_or_default().parse()
+    {
+        return status::Outcome::Changed(count, status::change(statement));
+    }
+    status::Outcome::Done
 }
 
 /// `StatementReturnType::QUERY_RESULT`: whether the statement's result is rows to show (the
@@ -1037,6 +1210,12 @@ pub trait LineSource {
         false
     }
     fn add_history(&mut self, _entry: &str) {}
+    /// What was typed at the prompt, the oldest first.
+    fn history(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Has the next line start with `text`.
+    fn start_with(&mut self, _text: String) {}
 }
 
 /// Input from a file or a pipe.
@@ -1070,6 +1249,8 @@ struct EditorHelper {
     reader: std::cell::RefCell<Option<Connection>>,
     /// the lines of the statement before the one being edited, each with its `\n`
     pending: String,
+    /// whether the rest of a command of the history is suggested
+    suggestions: bool,
     /// what the last Tab offered, to find the inserted one again in `update`
     offered: std::cell::RefCell<Vec<completion::Completion>>,
 }
@@ -1102,7 +1283,7 @@ impl rustyline::completion::Completer for EditorHelper {
         }
         *self.offered.borrow_mut() = offered.clone();
         let start = start.saturating_sub(offset).min(pos);
-        Ok((start, offered.into_iter().map(completion::Candidate).collect()))
+        Ok((start, completion::candidates(offered)))
     }
 
     fn update(
@@ -1124,7 +1305,27 @@ impl rustyline::completion::Completer for EditorHelper {
 }
 
 impl rustyline::hint::Hinter for EditorHelper {
-    type Hint = String;
+    type Hint = hints::Suggestion;
+
+    fn hint(&self, line: &str, pos: usize, ctx: &rustyline::Context<'_>) -> Option<hints::Suggestion> {
+        let history = ctx.history();
+        // without its color it would look typed; and Up and Down show whole commands
+        if !self.suggestions
+            || !self.highlighter.is_enabled()
+            || pos < line.len()
+            || ctx.history_index() != history.len()
+        {
+            return None;
+        }
+        let commands: Vec<_> = (0..history.len())
+            .rev()
+            .filter_map(|at| {
+                let found = history.get(at, rustyline::history::SearchDirection::Reverse);
+                Some(found.ok()??.entry)
+            })
+            .collect();
+        hints::suggestion(commands.iter().map(|command| command.as_ref()), &self.pending, line)
+    }
 }
 
 impl rustyline::validate::Validator for EditorHelper {}
@@ -1134,6 +1335,10 @@ impl rustyline::highlight::Highlighter for EditorHelper {
         std::borrow::Cow::Owned(self.highlighter.highlight_sql(line))
     }
 
+    fn highlight_hint<'h>(&self, hint: &'h str) -> std::borrow::Cow<'h, str> {
+        std::borrow::Cow::Owned(format!("\x1b[90m{hint}\x1b[0m"))
+    }
+
     fn highlight_char(&self, _line: &str, _pos: usize, _kind: rustyline::highlight::CmdKind) -> bool {
         self.highlighter.is_enabled()
     }
@@ -1141,26 +1346,40 @@ impl rustyline::highlight::Highlighter for EditorHelper {
 
 impl rustyline::Helper for EditorHelper {}
 
+/// How many commands the history keeps (`LINENOISE_DEFAULT_HISTORY_MAX_LEN`).
+const HISTORY_LENGTH: usize = 1000;
+
 /// Input typed at a terminal, with line editing and the history in `~/.pintaildb_history` (linenoise in C++).
 struct Interactive {
     editor: rustyline::Editor<EditorHelper, rustyline::history::FileHistory>,
+    /// the prompt to show next: plain, and with colors
+    prompt: (String, String),
     history: Option<String>,
+    /// what the file gets: all but the commands with a password or a key
+    saved: rustyline::history::FileHistory,
+    /// what the next line starts with
+    start: String,
 }
 
 impl Interactive {
     fn new(highlighter: highlight::Highlighter) -> Option<Self> {
         let config = rustyline::Config::builder()
             .completion_type(rustyline::CompletionType::List)
+            .max_history_size(HISTORY_LENGTH)
+            .ok()?
             .build();
+        let mut saved = rustyline::history::FileHistory::with_config(&config);
         let mut editor = rustyline::Editor::with_config(config).ok()?;
         editor.set_helper(Some(EditorHelper {
             highlighter,
             conn: std::cell::RefCell::new(None),
             reader: std::cell::RefCell::new(None),
             pending: String::new(),
+            suggestions: false,
             offered: std::cell::RefCell::new(Vec::new()),
         }));
         shortcuts::bind_shortcuts(&mut editor);
+        hints::bind_keys(&mut editor);
         let history = std::env::var("PINTAILDB_HISTORY").ok().or_else(|| {
             std::env::var("HOME")
                 .ok()
@@ -1168,22 +1387,31 @@ impl Interactive {
         });
         if let Some(path) = &history {
             let _ = editor.load_history(path);
+            let _ = saved.load(path.as_ref());
         }
-        Some(Self { editor, history })
-    }
-
-    fn save_history(&mut self) {
-        if let Some(path) = &self.history {
-            let _ = self.editor.save_history(path);
-        }
+        Some(Self {
+            editor,
+            prompt: Default::default(),
+            history,
+            saved,
+            start: String::new(),
+        })
     }
 }
 
 impl LineSource for Interactive {
     fn next_line_in(&mut self, shell: &mut Shell, pending: &str) -> Option<String> {
+        self.prompt = if pending.is_empty() {
+            shell.prompt.show(shell)
+        } else {
+            (shell.prompt.continuation.clone(), shell.prompt.continuation.clone())
+        };
         if let Some(helper) = self.editor.helper_mut() {
             *helper.conn.get_mut() = shell.conn.take();
             *helper.reader.get_mut() = shell.db.as_ref().and_then(|db| db.connect().ok());
+            // `.highlight` and the like may have changed them
+            helper.highlighter = shell.highlighter.clone();
+            helper.suggestions = shell.suggestions;
             helper.pending = if pending.is_empty() {
                 String::new()
             } else {
@@ -1200,9 +1428,9 @@ impl LineSource for Interactive {
         line
     }
 
-    fn next_line(&mut self, continuation: bool) -> Option<String> {
-        let prompt = if continuation { "‣ " } else { "D " };
-        match self.editor.readline(prompt) {
+    fn next_line(&mut self, _continuation: bool) -> Option<String> {
+        let start = std::mem::take(&mut self.start);
+        match self.editor.readline_with_initial(&self.prompt, (&start, "")) {
             Ok(line) => Some(line),
             Err(rustyline::error::ReadlineError::Interrupted) => Some("\u{3}".to_string()),
             Err(_) => None,
@@ -1215,6 +1443,21 @@ impl LineSource for Interactive {
 
     fn add_history(&mut self, entry: &str) {
         let _ = self.editor.add_history_entry(entry);
+        // at once, before the entry runs: the shell may be ended while it does
+        if let Some(path) = &self.history
+            && !secrets::carries_secret(entry)
+        {
+            let _ = self.saved.add(entry);
+            let _ = self.saved.append(path.as_ref());
+        }
+    }
+
+    fn history(&self) -> Vec<String> {
+        self.editor.history().iter().cloned().collect()
+    }
+
+    fn start_with(&mut self, text: String) {
+        self.start = text;
     }
 }
 
@@ -1724,12 +1967,18 @@ fn run() -> i32 {
         return 0;
     }
     let outcome = if shell.stdin_is_interactive {
-        println!("{}\nEnter \".help\" for usage hints.", Shell::version());
+        print!(
+            "{}",
+            startup::startup_text(shell.startup_text, &Shell::version(), shell.shows_bird())
+        );
+        shell.at_prompt = true;
+        shell.open_gpu_ahead();
         match Interactive::new(shell.highlighter.clone()) {
             Some(mut editor) => {
-                let outcome = shell.process_input(&mut editor, InputMode::Standard);
-                editor.save_history();
-                outcome
+                if std::io::stdin().is_terminal() {
+                    shell.interrupts.listen();
+                }
+                shell.process_input(&mut editor, InputMode::Standard)
             }
             None => shell.process_input(&mut ReaderInput(std::io::stdin().lock()), InputMode::Standard),
         }

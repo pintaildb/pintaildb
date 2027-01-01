@@ -405,6 +405,13 @@ impl Connection {
         self.context.query_ends(sql, keep)
     }
 
+    /// Whether queries choose by themselves to run on the GPU: `gpu` is `auto`, by the setting or by the environment. For the
+    /// shell, which then opens it ahead.
+    #[doc(hidden)]
+    pub fn gpu_is_automatic(&self) -> bool {
+        self.context.gpu_mode() == pintaildb_core::execution::temporary::GpuMode::Auto
+    }
+
     /// Parses `sql` as [`Self::query`] would before running it: each statement with its text, from where it starts to
     /// where the next one does. Run them with [`Self::query_parsed`], which parses nothing again. A parse error is
     /// what [`Self::query`] gives for it, and aborts an open transaction as that does.
@@ -752,6 +759,17 @@ impl Connection {
         table: &str,
     ) -> Result<Vec<Option<Value>>> {
         self.context.table_column_defaults(catalog, schema, table)
+    }
+
+    /// The transaction that BEGIN opened, if there is one.
+    pub fn open_transaction(&self) -> Option<OpenTransaction> {
+        self.context.open_transaction()
+    }
+
+    /// The names of the database and the schema the connection uses (`current_database()`, `current_schema()`), also
+    /// in a transaction that failed, where no query runs.
+    pub fn current_names(&self) -> (String, String) {
+        self.context.current_names()
     }
 
     /// `ClientContext::TableInfo`: the table `catalog.schema.table` and its columns (without a catalog, in the

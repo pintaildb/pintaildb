@@ -2,8 +2,15 @@
 //! `table.` and the columns of the files a query reads.
 
 use crate::completion::Completion;
+use crate::ranking::{Kind, Known};
 use crate::renderers::quoted_string;
 use pintaildb::Connection;
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+/// The names of the user's tables and views.
+const USER_TABLES: &str = "SELECT table_name FROM pintaildb_tables WHERE NOT internal \
+                           UNION SELECT view_name FROM pintaildb_views WHERE NOT internal ORDER BY 1";
 
 /// What the argument of a dot command is.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,11 +63,7 @@ pub fn command_arguments(conn: Option<&mut Connection>, line: &str) -> Vec<Compl
     };
     let mut found = Vec::new();
     if matches!(argument, Argument::Table | Argument::FileOrTable) {
-        let tables = first_column(
-            conn,
-            "SELECT table_name FROM pintaildb_tables WHERE NOT internal \
-             UNION SELECT view_name FROM pintaildb_views WHERE NOT internal ORDER BY 1",
-        );
+        let tables = first_column(conn, USER_TABLES);
         found = named(tables.iter().map(|name| identifier(name)).collect(), word, word_start);
     }
     if matches!(argument, Argument::File | Argument::FileOrTable) {
@@ -89,6 +92,7 @@ fn files(conn: &mut Connection, word: &str, word_start: usize) -> Vec<Completion
             start: word_start + name_start,
             score: 0,
             extra_char: None,
+            label: String::new(),
         })
         .collect()
 }
@@ -103,7 +107,19 @@ fn named(names: Vec<String>, word: &str, start: usize) -> Vec<Completion> {
             start,
             score: 0,
             extra_char: None,
+            label: String::new(),
         })
+        .collect()
+}
+
+/// The first two columns of the result of `query`.
+fn two_columns(conn: &mut Connection, query: &str) -> Vec<(String, String)> {
+    let Ok(result) = conn.query(query) else {
+        return Vec::new();
+    };
+    let text = |column: usize, row: usize| result.value(column, row).try_to_string().ok();
+    (0..result.row_count())
+        .filter_map(|row| Some((text(0, row)?, text(1, row)?)))
         .collect()
 }
 
@@ -296,10 +312,10 @@ fn sources(tokens: &[Token<'_>]) -> Vec<(Source, Option<String>)> {
     found
 }
 
-/// The columns of `source`. A table's come from the catalog, on the shell's connection `conn`, which sees what its
+/// The columns of `source` with their types. A table's come from the catalog, on the shell's connection `conn`, which sees what its
 /// transaction has made. A file is read on `reader`, a connection of its own: an error there, as for a damaged
 /// file, would otherwise abort the user's transaction.
-fn columns(conn: &mut Connection, reader: Option<&mut Connection>, source: &Source) -> Vec<String> {
+fn columns(conn: &mut Connection, reader: Option<&mut Connection>, source: &Source) -> Vec<(String, String)> {
     match source {
         Source::Table(name) => table_columns(conn, name),
         Source::File(path) => {
@@ -310,17 +326,27 @@ fn columns(conn: &mut Connection, reader: Option<&mut Connection>, source: &Sour
             if path.contains("://") || !regular_files(reader, path) {
                 return Vec::new();
             }
-            first_column(reader, &format!("DESCRIBE FROM {}", quoted_string(path)))
+            two_columns(reader, &format!("DESCRIBE FROM {}", quoted_string(path)))
         }
     }
 }
 
 /// The columns of the table or view `name` (`table`, `schema.table` or `database.schema.table`); a user's one
 /// before one of the system.
-fn table_columns(conn: &mut Connection, name: &[String]) -> Vec<String> {
+fn table_columns(conn: &mut Connection, name: &[String]) -> Vec<(String, String)> {
     let Some((table, qualifiers)) = name.split_last() else {
         return Vec::new();
     };
+    let named = match qualifiers {
+        [] => conn.table_info(None, None, table),
+        [schema] => conn.table_info(None, Some(schema), table),
+        [catalog, schema, ..] => conn.table_info(Some(catalog), Some(schema), table),
+    };
+    if let Ok(Some(found)) = named {
+        let columns = found.columns.into_iter();
+        return columns.map(|column| (column.name, column.ty.to_string())).collect();
+    }
+    // a view, or a name written as `database.table`: all columns are searched
     let is = |column: &str, value: &str| format!("lower({column}) = lower({})", quoted_string(value));
     let mut condition = is("table_name", table);
     if let Some((schema, database)) = qualifiers.split_last() {
@@ -339,10 +365,10 @@ fn table_columns(conn: &mut Connection, name: &[String]) -> Vec<String> {
         };
     }
     for internal in ["NOT internal", "internal"] {
-        let found = first_column(
+        let found = two_columns(
             conn,
             &format!(
-                "SELECT column_name FROM pintaildb_columns() WHERE {condition} AND {internal} \
+                "SELECT column_name, data_type FROM pintaildb_columns() WHERE {condition} AND {internal} \
                  AND column_name IS NOT NULL ORDER BY database_name, schema_name, column_index"
             ),
         );
@@ -417,7 +443,7 @@ pub fn columns_of_context(conn: &mut Connection, mut reader: Option<&mut Connect
         for (source, _) in &sources {
             if matches!(source, Source::File(_)) {
                 for column in columns(conn, reader.as_deref_mut(), source) {
-                    if !found.contains(&column) {
+                    if !found.iter().any(|(name, _)| *name == column.0) {
                         found.push(column);
                     }
                 }
@@ -425,7 +451,94 @@ pub fn columns_of_context(conn: &mut Connection, mut reader: Option<&mut Connect
         }
         found
     };
-    named(found.iter().map(|name| identifier(name)).collect(), word, word_start)
+    let lower = word.to_lowercase();
+    found
+        .into_iter()
+        .map(|(name, ty)| (identifier(&name), ty))
+        .filter(|(name, _)| name.to_lowercase().starts_with(&lower))
+        .map(|(text, ty)| Completion {
+            text,
+            start: word_start,
+            score: 0,
+            extra_char: None,
+            label: ty.to_lowercase(),
+        })
+        .collect()
+}
+
+/// What the order of the suggestions for `line` depends on; `in_expression` tells whether a column may be written there.
+pub fn known(conn: &mut Connection, mut reader: Option<&mut Connection>, line: &str, in_expression: bool) -> Known {
+    let mut found: Vec<(String, String)> = Vec::new();
+    if !in_expression {
+        return Known::default();
+    }
+    for (source, _) in sources(&tokens(line).unwrap_or_default()) {
+        let columns = columns(conn, reader.as_deref_mut(), &source);
+        if columns.is_empty() {
+            // a CTE, or a table whose name is still being typed
+            found.clear();
+            break;
+        }
+        found.extend(columns);
+    }
+    Known { columns: found }
+}
+
+/// The names of the system's views and table functions, in lower case: all that an empty database has.
+static SYSTEM_TABLES: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    let Ok(mut conn) = pintaildb::Database::open_in_memory().and_then(|db| db.connect()) else {
+        return HashSet::new();
+    };
+    let names = first_column(
+        &mut conn,
+        "SELECT suggestion FROM sql_auto_complete('SELECT * FROM ', max_suggestion_count => 5000) \
+         WHERE suggestion_type IN ('table', 'table_function')",
+    );
+    let names = names.iter().map(|name| name.trim_matches('"').to_lowercase());
+    names.collect()
+});
+
+/// Marks the user's tables and views among the suggestions. The tables are not listed for it, which takes long when
+/// there are thousands.
+pub fn find_user_tables(conn: &Connection, found: &mut [(Kind, Completion)]) {
+    for (kind, completion) in found {
+        if !matches!(kind, Kind::SystemTable | Kind::TableFunction) {
+            continue;
+        }
+        let name = crate::ranking::name(completion);
+        let is_system = *kind == Kind::TableFunction || SYSTEM_TABLES.contains(&name);
+        // a table of the user can have the name of one of the system
+        if !is_system || matches!(conn.table_info(None, None, &name), Ok(Some(_))) {
+            *kind = Kind::Table;
+        }
+    }
+}
+
+/// Adds the columns of the query that are missing: `sql_auto_complete` stops at a number of suggestions, which the
+/// columns of other tables may take up.
+pub fn add_columns(found: &mut Vec<(Kind, Completion)>, known: &Known, line: &str) {
+    let Some(start) = found.first().map(|(_, first)| first.start) else {
+        return;
+    };
+    let word = line[start..].trim_start_matches('"').to_lowercase();
+    let mut listed: HashSet<String> = found
+        .iter()
+        .filter(|(kind, _)| *kind == Kind::Column)
+        .map(|(_, column)| column.text.trim_matches('"').to_lowercase())
+        .collect();
+    for (name, _) in &known.columns {
+        let lower = name.to_lowercase();
+        if lower.starts_with(&word) && listed.insert(lower) {
+            let column = Completion {
+                text: identifier(name),
+                start,
+                score: 0,
+                extra_char: None,
+                label: String::new(),
+            };
+            found.push((Kind::Column, column));
+        }
+    }
 }
 
 #[cfg(test)]

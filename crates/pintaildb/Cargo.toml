@@ -16,14 +16,14 @@ exclude = ["tests/**"]
 pintaildb-common.workspace = true
 pintaildb-core.workspace = true
 pintaildb-parser.workspace = true
-pintaildb-database = { path = "../pintaildb-database", version = "=0.4.0", default-features = false }
+pintaildb-database = { path = "../pintaildb-database", version = "=0.4.1", default-features = false }
 arrow.workspace = true
 regex.workspace = true
 
 # the extensions linked in: all of pintaildb-database's defaults, excel through the feature below. A WebAssembly build has none
 # of them: httpfs, aws and azure need sockets, which a browser does not have
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-pintaildb-database = { path = "../pintaildb-database", version = "=0.4.0", default-features = false, features = [
+pintaildb-database = { path = "../pintaildb-database", version = "=0.4.1", default-features = false, features = [
     "httpfs",
     "aws",
     "azure",

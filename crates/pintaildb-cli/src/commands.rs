@@ -4,6 +4,8 @@
 
 use crate::file_columns;
 use crate::highlight::HighlightElementType;
+use crate::pager::PagerMode;
+use crate::prompt::Prompt;
 use crate::renderers::{escape_c_string, quoted_string};
 use crate::table_metadata::{ColumnInfo, TableInfo};
 use crate::{Bail, CommandResult, InputMode, MetaOutcome, Output, Shell, string_to_int};
@@ -210,14 +212,15 @@ const COMMANDS: &[Command] = &[
     cmd(
         "edit",
         0,
-        None,
-        "",
-        "Opens an external text editor to edit a query.",
+        Some(edit_in_script),
+        "?N?",
+        "Edit the last statement, or entry N of .history, in a text editor",
         0,
         Some(concat!(
             "Notes:\n\t* The editor is read from the environment variables\n\t  PINTAILDB_EDITOR, EDITOR, VISUAL in-order\n\t* ",
             "If ",
-            "none of these are set, the default editor is vi\n\t* \\e can be used as an alias for .edit"
+            "none of these are set, the default editor is vi\n\t* \\e can be used as an alias for .edit\n\t* The edited text comes ",
+            "back to the prompt, and Enter runs it"
         )),
     ),
     cmd(
@@ -322,13 +325,11 @@ const COMMANDS: &[Command] = &[
     cmd(
         "history",
         0,
-        Some(unsupported),
+        Some(print_history),
         "?N?",
         "Show the command history with syntax highlighting",
         0,
-        Some(
-            "If N is given, only the last N entries are shown.\nUse the shell_history() table function to query the history.",
-        ),
+        Some("If N is given, only the last N entries are shown.\n.edit N opens entry N in an editor."),
     ),
     cmd(
         "import",
@@ -530,9 +531,9 @@ const COMMANDS: &[Command] = &[
         "Control pager usage for output",
         0,
         Some(concat!(
-            "Options:\n\t[on|off|automatic]\tToggle pager mode (default: automatic)\n\tset_[row|column]_threshold ",
-            "THRESHOLD\tIn automatic mode, trigger the pager when the result has more rows/columns than ",
-            "this\n\t[pager_command]\tSet the pager command to invoke\nNote: Set PINTAILDB_PAGER or PAGER environment variable ",
+            "Options:\n\t[on|off|automatic]\tToggle pager mode (default: automatic)\n\tset_row_threshold ",
+            "THRESHOLD\tIn automatic mode, trigger the pager when the result has this many lines or ",
+            "more\n\t[pager_command]\tSet the pager command to invoke\nNote: Set PINTAILDB_PAGER or PAGER environment variable ",
             "or <cmd> to configure default pager"
         )),
     ),
@@ -557,11 +558,15 @@ const COMMANDS: &[Command] = &[
     cmd(
         "prompt",
         0,
-        Some(unsupported),
+        Some(set_prompt),
         "MAIN CONTINUE",
         "Replace the standard prompts",
         0,
-        Some(""),
+        Some(concat!(
+            "Parts of MAIN in brackets are filled in:\n\t{setting:NAME}\tcurrent_database, current_schema, ",
+            "current_database_and_schema or transaction\n\t{sql:QUERY}\tThe value of a query\n\t{color:NAME}\tA color, bold, ",
+            "underline or reset\n\t{max_length:N}\tCut the prompt after N characters"
+        )),
     ),
     cmd("quit", 0, Some(quit_process), "", "Exit this program", 0, Some("")),
     cmd(
@@ -585,9 +590,9 @@ const COMMANDS: &[Command] = &[
     cmd(
         "render_completion",
         2,
-        Some(unsupported),
+        Some(toggle_suggestions),
         "on|off",
-        "Toggle displaying of completion prompts in the shell on/off",
+        "Turn the grey suggestions from the history on or off",
         0,
         Some(""),
     ),
@@ -679,9 +684,18 @@ const COMMANDS: &[Command] = &[
     cmd(
         "startup_text",
         2,
-        Some(unsupported),
+        Some(set_startup_text),
         "none|version|all",
         "Start-up text to display. Set this as the first line in .pintaildbrc",
+        0,
+        Some(""),
+    ),
+    cmd(
+        "status",
+        2,
+        Some(toggle_status),
+        "on|off",
+        "Show the rows and the time after each statement typed at the prompt (default on)",
         0,
         Some(""),
     ),
@@ -1010,7 +1024,7 @@ fn set_thousand_sep(shell: &mut Shell, args: &[String]) -> CommandResult {
 }
 
 fn show_databases(shell: &mut Shell, _: &[String]) -> CommandResult {
-    match shell.conn().query("SELECT name, file FROM pragma_database_list") {
+    match shell.query("SELECT name, file FROM pragma_database_list") {
         Ok(result) => {
             let mut table = TableInfo {
                 table_name: "databases".to_string(),
@@ -1074,7 +1088,7 @@ fn dump_tables(shell: &mut Shell, args: &[String]) -> CommandResult {
          NOT LIKE 'pg_%' AND table_schema != 'information_schema' AND table_name IN (SELECT name FROM sqlite_schema \
          WHERE ({like}) AND type=='table') ORDER BY table_schema"
     );
-    if let Ok(result) = shell.conn().query(&schemas) {
+    if let Ok(result) = shell.query(&schemas) {
         for row in 0..result.row_count() {
             let schema = result.value(0, row).try_to_string().unwrap_or_default();
             shell.print(&format!(
@@ -1088,7 +1102,7 @@ fn dump_tables(shell: &mut Shell, args: &[String]) -> CommandResult {
         "SELECT name, type, sql FROM sqlite_schema WHERE ({like}) AND type=='table' AND sql NOT NULL ORDER BY \
          tbl_name='sqlite_sequence'"
     );
-    let rows = shell.conn().query(&tables).ok();
+    let rows = shell.query(&tables).ok();
     for row in 0..rows.as_ref().map_or(0, |r| r.row_count()) {
         let rows = rows.as_ref().expect("checked above");
         let get = |column: usize| rows.value(column, row).try_to_string().unwrap_or_default();
@@ -1098,7 +1112,6 @@ fn dump_tables(shell: &mut Shell, args: &[String]) -> CommandResult {
             continue;
         }
         let schema = shell
-            .conn()
             .query(&format!(
                 "SELECT table_schema FROM information_schema.tables WHERE table_name = {} AND \
                  table_type='BASE TABLE' ORDER BY (table_schema='main') DESC LIMIT 1",
@@ -1113,10 +1126,7 @@ fn dump_tables(shell: &mut Shell, args: &[String]) -> CommandResult {
             crate::renderers::quoted_identifier(&schema),
             crate::renderers::quoted_identifier(&table)
         );
-        let columns: Vec<String> = match shell
-            .conn()
-            .query(&format!("PRAGMA table_info={}", quoted_string(&qualified)))
-        {
+        let columns: Vec<String> = match shell.query(&format!("PRAGMA table_info={}", quoted_string(&qualified))) {
             Ok(info) => (0..info.row_count())
                 .map(|r| info.value(1, r).try_to_string().unwrap_or_default())
                 .collect(),
@@ -1150,7 +1160,7 @@ fn dump_tables(shell: &mut Shell, args: &[String]) -> CommandResult {
     // `RunTableDumpQuery`: the indexes, triggers and views
     let others =
         format!("SELECT sql FROM sqlite_schema WHERE ({like}) AND sql NOT NULL AND type IN ('index','trigger','view')");
-    match shell.conn().query(&others) {
+    match shell.query(&others) {
         Ok(result) => {
             for row in 0..result.row_count() {
                 let sql = result.value(0, row).try_to_string().unwrap_or_default();
@@ -1178,6 +1188,11 @@ fn dump_tables(shell: &mut Shell, args: &[String]) -> CommandResult {
 fn toggle_highlight(shell: &mut Shell, args: &[String]) -> CommandResult {
     let on = shell.string_to_bool(&args[1]);
     shell.highlighter.set_enabled(on);
+    CommandResult::Success
+}
+
+fn toggle_suggestions(shell: &mut Shell, args: &[String]) -> CommandResult {
+    shell.suggestions = shell.string_to_bool(&args[1]);
     CommandResult::Success
 }
 
@@ -1411,7 +1426,7 @@ pub(crate) fn print_help(shell: &mut Shell, pattern: Option<&str>) -> usize {
         text += "\nRun .help --all for extended information\n";
         text += "Run .help shortcuts for keyboard shortcuts\n";
     }
-    shell.print(&text);
+    shell.show(&text, crate::pager::Kind::Text);
     print_info_list.len()
 }
 
@@ -1503,7 +1518,6 @@ fn import_data(shell: &mut Shell, args: &[String]) -> CommandResult {
         parameters.push(("ignore_errors".into(), "true".into()));
     }
     let exists = shell
-        .conn()
         .query(&format!(
             "SELECT 1 FROM pintaildb_tables() WHERE table_name = {} AND database_name = current_database() AND \
              schema_name = current_schema()",
@@ -1521,7 +1535,7 @@ fn import_data(shell: &mut Shell, args: &[String]) -> CommandResult {
         query += &format!(", {}={}", sql_identifier(key), quoted_string(value));
     }
     query.push(')');
-    if let Err(error) = shell.conn().query(&query) {
+    if let Err(error) = shell.query(&query) {
         shell.print_error(&format!(
             "Failed To Import Error: Failed to import from file '{file_name}'\n"
         ));
@@ -1576,7 +1590,7 @@ fn show_summary(shell: &mut Shell, args: &[String]) -> CommandResult {
 fn show_files(shell: &mut Shell, args: &[String]) -> CommandResult {
     let pattern = &args[1];
     let mut first_column = |query: String| -> Result<Vec<(String, String)>, String> {
-        let result = shell.conn().query(&query).map_err(|error| error.to_string())?;
+        let result = shell.query(&query).map_err(|error| error.to_string())?;
         let text = |column: usize, row: usize| result.value(column, row).try_to_string().unwrap_or_default();
         Ok((0..result.row_count())
             .map(|row| {
@@ -1661,7 +1675,7 @@ fn show_files(shell: &mut Shell, args: &[String]) -> CommandResult {
 
 /// Prints the first column of each row of `query`.
 fn run_list_query(shell: &mut Shell, query: &str) -> CommandResult {
-    match shell.conn().query(query) {
+    match shell.query(query) {
         Ok(result) => {
             let mut text = String::new();
             for row in 0..result.row_count() {
@@ -1822,13 +1836,13 @@ fn open_database(shell: &mut Shell, args: &[String]) -> CommandResult {
         shell.read_only = false;
         let _ = shell.open_db();
     }
+    shell.open_gpu_ahead();
     CommandResult::Success
 }
 
 /// `ExecuteSQLSingleValue`: the one value `sql` returns, or why there is not one.
 fn single_value(shell: &mut Shell, sql: &str) -> Result<String, String> {
     let result = shell
-        .conn()
         .query(sql)
         .map_err(|e| format!("Error: failed to evaluate --sql query '{sql}': {e}\n"))?;
     let statements = pintaildb_parser::parse_ast(sql).unwrap_or_default();
@@ -1956,19 +1970,72 @@ fn toggle_log(shell: &mut Shell, _: &[String]) -> CommandResult {
     CommandResult::Success
 }
 
-/// `SetPager`: there is no pager yet; the modes are accepted and a command is checked.
+/// `SetPager`.
 fn set_pager(shell: &mut Shell, args: &[String]) -> CommandResult {
-    if args.len() == 3 {
-        return CommandResult::Success;
-    }
-    if args.len() != 2 {
-        return CommandResult::PrintUsage;
-    }
-    if !matches!(args[1].as_str(), "on" | "off" | "automatic") && shell.safe_mode {
-        shell.eprint(".pager cannot be used in -safe mode\n");
-        return CommandResult::Fail;
+    match args {
+        [_] => {
+            let text = pager_settings(shell);
+            shell.print(&text);
+        }
+        [_, option, limit] if option == "set_row_threshold" => {
+            shell.pager.row_threshold = usize::try_from(string_to_int(limit)).ok();
+        }
+        [_, mode] => match mode.as_str() {
+            "on" => shell.pager.mode = PagerMode::On,
+            "off" => shell.pager.mode = PagerMode::Off,
+            "automatic" => shell.pager.mode = PagerMode::Automatic,
+            "set_row_threshold" => return CommandResult::PrintUsage,
+            _ if shell.safe_mode => {
+                shell.eprint(".pager cannot be used in -safe mode\n");
+                return CommandResult::Fail;
+            }
+            command => shell.pager.command = Some(command.to_string()),
+        },
+        _ => return CommandResult::PrintUsage,
     }
     CommandResult::Success
+}
+
+/// What `.pager` without arguments shows.
+fn pager_settings(shell: &Shell) -> String {
+    let pager = &shell.pager;
+    let mut text = match pager.mode {
+        PagerMode::On => "Pager mode: on\n".to_string(),
+        PagerMode::Off => return "Pager mode: off\n".to_string(),
+        PagerMode::Automatic => {
+            let lines = match pager.row_threshold {
+                Some(lines) => format!("has {lines} lines or more"),
+                None => "has 50 lines or more and does not fit the window".to_string(),
+            };
+            format!("Pager mode: automatic\nUsed when a result {lines}, or a box is wider than the window\n")
+        }
+    };
+    let command = pager.command();
+    text += &format!("Pager command: {}\n", command.as_deref().unwrap_or("none"));
+    text
+}
+
+/// `SetPrompt`; without arguments, shows the prompts.
+fn set_prompt(shell: &mut Shell, args: &[String]) -> CommandResult {
+    let Some(main) = args.get(1) else {
+        let text = format!(
+            "Prompt: \"{}\"\nContinuation: \"{}\"\n",
+            shell.prompt.template, shell.prompt.continuation
+        );
+        shell.print(&text);
+        return CommandResult::Success;
+    };
+    match Prompt::parse(main) {
+        Ok(mut prompt) => {
+            prompt.continuation = args.get(2).unwrap_or(&shell.prompt.continuation).clone();
+            shell.prompt = prompt;
+            CommandResult::Success
+        }
+        Err(message) => {
+            shell.print_error(&message);
+            CommandResult::Fail
+        }
+    }
 }
 
 fn set_output(shell: &mut Shell, args: &[String]) -> CommandResult {
@@ -2071,7 +2138,7 @@ fn display_schemas(shell: &mut Shell, args: &[String]) -> CommandResult {
         query += " AND ";
     }
     query += "type!='meta' AND sql IS NOT NULL ORDER BY name";
-    match shell.conn().query(&query) {
+    match shell.query(&query) {
         Ok(result) => {
             let mut text = String::new();
             for row in 0..result.row_count() {
@@ -2170,10 +2237,12 @@ fn run_shell_command(shell: &mut Shell, args: &[String]) -> CommandResult {
     let quote = |a: &String| if a.contains(' ') { a.clone() } else { format!("\"{a}\"") };
     let command: Vec<String> = args[1..].iter().map(quote).collect();
     shell.flush();
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(command.join(" "))
-        .status();
+    let status = shell.interrupts.with_program(|| {
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(command.join(" "))
+            .status()
+    });
     match status {
         Ok(status) if !status.success() => {
             let code = status.code().unwrap_or(1);
@@ -2233,7 +2302,7 @@ fn show_tables(shell: &mut Shell, args: &[String]) -> CommandResult {
          pintaildb_constraints() WHERE constraint_type='PRIMARY KEY') c USING (table_oid, column_index) WHERE NOT \
          columns.internal{filters} GROUP BY ALL ORDER BY ALL"
     );
-    let result = match shell.conn().query(&query) {
+    let result = match shell.query(&query) {
         Ok(result) => result,
         Err(error) => {
             shell.print_error(&error.to_string());
@@ -2275,6 +2344,43 @@ fn show_tables(shell: &mut Shell, args: &[String]) -> CommandResult {
     CommandResult::Success
 }
 
+/// The prompt takes `.edit` before it gets here.
+fn edit_in_script(shell: &mut Shell, _: &[String]) -> CommandResult {
+    shell.eprint(".edit works only at the prompt\n");
+    CommandResult::Fail
+}
+
+/// `PrintHistory`.
+fn print_history(shell: &mut Shell, args: &[String]) -> CommandResult {
+    let count = match args {
+        [_] => usize::MAX,
+        [_, count] => match count.parse() {
+            Ok(count) => count,
+            Err(_) => return CommandResult::PrintUsage,
+        },
+        _ => return CommandResult::PrintUsage,
+    };
+    let Some(history) = shell.history.take() else {
+        shell.eprint(".history works only at the prompt\n");
+        return CommandResult::Fail;
+    };
+    let highlighter = shell.help_highlighter();
+    let mut text = String::new();
+    for (index, entry) in history.iter().enumerate().skip(history.len().saturating_sub(count)) {
+        // the further lines of a statement stand under its first
+        let entry = highlighter.highlight_sql(entry).replace('\n', "\n       ");
+        text += &format!("{:5}  {entry}\n", index + 1);
+    }
+    shell.show(&text, crate::pager::Kind::Text);
+    CommandResult::Success
+}
+
+/// `.status`.
+fn toggle_status(shell: &mut Shell, args: &[String]) -> CommandResult {
+    shell.status = shell.string_to_bool(&args[1]);
+    CommandResult::Success
+}
+
 /// `ShellState::ToggleTimer`.
 fn toggle_timer(shell: &mut Shell, args: &[String]) -> CommandResult {
     if args.len() < 2 || args.len() > 3 {
@@ -2296,6 +2402,16 @@ fn show_version(shell: &mut Shell, _: &[String]) -> CommandResult {
     let text = format!("{}\n", Shell::version());
     shell.print(&text);
     CommandResult::Success
+}
+
+fn set_startup_text(shell: &mut Shell, args: &[String]) -> CommandResult {
+    match crate::startup::StartupText::from_name(&args[1]) {
+        Some(shown) => {
+            shell.startup_text = shown;
+            CommandResult::Success
+        }
+        None => CommandResult::PrintUsage,
+    }
 }
 
 fn set_widths(shell: &mut Shell, args: &[String]) -> CommandResult {

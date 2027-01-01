@@ -73,6 +73,10 @@ impl Drop for Offloadable {
     }
 }
 
+/// How often a request makes room again after other threads took it: far more often than threads are that fast, and
+/// still over in a moment.
+const MOST_ROUNDS: usize = 1000;
+
 /// `BufferPool`
 #[derive(Debug)]
 pub struct BufferPool {
@@ -297,12 +301,12 @@ impl BufferPool {
         if bytes == 0 || self.try_add(tag, bytes, limit) {
             return true;
         }
-        self.evict_blocks(bytes, limit);
-        if self.try_add(tag, bytes, limit) {
-            return true;
-        }
-        // the room made here is for anyone: another thread may take it first, so this goes on until there is none to make
-        while self.offload(bytes, limit) {
+        // The room made here is for anyone: another thread may take it first, so this goes on until there is none to make.
+        // It ends also where others put back what gives way as fast as it goes, and `bytes` would never fit.
+        for _ in 0..MOST_ROUNDS {
+            if !(self.evict_blocks(bytes, limit) || self.offload(bytes, limit)) {
+                return false;
+            }
             if self.try_add(tag, bytes, limit) {
                 return true;
             }
@@ -415,7 +419,8 @@ impl BufferPool {
 
     /// Evicts cached blocks that nobody holds, least recently used first across all files, until `bytes` more
     /// fit within `limit`. It goes on to a tenth below that, so that the reservations after this one don't each
-    /// look through all blocks again. Whether `bytes` fit now.
+    /// look through all blocks again. Whether there was room for `bytes`, which another thread may have taken since:
+    /// false only once there are no more blocks to evict.
     fn evict_blocks(&self, bytes: usize, limit: usize) -> bool {
         let fits = |pool: &Self| pool.used_memory().saturating_add(bytes) <= limit;
         if fits(self) {
@@ -430,7 +435,10 @@ impl BufferPool {
         let target = (limit - limit / 10).saturating_sub(bytes);
         for (_, cache, block) in victims {
             if self.used_memory() <= target {
-                break;
+                #[cfg(test)]
+                tests::room_was_made(self);
+                // (as in `offload`, seen once is enough; more than the limit never fits)
+                return bytes <= limit;
             }
             caches[cache].evict(block);
         }
@@ -530,6 +538,110 @@ mod tests {
             assert_eq!(pool.used_by(MemoryTag::HashTable), 100_000);
             assert!(!pool.try_reserve(MemoryTag::HashTable, 1));
         }
+    }
+
+    /// Blocks of [`Self::BLOCK`] bytes that nobody holds, as a file's cached blocks are after a scan.
+    #[derive(Debug)]
+    struct IdleBlocks {
+        pool: Arc<BufferPool>,
+        blocks: Mutex<std::collections::BTreeSet<u64>>,
+    }
+
+    impl IdleBlocks {
+        const BLOCK: usize = 100;
+
+        /// A pool of 100,000 bytes that 1000 of these blocks fill.
+        fn full_pool() -> (Arc<BufferPool>, Arc<IdleBlocks>) {
+            let pool = BufferPool::new(100_000);
+            let blocks = Arc::new(IdleBlocks {
+                pool: pool.clone(),
+                blocks: Mutex::new((0..1000).collect()),
+            });
+            assert!(pool.try_reserve(MemoryTag::BaseTable, 1000 * Self::BLOCK));
+            let cache: Arc<dyn EvictableCache> = blocks.clone();
+            pool.register(Arc::downgrade(&cache));
+            (pool, blocks)
+        }
+    }
+
+    thread_local! {
+        /// What another thread takes, once, as soon as this one has evicted enough blocks.
+        static TAKEN_BY_ANOTHER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Called where `evict_blocks` has made the room it wanted.
+    pub(super) fn room_was_made(pool: &BufferPool) {
+        pool.account(MemoryTag::Allocator, TAKEN_BY_ANOTHER.take());
+    }
+
+    impl EvictableCache for IdleBlocks {
+        fn evictable(&self, found: &mut dyn FnMut(u64, u64)) {
+            self.blocks.lock().iter().for_each(|&block| found(block, block));
+        }
+        fn evict(&self, id: u64) {
+            // (as the caches do, it gives back the memory before others see that the block is gone)
+            let mut blocks = self.blocks.lock();
+            if blocks.remove(&id) {
+                self.pool.release(MemoryTag::BaseTable, Self::BLOCK);
+            }
+        }
+    }
+
+    /// As above, where the room comes from cached blocks: each time they are evicted makes room for four requests, of
+    /// eight threads.
+    #[test]
+    fn threads_do_not_take_each_others_evicted_blocks() {
+        const REQUEST: usize = 2500;
+        for _ in 0..200 {
+            let (pool, blocks) = IdleBlocks::full_pool();
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        start.wait();
+                        for _ in 0..5 {
+                            assert!(pool.try_reserve(MemoryTag::HashTable, REQUEST));
+                        }
+                    });
+                }
+            });
+            assert_eq!(pool.used_by(MemoryTag::HashTable), 100_000);
+            assert!(blocks.blocks.lock().is_empty());
+            assert!(!pool.try_reserve(MemoryTag::HashTable, 1));
+        }
+    }
+
+    /// Another thread takes all the room that evicting made before this one can: there are blocks left to evict, so it
+    /// goes on with those.
+    #[test]
+    fn a_request_goes_on_while_there_are_blocks_to_evict() {
+        let (pool, blocks) = IdleBlocks::full_pool();
+        TAKEN_BY_ANOTHER.set(11_000);
+        assert!(pool.try_reserve(MemoryTag::HashTable, 1000));
+        assert_eq!(TAKEN_BY_ANOTHER.get(), 0);
+        assert_eq!(pool.used_by(MemoryTag::Allocator), 11_000);
+        assert!(!blocks.blocks.lock().is_empty());
+        assert!(pool.used_memory() <= pool.max_memory());
+    }
+
+    /// A request for more than the limit is refused soon, also while another thread keeps filling the room it makes.
+    #[test]
+    fn a_request_that_never_fits_is_refused() {
+        let pool = BufferPool::new(100_000);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut table = Offloadable::new(pool.clone(), MemoryTag::InMemoryTable);
+                while !done.load(Ordering::Relaxed) {
+                    table.set(100_000, 100_000);
+                }
+            });
+            for _ in 0..100 {
+                assert!(!pool.try_reserve(MemoryTag::HashTable, 100_001));
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(pool.used_memory(), 0);
     }
 
     #[test]

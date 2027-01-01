@@ -13,12 +13,18 @@ pintaildb
 ```
 
 ```text
-v0.4.0 (pintaildb)
+v0.4.1 (pintaildb)
 Enter ".help" for usage hints.
 ```
 
+In a terminal with colors, a picture of a pintail comes first. To leave it out, put `.startup_text version` (only the
+version) or `.startup_text none` (nothing) into the file `.pintaildbrc` in your home folder.
+Version 0.4.1 doesn't have this yet; it comes with a later version.
+
 Type a statement and end it with a semicolon. A statement can span several lines: the shell runs it when you press
 Enter after the semicolon. Type `.quit` or `.exit`, or press Ctrl+D on an empty line, to leave.
+Without the dot, `exit` and `help` only show which command to use. In an unfinished statement dot commands do not work: end it
+with `;`, or drop it with Ctrl+C.
 
 To work with a database file, give its name. The shell creates the file if it does not exist.
 
@@ -205,6 +211,7 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 | `.output ?FILE?` | send output to FILE, or back to the screen with no FILE |
 | `.once FILE` | send the next result only to FILE |
 | `.excel` | open the next result in your spreadsheet program |
+| `.status on\|off` | print the rows and the time after each statement you type (default on) |
 | `.timer on\|off` | print how long each statement took |
 | `.changes on\|off` | print how many rows each statement changed |
 
@@ -250,9 +257,66 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 | `.display_colors` | show the colors you can use and their names |
 
 `.help` also lists commands that the shell accepts but that do nothing yet, or that print "unsupported in the current
-version of the CLI": `.auto_format`, `.binary`, `.connect_command`, `.edit`, `.history`, `.log`, `.manual`,
-`.maxbytes`, `.maxcellwidth`, `.multiline`, `.pager`, `.progress_bar`, `.prompt`, `.read_line_version`,
-`.render_completion`, `.render_errors`, `.serve_command`, `.singleline`, `.startup_text`, `.ui_command` and `.web`.
+version of the CLI": `.auto_format`, `.binary`, `.connect_command`, `.log`, `.manual`, `.maxbytes`, `.maxcellwidth`,
+`.multiline`, `.progress_bar`, `.read_line_version`, `.render_errors`, `.serve_command`, `.singleline`, `.ui_command`
+and `.web`.
+
+### Long results: `.pager`
+
+At the prompt, a result that does not fit the window opens in a pager, `less`, where you can scroll with the arrow keys and the
+space bar, search with `/` and leave with `q`. This happens when a result has 50 lines or more and is higher than the window, or
+when a box is wider than the window, as `.last` often draws it. In the default mode a long result is
+shortened to 40 rows, so it is printed as always; `.last` shows all of it in the pager.
+
+| Command | What it does |
+|---|---|
+| `.pager` | show the settings |
+| `.pager automatic` | use the pager for results that do not fit (the default) |
+| `.pager on` | use it for every result |
+| `.pager off` | never use it |
+| `.pager set_row_threshold N` | use it for results with N lines or more |
+| `.pager 'less -SR'` | the command to run |
+
+Without a command set here, the shell runs what `PINTAILDB_PAGER` or `PAGER` names, or `less -SRX`. On Windows, and where
+`less` is not installed, there is no default: results are printed until you set one. Scripts, pipes, `-c` and `-safe` never use
+a pager.
+Version 0.4.1 doesn't have this yet; it comes with a later version.
+
+### The prompt: `.prompt`
+
+The prompt shows the database you work in, `memory` when no file is open, with its schema if that is not `main`. A `*` after it
+means that a transaction is open (`BEGIN` without `COMMIT` yet), a `!` that it failed and needs `ROLLBACK`:
+
+```text,no-check
+memory D ATTACH 'shop.db'; USE shop;
+shop D BEGIN;
+shop* D COMMIT;
+shop D 
+```
+
+A file's database has the file's name, without folder and ending. One you `ATTACH` appears only once `USE` makes it the current
+one; until then the prompt stays as it was. `memory` means that nothing is saved. Version 0.4.1 always shows `D`; this comes with a
+later version.
+
+`.prompt MAIN CONTINUE` sets other texts, the second one for the further lines of a statement. Put it in `~/.pintaildbrc` to keep
+it. `.prompt 'D '` gives the short prompt of version 0.4.1 and before, and `.prompt` alone shows the texts in use. Parts of the
+first text in brackets are filled in each time:
+
+| Part | What it shows |
+|---|---|
+| `{setting:current_database}`, `{setting:current_schema}` | the database, the schema |
+| `{setting:current_database_and_schema}` | both, without the schema if it is `main` |
+| `{setting:transaction}` | `*` in an open transaction, `!` in a failed one |
+| `{sql:SELECT ...}` | the value of a query, which runs on a connection of its own |
+| `{color:NAME}` | color what follows; also `bold`, `underline` and `reset` |
+| `{highlight_element:prompt}` | the color that `.highlight_colors` sets for the prompt |
+| `{max_length:N}` | cut the prompt after N characters |
+
+Write `\{` for a bracket itself. For example, a prompt with the time:
+
+```text,no-check
+.prompt "{sql:SELECT strftime(now(), '%H:%M')} {setting:current_database} D "
+```
 
 ### Load a file into a table
 
@@ -407,6 +471,18 @@ SELECT 1234567.891 AS x, 9876543210 AS y;
 
 ## Time a query
 
+After each statement you type at the prompt, the shell prints how many rows it gave or wrote, and the time it ran, without the
+time to show the result:
+
+```text,no-check
+memory D INSERT INTO items FROM range(5);
+5 rows inserted in 3 ms
+```
+
+Only a terminal gets this line, not a file, a pipe, `-c` or `.read`. In modes such as `csv` or `json` it follows only statements
+that give no rows, so you can copy a result as it is. `.status off` turns it off.
+Version 0.4.1 doesn't have this yet; it comes with a later version.
+
 `.timer on` prints the time each statement took: the wall-clock time (`real`) and the CPU time of the process
 (`user`, `sys`), in seconds. `.timer on DIGITS` sets how many decimals the real time has (default 3).
 
@@ -515,7 +591,27 @@ Permission Error: Cannot access file "cities.csv" - file system operations are d
 ## Editing, history and keys
 
 At a terminal, the shell has a line editor. The commands you type are kept in `~/.pintaildb_history` (set
-`PINTAILDB_HISTORY` to use another file), and Up and Down move through them. `.help shortcuts` lists the keys:
+`PINTAILDB_HISTORY` to use another file), and Up and Down move through them. Each one is saved as it starts. The shell keeps
+the last 1000.
+
+A command that carries a password or a key is not written to that file: `CREATE SECRET`, a value given for a name such as
+`password`, `token` or `secret_access_key`, or an address like `postgres://user:password@host`. Up and `.history` still have it
+until you leave the shell. A command that only mentions such a word, such as `SELECT password_hash FROM users`, is saved. The
+shell can't recognize every secret, for example one in the `VALUES` of an `INSERT`, and what is already in the file stays there
+until you delete it. Version 0.4.1 saves every command; this comes with a later version.
+
+`.history` lists them with numbers, and `.history 10` only the last ten. `.edit` opens the statement you are typing, or else the
+last one, in a text editor, and `.edit 12` opens number 12 of that list; `\e` is short for `.edit`. Save and close the editor, and
+the text is back at the prompt: change it further, or press Enter to run it. If the editor ends with an error (`:cq` in vi), the
+statement stays as it was. The editor is the one that `PINTAILDB_EDITOR`, `EDITOR` or `VISUAL` names, with its options, such as
+`code --wait`; `vi` when none is set.
+Version 0.4.1 has neither command yet and keeps 100 commands; this comes with a later version.
+
+Ctrl+C stops the query or dot command that is running, and the shell goes on with your data in place. If the work does not
+stop, pressing Ctrl+C three times quits the shell. In a script, or with `-c` or `-f`, Ctrl+C ends the program.
+In version 0.4.1, Ctrl+C still ends the shell; this comes with a later version.
+
+`.help shortcuts` lists the keys:
 
 | Keys | What they do |
 |---|---|
@@ -542,13 +638,37 @@ At a terminal, the shell has a line editor. The commands you type are kept in `~
 | Ctrl+P / Up, Ctrl+N / Down | the previous or next command in the history |
 | Ctrl+R, Ctrl+S | search the history backward or forward |
 | Ctrl+Up, Ctrl+Down | the first or last command in the history |
+| Right, End | take over the grey suggestion (at the end of the input) |
+| Alt+Right, Alt+F | take over one word of the grey suggestion |
+
+### Suggestions from the history
+
+As you type, the shell shows the rest of the last command that started the same way, in grey after the cursor. Right or End takes
+it over, and Alt+Right takes one word of it. Enter runs only what you typed. A command of several lines is shown up to the end
+of its line, with `…` after it, and is taken over whole. Commands that mention a secret,
+password, token or access key, or have an address with a password (`postgres://user:password@host`), are not suggested.
+
+`.render_completion off` turns the suggestions off; put it in `~/.pintaildbrc` to keep them off. They need color, so they are
+off as well with `.highlight off` or `NO_COLOR`.
+Version 0.4.1 doesn't have this yet, nor the hints for `exit` and `help` without the dot; both come with a later version.
 
 ### Completion
 
 Tab completes what you are typing. At the start of a line that begins with `.` it completes dot commands. In SQL it
 completes keywords, table and column names, functions, and file names inside quotes (`FROM 'ci` becomes
-`FROM 'cities.csv'`). When one choice is clearly best, Tab takes it. When several tie, Tab fills in what they have in
-common, and a second Tab lists them.
+`FROM 'cities.csv'`). When only one choice fits, Tab takes it. When several fit, Tab fills in what they have in common, and a
+second Tab lists them, each with its type or with what it is:
+
+```text,no-check
+D SELECT * FROM items WHERE 
+id      integer       "name"  varchar       price   decimal(6,2)
+```
+
+Your own columns and tables come first. Once the query names its tables, only their columns are offered. Where nothing is
+typed yet, functions are left out: type the first letters to see them. Names that only resemble what you typed are offered
+when none starts with it.
+
+Version 0.4.1 lists more, in alphabetical order; this comes with a later version.
 
 The shell also completes:
 
