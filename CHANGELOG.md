@@ -34,6 +34,10 @@
   files that are fast to query ([#402](https://github.com/pintaildb/pintaildb/pull/402)).
 - In the notebook, the legend of a chart works from the keyboard and for screen readers: Tab reaches each series, and Enter or
   Space hides it or shows it again ([#478](https://github.com/pintaildb/pintaildb/pull/478)).
+- In the shell, the name of a table alone runs as a query: `orders;`. `getenv('NAME')` reads an environment variable, and
+  `shell_history()` gives what you typed to a query.
+- The shell's `.log FILE` writes a line for each statement, with its time and how it ended; it did nothing until now. Statements
+  that carry a password or a key are not written out.
 
 ### Performance
 

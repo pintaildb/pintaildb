@@ -329,7 +329,9 @@ const COMMANDS: &[Command] = &[
         "?N?",
         "Show the command history with syntax highlighting",
         0,
-        Some("If N is given, only the last N entries are shown.\n.edit N opens entry N in an editor."),
+        Some(
+            "If N is given, only the last N entries are shown.\n.edit N opens entry N in an editor.\nshell_history() gives the entries to a query.",
+        ),
     ),
     cmd(
         "import",
@@ -397,9 +399,9 @@ const COMMANDS: &[Command] = &[
         2,
         Some(toggle_log),
         "FILE|off",
-        "Turn logging on or off.  FILE can be stderr/stdout",
+        "Log each statement to FILE, or turn that off.  FILE can be stderr/stdout",
         0,
-        Some(""),
+        Some("A line says when the statement started, how long it took, what it was and how it ended."),
     ),
     cmd(
         "manual",
@@ -1962,12 +1964,21 @@ fn set_output_excel(shell: &mut Shell, args: &[String]) -> CommandResult {
 }
 
 /// `ToggleLog`: the log goes nowhere yet; only the checks are ported.
-fn toggle_log(shell: &mut Shell, _: &[String]) -> CommandResult {
+fn toggle_log(shell: &mut Shell, args: &[String]) -> CommandResult {
     if shell.safe_mode {
         shell.eprint(".log cannot be used in -safe mode\n");
         return CommandResult::Fail;
     }
-    CommandResult::Success
+    match crate::statement_log::StatementLog::open(&args[1]) {
+        Ok(log) => {
+            shell.log = log;
+            CommandResult::Success
+        }
+        Err(error) => {
+            shell.eprint(&format!("Error: cannot open \"{}\": {error}\n", args[1]));
+            CommandResult::Fail
+        }
+    }
 }
 
 /// `SetPager`.

@@ -73,6 +73,10 @@ result".
 `.last` draws the last result again without those limits. The last result is also kept for SQL: a replacement scan
 on the connection makes the table name `_` read it.
 
+**A table name alone is a query.** `src/table_name.rs` looks at a line before the engine parses it, since a parse error ends an
+open transaction. A statement that is only a name, and no statement by itself as `COMMIT` is, gets `FROM ` in front. If there is no
+such table but the parser takes the name for a misspelled statement, the shell shows the parser's error.
+
 **Completion asks the engine.** Tab on a dot command completes from `COMMANDS`; Tab in SQL runs
 `CALL sql_auto_complete(...)` on the shell's own connection, which the shell lends to the line editor while it
 waits for a line. So completion knows the tables, columns and functions of the open database and the keywords that
@@ -127,3 +131,5 @@ Every source and test file.
 |---|---|
 | `tests/command_help.rs` | Runs the binary and checks `.help` and the help a dot command prints after a bad option. |
 | `tests/excel_output.rs` | Runs the binary and checks that `.excel` and `.once -e` write the next result to a temporary file and open it. |
+| `tests/shell_sql.rs` | Runs the binary with a table name alone as a statement, `getenv`, and `.log`. |
+| `tests/shell_history.rs` | Queries `shell_history()` at a prompt on a pseudo-terminal. |
