@@ -13,6 +13,7 @@
 ## Files and remote storage
 
 - Read and write Parquet, CSV, JSON, Excel and Avro files.
+- Read SQLite databases in place.
 - Read [Apache Iceberg tables](../data/iceberg.md), with time travel.
 - Query files in place, with globs: `SELECT * FROM 'data/*.parquet'`.
 - Remote files over HTTP(S), Amazon S3 (and S3-compatible stores), Google Cloud Storage and Azure Blob Storage,

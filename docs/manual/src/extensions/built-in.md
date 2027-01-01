@@ -1,7 +1,7 @@
 # Built-in extensions
 
 Features that many databases ship as separate extensions are part of PintailDB itself: reading files over HTTP
-and from cloud storage, Excel and Avro files, Iceberg tables, text encodings, network addresses, full-text
+and from cloud storage, Excel and Avro files, SQLite databases, Iceberg tables, text encodings, network addresses, full-text
 search and the benchmark generators. They are compiled into the shell, the Python package and the libraries, so there is
 nothing to download or install, and they work offline.
 
@@ -20,6 +20,7 @@ search, the `INET` type and text encodings. To add features of your own, see
 | `azure` | `az://`, `azure://` and `abfss://` paths | [Azure Blob Storage](../data/remote.md#azure-blob-storage) |
 | `excel` | `read_xlsx`, `COPY ... (FORMAT xlsx)`, `text` | [Excel and Avro](../data/excel-avro.md) |
 | `avro` | `read_avro`, `COPY ... (FORMAT avro)` | [Excel and Avro](../data/excel-avro.md#avro) |
+| `sqlite` | `ATTACH` of SQLite databases, `sqlite_scan` | [SQLite databases](../data/sqlite.md) |
 | `iceberg` | `iceberg_scan` and the Iceberg metadata functions | [Iceberg tables](../data/iceberg.md) |
 | `encodings` | `read_csv` of files in about a thousand encodings | [Text encodings](#text-encodings) below |
 | `inet` | the `INET` type for IP addresses, `html_escape`, `html_unescape` | [IP addresses](#ip-addresses-inet) below |

@@ -33,6 +33,7 @@
 - [JSON](data/json.md)
 - [Parquet](data/parquet.md)
 - [Excel and Avro](data/excel-avro.md)
+- [SQLite databases](data/sqlite.md)
 - [Iceberg tables](data/iceberg.md)
 - [Remote files and secrets](data/remote.md)
 - [COPY, EXPORT and IMPORT DATABASE](data/copy.md)

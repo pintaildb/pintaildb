@@ -51,7 +51,7 @@ Each links in one built-in extension, and all are on by default:
 | Feature | What it adds |
 |---|---|
 | `httpfs`, `aws`, `azure` | remote files, and the AWS credential chain |
-| `excel`, `avro`, `iceberg` | Excel and Avro files, Iceberg tables |
+| `excel`, `avro`, `sqlite`, `iceberg` | Excel and Avro files, SQLite databases, Iceberg tables |
 | `encodings` | CSV files in other text encodings |
 | `inet`, `fts` | the `INET` type, full-text search |
 

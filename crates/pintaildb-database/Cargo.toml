@@ -18,6 +18,7 @@ pintaildb-ext-host.workspace = true
 pintaildb-httpfs = { workspace = true, optional = true }
 pintaildb-avro = { workspace = true, optional = true }
 pintaildb-iceberg = { workspace = true, optional = true }
+pintaildb-sqlite = { workspace = true, optional = true }
 pintaildb-encodings = { workspace = true, optional = true }
 pintaildb-excel = { workspace = true, optional = true }
 pintaildb-aws = { workspace = true, optional = true }
@@ -34,7 +35,7 @@ pintaildb-ext-demo = { path = "../../extensions/demo" }
 pintaildb-extension-abi.workspace = true
 
 [features]
-default = ["httpfs", "excel", "aws", "azure", "encodings", "inet", "avro", "iceberg", "fts", "ml"]
+default = ["httpfs", "excel", "aws", "azure", "encodings", "inet", "avro", "iceberg", "sqlite", "fts", "ml"]
 # the http(s):// file system (the C++ baseline's httpfs extension, built in)
 httpfs = ["dep:pintaildb-httpfs"]
 # read_xlsx (the C++ baseline's excel extension, built in)
@@ -53,6 +54,8 @@ avro = ["dep:pintaildb-avro"]
 # iceberg_scan and the Iceberg metadata functions (the C++ baseline's iceberg extension, built in); reads its
 # manifests with avro
 iceberg = ["avro", "dep:pintaildb-iceberg"]
+# sqlite_scan, and SQLite database files opened and attached
+sqlite = ["dep:pintaildb-sqlite"]
 # stem, create_fts_index, drop_fts_index and match_bm25 (the C++ baseline's fts extension, built in)
 fts = ["dep:pintaildb-fts"]
 # linear_regression, ridge_regression and linear_predict
