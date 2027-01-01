@@ -137,3 +137,4 @@ Every source and test file.
 | `tests/excel_output.rs` | Runs the binary and checks that `.excel` and `.once -e` write the next result to a temporary file and open it. |
 | `tests/saved_queries.rs` | Saves, runs, lists and deletes a query on a pseudo-terminal, and runs it from a script. |
 | `tests/multiline.rs` | Types statements of several lines on a pseudo-terminal: changing an earlier line, the history, a paste, one higher than the window. |
+| `tests/parameters.rs` | Runs the binary and checks that a statement with a `?` parameter is refused, and one with a `?` in a MATCH_RECOGNIZE pattern is not. |

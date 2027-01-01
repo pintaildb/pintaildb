@@ -555,6 +555,8 @@ A session that a token opened ends at its first statement after the token expire
 
 ## Connecting over the Postgres protocol
 
+For Grafana, Metabase, DBeaver and the like, see [Connect dashboards and SQL tools](connect-tools.md).
+
 Any Postgres client can connect. Give the user, the database and the TLS mode:
 
 ```bash
