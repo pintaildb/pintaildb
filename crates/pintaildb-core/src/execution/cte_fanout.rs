@@ -52,7 +52,7 @@ fn can_use_external_input(pipeline: &Pipeline<'_>) -> bool {
         && pipeline
             .operators
             .iter()
-            .all(|op| op.external_input() != ExternalInput::Unsupported && op.parallel_operator())
+            .all(|op| op.passes_external_input() && op.parallel_operator())
 }
 
 /// `Pipeline::GetExternalInputCost`

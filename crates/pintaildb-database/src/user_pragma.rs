@@ -198,12 +198,19 @@ impl ClientContext {
         // each statement as if it were written at top level (`PragmaHandler::HandlePragmaStatements`),
         // so that one naming an attached database runs there; `under_lock`, the statement that runs the PRAGMA
         // holds the database's statement lock already
+        // its statements let go of the copies of other databases, which no plan of this connection reads now: neither a
+        // trigger nor a function can run a PRAGMA on the connection of the query that calls it
+        debug_assert!(!self.others.is_read(), "a plan reads the other databases");
         let was_nested = self.nested;
         self.nested = was_nested || under_lock;
         let ran = pintaildb_parser::parse_ast(&sql).and_then(|statements| {
-            statements
-                .iter()
-                .try_for_each(|statement| self.run_statement(statement).map(|ran| result = ran))
+            statements.iter().try_for_each(|statement| {
+                let ran = self.run_statement(statement);
+                // those of a transaction stay
+                self.keep_other_databases();
+                self.others.next(self.id, &self.home);
+                ran.map(|ran| result = ran)
+            })
         });
         self.nested = was_nested;
         ran.map(|()| result)

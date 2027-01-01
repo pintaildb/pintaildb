@@ -170,6 +170,9 @@ The shell prints it to standard error, Python raises a `RuntimeWarning`, and the
 also writes it to the [log of the engine](../config/pragmas.md), if that is on. Rust programs ask for it with
 `Database::take_warnings`.
 
+Programs that use the C library and the browser version don't show it. There, a file with a name that ends in `.wal.damaged` beside
+the database tells of it.
+
 Some damage looks the same as a crash and gives no warning: a log that was cut off, one that has only zeros from the end
 of a commit on, and some damage of the last commit. Logs of very old versions, which have no checksums, are not checked for
 this either.

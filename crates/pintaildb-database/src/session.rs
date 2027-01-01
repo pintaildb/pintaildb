@@ -49,6 +49,21 @@ impl SessionWatch {
 }
 
 impl ClientContext {
+    /// The transaction that BEGIN opened, if there is one.
+    pub fn open_transaction(&self) -> Option<OpenTransaction> {
+        self.transaction.as_ref().map(|transaction| OpenTransaction {
+            aborted: transaction.invalidated,
+            changed: transaction.modified.is_some(),
+        })
+    }
+
+    /// The database and the schema that names without them are looked up in first (`current_database()`,
+    /// `current_schema()`).
+    pub fn current_names(&self) -> (String, String) {
+        let database = self.routed_from.clone().unwrap_or_else(|| self.db.name.clone());
+        (database, self.default_schema_setting())
+    }
+
     /// What the connection holds now.
     pub fn session_state(&self) -> SessionState {
         // a transaction has its own copy of the temporary objects, which the databases it touched share
@@ -81,10 +96,7 @@ impl ClientContext {
             },
         });
         SessionState {
-            transaction: self.transaction.as_ref().map(|transaction| OpenTransaction {
-                aborted: transaction.invalidated,
-                changed: transaction.modified.is_some(),
-            }),
+            transaction: self.open_transaction(),
             temporary: temporary.collect(),
         }
     }

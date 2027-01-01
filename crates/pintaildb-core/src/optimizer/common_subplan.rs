@@ -36,6 +36,7 @@ pub fn optimize(mut plan: LogicalOperator) -> LogicalOperator {
     }
     let mut next_index = max_table_index(&plan) + 1;
     CommonJoinFilters::default().normalize(&mut plan);
+    CommonListFilters::default().normalize(&mut plan);
     let mut finder = Finder::default();
     finder.find(&mut plan);
     finder.filter(&mut plan);
@@ -1650,6 +1651,197 @@ impl CommonJoinFilters {
                 *child = below;
             }
             Self::expose_filter_columns(child);
+        }
+    }
+}
+
+/// A filter on the marks of a scan's rows in lists of constants ([`super::in_clause_rewriter`]).
+struct ListCandidate {
+    path: Path,
+    scan: Path,
+    /// the filters of the scan, by their text with the columns of the table ([`scan_filter_texts`])
+    filters: Vec<String>,
+}
+
+/// Filters by the same `x IN (c1, ..., cn)` of one table that differ in the filters of its scan: where one reads the
+/// rows with fewer of these filters than the others (TPC-H Q22: the customers of seven countries, and those of them
+/// with a balance above 0 for the average), the others become the same subplan, each with the filters it has more on top.
+/// The common subplans that follow share it, so that the table is read and its rows looked up in the list once. The
+/// shared scan reads no row that one of them did not read before.
+#[derive(Default)]
+struct CommonListFilters {
+    /// the canonical forms of the filters without those of their scans
+    finder: Finder,
+    candidates: Vec<ListCandidate>,
+    /// candidates by their signature, in the order found
+    by_signature: Vec<(usize, Vec<usize>)>,
+}
+
+/// The text of each filter of the scan `kind`, with the columns of its table in place of their positions in the scan.
+fn scan_filter_texts(kind: &K) -> Vec<String> {
+    let K::Get {
+        table_index,
+        column_ids,
+        filters,
+        ..
+    } = kind
+    else {
+        return Vec::new();
+    };
+    filters
+        .iter()
+        .map(|filter| {
+            let mut filter = filter.clone();
+            filter.walk_mut(&mut |e| {
+                if let BoundExprKind::ColumnRef { binding, .. } = &mut e.kind
+                    && binding.table_index == *table_index
+                {
+                    *binding = ColumnBinding::new(0, column_ids[binding.column_index]);
+                }
+            });
+            format!("{filter:?}")
+        })
+        .collect()
+}
+
+impl CommonListFilters {
+    fn normalize(&mut self, plan: &mut LogicalOperator) {
+        self.find_candidates(plan, &mut Vec::new());
+        for (_, members) in std::mem::take(&mut self.by_signature) {
+            // the one with the fewest filters is what the others are made from
+            let Some(&widest) = members.iter().min_by_key(|&&c| self.candidates[c].filters.len()) else {
+                continue;
+            };
+            let base = self.candidates[widest].filters.clone();
+            let narrower: Vec<usize> = members
+                .into_iter()
+                .filter(|&c| {
+                    let filters = &self.candidates[c].filters;
+                    filters.len() > base.len() && base.iter().all(|filter| filters.contains(filter))
+                })
+                .collect();
+            if narrower.is_empty() {
+                continue;
+            }
+            let estimate = estimate_plan(node(plan, &self.candidates[widest].path));
+            if !is_selective_multi_table_plan(&estimate, estimate.cardinality) {
+                continue;
+            }
+            // the candidates are apart, so each keeps its path while the others change
+            for c in narrower {
+                Self::lift_filters(plan, &self.candidates[c], &base);
+            }
+        }
+    }
+
+    fn find_candidates(&mut self, plan: &LogicalOperator, path: &mut Path) {
+        let op = node(plan, path);
+        if let Some(scan) = Self::scan_of(op) {
+            let filters = scan_filter_texts(&node(op, &scan).kind);
+            let mut stripped = op.clone();
+            if let K::Get { filters, .. } = &mut node_mut(&mut stripped, &scan).kind {
+                filters.clear();
+            }
+            self.finder.signatures.clear();
+            self.finder.visit(&mut stripped, &mut Vec::new());
+            if let Some(&signature) = self.finder.signatures.get(&Vec::new()) {
+                let at = self.candidates.len();
+                self.candidates.push(ListCandidate {
+                    path: path.clone(),
+                    scan: path.iter().copied().chain(scan).collect(),
+                    filters,
+                });
+                match self.by_signature.iter_mut().find(|(s, _)| *s == signature) {
+                    Some((_, members)) => members.push(at),
+                    None => self.by_signature.push((signature, vec![at])),
+                }
+            }
+            return;
+        }
+        for at in 0..op.children.len() {
+            path.push(at);
+            self.find_candidates(plan, path);
+            path.pop();
+        }
+    }
+
+    /// The path of the scan of a candidate: a filter above MARK joins of the scan with constants, all of which can be
+    /// shared, and which pass on every column that the scan outputs.
+    fn scan_of(op: &LogicalOperator) -> Option<Path> {
+        if !matches!(op.kind, K::Filter { .. }) {
+            return None;
+        }
+        let mut path = Vec::new();
+        let mut marked = false;
+        let mut at = op;
+        loop {
+            if any_expression(&at.kind, &|e| !can_share_expression(e)) {
+                return None;
+            }
+            match &at.kind {
+                K::Filter { .. } => {}
+                K::MarkJoin { .. } if matches!(at.children[1].kind, K::ChunkGet { .. }) => marked = true,
+                K::Get {
+                    zone_filters,
+                    optional_filters,
+                    index_rows,
+                    sample,
+                    extracts,
+                    ..
+                } => {
+                    let plain = at.children.is_empty()
+                        && zone_filters.is_empty()
+                        && optional_filters.is_empty()
+                        && index_rows.is_none()
+                        && sample.is_none()
+                        && extracts.iter().all(Option::is_none);
+                    return (marked && plain).then_some(path);
+                }
+                _ => return None,
+            }
+            path.push(0);
+            at = &at.children[0];
+        }
+    }
+
+    /// Takes the filters that are not in `base` off the scan of `candidate`, and puts them on top of it.
+    fn lift_filters(plan: &mut LogicalOperator, candidate: &ListCandidate, base: &[String]) {
+        let old_bindings = node(plan, &candidate.path).column_bindings();
+        let K::Get {
+            table_index,
+            filters,
+            projection,
+            ..
+        } = &mut node_mut(plan, &candidate.scan).kind
+        else {
+            unreachable!("a scan")
+        };
+        let mut lifted = Vec::new();
+        for (filter, text) in std::mem::take(filters).into_iter().zip(&candidate.filters) {
+            if base.contains(text) {
+                filters.push(filter);
+            } else {
+                lifted.push(filter);
+            }
+        }
+        let mut read = Vec::new();
+        for filter in &mut lifted {
+            filter.walk_mut(&mut |e| {
+                if let BoundExprKind::ColumnRef { binding, depth: 0 } = &e.kind
+                    && binding.table_index == *table_index
+                {
+                    read.push(binding.column_index);
+                }
+            });
+        }
+        add_to_projection(projection, read);
+        let op = node_mut(plan, &candidate.path);
+        let all_columns = op.column_bindings() == old_bindings;
+        let marked = std::mem::replace(op, LogicalOperator::new(K::CrossProduct, Vec::new()));
+        *op = LogicalOperator::new(K::Filter { expressions: lifted }, vec![marked]);
+        if !all_columns {
+            let filter = std::mem::replace(op, LogicalOperator::new(K::CrossProduct, Vec::new()));
+            *op = LogicalOperator::new(K::ColumnSelect { keep: old_bindings }, vec![filter]);
         }
     }
 }

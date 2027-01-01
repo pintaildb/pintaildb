@@ -59,7 +59,7 @@ use pintaildb_parser::ast::ComparisonOp;
 use pintaildb_parser::ast::JoinType;
 use std::cell::Cell;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -226,6 +226,9 @@ pub struct PhysicalJoin {
     /// the build columns that neither the operator above nor the predicate reads
     /// ([`PhysicalOperator::set_columns_read`])
     unread: Vec<bool>,
+    /// how many rows there are, about, for each build row by which the operator above finds its groups
+    /// ([`PhysicalOperator::set_groups_joined`]); 0 where it finds none that way
+    group_repeats: u64,
 }
 
 /// How many positions of the sorted build side a leaf of [`SecondIndex`] has.
@@ -600,18 +603,25 @@ impl KeyList {
         }
     }
 
-    #[inline]
+    /// Always inlined: the key of each build row goes through here, and one handed over in memory is read back in other
+    /// pieces than it was written in, which can take longer than all the rest.
+    #[inline(always)]
     fn push(&mut self, key: JoinKey) {
         match (&mut *self, key) {
             (Self::Words(words), JoinKey::Word(word)) => push_grown(words, word),
             (Self::Pairs(pairs), JoinKey::Pair(first, second)) => push_grown(pairs, (first, second)),
             (Self::Quads(quads), JoinKey::Quad(words)) => push_grown(quads, words),
             (Self::Keys(keys), key) => push_grown(keys, key),
-            (list, key) => {
-                *list = list.take_as(&key);
-                list.push(key);
-            }
+            (list, key) => list.push_other(key),
         }
+    }
+
+    /// [`Self::push`] of a key of another kind than those the list is of.
+    #[cold]
+    #[inline(never)]
+    fn push_other(&mut self, key: JoinKey) {
+        *self = self.take_as(&key);
+        self.push(key);
     }
 
     /// The keys, in the form that holds `key` too: of its kind when there are none yet, with the room they had.
@@ -730,7 +740,7 @@ impl KeyRows {
         self.rows.is_empty()
     }
 
-    #[inline]
+    #[inline(always)]
     fn push(&mut self, key: JoinKey, hash: u64, row: u32) {
         self.keys.push(key);
         push_grown(&mut self.hashes, hash);
@@ -966,11 +976,19 @@ fn found_words(vector: &Vector, count: usize, contains: impl Fn(u64) -> bool) ->
 /// ([`pack_short_string`]): a longer one is no key that `contains` has.
 fn found_strings(vector: &Vector, count: usize, contains: impl Fn(u64) -> bool) -> (Vec<bool>, Vec<u32>) {
     let format = vector.to_unified(count);
+    let strings = format.data::<StringT>();
+    let all_valid = format.validity.all_valid();
     let mut found = vec![false; count];
     let mut nulls = Vec::new();
     for (row, found) in found.iter_mut().enumerate() {
-        if format.is_valid(row) {
-            *found = pack_short_string(format.str_at(row)).is_some_and(&contains);
+        let index = format.sel.get(row);
+        if all_valid || format.validity.is_valid(index) {
+            let string = &strings[index];
+            // the bytes of an inlined string are zero past its length, as those of the packed word are
+            *found = match string.inlined_words() {
+                Some((bytes, _)) if string.len() <= 7 => contains((bytes << 8) | string.len() as u64),
+                _ => false,
+            };
         } else {
             nulls.push(row as u32);
         }
@@ -1889,8 +1907,8 @@ struct FinishedBuild {
     /// the build rows, in one chunk
     data: DataChunk,
     count: usize,
-    /// per column of a build side of at most [`DICTIONARY_ROWS`] rows, what stands for it in the dictionaries it is
-    /// given as; empty for a larger one
+    /// per column of a build side of at most [`DICTIONARY_ROWS`] or [`GROUPED_DICTIONARY_ROWS`] rows, what stands for it
+    /// in the dictionaries it is given as; empty for a larger one
     dictionaries: Vec<Arc<DictionaryHashes>>,
     partitions: Vec<Partition>,
     /// whether the keys are in the partitions of their hash, which threads sinking does
@@ -1898,6 +1916,9 @@ struct FinishedBuild {
     has_null_key: bool,
     /// whether each build row found a match
     matched: Vec<AtomicBool>,
+    /// of a join that only asks of each build row whether it found a match, by one integer key: the keys the probe came
+    /// by, from which `matched` is set once the probe is done ([`Self::settle_marks`])
+    marks: Option<KeyMarks>,
     /// the partitions whose rows are in a file, which probe rows of theirs go to as well
     spilled: Vec<bool>,
     /// the build rows, those in files included
@@ -1930,9 +1951,55 @@ struct DenseKeys {
     rows: Option<Vec<u32>>,
 }
 
+/// Which values of the span of a [`DenseKeys`] the probe side has: a bit each, so that a probe row costs one write at most,
+/// in memory that stays in the caches where an array of the build rows would not.
+#[derive(Debug)]
+struct KeyMarks {
+    min: i64,
+    words: Vec<AtomicU64>,
+    /// whether the build rows have what the bits say
+    settled: OnceLock<()>,
+}
+
+impl KeyMarks {
+    fn new(dense: &DenseKeys) -> Self {
+        Self {
+            min: dense.min,
+            words: (0..dense.slots.len().div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            settled: OnceLock::new(),
+        }
+    }
+
+    /// The word of the bit of `key` and the bit, if the key is in the span (or not far past its end).
+    #[inline]
+    fn at(&self, key: u64) -> Option<(&AtomicU64, u64)> {
+        let at = (key as i64).wrapping_sub(self.min) as u64;
+        Some((self.words.get((at / 64) as usize)?, 1 << (at % 64)))
+    }
+
+    #[inline]
+    fn mark(&self, key: u64) {
+        // a load first, so that threads do not keep writing the same cache line
+        if let Some((word, bit)) = self.at(key)
+            && word.load(Ordering::Relaxed) & bit == 0
+        {
+            word.fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+
+    fn has(&self, key: u64) -> bool {
+        self.at(key)
+            .is_some_and(|(word, bit)| word.load(Ordering::Relaxed) & bit != 0)
+    }
+}
+
 /// The most rows of a build side whose strings are given as dictionaries (`MAX_DICTIONARY_SIZE_THRESHOLD`, to which C++
 /// looks groups and join keys up by dictionary entry): they stay in the caches, and few enough to have many rows each.
 const DICTIONARY_ROWS: usize = 20_000;
+
+/// [`DICTIONARY_ROWS`] where the operator above finds its groups by the build row, and so reads the columns only once for
+/// most rows ([`PhysicalOperator::set_groups_joined`]): its thread's list of groups by build row takes 4 MB of these.
+const GROUPED_DICTIONARY_ROWS: usize = 1 << 20;
 
 /// The most distinct keys of a build that [`FinishedBuild::few`] holds: their lookup takes at most 256 KiB, which stays
 /// in the caches.
@@ -2094,6 +2161,18 @@ impl DenseKeys {
 const CACHED_KEYS: usize = 1 << 16;
 
 impl FinishedBuild {
+    /// Gives the rows of a build side of at most `rows` as dictionaries from here on.
+    fn make_dictionaries(&mut self, rows: usize) {
+        // a cache stands for the rows of a dictionary's child, so the columns must be those themselves
+        let columns = self.data.columns();
+        if self.dictionaries.is_empty()
+            && (1..=rows).contains(&self.count)
+            && columns.iter().all(|column| column.vector_type() == VectorType::Flat)
+        {
+            self.dictionaries = columns.iter().map(|_| DictionaryHashes::new(self.count)).collect();
+        }
+    }
+
     /// The lookup of a build of few keys ([`FEW_KEYS`]).
     fn few(&self) -> Option<&KeyLookup> {
         self.few.get_or_init(|| few_words(&self.partitions)).as_ref()
@@ -2221,6 +2300,31 @@ impl FinishedBuild {
         if let Some(&Some((partition, group))) = groups.get(row + AHEAD) {
             self.partitions[partition].prefetch_rows(group);
         }
+    }
+
+    /// Once the probe is done: flags the build rows whose keys it marked, on up to `threads` threads the first time.
+    fn settle_marks(&self, threads: usize) -> Result<()> {
+        let Some(marks) = &self.marks else { return Ok(()) };
+        if marks.settled.get().is_some() {
+            return Ok(());
+        }
+        let threads = if self.count < MIN_PARALLEL_BUILD_ROWS {
+            1
+        } else {
+            threads
+        };
+        super::workers::parts(threads, self.partitions.len(), |index| {
+            let partition = &self.partitions[index];
+            for (group, &word) in partition.keys.words().unwrap_or_default().iter().enumerate() {
+                if marks.has(word) {
+                    partition.rows(group).iter().for_each(|&row| self.set_matched(row));
+                }
+            }
+            Ok(())
+        })?;
+        // (another thread that did the same meanwhile set the same flags)
+        let _ = marks.settled.set(());
+        Ok(())
     }
 
     fn set_matched(&self, row: u32) {
@@ -2540,6 +2644,7 @@ impl PhysicalJoin {
             operator_name: None,
             logger: crate::logging::current_file_logger(),
             unread: Vec::new(),
+            group_repeats: 0,
         }
     }
 
@@ -3127,7 +3232,14 @@ impl PhysicalJoin {
     }
 
     /// The build side, done.
-    fn finish_build(build: &mut JoinBuild, threads: usize, total_count: usize, has_null_key: bool) -> FinishedBuild {
+    /// The build side with its tables. `marks_keys`: the probe only marks the keys it has ([`Self::marks_keys`]).
+    fn finish_build(
+        build: &mut JoinBuild,
+        threads: usize,
+        total_count: usize,
+        has_null_key: bool,
+        marks_keys: bool,
+    ) -> FinishedBuild {
         build.materialize(true, threads);
         let apart = build.apart;
         let count = build.count;
@@ -3151,33 +3263,32 @@ impl PhysicalJoin {
             }
         };
         let keys: usize = partitions.iter().map(|partition| partition.keys.len()).sum();
-        if let Some(dense) = &mut dense {
+        let marks = dense.as_ref().filter(|_| marks_keys).map(KeyMarks::new);
+        if let Some(dense) = &mut dense
+            && marks.is_none()
+        {
             dense.find_unique_rows(&partitions);
         }
         let data = DataChunk::from_columns(std::mem::take(&mut build.columns), count);
-        let dictionaries = match count {
-            // a cache stands for the rows of a dictionary's child, so the columns must be those themselves
-            1..=DICTIONARY_ROWS if data.columns().iter().all(|c| c.vector_type() == VectorType::Flat) => {
-                data.columns().iter().map(|_| DictionaryHashes::new(count)).collect()
-            }
-            _ => Vec::new(),
-        };
-        FinishedBuild {
+        let mut finished = FinishedBuild {
             data,
             count,
-            dictionaries,
+            dictionaries: Vec::new(),
             partitions,
             cached: keys <= CACHED_KEYS,
             partitioned: build.partitioned,
             has_null_key,
             matched: (0..count).map(|_| AtomicBool::new(false)).collect(),
+            marks,
             spilled: std::mem::take(&mut build.spilled),
             total_count,
             range: None,
             mark_keys: OnceLock::new(),
             dense,
             few: OnceLock::new(),
-        }
+        };
+        finished.make_dictionaries(DICTIONARY_ROWS);
+        finished
     }
 
     /// Reads a spilled partition's build rows into memory and builds its table: [`LoadedPartition::Whole`]; or, when
@@ -3215,7 +3326,7 @@ impl PhysicalJoin {
             Self::append_rows(&mut build, &chunk, keys);
         }
         let facts = self.facts.get().expect("the build side was finished");
-        let mut finished = Self::finish_build(&mut build, 1, facts.total_count, facts.has_null_key);
+        let mut finished = Self::finish_build(&mut build, 1, facts.total_count, facts.has_null_key, self.marks_keys());
         finished.spilled = vec![false; PARTITIONS];
         Ok(LoadedPartition::Whole(Box::new(finished), memory))
     }
@@ -3269,10 +3380,21 @@ impl PhysicalJoin {
             .collect())
     }
 
+    /// Whether the join gives the build rows by whether they found a match, on one integer key and nothing else: all it
+    /// needs of a probe row is its key.
+    fn marks_keys(&self) -> bool {
+        matches!(self.join_type, JoinType::RightSemi | JoinType::RightAnti)
+            && self.predicate.is_none()
+            && self.range.is_empty()
+            && !self.conditions.is_empty()
+            && key_kind(&self.conditions) == KeyKind::Word
+    }
+
     /// The next build rows of `build` to emit after the probe from row `next` on: those nothing
     /// matched, or for RIGHT SEMI those something did.
-    fn build_rows_chunk(&self, build: &FinishedBuild, next: &mut usize) -> Option<DataChunk> {
-        self.build_rows_chunk_until(build, next, build.count)
+    fn build_rows_chunk(&self, build: &FinishedBuild, next: &mut usize) -> Result<Option<DataChunk>> {
+        build.settle_marks(1)?;
+        Ok(self.build_rows_chunk_until(build, next, build.count))
     }
 
     /// [`Self::build_rows_chunk`] of the build rows before `end`.
@@ -3360,7 +3482,7 @@ impl PhysicalJoin {
             }
             if self.emits_build_rows() {
                 let mut next = 0;
-                while let Some(chunk) = self.build_rows_chunk(&build, &mut next) {
+                while let Some(chunk) = self.build_rows_chunk(&build, &mut next)? {
                     emit(chunk)?;
                 }
             }
@@ -3441,7 +3563,7 @@ impl PhysicalJoin {
                 continue;
             }
             if self.emits_build_rows()
-                && let Some(chunk) = self.build_rows_chunk(&active.build, &mut active.next)
+                && let Some(chunk) = self.build_rows_chunk(&active.build, &mut active.next)?
             {
                 return Ok(Some(chunk));
             }
@@ -3558,7 +3680,10 @@ impl PhysicalJoin {
                 (None, Some(KeyLookup::Table(table)), KeyKind::Word) => {
                     found_words(&keys, count, |word| table.contains(word))
                 }
-                (None, Some(few), _) => found_strings(&keys, count, |word| few.contains(word)),
+                (None, Some(KeyLookup::Bits { min, words }), _) => {
+                    found_strings(&keys, count, |word| has_bit(*min, words, word))
+                }
+                (None, Some(KeyLookup::Table(table)), _) => found_strings(&keys, count, |word| table.contains(word)),
                 (None, None, _) => unreachable!("a dense or a few keys"),
             };
             let result = match self.join_type {
@@ -3591,6 +3716,20 @@ impl PhysicalJoin {
                 }
             };
             return Ok((result, OperatorResult::NeedMoreInput));
+        }
+        // a join that gives the build rows by whether they found a match, on one integer key: a probe row's key is marked,
+        // and the build rows with marked keys are found once the probe is done
+        if slot.is_none()
+            && kept.is_none()
+            && !(defer && build.spilled.iter().any(|&spilled| spilled))
+            && let Some(marks) = &build.marks
+        {
+            let keys = execute(&self.conditions[0].left, input)?;
+            found_words(&keys, input.len(), |word| {
+                marks.mark(word);
+                true
+            });
+            return Ok((empty_chunk(), OperatorResult::NeedMoreInput));
         }
         // an INNER join on one integer or string key that each has one build row: a row gives at most one, so the pairs
         // of the chunk are found at once, and where every row has one, the chunk's columns stay as they are
@@ -4194,6 +4333,19 @@ impl PhysicalJoin {
 }
 
 impl PhysicalOperator for PhysicalJoin {
+    fn set_groups_joined(&mut self, groups: &[bool], repeats: u64) {
+        let left = self.children[0].types().len();
+        let (of_left, of_right) = groups.split_at(left.min(groups.len()));
+        let any = |groups: &[bool]| groups.iter().any(|&group| group);
+        match self.join_type {
+            JoinType::Inner | JoinType::Left if any(of_right) && !any(of_left) => self.group_repeats = repeats,
+            // these give the rows of their left side as they are, with a marker after them at most
+            JoinType::Semi | JoinType::Anti | JoinType::Mark if !any(of_right) => {
+                self.children[0].set_groups_joined(of_left, repeats);
+            }
+            _ => {}
+        }
+    }
     fn set_columns_read(&mut self, reads: &[bool]) {
         // the joins that give the columns of both sides; the others have none of the build side, or work it out
         if !matches!(
@@ -4391,7 +4543,17 @@ impl PhysicalOperator for PhysicalJoin {
         if gives_back {
             pintaildb_common::alloc::give_back_freed();
         }
-        let mut finished = Self::finish_build(&mut build, threads, total_count, has_null_key);
+        let mut finished = Self::finish_build(&mut build, threads, total_count, has_null_key, self.marks_keys());
+        // Where each thread meets a build row twice or more, on average. A cache has 8 bytes per row; what functions give for
+        // the rows is not counted, a column of 16 MB at most for each that is called on one.
+        if self.group_repeats >= 2 * super::temporary::current().threads().max(1) as u64
+            && (DICTIONARY_ROWS + 1..=GROUPED_DICTIONARY_ROWS).contains(&finished.count)
+            && self
+                .memory
+                .try_grow(finished.count * finished.data.columns().len() * size_of::<u64>())
+        {
+            finished.make_dictionaries(GROUPED_DICTIONARY_ROWS);
+        }
         if !self.range.is_empty() {
             finished.range = Some(self.range_index(&finished.data, finished.count)?);
         }
@@ -4498,7 +4660,11 @@ impl PhysicalOperator for PhysicalJoin {
     /// external partitions that threads join at once): a thread reads the partition's build rows, builds its table,
     /// probes it with the partition's probe rows and gives the build rows nothing matched.
     fn parallel_source(&self) -> Option<(super::SharedSourceState, usize)> {
-        let count = self.finished.lock().as_ref()?.count;
+        let build = self.finished.lock().clone()?;
+        let count = build.count;
+        // (stopped: the first morsel or chunk finds that out as well)
+        let _ = build.settle_marks(super::temporary::current().threads());
+        drop(build);
         let memory = match self.emits_build_rows() {
             true => count.div_ceil(UNMATCHED_MORSEL_ROWS),
             false => 0,
@@ -4537,6 +4703,7 @@ impl PhysicalOperator for PhysicalJoin {
             return self.join_spilled_morsel(state, index - state.memory, emit);
         }
         let build = self.finished()?;
+        build.settle_marks(1)?;
         let mut next = index * UNMATCHED_MORSEL_ROWS;
         let end = (next + UNMATCHED_MORSEL_ROWS).min(build.count);
         while let Some(chunk) = self.build_rows_chunk_until(&build, &mut next, end) {
@@ -4554,7 +4721,7 @@ impl PhysicalOperator for PhysicalJoin {
         let source = state.downcast_mut::<JoinSource>().expect("join source state");
         if !source.memory_done {
             if self.emits_build_rows()
-                && let Some(chunk) = self.build_rows_chunk(&*self.finished()?, &mut source.next)
+                && let Some(chunk) = self.build_rows_chunk(&*self.finished()?, &mut source.next)?
             {
                 return Ok(Some(chunk));
             }
@@ -4875,7 +5042,7 @@ mod tests {
         let chunk = chunk_of(&vec![7; strings.len()], &strings);
         let mut build = JoinBuild::new(&[LogicalType::BIGINT, LogicalType::VARCHAR]);
         PhysicalJoin::append_rows(&mut build, &chunk, Vec::new());
-        let finished = PhysicalJoin::finish_build(&mut build, 1, strings.len(), false);
+        let finished = PhysicalJoin::finish_build(&mut build, 1, strings.len(), false, false);
         for (unread, kind) in [
             (&[][..], VectorType::Flat),
             (&[true, false], VectorType::Flat),

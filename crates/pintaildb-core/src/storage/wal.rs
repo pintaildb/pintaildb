@@ -1099,7 +1099,7 @@ fn read_log(path: &Path, suffix: &str, buffer: &BufferManager) -> Result<Option<
                 Some(cache) if cache.enabled() => {
                     read_log_cached(&text, suffix.trim_start_matches('.'), cache).map(Some)
                 }
-                _ => files::read_file(&text, files::Compression::Uncompressed).map(Some),
+                _ => files::with_database_files(|| files::read_file(&text, files::Compression::Uncompressed)).map(Some),
             },
             _ => Ok(None),
         };
@@ -1290,8 +1290,8 @@ fn behind_marker(mut scanned: Scan) -> Result<Vec<Record>> {
 }
 
 /// `WriteAheadLog::Replay`: the committed records of the log of the file at `path`. With `abort`
-/// (`abort_on_wal_failure`), a torn log is an error rather than what a crash left. `read` gets how much there was, and `damaged` the logs of which
-/// a part was left out that no crash explains.
+/// (`abort_on_wal_failure`), a torn log is an error rather than what a crash left. `read` gets how much there was, and
+/// `damaged` the logs of which a part was left out that no crash explains.
 pub(super) fn read_records(
     path: &Path,
     buffer: &BufferManager,

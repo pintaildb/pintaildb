@@ -284,6 +284,14 @@ impl ColumnDataCollection {
         self.chunks.extend(other.chunks);
     }
 
+    /// Moves the chunks of `other` to the end of this collection as they are, partial ones too: for a collection whose
+    /// rows are only read chunk by chunk, as [`Self::get_value`] and [`Self::shared_range`] can't find a row in it.
+    pub fn append_chunks(&mut self, other: ColumnDataCollection) {
+        assert_eq!(other.types, self.types, "combined collections have different types");
+        self.count += other.count;
+        self.chunks.extend(other.chunks);
+    }
+
     /// The chunk at `index` (`FetchChunk`).
     pub fn chunk(&self, index: usize) -> &DataChunk {
         &self.chunks[index]
@@ -540,6 +548,26 @@ mod tests {
         for row in 0..cdc.len() {
             assert_eq!(cdc.get_value(0, row), Value::integer(row as i32));
         }
+    }
+
+    #[test]
+    fn append_chunks_keeps_partial_chunks() {
+        let types = vec![LogicalType::INTEGER, LogicalType::VARCHAR];
+        let mut cdc = ColumnDataCollection::new(types.clone());
+        let mut start = 0;
+        for n in [1000, 3000, 0, 7] {
+            let mut part = ColumnDataCollection::new(types.clone());
+            part.append(&chunk_of(start, n));
+            cdc.append_chunks(part);
+            start += n as i32;
+        }
+        assert_eq!(cdc.len(), start as usize);
+        let lengths: Vec<usize> = cdc.chunks().map(DataChunk::len).collect();
+        assert_eq!(lengths, [1000, STANDARD_VECTOR_SIZE, 3000 - STANDARD_VECTOR_SIZE, 7]);
+        let read = cdc
+            .chunks()
+            .flat_map(|c| (0..c.len()).map(|row| c.get_value(0, row)).collect::<Vec<_>>());
+        assert!(read.eq((0..start).map(Value::integer)));
     }
 
     #[test]

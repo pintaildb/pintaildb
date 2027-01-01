@@ -6,6 +6,7 @@
 
 - [What is PintailDB](introduction/what-is-pintaildb.md)
 - [Features at a glance](introduction/features.md)
+- [How it works](introduction/how-it-works.md)
 - [Status and compatibility](introduction/status.md)
 
 # Getting started
@@ -33,6 +34,7 @@
 - [JSON](data/json.md)
 - [Parquet](data/parquet.md)
 - [Excel and Avro](data/excel-avro.md)
+- [SQLite databases](data/sqlite.md)
 - [Iceberg tables](data/iceberg.md)
 - [Remote files and secrets](data/remote.md)
 - [COPY, EXPORT and IMPORT DATABASE](data/copy.md)
@@ -51,6 +53,7 @@
 - [SELECT](sql/select.md)
 - [Joins](sql/joins.md)
 - [Window functions](sql/window.md)
+- [Patterns across rows (MATCH_RECOGNIZE)](sql/match-recognize.md)
 - [PIVOT and UNPIVOT](sql/pivot.md)
 - [Machine learning](sql/machine-learning.md)
   - [Linear regression](sql/ml/linear-regression.md)
@@ -67,6 +70,7 @@
   - [Metrics](sql/ml/metrics.md)
 - [INSERT, UPDATE, DELETE and MERGE](sql/dml.md)
 - [CREATE, ALTER and DROP](sql/ddl.md)
+- [Triggers](sql/triggers.md)
 - [Databases and transactions](sql/databases.md)
 - [Other statements](sql/other.md)
 

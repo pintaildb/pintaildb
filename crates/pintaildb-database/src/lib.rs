@@ -18,6 +18,7 @@ mod export;
 mod external_resources;
 mod logging;
 pub mod open_files;
+mod other_databases;
 mod remote_grants;
 mod secret;
 mod session;
@@ -212,12 +213,19 @@ const SKIP_NEEDS_READ_ONLY: &str = "SKIP_DAMAGED_ROWS leaves out rows that can't
 const IGNORE_NEEDS_READ_ONLY: &str =
     "IGNORE_METADATA_CHECKSUMS reads metadata that may be damaged, so it needs READ_ONLY";
 
+/// A SQLite database is only read.
+const SQLITE_READ_ONLY: &str = "SQLite databases can only be read. Attach it without READ_WRITE";
+
 /// What `ATTACH` can say of a file.
 #[derive(Debug, Default)]
 pub struct AttachOptions {
     pub read_only: bool,
     /// `TYPE pintaildb` or a `pintaildb:` prefix: a C++ baseline database, whatever the file looks like
     pub pintaildb_type: bool,
+    /// `TYPE sqlite` or a `sqlite:` prefix: a SQLite database. Without it, a local file is one by its first bytes.
+    pub sqlite_type: bool,
+    /// `ALL_VARCHAR`: every column of a SQLite database is read as text
+    pub all_varchar: bool,
     pub block_size: Option<u64>,
     pub row_group_size: Option<u64>,
     /// `STORAGE_VERSION`, as given and as known
@@ -283,6 +291,13 @@ fn encryption_version_for(
         }
     }
     Ok(asked.unwrap_or(Version::V1))
+}
+
+impl AttachOptions {
+    /// Whether the file at `path` is to be read as a SQLite database.
+    fn is_sqlite(&self, path: &Path) -> bool {
+        self.sqlite_type || cfg!(feature = "sqlite") && !self.pintaildb_type && storage::is_sqlite_file(path)
+    }
 }
 
 /// `BooleanValue::Get(DefaultCastAs(BOOLEAN))` of an ATTACH option: one without a value is true.
@@ -712,7 +727,8 @@ fn new_file_system() -> Arc<pintaildb_common::file_system::VirtualFileSystem> {
 /// The functions of a new database that its extensions compiled in give: with the `excel` feature `read_xlsx`, with
 /// the `aws` feature `load_aws_credentials`, with the `encodings` feature `pintaildb_encodings()` (and the
 /// encodings, for the CSV reader), with the `inet` feature the INET type and its functions, with the `avro`
-/// feature `read_avro`, with the `iceberg` feature `iceberg_scan` and the Iceberg metadata functions, and with
+/// feature `read_avro`, with the `iceberg` feature `iceberg_scan` and the Iceberg metadata functions, with the
+/// `sqlite` feature `sqlite_scan`, and with
 /// the `fts` feature `stem` and the PRAGMAs of full-text search indexes.
 ///
 /// The extensions built on the extension SDK (excel) register through the extension ABI, as a loaded one does; the
@@ -749,6 +765,8 @@ fn new_user_functions() -> (
     pintaildb_avro::register(&functions).expect("a new database has no read_avro yet");
     #[cfg(feature = "iceberg")]
     pintaildb_iceberg::register(&functions).expect("a new database has no iceberg_scan yet");
+    #[cfg(feature = "sqlite")]
+    pintaildb_sqlite::register(&functions).expect("a new database has no sqlite_scan yet");
     #[cfg(feature = "fts")]
     pintaildb_fts::register(&functions).expect("a new database has no stem yet");
     #[cfg(feature = "ml")]
@@ -1151,18 +1169,62 @@ impl DatabaseInstance {
         Ok(Arc::new(db))
     }
 
+    /// A SQLite database: a read-only database with a view for each table, which reads the table's rows as they are
+    /// when the view is queried.
+    #[cfg(feature = "sqlite")]
+    fn open_sqlite_file(path: &Path, options: &AttachOptions) -> Result<Arc<Self>> {
+        // the views stay right when the process changes its directory
+        let path = if pintaildb_common::file_system::is_remote(&path.to_string_lossy()) {
+            path.to_path_buf()
+        } else {
+            std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+        };
+        let text = path.to_string_lossy();
+        let mut db = Self::with_file_access(Some(FileAccess::ReadOnly));
+        db.name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        if let Some(settings) = &options.settings {
+            db.settings = settings.clone();
+        }
+        if let Some(pool) = &options.buffer_pool {
+            db.buffer_pool = pool.clone();
+        }
+        let schema = db
+            .catalog
+            .get_schema(pintaildb_core::catalog::DEFAULT_SCHEMA)
+            .ok_or_else(|| Error::new(ErrorKind::Internal, "an in-memory database has a main schema"))?;
+        let quoted = |text: &str| text.replace('\'', "''");
+        let more = if options.all_varchar {
+            ", all_varchar = true"
+        } else {
+            ""
+        };
+        for table in pintaildb_sqlite::table_names(&text)? {
+            let sql = format!(
+                "SELECT * FROM sqlite_scan('{}', '{}'{more})",
+                quoted(&text),
+                quoted(&table)
+            );
+            let Some(Statement::Select(query)) = pintaildb_parser::parse_ast(&sql)?.pop() else {
+                return Err(Error::new(ErrorKind::Internal, "SELECT * FROM a function is a query"));
+            };
+            schema.create_view(&table, query, Vec::new(), OnCreateConflict::Error, Vec::new(), false)?;
+        }
+        Ok(Arc::new(db))
+    }
+
     /// A database file of a remote file system (`s3://`, `https://`), which is only read: it has to be there, and a
     /// write is the file system's error (C++'s "Cannot open an HTTP file for both reading and writing"). The checks of
     /// a local file go through the file system.
     fn open_remote(path: &Path, options: &AttachOptions) -> Result<Arc<Self>> {
         let text = path.to_string_lossy();
         use pintaildb_common::file_system::FileSystem as _;
-        use pintaildb_core::execution::file_system::{file_stats, file_system, opener};
+        use pintaildb_core::execution::file_system::{file_stats, file_system, opener, with_database_files};
         let exists = if options.read_only {
             // a store that refuses the request has not said that there is no file: its error is the open's
             file_system().stats(&text, &*opener())?
         } else {
-            file_stats(&text)
+            // (ATTACH checked the path)
+            with_database_files(|| file_stats(&text))
         };
         if exists.is_none() && options.read_only {
             return Err(Error::new(
@@ -1181,6 +1243,10 @@ impl DatabaseInstance {
         pintaildb_core::function::json::register_projjson_parser();
         register_fragment_functions();
         let read_only = options.read_only;
+        #[cfg(feature = "sqlite")]
+        if options.is_sqlite(path) {
+            return Self::open_sqlite_file(path, options);
+        }
         if !options.pintaildb_type && storage::is_open_file(path) {
             return Self::open_data_file(path, options);
         }
@@ -2071,6 +2137,9 @@ impl DatabaseInstance {
     }
 }
 
+/// The part of the memory limit that telling whether a column is unique may take while a query is planned.
+const UNIQUE_CHECK_MEMORY_PART: usize = 32;
+
 /// How the reason of a database starts that was invalidated as a commit could not be written to its log.
 const LOG_FAILED: &str = "Failed to write the WAL";
 
@@ -2849,6 +2918,10 @@ pub struct ClientContext {
     /// `MetaTransaction::UseDatabase`: the attached databases that the running statement found by name, which a DETACH
     /// closes only once it has ended
     used: Arc<Mutex<Vec<Arc<DatabaseInstance>>>>,
+    /// the other databases that the running statement reads, as they were when it first did
+    others: Arc<other_databases::OtherDatabases>,
+    /// whether the running statement found the connection's first database by name
+    used_home: Arc<AtomicBool>,
     /// what the streamed query that runs reads its tables by
     snapshot: Option<Arc<pintaildb_core::execution::snapshot::QuerySnapshot>>,
     /// its temporary objects, which the `temp` catalog holds in C++
@@ -2943,6 +3016,8 @@ struct ActiveTransaction {
     invalidation_policy: String,
     /// What it sees of each database it touched. Going away is what rolls it back.
     forks: Vec<(Arc<DatabaseInstance>, Fork)>,
+    /// those of `forks` that a statement of another database read
+    only_read: Vec<Arc<DatabaseInstance>>,
     /// the databases it attached, which a rollback detaches again
     attached: Vec<Arc<DatabaseInstance>>,
     /// `MetaTransaction::modified_database`: the one database it wrote to
@@ -2954,6 +3029,14 @@ struct ActiveTransaction {
 }
 
 impl ActiveTransaction {
+    /// Whether there is nothing to commit to the database of `forks[at]`: statements of others read it, and that is all.
+    /// (The first one has the temporary objects.)
+    fn only_read(&self, at: usize) -> bool {
+        let (database, fork) = &self.forks[at];
+        let is = |other: &Arc<DatabaseInstance>| Arc::ptr_eq(other, database);
+        at > 0 && !fork.dirty && !self.modified.as_ref().is_some_and(is) && self.only_read.iter().any(is)
+    }
+
     /// `ClientContext::ApplyInvalidationPolicy`: any error ends a transaction, unless its policy
     /// spares the errors that cannot have changed anything (`Exception::InvalidatesTransaction`).
     fn apply_invalidation_policy(&mut self, kind: ErrorKind) {
@@ -3256,6 +3339,8 @@ impl ClientContext {
             result_request: None,
             result_target: None,
             used: Arc::default(),
+            others: Arc::default(),
+            used_home: Arc::default(),
             snapshot: None,
             temp: SessionTemp::new_schema(),
             session_watch: None,
@@ -3335,10 +3420,12 @@ impl ClientContext {
         &self,
         opener: Arc<dyn pintaildb_common::file_system::FileOpener + Send + Sync>,
     ) -> pintaildb_core::execution::file_system::StatementFiles {
-        pintaildb_core::execution::file_system::StatementFiles::new(self.db.file_system.clone(), opener).with_paths(
-            &self.setting_text("home_directory"),
-            &self.setting_text("file_search_path"),
-        )
+        pintaildb_core::execution::file_system::StatementFiles::new(self.db.file_system.clone(), opener)
+            .with_paths(
+                &self.setting_text("home_directory"),
+                &self.setting_text("file_search_path"),
+            )
+            .with_access(self.file_access())
     }
 
     /// `ClientContextFileOpener`: what the file systems read of this connection's settings, as they are when its
@@ -3813,8 +3900,9 @@ impl ClientContext {
         Ok(memory)
     }
 
-    /// The `gpu` setting.
-    fn gpu_mode(&self) -> pintaildb_core::execution::temporary::GpuMode {
+    /// Whether queries may use the GPU: the `gpu` setting, or where nobody set it, the environment's `PINTAILDB_GPU`, which
+    /// `current_setting` does not tell.
+    pub fn gpu_mode(&self) -> pintaildb_core::execution::temporary::GpuMode {
         let set = settings::user_setting("gpu", &self.home.settings.read(), &self.settings);
         let text = set.and_then(|value| value.try_to_string().ok());
         pintaildb_core::execution::temporary::GpuMode::of_setting(text.as_deref())
@@ -3886,7 +3974,16 @@ impl ClientContext {
         let (db, session) = (self.home.clone(), self.settings.clone());
         let (list_db, list_session) = (self.home.clone(), self.settings.clone());
         let files_db = self.home.clone();
-        let (attached_db, used) = (self.home.clone(), self.used.clone());
+        let (attached_db, used, used_home) = (self.home.clone(), self.used.clone(), self.used_home.clone());
+        let (own_db, others) = (self.db.clone(), self.others.clone());
+        let connection = self.id;
+        let wait = if self.nested || self.others.is_within() {
+            other_databases::Wait::Shortly
+        } else if self.transaction.is_some() {
+            other_databases::Wait::Here
+        } else {
+            other_databases::Wait::WithoutLocks
+        };
         let transaction_catalogs: Vec<(Arc<Catalog>, Arc<Catalog>)> = self
             .transaction
             .as_ref()
@@ -3898,6 +3995,29 @@ impl ClientContext {
                     .collect()
             })
             .unwrap_or_default();
+        // (what only binds, without running, keeps nothing)
+        let is_running = || pintaildb_core::execution::interrupt::state().is_active();
+        // an attached database by name, and its catalog if the transaction has started on it, as the transaction sees it
+        let attached = Arc::new(move |name: &str| {
+            let database = if name.eq_ignore_ascii_case(&attached_db.name) && !attached_db.is_detached() {
+                used_home.store(true, AtomicOrdering::Relaxed);
+                attached_db.clone()
+            } else {
+                let database = attached_db.attached.read().get(&name.to_lowercase()).cloned()?;
+                if is_running() {
+                    let mut used = used.lock();
+                    if !used.iter().any(|other| Arc::ptr_eq(other, &database)) {
+                        used.push(database.clone());
+                    }
+                }
+                database
+            };
+            let seen = transaction_catalogs
+                .iter()
+                .find(|(catalog, _)| Arc::ptr_eq(catalog, &database.catalog));
+            let seen = seen.map(|(_, fork)| fork.clone());
+            Some((database, seen))
+        });
         Arc::new(SessionValues {
             database: self.db.name.clone(),
             default_database: self.routed_from.clone().unwrap_or_else(|| self.db.name.clone()),
@@ -4082,28 +4202,23 @@ impl ClientContext {
             })),
             database_file_owner: Box::new(move |path| open_files::owner(path, &files_db)),
             open_database_below: Box::new(open_files::open_below),
-            attached_catalog: Box::new(move |name: &str| {
-                let catalog = if name.eq_ignore_ascii_case(&attached_db.name) && !attached_db.is_detached() {
-                    attached_db.catalog.clone()
-                } else {
-                    let database = attached_db.attached.read().get(&name.to_lowercase()).cloned()?;
-                    let catalog = database.catalog.clone();
-                    // (what only binds, without running, keeps nothing)
-                    if pintaildb_core::execution::interrupt::state().is_active() {
-                        let mut used = used.lock();
-                        if !used.iter().any(|other| Arc::ptr_eq(other, &database)) {
-                            used.push(database);
-                        }
-                    }
-                    catalog
-                };
-                // a database the transaction changed is read as the transaction sees it
-                Some(
-                    transaction_catalogs
-                        .iter()
-                        .find(|(database, _)| Arc::ptr_eq(database, &catalog))
-                        .map_or(catalog, |(_, fork)| fork.clone()),
-                )
+            attached_catalog: Box::new({
+                let (attached, others) = (attached.clone(), others.clone());
+                move |name: &str| {
+                    let (database, seen) = attached(name)?;
+                    let seen = seen.or_else(|| others.copy_of(&database));
+                    Some(seen.unwrap_or_else(|| database.catalog.clone()))
+                }
+            }),
+            catalog_to_read: Box::new(move |name: &str| {
+                let (database, seen) = attached(name)?;
+                // the statement has the lock of its own database, and of no other
+                let is_other = is_running() && !Arc::ptr_eq(&database, &own_db);
+                Some(match seen {
+                    Some(seen) => seen,
+                    None if is_other => others.catalog_of(&database, connection, wait),
+                    None => database.catalog.clone(),
+                })
             }),
         })
     }
@@ -4139,8 +4254,18 @@ impl ClientContext {
         if let Ok(rows) = self.setting_text("late_materialization_max_rows").parse() {
             options.late_materialization_options.max_rows = rows;
         }
+        // the statement has the lock of its database alone, and where it got no copy of another, others may change the tables
+        // there as it runs
+        let others = self.used.lock().iter().any(|used| !Arc::ptr_eq(used, &self.db))
+            || (self.used_home.load(AtomicOrdering::Relaxed) && !Arc::ptr_eq(&self.home, &self.db));
+        options.unique_check_bytes = if others {
+            0
+        } else {
+            self.home.buffer_pool.max_memory() / UNIQUE_CHECK_MEMORY_PART
+        };
         options.late_materialization_options.preserve_insertion_order =
             self.setting_text("preserve_insertion_order") != "false";
+        options.tables_may_change = others;
         if let Ok(threshold) = self.setting_text("scalar_aggregate_merge_threshold").parse() {
             options.scalar_aggregate_merge_threshold = threshold;
         }
@@ -5393,6 +5518,7 @@ impl ClientContext {
                     invalidated: false,
                     invalidation_policy: self.setting_text("default_transaction_invalidation_policy"),
                     forks: Vec::new(),
+                    only_read: Vec::new(),
                     attached: Vec::new(),
                     modified: None,
                     started: pintaildb_core::execution::temporary::now_micros(),
@@ -5435,6 +5561,7 @@ impl ClientContext {
                     }
                 }
                 let databases: Vec<_> = transaction.forks.iter().map(|(database, _)| database.clone()).collect();
+                let only_read: Vec<bool> = (0..databases.len()).map(|at| transaction.only_read(at)).collect();
                 let modified = transaction.modified.clone();
                 let is_modified =
                     |database: &Arc<DatabaseInstance>| modified.as_ref().is_some_and(|db| Arc::ptr_eq(db, database));
@@ -5442,7 +5569,7 @@ impl ClientContext {
                 // one to wait for then, two transactions could wait for each other
                 let mut held = None;
                 if !rollback {
-                    let mut order: Vec<usize> = (0..databases.len()).collect();
+                    let mut order: Vec<usize> = (0..databases.len()).filter(|&at| !only_read[at]).collect();
                     order.sort_by_key(|&at| is_modified(&databases[at]));
                     for at in order {
                         let writing = databases[at].statements.write();
@@ -5467,7 +5594,8 @@ impl ClientContext {
                     if let Some(modified) = modified.as_ref().filter(|_| held.is_some()) {
                         result = self.log_commit_of(modified, held.take());
                     }
-                    for database in databases.iter().filter(|database| !is_modified(database)) {
+                    let others = databases.iter().zip(&only_read).filter(|(_, only_read)| !**only_read);
+                    for (database, _) in others.filter(|(database, _)| !is_modified(database)) {
                         result = result.and(self.log_commit_of(database, None));
                     }
                     result?;
@@ -5995,6 +6123,7 @@ impl ClientContext {
 
     /// `MetaTransaction::GetTransaction`: a transaction starts on a database when it first uses it.
     fn start_on_database(&mut self) {
+        self.keep_other_databases();
         if self.fork().is_some() {
             return;
         }
@@ -6012,6 +6141,45 @@ impl ClientContext {
             }
             transaction.forks.push((db, fork));
         }
+    }
+
+    /// `MetaTransaction::GetTransaction` of the databases that a statement of the transaction only read: they stay as
+    /// they were then to its end.
+    fn keep_other_databases(&mut self) {
+        let Some(transaction) = &mut self.transaction else {
+            return;
+        };
+        for (database, mut fork) in self.others.take() {
+            if let Some((_, first)) = transaction.forks.first() {
+                fork.share_temp(first);
+            }
+            transaction.only_read.push(database.clone());
+            transaction.forks.push((database, fork));
+        }
+    }
+
+    /// Runs a statement of `db`, whose lock to write it has.
+    fn execute_writing(
+        &mut self,
+        db: &Arc<DatabaseInstance>,
+        statement: &Statement,
+    ) -> Result<MaterializedQueryResult> {
+        self.check_valid(db)?;
+        db.statements.write_while(|| self.execute_statement(statement))
+    }
+
+    /// Runs a statement of a callback, which another statement runs. That one has the lock of its own database, and none
+    /// in a transaction. So a query takes the lock here, unless one above it writes to `db`. As this can't wait for good, it
+    /// fails if somebody else writes to that for long.
+    fn run_nested(&mut self, db: &Arc<DatabaseInstance>, statement: &Statement) -> Result<MaterializedQueryResult> {
+        if !matches!(statement, Statement::Select(_)) || db.statements.is_written_above() {
+            return self.execute_statement(statement);
+        }
+        let Some(_reading) = other_databases::OtherDatabases::read_shortly(db)? else {
+            return Err(other_databases::OtherDatabases::is_busy(db));
+        };
+        self.check_valid(db)?;
+        self.execute_statement(statement)
     }
 
     /// Runs a statement that needs the lock of `db` to read only. `None` of any other, and of a query that turns out to
@@ -6051,6 +6219,34 @@ impl ClientContext {
         Some(result)
     }
 
+    /// The statement that gave `result` has ended, and with it what it had of other databases.
+    fn let_go_of_others(&mut self, result: Result<MaterializedQueryResult>) -> Result<MaterializedQueryResult> {
+        self.keep_other_databases();
+        if !self.others.let_go(self.id, &self.home) || !self.home.is_detached() || self.nested {
+            return result;
+        }
+        // the last to use the connections' own database, which was detached meanwhile
+        let closed = self.close_detached_home();
+        result.and_then(|result| closed.map(|()| result))
+    }
+
+    /// [`Self::run_reading`], from the start again each time it finds another database that somebody writes to just then.
+    fn run_reading_again(
+        &mut self,
+        db: &Arc<DatabaseInstance>,
+        statement: &Statement,
+    ) -> Option<Result<MaterializedQueryResult>> {
+        loop {
+            let result = self.run_reading(db, statement);
+            if !matches!(result, Some(Err(_))) || !self.others.is_refused() {
+                return result;
+            }
+            if let Err(error) = self.others.wait_for_refused(self.id) {
+                return Some(Err(error));
+            }
+        }
+    }
+
     /// Runs one statement within the current transaction, or as a transaction of its own
     /// (`ClientContext::PendingStatementOrPreparedStatementInternal` + `CleanupInternal`).
     fn run_statement(&mut self, statement: &Statement) -> Result<MaterializedQueryResult> {
@@ -6059,8 +6255,13 @@ impl ClientContext {
         // connection is interrupted with its base client (`ClientContext::IsInterrupted`)
         use pintaildb_core::execution::interrupt;
         if interrupt::state().is_active() {
-            return self.run_statement_inner(statement);
+            // of this connection, or of another whose query runs this one
+            let first = self.others.start(true);
+            let result = self.run_statement_inner(statement);
+            return if first { self.let_go_of_others(result) } else { result };
         }
+        self.others.start(false);
+        self.interrupt.waits_no_more();
         // `QueryEnd` of the two states; a profile written after the statement still reads its counters
         for counters in [&self.http_states.httpfs, &self.http_states.azure] {
             if let Some(counters) = counters.get() {
@@ -6077,13 +6278,16 @@ impl ClientContext {
         let state = interrupt::InterruptState {
             deadline,
             handle: Some(self.interrupt.clone()),
+            ..Default::default()
         };
         let zone = self.icu_zone();
         // a panic outside of the statement's execution (binding a statement it runs first, say) fails it too
         let mut result = interrupt::with_state(state, || {
             pintaildb_core::function::icu::with_zone(zone, || catch_panic(|| self.run_statement_inner(statement)))
         });
+        result = self.let_go_of_others(result);
         // the last statement to use a database that was detached meanwhile closes it
+        self.used_home.store(false, AtomicOrdering::Relaxed);
         let used = std::mem::take(&mut *self.used.lock());
         drop(used);
         // `ClientContext::Query`: the statements after a failed one are not bothered by an interruption
@@ -6471,8 +6675,8 @@ impl ClientContext {
                 (result, _) => result,
             }
         } else if self.nested {
-            self.execute_statement(statement)
-        } else if let Some(result) = self.run_reading(&db, statement) {
+            self.run_nested(&db, statement)
+        } else if let Some(result) = self.run_reading_again(&db, statement) {
             result
         } else if matches!(statement, Statement::Call(function) if checkpoint_call(function).is_some()) {
             // which takes the lock of the database that it is about
@@ -6486,11 +6690,29 @@ impl ClientContext {
             if write {
                 (deferred, undo) = self.undo_for_commit();
             }
-            let before = (changes_entries && db.catalog.has_forks()).then(|| db.catalog.snapshot());
+            let mut before = (changes_entries && db.catalog.has_forks()).then(|| db.catalog.snapshot());
             // what others added stays: this is only known for sure while nobody else can write
-            let rows = appending.as_ref().map(|table| (table.row_count(), table.row_changes()));
+            let mut rows = appending.as_ref().map(|table| (table.row_count(), table.row_changes()));
             // it may have been closed while this waited for the lock
-            let result = self.check_valid(&db).and_then(|()| self.execute_statement(statement));
+            let mut result = self.execute_writing(&db, statement);
+            // Somebody writes to another database that it reads, and may wait for this one: it lets go of its own, and
+            // starts again. (Nothing of it ran.)
+            while result.is_err() && self.others.is_refused() {
+                drop(writing.take());
+                if let Err(error) = self.others.wait_for_refused(self.id) {
+                    // nothing is to be undone, and others may have written since
+                    (deferred, undo, before, rows) = (false, None, None, None);
+                    result = Err(error);
+                    break;
+                }
+                writing = Some(db.statements.write());
+                if write {
+                    (deferred, undo) = self.undo_for_commit();
+                }
+                before = (changes_entries && db.catalog.has_forks()).then(|| db.catalog.snapshot());
+                rows = appending.as_ref().map(|table| (table.row_count(), table.row_changes()));
+                result = self.execute_writing(&db, statement);
+            }
             if result.is_err()
                 && let (Some(table), Some((rows, changes))) = (&appending, rows)
             {
@@ -6533,6 +6755,9 @@ impl ClientContext {
             && transaction.modified.is_none()
         {
             transaction.modified = Some(database.clone());
+        }
+        if let (Some(database), Some(transaction)) = (&sequence_database, &mut self.transaction) {
+            transaction.only_read.retain(|other| !Arc::ptr_eq(other, database));
         }
         // COMMIT writes the logs of the databases that the transaction has started on
         if let Some(database) = &sequence_database
@@ -7182,10 +7407,14 @@ impl ClientContext {
         let path = evaluate_scalar(&bind_constant_expression(&self.catalog(), &info.path)?)?.try_to_string()?;
         let mut options = AttachOptions::default();
         // `DBPathAndType::ExtractExtensionPrefix`: `pintaildb:` names the type of the database
-        let path = match path.get(..10) {
-            Some(prefix) if prefix.eq_ignore_ascii_case("pintaildb:") => {
+        let path = match path.split_once(':') {
+            Some((prefix, rest)) if prefix.eq_ignore_ascii_case("pintaildb") => {
                 options.pintaildb_type = true;
-                path[10..].to_string()
+                rest.to_string()
+            }
+            Some((prefix, rest)) if cfg!(feature = "sqlite") && prefix.eq_ignore_ascii_case("sqlite") => {
+                options.sqlite_type = true;
+                rest.to_string()
             }
             _ => path,
         };
@@ -7229,6 +7458,10 @@ impl ClientContext {
                     mode_given = true;
                 }
                 "type" if text == "pintaildb" => options.pintaildb_type = true,
+                "type" if cfg!(feature = "sqlite") && ["sqlite", "sqlite_scanner"].contains(&text.as_str()) => {
+                    options.sqlite_type = true;
+                }
+                "all_varchar" if cfg!(feature = "sqlite") => options.all_varchar = attach_bool(value)?,
                 // `DatabaseManager::GetDatabaseType`: a storage extension of that name
                 "type" => {
                     return Err(Error::new(
@@ -7395,6 +7628,28 @@ impl ClientContext {
         if remote && !mode_given {
             options.read_only = true;
         }
+        // what looks at the file asks for access first
+        if !in_memory && let Some(access) = self.file_access() {
+            access.check(&path, false)?;
+        }
+        let sqlite = options.is_sqlite(Path::new(&path));
+        if sqlite {
+            if in_memory {
+                return Err(Error::new(
+                    ErrorKind::Binder,
+                    "TYPE sqlite needs the path of a SQLite database",
+                ));
+            }
+            if mode_given && !options.read_only {
+                return Err(Error::new(ErrorKind::NotImplemented, SQLITE_READ_ONLY));
+            }
+            options.read_only = true;
+        } else if options.all_varchar {
+            return Err(Error::new(
+                ErrorKind::Binder,
+                "ALL_VARCHAR is an option for SQLite databases",
+            ));
+        }
         if options.skip_damaged_rows && !options.read_only {
             return Err(Error::new(ErrorKind::InvalidInput, SKIP_NEEDS_READ_ONLY));
         }
@@ -7408,11 +7663,7 @@ impl ClientContext {
                 "COMPRESS can only be set for in-memory databases",
             ));
         }
-        // the storage extension opens the file through the opener file system
-        if !in_memory && let Some(access) = self.file_access() {
-            access.check(&path, false)?;
-        }
-        // ... which refuses to open the file of an extension for writing
+        // the storage extension opens the file through the opener file system, which refuses to open the file of an extension for writing
         if !in_memory && !options.read_only {
             pintaildb_core::execution::file_system::verify_not_extension(&path)?;
         }
@@ -7549,7 +7800,7 @@ impl ClientContext {
         }
         // `DatabaseFilePathManager::InsertDatabasePath`: one file, one read-write attachment, from before it is opened
         // until it has been closed
-        if !in_memory && (options.pintaildb_type || !storage::is_open_file(Path::new(&path))) {
+        if !in_memory && !sqlite && (options.pintaildb_type || !storage::is_open_file(Path::new(&path))) {
             let asker = open_files::Asker::Attach {
                 home: self.home.number,
                 if_not_exists: info.on_conflict == Conflict::Ignore,
@@ -7594,6 +7845,7 @@ impl ClientContext {
             database.name.clone_from(&name);
             // `OpenFileStorageAttach`: a data file reads as `file` and as the name it is attached under
             if !options.pintaildb_type
+                && !sqlite
                 && storage::is_open_file(Path::new(&path))
                 && let Some(schema) = database.catalog.get_schema(pintaildb_core::catalog::DEFAULT_SCHEMA)
                 && let Some(TableOrView::View(file)) = schema.get_entry("file")
@@ -8294,10 +8546,12 @@ impl ClientContext {
                 logical_optimized = explain::cost_model_node(&choice, logical_optimized);
             }
         }
-        let physical_plan =
-            pintaildb_core::execution::temporary::with_gpu(self.gpu_mode(), self.thread_count(), || {
-                pintaildb_core::execution::create_prepared_plan(plan)
-            });
+        let physical_plan = pintaildb_core::execution::temporary::with_gpu(
+            self.gpu_mode(),
+            self.thread_count(),
+            self.home.buffer_pool.max_memory(),
+            || pintaildb_core::execution::create_prepared_plan(plan),
+        );
         let physical = explain::physical_tree(physical_plan.as_ref(), Some(&optimized), Some(&estimate), analyze);
         Ok(([logical, logical_optimized, physical], names, types))
     }
@@ -9339,6 +9593,11 @@ impl ClientContext {
                     .chain(cfg!(feature = "inet").then_some(&"inet"))
                     .chain(cfg!(feature = "avro").then_some(&"avro"))
                     .chain(cfg!(feature = "fts").then_some(&"fts"))
+                    .chain(if cfg!(feature = "sqlite") {
+                        &["sqlite", "sqlite_scanner", "sqlite3"][..]
+                    } else {
+                        &[]
+                    })
                     .any(|name| info.filename.eq_ignore_ascii_case(name)) =>
             {
                 return Ok(Self::success());
@@ -9546,6 +9805,7 @@ impl ClientContext {
         bound: pintaildb_core::planner::binder::BoundStatement,
         profiling: Option<std::time::Instant>,
     ) -> Result<MaterializedQueryResult> {
+        self.others.check()?;
         let planned = profiling.map(|_| std::time::Instant::now());
         let mut optimizers = Vec::new();
         let options = self.optimizer_options();
@@ -9599,9 +9859,12 @@ impl ClientContext {
         let creating = profiling.map(|_| std::time::Instant::now());
         let snapshot = self.snapshot.clone();
         let plan = pintaildb_core::execution::snapshot::planning_with(snapshot.clone(), || {
-            pintaildb_core::execution::temporary::with_gpu(self.gpu_mode(), self.thread_count(), || {
-                pintaildb_core::execution::exchange::workers::with_workers(workers, here, || create_plan(plan))
-            })
+            pintaildb_core::execution::temporary::with_gpu(
+                self.gpu_mode(),
+                self.thread_count(),
+                self.home.buffer_pool.max_memory(),
+                || pintaildb_core::execution::exchange::workers::with_workers(workers, here, || create_plan(plan)),
+            )
         });
         let physical = profiling.map(|_| std::time::Instant::now());
         // `PhysicalPlanGenerator::Plan`: the column bindings resolved, the plan created and its types resolved

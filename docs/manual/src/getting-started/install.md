@@ -28,7 +28,7 @@ It goes to `~/.local/bin`, or to `/usr/local/bin` when run as root (`| sudo bash
 to another directory, or another release, set these for `bash`:
 
 ```bash
-wget -qO- https://pintaildb.github.io/pintaildb/install.sh | PINTAILDB_INSTALL_DIR=~/bin PINTAILDB_VERSION=0.4.0 bash
+wget -qO- https://pintaildb.github.io/pintaildb/install.sh | PINTAILDB_INSTALL_DIR=~/bin PINTAILDB_VERSION=0.4.2 bash
 ```
 
 On Linux x86_64 the script installs the build for x86-64-v3 processors where the processor has all of it (AVX2, BMI2,
@@ -37,6 +37,17 @@ FMA and the rest: Intel since 2013 and AMD since 2015, though not every Pentium 
 
 To uninstall, delete the `pintaildb` file. On Linux the shell needs glibc 2.35 or later (Ubuntu 22.04, Debian 12);
 on older systems and on Alpine, build it [from source](#from-source). On Windows, use the archive below.
+
+### With Homebrew
+
+On macOS and Linux, [Homebrew](https://brew.sh) installs the shell, the shared C library and its header:
+
+```bash
+brew install pintaildb/tap/pintaildb
+```
+
+To update, run `brew update` and then `brew upgrade pintaildb`; to uninstall, `brew uninstall pintaildb`. If you used the
+install script before, delete `~/.local/bin/pintaildb`, or your shell may keep running that one.
 
 ## Archives, with the C library
 

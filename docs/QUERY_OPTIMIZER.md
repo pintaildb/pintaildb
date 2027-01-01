@@ -436,6 +436,7 @@ Projection __internal_decompress_string(n_name), revenue
 5. **statistics_propagation** added `c_custkey <= 14999` to the customer scan. The largest `o_custkey` in orders is 14,999, so no customer with a higher key can match. The bound disappears from the plan with `SET disabled_optimizers = 'statistics_propagation'`.
 6. **unused_columns** cut each scan down to the columns the query reads: 4 of lineitem's 16 columns, 2 of orders' 9, 2 of customer's 8 and 2 of supplier's 7. The joins copy rows that are that much narrower.
 7. **compressed_materialization** packs the `n_name` strings into a fixed-width integer (`uhugeint`) before the GROUP BY and the ORDER BY, and unpacks them in the top projection. Grouping and sorting then compare integers, not strings.
+8. **join_filter_pushdown** leaves this plan as it is, as supplier has only 1,000 rows. From 10,000 rows on (scale factor 1), supplier is semi-joined with a copy of the join of nation and region. The last join then builds only from the suppliers of Asia, and the filter it gives the lineitem scan drops the lines of all others.
 
 - **0.011 s**: Q5 with the optimizer on, second run. It returns 5 rows, CHINA first. The first run took 2.5 s, which includes working out the table statistics the first time a plan reads them after the load.
 - **Not run**: The plan with the optimizer off. It would have to produce the full cross product of the six tables before filtering it.
@@ -1830,6 +1831,10 @@ Each pass is marked **new** (added in Stage 3), **changed** (existed and was ext
 - **late_materialization** (new; switch: `late_materialization`). Top-N, LIMIT or SAMPLE over a scan reads only the sort key and the row id, then fetches the other columns for the k rows it picked.
   Example: `SELECT * FROM wide_t ORDER BY a LIMIT 5`
   Faster because: The wide columns are read for 5 rows, not all of them.
+  A Top-N over a GROUP BY of a key and other columns of the key's table groups by the key alone, and fetches the texts among
+  them for the k groups it picked. That needs a proof that no two rows of the table share a key: the key column is read once,
+  a bit per value (`unique_columns`), and what it says is kept until the rows change. Estimates only decide whether to try.
+  Example: TPC-H Q10, `GROUP BY c_custkey, c_name, c_acctbal, c_phone, n_name, c_address, c_comment ORDER BY revenue DESC LIMIT 20`
 
 - **topn_window_elimination** (new; switch: `top_n_window_elimination`). row_number() … <= k becomes a grouped arg_min/arg_max of k values.
   Example: `row_number() OVER (PARTITION BY g ORDER BY v) <= 3`

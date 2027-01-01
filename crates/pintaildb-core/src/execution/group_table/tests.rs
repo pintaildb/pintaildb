@@ -473,8 +473,8 @@ fn entering_the_groups_stops_with_the_query() {
     let handle = crate::execution::interrupt::InterruptHandle::new();
     handle.interrupt();
     let state = crate::execution::interrupt::InterruptState {
-        deadline: None,
         handle: Some(handle),
+        ..Default::default()
     };
     let stopped = crate::execution::interrupt::with_state(state, || table.reserve(groups * 4));
     assert_eq!(stopped.unwrap_err().kind, pintaildb_common::ErrorKind::Interrupt);

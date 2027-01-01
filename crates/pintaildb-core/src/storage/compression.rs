@@ -4033,14 +4033,46 @@ pub fn decode_dict_fsst(segment: &[u8], count: usize) -> Result<(StringRows, Vec
     Ok((strings, indices))
 }
 
+/// The entries of `dictionary` but entry 0 onto `out`, each up to its place in `ends` from the one before: as streams of
+/// up to [`STREAM_CODES`] codes rather than one call per entry.
+fn decode_entries(decoder: &FsstDecoder, dictionary: &[u8], ends: &[usize], out: &mut StringRows) -> Result<()> {
+    let (mut decoded, mut offsets) = (Vec::new(), Vec::new());
+    let mut first = 1;
+    while first < ends.len() {
+        let start = ends[first - 1];
+        let mut last = first;
+        while last + 1 < ends.len() && ends[last + 1].saturating_sub(start) <= STREAM_CODES {
+            last += 1;
+        }
+        let input = dictionary
+            .get(start..ends[last])
+            .ok_or_else(|| corrupted("Corrupted DICT_FSST segment: string lengths exceed the dictionary size"))?;
+        let ends = ends[first..=last].iter().map(|end| end - start);
+        decoder.decompress_strings(input, ends, &mut decoded, &mut offsets, out)?;
+        first = last + 1;
+    }
+    Ok(())
+}
+
 /// [`decode_dict_fsst`] with the entries but entry 0 (the empty string a NULL has) onto `entries`: per row where in
 /// `entries` its entry went, or 0 for a NULL (whose entry 0 of `entries` must stand for).
 pub fn decode_dict_fsst_onto(segment: &[u8], count: usize, entries: &mut StringRows) -> Result<Vec<u32>> {
     let parsed = parse_dict_fsst(segment, count)?;
     let dict_count = parsed.ends.len();
     let base = entries.len() as u32;
-    for index in 1..dict_count {
-        parsed.entry(index, entries)?;
+    match &parsed.decoder {
+        Some(decoder) if dict_count > 0 => {
+            // text is mostly at least twice as long as its codes: room for that at once saves some of the copies that a
+            // growing buffer makes
+            entries.bytes.reserve(parsed.dictionary.len() * 2);
+            entries.ends.reserve(dict_count);
+            decode_entries(decoder, parsed.dictionary, &parsed.ends, entries)?;
+        }
+        _ => {
+            for index in 1..dict_count {
+                parsed.entry(index, entries)?;
+            }
+        }
     }
     let shift = |index: u32| if index == 0 { 0 } else { base + index - 1 };
     match parsed.indices {
@@ -4407,22 +4439,7 @@ impl DictFsstSegment {
         // entry (TPC-H Q9's filter on p_name decodes every entry of its segments)
         let mut entries = StringRows::with_capacities(count, self.dictionary.len() * 4);
         entries.push_empty(1);
-        let dictionary = &self.block[self.dictionary.clone()];
-        let (mut decoded, mut offsets) = (Vec::new(), Vec::new());
-        let mut first = 1;
-        while first < count {
-            let start = self.ends[first - 1];
-            let mut last = first;
-            while last + 1 < count && self.ends[last + 1].saturating_sub(start) <= STREAM_CODES {
-                last += 1;
-            }
-            let input = dictionary
-                .get(start..self.ends[last])
-                .ok_or_else(|| corrupted("Corrupted DICT_FSST segment: string lengths exceed the dictionary size"))?;
-            let ends = self.ends[first..=last].iter().map(|end| end - start);
-            decoder.decompress_strings(input, ends, &mut decoded, &mut offsets, &mut entries)?;
-            first = last + 1;
-        }
+        decode_entries(decoder, &self.block[self.dictionary.clone()], &self.ends, &mut entries)?;
         Ok(entries)
     }
 
