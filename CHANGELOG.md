@@ -98,6 +98,10 @@
 
 ### Fixes
 
+- A checkpoint no longer writes over metadata of a table that is still needed. After updates, appends and checkpoints over time,
+  one column of a row group could not be read any more, which mostly showed in tables with wide `STRUCT` columns. Seen in
+  0.2.10, 0.3.6 and 0.4.3. A file in which this was about to happen is put right by the next checkpoint that writes to it; what
+  was already written over does not come back.
 - Queries no longer miss rows that a `MERGE` added. After a `MERGE` that only added rows, filters, `min`, `max`, `UPDATE` and
   `DELETE` could skip the new rows. In a table without a key, the same `MERGE` run again could add the same rows a second time,
   if its `ON` or its source also limits the key, as in `ON t.k = s.k AND t.k >= 20`. All versions tried since 0.2.2 have this.
