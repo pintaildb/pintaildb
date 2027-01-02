@@ -5471,6 +5471,21 @@ const SHARED_TEXTS_FROM: f64 = 85_000.0;
 /// are for. Rows of which none was of a group the thread had don't tell anything: the groups may come in turn.
 const SHARED_SURE: [(usize, usize); 2] = [(8, 32), (4, 7)];
 
+/// At which parts of a full table, as one over these, a thread notes how many rows its groups took, to see later whether
+/// they let expect as many groups as before ([`groups_are_steady`]).
+const SAMPLED_AT: [usize; 4] = [16, 8, 4, 2];
+
+/// How many times as many groups as before a thread may expect, besides what chance makes of it, for them to be spread
+/// evenly ([`groups_are_steady`]): with a table twice as full it was 0.9 to 1.1 times as many where they are, and 1.5 to
+/// 2 times where a few come often and new ones all the time, as in logs.
+const STEADY_GROWTH: f64 = 1.25;
+
+/// With up to how many aggregates threads keep their own tables where groups aren't spread evenly ([`groups_are_steady`]).
+/// The shared tables have all values of a group in one row, and a thread's own a list for each aggregate, which takes the
+/// longer the more there are: with four, 20 million rows of such texts took 1.3 times as long on 8 ARM cores as with
+/// shared tables, and 0.9 times on 16 x86 threads; with one, no longer on either.
+const UNSTEADY_AGGREGATES: usize = 2;
+
 /// How many bytes of states by slot, those of all threads together, for each row are too many
 /// ([`PhysicalAggregate::slots_are_many`]). With a million groups of a sum of DOUBLEs, 40 bytes each, threads that share
 /// tables took 0.5 to 0.8 times as long from 8 bytes a row on, and up to 1.2 times below 2.
@@ -5816,6 +5831,8 @@ struct AggregateSinkState {
     entries_off: bool,
     /// how many times it was asked if its groups go to the shared tables before its own is full ([`SHARED_SURE`])
     asked_early: usize,
+    /// how many groups its table had at each of [`SAMPLED_AT`], and after how many rows
+    sampled: Vec<(usize, usize)>,
     /// what the thread knows of how much input is left
     morsels: Option<Morsels>,
     /// of a thread, what the values of the morsel take that it collects for each digest ([`PhysicalAggregate::digests`])
@@ -5914,6 +5931,20 @@ fn expected_groups(groups: usize, rows: usize) -> f64 {
         }
     }
     high
+}
+
+/// Whether a thread's groups are spread evenly, as [`expected_groups`] takes them to be: it then expects about as many
+/// with what it has `now`, groups and rows, as it did `before`. Where a few come often and new ones all the time, it expects
+/// more each time, and never enough. Of a chunk of `count` rows, groups with many rows had the part `heavy`, which says
+/// nothing of the others.
+fn groups_are_steady(before: (usize, usize), now: (usize, usize), heavy: f64, count: usize) -> bool {
+    let others = |(groups, rows): (usize, usize)| ((rows as f64 * (1.0 - heavy)) as usize).max(groups + 1);
+    let expected = |sample: (usize, usize)| expected_groups(sample.0, others(sample));
+    // the rows of groups there were, few of which tell little, and how far their number may be off by chance
+    let again = (others(before) - before.0) as f64;
+    let of_heavy = before.1 as f64 * (heavy * (1.0 - heavy) / count.max(1) as f64).sqrt();
+    let unsure = 3.0 * (again.sqrt() + 1.0 + of_heavy) / again;
+    expected(now) <= expected(before) * (STEADY_GROWTH + unsure)
 }
 
 /// How many of `groups` groups, any of them with the same chance, `rows` rows have ([`expected_groups`] the other way round).
@@ -6062,6 +6093,7 @@ impl AggregateSinkState {
             entries: None,
             entries_off: false,
             asked_early: 0,
+            sampled: Vec::new(),
             morsels: None,
             collected: Vec::new(),
         }
@@ -9858,10 +9890,17 @@ impl PhysicalAggregate {
         let Some(table) = state.table.as_ref() else {
             return Ok(false);
         };
-        // asked a few times before the table is full
-        let full = table.len() >= state.sink_groups;
         if self.own_tables.load(Ordering::Relaxed) {
             return Ok(false);
+        }
+        // asked a few times before the table is full
+        let full = table.len() >= state.sink_groups;
+        let now = (table.len(), state.sink_rows);
+        let samples = (SAMPLED_AT.iter())
+            .filter(|&part| now.0 >= state.sink_groups / part)
+            .count();
+        if samples > state.sampled.len() {
+            state.sampled.resize(samples, now);
         }
         let asks = SHARED_SURE
             .iter()
@@ -9896,7 +9935,7 @@ impl PhysicalAggregate {
             return Ok(false);
         };
         let keys = set.groups.iter().map(|&group| &vectors[group]);
-        let Some(busy) = super::shared_groups::part_of_one_group(&shape, keys, count) else {
+        let Some((busy, heavy)) = super::shared_groups::part_of_one_group(&shape, keys, count) else {
             return Ok(false);
         };
         // (where one has nearly all, each thread finds it at once in its own table, and few rows are of others)
@@ -9937,13 +9976,30 @@ impl PhysicalAggregate {
             .morsels
             .map(|morsels| morsels.rows_in_all(state.sink_rows, memory.threads()) as f64);
         let come = rows.map_or(expected, |rows| groups_of_rows(expected, rows));
-        if expected < from || (self.dense.as_ref().is_some_and(dense) && !self.slots_are_many(state)) {
+        if self.dense.as_ref().is_some_and(dense) && !self.slots_are_many(state) {
             return Ok(false);
         }
+        // (with more aggregates, each thread decides for itself, by how many groups it expects now)
+        let for_all = self.aggregates.len() <= UNSTEADY_AGGREGATES;
+        if !for_all && expected < from {
+            return Ok(false);
+        }
+        // (against the last time the table had about half as many groups, or fewer)
+        let before = state.sampled.iter().rev().find(|before| before.0 * 3 <= now.0 * 2);
+        let steady = before.is_none_or(|&before| groups_are_steady(before, now, heavy, count));
+        let many = expected >= from && (steady || !for_all);
         let shared = {
             let mut shared = self.shared.lock();
             if shared.is_none() {
-                // (once for all threads: where some share and others don't, it takes two or three times as long as either)
+                // once for all threads, by the first whose table is full or that is sure before: where some share and others
+                // don't, those add all their groups to the shared tables in the end, which takes two or three times as long
+                // as either
+                if !many {
+                    if full {
+                        self.own_tables.store(true, Ordering::Relaxed);
+                    }
+                    return Ok(false);
+                }
                 let own = |rows| {
                     let few = rows < SHARED_ROWS_EACH * memory.threads() as f64;
                     (few || texts) && come > rows * OWN_GROUPS_PART
@@ -9972,9 +10028,11 @@ impl PhysicalAggregate {
                 let tables = table.bytes_with(groups) * super::shared_groups::PARTITIONS;
                 let bytes = tables + waiting;
                 if bytes > memory.limit() / 4 {
+                    self.own_tables.fetch_or(for_all, Ordering::Relaxed);
                     return Ok(false);
                 }
                 let Some(taken) = spill.memory.try_grow_ahead(bytes, 0) else {
+                    self.own_tables.fetch_or(for_all, Ordering::Relaxed);
                     return Ok(false);
                 };
                 spill.reserved.fetch_add(taken, Ordering::Relaxed);
@@ -14116,6 +14174,69 @@ mod tests {
         );
     }
 
+    /// A number for each `seed`, in no order.
+    fn random(seed: u64) -> u64 {
+        let mixed = (seed ^ seed >> 31).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mixed = (mixed ^ mixed >> 29).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed ^ mixed >> 32
+    }
+
+    /// Groups spread evenly let a thread expect as many of them whenever it asks; where new ones keep coming beside some that
+    /// come often, as in logs, it expects more each time.
+    #[test]
+    fn groups_spread_evenly_are_steady() {
+        const COUNT: usize = 2048;
+        // groups and rows at each of the parts of a table of 64,000, as a thread notes them
+        let samples = |key: &dyn Fn(u64) -> u64| {
+            let (mut seen, mut samples) = (std::collections::HashSet::new(), Vec::new());
+            for row in 0.. {
+                seen.insert(key(row));
+                if seen.len() == 64_000 >> (4 - samples.len()) {
+                    samples.push((seen.len(), row as usize + 1));
+                    if samples.len() == 5 {
+                        return samples;
+                    }
+                }
+            }
+            unreachable!()
+        };
+        let steady = |samples: &[(usize, usize)], heavy: f64| -> Vec<bool> {
+            let pairs = samples.windows(2);
+            pairs
+                .map(|pair| groups_are_steady(pair[0], pair[1], heavy, COUNT))
+                .collect()
+        };
+        for groups in [100_000, 250_000, 1_000_000, 10_000_000, u64::MAX] {
+            let even = samples(&|row| random(row) % groups);
+            assert_eq!(steady(&even, 0.0), [true; 4], "{groups}: {even:?}");
+        }
+        // one group with 9 of 10 rows, and the others spread evenly
+        let of_one = samples(&|row| {
+            if random(row) % 10 < 9 {
+                0
+            } else {
+                random(row + (1 << 40)) % 5_000_000
+            }
+        });
+        assert_eq!(steady(&of_one, 0.9), [true; 4], "{of_one:?}");
+        // half of the rows of 2000 groups, and each of the others in two rows one after the other
+        let logs = samples(&|row| {
+            if random(row) % 2 == 0 {
+                random(row + (1 << 40)) % 2000
+            } else {
+                2000 + row / 4
+            }
+        });
+        assert_eq!(steady(&logs, 0.0), [false; 4], "{logs:?}");
+        // the smaller its number, the more rows a group has
+        let skewed = samples(&|row| {
+            ((random(row) >> 11) as f64 / (1u64 << 53) as f64)
+                .powi(6)
+                .mul_add(5e7, 0.0) as u64
+        });
+        assert!(!steady(&skewed, 0.0)[3], "{skewed:?}");
+    }
+
     #[test]
     fn expected_groups_are_about_those_there_are() {
         for groups in [70_000.0f64, 1e6, 3e7] {
@@ -14152,6 +14273,10 @@ mod tests {
             ManyMorsels,
             /// few rows are to come, hardly any of the same group, so that each thread keeps its table
             OwnTables,
+            /// some rows come twice at first and only new groups after them, which let a thread expect more each time
+            Uneven,
+            /// the same with more aggregates, for which the threads share tables
+            UnevenWide,
         }
         for case in [
             Case::Shared,
@@ -14164,9 +14289,11 @@ mod tests {
             Case::FewMorsels,
             Case::ManyMorsels,
             Case::OwnTables,
+            Case::Uneven,
+            Case::UnevenWide,
         ] {
-            let own = case == Case::OwnTables;
-            let in_all = if own { 10 * GROUPS } else { GROUPS };
+            let own = matches!(case, Case::OwnTables | Case::Uneven);
+            let in_all = if case == Case::OwnTables { 10 * GROUPS } else { GROUPS };
             let types = vec![LogicalType::BIGINT, LogicalType::BIGINT];
             let column = |i: usize| BoundExpr::new(BoundExprKind::Reference(i), LogicalType::BIGINT);
             let count = crate::function::BuiltinFunctions::get()
@@ -14174,7 +14301,12 @@ mod tests {
                 .and_then(|set| crate::function::binder::bind_aggregate_function(set, Vec::new(), None, false).ok())
                 .expect("count(*) binds");
             let scan = PhysicalDummyScan { types: types.clone() };
-            let aggregate = PhysicalAggregate::new(types, vec![column(0)], vec![count], &[], &[], vec![Box::new(scan)]);
+            let counts = match case {
+                Case::UnevenWide => vec![count; UNSTEADY_AGGREGATES + 1],
+                _ => vec![count],
+            };
+            let output = vec![LogicalType::BIGINT; 1 + counts.len()];
+            let aggregate = PhysicalAggregate::new(output, vec![column(0)], counts, &[], &[], vec![Box::new(scan)]);
             let mut sunk = 0;
             let mut sink = |local: &mut LocalSinkState, from: i64, chunks: i64| {
                 for chunk in from..from + chunks {
@@ -14183,6 +14315,11 @@ mod tests {
                         Case::TakenKey if chunk % 50 == 49 && i == 0 => 0x93c4_67e3_7db0_c7a4u64 as i64,
                         // (a few rows of groups that came before, as there would be with many millions of them)
                         Case::OwnTables if chunk == 1 && i < 4 => (i as i64 * 7919) << 20,
+                        // (the chunks before the first are of any groups)
+                        _ if chunk < 0 => {
+                            let row = chunk * STANDARD_VECTOR_SIZE as i64 + i as i64;
+                            ((random(row as u64) % in_all as u64) as i64) << 20
+                        }
                         _ => ((chunk * STANDARD_VECTOR_SIZE as i64 + i as i64) * 7919 % in_all) << 20,
                     };
                     let keys = Vector::from_fn::<i64>(LogicalType::BIGINT, STANDARD_VECTOR_SIZE, key);
@@ -14196,11 +14333,6 @@ mod tests {
                 &mut states[0]
             }
             let (mut first, mut other) = (aggregate.local_sink_state(), aggregate.local_sink_state());
-            // rows that repeat none of their groups say nothing of how many there are, so some come twice
-            let later = matches!(case, Case::Later | Case::LaterClosed);
-            if !later && !own {
-                sink(&mut first, 0, 8);
-            }
             let left = match case {
                 Case::OwnTables => Some(0),
                 Case::FewMorsels => Some(2),
@@ -14212,6 +14344,13 @@ mod tests {
                 done: 0,
                 done_rows: 0,
             });
+            // rows that repeat none of their groups say nothing of how many there are, so those of any groups come first
+            let later = matches!(case, Case::Later | Case::LaterClosed);
+            match case {
+                Case::Uneven | Case::UnevenWide => sink(&mut first, 0, 8),
+                _ if !later && !own => sink(&mut first, -40, 40),
+                _ => {}
+            }
             let later = later || case == Case::FewMorsels;
             sink(&mut first, 0, 200);
             let closed = matches!(case, Case::Closed | Case::LaterClosed);
@@ -14277,7 +14416,12 @@ mod tests {
             Few,
             FewInterrupted,
         }
-        let number = |row: i64| (row * 7919 % 300_007) << 20;
+        // the group of a row; those before the first are of any groups, so that it is seen that groups come again
+        let group = |row: i64| match row < 0 {
+            true => (random(row as u64) % 300_007) as i64,
+            false => row % 300_007,
+        };
+        let number = |row: i64| (group(row) * 7919 % 300_007) << 20;
         let keys_of: [(&str, Vec<LogicalType>); 3] = [
             ("one", vec![LogicalType::BIGINT]),
             ("two", vec![LogicalType::BIGINT, LogicalType::INTEGER]),
@@ -14308,8 +14452,8 @@ mod tests {
             // what a row has in a key: the number, a few values and NULL, or a text longer than what fits in its place
             let key = |ty: &LogicalType, row: i64| match ty.id() {
                 pintaildb_common::types::LogicalTypeId::BigInt => Value::bigint(number(row)),
-                pintaildb_common::types::LogicalTypeId::Integer if row % 300_007 % 5 == 0 => Value::null(ty.clone()),
-                pintaildb_common::types::LogicalTypeId::Integer => Value::integer((row % 300_007 % 5) as i32),
+                pintaildb_common::types::LogicalTypeId::Integer if group(row) % 5 == 0 => Value::null(ty.clone()),
+                pintaildb_common::types::LogicalTypeId::Integer => Value::integer((group(row) % 5) as i32),
                 _ => Value::varchar(format!("the text of group {}", number(row))),
             };
             let mut expected: std::collections::HashMap<Vec<String>, (i128, i128, i128)> = Default::default();
@@ -14340,8 +14484,8 @@ mod tests {
                 &mut states[0]
             }
             let (mut first, mut other) = (aggregate.local_sink_state(), aggregate.local_sink_state());
-            // (some rows twice, so that it is seen that groups come again)
-            sink(&mut first, 0, 8 * STANDARD_VECTOR_SIZE as i64);
+            let any = 40 * STANDARD_VECTOR_SIZE as i64;
+            sink(&mut first, -any, any);
             let few = matches!(case, Case::Few | Case::FewInterrupted);
             sink(&mut first, 0, if few { ROWS / 5 } else { ROWS });
             let shared = &state(&mut first).shared.as_ref().expect("it shares tables").0;

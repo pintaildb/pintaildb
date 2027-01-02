@@ -65,6 +65,9 @@
 
 ### Performance
 
+- `GROUP BY` with one or two aggregates, and `COUNT(DISTINCT ...)`, take about half the time again where some values come often
+  and new ones keep coming, as in logs with many different texts. They had been slower since 0.1.5
+  ([#NNN](https://github.com/pintaildb/pintaildb/pull/NNN)).
 - Queries on the system tables, such as `pintaildb_columns()` and those that SQL tools send to `pintaildb-server`, plan much faster
   in databases with many tables. With 1,000 tables, a typical set of such queries takes about a seventh of the time
   ([#524](https://github.com/pintaildb/pintaildb/pull/524)).
