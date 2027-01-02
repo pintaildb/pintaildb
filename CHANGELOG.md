@@ -15,6 +15,11 @@
 - A foreign key holds between transactions: when one deletes a row while another adds a row that refers to it, the second to
   commit now fails. Both went through before, and the new row referred to nothing
   ([#547](https://github.com/pintaildb/pintaildb/pull/547)).
+- **`INSERT ... ON CONFLICT DO UPDATE` and `INSERT OR REPLACE` no longer lose rows that have the same key as an earlier row of the
+  same statement.** Only the first row of each key counted, without an error: 1000 rows that each add 1 to a counter added 1. Now
+  they are applied in the order of the input. The new values are also no longer calculated for rows that the `WHERE` leaves out,
+  and upserts that update many rows take about half the time
+  ([#550](https://github.com/pintaildb/pintaildb/pull/550)).
 
 ## 0.3.7
 
