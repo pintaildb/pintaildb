@@ -112,6 +112,10 @@
 
 ### Fixes
 
+- **Large joins no longer leave out rows on more than 4 threads.** Without an error, inner, right and semi joins could lose rows
+  that match, where the key is an `INTEGER`, `BIGINT` or `DATE` with values far apart and the smaller side has more than about
+  262,000 rows. Database files aren't damaged, but tables filled by such a join since 0.1.4 can lack rows, and `UPDATE ... FROM`
+  and `DELETE ... USING` can have missed some ([#563](https://github.com/pintaildb/pintaildb/issues/563)).
 - **`INSERT ... ON CONFLICT DO UPDATE` and `INSERT OR REPLACE` no longer lose rows that have the same key as an earlier row of the
   same statement.** Only the first row of each key counted, without an error: 1000 rows that each add 1 to a counter added 1. Now
   they are applied in the order of the input. The new values are also no longer calculated for rows that the `WHERE` leaves out,
