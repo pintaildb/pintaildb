@@ -42,9 +42,9 @@
 - In the notebook, the legend of a chart works from the keyboard and for screen readers: Tab reaches each series, and Enter or
   Space hides it or shows it again ([#478](https://github.com/pintaildb/pintaildb/pull/478)).
 - In the shell, the name of a table alone runs as a query: `orders;`. `getenv('NAME')` reads an environment variable, and
-  `shell_history()` gives what you typed to a query.
+  `shell_history()` gives what you typed to a query ([#554](https://github.com/pintaildb/pintaildb/pull/554)).
 - The shell's `.log FILE` writes a line for each statement, with its time and how it ended; it did nothing until now. Statements
-  that carry a password or a key are not written out.
+  that carry a password or a key are not written out ([#554](https://github.com/pintaildb/pintaildb/pull/554)).
 - In the shell, `.help` and Tab no longer name the commands that do nothing yet, such as `.binary`. They are still accepted, and
   at the prompt they say that they have no effect ([#549](https://github.com/pintaildb/pintaildb/pull/549)).
 - Metabase works with `pintaildb-server`: it finds the tables, views, columns, keys and comments, and its query builder answers
