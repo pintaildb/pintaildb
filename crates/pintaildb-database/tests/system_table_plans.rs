@@ -311,20 +311,32 @@ fn lists_show_what_the_transaction_changed_in_any_database() {
     let columns =
         "SELECT string_agg(database_name || '.' || column_name, ' ' ORDER BY database_name || '.' || column_name) AS l
                    FROM pintaildb_columns() WHERE NOT internal AND table_name <> 'v'";
-    context.query(&format!("CREATE VIEW two.v AS {tables}")).unwrap();
+    for name in ["one", "two"] {
+        context.query(&format!("CREATE VIEW {name}.v AS {tables}")).unwrap();
+    }
+    context.query("CREATE TEMP TABLE here AS SELECT 1 AS i").unwrap();
     context.query(&format!("PREPARE p AS {tables}")).unwrap();
     let mut other = ClientContext::new(database);
-    let all = [tables.as_str(), "SELECT l FROM two.v", "EXECUTE p"];
+    let all = [
+        tables.as_str(),
+        "SELECT l FROM two.v",
+        "EXECUTE p",
+        // in the changed database itself: alone, and where the statement is one of another database
+        "SELECT l FROM one.v",
+        "SELECT x.l FROM one.v x, two.v y",
+        "SELECT y.l FROM two.v x, one.v y",
+        "SELECT l FROM here, one.v",
+    ];
     let check = |context: &mut ClientContext, in_one: &str| {
         for sql in all {
-            assert_eq!(rows(context, sql), [[format!("{in_one} two.t")]], "{sql}");
+            assert_eq!(rows(context, sql), [[format!("{in_one} temp.here two.t")]], "{sql}");
         }
     };
     context
         .query("BEGIN; CREATE SCHEMA one.s; CREATE TABLE one.s.x (j INTEGER); ALTER TABLE one.t ADD COLUMN k INTEGER")
         .unwrap();
     check(&mut context, "one.t one.x");
-    assert_eq!(rows(&mut context, columns), [["one.i one.j one.k two.i"]]);
+    assert_eq!(rows(&mut context, columns), [["one.i one.j one.k temp.i two.i"]]);
     assert_eq!(rows(&mut context, &schemas), [["one.s"]]);
     assert_eq!(rows(&mut context, "SELECT name FROM (SHOW TABLES FROM one.s)"), [["x"]]);
     // nobody else sees it before the commit
@@ -336,7 +348,7 @@ fn lists_show_what_the_transaction_changed_in_any_database() {
     context.query("CREATE TEMP TABLE p1 (i INTEGER)").unwrap();
     assert_eq!(
         rows(&mut context, "SELECT l FROM two.v"),
-        [["one.t one.x temp.p1 two.t"]]
+        [["one.t one.x temp.here temp.p1 two.t"]]
     );
     context.query("ROLLBACK").unwrap();
     check(&mut context, "one.t");
