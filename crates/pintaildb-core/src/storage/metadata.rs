@@ -71,7 +71,10 @@ pub fn metadata_block_size(block_size: usize) -> usize {
 #[derive(Debug, Default)]
 pub struct MetadataChains {
     data: Vec<u8>,
-    /// where in `data` the payload of a sub-block starts
+    /// The sub-block that each payload in `data` is of, in their order. One that several chains go on to is in it once
+    /// for each of them: what a chain takes is only right from its own place on.
+    order: Vec<u64>,
+    /// where in `data` the payload of a sub-block starts, the first time it was read
     starts: HashMap<u64, usize>,
 }
 
@@ -96,15 +99,8 @@ impl MetadataChains {
             return Vec::new();
         };
         let start = first + (pointer.offset as usize).max(NEXT_POINTER_SIZE) - NEXT_POINTER_SIZE;
-        let end = start + length.max(1);
-        let mut result: Vec<(usize, u64)> = self
-            .starts
-            .iter()
-            .filter(|(_, at)| **at < end && **at + payload > start)
-            .map(|(block, at)| (*at, *block))
-            .collect();
-        result.sort_unstable();
-        result.into_iter().map(|(_, block)| block).collect()
+        let end = (start + length.max(1)).div_ceil(payload).min(self.order.len());
+        self.order[(start / payload).min(end)..end].to_vec()
     }
 
     /// Reads the chain from `first` on to its end, which can be further than anything needs: a sub-block that a
@@ -139,8 +135,9 @@ impl MetadataChains {
                 Err(error) => return Err(error),
             };
             if !past_end {
-                self.starts.insert(next, self.data.len());
+                self.starts.entry(next).or_insert(self.data.len());
             }
+            self.order.push(next);
             self.data.extend_from_slice(&payload);
             next = following;
         }
@@ -210,4 +207,93 @@ pub fn load_free_list(buffer: &BufferManager) -> Result<()> {
         return Err(corrupt("the file doesn't say which of its metadata is in use"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::block_manager::SingleFileBlockManager;
+    use super::super::buffer_pool::BufferPool;
+    use super::*;
+    use pintaildb_common::serializer::StorageVersion;
+    use std::sync::Arc;
+
+    /// A file of one metadata block, whose sub-blocks go on as `chains` say and are filled with their number. Those
+    /// not named are free, and those of `free` too.
+    fn file(name: &str, chains: &[(u64, Option<u64>)], free: &[u64]) -> (std::path::PathBuf, Arc<BufferManager>) {
+        let path = std::env::temp_dir().join(format!("pintail-metadata-{}-{name}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let blocks = SingleFileBlockManager::create(&path, 16384, StorageVersion::DEFAULT, None).unwrap();
+        let size = metadata_block_size(blocks.block_size());
+        let mut data = vec![0; blocks.block_size()];
+        let mut mask = u64::MAX;
+        for &(at, next) in chains {
+            let sub_block = &mut data[at as usize * size..][..size];
+            sub_block.fill(at as u8);
+            let next = next.map_or(INVALID_BLOCK, disk_pointer);
+            sub_block[..NEXT_POINTER_SIZE].copy_from_slice(&next.to_le_bytes());
+            if !free.contains(&at) {
+                mask &= !(1 << at);
+            }
+        }
+        blocks.write_block(0, &data).unwrap();
+        blocks.set_metadata_blocks([(0, mask)].into());
+        (path, BufferManager::new(Arc::new(blocks), BufferPool::new(1 << 28)))
+    }
+
+    fn disk_pointer(sub_block: u64) -> u64 {
+        sub_block << 56
+    }
+
+    /// The sub-blocks that `length` bytes from `sub_block` on are in, once that chain was read.
+    fn taken(chains: &MetadataChains, buffer: &BufferManager, sub_block: u64, length: usize) -> Vec<u64> {
+        let pointer = MetaBlockPointer::new(disk_pointer(sub_block), 0);
+        let taken = chains.sub_blocks(buffer, pointer, length);
+        taken.into_iter().map(|block| block >> 56).collect()
+    }
+
+    /// A checkpoint that keeps sub-block 9 leaves it going on to 2, which another chain has taken since.
+    #[test]
+    fn a_kept_sub_block_takes_none_from_the_chain_it_goes_on_to() {
+        let chains = [(1, Some(2)), (2, Some(3)), (3, Some(4)), (4, None), (9, Some(2))];
+        let (path, buffer) = file("kept", &chains, &[]);
+        let payload = metadata_block_size(buffer.block_manager().block_size()) - NEXT_POINTER_SIZE;
+        for order in [[1, 9], [9, 1]] {
+            let mut read = MetadataChains::default();
+            for first in order {
+                let pointer = MetaBlockPointer::new(disk_pointer(first), 0);
+                let data = read.at(&buffer, pointer).unwrap();
+                for (part, sub_block) in [first, 2, 3, 4].into_iter().enumerate() {
+                    let found = &data[part * payload..][..payload];
+                    assert!(found.iter().all(|byte| *byte == sub_block as u8), "{order:?}");
+                }
+            }
+            assert_eq!(taken(&read, &buffer, 1, 4 * payload), [1, 2, 3, 4], "{order:?}");
+            assert_eq!(taken(&read, &buffer, 1, 2 * payload + 1), [1, 2, 3], "{order:?}");
+            assert_eq!(taken(&read, &buffer, 1, 2 * payload), [1, 2], "{order:?}");
+            assert_eq!(taken(&read, &buffer, 9, 10), [9], "{order:?}");
+            assert_eq!(taken(&read, &buffer, 2, payload + 1), [2, 3], "{order:?}");
+            // from the middle of a sub-block on, and from its end, which is the start of the next one
+            let inside = MetaBlockPointer::new(disk_pointer(1), (NEXT_POINTER_SIZE + payload - 1) as u32);
+            let found = read.sub_blocks(&buffer, inside, 2);
+            assert_eq!(found, [disk_pointer(1), disk_pointer(2)], "{order:?}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// What follows a kept sub-block can be free, and then others are not found by it.
+    #[test]
+    fn a_kept_sub_block_can_go_on_to_a_free_one() {
+        let chains = [(1, Some(2)), (2, None), (9, Some(5)), (5, Some(1))];
+        let (path, buffer) = file("free", &chains, &[5]);
+        let payload = metadata_block_size(buffer.block_manager().block_size()) - NEXT_POINTER_SIZE;
+        for order in [[1, 9], [9, 1]] {
+            let mut read = MetadataChains::default();
+            for first in order {
+                read.at(&buffer, MetaBlockPointer::new(disk_pointer(first), 0)).unwrap();
+            }
+            assert_eq!(taken(&read, &buffer, 9, payload), [9], "{order:?}");
+            assert_eq!(taken(&read, &buffer, 1, 2 * payload), [1, 2], "{order:?}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 }
