@@ -104,6 +104,17 @@
 
 ### Fixes
 
+- What a table or a trigger uses, such as a macro, a sequence or another table, can no longer be dropped by a transaction that overlaps
+  with the one creating it: the second commit fails. A macro that a table uses can only be dropped with `CASCADE`
+  ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
+- A foreign key in a nested schema refers to the table of its own schema. Exports of older versions with such keys can be imported
+  ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
+- Views with `PIVOT` or a recursive CTE no longer keep the name of the database they were made in, so they also work when the file is
+  attached under another name ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
+- `nextval` is refused in a read-only transaction, except for temporary sequences
+  ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
+- `ALTER TABLE ... ALTER ... TYPE ... USING` can read a field of a lambda parameter, and `DROP NOT NULL` of a generated column is no
+  longer an error ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
 - A checkpoint no longer writes over metadata of a table that is still needed. After updates, appends and checkpoints over time,
   one column of a row group could not be read any more, which mostly showed in tables with wide `STRUCT` columns. Seen in
   0.2.10, 0.3.6 and 0.4.3. A file in which this was about to happen is put right by the next checkpoint that writes to it; what
@@ -117,6 +128,12 @@
   ([#513](https://github.com/pintaildb/pintaildb/pull/513)).
 - The shell no longer refuses a `MATCH_RECOGNIZE` whose pattern has a `?`, such as `PATTERN (a? b)`. It took the `?` for a
   parameter ([#505](https://github.com/pintaildb/pintaildb/pull/505)).
+- Views that list tables, columns or schemas, and live in attached databases, give the right list when one query reads views of several
+  databases. Until now one database could be listed twice, under the name of another that was missing
+  ([#526](https://github.com/pintaildb/pintaildb/pull/526)).
+- In an open transaction, `pintaildb_tables()`, `pintaildb_columns()` and the other lists show what the transaction changed in any
+  attached database. Until now they did so only for the database in use
+  ([#526](https://github.com/pintaildb/pintaildb/pull/526)).
 
 ## 0.4.3
 

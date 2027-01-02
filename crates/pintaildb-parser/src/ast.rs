@@ -2058,7 +2058,8 @@ pub enum Constraint {
     ForeignKey {
         fk_columns: Vec<String>,
         pk_columns: Vec<String>,
-        schema: String,
+        /// What stands before the name of the table: schemas, maybe after a catalog.
+        schema: Vec<String>,
         table: String,
     },
 }
@@ -2091,8 +2092,13 @@ impl Display for Constraint {
                     "FOREIGN KEY ({}) REFERENCES ",
                     join(fk_columns, ", ", |c| sql_identifier(c))
                 )?;
-                if !schema.is_empty() && !schema.eq_ignore_ascii_case("main") {
-                    write!(f, "{}.", sql_identifier(schema))?;
+                match schema.as_slice() {
+                    [main] if main.eq_ignore_ascii_case("main") => {}
+                    path => {
+                        for part in path {
+                            write!(f, "{}.", sql_identifier(part))?;
+                        }
+                    }
                 }
                 f.write_str(&sql_identifier(table))?;
                 if !pk_columns.is_empty() {

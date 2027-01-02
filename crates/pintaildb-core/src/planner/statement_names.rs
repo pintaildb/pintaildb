@@ -24,6 +24,11 @@ pub fn for_each_table_name(statement: &mut Statement, f: &mut impl FnMut(&mut Qu
                 in_table(&mut join.right, f);
             }
             K::Subquery(query) => in_query(&mut query.node, f),
+            K::Pivot(pivot) => {
+                in_table(&mut pivot.source, f);
+                let subqueries = pivot.pivots.iter_mut().filter_map(|column| column.subquery.as_mut());
+                subqueries.for_each(|subquery| in_query(subquery, f));
+            }
             // `pragma_table_info('db.t')`: the table is named by the text
             K::TableFunction { function, .. } => {
                 if let ExprKind::Function(call) = &mut function.kind
@@ -58,6 +63,10 @@ pub fn for_each_table_name(statement: &mut Statement, f: &mut impl FnMut(&mut Qu
         match &mut node.kind {
             K::Select(select) => in_table(&mut select.from_table, f),
             K::SetOperation(set) => set.children.iter_mut().for_each(|child| in_query(child, f)),
+            K::RecursiveCte(cte) => {
+                in_query(&mut cte.left, f);
+                in_query(&mut cte.right, f);
+            }
             _ => {}
         }
         pintaildb_parser::transformer::visit_query_node_exprs_mut(node, &mut |e: &mut Expr| in_expression(e, f));
