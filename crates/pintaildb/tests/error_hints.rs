@@ -59,7 +59,9 @@ fn without_external_access_no_error_says_what_is_on_disk() {
         let message = error(&mut connection, &format!("FROM '{path}'"));
         let plain = format!("Catalog Error: Table with name {path} does not exist!");
         assert!(message.starts_with(&plain), "{message}");
-        assert!(!message.contains("folder"), "{message}");
+        // without the path and the line of the query, as a temporary folder can have the word in its own name
+        let said = message.split("\n\nLINE ").next().unwrap().replace(&path, "");
+        assert!(!said.contains("folder"), "{message}");
     }
 
     std::fs::remove_dir_all(&folder).unwrap();

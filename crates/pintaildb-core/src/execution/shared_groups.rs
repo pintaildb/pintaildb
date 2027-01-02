@@ -660,27 +660,34 @@ fn split_rows<T: Copy + PartialEq>(signs: &[T], sign: T) -> Option<(Vec<u32>, Ve
 }
 
 /// The part of the `count` rows with the keys `keys` that one group has, as far as the partitions tell, or 0 where no
-/// group has a large part; `None` for rows that can't be in shared tables.
+/// group has a large part, and the part that groups with more rows than chance gives a partition have together; `None` for
+/// rows that can't be in shared tables.
 pub(super) fn part_of_one_group<'a>(
     shape: &KeyShape,
     keys: impl Iterator<Item = &'a Vector>,
     count: usize,
-) -> Option<f64> {
+) -> Option<(f64, f64)> {
     let mut read = Keys::new(shape);
     if !read.read(keys, count, &mut Vec::new()) {
         return None;
     }
-    let mut rows = [0; PARTITIONS];
+    let mut rows = [0u32; PARTITIONS];
     for row in 0..read.len() {
         rows[partition_of(read.hash(row))] += 1;
     }
     let most = rows.into_iter().max()?;
     // (some partition has far more of a few rows than its part)
-    Some(if most > count / 8 + 32 {
-        most as f64 / count as f64
-    } else {
-        0.0
-    })
+    let one = match most as usize > count / 8 + 32 {
+        true => f64::from(most) / count as f64,
+        false => 0.0,
+    };
+    let usual = count as f64 / PARTITIONS as f64;
+    let many = usual + 5.0 * usual.sqrt() + 2.0;
+    let heavy: f64 = (rows.iter().map(|&rows| f64::from(rows)))
+        .filter(|&rows| rows > many)
+        .map(|rows| rows - usual)
+        .sum();
+    Some((one, heavy / count.max(1) as f64))
 }
 
 /// The high bits of a hash, which [`KeyTable`] doesn't look at.
@@ -805,11 +812,14 @@ mod tests {
             let mut texts = Vector::new(LogicalType::VARCHAR, ROWS);
             (0..ROWS).for_each(|row| texts.set_str(row, format!("a text of some length {}", key(row)).as_bytes()));
             for (ty, keys) in [(LogicalType::BIGINT, &numbers), (LogicalType::VARCHAR, &texts)] {
-                let part = part_of_one_group(&shape(ty), [keys].into_iter(), ROWS).unwrap();
+                let (part, heavy) = part_of_one_group(&shape(ty), [keys].into_iter(), ROWS).unwrap();
                 match part_of {
-                    0 => assert_eq!(part, 0.0),
-                    3 => assert!((0.33..0.37).contains(&part), "{part}"),
-                    _ => assert_eq!(part, 1.0),
+                    0 => assert_eq!((part, heavy), (0.0, 0.0)),
+                    3 => assert!(
+                        (0.33..0.37).contains(&part) && (0.32..0.35).contains(&heavy),
+                        "{part} {heavy}"
+                    ),
+                    _ => assert!(part == 1.0 && heavy > 0.99, "{part} {heavy}"),
                 }
             }
         }

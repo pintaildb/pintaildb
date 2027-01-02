@@ -480,7 +480,13 @@ impl Server {
         }
         // Set by SQL, which gives the settings their types: `Database::set_startup_setting` stores text, which
         // `enable_external_access` doesn't read as false.
-        let mut settings = Vec::new();
+        let mut settings = vec![
+            // Postgres clients cast now() and TIMESTAMPTZ columns to DATE ("the last 30 days"), which takes ICU. UTC is
+            // what the server tells them (`SHOW timezone`); ICU would start with the zone of this computer.
+            // ICU is always compiled in, whatever the features, so its LOAD reads no file and cannot fail.
+            "LOAD icu".to_string(),
+            "SET GLOBAL TimeZone = 'UTC'".to_string(),
+        ];
         let limits = self.limits_of(name);
         if limits.statement_timeout_ms > 0 {
             settings.push(format!(
@@ -545,9 +551,7 @@ impl Server {
             ));
             settings.push("SET GLOBAL lock_configuration = true".into());
         }
-        if !settings.is_empty() {
-            database.connect()?.query(&settings.join("; "))?;
-        }
+        database.connect()?.query(&settings.join("; "))?;
         if let Some(cluster) = &self.cluster {
             database.set_workers(Some(cluster.clone()));
         }

@@ -300,3 +300,28 @@ fn groups_of_a_wide_range() {
         }
     }
 }
+
+/// Keys as in logs: some come often and new ones all the time, so that a thread's first rows say little of how many there
+/// are. Every group comes out once, with one thread's tables and with shared ones, also where some threads see only keys
+/// spread evenly.
+#[test]
+fn groups_of_logs_come_out_once() {
+    let mut c = database();
+    for (name, often) in [
+        ("logs", "hash(i) % 2 = 0"),
+        ("half_logs", "i < 1000000 AND hash(i) % 2 = 0"),
+    ] {
+        run(
+            &mut c,
+            &format!(
+                "CREATE TABLE {name} AS SELECT CASE WHEN {often} THEN hash(i + 1) % 2000 ELSE 2000 + i // 4 END::BIGINT AS h, \
+                 i AS big, (i % 1000)::INTEGER AS v FROM range(2000000) r(i)"
+            ),
+        );
+        let few = "a: count(*), b: sum(v), c: min(v), d: max(big)";
+        let numbers = same(&mut c, &["h * 7919"], few, name);
+        let texts = same(&mut c, &["'a text of some length ' || h"], few, name);
+        let both = same(&mut c, &["h", "'text ' || h % 1000"], "a: count(*)", name);
+        assert_eq!((&texts, &both), (&numbers, &numbers), "{name}");
+    }
+}

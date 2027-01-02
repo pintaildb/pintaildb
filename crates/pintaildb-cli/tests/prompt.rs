@@ -19,25 +19,23 @@ fn it_shows_the_database_and_the_transaction() {
     let mut terminal = Terminal::open("prompt");
     terminal.wait_for_prompt();
     for (line, prompt) in [
-        ("CREATE TABLE t(i INT PRIMARY KEY);", "memory D "),
-        ("ATTACH 'shop.db';", "memory D "),
-        ("USE shop;", "shop D "),
-        ("CREATE SCHEMA sales; USE shop.sales;", "shop.sales D "),
-        ("USE shop; BEGIN;", "shop* D "),
-        ("SELECT", "‣ "),
-        ("error('x');", "shop! D "),
-        ("ROLLBACK;", "shop D "),
+        ("CREATE TABLE t(i INT PRIMARY KEY);", "memory> "),
+        ("ATTACH 'shop.db';", "memory> "),
+        ("USE shop;", "shop> "),
+        ("CREATE SCHEMA sales; USE shop.sales;", "shop.sales> "),
+        ("USE shop; BEGIN;", "shop*> "),
+        ("SELECT\rerror('x');", "shop!> "),
+        ("ROLLBACK;", "shop> "),
         (".prompt '{setting:current_schema}> ' '| '", "main> "),
-        ("SELECT", "| "),
-        ("1;", "main> "),
+        ("SELECT\r1;", "main> "),
         (".prompt '{sql:SELECT 6 * 7}{sql:FROM nothing} '", "42#ERROR "),
         // the user's transaction does not end with the prompt's query
         ("BEGIN;", "42#ERROR "),
         (
             ".prompt '{setting:transaction}{max_length:12}0123456789abc'",
-            "*01234... D ",
+            "*012345...> ",
         ),
-        (".prompt '{'", "*01234... D "),
+        (".prompt '{'", "*012345...> "),
         (".prompt 'D '", "D "),
     ] {
         leads_to(&mut terminal, line, prompt);
