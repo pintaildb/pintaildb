@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.4.4
+
+This release fixes two faults that can lose data or hide rows, so please update soon. The format of database files stays the same.
+
 ### Fixes
 
 - A checkpoint no longer writes over metadata of a table that is still needed. After updates, appends and checkpoints over time,
