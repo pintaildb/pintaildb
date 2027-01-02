@@ -266,7 +266,7 @@ const COMMANDS: &[Command] = &[
         2,
         Some(show_files),
         "PATTERN",
-        "List how the files matching PATTERN differ in their columns",
+        "List the files matching PATTERN and how their columns differ",
         0,
         Some(""),
     ),
@@ -1634,7 +1634,8 @@ fn show_summary(shell: &mut Shell, args: &[String]) -> CommandResult {
     }
 }
 
-/// `.files PATTERN`: how many files there are, and each column that not all of them have with the same type.
+/// `.files PATTERN`: the files there are, and each column that not all of them have with the same type. A file whose
+/// columns can't be told is listed with the reason.
 fn show_files(shell: &mut Shell, args: &[String]) -> CommandResult {
     let pattern = &args[1];
     let mut first_column = |query: String| -> Result<Vec<(String, String)>, String> {
@@ -1656,41 +1657,46 @@ fn show_files(shell: &mut Shell, args: &[String]) -> CommandResult {
     let listed = first_column(format!(
         "SELECT file FROM glob({}) ORDER BY file",
         quoted_string(pattern)
-    ))
-    .and_then(|files| {
-        let paths: Vec<String> = files.into_iter().map(|(path, _)| path).collect();
-        let columns = paths
-            .iter()
-            .map(|path| first_column(format!("DESCRIBE FROM {}", quoted_string(path))))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((paths, columns))
-    });
-    let (paths, columns) = match listed {
-        Ok(listed) => listed,
+    ));
+    let files: Vec<String> = match listed {
+        Ok(files) => files.into_iter().map(|(path, _)| path).collect(),
         Err(error) => {
             shell.print_error(&error);
             return CommandResult::Fail;
         }
     };
-    if paths.is_empty() {
+    if files.is_empty() {
         shell.print_error(&format!("No files match '{pattern}'"));
         return CommandResult::Fail;
     }
-    let count = if paths.len() == 1 {
-        "1 file".to_string()
+    let read: Vec<Result<Vec<(String, String)>, String>> = files
+        .iter()
+        .map(|path| first_column(format!("DESCRIBE FROM {}", quoted_string(path))))
+        .collect();
+    if shell.interrupts.is_stopped() {
+        return CommandResult::Fail;
+    }
+    shell.print(&file_columns::listing(&files, &read));
+    // (a database with several tables is as it should be)
+    let outcome = if read
+        .iter()
+        .filter_map(|columns| columns.as_ref().err())
+        .any(|error| file_columns::tables_of(error).is_none())
+    {
+        CommandResult::Fail
     } else {
-        format!("{} files", paths.len())
+        CommandResult::Success
     };
+    let all_read = read.iter().all(Result::is_ok);
+    let (paths, columns): (Vec<String>, Vec<_>) = files
+        .into_iter()
+        .zip(read)
+        .filter_map(|(path, columns)| Some((path, columns.ok()?)))
+        .unzip();
     let differences = file_columns::differences(&columns);
     if differences.is_empty() {
-        let same = match columns[0].len() {
-            1 => "1 column".to_string(),
-            columns => format!("{columns} columns"),
-        };
-        shell.print(&format!("{count}, all with the same {same}\n"));
-        return CommandResult::Success;
+        return outcome;
     }
-    shell.print(&format!("{count}\n"));
     let folder = file_columns::shared_folder(&paths);
     let rows: Vec<String> = differences
         .iter()
@@ -1712,13 +1718,13 @@ fn show_files(shell: &mut Shell, args: &[String]) -> CommandResult {
     if !shell.execute_sql(&query) {
         return CommandResult::Fail;
     }
-    if pattern.to_ascii_lowercase().ends_with(".parquet") {
+    if all_read && pattern.to_ascii_lowercase().ends_with(".parquet") {
         shell.print(&format!(
             "To read them together: FROM read_parquet({}, union_by_name = true);\n",
             quoted_string(pattern)
         ));
     }
-    CommandResult::Success
+    outcome
 }
 
 /// Prints the first column of each row of `query`.

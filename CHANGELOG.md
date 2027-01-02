@@ -47,6 +47,8 @@
   that carry a password or a key are not written out ([#554](https://github.com/pintaildb/pintaildb/pull/554)).
 - In the shell, `.help` and Tab no longer name the commands that do nothing yet, such as `.binary`. They are still accepted, and
   at the prompt they say that they have no effect ([#549](https://github.com/pintaildb/pintaildb/pull/549)).
+- The shell's `.files PATTERN` names the files it finds, also database files with several tables and files that can't be read,
+  which stopped it until now ([#560](https://github.com/pintaildb/pintaildb/pull/560)).
 - Metabase works with `pintaildb-server`: it finds the tables, views, columns, keys and comments, and its query builder answers
   questions, those about days relative to today included. Until now only questions written in SQL worked
   ([#517](https://github.com/pintaildb/pintaildb/pull/517)).

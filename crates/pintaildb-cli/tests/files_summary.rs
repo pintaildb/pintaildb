@@ -30,7 +30,9 @@ fn files_shows_the_columns_that_differ_and_summary_reads_them_together() {
     assert_eq!(errors, "");
     assert_eq!(
         output,
-        "2 files\n\
+        "one.parquet\n\
+         two.parquet\n\
+         2 files\n\
          column_name,column_type,files,first_file,last_file\n\
          b,INTEGER,1,one.parquet,one.parquet\n\
          b,VARCHAR,1,two.parquet,two.parquet\n\
@@ -39,7 +41,7 @@ fn files_shows_the_columns_that_differ_and_summary_reads_them_together() {
 
     let (output, errors) = run(&folder, &[".files one.*"]);
     assert_eq!(errors, "");
-    assert_eq!(output, "1 file, all with the same 2 columns\n");
+    assert_eq!(output, "one.parquet\n1 file with 2 columns\n");
 
     let (output, errors) = run(&folder, &[".summary *.parquet"]);
     assert_eq!(errors, "");
@@ -65,5 +67,40 @@ fn files_shows_the_columns_that_differ_and_summary_reads_them_together() {
         );
     }
 
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn files_lists_databases_and_files_that_cannot_be_read() {
+    let folder = std::env::temp_dir().join(format!("pintaildb-cli-files-db-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let (_, errors) = run(
+        &folder,
+        &[
+            "ATTACH 'one.db'; CREATE TABLE one.t AS SELECT 1 AS i, 2 AS j; DETACH one;",
+            "ATTACH 'two.db'; CREATE TABLE two.a AS SELECT 1 AS i; CREATE TABLE two.b AS SELECT 2 AS i; DETACH two;",
+        ],
+    );
+    assert_eq!(errors, "");
+    let (output, errors) = run(&folder, &[".files one.db", ".files *.db"]);
+    assert_eq!(errors, "");
+    assert_eq!(
+        output,
+        "one.db\n\
+         1 file with 2 columns\n\
+         one.db\n\
+         two.db  (several tables: \"a\", \"b\")\n\
+         2 files, 1 not compared, the other with 2 columns\n"
+    );
+    std::fs::write(folder.join("zero.parquet"), "no parquet").unwrap();
+    let (output, _) = run(&folder, &[".files *"]);
+    assert!(
+        output.contains("zero.parquet  (") && output.contains("one.db\n"),
+        "{output}"
+    );
+    assert!(
+        output.contains("3 files, 2 not compared, the other with 2 columns"),
+        "{output}"
+    );
     std::fs::remove_dir_all(&folder).unwrap();
 }
