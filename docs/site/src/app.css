@@ -361,99 +361,28 @@ pre {
    --------------------------------------------------------------------------------------------------------- */
 
 .bench {
-	container-type: inline-size;
 	margin: 1.25rem 0 1.6rem;
-	font-size: 0.86rem;
+	font-size: 0.9rem;
 	font-variant-numeric: tabular-nums;
-}
-.bench-sizes {
-	display: grid;
-	gap: 2rem 2.5rem;
-}
-@container (min-width: 760px) {
-	.bench-sizes {
-		grid-template-columns: repeat(2, minmax(0, 1fr));
-	}
-}
-.bench table {
-	width: 100%;
-	border-collapse: collapse;
-	font-size: inherit;
-	line-height: 1.5;
-}
-.bench caption {
-	padding-bottom: 0.4rem;
-	text-align: left;
-	font-size: 1rem;
-	font-weight: 650;
-}
-.bench :is(th, td) {
-	padding: 0.14rem 0 0.14rem 0.75rem;
-	border: 0;
-	background: none;
-	text-align: right;
-	vertical-align: middle;
-	white-space: nowrap;
-}
-.prose .bench tr + tr td {
-	border-top: 0;
-}
-.bench :is(th, td):first-child {
-	padding-left: 0;
-	text-align: left;
-}
-.bench th {
-	font-weight: 600;
-}
-.bench thead th {
-	padding-bottom: 0.35rem;
-	font-size: 0.78rem;
-	font-weight: 550;
-	color: var(--text-muted);
-}
-.bench :is(th, td):nth-child(2) {
-	width: 100%;
-}
-.bench-track,
-.bench-bar {
-	display: block;
-	height: 10px;
-	border-radius: 2px;
-}
-.bench-track {
-	background: var(--border-strong);
-}
-.bench-track + .bench-track {
-	margin-top: 3px;
-}
-.bench-bar {
-	background: var(--brand);
-}
-.bench-bar.bench-gpu {
-	background: var(--accent);
-}
-.bench .bench-speed {
-	font-weight: 650;
-}
-.bench .bench-total > * {
-	padding-top: 0.5rem;
-	font-weight: 700;
-}
-.bench-with-gpu {
-	margin-top: 2rem;
-}
-.bench-with-gpu tbody :is(th, td) {
-	padding-block: 0.4rem;
 }
 .bench p {
 	margin: 0;
 	color: var(--text-muted);
 }
+.bench .bench-title {
+	margin-bottom: 0.2rem;
+	font-size: 1.1rem;
+	font-weight: 650;
+	color: var(--text);
+}
+.bench details + .bench-title {
+	margin-top: 2.5rem;
+}
 .bench .bench-key {
 	display: flex;
 	flex-wrap: wrap;
 	gap: 0.3rem 1.25rem;
-	margin-bottom: 1.25rem;
+	margin: 0.9rem 0 0;
 }
 .bench-key span {
 	display: inline-flex;
@@ -461,9 +390,130 @@ pre {
 	gap: 0.45rem;
 }
 .bench-key i {
-	width: 18px;
+	width: 12px;
+	height: 12px;
+	border-radius: 2px;
+}
+.bench-pintail {
+	background: var(--brand);
+}
+.bench-gpu {
+	background: var(--accent);
+}
+.bench-duckdb {
+	background: var(--text-faint);
+}
+
+/* on a narrow screen the columns scroll sideways, so that they stay apart */
+.bench-scroll {
+	overflow-x: auto;
+}
+.bench-plot {
+	--plot-h: 280px;
+	position: relative;
+	display: flex;
+	min-width: 740px;
+	padding: 1.5rem 0 0.5rem 2.6rem;
+}
+.bench-few {
+	--plot-h: 210px;
+	min-width: 0;
+	max-width: 480px;
+}
+.bench-lines {
+	position: absolute;
+	inset: 1.5rem 0 auto;
+	height: var(--plot-h);
+}
+.bench-line {
+	position: absolute;
+	inset-inline: 0;
+	height: 0;
+	border-bottom: 1px solid var(--border);
+	font-size: 0.74rem;
+	line-height: 1;
+	color: var(--text-muted);
+}
+.bench-line:first-child {
+	border-color: var(--border-strong);
+}
+.bench-group {
+	position: relative;
+	flex: 1 1 0;
+	min-width: 0;
+	text-align: center;
+	font-size: 0.74rem;
+	line-height: 1.45;
+}
+.bench-group > :is(b, span) {
+	display: block;
+}
+.bench-group > b {
+	padding-top: 0.35rem;
+	font-weight: 650;
+}
+.bench-group > span {
+	color: var(--text-muted);
+}
+.bench-columns {
+	display: flex;
+	align-items: flex-end;
+	justify-content: center;
+	gap: 2px;
+	height: var(--plot-h);
+}
+.bench-column {
+	position: relative;
+	width: 32%;
+	max-width: 16px;
+	border-radius: 2px 2px 0 0;
+}
+.bench-few .bench-columns {
+	gap: 4px;
+}
+.bench-few .bench-column {
+	width: 25%;
+	max-width: 32px;
+}
+.bench-column b {
+	position: absolute;
+	bottom: 100%;
+	left: 50%;
+	transform: translateX(-50%);
+	font-weight: 600;
+}
+
+.bench details {
+	margin-top: 0.75rem;
+}
+.bench summary {
+	width: fit-content;
+	color: var(--link);
+	cursor: pointer;
+}
+.bench table {
+	width: auto;
+	margin-top: 0.5rem;
+	border-collapse: collapse;
+	font-size: inherit;
+}
+.bench table :is(th, td) {
+	padding: 0.15rem 0 0.15rem 1.5rem;
+	border: 0;
+	background: none;
+	text-align: right;
+}
+.bench table :is(th, td):first-child {
+	padding-left: 0;
+	text-align: left;
+}
+.prose .bench tr + tr td {
+	border-top: 0;
+}
+.bench tbody tr:last-child > * {
+	font-weight: 700;
 }
 .bench .bench-note {
-	margin-top: 0.9rem;
+	margin-top: 1rem;
 	font-size: 0.82rem;
 }
