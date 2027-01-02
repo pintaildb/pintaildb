@@ -3419,7 +3419,7 @@ impl<'a> Writer<'a> {
             let identity = disk.column_count() == types.len() && same.iter().enumerate().all(|(at, c)| *c == Some(at));
             let unchanged = identity && (self.per_column_writes || !kept_group.per_column);
             let partly = !unchanged && self.per_column_writes && kept_group.per_column;
-            if unchanged || partly {
+            if (unchanged || partly) && !kept_group.takes_free_blocks {
                 // the rows of the group that are left: of those the file has, those a DELETE didn't take
                 let stored_rows: Vec<u32> = match disk.alive_rows(stored_group) {
                     Some(alive) => alive.to_vec(),
@@ -3582,13 +3582,17 @@ impl<'a> Writer<'a> {
                     .all(|(at, column)| *column == Some(at));
             // `HasChanges`: the same rows deleted, and the others with the same values (REUSE_EXISTING_ROW_GROUP_METADATA),
             // unless the file says which blocks each column takes and this can't
-            let unchanged = identity
+            let unchanged = !kept_group.takes_free_blocks
+                && identity
                 && same_deletes
                 && same.iter().all(Option::is_some)
                 && (self.per_column_writes || !kept_group.per_column);
             // PARTIALLY_REUSE_COLUMN_METADATA: the columns with the same values keep their metadata
-            let partly =
-                !unchanged && self.per_column_writes && kept_group.per_column && same.iter().any(Option::is_some);
+            let partly = !unchanged
+                && !kept_group.takes_free_blocks
+                && self.per_column_writes
+                && kept_group.per_column
+                && same.iter().any(Option::is_some);
             if unchanged || partly {
                 reused = self.keep_columns(stored_group, &kept_group, &same, &types, statistics)?;
                 kept_any = true;
@@ -3718,7 +3722,7 @@ impl<'a> Writer<'a> {
         // row groups stay too
         let existing = disk
             // statistics with a bound that had to be repaired are written again, as other programs read it as it is
-            .filter(|disk| self.metadata_reuse && !disk.repaired_statistics())
+            .filter(|disk| self.metadata_reuse && !disk.repaired_statistics() && !disk.list_takes_free_blocks())
             .map(|disk| {
                 let (pointer, blocks) = disk.table_data();
                 (pointer, blocks.to_vec(), crate::catalog::TableSource::group_count(disk))
