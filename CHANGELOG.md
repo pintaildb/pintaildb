@@ -37,9 +37,27 @@
   files that are fast to query ([#402](https://github.com/pintaildb/pintaildb/pull/402)).
 - In the notebook, the legend of a chart works from the keyboard and for screen readers: Tab reaches each series, and Enter or
   Space hides it or shows it again ([#478](https://github.com/pintaildb/pintaildb/pull/478)).
+- Metabase works with `pintaildb-server`: it finds the tables, views, columns, keys and comments, and its query builder answers
+  questions, those about days relative to today included. Until now only questions written in SQL worked
+  ([#517](https://github.com/pintaildb/pintaildb/pull/517)).
+- In `pintaildb-server`, named time zones work without `LOAD icu`, as in `now() AT TIME ZONE 'Asia/Kolkata'`, and TIMESTAMPTZ can
+  be cast to DATE. Times are in UTC, also where a client runs `LOAD icu` itself: until now that switched the whole database to
+  the time zone of the server's computer ([#517](https://github.com/pintaildb/pintaildb/pull/517)).
+- SQL tools that connect to `pintaildb-server` with the Postgres JDBC driver, such as DBeaver, see primary and foreign keys, indexes,
+  types and functions, and columns of types Postgres doesn't have, such as lists. `current_setting('server_version_num')` works,
+  and so does choosing a transaction isolation level up to REPEATABLE READ
+  ([#517](https://github.com/pintaildb/pintaildb/pull/517)).
+- Grafana's query builder works with `pintaildb-server`: it lists the tables and columns. Until now only panels written in SQL worked
+  ([#521](https://github.com/pintaildb/pintaildb/pull/521)).
+- In `pintaildb-server`, `information_schema` lists only the database in use and the session's temporary tables, as in Postgres, so that
+  tools no longer mix up tables of the same name in attached databases. `SHOW ALL TABLES` still lists the tables of all
+  ([#521](https://github.com/pintaildb/pintaildb/pull/521)).
 
 ### Performance
 
+- Queries on the system tables, such as `pintaildb_columns()` and those that SQL tools send to `pintaildb-server`, plan much faster
+  in databases with many tables. With 1,000 tables, a typical set of such queries takes about a seventh of the time
+  ([#524](https://github.com/pintaildb/pintaildb/pull/524)).
 - On Macs with Apple silicon, the shell starts the GPU in the background when you open a database file of 256 MB or more at its
   prompt, so your first large query doesn't wait for it: TPC-H Q1 at scale factor 10 takes 75 ms instead of 117 with 8 threads
   ([#343](https://github.com/pintaildb/pintaildb/pull/343)).
@@ -79,9 +97,17 @@
   updates it ([#330](https://github.com/pintaildb/pintaildb/pull/330)).
 - The manual has a page on `MATCH_RECOGNIZE`, which finds runs of rows that follow a pattern, such as a price that falls and then
   rises ([#488](https://github.com/pintaildb/pintaildb/pull/488)).
+- The website shows a chart of the benchmark results, on the home page and the manual's Benchmarks page
+  ([#530](https://github.com/pintaildb/pintaildb/pull/530)).
 
 ### Fixes
 
+- A checkpoint no longer writes over metadata of a table that is still needed. After updates, appends and checkpoints over time,
+  one column of a row group could not be read any more, which mostly showed in tables with wide `STRUCT` columns. Seen in
+  0.2.10, 0.3.6 and 0.4.3. A file in which this was about to happen is put right by the next checkpoint that writes to it; what
+  was already written over does not come back, but the other columns and rows of such a table can still be read and copied to a
+  new one. Until you can update, `SET experimental_metadata_reuse = false` before each save avoids it
+  ([#528](https://github.com/pintaildb/pintaildb/pull/528)).
 - Queries no longer miss rows that a `MERGE` added. After a `MERGE` that only added rows, filters, `min`, `max`, `UPDATE` and
   `DELETE` could skip the new rows. In a table without a key, the same `MERGE` run again could add the same rows a second time,
   if its `ON` or its source also limits the key, as in `ON t.k = s.k AND t.k >= 20`. All versions tried since 0.2.2 have this.

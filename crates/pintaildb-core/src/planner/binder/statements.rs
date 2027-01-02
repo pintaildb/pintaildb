@@ -3794,7 +3794,7 @@ impl Binder<'_> {
                         materialized: false,
                         table_index,
                         types,
-                        expressions,
+                        expressions: expressions.into(),
                         catalog_scan: None,
                         call: None,
                         pruned: None,
@@ -4971,7 +4971,7 @@ impl Binder<'_> {
                         LogicalOperatorKind::ExpressionGet {
                             table_index,
                             types,
-                            expressions,
+                            expressions: expressions.into(),
                             function: None,
                             volatile: false,
                             materialized: false,

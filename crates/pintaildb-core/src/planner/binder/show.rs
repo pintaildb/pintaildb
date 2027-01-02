@@ -12,9 +12,10 @@ use super::table_functions::parse_select;
 use super::{Binder, ShowBehavior, binder_error};
 use crate::catalog::{SchemaCatalogEntry, SegmentInfo, TEMP_SCHEMA, TableCatalogEntry, TableConstraint, TableOrView};
 use crate::execution::expression_executor::evaluate_scalar;
-use crate::planner::expression::{BoundExpr, BoundExprKind, ColumnBinding};
+use crate::planner::expression::{BoundExprKind, ColumnBinding};
 use crate::planner::logical::{
     COLUMN_IDENTIFIER_ROW_ID, CatalogScan, CatalogScanColumns, CatalogScanSchema, LogicalOperator, LogicalOperatorKind,
+    Rows,
 };
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::Value;
@@ -435,6 +436,29 @@ type SystemRows = (Vec<(&'static str, LogicalType)>, Vec<Vec<Value>>);
 /// Column names, column types and rows of a system table.
 pub(super) type SystemTableRows = (Vec<String>, Vec<LogicalType>, Vec<Vec<Value>>);
 
+/// The names, types and rows of a system table, and what a scan of it knows of the catalog.
+#[derive(Clone)]
+pub(super) struct ListedRows {
+    names: Vec<String>,
+    types: Vec<LogicalType>,
+    rows: Rows,
+    scan: Option<Box<CatalogScan>>,
+}
+
+/// By the number of the catalog, the table, and the database and schema names are looked up in.
+pub(super) type ListedRowsByTable =
+    std::collections::HashMap<(u64, String, Option<String>, Option<String>), ListedRows>;
+
+/// The system tables whose rows come from the catalog alone, which one statement lists once.
+const LISTED_ONCE: [&str; 6] = [
+    "pintaildb_columns",
+    "pintaildb_constraints",
+    "pintaildb_indexes",
+    "pintaildb_schemas",
+    "pintaildb_tables",
+    "pintaildb_views",
+];
+
 struct ListedSchema {
     database: String,
     database_oid: i64,
@@ -463,6 +487,18 @@ impl Binder<'_> {
         types: Vec<LogicalType>,
         rows: Vec<Vec<Value>>,
     ) -> Result<LogicalOperator> {
+        self.bind_shared_rows(table_ref, default_alias, names, types, Rows::of_constants(rows))
+    }
+
+    /// [`Self::bind_rows`] of rows that other scans have too.
+    fn bind_shared_rows(
+        &mut self,
+        table_ref: &TableRef,
+        default_alias: &str,
+        names: Vec<String>,
+        types: Vec<LogicalType>,
+        expressions: Rows,
+    ) -> Result<LogicalOperator> {
         let alias = if table_ref.alias.is_empty() {
             default_alias.to_string()
         } else {
@@ -482,10 +518,6 @@ impl Binder<'_> {
             virtual_columns: Vec::new(),
             generated: Vec::new(),
         });
-        let expressions = rows
-            .into_iter()
-            .map(|row| row.into_iter().map(BoundExpr::constant).collect())
-            .collect();
         Ok(LogicalOperator::new(
             LogicalOperatorKind::ExpressionGet {
                 function: None,
@@ -1867,9 +1899,47 @@ impl Binder<'_> {
 
     /// `pintaildb_databases()` and the like.
     pub(super) fn bind_system_table(&mut self, table_ref: &TableRef, name: &str) -> Result<LogicalOperator> {
-        let (names, types, rows) = self.system_table_rows(name)?;
-        let scan = self.catalog_scan(name, &names, &types);
-        let mut op = self.bind_rows(table_ref, &name.to_lowercase(), names, types, rows)?;
+        let lower = name.to_lowercase();
+        // one statement can read a table many times, as the views of `pg_catalog` do
+        let key = LISTED_ONCE.contains(&lower.as_str()).then(|| {
+            (
+                self.catalog.number,
+                lower.clone(),
+                self.view_database.clone(),
+                self.search_schema.clone(),
+            )
+        });
+        let known = key.as_ref().and_then(|key| {
+            self.listed_rows
+                .lock()
+                .expect("no panic while listing")
+                .get(key)
+                .cloned()
+        });
+        let listed = match known {
+            Some(listed) => listed,
+            None => {
+                let (names, types, rows) = self.system_table_rows(name)?;
+                let listed = ListedRows {
+                    scan: self.catalog_scan(name, &names, &types),
+                    rows: Rows::of_constants(rows),
+                    names,
+                    types,
+                };
+                if let Some(key) = key {
+                    let mut all = self.listed_rows.lock().expect("no panic while listing");
+                    all.insert(key, listed.clone());
+                }
+                listed
+            }
+        };
+        let ListedRows {
+            names,
+            types,
+            rows,
+            scan,
+        } = listed;
+        let mut op = self.bind_shared_rows(table_ref, &lower, names, types, rows)?;
         if let LogicalOperatorKind::ExpressionGet { catalog_scan, .. } = &mut op.kind {
             *catalog_scan = scan;
         }
@@ -1938,7 +2008,7 @@ impl Binder<'_> {
             .collect();
         Some(Box::new(CatalogScan {
             columns,
-            schemas,
+            schemas: std::sync::Arc::new(schemas),
             filters: Vec::new(),
         }))
     }
