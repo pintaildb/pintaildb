@@ -135,6 +135,21 @@
   ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
 - `ALTER TABLE ... ALTER ... TYPE ... USING` can read a field of a lambda parameter, and `DROP NOT NULL` of a generated column is no
   longer an error ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
+- The shell no longer refuses a `MATCH_RECOGNIZE` whose pattern has a `?`, such as `PATTERN (a? b)`. It took the `?` for a
+  parameter ([#505](https://github.com/pintaildb/pintaildb/pull/505)).
+- Views that list tables, columns or schemas, and live in attached databases, give the right list when one query reads views of several
+  databases. Until now one database could be listed twice, under the name of another that was missing
+  ([#526](https://github.com/pintaildb/pintaildb/pull/526)).
+- In an open transaction, `pintaildb_tables()`, `pintaildb_columns()` and the other lists show what the transaction changed in any
+  attached database. Until now they did so only for the database in use
+  ([#526](https://github.com/pintaildb/pintaildb/pull/526)).
+
+## 0.4.4
+
+This release fixes two faults that can lose data or hide rows, so please update soon. The format of database files stays the same.
+
+### Fixes
+
 - A checkpoint no longer writes over metadata of a table that is still needed. After updates, appends and checkpoints over time,
   one column of a row group could not be read any more, which mostly showed in tables with wide `STRUCT` columns. Seen in
   0.2.10, 0.3.6 and 0.4.3. A file in which this was about to happen is put right by the next checkpoint that writes to it; what
@@ -146,14 +161,6 @@
   if its `ON` or its source also limits the key, as in `ON t.k = s.k AND t.k >= 20`. All versions tried since 0.2.2 have this.
   `SELECT k, count(*) FROM t GROUP BY k HAVING count(*) > 1` finds rows that are there twice
   ([#513](https://github.com/pintaildb/pintaildb/pull/513)).
-- The shell no longer refuses a `MATCH_RECOGNIZE` whose pattern has a `?`, such as `PATTERN (a? b)`. It took the `?` for a
-  parameter ([#505](https://github.com/pintaildb/pintaildb/pull/505)).
-- Views that list tables, columns or schemas, and live in attached databases, give the right list when one query reads views of several
-  databases. Until now one database could be listed twice, under the name of another that was missing
-  ([#526](https://github.com/pintaildb/pintaildb/pull/526)).
-- In an open transaction, `pintaildb_tables()`, `pintaildb_columns()` and the other lists show what the transaction changed in any
-  attached database. Until now they did so only for the database in use
-  ([#526](https://github.com/pintaildb/pintaildb/pull/526)).
 
 ## 0.4.3
 
@@ -462,6 +469,24 @@ This release fixes two faults that could give wrong rows or lose a change, so pl
   back, and give it back to the system afterwards ([#221](https://github.com/pintaildb/pintaildb/pull/221)).
 - **Joining every row with one large value:** a query such as `FROM houses, models`, where the model is large (a random forest, say),
   no longer copies it for every 2048 rows ([#230](https://github.com/pintaildb/pintaildb/pull/230)).
+
+## 0.3.7
+
+This release fixes two faults that can lose data or hide rows, so please update soon. The format of database files stays the same.
+
+### Fixes
+
+- A checkpoint no longer writes over metadata of a table that is still needed. After updates, appends and checkpoints over time,
+  one column of a row group could not be read any more, which mostly showed in tables with wide `STRUCT` columns. Seen in
+  0.2.10, 0.3.6 and 0.4.3. A file in which this was about to happen is put right by the next checkpoint that writes to it; what
+  was already written over does not come back, but the other columns and rows of such a table can still be read and copied to a
+  new one. Until you can update, `SET experimental_metadata_reuse = false` before each save avoids it
+  ([#528](https://github.com/pintaildb/pintaildb/pull/528)).
+- Queries no longer miss rows that a `MERGE` added. After a `MERGE` that only added rows, filters, `min`, `max`, `UPDATE` and
+  `DELETE` could skip the new rows. In a table without a key, the same `MERGE` run again could add the same rows a second time,
+  if its `ON` or its source also limits the key, as in `ON t.k = s.k AND t.k >= 20`. All versions tried since 0.2.2 have this.
+  `SELECT k, count(*) FROM t GROUP BY k HAVING count(*) > 1` finds rows that are there twice
+  ([#513](https://github.com/pintaildb/pintaildb/pull/513)).
 
 ## 0.3.6
 
