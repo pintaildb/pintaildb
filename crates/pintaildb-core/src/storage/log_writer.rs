@@ -1031,7 +1031,7 @@ impl WriteAheadLog {
             let same = current
                 .sequences
                 .get(k)
-                .is_some_and(|(_, new, _)| Arc::ptr_eq(new, sequence));
+                .is_some_and(|(_, new, _)| new.is_stored_as(sequence));
             if !same {
                 records.drop_entry(wal_type::DROP_SEQUENCE, original);
             }
@@ -1073,7 +1073,7 @@ impl WriteAheadLog {
         }
         for (k, (original, sequence, usage)) in &current.sequences {
             match self.durable.sequences.get(k) {
-                Some((_, old, old_usage)) if Arc::ptr_eq(old, sequence) => {
+                Some((_, old, old_usage)) if old.is_stored_as(sequence) => {
                     if usage != old_usage {
                         let data = sequence.data();
                         let entry = g::WALSequenceValue {

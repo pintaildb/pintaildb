@@ -892,6 +892,9 @@ pub struct SessionValues {
     /// statement has ended. This can wait for who writes to that database, so it is for tables that are read, and not for
     /// looking up a name.
     pub catalog_to_read: AttachedCatalogLookup,
+    /// the same catalog as the open transaction sees it, with what it changed, if it has started on that database. This
+    /// is for lists of what there is: unlike the two above, it doesn't count as a use of the database.
+    pub transaction_catalog: AttachedCatalogLookup,
     /// `pintaildb_prepared_statements()`: the connection's prepared statements
     pub prepared_statements: Vec<PreparedStatementRow>,
     /// `pintaildb_connection_count()`
@@ -921,7 +924,7 @@ pub struct PreparedStatementRow {
 /// [`SessionValues::database_file_owner`] and [`SessionValues::open_database_below`].
 pub type DatabaseFileLookup<T> = Box<dyn Fn(&std::path::Path) -> Option<T> + Send + Sync>;
 
-/// [`SessionValues::attached_catalog`] and [`SessionValues::catalog_to_read`].
+/// [`SessionValues::attached_catalog`], [`SessionValues::catalog_to_read`] and [`SessionValues::transaction_catalog`].
 pub type AttachedCatalogLookup = Box<dyn Fn(&str) -> Option<Arc<crate::catalog::Catalog>> + Send + Sync>;
 
 /// The rows of an `Appender`, for `__internal_appender_chunks`.
@@ -1529,7 +1532,7 @@ impl<'a> Binder<'a> {
         query: &ast::SelectStatement,
         aliases: &[String],
         schema: &str,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<(Vec<(String, String)>, crate::catalog::ViewColumns)> {
         // a DML or COPY body would run each time the view is read
         for (_, cte) in &query.node.cte_map.0 {
             match cte.query.kind {
@@ -1549,14 +1552,17 @@ impl<'a> Binder<'a> {
         self.search_schema = Some(schema.to_string());
         self.defining = true;
         let bound = self.bind_select_statement(query)?;
-        let columns = bound.names.len();
+        let columns = crate::catalog::ViewColumns {
+            names: bound.names.clone(),
+            types: bound.types.clone(),
+        };
         stack::with_levels(self.levels_below(), || drop(bound));
-        if aliases.len() > columns {
+        if aliases.len() > columns.names.len() {
             return Err(binder_error("More VIEW aliases than columns in query result"));
         }
         let mut read = self.read_entries.lock().expect("not poisoned").clone();
         read.dedup();
-        Ok(read)
+        Ok((read, columns))
     }
 
     /// That what is bound reads the table or view `name` of `schema`.
