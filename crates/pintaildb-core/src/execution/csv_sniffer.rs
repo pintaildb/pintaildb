@@ -763,7 +763,14 @@ impl Sniffer<'_> {
         let more_columns = consistent_rows == stats.best_consistent_rows && num_cols > max_found;
         let require_more_padding = padding_count > stats.prev_padding_count;
         let require_less_padding = padding_count < stats.prev_padding_count;
-        let single_column_before = max_found < 2 && num_cols > max_found * self.candidates.len();
+        // one line with a delimiter, after lines that are all of one column without it, is no reason to take those lines
+        // for notes and leave them out
+        let last_line_alone = !skip_set
+            && max_found == 1
+            && dirty_notes > 0
+            && consistent_rows <= 1
+            && stats.best_consistent_rows == rows.len();
+        let single_column_before = max_found < 2 && num_cols > max_found * self.candidates.len() && !last_line_alone;
         // wrapping as in C++: skip counts against both sides
         let rows_consistent = consistent_rows
             .wrapping_add(dirty_notes_minus_comments.wrapping_sub(user_skip))
@@ -798,8 +805,20 @@ impl Sniffer<'_> {
             && !invalid_padding
             && comments_acceptable
         {
+            // `"` as the quote that is also the escape reads what `"` without an escape reads, and the rows after these may
+            // need the escape
+            let adds_escape = self.candidates.first().is_some_and(|front| {
+                let (front, new) = (&front.scanner.machine.dialect, &candidate.scanner.machine.dialect);
+                front.escape.is_none()
+                    && new.escape == new.quote
+                    && front.quote == new.quote
+                    && front.delimiter == new.delimiter
+                    && front.comment == new.comment
+                    && consistent_rows == stats.best_consistent_rows
+            });
             if let Some(front) = self.candidates.first()
                 && set
+                && !adds_escape
                 && max_found == set_size
                 && consistent_rows <= stats.best_consistent_rows
                 && (front.scanner.machine.ever_quoted || !ever_quoted)
