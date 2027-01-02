@@ -1228,8 +1228,9 @@ impl<'a> ParallelKeys<'a> {
         super::workers::parts(self.threads, parts, |part| {
             self.keys.each(part, |_, key| {
                 let (word, set) = bit(key);
-                // a key seen before needs no write, which would take the line from the other threads
-                if shared[word].load(Ordering::Relaxed) & set == 0 {
+                // a key whose bits are all set needs no write, which would take the line from the other threads; only
+                // some of them set can be those of other keys
+                if shared[word].load(Ordering::Relaxed) & set != set {
                     shared[word].fetch_or(set, Ordering::Relaxed);
                 }
             });
@@ -2549,7 +2550,8 @@ mod tests {
     }
 
     /// The words set on several threads are those of one pass, whether each part, each thread or all threads at once
-    /// have them (few words, about as many as the keys, many more), with NULLs and without.
+    /// have them (few words, about as many as the keys, many more), with NULLs and without, for a bit a key and for
+    /// the three bits a key has in a word of a Bloom filter, of which another key may have set some.
     #[test]
     fn words_set_on_threads_are_those_of_one_pass() {
         let n = 5 * PARALLEL_KEYS + 123;
@@ -2576,20 +2578,31 @@ mod tests {
                         _ => (false, false),
                     }
                 );
-                let bit = |key: i64| {
+                let one_bit = |key: i64| {
                     let at = (key as u64) % (words as u64 * 64);
                     ((at / 64) as usize, 1u64 << (at % 64))
                 };
-                let flat = FlatKeys::of(&unified, &LogicalType::BIGINT, n).expect("flat");
-                let parallel = ParallelKeys::new(flat, threads).expect("enough keys");
-                let mut one = vec![0u64; words];
-                for (row, &key) in keys.iter().enumerate() {
-                    if unified.is_valid(row) {
-                        let (word, set) = bit(key);
-                        one[word] |= set;
+                let three_bits = |key: i64| {
+                    let h = hash(key);
+                    ((h >> 32) as usize % words, block_bits(h))
+                };
+                let bits: [&(dyn Fn(i64) -> (usize, u64) + Sync); 2] = [&one_bit, &three_bits];
+                for (bit, per_key) in bits.into_iter().zip([1, 3]) {
+                    let flat = FlatKeys::of(&unified, &LogicalType::BIGINT, n).expect("flat");
+                    let parallel = ParallelKeys::new(flat, threads).expect("enough keys");
+                    let mut one = vec![0u64; words];
+                    for (row, &key) in keys.iter().enumerate() {
+                        if unified.is_valid(row) {
+                            let (word, set) = bit(key);
+                            one[word] |= set;
+                        }
                     }
+                    // not `assert_eq!`, which would print all the words
+                    assert!(
+                        parallel.fill(words, bit) == Some(one),
+                        "{words} words, {per_key} bits a key"
+                    );
                 }
-                assert_eq!(parallel.fill(words, bit), Some(one), "{words} words");
             }
         }
     }
