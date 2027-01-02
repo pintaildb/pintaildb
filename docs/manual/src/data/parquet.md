@@ -656,6 +656,9 @@ digits. Other programs read them as DECIMAL(38, 0). If a value of the column has
 bytes for each value instead, and so they do for the address of an INET. For a program that needs a DOUBLE, cast the
 column: `COPY (SELECT sum(x)::DOUBLE AS total FROM t) TO 'total.parquet'`.
 
+Files of version 0.4 and earlier have a DOUBLE for these types. In a scan of several files the first one decides the type,
+so with an old file first all values are read as DOUBLE, and with `union_by_name = true` wherever there is an old file.
+
 Reading converts the other way too: a file's INT96 timestamps are read as TIMESTAMP.
 
 See [Data types](../sql/types/index.html) for the SQL types.
