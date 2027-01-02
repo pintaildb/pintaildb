@@ -4,6 +4,11 @@
 
 ### Fixes
 
+- **`INSERT ... ON CONFLICT DO UPDATE` and `INSERT OR REPLACE` no longer lose rows that have the same key as an earlier row of the
+  same statement.** Only the first row of each key counted, without an error: 1000 rows that each add 1 to a counter added 1. Now
+  they are applied in the order of the input. The new values are also no longer calculated for rows that the `WHERE` leaves out,
+  and upserts that update many rows take about half the time
+  ([#550](https://github.com/pintaildb/pintaildb/pull/550)).
 - **A database no longer breaks when one transaction drops a table while another adds a foreign key to it.** The second to commit
   now fails with an error that names both tables. Before, every statement after that could fail until a restart, or the file did not
   open again. Most such files open now, with the dropped table still in them
