@@ -10,7 +10,7 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
-    paths: ["CHANGELOG.md", "docs/manual/**", "docs/blog/**", "docs/site/**", ".github/workflows/docs.yml"]
+    paths: ["CHANGELOG.md", "README.md", "docs/manual/**", "docs/blog/**", "docs/site/**", ".github/workflows/docs.yml"]
   workflow_dispatch:
 
 permissions:

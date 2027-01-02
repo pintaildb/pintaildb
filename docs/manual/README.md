@@ -23,6 +23,9 @@ The build fails on a link to a page or a heading that doesn't exist. Link to oth
 block above it. An image is built into the page (`![what it shows](../../../images/name-light.svg)`, with its path from the page);
 if there is a `name-dark.svg` next to a `name-light.svg`, the dark theme shows that one.
 
+A line `<!-- benchmark chart -->` becomes the chart of the TPC-H results. It is drawn from the tables of the README's Performance
+section when the site is built (`docs/site/src/lib/server/benchmark.js`), so a release only has to change the README.
+
 ## Examples are tested
 
 `tools/doccheck.py` runs the examples and compares their output with the page; CI runs it on every pull

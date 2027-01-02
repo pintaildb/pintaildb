@@ -72,3 +72,50 @@ fn casts_to_enums_keep_their_values() {
         assert!(connection.query("INSERT INTO old.g (s) VALUES ('c')").is_err());
     });
 }
+
+#[test]
+fn comments_on_columns_of_views_stay_in_older_storage_versions() {
+    let file = std::env::temp_dir().join(format!("pintaildb-older-view-comments-{}.db", std::process::id()));
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    let sql = "SELECT string_agg(column_name || '=' || coalesce(comment, '-'), ' ' ORDER BY table_name, column_index) \
+               FROM pintaildb_columns() WHERE database_name = 'old' AND table_name IN ('v', 'w', 'x')";
+    for version in ["v1.0.0", "v1.2.0", "v1.5.0", "v2.0.0"] {
+        for statement in [
+            &format!("ATTACH '{}' AS old (STORAGE_VERSION '{version}')", file.display()),
+            "CREATE TABLE old.t (i INTEGER, n DOUBLE)",
+            "CREATE VIEW old.v AS SELECT i, n FROM old.t",
+            "CREATE VIEW old.w (a, b) AS SELECT i, n FROM old.t",
+            // (the names of the query, the other way round)
+            "CREATE VIEW old.x (n, i) AS SELECT i, n FROM old.t",
+            "USE old",
+            "COMMENT ON COLUMN v.n IS 'one'",
+            "COMMENT ON COLUMN w.b IS 'two'",
+            "COMMENT ON COLUMN x.n IS 'three'",
+            "USE memory",
+        ] {
+            connection
+                .query(statement)
+                .unwrap_or_else(|e| panic!("{statement}: {e}"));
+        }
+        // saved twice: the second time from what the file said
+        for _ in 0..2 {
+            for statement in [
+                "INSERT INTO old.t VALUES (1, 2)",
+                "CHECKPOINT old",
+                "DETACH old",
+                &format!("ATTACH '{}' AS old", file.display()),
+            ] {
+                connection
+                    .query(statement)
+                    .unwrap_or_else(|e| panic!("{statement}: {e}"));
+            }
+            assert_eq!(
+                rows(&mut connection, sql),
+                "i=- n=one a=- b=two n=three i=-",
+                "{version}"
+            );
+        }
+        connection.query("DETACH old").unwrap();
+        std::fs::remove_file(&file).unwrap();
+    }
+}

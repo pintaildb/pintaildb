@@ -5,7 +5,10 @@
 
 use super::expression::checked_cast;
 use super::{Binder, Binding, binder_error};
-use crate::catalog::{ColumnDefinition, ForeignKey, ReferencedTable, SchemaCatalogEntry, TableConstraint, TableOrView};
+use crate::catalog::{
+    ColumnDefinition, ForeignKey, ReferencedTable, SCHEMA_PATH_SEPARATOR, SchemaCatalogEntry, TableConstraint,
+    TableOrView, schema_key,
+};
 use crate::planner::column_binding_resolver::resolve_expression;
 use crate::planner::expression::{BoundExpr, ColumnBinding};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
@@ -356,7 +359,7 @@ impl Binder<'_> {
         schema: &Arc<SchemaCatalogEntry>,
         fk_columns: &[String],
         pk_columns: &[String],
-        referenced_schema: &str,
+        referenced_path: &[String],
         referenced_table: &str,
     ) -> Result<ForeignKey> {
         let mut foreign = Vec::with_capacity(fk_columns.len());
@@ -390,30 +393,45 @@ impl Binder<'_> {
                 })
                 .collect()
         };
-        // `database.table`, of this database
-        let in_main = !referenced_schema.is_empty()
-            && self.catalog.get_schema(referenced_schema).is_none()
-            && (referenced_schema.eq_ignore_ascii_case(&self.catalog.name)
+        let other_schema =
+            || binder_error("Creating foreign keys across different schemas or catalogs is not supported");
+        // the path can start with the name of the database, unless that is a schema's: alone, it stands for its `main`
+        let is_database = |name: &str| {
+            name.eq_ignore_ascii_case(&self.catalog.name)
                 || self
                     .database()
-                    .is_some_and(|database| database.eq_ignore_ascii_case(referenced_schema)));
-        let referenced_schema = if in_main { "main" } else { referenced_schema };
-        let same_schema = referenced_schema.is_empty() || referenced_schema.eq_ignore_ascii_case(&schema.name);
+                    .is_some_and(|database| database.eq_ignore_ascii_case(name))
+        };
+        let main = [crate::catalog::DEFAULT_SCHEMA.to_string()];
+        let path = match referenced_path {
+            [first, rest @ ..]
+                if self.catalog.get_schema(&schema_key(referenced_path)).is_none() && is_database(first) =>
+            {
+                if rest.is_empty() { &main[..] } else { rest }
+            }
+            path => path,
+        };
+        let referenced_schema = path.join(&SCHEMA_PATH_SEPARATOR.to_string());
+        let key = schema_key(path);
+        // (versions up to v0.3.0 showed only the last schema of the path of a nested one) a path that no schema has is
+        // tried from the schemas around the table; another schema than its own could not be referenced anyway
+        let around = || {
+            self.catalog.get_schema(&key).is_none() && schema.key().ends_with(&format!("{SCHEMA_PATH_SEPARATOR}{key}"))
+        };
+        let same_schema = path.is_empty() || key == schema.key() || around();
         let parent = if same_schema && referenced_table.eq_ignore_ascii_case(&info.name.name) {
             None
         } else {
             let holder = if same_schema {
                 schema.clone()
             } else {
-                self.catalog.schema_for(Some(referenced_schema))?
+                self.catalog.schema_for(Some(&referenced_schema))?
             };
             let entry = holder.get_entry(referenced_table);
             match entry {
                 Some(TableOrView::Table(parent)) if same_schema => Some(parent),
                 Some(TableOrView::Table(_)) => {
-                    return Err(binder_error(
-                        "Creating foreign keys across different schemas or catalogs is not supported",
-                    ));
+                    return Err(other_schema());
                 }
                 Some(_) => return Err(binder_error("cannot reference a VIEW with a FOREIGN KEY")),
                 None => return Err(crate::catalog::missing_entry("Table", referenced_table)),

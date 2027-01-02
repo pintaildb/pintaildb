@@ -143,6 +143,8 @@ pub enum StoredEntry {
         comment: Option<String>,
         column_comments: Vec<(String, String)>,
         secure: bool,
+        /// the columns of its query, if the file says them
+        columns: Option<crate::catalog::ViewColumns>,
     },
     Macro {
         schema: String,
@@ -498,16 +500,24 @@ pub(super) fn convert_entry(info: g::CreateInfo, stand_ins: bool) -> Result<Conv
             StoredEntry::Index(Box::new(convert::create_index(&schema, stored)?), comment, None)
         }
         g::CreateInfoKind::CreateViewInfo(stored) => {
-            // `CreateViewInfo`: by name, or (before v1.5.0) in the order of the names
+            // (versions before v0.10 stored the names as the aliases)
+            let names = match stored.names.is_empty() {
+                true => stored.aliases.clone(),
+                false => stored.names,
+            };
+            // `CreateViewInfo`: by name, or (before v1.5.0) in the order of the names. The names are those of the query;
+            // here a comment has the name that the view shows (`ViewCatalogEntry::ResolveColumnName`)
+            let shown = |at: usize| stored.aliases.get(at).unwrap_or(&names[at]).clone();
             let mut column_comments = Vec::new();
             for (name, comment) in stored.column_comments_map {
                 if let Some(comment) = text(Some(comment))? {
-                    column_comments.push((name, comment));
+                    let at = names.iter().position(|n| n.eq_ignore_ascii_case(&name));
+                    column_comments.push((at.map_or(name, shown), comment));
                 }
             }
-            for (name, comment) in stored.names.iter().zip(stored.column_comments) {
+            for (at, comment) in stored.column_comments.into_iter().enumerate().take(names.len()) {
                 if let Some(comment) = text(Some(comment))? {
-                    column_comments.push((name.clone(), comment));
+                    column_comments.push((shown(at), comment));
                 }
             }
             let (query, aliases) = match convert::select_statement(stored.query) {
@@ -525,6 +535,12 @@ pub(super) fn convert_entry(info: g::CreateInfo, stand_ins: bool) -> Result<Conv
                 comment: entry_comment,
                 column_comments,
                 secure: stored.security_type == Some(g::enums::view_security_type::SECURE_VIEW),
+                columns: (!names.is_empty() && names.len() == stored.types.len()).then_some(
+                    crate::catalog::ViewColumns {
+                        names,
+                        types: stored.types,
+                    },
+                ),
             }
         }
         g::CreateInfoKind::CreateMacroInfo(stored) => {

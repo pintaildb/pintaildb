@@ -14,7 +14,9 @@
 use super::join_order::{PlanEstimate, estimate_plan};
 use super::rewriter::{aggregate_can_throw, can_throw, contains_barrier};
 use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind, ColumnBinding};
-use crate::planner::logical::{COLUMN_IDENTIFIER_ROW_ID, LogicalOperator, LogicalOperatorKind as K};
+use crate::planner::logical::{
+    COLUMN_IDENTIFIER_ROW_ID, CatalogScanSchema, LogicalOperator, LogicalOperatorKind as K, Rows,
+};
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::types::LogicalType;
@@ -544,6 +546,9 @@ struct Finder {
     signatures: HashMap<Path, usize>,
     /// signatures by their text
     interned: HashMap<String, usize>,
+    /// the rows of constants the signatures name by their place here, as their texts could be very long
+    rows: Vec<Rows>,
+    schemas: Vec<Arc<Vec<CatalogScanSchema>>>,
     /// by signature
     infos: HashMap<usize, SubplanInfo>,
     /// in the order they were found
@@ -904,6 +909,33 @@ impl Finder {
             }
             K::Projection { expressions, .. } if expand => expressions.clear(),
             K::Aggregate { aggregates, .. } if expand => aggregates.clear(),
+            K::ExpressionGet {
+                expressions,
+                pruned,
+                catalog_scan,
+                ..
+            } if expressions.is_constant() => {
+                let rows = self.known_rows(std::mem::take(expressions));
+                let before = pruned.as_deref_mut().map(|pruned| {
+                    if pruned.expressions.is_constant() {
+                        Ok(self.known_rows(std::mem::take(&mut pruned.expressions)))
+                    } else {
+                        Err(())
+                    }
+                });
+                let schemas = catalog_scan.as_deref_mut().map(|scan| {
+                    let schemas = std::mem::take(&mut scan.schemas);
+                    let known = self
+                        .schemas
+                        .iter()
+                        .position(|s| Arc::ptr_eq(s, &schemas) || *s == schemas);
+                    known.unwrap_or_else(|| {
+                        self.schemas.push(schemas);
+                        self.schemas.len() - 1
+                    })
+                });
+                return Some(format!("ROWS {rows} {before:?} {schemas:?} {kind:?}"));
+            }
             K::ChunkGet { chunks, types, .. } => {
                 let rows: Vec<Vec<String>> = chunks
                     .iter()
@@ -920,6 +952,17 @@ impl Finder {
             _ => {}
         }
         Some(format!("{kind:?}"))
+    }
+
+    /// The place of the rows in `rows`.
+    fn known_rows(&mut self, rows: Rows) -> usize {
+        self.rows
+            .iter()
+            .position(|known| known.same_constants(&rows))
+            .unwrap_or_else(|| {
+                self.rows.push(rows);
+                self.rows.len() - 1
+            })
     }
 
     /// `GetAvailableBindings`, of the operator at `path` of `plan`.

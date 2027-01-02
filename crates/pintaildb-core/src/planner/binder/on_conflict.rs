@@ -26,6 +26,21 @@ fn unique_keys(table: &TableCatalogEntry) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) 
     )
 }
 
+/// The columns that an INSERT OR REPLACE sets in the rows that conflict (`CreateSetInfoForReplace`): what isn't a key
+/// takes the new value.
+pub fn replaced_columns(insert: &InsertStatement, table: &TableCatalogEntry) -> Vec<usize> {
+    let (keys, _) = unique_keys(table);
+    let is_key = |column: &usize| keys.iter().any(|key| key.contains(column));
+    let mut columns: Vec<usize> = if insert.columns.is_empty() {
+        (0..table.columns.len()).collect()
+    } else {
+        let named = insert.columns.iter();
+        named.filter_map(|name| table.column_index(name)).collect()
+    };
+    columns.retain(|column| !is_key(column));
+    columns
+}
+
 /// `DoUpdateSetQualify`: unqualified columns are the table's, not `excluded`'s.
 fn qualify(expr: &Expr, table: &str) -> Result<Expr> {
     let mut lambda_parameters = BTreeSet::new();
@@ -138,6 +153,7 @@ impl Binder<'_> {
             set_columns: Vec::new(),
             set_expressions: Vec::new(),
             condition: None,
+            updated_rows: crate::planner::trigger_scope::current_updated_rows(),
         };
         // the columns of the row and of `excluded` come one after the other
         let mut binder = Binder::new(self.catalog);
@@ -176,18 +192,7 @@ impl Binder<'_> {
         match info.action {
             OnConflictAction::Nothing => {}
             OnConflictAction::Replace => {
-                // `CreateSetInfoForReplace`: what isn't a key takes the new value
-                let is_key = |column: usize| keys.iter().any(|key| key.contains(&column));
-                let columns: Vec<usize> = if insert.columns.is_empty() {
-                    (0..table.columns.len()).collect()
-                } else {
-                    insert
-                        .columns
-                        .iter()
-                        .filter_map(|name| table.column_index(name))
-                        .collect()
-                };
-                for column in columns.into_iter().filter(|c| !is_key(*c)) {
+                for column in replaced_columns(insert, table) {
                     let excluded = Expr::column(vec!["excluded".into(), table.columns[column].name.clone()]);
                     result.set_columns.push(column);
                     result
