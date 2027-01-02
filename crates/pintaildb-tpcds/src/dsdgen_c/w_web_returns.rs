@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/w_web_returns.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/w_web_returns.cpp @ rust-port-baseline
 
 //! The `web_returns` table: the return of a web sales line, which `mk_detail` of `web_sales`
 //! makes.

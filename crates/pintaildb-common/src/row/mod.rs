@@ -1,5 +1,5 @@
-//! The C++ baseline's row format: rows of mixed-type values stored contiguously, used by hash tables,
-//! aggregation and sorting (port of `cpp-baseline/src/common/types/row` and `common/row_operations`).
+//! DuckDB's row format: rows of mixed-type values stored contiguously, used by hash tables,
+//! aggregation and sorting (port of `duckdb/src/common/types/row` and `common/row_operations`).
 
 mod collection;
 mod layout;

@@ -1,9 +1,9 @@
-// Ported from the engine side of cpp-baseline/src/main/capi/v1/{scalar_function,aggregate_function,table_function}-c.cpp
+// Ported from the engine side of duckdb/src/main/capi/v1/{scalar_function,aggregate_function,table_function}-c.cpp
 // (`CScalarFunctionBind`, `CAPIAggregateUpdate`, `CTableFunctionBind`, ...) and of
-// cpp-baseline/src/catalog/catalog_entry/{scalar,table}_function_catalog_entry.cpp (`MergeFunctionSet`) @ rust-port-baseline
+// duckdb/src/catalog/catalog_entry/{scalar,table}_function_catalog_entry.cpp (`MergeFunctionSet`) @ rust-port-baseline
 //
 //! User-defined functions: scalar, aggregate and table functions a client registers while the database runs
-//! (`pintaildb_register_scalar_function`, ...). The C++ baseline puts them in its system catalog
+//! (`pintaildb_register_scalar_function`, ...). DuckDB puts them in its system catalog
 //! (`CreateScalarFunctionInfo` with `ALTER_ON_CONFLICT`); pintail keeps them in a [`UserFunctions`] registry per
 //! database instance, which the binder reads through [`crate::planner::binder::SessionValues::user_functions`].
 //!

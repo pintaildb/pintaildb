@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/w_catalog_sales.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/w_catalog_sales.cpp @ rust-port-baseline
 
 //! The `catalog_sales` table, which also makes the `catalog_returns` rows.
 

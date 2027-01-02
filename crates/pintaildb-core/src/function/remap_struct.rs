@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/function/scalar/struct/remap_struct.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/scalar/struct/remap_struct.cpp @ rust-port-baseline
 //
 //! `remap_struct(input, target_type, mapping, defaults)`: the fields of a nested value moved, renamed
 //! and filled in to make a value of another type. C++ derives the remapping when the function is

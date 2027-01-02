@@ -1,4 +1,4 @@
-// What cpp-baseline/src/function/window/window_{segment_tree,distinct_aggregator,value_function,rank_function}.cpp and
+// What duckdb/src/function/window/window_{segment_tree,distinct_aggregator,value_function,rank_function}.cpp and
 // extension/core_functions/aggregate/holistic/{quantile,mad}.cpp (their `Window` callbacks) compute @ rust-port-baseline
 //
 //! The windows whose frames are answered by an index over the rows ([`super::frame_index`]), rather than by going

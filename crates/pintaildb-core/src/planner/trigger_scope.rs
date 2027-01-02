@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/planner/binder/query_node/bind_trigger_expansion.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/binder/query_node/bind_trigger_expansion.cpp @ rust-port-baseline
 //
 //! What the body of a trigger sees while it runs: the transition tables of REFERENCING NEW TABLE
 //! and OLD TABLE (which C++ makes CTEs of the body), and for FOR EACH ROW the row as `new` or `old`

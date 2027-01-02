@@ -1,5 +1,5 @@
-//! The encodings of `read_csv(..., encoding = ...)` beyond the reader's own utf-8, latin-1 and utf-16: a port of the
-//! C++ baseline's encodings extension (its repository @ 2d1447a:
+//! The encodings of `read_csv(..., encoding = ...)` beyond the reader's own utf-8, latin-1 and utf-16: a port of
+//! DuckDB's encodings extension (its repository @ 2d1447a:
 //! `src/encodings_extension.cpp` and `src/generated_encoded_functions.cpp`).
 //!
 //! The extension compiles one C++ map per ICU code page (990 of them, from ICU's `.ucm` files) and registers each,

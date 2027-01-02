@@ -1,10 +1,10 @@
-// Ported from cpp-baseline/src/execution/physical_operator.cpp and
-// cpp-baseline/src/execution/operator/{scan/physical_table_scan,scan/physical_dummy_scan,
+// Ported from duckdb/src/execution/physical_operator.cpp and
+// duckdb/src/execution/operator/{scan/physical_table_scan,scan/physical_dummy_scan,
 // scan/physical_expression_scan,filter/physical_filter,projection/physical_projection,
 // persistent/physical_insert,schema/physical_create_table,helper/physical_result_collector}.cpp
 // @ rust-port-baseline
 //
-//! Physical operators. Like the C++ baseline, an operator can be a source (produces chunks), an
+//! Physical operators. Like DuckDB, an operator can be a source (produces chunks), an
 //! operator (transforms chunks as they stream through) and a sink (consumes all chunks),
 //! and pipelines are built from those roles. Execution is single-threaded for now, so the
 //! global and local states are one.
@@ -3032,7 +3032,7 @@ impl PhysicalOperator for PhysicalChunkScan {
     }
 }
 
-// Ported from the `PhysicalTableScan` of a table function, as cpp-baseline/src/main/capi/v1/table_function-c.cpp's
+// Ported from the `PhysicalTableScan` of a table function, as duckdb/src/main/capi/v1/table_function-c.cpp's
 // `CTableFunctionInit`, `CTableFunctionLocalInit` and `CTableFunction` run in it @ rust-port-baseline
 
 /// `PhysicalTableScan` of a table function the client registered: its init runs when the scan starts, and then
@@ -3373,7 +3373,7 @@ pub struct PhysicalRecursiveCte {
 }
 
 // The USING KEY recursion below is ported from
-// cpp-baseline/src/execution/operator/set/physical_recursive_cte_keyed.cpp and
+// duckdb/src/execution/operator/set/physical_recursive_cte_keyed.cpp and
 // physical_recursive_cte_delta.cpp @ rust-port-baseline (`RecursiveCTEKeyedState`), without the
 // pre-aggregation, the direct probes of the state and the reuse of candidate rows, which are
 // ways of doing the same work faster.
@@ -5354,7 +5354,7 @@ impl PhysicalOperator for PhysicalDistinct {
 
 /// `PhysicalHashAggregate` and `PhysicalUngroupedAggregate`: computes aggregates per group
 /// (sink) and emits a row per group (source). Groups are found by the sort key of their
-/// values, so NULLs group together and equal values compare like the C++ baseline's. Each grouping set
+/// values, so NULLs group together and equal values compare like DuckDB's. Each grouping set
 /// aggregates on its own; together they cover the ungrouped case, as one set without groups.
 #[derive(Debug)]
 pub struct PhysicalAggregate {
@@ -7146,7 +7146,7 @@ impl PhysicalAggregate {
         }
     }
 
-    /// What ORDER BY held back goes in now, in order (stably, like the C++ baseline), on up to `threads` threads.
+    /// What ORDER BY held back goes in now, in order (stably, like DuckDB), on up to `threads` threads.
     fn finish_ordered(&self, state: &mut AggregateSinkState, threads: usize) -> Result<()> {
         for (i, aggregate) in self.aggregates.iter().enumerate() {
             let grouped = state.ordered[i].is_grouped();

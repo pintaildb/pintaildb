@@ -1,8 +1,8 @@
-// Ported from cpp-baseline/src/planner/binder/tableref/bind_showref.cpp,
-// cpp-baseline/src/planner/binder/statement/bind_summarize.cpp, the column information of
-// cpp-baseline/src/function/table/system/pragma_table_info.cpp and the catalog listings of
-// cpp-baseline/src/function/table/system/pintaildb_{tables,views,columns,schemas,databases,settings}.cpp,
-// the binds of cpp-baseline/src/function/table/system/pintaildb_{secrets,secret_types,secret_type_parameters,
+// Ported from duckdb/src/planner/binder/tableref/bind_showref.cpp,
+// duckdb/src/planner/binder/statement/bind_summarize.cpp, the column information of
+// duckdb/src/function/table/system/pragma_table_info.cpp and the catalog listings of
+// duckdb/src/function/table/system/duckdb_{tables,views,columns,schemas,databases,settings}.cpp,
+// the binds of duckdb/src/function/table/system/duckdb_{secrets,secret_types,secret_type_parameters,
 // which_secret}.cpp @ rust-port-baseline
 //
 //! SHOW, DESCRIBE, SUMMARIZE and the `pintaildb_*` listings of the catalog. They are rows computed
@@ -369,13 +369,13 @@ fn memory_segments(table: &TableCatalogEntry) -> Vec<SegmentInfo> {
     segments
 }
 
-/// The baseline's rows of `pintaildb_functions()` for the functions the binder knows by name rather than from
+/// DuckDB's rows of `pintaildb_functions()` for the functions the binder knows by name rather than from
 /// `BuiltinFunctions`, as `kind<TAB>name<TAB>return type<TAB>parameters<TAB>parameter types<TAB>has side
 /// effects<TAB>stability` lines, lists split by `;` and an empty field NULL. `crates/pintaildb/tests/listed_functions.rs`
-/// checks that each one binds, and that the baseline's other functions don't; `tools/listed_functions.py` writes it.
+/// checks that each one binds, and that DuckDB's other functions don't; `tools/listed_functions.py` writes it.
 const LISTED_FUNCTIONS: &str = include_str!("listed_functions.tsv");
 
-/// `internal_optimizer_types` of cpp-baseline/src/common/enums/optimizer_type.cpp: what
+/// `internal_optimizer_types` of duckdb/src/common/enums/optimizer_type.cpp: what
 /// `pintaildb_optimizers()` lists (`ListAllOptimizers`).
 const OPTIMIZERS: [&str; 49] = [
     "expression_rewriter",
@@ -2170,7 +2170,7 @@ impl Binder<'_> {
                     ));
                 }
                 // the functions the binder knows by name, outside the typed registry above (most scalar functions
-                // on lists, maps and JSON, the table functions and the pragmas), with the baseline's signatures
+                // on lists, maps and JSON, the table functions and the pragmas), with DuckDB's signatures
                 let registered: std::collections::HashSet<(u8, String)> =
                     functions_ref.iter().map(|row| (row.0, row.4.clone())).collect();
                 for line in LISTED_FUNCTIONS.lines().filter(|line| !line.starts_with('#')) {

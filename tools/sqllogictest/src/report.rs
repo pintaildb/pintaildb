@@ -107,7 +107,7 @@ pub fn passing_list(reports: &[FileReport]) -> String {
         .collect();
     paths.sort_unstable();
     let mut out = String::from(
-        "# Test files (relative to the C++ baseline checkout) that pintail passes. CI fails if any of these\n\
+        "# Test files (relative to the DuckDB checkout) that pintail passes. CI fails if any of these\n\
          # stop passing. Regenerate with:\n\
          #   ./target/release/sqllogictest --allow-failures --passing-out tools/sqllogictest/known_passing.txt\n",
     );

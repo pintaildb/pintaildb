@@ -1,4 +1,4 @@
-//! `read_avro` and COPY TO avro for PintailDB: a port of the C++ baseline's avro extension
+//! `read_avro` and COPY TO avro for PintailDB: a port of DuckDB's avro extension
 //! (its repository @ 4d95356: `src/avro_reader.cpp`, `avro_type.cpp`,
 //! `avro_multi_file_info.cpp`, `avro_copy.cpp`, `field_ids.cpp`, `avro_metadata.cpp`).
 //!

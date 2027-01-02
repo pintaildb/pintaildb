@@ -1,8 +1,8 @@
-// Ported from cpp-baseline/extension/tpch/dbgen/bm_utils.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpch/dbgen/bm_utils.cpp @ rust-port-baseline
 //
 // Copyright owned by the Transaction Processing Performance Council; see LICENSE in this crate.
 //
-// Distributions, value selections and date helpers. The routines the C++ baseline generator does not
+// Distributions, value selections and date helpers. The routines the DuckDB generator does not
 // call (`tpch_a_rnd`, `e_str`, `agg_str`, `julian`, `mk_ascdate`, `set_state`, `getopt`, file
 // helpers) are not ported: dbgen.cpp has its own appending versions of the ones it needs.
 

@@ -1,4 +1,4 @@
-//! A small version of cpp-baseline/src/storage/standard_buffer_manager.cpp @ rust-port-baseline.
+//! A small version of duckdb/src/storage/standard_buffer_manager.cpp @ rust-port-baseline.
 //!
 //! Keeps blocks read from a file in memory while the instance's [`BufferPool`] has room for them, and lets the
 //! pool evict those that nobody holds, least recently used first across all files. A pinned block is an

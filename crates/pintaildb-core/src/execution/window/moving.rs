@@ -1,4 +1,4 @@
-// cpp-baseline/extension/core_functions/aggregate/holistic/mode.cpp (`Window`) and `AggregateExecutor::IntersectFrames`
+// duckdb/extension/core_functions/aggregate/holistic/mode.cpp (`Window`) and `AggregateExecutor::IntersectFrames`
 // @ rust-port-baseline
 //
 //! Frames that go on from the one before by the rows that enter and leave, where EXCLUDE takes some out of their

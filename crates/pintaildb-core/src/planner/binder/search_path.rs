@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/catalog/catalog_search_path.cpp and
-// cpp-baseline/src/catalog/catalog_entry_retriever.cpp @ rust-port-baseline
+// Ported from duckdb/src/catalog/catalog_search_path.cpp and
+// duckdb/src/catalog/catalog_entry_retriever.cpp @ rust-port-baseline
 //
 //! Where names without a qualification are looked up. A statement that names an attached database runs in that
 //! database, but its own names still follow the connection's search path, which that database need not be on. Only
@@ -173,7 +173,7 @@ impl Binder<'_> {
 
     /// What qualifies `name` as an entry of the system catalog, which is in no other database.
     /// One qualified by a database is found there too: tools ask for `db.sqlite_master` and
-    /// `db.information_schema.tables`, which are the views of all databases. The C++ baseline has no such entry.
+    /// `db.information_schema.tables`, which are the views of all databases. DuckDB has no such entry.
     pub(super) fn system_qualification<'a>(&self, name: &'a QualifiedName) -> Vec<&'a str> {
         let mut parts: Vec<&str> = (name.qualification.iter().map(String::as_str))
             .filter(|part| !part.is_empty())
@@ -194,7 +194,7 @@ impl Binder<'_> {
 
     /// `CatalogEntryRetriever::GetEntry` of a name without a qualification: what `find` finds in the first schema on
     /// the search path that has it.
-    /// The body of a macro of an attached database looks in that database last. The C++ baseline does not, and gives an
+    /// The body of a macro of an attached database looks in that database last. DuckDB does not, and gives an
     /// error for a name that only that database has.
     pub(super) fn find_on_path<T>(&self, find: impl Fn(&SchemaCatalogEntry) -> Option<T>) -> Option<PathEntry<T>> {
         self.find_on_path_or_in(self.macro_database.as_deref(), find)
@@ -214,8 +214,8 @@ impl Binder<'_> {
                 other: None,
             })
         };
-        // the body of a trigger does not take what the connection that fires it has for what is in its database (the C++
-        // baseline does, where a temporary table comes first)
+        // the body of a trigger does not take what the connection that fires it has for what is in its database (DuckDB
+        // does, where a temporary table comes first)
         if let Some(session) = self.session.as_ref().filter(|session| session.trigger_body)
             && self.search_schema.is_none()
             && let Some(database) = self.database()

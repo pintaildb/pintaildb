@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/extension/tpch/tpch_extension.cpp (DbgenBind, DbgenFunction, PragmaTpchQuery),
-// DBGenWrapper::CreateTPCHSchema of cpp-baseline/extension/tpch/dbgen/dbgen.cpp,
-// cpp-baseline/extension/tpcds/tpcds_extension.cpp (DsdgenBind, DsdgenFunction, PragmaTpcdsQuery) and
-// DSDGenWrapper::CreateTPCDSSchema of cpp-baseline/extension/tpcds/dsdgen/dsdgen.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpch/tpch_extension.cpp (DbgenBind, DbgenFunction, PragmaTpchQuery),
+// DBGenWrapper::CreateTPCHSchema of duckdb/extension/tpch/dbgen/dbgen.cpp,
+// duckdb/extension/tpcds/tpcds_extension.cpp (DsdgenBind, DsdgenFunction, PragmaTpcdsQuery) and
+// DSDGenWrapper::CreateTPCDSSchema of duckdb/extension/tpcds/dsdgen/dsdgen.cpp @ rust-port-baseline
 //
 //! The statements of the TPC extensions that change the database or run a query: `CALL dbgen(...)`
 //! and `CALL dsdgen(...)`, which create the TPC-H and TPC-DS tables and fill them, and

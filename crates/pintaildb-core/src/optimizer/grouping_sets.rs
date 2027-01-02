@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/grouping_sets_optimizer.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/grouping_sets_optimizer.cpp @ rust-port-baseline
 //
 //! `GroupingSetsOptimizer`: an aggregate over several grouping sets (ROLLUP, CUBE, GROUPING SETS)
 //! becomes a UNION ALL of one aggregate per set. When its aggregates can combine their states,

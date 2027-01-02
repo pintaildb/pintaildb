@@ -1,8 +1,8 @@
-// Ported from the C++ baseline's aws extension (src/aws_secret.cpp, src/utils/utils.cpp,
-// src/create_aws_legacy_function_stubs.cpp), at the commit ../cpp-baseline pins in .github/config/extensions/aws.cmake.
+// Ported from DuckDB's aws extension (src/aws_secret.cpp, src/utils/utils.cpp,
+// src/create_aws_legacy_function_stubs.cpp), at the commit DuckDB pins in .github/config/extensions/aws.cmake.
 //
 //! The `credential_chain` secret provider of PintailDB (`CREATE SECRET (TYPE s3, PROVIDER credential_chain, CHAIN
-//! '...')`), a port of the C++ baseline's aws extension, built in. It finds AWS credentials where the AWS SDKs do:
+//! '...')`), a port of DuckDB's aws extension, built in. It finds AWS credentials where the AWS SDKs do:
 //! the environment, the shared config and credentials files and their profiles, `credential_process`, SSO (the token
 //! `aws sso login` caches), STS AssumeRole and AssumeRoleWithWebIdentity, the container endpoint (ECS, EKS Pod
 //! Identity) and the instance metadata (IMDSv2).

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/datetime/islamic.cpp and include/islamic.hpp @ rust-port-baseline
+// Ported from duckdb/extension/icu/datetime/islamic.cpp and include/islamic.hpp @ rust-port-baseline
 
 //! The Islamic (Hijri) calendars: the tabular civil one (`IslamicCivilCalendar`) and the one reckoned from the
 //! Thursday (`IslamicTBLACalendar`), the observed one in which a month starts when the new moon is first visible

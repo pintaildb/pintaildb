@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/virtual_file_system.cpp
+// Ported from duckdb/src/common/virtual_file_system.cpp
 // @ rust-port-baseline
 //
 //! `VirtualFileSystem`: the file system of a database instance, which gives each path to the file system that

@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/execution/operator/set/physical_cte.cpp,
-// cpp-baseline/src/execution/operator/scan/physical_column_data_scan.cpp (`BuildPipelines` of a CTE_SCAN) and
-// cpp-baseline/src/parallel/pipeline.cpp (`CanUseExternalInput`, `SelectExternalInputCandidates`,
+// Ported from duckdb/src/execution/operator/set/physical_cte.cpp,
+// duckdb/src/execution/operator/scan/physical_column_data_scan.cpp (`BuildPipelines` of a CTE_SCAN) and
+// duckdb/src/parallel/pipeline.cpp (`CanUseExternalInput`, `SelectExternalInputCandidates`,
 // `ResolveExternalInputs`) @ rust-port-baseline
 //
 //! How a materialized CTE hands its rows to the pipelines that scan it. A scan's pipeline that can

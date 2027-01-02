@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/main/client_context_execution.cpp (RefreshLoggerInternal, the logger of
-// EndQueryInternal), the logging settings of cpp-baseline/src/main/settings/custom_settings.cpp and
-// cpp-baseline/src/function/table/system/logging_utils.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/client_context_execution.cpp (RefreshLoggerInternal, the logger of
+// EndQueryInternal), the logging settings of duckdb/src/main/settings/custom_settings.cpp and
+// duckdb/src/function/table/system/logging_utils.cpp @ rust-port-baseline
 //
 //! What a connection does for the log: a logger per statement, the query log, the logging
 //! settings, and `enable_logging`, `disable_logging` and `truncate_pintaildb_logs`.

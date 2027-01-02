@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/file_system.cpp (`FileSystem::GetFileDescriptorLimit`,
+// Ported from duckdb/src/common/file_system.cpp (`FileSystem::GetFileDescriptorLimit`,
 // `GetFileDescriptorShare`) @ rust-port-baseline
 //
 //! How many files the process may hold open.

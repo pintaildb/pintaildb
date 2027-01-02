@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/http/http_retry_budget.cpp (`HTTPRetryBudget`: `BackoffMs`,
+// Ported from duckdb/src/main/http/http_retry_budget.cpp (`HTTPRetryBudget`: `BackoffMs`,
 // `TryParseRetryAfterMs`, `ConsumeAndWait`) @ rust-port-baseline
 //
 //! How often a request is sent again, and how long it waits before that. The waits are random, so that requests a
@@ -138,7 +138,7 @@ mod tests {
         }
     }
 
-    /// The baseline's own cases (`test_http_retry_budget.cpp`).
+    /// DuckDB's own cases (`test_http_retry_budget.cpp`).
     #[test]
     fn waits_are_random_within_a_growing_window() {
         let p = params(100, 4.0);

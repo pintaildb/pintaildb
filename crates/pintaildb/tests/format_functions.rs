@@ -1,5 +1,5 @@
 //! `format` and `printf` as fmt writes them. A FLOAT or a DECIMAL argument is taken as a DOUBLE, so
-//! a FLOAT prints digits that a cast to VARCHAR does not. The expected text comes from the C++ baseline v1.5.6.
+//! a FLOAT prints digits that a cast to VARCHAR does not. The expected text comes from DuckDB v1.5.6.
 
 use pintaildb::Database;
 
@@ -259,7 +259,7 @@ fn a_specifier_of_the_wrong_type_is_an_error() {
     }
 }
 
-/// The C++ baseline v1.5.6 printed this as unsigned; the baseline's `arg_converter` keeps the sign.
+/// DuckDB v1.5.6 printed this as unsigned; the pinned DuckDB's `arg_converter` keeps the sign.
 #[test]
 fn a_float_type_with_a_separator_keeps_an_integers_sign() {
     assert_eq!(text("SELECT printf('%,G|', -1)"), "-1|");

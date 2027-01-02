@@ -1,5 +1,5 @@
 //! `pintaildb.Relation`: a query built a step at a time (`pintaildb::Relation`, which is SQL text), bound when made, as
-//! The C++ baseline's Python relations are, and run on its connection when its rows are asked for.
+//! DuckDB's Python relations are, and run on its connection when its rows are asked for.
 
 use crate::arrow_io;
 use crate::error;
@@ -402,7 +402,7 @@ impl PyRelation {
     }
 }
 
-/// A table in box-drawing characters, as the C++ baseline prints a relation: names and types in the header, numbers aligned
+/// A table in box-drawing characters, as DuckDB prints a relation: names and types in the header, numbers aligned
 /// right. `more` adds a line saying there are more rows than shown.
 fn text_table(names: &[String], types: &[String], logical: &[LogicalType], rows: &[Vec<String>], more: bool) -> String {
     if names.is_empty() {
@@ -684,13 +684,13 @@ impl PyRelation {
         self.arrow(py, rows_per_batch)
     }
 
-    /// The same as `arrow` (the C++ baseline's newer name).
+    /// The same as `arrow` (DuckDB's newer name).
     #[pyo3(signature = (batch_size = 1000000))] // ARROW_BATCH_ROWS, as a literal so the signature Python sees shows it
     fn to_arrow_table<'py>(&self, py: Python<'py>, batch_size: usize) -> PyResult<Bound<'py, PyAny>> {
         self.arrow(py, batch_size)
     }
 
-    /// The same as `fetch_record_batch` (the C++ baseline's newer name).
+    /// The same as `fetch_record_batch` (DuckDB's newer name).
     #[pyo3(signature = (batch_size = 1000000))] // ARROW_BATCH_ROWS, as a literal so the signature Python sees shows it
     fn to_arrow_reader<'py>(&self, py: Python<'py>, batch_size: usize) -> PyResult<Bound<'py, PyAny>> {
         self.fetch_record_batch(py, batch_size)

@@ -1,9 +1,9 @@
-// Ported from cpp-baseline/src/include/pintaildb/common/operator/comparison_operators.hpp @ rust-port-baseline
+// Ported from duckdb/src/include/duckdb/common/operator/comparison_operators.hpp @ rust-port-baseline
 
 use crate::types::Interval;
 use std::cmp::Ordering;
 
-/// The C++ baseline's total order on stored values (`Equals` / `GreaterThan` and friends). It differs
+/// DuckDB's total order on stored values (`Equals` / `GreaterThan` and friends). It differs
 /// from Rust's `PartialOrd` only for floats: NaN equals NaN and is greater than every other
 /// value, and `-0.0 == 0.0`. Intervals compare in normalized form.
 pub trait DuckOrd: Copy {

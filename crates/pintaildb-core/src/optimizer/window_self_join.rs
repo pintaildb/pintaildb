@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/window_self_join.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/window_self_join.cpp @ rust-port-baseline
 //
 //! `WindowSelfJoinOptimizer` (`WINDOW_SELF_JOIN`): window aggregates whose frame is the whole
 //! partition are one value per partition. The window becomes a join of its input with an aggregate

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/dist.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/dist.cpp @ rust-port-baseline
 
 //! The distributions of `tpcds.idx`: named tables of values with sets of weights, from which the
 //! generator picks values at random (`pick_distribution`) or by row (`dist_member`).

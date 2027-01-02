@@ -1474,7 +1474,7 @@ engine in turn: the first run, then the median of 5 later ones. All results were
   and `max` by 8 groups. Work on the CPU's long `NOT IN` lists is under way apart from this branch.
 
 The laptop was in use, with a load of about 4 at the start and other programs at work, so differences of a few milliseconds mean little. The TPC-H file
-of the older measurements, `pt_sf10.db`, turned out to be last written by PintailDB 0.1.3, not by the C++ baseline as §12.4 and §12.5 said; on
+of the older measurements, `pt_sf10.db`, turned out to be last written by PintailDB 0.1.3, not by DuckDB as §12.4 and §12.5 said; on
 DuckDB's own file both queries take the same time.
 
 **Checks.** On macOS after the merge: clippy, the Metal tests and the unit tests of core and main pass, and the corpus with the GPU forced fails in the

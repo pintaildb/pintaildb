@@ -1,8 +1,8 @@
-// Ported from cpp-baseline/benchmark/benchmark_runner.cpp and interpreted_benchmark.cpp @ rust-port-baseline
+// Ported from duckdb/benchmark/benchmark_runner.cpp and interpreted_benchmark.cpp @ rust-port-baseline
 //
-//! A Rust port of the C++ baseline's benchmark runner. It reads the `.benchmark` files of a C++ baseline checkout
+//! A Rust port of DuckDB's benchmark runner. It reads the `.benchmark` files of a DuckDB checkout
 //! (`benchmark/micro`, `benchmark/tpch`, ...) and times them on any [`Engine`] of the sqllogictest
-//! crate: pintail, and with the `reference` feature the C++ baseline library, so that the two can be
+//! crate: pintail, and with the `reference` feature the DuckDB library, so that the two can be
 //! compared on the same queries.
 
 pub mod datagen;

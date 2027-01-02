@@ -1,4 +1,4 @@
-//! The scans of cpp-baseline/src/storage/compression/*.cpp @ rust-port-baseline: how a column segment's
+//! The scans of duckdb/src/storage/compression/*.cpp @ rust-port-baseline: how a column segment's
 //! bytes become values. Everything here comes from a file, so it is bounds-checked and reports a
 //! damaged file as an error, as C++ does since `CompressionSegmentReader`.
 //!
@@ -3010,7 +3010,7 @@ const ALP_CODEC: &str = "ALP";
 const ALP_VECTOR: &str = "ALP vector";
 
 /// The table at the end of an ALP or ALPRD segment: where each vector starts, last vector first.
-/// Yields the bytes of each vector. `codec` names it in what's reported, as the C++ baseline does.
+/// Yields the bytes of each vector. `codec` names it in what's reported, as DuckDB does.
 fn alp_vectors<'a>(
     segment: &'a [u8],
     count: usize,

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/include/dsdgen_schema.hpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/include/dsdgen_schema.hpp @ rust-port-baseline
 // Generated from the C++ header; do not edit by hand.
 
 //! The columns, types and primary keys of the 24 TPC-DS tables, in table-number order.

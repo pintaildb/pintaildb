@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/scalar_function-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/scalar_function-c.cpp @ rust-port-baseline
 
 //! User-defined scalar functions (`pintaildb_scalar_function`, `pintaildb_scalar_function_set`).
 //!

@@ -1,5 +1,5 @@
-// Ported from cpp-baseline-httpfs/src/s3/s3_url.cpp and cpp-baseline/src/common/string_util.cpp (`URLEncode`, `URLDecode`), at
-// the commit ../cpp-baseline pins (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
+// Ported from duckdb-httpfs/src/s3/s3_url.cpp and duckdb/src/common/string_util.cpp (`URLEncode`, `URLDecode`), at
+// the commit DuckDB pins (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
 //
 //! An S3 URL taken apart (`ParsedS3Url`): its bucket and key, and the host and encoded path a request for it goes to,
 //! path-style (`host/bucket/key`) or virtual-hosted (`bucket.host/key`). URL parameters (`?s3_region=...`) are

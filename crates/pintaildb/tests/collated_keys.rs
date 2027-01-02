@@ -16,7 +16,7 @@ fn rows(connection: &mut Connection, sql: &str) -> String {
         .join(" ")
 }
 
-/// Queries and their results, which are those of version 0.2.1 and of the C++ baseline.
+/// Queries and their results, which are those of version 0.2.1 and of DuckDB.
 const QUERIES: &[(&str, &str)] = &[
     ("SELECT count(*), sum(n) FROM a JOIN b ON a.p = b.k", "18,39"),
     ("SELECT count(*), sum(n) FROM a JOIN b ON a.c = b.k", "18,39"),

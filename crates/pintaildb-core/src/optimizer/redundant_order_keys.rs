@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/remove_redundant_order_keys.cpp and
+// Ported from duckdb/src/optimizer/remove_redundant_order_keys.cpp and
 // apply_functional_dependencies.cpp @ rust-port-baseline
 //
 //! `RemoveRedundantOrderKeys` (`ApplyFunctionalDependencies`): sort keys that the keys before them

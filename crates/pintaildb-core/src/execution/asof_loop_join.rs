@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/execution/physical_plan/plan_asof_join.cpp @ rust-port-baseline
+// Ported from duckdb/src/execution/physical_plan/plan_asof_join.cpp @ rust-port-baseline
 //
 //! `PhysicalPlanGenerator::PlanAsOfLoopJoin`: an ASOF join of a small left side, or one with a predicate besides its
 //! comparisons, as a nested loop join of the right side with the left one numbered by a streaming `row_number`, whose

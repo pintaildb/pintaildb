@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/tools/shell/shell.cpp (linenoise_completion) and
-// cpp-baseline/tools/shell/linenoise/linenoise.cpp (TabComplete, CompleteLine) @ rust-port-baseline
+// Ported from duckdb/tools/shell/shell.cpp (linenoise_completion) and
+// duckdb/tools/shell/linenoise/linenoise.cpp (TabComplete, CompleteLine) @ rust-port-baseline
 //
 //! Tab completion: a dot command completes from the command table, SQL from `sql_auto_complete`
 //! on the shell's own connection.

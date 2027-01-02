@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/main/client_context.cpp (statement routing) and
-// cpp-baseline/src/catalog/catalog_entry/trigger_catalog_entry.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/client_context.cpp (statement routing) and
+// duckdb/src/catalog/catalog_entry/trigger_catalog_entry.cpp @ rust-port-baseline
 //
 //! The names of the tables a parsed statement refers to: for routing a statement to the database
 //! it reads, and for the dependencies of a trigger body. They live here rather than in `client`

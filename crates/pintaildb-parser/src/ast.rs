@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/src/parser/{expression,query_node,tableref,statement}/*.cpp and the ToString
-// templates in cpp-baseline/src/include/pintaildb/parser/expression/*.hpp @ rust-port-baseline
+// Ported from duckdb/src/parser/{expression,query_node,tableref,statement}/*.cpp and the ToString
+// templates in duckdb/src/include/duckdb/parser/expression/*.hpp @ rust-port-baseline
 //
-//! The parsed (unbound) AST and its SQL rendering. `Display` reproduces the C++ baseline's `ToString`, so
+//! The parsed (unbound) AST and its SQL rendering. `Display` reproduces DuckDB's `ToString`, so
 //! rendering a statement and parsing it again yields the same tree.
 
 use crate::keywords;
@@ -881,7 +881,7 @@ impl Display for TypeExpr {
     }
 }
 
-/// Whether `name` is one of the C++ baseline's built-in type names (`DefaultTypeGenerator::GetDefaultType`),
+/// Whether `name` is one of DuckDB's built-in type names (`DefaultTypeGenerator::GetDefaultType`),
 /// other than NULL.
 pub fn is_builtin_type_name(name: &str) -> bool {
     const BUILTIN: &[&str] = &[
@@ -1891,7 +1891,7 @@ pub enum InsertValues {
 pub struct InsertStatement {
     pub cte_map: CteMap,
     pub table: QualifiedName,
-    /// The target's alias; like the C++ baseline, only kept when there is a conflict clause.
+    /// The target's alias; like DuckDB, only kept when there is a conflict clause.
     pub table_alias: Option<String>,
     pub by_name: bool,
     pub columns: Vec<String>,
@@ -3673,7 +3673,7 @@ pub struct MergeStatement {
     pub source: Box<TableRef>,
     pub join_condition: Option<Box<Expr>>,
     pub using_columns: Vec<String>,
-    /// Actions in the order written; rendered grouped by condition, as the C++ baseline stores them.
+    /// Actions in the order written; rendered grouped by condition, as DuckDB stores them.
     pub actions: Vec<(MergeCondition, MergeAction)>,
     pub returning: Vec<Expr>,
 }

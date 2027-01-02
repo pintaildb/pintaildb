@@ -1,5 +1,5 @@
 // Ported from azure-ext/src/azure_dfs_filesystem.cpp (`AzureDfsStorageFileSystem`, `AzureDfsStorageFileHandle`,
-// `Walk`), at the commit cpp-baseline/.github/config/extensions/azure.cmake pins @ rust-port-baseline
+// `Walk`), at the commit duckdb/.github/config/extensions/azure.cmake pins @ rust-port-baseline
 //
 //! [`AzureDfsFileSystem`]: `abfss://` and `abfs://` paths, files of an ADLS Gen2 (hierarchical namespace) account,
 //! on its `dfs` endpoint. A file opens with its properties (HEAD; `x-ms-resource-type` tells a directory), reads

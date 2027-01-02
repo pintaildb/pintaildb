@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 enum EngineKind {
     /// The Rust engine under development.
     Pintail,
-    /// The C++ baseline library (requires the `reference` cargo feature).
+    /// The DuckDB library (requires the `reference` cargo feature).
     Reference,
 }
 
@@ -24,23 +24,23 @@ enum EngineKind {
 enum DiffKind {
     /// pintail with the optimizer off, like `PRAGMA enable_verification`.
     Unoptimized,
-    /// The C++ baseline library (requires the `reference` cargo feature).
+    /// The DuckDB library (requires the `reference` cargo feature).
     Reference,
 }
 
-/// Runs the C++ baseline's sqllogictest corpus against pintail or the C++ reference engine.
+/// Runs DuckDB's sqllogictest corpus against pintail or the C++ reference engine.
 #[derive(Debug, Parser)]
 #[command(version)]
 struct Args {
-    /// Test files, directories, or substrings to select (relative to the C++ baseline checkout).
+    /// Test files, directories, or substrings to select (relative to the DuckDB checkout).
     /// Defaults to every `.test` file under `test/`.
     patterns: Vec<String>,
 
     #[arg(long, value_enum, default_value = "pintail")]
     engine: EngineKind,
 
-    /// Path to the C++ baseline checkout that holds the test corpus and its data files.
-    #[arg(long, default_value = "../cpp-baseline")]
+    /// Path to the DuckDB checkout that holds the test corpus and its data files.
+    #[arg(long, default_value = "../duckdb-pinned")]
     baseline_root: PathBuf,
 
     /// Also run `.test_slow` files.
@@ -164,7 +164,7 @@ fn engine(kind: EngineKind) -> Result<(Box<dyn Engine>, String), String> {
             use sqllogictest::engine::ReferenceEngine;
             Ok((
                 Box::new(ReferenceEngine),
-                format!("C++ baseline {}", ReferenceEngine::version()),
+                format!("DuckDB {}", ReferenceEngine::version()),
             ))
         }
         #[cfg(not(feature = "reference-api"))]
@@ -268,7 +268,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // Output paths are relative to where the user ran us, not the C++ baseline checkout.
+    // Output paths are relative to where the user ran us, not the DuckDB checkout.
     let cwd = std::env::current_dir().expect("current directory");
     let resolve = |p: &Option<PathBuf>| p.as_ref().map(|p| cwd.join(p));
     let diff_out = resolve(&args.diff_out);
@@ -316,7 +316,7 @@ fn main() -> ExitCode {
         eprintln!("error: no test files matched");
         return ExitCode::from(2);
     }
-    // Test files reference data with paths relative to the C++ baseline checkout.
+    // Test files reference data with paths relative to the DuckDB checkout.
     std::env::set_current_dir(&root).expect("enter PintailDB checkout");
 
     let config = RunConfig {

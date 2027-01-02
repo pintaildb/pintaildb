@@ -1,5 +1,5 @@
-//! Ported from cpp-baseline/src/execution/index/art/art.cpp (`Checkpoint`, `SerializeToWAL`) and
-//! cpp-baseline/src/catalog/catalog_entry/duck_table_entry.cpp (`GetIndexInfo`) @ rust-port-baseline.
+//! Ported from duckdb/src/execution/index/art/art.cpp (`Checkpoint`, `SerializeToWAL`) and
+//! duckdb/src/catalog/catalog_entry/duck_table_entry.cpp (`GetIndexInfo`) @ rust-port-baseline.
 //!
 //! The ARTs of a file. C++ keeps them with the table and writes out what changed; here tables
 //! change by being rewritten, so each checkpoint builds them from the rows it writes. Nothing reads

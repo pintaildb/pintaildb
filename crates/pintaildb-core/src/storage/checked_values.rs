@@ -1,4 +1,4 @@
-//! Ported from `EnumType::VerifyValues` of newer versions of the C++ baseline.
+//! Ported from `EnumType::VerifyValues` of newer versions of DuckDB.
 //!
 //! What a damaged file has as an ENUM: a number that no value of the type has. Everything that reads an ENUM looks its
 //! value up by the number, so the numbers are checked as they come out of the file.

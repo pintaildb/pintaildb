@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpch/tpch_extension.cpp and cpp-baseline/extension/tpcds/tpcds_extension.cpp
+// Ported from duckdb/extension/tpch/tpch_extension.cpp and duckdb/extension/tpcds/tpcds_extension.cpp
 // @ rust-port-baseline
 //
 //! The table functions of the `tpch` and `tpcds` extensions that only return text:

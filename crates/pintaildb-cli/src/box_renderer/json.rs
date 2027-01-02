@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/box_renderer.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/box_renderer.cpp @ rust-port-baseline
 //
 //! `JSONParser` / `JSONFormatter`: pretty-printing a nested or JSON value over several lines when its
 //! column is too narrow for it.

@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/execution/aggregate_hashtable.cpp (`GroupedAggregateHashTable`) and
-// cpp-baseline/src/include/pintaildb/execution/ht_entry.hpp @ rust-port-baseline
+// Ported from duckdb/src/execution/aggregate_hashtable.cpp (`GroupedAggregateHashTable`) and
+// duckdb/src/include/duckdb/execution/ht_entry.hpp @ rust-port-baseline
 //
 //! The groups of an aggregate in a hash table over rows of the row format: a row's groups are found by the hash
 //! of their columns and a comparison of the columns with the rows of the table, so no key of all of them is made.

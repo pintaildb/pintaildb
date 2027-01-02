@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/parallel/task_scheduler.cpp (`TaskScheduler`) @ rust-port-baseline
+// Ported from duckdb/src/parallel/task_scheduler.cpp (`TaskScheduler`) @ rust-port-baseline
 //
 //! The threads queries run their parallel work on (`TaskScheduler`'s threads): started once, the first time a query
 //! asks for them, and kept for every query after, as C++ keeps its scheduler's threads. Starting threads for each

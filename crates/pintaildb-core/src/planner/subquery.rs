@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/planner/subquery/flatten_dependent_join.cpp,
-// cpp-baseline/src/planner/subquery/rewrite_correlated_expressions.cpp and
-// cpp-baseline/src/planner/binder/query_node/plan_subquery.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/subquery/flatten_dependent_join.cpp,
+// duckdb/src/planner/subquery/rewrite_correlated_expressions.cpp and
+// duckdb/src/planner/binder/query_node/plan_subquery.cpp @ rust-port-baseline
 //
 //! Flattening correlated subqueries ("Unnesting Arbitrary Subqueries"): a subquery in a filter or a
 //! projection becomes a duplicate eliminated join. The distinct values of its correlated columns

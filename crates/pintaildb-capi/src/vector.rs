@@ -1,11 +1,11 @@
-// Ported from cpp-baseline/src/main/capi/v1/data_chunk-c.cpp and helper-c.cpp (PrepareCAPIVector) @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/data_chunk-c.cpp and helper-c.cpp (PrepareCAPIVector) @ rust-port-baseline
 
 //! `pintaildb_data_chunk`, `pintaildb_vector` and the validity masks C reads and writes through them.
 //!
 //! A chunk handle owns a `DataChunk`; a vector handle points to a `Vector`, owned by a chunk (or by the vector
 //! it is a child of) or, from `pintaildb_create_vector`, by the handle itself. C reads and writes the vector's
 //! values through the pointer `pintaildb_vector_get_data` gives, in the layout of the vector's physical type, which
-//! pintail keeps the same as the C++ baseline's.
+//! pintail keeps the same as DuckDB's.
 
 use crate::ffi::{self, Handle};
 use crate::types::*;

@@ -1,9 +1,9 @@
-// Ported from cpp-baseline/src/execution/expression_executor.cpp and
-// cpp-baseline/src/execution/expression_executor/execute_{cast,comparison,conjunction,constant,
+// Ported from duckdb/src/execution/expression_executor.cpp and
+// duckdb/src/execution/expression_executor/execute_{cast,comparison,conjunction,constant,
 // function,operator,reference}.cpp @ rust-port-baseline
 //
 //! Evaluates bound expressions over a chunk of rows, a vector at a time. Filters evaluate
-//! their condition and keep the rows where it is true (the C++ baseline's specialized `Select` paths
+//! their condition and keep the rows where it is true (DuckDB's specialized `Select` paths
 //! are a later optimization).
 
 use super::conjunction::{self, AsSelection, Keep};

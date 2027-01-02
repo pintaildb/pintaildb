@@ -1,4 +1,4 @@
-// Ported from what the C++ baseline's aws extension (src/aws_secret.cpp, at the commit ../cpp-baseline pins in
+// Ported from what DuckDB's aws extension (src/aws_secret.cpp, at the commit DuckDB pins in
 // .github/config/extensions/aws.cmake) uses of the AWS SDK for C++: `EnvironmentAWSCredentialsProvider`,
 // `ProfileConfigFileAWSCredentialsProvider`, `ProcessCredentialsProvider`, `SSOCredentialsProvider`,
 // `STSAssumeRoleCredentialsProvider`, `STSAssumeRoleWebIdentityCredentialsProvider`,

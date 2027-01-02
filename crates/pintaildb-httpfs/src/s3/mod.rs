@@ -1,6 +1,6 @@
-// Ported from cpp-baseline-httpfs/src/s3/s3fs.cpp, s3_request.cpp (`S3FileSystem::HeadRequest`, `GetRangeRequest`,
+// Ported from duckdb-httpfs/src/s3/s3fs.cpp, s3_request.cpp (`S3FileSystem::HeadRequest`, `GetRangeRequest`,
 // `S3RequestExecutor::Run`'s region correction, `S3RequestUtil::GetError`) and s3_list.cpp (`S3GlobResult`,
-// `AWSListObjectV2`), s3_delete.cpp (`RemoveFile`, `RemoveFiles`), at the commit ../cpp-baseline pins (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
+// `AWSListObjectV2`), s3_delete.cpp (`RemoveFile`, `RemoveFiles`), at the commit DuckDB pins (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
 //
 //! [`S3FileSystem`]: `s3://`, `s3a://`, `s3n://`, `gcs://`, `gs://` and `r2://` files.
 //! Each request is signed with the credentials of the best secret for the path, or the `s3_*` settings, or the

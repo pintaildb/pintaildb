@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/cse_optimizer.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/cse_optimizer.cpp @ rust-port-baseline
 //
 //! `CommonSubExpressionOptimizer`: an expression that a projection or an aggregate computes more than
 //! once goes into a new projection below it, computed once there, and is read from it. The new

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/join_elimination.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/join_elimination.cpp @ rust-port-baseline
 //
 //! `JoinElimination`: a LEFT (or RIGHT, or SINGLE) join whose inner side nothing reads goes away
 //! when it gives each outer row exactly once: when the join keys cover a set of columns that is

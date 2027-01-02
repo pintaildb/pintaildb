@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/parser/keyword_helper.cpp (SQLIdentifier::ToString) @ rust-port-baseline
+// Ported from duckdb/src/parser/keyword_helper.cpp (SQLIdentifier::ToString) @ rust-port-baseline
 
 use std::sync::OnceLock;
 

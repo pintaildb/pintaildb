@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/statistics_propagator.cpp and cpp-baseline/src/optimizer/statistics/
+// Ported from duckdb/src/optimizer/statistics_propagator.cpp and duckdb/src/optimizer/statistics/
 // {expression,operator}/*.cpp @ rust-port-baseline
 //
 //! `StatisticsPropagator`: what is known about the columns of a plan, from the rows of its tables

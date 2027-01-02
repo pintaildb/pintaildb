@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/function/cast/variant/from_variant.cpp and
-// cpp-baseline/src/function/scalar/variant/{variant_extract,variant_typeof,variant_keys,
+// Ported from duckdb/src/function/cast/variant/from_variant.cpp and
+// duckdb/src/function/scalar/variant/{variant_extract,variant_typeof,variant_keys,
 // variant_array_length}.cpp @ rust-port-baseline
 //
 //! Casts from VARIANT and the functions on it, value by value.
@@ -51,7 +51,7 @@ fn decode(value: &Value) -> Result<VariantNode> {
 type Conversion<T> = std::result::Result<T, Failure>;
 
 enum Failure {
-    /// The C++ baseline's sentence, which ends in "to '<target>'" at the top.
+    /// DuckDB's sentence, which ends in "to '<target>'" at the top.
     Message(String),
     Error(Error),
 }
@@ -491,7 +491,7 @@ pub fn bind_variant_function(name: &str, children: Vec<BoundExpr>) -> Result<Bou
     }
 }
 
-// Ported from cpp-baseline/src/function/scalar/variant/{variant_path_function,variant_bind_utils,variant_exists,
+// Ported from duckdb/src/function/scalar/variant/{variant_path_function,variant_bind_utils,variant_exists,
 // variant_extract_string,variant_array_length}.cpp @ rust-port-baseline
 
 /// `VariantPathFunction::CreateFunctionSet` + `VariantBindUtils::VariantPathBind`: a function of a VARIANT at a path
@@ -683,7 +683,7 @@ fn variant_bytes_to_variant(args: &DataChunk, result: &mut Vector) -> Result<()>
     })
 }
 
-// Ported from cpp-baseline/src/function/scalar/variant/{variant_contains,variant_comparator}.cpp
+// Ported from duckdb/src/function/scalar/variant/{variant_contains,variant_comparator}.cpp
 
 /// `GetVariantComparisonType` with the value it compares by: numbers by their decimal digits,
 /// reals as doubles with every NaN alike, times and timestamps as nanoseconds.

@@ -1,4 +1,4 @@
-//! The types that a file lists with a table are where it says: the C++ baseline opens no file with one that isn't.
+//! The types that a file lists with a table are where it says: DuckDB opens no file with one that isn't.
 
 use pintaildb_core::storage::block_manager::SingleFileBlockManager;
 use pintaildb_core::storage::buffer_manager::BufferManager;

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/parquet/parquet_geometry.cpp, include/parquet_geometry.hpp, the GEOMETRY case of
+// Ported from duckdb/extension/parquet/parquet_geometry.cpp, include/parquet_geometry.hpp, the GEOMETRY case of
 // ParquetWriter::SetSchemaProperties (parquet_writer.cpp) and GeoStatisticsState::WriteGeoStats
 // (include/writer/parquet_write_stats.hpp) @ rust-port-baseline
 //

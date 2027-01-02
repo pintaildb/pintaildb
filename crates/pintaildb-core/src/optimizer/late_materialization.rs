@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/optimizer/late_materialization.cpp and
-// cpp-baseline/src/optimizer/late_materialization_helper.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/late_materialization.cpp and
+// duckdb/src/optimizer/late_materialization_helper.cpp @ rust-port-baseline
 //
 //! `LateMaterialization` (`LATE_MATERIALIZATION`): a Top-N, LIMIT or SAMPLE over a scan that only
 //! needs a few of the scan's columns to pick its rows reads just those and the `rowid`. A SEMI join

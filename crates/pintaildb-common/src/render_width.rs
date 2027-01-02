@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/third_party/utf8proc/utf8proc_wrapper.cpp @ rust-port-baseline
+// Ported from duckdb/third_party/utf8proc/utf8proc_wrapper.cpp @ rust-port-baseline
 //
 //! The render widths and grapheme clusters the box renderers need (`Utf8Proc::RenderWidth`,
 //! `Utf8Proc::NextGraphemeCluster`).

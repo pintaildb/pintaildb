@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/function/cast/{default_casts,numeric_casts,string_cast,
-// vector_cast_helpers}.cpp and cpp-baseline/src/include/pintaildb/common/operator/{numeric_cast,
+// Ported from duckdb/src/function/cast/{default_casts,numeric_casts,string_cast,
+// vector_cast_helpers}.cpp and duckdb/src/include/duckdb/common/operator/{numeric_cast,
 // integer_cast_operator,cast_operators}.hpp @ rust-port-baseline
 //
 //! Vector casts (`CastFunctionSet::GetCastFunction` + the default cast functions): between the
@@ -691,7 +691,7 @@ fn any_double(input: &[u8]) -> Option<f64> {
         return None;
     }
     let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
-    // Rust also accepts "infinity"; the C++ baseline does too, but not other words or hex floats
+    // Rust also accepts "infinity"; DuckDB does too, but not other words or hex floats
     if unsigned.bytes().next().is_some_and(|c| c.is_ascii_alphabetic())
         && !["inf", "infinity", "nan"]
             .iter()
@@ -2281,7 +2281,7 @@ mod tests {
         assert_eq!(i8::from_number(Number::Double(-128.4)), Some(-128));
         assert_eq!(i64::from_number(Number::Double(f64::NAN)), None);
         assert_eq!(f32::from_number(Number::Double(1e300)), None);
-        // (U)HUGEINT rounds to FLOAT once, like the C++ baseline: 2^64 - 2^40 + 1 is nearest to 2^64 - 2^40
+        // (U)HUGEINT rounds to FLOAT once, like DuckDB: 2^64 - 2^40 + 1 is nearest to 2^64 - 2^40
         let below = 18446742974197923840i128;
         assert_eq!(f32::from_number(Number::Int(below + 1)), Some(below as f32));
         assert_eq!(below as f32 as f64, 18446742974197923840.0);

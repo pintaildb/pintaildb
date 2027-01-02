@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/logical_types-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/logical_types-c.cpp @ rust-port-baseline
 
 //! `pintaildb_logical_type`: a handle to a `LogicalType`.
 

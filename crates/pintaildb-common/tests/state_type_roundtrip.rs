@@ -39,7 +39,7 @@ fn an_argument_of_any_type_is_read_as_the_type_of_the_values() {
     }
 }
 
-/// The type of `string_agg(VARCHAR, '-') EXPORT_STATE` in a file of the C++ baseline: a TYPE is the type, and a
+/// The type of `string_agg(VARCHAR, '-') EXPORT_STATE` in a file of DuckDB: a TYPE is the type, and a
 /// VARIANT the STRUCT that holds it.
 const STATE_OF_CPP: &str = "\
      64001965000164000165000f4147475245474154455f535441544567000165000200000a706172616d65746572730100640064006565\
@@ -83,7 +83,7 @@ fn states_of_the_baseline_and_of_older_files() {
         assert_eq!(function, "string_agg");
         assert_eq!(arguments, [LogicalType::VARCHAR, LogicalType::VARCHAR]);
         assert_eq!(ty.aggregate_state_constants(), [None, Some(Value::varchar("-"))]);
-        // written, it has the parts of the baseline's, whose properties come in no fixed order
+        // written, it has the parts of DuckDB's, whose properties come in no fixed order
         let mut written = BinarySerializer::serialize(&ty, SerializationOptions::default());
         let mut expected = bytes_of(STATE_OF_CPP);
         written.sort_unstable();

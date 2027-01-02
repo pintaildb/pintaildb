@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/parser/peg/transformer/transform_match_recognize.cpp @ rust-port-baseline
+// Ported from duckdb/src/parser/peg/transformer/transform_match_recognize.cpp @ rust-port-baseline
 //
 //! MATCH_RECOGNIZE: row pattern recognition over a table.
 

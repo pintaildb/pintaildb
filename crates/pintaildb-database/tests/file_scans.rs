@@ -1,4 +1,4 @@
-//! Queries over a database file that C++ baseline wrote: they read what they need of the file, and
+//! Queries over a database file that DuckDB wrote: they read what they need of the file, and
 //! keep the tables in it. Moved from `pintaildb-core`'s storage tests, as they run SQL end to end.
 
 use pintaildb_database::{ClientContext, DatabaseInstance};

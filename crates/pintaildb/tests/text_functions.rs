@@ -1,6 +1,6 @@
 //! `upper`, `lower`, `reverse`, `trim`, `hex` of integers, `unhex`, `from_base64` and `decode`, where characters change
 //! their length or what counts as a space or a character matters, and over the kinds of vectors an argument comes in. The
-//! expected text comes from the C++ baseline v2.0.1.
+//! expected text comes from DuckDB v2.0.1.
 
 use pintaildb::Database;
 

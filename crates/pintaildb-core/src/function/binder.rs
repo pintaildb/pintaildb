@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/function/{function_binder,function_binder_result}.cpp and
+// Ported from duckdb/src/function/{function_binder,function_binder_result}.cpp and
 // ExpressionBinder::GetExpressionReturnType @ rust-port-baseline
 //
 //! Overload resolution (`FunctionBinder`): every overload whose parameters all accept the
@@ -82,7 +82,7 @@ fn match_overload(parameters: &[LogicalType], arguments: &[LogicalType]) -> Opti
     Some(if has_unknown_argument { 0 } else { cost })
 }
 
-/// `FunctionBinder::SelectFunction`: the cheapest overload, or the error the C++ baseline reports.
+/// `FunctionBinder::SelectFunction`: the cheapest overload, or the error DuckDB reports.
 pub fn select_function(set: &ScalarFunctionSet, arguments: &[LogicalType]) -> Result<Arc<ScalarFunction>> {
     select_overload(&set.name, &set.functions, |f| &f.arguments, arguments)
 }

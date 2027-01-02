@@ -1,6 +1,6 @@
 #!/bin/sh
-# Writes the database files of ../read_database_file.rs with the real the C++ baseline, and what it reads from
-# them, so that the test compares pintail with the C++ baseline and not with itself.
+# Writes the database files of ../read_database_file.rs with the real DuckDB, and what it reads from
+# them, so that the test compares pintail with DuckDB and not with itself.
 #
 #   PINTAILDB=/path/to/pintaildb crates/pintaildb/tests/fixtures/generate.sh
 set -eu
@@ -64,7 +64,7 @@ INSERT INTO constant SELECT 42, NULL, NULL FROM range(3000);
 CHECKPOINT;
 SQL
 
-# The C++ baseline bitpacks 32-bit and wider values only in blocks of the default size.
+# DuckDB bitpacks 32-bit and wider values only in blocks of the default size.
 "$PINTAILDB" <<SQL
 ATTACH 'bitpacked.db';
 USE bitpacked;
@@ -78,7 +78,7 @@ INSERT INTO groups SELECT CASE WHEN i < 2048 THEN 7 ELSE i END, CASE WHEN i % 2 
 CHECKPOINT;
 SQL
 
-# Floats: the C++ baseline uses ALP and ALPRD only in blocks of the default size. Then what is new since v1.0.
+# Floats: DuckDB uses ALP and ALPRD only in blocks of the default size. Then what is new since v1.0.
 "$PINTAILDB" <<SQL
 ATTACH 'floats.db';
 USE floats;
@@ -232,7 +232,7 @@ rm -f parsed_v200.db
 rm -rf "$scratch"
 
 # Changes that are only in a write-ahead log. Opening a file for writing replays its log and
-# removes it, and 1.5.6 can't replay a logged index read-only, so the C++ baseline reads a copy. What it reads
+# removes it, and 1.5.6 can't replay a logged index read-only, so DuckDB reads a copy. What it reads
 # is what pintail has to read from all three files.
 wal_tables="kept logged_schema.fresh constants repeated bulk logged_view"
 for version in v1.0.0 v1.5.0; do

@@ -1,4 +1,4 @@
-//! Ported from cpp-baseline/src/storage/checkpoint_manager.cpp, checkpoint/table_data_reader.cpp and
+//! Ported from duckdb/src/storage/checkpoint_manager.cpp, checkpoint/table_data_reader.cpp and
 //! table/row_group.cpp @ rust-port-baseline.
 //!
 //! Reads what the last checkpoint left: the catalog and, per table, where its row groups are.

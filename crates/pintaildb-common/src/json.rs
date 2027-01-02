@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/json (yyjson's reader and writer) @ rust-port-baseline
+// Ported from duckdb/extension/json (yyjson's reader and writer) @ rust-port-baseline
 //
 //! A parsed JSON value, as yyjson reads and writes it: NaN, Infinity and trailing commas are read.
 

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/include/pintaildb/common/vector_operations/{unary,binary,scalar}_executor.hpp
+// Ported from duckdb/src/include/duckdb/common/vector_operations/{unary,binary,scalar}_executor.hpp
 // @ rust-port-baseline
 //
 // Executors apply a scalar function to every row of one or two vectors, handling the vector

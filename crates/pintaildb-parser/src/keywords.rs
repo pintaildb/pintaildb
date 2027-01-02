@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/parser/peg/keyword_helper/default_keyword_maps.cpp and the keyword maps
+// Ported from duckdb/src/parser/peg/keyword_helper/default_keyword_maps.cpp and the keyword maps
 // that scripts/parser/inline_grammar.py generates @ rust-port-baseline
 
 use std::collections::HashMap;

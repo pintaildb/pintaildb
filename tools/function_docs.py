@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The descriptions and examples of the built-in functions, and the manual's function reference.
 
-    python3 tools/function_docs.py import [../cpp-baseline]
-        Reads the C++ baseline's functions.json files into
+    python3 tools/function_docs.py import [../duckdb-pinned]
+        Reads DuckDB's functions.json files into
         crates/pintaildb-core/src/function/descriptions.json, the file to edit from then on. Names are
         renamed as tools/sqllogictest/names.tsv says. Entries already in descriptions.json are kept as
         they are (edits win); only functions it lacks are added.
@@ -49,11 +49,11 @@ GROUPS = {
 
 
 def renamer():
-    """A function that renames the baseline's names in a text, from names.tsv, and its project name."""
+    """A function that renames DuckDB's names in a text, from names.tsv, and its project name."""
     pairs = []
     with open(NAMES, encoding='utf-8') as f:
         rows = csv.reader(f, delimiter='\t')
-        next(rows)  # the header: the baseline's name, ours, occurrences
+        next(rows)  # the header: DuckDB's name, ours, occurrences
         for row in rows:
             if len(row) >= 2 and row[0] != row[1]:
                 pairs.append((row[0], row[1]))
@@ -112,7 +112,7 @@ def lines_of(record):
 
 
 def descriptions_of(record, rename):
-    """`FillFunctionDescriptions`: the descriptions the C++ baseline attaches to the function (the alias
+    """`FillFunctionDescriptions`: the descriptions DuckDB attaches to the function (the alias
     filter of the examples is applied per name, by `rust`)."""
     parameter_line, description_line, examples_line, category_line = lines_of(record)
     variants = getline_split(parameter_line, '\1') or ['']
@@ -140,7 +140,7 @@ def do_import(baseline):
     entries, imported = {}, {}
     if DATA.exists():
         entries = {e['name']: e for e in json.loads(DATA.read_text(encoding='utf-8'))}
-    # in the order the baseline registers them: its core functions, then the core_functions extension
+    # in the order DuckDB registers them: its core functions, then the core_functions extension
     files = sorted(baseline.glob('src/function/**/functions.json')) + \
         sorted(baseline.glob('extension/core_functions/**/functions.json'))
     for path in files:
@@ -220,7 +220,7 @@ def main():
     if len(sys.argv) < 2 or sys.argv[1] not in ('import', 'rust', 'pages'):
         sys.exit(__doc__)
     if sys.argv[1] == 'import':
-        do_import(Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT.parent / 'cpp-baseline')
+        do_import(Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT.parent / 'duckdb')
     elif sys.argv[1] == 'rust':
         do_rust()
     else:

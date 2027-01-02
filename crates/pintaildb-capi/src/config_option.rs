@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/config_options-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/config_options-c.cpp @ rust-port-baseline
 
 //! Configuration options a client registers (`pintaildb_config_option`): what the setters set, registered on the
 //! database of a connection as an extension option (`DBConfig::AddExtensionOption`), which SET, RESET,

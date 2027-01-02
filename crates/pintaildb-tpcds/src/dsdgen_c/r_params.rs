@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/r_params.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/r_params.cpp @ rust-port-baseline
 
 //! The generator's parameters. The C code keeps them as strings in `params[]`, looked up by name
 //! (`get_int("PARALLEL")`, ...); the port keeps the handful the generator reads as typed fields,

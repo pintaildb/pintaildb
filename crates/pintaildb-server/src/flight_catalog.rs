@@ -92,7 +92,7 @@ pub(crate) fn foreign_keys(side: KeySide<'_>) -> String {
             (conditions, "5, 6, 7, 10, 9")
         }
     };
-    // The C++ baseline's foreign keys take no ON UPDATE or ON DELETE action: a change that breaks one fails
+    // DuckDB's foreign keys take no ON UPDATE or ON DELETE action: a change that breaks one fails
     let keys = FOREIGN_KEYS.replace("{rule}", &(UpdateDeleteRules::NoAction as i32).to_string());
     format!(
         "SELECT * FROM ({keys}) WHERE {} ORDER BY {order}",

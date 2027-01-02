@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/optimizer/join_order/{join_order_optimizer,relation_manager,
+// Ported from duckdb/src/optimizer/join_order/{join_order_optimizer,relation_manager,
 // query_graph_manager,query_graph,plan_enumerator,cardinality_estimator,cost_model}.cpp and
-// cpp-baseline/src/optimizer/build_probe_side_optimizer.cpp @ rust-port-baseline
+// duckdb/src/optimizer/build_probe_side_optimizer.cpp @ rust-port-baseline
 //
 //! `JoinOrderOptimizer`: picks the order of a tree of inner joins and cross products. The operands
 //! of such a tree are its relations, the conditions and filters on it the edges of a hypergraph.
@@ -10,8 +10,8 @@
 //!
 //! A SEMI or ANTI join on a tree goes down to the one relation it reads, and stays on top of the
 //! tree's other joins otherwise. LEFT joins are relations, with their sides optimized apart, where
-//! The C++ baseline also moves them with conflict detection. The cardinality estimator is reduced to total
-//! domains per equivalence class, the cap for composite keys and the C++ baseline's selectivities.
+//! DuckDB also moves them with conflict detection. The cardinality estimator is reduced to total
+//! domains per equivalence class, the cap for composite keys and DuckDB's selectivities.
 
 use super::conjunction_of;
 use super::filter_pushdown::condition_expression;

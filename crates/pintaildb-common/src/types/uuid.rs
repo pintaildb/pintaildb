@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/types/uuid.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/types/uuid.cpp @ rust-port-baseline
 //
 // A UUID is stored as a HUGEINT whose top bit is flipped, so signed integer order matches the
 // unsigned byte order of the UUID text.

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/pending-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/pending-c.cpp @ rust-port-baseline
 
 //! `pintaildb_pending_result` (`PendingStatementWrapper`). pintail runs a statement to its end in one call, so a pending
 //! result has run when it is made: each task it is asked to execute finds it ready.

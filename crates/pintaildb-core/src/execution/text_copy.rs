@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/execution/operator/persistent/physical_copy_to_file.cpp and
+// Ported from duckdb/src/execution/operator/persistent/physical_copy_to_file.cpp and
 // physical_batch_copy_to_file.cpp, of what FORMAT CSV, JSON and BLOB take @ rust-port-baseline
 //
 //! `COPY ... TO` a CSV, JSON or BLOB file, or files. Each thread makes the text of the rows it has, which is most of the

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/execution/operator/persistent/physical_copy_to_file.cpp and
+// Ported from duckdb/src/execution/operator/persistent/physical_copy_to_file.cpp and
 // physical_batch_copy_to_file.cpp, of what FORMAT PARQUET takes @ rust-port-baseline
 //
 //! `COPY ... TO` a Parquet file, or files. The rows are put in the order one thread would give them and cut into row

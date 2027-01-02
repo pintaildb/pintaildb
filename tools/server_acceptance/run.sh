@@ -4,7 +4,7 @@
 #   2. Ctrl-C (SIGINT to psql) cancels a long query, and the session goes on;
 #   3. 50 clients at once get the right results; their peak resident memory is reported next to memory_limit.
 #
-#   tools/server_acceptance/run.sh <TPC-H database file> <the C++ baseline checkout> [memory_limit, default 500MB]
+#   tools/server_acceptance/run.sh <TPC-H database file> <the DuckDB checkout> [memory_limit, default 500MB]
 #
 # Needs release builds of pintaildb and pintaildb-server (cargo build --release -p pintaildb-cli -p pintaildb-server),
 # psql, nc and python3. It works on copies of the database file in a temporary directory, with the test

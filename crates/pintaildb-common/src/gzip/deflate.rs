@@ -1,8 +1,8 @@
-// Ported from cpp-baseline/src/common/gzip/deflate.cpp and
-// cpp-baseline/src/include/duckdb/common/gzip/deflate_internal.hpp
+// Ported from duckdb/src/common/gzip/deflate.cpp and
+// duckdb/src/include/duckdb/common/gzip/deflate_internal.hpp
 // @ b7012bb2ec9 (C++ main, PR 29654; newer than rust-port-baseline)
 //
-// The C++ baseline's own DEFLATE encoder, which replaced miniz: hash-chain matching with lazy evaluation and
+// DuckDB's own DEFLATE encoder, which replaced miniz: hash-chain matching with lazy evaluation and
 // per-block choice of stored, fixed or dynamic Huffman codes. Its output must match the C++ encoder byte for
 // byte, as the sizes of the gzip files and GZIP Parquet pages it writes show in tests.
 

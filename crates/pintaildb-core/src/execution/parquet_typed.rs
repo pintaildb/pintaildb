@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/extension/parquet/column_reader.cpp (`ColumnReader::Plain` into the result vector) and
-// cpp-baseline/src/function/table/arrow_conversion.cpp (`ColumnArrowToPintailDB`) @ rust-port-baseline
+// Ported from duckdb/extension/parquet/column_reader.cpp (`ColumnReader::Plain` into the result vector) and
+// duckdb/src/function/table/arrow_conversion.cpp (`ColumnArrowToPintailDB`) @ rust-port-baseline
 //
 //! Whole columns of an Arrow batch into vectors, for the types whose values are the same in both: the numbers,
 //! BOOLEAN, DATE, TIMESTAMP in microseconds, DECIMAL and VARCHAR. C++ decodes the pages of a Parquet file into

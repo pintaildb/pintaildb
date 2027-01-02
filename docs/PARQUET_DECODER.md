@@ -88,7 +88,7 @@ filter's own compare, are most of the rest). A filter that keeps 90% of the rows
 
 The crate's page reader decompresses each page with the `snap` crate, into a buffer it zeroes first. For a Snappy
 column chunk the native reader reads the pages itself (`SnappyPages` in `parquet_native.rs`): each header with
-`ThriftReader`, the data with `storage::snappy`, a port of the C++ baseline's snappy decoder (the table of tags, the
+`ThriftReader`, the data with `storage::snappy`, a port of DuckDB's snappy decoder (the table of tags, the
 deferred 64-byte copies of `DecompressBranchless`, pattern extension for short offsets), which writes into a vector's
 spare capacity. It is about 20% faster than `snap` and as fast as the C++ decoder: 149 ms for the 386 MB of pages
 of a 10M-row file, where `snap` takes 186 ms and the C++ decoder 153 ms.

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/planner/binder/expression/bind_window_expression.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/binder/expression/bind_window_expression.cpp @ rust-port-baseline
 //
 //! Binds window expressions. They run after the grouping, in a `LogicalOperatorKind::Window`, and
 //! what's left of them in the expression is a column of that operator.

@@ -136,8 +136,8 @@ rel.write_parquet("c.parquet", field_ids={1: 1})
 # InvalidInputException: NestedDictToStruct only accepts a dictionary with string keys
 ```
 
-The messages name `to_csv` / `to_parquet` even when you called `write_csv` / `write_parquet`; they follow the C++
-baseline's package word for word (including the missing closing quote after `'UTF8`).
+The messages name `to_csv` / `to_parquet` even when you called `write_csv` / `write_parquet`; they follow DuckDB's
+package word for word (including the missing closing quote after `'UTF8`).
 
 ## Step 3: `overwrite=False` is checked in Python first
 
@@ -311,8 +311,8 @@ r.write_csv("keep.csv", use_tmp_file=True)
 open("keep.csv").read()     # 'v\n'   (the old '42' is gone)
 ```
 
-The same happens with no keyword and with `use_tmp_file=False`, and a new file is left behind half-written. The C++
-baseline CLI, given the same two `COPY` statements, keeps `keep.csv` as `v\n42\n`.
+The same happens with no keyword and with `use_tmp_file=False`, and a new file is left behind half-written. DuckDB
+CLI, given the same two `COPY` statements, keeps `keep.csv` as `v\n42\n`.
 
 **4. `overwrite=False` treats the file name as a glob pattern.** The pre-check is `glob('<name>')`, so `[`, `]`, `?`
 and `*` in a name match other files:

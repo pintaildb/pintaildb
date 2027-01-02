@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/function/table/system/test_all_types.cpp and the extremes of
-// `Value::MinimumValue` and `Value::MaximumValue` in cpp-baseline/src/common/types/value.cpp
+// Ported from duckdb/src/function/table/system/test_all_types.cpp and the extremes of
+// `Value::MinimumValue` and `Value::MaximumValue` in duckdb/src/common/types/value.cpp
 // @ rust-port-baseline
 //
 //! The columns of `test_all_types()`. Most of the corpus' tests of the type system start here.

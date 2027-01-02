@@ -1,7 +1,7 @@
 //! What Postgres clients ask of a Postgres server that PintailDB doesn't have: the catalog functions and tables that
 //! `psql`'s `\d` commands, drivers and BI tools query, and the session settings they `SET` and `SHOW`.
 //!
-//! None of this is the C++ baseline's: the C++ baseline has `pg_catalog` views but not `pg_get_userbyid`, `pg_roles` or the newer columns
+//! None of this is DuckDB's: DuckDB has `pg_catalog` views but not `pg_get_userbyid`, `pg_roles` or the newer columns
 //! of `pg_database`, and no `application_name`. So it lives in the server, not the engine:
 //! - [`SETUP`] makes TEMP macros in each session: functions, and table macros in place of the tables. TEMP keeps them
 //!   out of the database, and macros keep them out of `pg_class` and `\dv`.

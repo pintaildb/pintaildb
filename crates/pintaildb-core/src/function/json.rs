@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/json @ rust-port-baseline
+// Ported from duckdb/extension/json @ rust-port-baseline
 //
 //! JSON: the `JSON` type, an alias of VARCHAR, and its functions. A value is parsed into [`Json`] per
 //! row, as yyjson does in C++, with its flags: NaN, Infinity and trailing commas are read.

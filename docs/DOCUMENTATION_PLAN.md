@@ -1,6 +1,6 @@
 # Plan: user documentation for PintailDB
 
-Status: phases 1–3 done on 2026-12-09: the skeleton and Pages workflow, getting started (install, quick start, tutorial), and the interface pages (shell, notebook, Python, Rust, C API, server). `docs/PYTHON.md` and `docs/NOTEBOOK.md` now point into the manual. Phase 4, `tools/doccheck.py` in CI, and phase 5, the function reference generated from `pintaildb_functions()` (412 of 569 functions described), done the same day. Phase 6: every function in the reference described (554, with new JSON and PostgreSQL compatibility pages), 2026-12-09. Phase 7: the SQL reference, 17 pages (the dialect, data types, expressions, queries, joins, window functions, PIVOT, DML, DDL, databases and transactions, other statements), every example tested, 2026-12-09. Phase 8: data import and export (CSV, JSON, Parquet, Excel and Avro, remote files and secrets, COPY), configuration (a generated settings page, PRAGMA, resources) and storage (the file, compression, performance), 2026-12-09. Phase 9: built-in extensions (with full-text search, INET and text encodings), writing an extension with the SDK, and benchmarks (TPC-H and TPC-DS, timing queries), 2026-12-09; every entry of the manual is now written. Function and setting descriptions and the function examples rewritten in PintailDB's own words (they had been imported from the baseline), 2026-12-09. Phase 452: the site rebuilt with SvelteKit (`docs/site`): a home page, a three-column layout with an outline of the page, light and dark themes, copy buttons, Pagefind search, and redirects from the mdBook addresses, 2026-12-09.
+Status: phases 1–3 done on 2026-12-09: the skeleton and Pages workflow, getting started (install, quick start, tutorial), and the interface pages (shell, notebook, Python, Rust, C API, server). `docs/PYTHON.md` and `docs/NOTEBOOK.md` now point into the manual. Phase 4, `tools/doccheck.py` in CI, and phase 5, the function reference generated from `pintaildb_functions()` (412 of 569 functions described), done the same day. Phase 6: every function in the reference described (554, with new JSON and PostgreSQL compatibility pages), 2026-12-09. Phase 7: the SQL reference, 17 pages (the dialect, data types, expressions, queries, joins, window functions, PIVOT, DML, DDL, databases and transactions, other statements), every example tested, 2026-12-09. Phase 8: data import and export (CSV, JSON, Parquet, Excel and Avro, remote files and secrets, COPY), configuration (a generated settings page, PRAGMA, resources) and storage (the file, compression, performance), 2026-12-09. Phase 9: built-in extensions (with full-text search, INET and text encodings), writing an extension with the SDK, and benchmarks (TPC-H and TPC-DS, timing queries), 2026-12-09; every entry of the manual is now written. Function and setting descriptions and the function examples rewritten in PintailDB's own words (they had been imported from DuckDB), 2026-12-09. Phase 452: the site rebuilt with SvelteKit (`docs/site`): a home page, a three-column layout with an outline of the page, light and dark themes, copy buttons, Pagefind search, and redirects from the mdBook addresses, 2026-12-09.
 
 ## Goal
 
@@ -35,8 +35,9 @@ There is no SQL reference and no function reference. `pintaildb_functions()` has
    engine itself, so they cannot drift. Guides and the SQL statement pages are written by hand.
 4. **Every example is tested.** A checker runs every ```` ```sql ```` block in the manual through
    `pintaildb` and compares the result with the output block below it. CI fails on a broken example.
-5. **Naming.** Per the rule of 2026-12-08: the manual names the C++ baseline only as "the C++ baseline". The lineage and licence note
-   stays in the top `README.md`; the manual's "About" page links to it. Text taken from the baseline's
+5. **Naming.** Since 2027-01-01 DuckDB is called by its name, in the manual as in the code and the other docs; PintailDB's own
+   functions, files and crates keep their `pintaildb` names. The lineage and licence note
+   stays in the top `README.md`; the manual's "About" page links to it. Text taken from DuckDB's
    `functions.json` is checked for those names when imported.
 6. **Separate website later = the same build on a custom domain.** GitHub Pages takes a `CNAME` file;
    moving to `docs.pintaildb.org` needs no content change. A marketing home page (`pintaildb.org`) can
@@ -91,7 +92,7 @@ Internals (for contributors) — links to docs/ARCHITECTURE.md and the other dev
 1. **Fill in the metadata.** Add `description`, `examples` and `categories` to the function registry
    so `pintaildb_functions()` returns them (a static table keyed by function name, beside the
    registry in `function/`, no upward dependency).
-   - Import the 573 entries that the baseline's `functions.json` files have (MIT; names checked).
+   - Import the 573 entries that DuckDB's `functions.json` files have (MIT; names checked).
    - Write the rest. List them with
      `SELECT DISTINCT function_name FROM pintaildb_functions() WHERE description IS NULL`, split by
      category, and fill them in batches. CI reports the count; later it fails on a new function
@@ -130,7 +131,7 @@ could be compiled as tests).
 | 2 | Introduction, install, quick start, tutorial; move PYTHON.md and NOTEBOOK.md in | medium |
 | 3 | Interfaces: shell, Rust, C API, server | medium |
 | 4 | `doccheck` and the CI job | small |
-| 5 | Function metadata: import the baseline's 573, generator, generated pages | medium |
+| 5 | Function metadata: import DuckDB's 573, generator, generated pages | medium |
 | 6 | Descriptions and examples for the remaining functions, by category | large, can be split |
 | 7 | SQL reference: data types and statements | large, can be split |
 | 8 | Data import/export, configuration (generated settings), storage and performance | medium |

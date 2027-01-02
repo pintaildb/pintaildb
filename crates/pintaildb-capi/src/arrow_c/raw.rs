@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/include/pintaildb/common/arrow/arrow.hpp @ rust-port-baseline
+// Ported from duckdb/src/include/duckdb/common/arrow/arrow.hpp @ rust-port-baseline
 
 //! The structs of the Arrow C data interface as a producer hands them to pintail, and safe views of them.
 //!

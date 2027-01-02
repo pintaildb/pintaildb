@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/extension/core_functions/scalar/date/*.cpp,
-// cpp-baseline/src/function/scalar/date/strftime.cpp, cpp-baseline/src/function/scalar/strftime_format.cpp and
-// the date operators of cpp-baseline/src/function/scalar/operator/*.cpp @ rust-port-baseline
+// Ported from duckdb/extension/core_functions/scalar/date/*.cpp,
+// duckdb/src/function/scalar/date/strftime.cpp, duckdb/src/function/scalar/strftime_format.cpp and
+// the date operators of duckdb/src/function/scalar/operator/*.cpp @ rust-port-baseline
 //
 //! Date and time functions. They run row by row; the vectorized loops come with Phase 13. Time
 //! zones wait for the ICU port: a TIMESTAMPTZ reads as UTC here.

@@ -1,4 +1,4 @@
-//! `iceberg_scan` and the Iceberg metadata functions for PintailDB: a port of the C++ baseline's iceberg extension
+//! `iceberg_scan` and the Iceberg metadata functions for PintailDB: a port of DuckDB's iceberg extension
 //! (its repository @ 4c0c087), for tables read from files and object storage.
 //!
 //! [`metadata`] finds and reads a table's `metadata.json`, [`manifest`] its manifest list and manifests (Avro, read

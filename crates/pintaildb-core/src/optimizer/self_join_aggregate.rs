@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/self_join_aggregate.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/self_join_aggregate.cpp @ rust-port-baseline
 //
 //! `SelfJoinAggregate` (`SELF_JOIN_AGGREGATE`): a self-join of one table on equal keys `K` and on
 //! `a.x <> b.x` for one more column, read only through `K` by a parent that ignores duplicates, is

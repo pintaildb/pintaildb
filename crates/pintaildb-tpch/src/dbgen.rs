@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/extension/tpch/dbgen/dbgen.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpch/dbgen/dbgen.cpp @ rust-port-baseline
 //
-// The C++ baseline side of dbgen: the TPC-H schema, the row generators that append straight into data
+// DuckDB side of dbgen: the TPC-H schema, the row generators that append straight into data
 // chunks, the generator that walks the tables (in steps, skipping the seeds ahead), and the
 // queries and answers.
 //

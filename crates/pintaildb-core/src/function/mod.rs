@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/function/{function,scalar_function,function_set}.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/{function,scalar_function,function_set}.cpp @ rust-port-baseline
 //
 //! Functions: scalar function signatures and sets, the built-in functions, casts, the implicit
 //! cast and type unification rules, and overload resolution ([`binder`]).
@@ -342,8 +342,8 @@ pub fn typeof_constant(argument: &LogicalType) -> Value {
     Value::varchar(argument.to_string())
 }
 
-// Ported from cpp-baseline/extension/core_functions/scalar/generic/stats.cpp and the `ToStruct` of
-// cpp-baseline/src/storage/statistics/{base,numeric}_stats.cpp @ rust-port-baseline
+// Ported from duckdb/extension/core_functions/scalar/generic/stats.cpp and the `ToStruct` of
+// duckdb/src/storage/statistics/{base,numeric}_stats.cpp @ rust-port-baseline
 
 /// Whether `stats()` of a value of this type can be told: those whose statistics are the
 /// numeric ones (`NumericStats`), which is what pintail keeps. The others (strings, nested
@@ -396,7 +396,7 @@ fn stats_function() -> ScalarFunctionSet {
     set
 }
 
-// Ported from cpp-baseline/extension/core_functions/scalar/debug/vector_type.cpp @ rust-port-baseline
+// Ported from duckdb/extension/core_functions/scalar/debug/vector_type.cpp @ rust-port-baseline
 
 /// `vector_type(col)`: how its argument is held (`EnumUtil::ToString(VectorType)`), as a constant.
 fn vector_type_function() -> ScalarFunctionSet {
@@ -474,7 +474,7 @@ pub fn stats_with_value(argument: LogicalType) -> ScalarFunction {
     ScalarFunction::new("stats", vec![argument, variant.clone()], variant, filled)
 }
 
-/// The built-in functions by lowercase name. In the C++ baseline they are catalog entries of the system
+/// The built-in functions by lowercase name. In DuckDB they are catalog entries of the system
 /// catalog; they move there when the catalog grows function entries.
 pub struct BuiltinFunctions {
     scalar: HashMap<String, ScalarFunctionSet>,

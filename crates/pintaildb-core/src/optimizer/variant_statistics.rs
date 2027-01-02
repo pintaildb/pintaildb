@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/storage/statistics/variant_stats.cpp,
-// cpp-baseline/src/function/cast/cast_statistics.cpp (`StatisticsPropagateVariant`) and
-// cpp-baseline/src/function/scalar/variant/variant_extract.cpp (`VariantExtractPropagateStats`) @ rust-port-baseline
+// Ported from duckdb/src/storage/statistics/variant_stats.cpp,
+// duckdb/src/function/cast/cast_statistics.cpp (`StatisticsPropagateVariant`) and
+// duckdb/src/function/scalar/variant/variant_extract.cpp (`VariantExtractPropagateStats`) @ rust-port-baseline
 //
 //! The statistics of VARIANT values: whether they are shredded, and those of the typed part, which is a
 //! STRUCT(typed_value T, untyped_value_index UINTEGER) where not every value has a type `T` (see

@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/common/types/column/column_data_collection.cpp (`ColumnDataAllocatorType::
-// BUFFER_MANAGER_ALLOCATOR`) and cpp-baseline/src/execution/operator/helper/physical_result_collector.cpp
+// Ported from duckdb/src/common/types/column/column_data_collection.cpp (`ColumnDataAllocatorType::
+// BUFFER_MANAGER_ALLOCATOR`) and duckdb/src/execution/operator/helper/physical_result_collector.cpp
 // @ rust-port-baseline
 //
 //! The rows of a materialized result. C++ gathers them in a `ColumnDataCollection` whose blocks belong to the buffer

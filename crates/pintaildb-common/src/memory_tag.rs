@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/include/pintaildb/common/enums/memory_tag.hpp and `GetMemoryTagValues` of
-// cpp-baseline/src/common/enum_util.cpp @ rust-port-baseline
+// Ported from duckdb/src/include/duckdb/common/enums/memory_tag.hpp and `GetMemoryTagValues` of
+// duckdb/src/common/enum_util.cpp @ rust-port-baseline
 //
 //! What the memory the buffer pool accounts for is used for, as `pintaildb_memory()` lists it.
 

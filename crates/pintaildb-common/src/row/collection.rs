@@ -1,11 +1,11 @@
-// Ported from cpp-baseline/src/common/types/row/tuple_data_collection.cpp and
+// Ported from duckdb/src/common/types/row/tuple_data_collection.cpp and
 // tuple_data_scatter_gather.cpp @ rust-port-baseline
 //
 // In-memory only for now: rows live in fixed blocks that never move, so row pointers stay valid
 // until the collection is reset or dropped. Spilling (pointer swizzling through the buffer
 // manager) comes with the storage engine.
 //
-// Deviation from C++: the C++ baseline serializes LIST/ARRAY values into a per-row heap. Here each
+// Deviation from C++: DuckDB serializes LIST/ARRAY values into a per-row heap. Here each
 // LIST/ARRAY column keeps an append-only side store (a vector of the column's values, plus their
 // sort keys for matching), and the row's 8-byte slot holds the value's index in that store. The
 // row format is never persisted, so only the behavior has to match; spilling will revisit this.
@@ -152,7 +152,7 @@ unsafe impl Send for RowBlock {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for RowBlock {}
 
-/// Rows stored in the C++ baseline's row format (`TupleDataCollection`): the input to hash tables,
+/// Rows stored in DuckDB's row format (`TupleDataCollection`): the input to hash tables,
 /// aggregation and sorting.
 pub struct TupleDataCollection {
     layout: TupleDataLayout,

@@ -1,5 +1,5 @@
 //! The argument types that `bit_and`, `bit_or`, `bit_xor` and `sum_no_overflow` take, in a query, over a window and
-//! over a list. The results are those of the C++ baseline.
+//! over a list. The results are those of DuckDB.
 
 use pintaildb::{Connection, Database};
 

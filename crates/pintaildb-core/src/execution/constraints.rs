@@ -1,5 +1,5 @@
-// Ported from the constraint checks of cpp-baseline/src/storage/data_table.cpp and the error messages
-// of cpp-baseline/src/execution/index/art/art.cpp @ rust-port-baseline
+// Ported from the constraint checks of duckdb/src/storage/data_table.cpp and the error messages
+// of duckdb/src/execution/index/art/art.cpp @ rust-port-baseline
 //
 //! Checks that writes keep a table's constraints. PRIMARY KEY, UNIQUE and FOREIGN KEY look keys up
 //! in an ART per key, whose row ids are positions in the table. Tables are rewritten when rows move,

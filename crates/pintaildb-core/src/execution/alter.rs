@@ -1,4 +1,4 @@
-// Ported from the constructors of DataTable in cpp-baseline/src/storage/data_table.cpp that ALTER uses
+// Ported from the constructors of DataTable in duckdb/src/storage/data_table.cpp that ALTER uses
 // @ rust-port-baseline
 //
 //! Puts an ALTER into effect: the rows become what the plan says, and the new entry takes the

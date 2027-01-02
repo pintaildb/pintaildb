@@ -2,7 +2,7 @@
 //!
 //! An address that never answers must not use up the time of the whole request, so the next address is tried
 //! [`NEXT_ADDRESS_AFTER`] later while the earlier ones go on, and the first that connects is used (Happy Eyeballs,
-//! RFC 8305). The C++ baseline leaves this to curl, which does the same between IPv4 and IPv6 addresses.
+//! RFC 8305). DuckDB leaves this to curl, which does the same between IPv4 and IPv6 addresses.
 
 use std::future::Future;
 use std::io;

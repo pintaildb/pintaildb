@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c @ rust-port-baseline
 
 //! The TPC-DS data generator (dsdgen), ported file by file from `dsdgen-c`.
 //!

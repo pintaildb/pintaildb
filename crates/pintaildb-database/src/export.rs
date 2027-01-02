@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/planner/binder/statement/bind_export.cpp,
-// cpp-baseline/src/execution/operator/persistent/physical_export.cpp and `PragmaImportDatabase` of
-// cpp-baseline/src/function/pragma/pragma_queries.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/binder/statement/bind_export.cpp,
+// duckdb/src/execution/operator/persistent/physical_export.cpp and `PragmaImportDatabase` of
+// duckdb/src/function/pragma/pragma_queries.cpp @ rust-port-baseline
 //
 //! `EXPORT DATABASE`: a COPY of each table to a directory, with `schema.sql` to create the catalog
 //! again and `load.sql` to read the tables back; and `IMPORT DATABASE`, which runs the two.

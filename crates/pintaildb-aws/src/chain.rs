@@ -1,6 +1,6 @@
-// Ported from the C++ baseline's aws extension: src/aws_secret.cpp (its custom credentials provider chain,
+// Ported from DuckDB's aws extension: src/aws_secret.cpp (its custom credentials provider chain,
 // `CreateAWSSecretFromCredentialChain`, `ConstructErrorMessage`, `GetAwsProfile`) and src/utils/utils.cpp
-// (`ResolveAwsRegion`), at the commit ../cpp-baseline pins in .github/config/extensions/aws.cmake; and the SDK's
+// (`ResolveAwsRegion`), at the commit DuckDB pins in .github/config/extensions/aws.cmake; and the SDK's
 // `DefaultAWSCredentialsProviderChain`.
 //
 //! The `credential_chain` provider without the secret: which credentials and region a `CREATE SECRET` resolves to,

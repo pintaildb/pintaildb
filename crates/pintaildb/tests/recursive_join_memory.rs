@@ -1,6 +1,6 @@
 //! An operator gives back the memory it holds when it goes, not only when the query ends. The recursive part of a
 //! recursive CTE is planned and run again each round, so its hash joins came and went hundreds of times in a query, and
-//! the builds of all of them stayed counted against the memory limit: issue 15483's query (from the C++ baseline's
+//! the builds of all of them stayed counted against the memory limit: issue 15483's query (from DuckDB's
 //! corpus, `test/issues/general/test_15483.test`), a few hundred rows in all, ran out of 8 MiB. With forced
 //! exchanges, which run three copies of a broadcast join's build, it ran out of 32 MiB.
 

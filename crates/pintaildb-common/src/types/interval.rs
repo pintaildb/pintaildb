@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/include/pintaildb/common/types/interval.hpp @ rust-port-baseline
+// Ported from duckdb/src/include/duckdb/common/types/interval.hpp @ rust-port-baseline
 
-/// `interval_t`: months, days and microseconds are kept separately, as in the C++ baseline.
+/// `interval_t`: months, days and microseconds are kept separately, as in DuckDB.
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
 pub struct Interval {
@@ -91,7 +91,7 @@ impl Interval {
 pub enum IntervalParseError {
     /// Not an interval; the cast reports a generic conversion error.
     Invalid,
-    /// A specific error, as the C++ baseline reports it.
+    /// A specific error, as DuckDB reports it.
     Error(crate::ErrorKind, String),
 }
 
@@ -418,7 +418,7 @@ mod tests {
         assert_eq!(Interval::new(-14, 0, 0).to_string(), "-1 year -2 months");
     }
 
-    /// Expected values come from `SELECT INTERVAL '...'` in the C++ baseline.
+    /// Expected values come from `SELECT INTERVAL '...'` in DuckDB.
     #[test]
     fn parsing_matches_pintaildb() {
         let p = |s: &str| Interval::parse(s).map(|i| i.to_string());

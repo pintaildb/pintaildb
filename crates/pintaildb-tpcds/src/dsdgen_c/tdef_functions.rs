@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/tdef_functions.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/tdef_functions.cpp @ rust-port-baseline
 
 //! `w_tdef_funcs`: the builder of each warehouse table.
 

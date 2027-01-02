@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/planner/sql_export/*.cpp, cpp-baseline/src/parser/expression/value_expression.cpp
-// (`ConstantExpression::FromValue`) and cpp-baseline/src/parser/peg/sql_formatter.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/sql_export/*.cpp, duckdb/src/parser/expression/value_expression.cpp
+// (`ConstantExpression::FromValue`) and duckdb/src/parser/peg/sql_formatter.cpp @ rust-port-baseline
 //
 //! `EXPLAIN (SQL)`: SQL that computes what an optimized logical plan computes
 //! (`LogicalPlanSQLExporter`).

@@ -1,4 +1,4 @@
-//! The storage engine: the C++ baseline's `src/storage`, in step with its file format (see Phase 9 in
+//! The storage engine: DuckDB's `src/storage`, in step with its file format (see Phase 9 in
 //! `docs/ARCHITECTURE.md`). For now it reads database files, into memory.
 
 pub mod ahead;
@@ -49,7 +49,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// Whether there is a database in the file: a new database starts as a missing or empty file.
-/// `DBPathAndType::CheckMagicBytes`: a file that is not a C++ baseline (or SQLite) database but that one of
+/// `DBPathAndType::CheckMagicBytes`: a file that is not a DuckDB (or SQLite) database but that one of
 /// the replacement scans reads (`parquet`, `csv`, `tsv`, `json`, `jsonl`, `ndjson`, maybe compressed).
 pub fn is_open_file(path: &Path) -> bool {
     let Some(first) = sqlite_files::first_bytes(path) else {
@@ -212,7 +212,7 @@ mod tests {
     }
 
     /// The bitmasks that C++ wrote have to mean what the allocator takes them to mean, at the
-    /// sizes C++ gave the segments, or nothing it writes could be read by the C++ baseline.
+    /// sizes C++ gave the segments, or nothing it writes could be read by DuckDB.
     #[test]
     fn stored_arts_are_laid_out_as_the_allocator_lays_them_out() {
         use crate::execution::art::allocator::{FixedSizeAllocator, PREFIX_METADATA_SIZE, segment_sizes};
@@ -246,7 +246,7 @@ mod tests {
         assert!(buffers > 0, "the fixture has to have an ART to compare with");
     }
 
-    /// The C++ baseline opens no file with a table that depends on a type which is not where the file says.
+    /// DuckDB opens no file with a table that depends on a type which is not where the file says.
     #[test]
     fn the_types_of_a_table_are_where_the_file_says() {
         use pintaildb_common::column_data::ColumnDataCollection;
@@ -305,7 +305,7 @@ mod tests {
         assert_eq!(info.tags, [("pintaildb_unclear_type:in_a".to_string(), String::new())]);
     }
 
-    /// An ART that the C++ baseline wrote, read by the tree as it is. `tools/check_art.py` makes the files.
+    /// An ART that DuckDB wrote, read by the tree as it is. `tools/check_art.py` makes the files.
     #[test]
     #[ignore = "needs the files of tools/check_art.py"]
     fn an_art_that_pintaildb_wrote_can_be_read() {

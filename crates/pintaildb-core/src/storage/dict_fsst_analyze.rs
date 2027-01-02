@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/storage/compression/dict_fsst/analyze.cpp @ rust-port-baseline
+// Ported from duckdb/src/storage/compression/dict_fsst/analyze.cpp @ rust-port-baseline
 //
 //! `DictFSSTAnalyzeState`: what DICT_FSST estimates a column of strings to take. The dictionary of a
 //! segment is local to its block, so the estimate simulates how the values fill blocks: each block

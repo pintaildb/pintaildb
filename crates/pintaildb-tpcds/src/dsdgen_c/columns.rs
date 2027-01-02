@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/include/dsdgen-c/columns.h @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/include/dsdgen-c/columns.h @ rust-port-baseline
 // Generated from the C header; do not edit by hand.
 
 //! Column (and random stream) numbers of every TPC-DS table.

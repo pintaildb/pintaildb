@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/benchmark/benchmark_runner.cpp @ rust-port-baseline
+// Ported from duckdb/benchmark/benchmark_runner.cpp @ rust-port-baseline
 //
-//! `benchmark_runner`: times the `.benchmark` files of a C++ baseline checkout on pintail, and with the
+//! `benchmark_runner`: times the `.benchmark` files of a DuckDB checkout on pintail, and with the
 //! `reference` feature on the C++ library too, as C++'s `benchmark_runner` does.
 //!
 //! ```text
@@ -30,7 +30,7 @@ fn print_help() {
     eprintln!("              --timed-runs n         Sets the amount of timed runs per benchmark (default: 5)");
     eprintln!("              --memory_limit=n       Sets the memory limit to use during execution");
     eprintln!("              --out=[file]           Write the timings to file");
-    eprintln!("              --root-dir DIR         The C++ baseline checkout to run in (default: ../cpp-baseline)");
+    eprintln!("              --root-dir DIR         The DuckDB checkout to run in (default: ../duckdb-pinned)");
     eprintln!("              --disable-timeout      Never stop a benchmark for taking long (30 seconds by default)");
     eprintln!("              --engine=E             pintail (default), reference or both (needs --features reference)");
     eprintln!("              --no-summary           Do not print the summary at the end");
@@ -73,7 +73,7 @@ fn run() -> i32 {
     let mut summary = true;
     let mut out: Option<File> = None;
     let mut engine_name = "pintail".to_string();
-    let mut root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../cpp-baseline");
+    let mut root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../duckdb-pinned");
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];

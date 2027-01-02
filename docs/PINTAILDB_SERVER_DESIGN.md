@@ -65,7 +65,7 @@ clients for free. Costs:
   `CLAUDE.md` §2, but convert from typed vectors where possible, not via `Value` for each cell.
 - Type mapping: Pintail types → Postgres OIDs. Types with no Postgres equivalent (`HUGEINT`,
   `UNION`, `MAP`, `STRUCT`, `LIST`) are sent as text (or as `numeric` for `HUGEINT`).
-- Catalog queries: BI tools query `pg_catalog` and `information_schema`. The C++ baseline already has a
+- Catalog queries: BI tools query `pg_catalog` and `information_schema`. DuckDB already has a
   `pg_catalog` compatibility layer; check how much of it Pintail has before promising tool support.
 
 **Arrow Flight SQL** second: results are already columnar. Phase 199 made `arrow_export.rs`
@@ -171,12 +171,12 @@ certificate):
   savepoints; results forward only and read only; no length limits, and `max_connections` as the connection limit.
   Since phase 221 `SqlSupportsConvert` gives, for each JDBC type, those it casts to: each cast between their engine
   types is tried once, at start, on a value, and one the engine answers with "Unimplemented type for cast" (as C++
-  does, when it runs the cast) is left out. A test pins those refusals to C++ baseline 2.0.1's 97.
+  does, when it runs the cast) is left out. A test pins those refusals to DuckDB 2.0.1's 97.
 - **Keys and types (phase 207):** `GetPrimaryKeys`, `GetImportedKeys`, `GetExportedKeys` and `GetCrossReference`
   from `pintaildb_constraints()`, one row per key column with its position, the referenced primary or unique key by
-  name, and `NO_ACTION` as the update and delete rule (the C++ baseline's foreign keys take no actions). `GetXdbcTypeInfo`
+  name, and `NO_ACTION` as the update and delete rule (DuckDB's foreign keys take no actions). `GetXdbcTypeInfo`
   lists the engine's types as ODBC and JDBC drivers describe them (`SQLGetTypeInfo`, `getTypeInfo`).
-- **Not offered:** savepoints, which the engine does not have (C++ baseline has none either).
+- **Not offered:** savepoints, which the engine does not have (DuckDB has none either).
 
 Simple query (`Q`) and extended query (`Parse` / `Bind` / `Execute`) both map onto Pintail:
 - `Q` → `Connection::query` (one or more statements, via `extract_statements`).
@@ -216,7 +216,7 @@ Simple query (`Q`) and extended query (`Parse` / `Bind` / `Execute`) both map on
 that is the biggest risk (one `SELECT * FROM big_table` uses memory for the whole table).
 
 Needed in `pintaildb-database` / `pintaildb` before production: a streaming result that pulls chunks
-from the executor as the client reads them (the C++ baseline's `StreamQueryResult` / `PendingQueryResult`).
+from the executor as the client reads them (DuckDB's `StreamQueryResult` / `PendingQueryResult`).
 Until then: cap result size with a setting, and return an error past it.
 
 ## 6. Sessions, auth and tenancy
@@ -314,7 +314,7 @@ Until then: cap result size with a setting, and return an error past it.
   and keeps the sum below the machine's RAM. Spilling goes to a per-database temp directory.
   **Gap (found 2026-12-03, phase 188):** the engine accepts `memory_limit` but tracks nothing
   against it: `pintaildb_memory()` and `pragma_database_size()` report 0 bytes in use (and the limit
-  as `Unlimited`), and a query's memory is the same at 100 MB and 4 GB. C++ baseline tracks its hash
+  as `Unlimited`), and a query's memory is the same at 100 MB and 4 GB. DuckDB tracks its hash
   tables and buffers in the buffer manager and keeps to the limit (TPC-H Q9 at SF1 peaks at 117 MiB
   with `memory_limit = '100MB'`, 167 MiB at 4 GB). See §10 item 6.
 - **Concurrency:** a server-wide limit on running queries (a semaphore). Further queries wait in a

@@ -1,8 +1,8 @@
-// Ported from cpp-baseline/extension/core_functions/scalar/list/{array_slice,list_sort}.cpp,
-// cpp-baseline/extension/core_functions/scalar/map/{map_keys_values,map_entries,map_from_entries,
-// cardinality}.cpp, cpp-baseline/extension/core_functions/scalar/string/{repeat,hex}.cpp,
-// cpp-baseline/extension/core_functions/scalar/date/to_interval.cpp and
-// cpp-baseline/src/function/scalar/string/{length,concat,concat_ws,like,caseconvert}.cpp
+// Ported from duckdb/extension/core_functions/scalar/list/{array_slice,list_sort}.cpp,
+// duckdb/extension/core_functions/scalar/map/{map_keys_values,map_entries,map_from_entries,
+// cardinality}.cpp, duckdb/extension/core_functions/scalar/string/{repeat,hex}.cpp,
+// duckdb/extension/core_functions/scalar/date/to_interval.cpp and
+// duckdb/src/function/scalar/string/{length,concat,concat_ws,like,caseconvert}.cpp
 // @ rust-port-baseline
 //
 //! The helpers that the type tests lean on, ahead of the rest of Phase 5's function library.

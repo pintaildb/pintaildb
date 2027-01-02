@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/datetime/japanese.cpp and include/japanese.hpp @ rust-port-baseline
+// Ported from duckdb/extension/icu/datetime/japanese.cpp and include/japanese.hpp @ rust-port-baseline
 
 //! The Japanese calendar: the Gregorian calendar with the years counted from the start of the era of the reigning
 //! emperor. Because the eras start part way through a year, the first and the last year of an era are shorter than

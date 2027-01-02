@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/types/vector.cpp and cpp-baseline/src/include/pintaildb/common/types/vector.hpp
+// Ported from duckdb/src/common/types/vector.cpp and duckdb/src/include/duckdb/common/types/vector.hpp
 // @ rust-port-baseline
 
 mod bit_lookup;

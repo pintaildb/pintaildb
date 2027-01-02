@@ -4,7 +4,7 @@
 //! the primary engine.
 //!
 //! The plan's two checks are both modes of this: pintail against the C++ library, and pintail against
-//! itself with the optimizer off (the C++ baseline's `enable_verification` compares the same way).
+//! itself with the optimizer off (DuckDB's `enable_verification` compares the same way).
 
 use crate::engine::{ColumnType, Connection, Database, Engine, QueryOutput};
 use std::fs::OpenOptions;

@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/extension/core_functions/scalar/bit/bitstring.cpp,
-// cpp-baseline/extension/core_functions/scalar/operators/bitwise.cpp and
-// cpp-baseline/src/function/scalar/string/length.cpp @ rust-port-baseline
+// Ported from duckdb/extension/core_functions/scalar/bit/bitstring.cpp,
+// duckdb/extension/core_functions/scalar/operators/bitwise.cpp and
+// duckdb/src/function/scalar/string/length.cpp @ rust-port-baseline
 //
 //! The functions and operators on BIT values, and the arithmetic of BIGNUM.
 

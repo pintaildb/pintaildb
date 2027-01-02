@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/function/cast/{bit_cast,bignum_casts,numeric_casts}.cpp and
-// cpp-baseline/src/common/operator/cast_operators.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/cast/{bit_cast,bignum_casts,numeric_casts}.cpp and
+// duckdb/src/common/operator/cast_operators.cpp @ rust-port-baseline
 //
 //! The casts of BIT and BIGNUM, row by row.
 

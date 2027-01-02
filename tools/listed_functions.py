@@ -1,6 +1,6 @@
-"""Usage: python3 tools/listed_functions.py <baseline pintaildb> <pintail> crates/pintaildb-core/src/planner/binder/listed_functions.tsv
+"""Usage: python3 tools/listed_functions.py <duckdb> <pintail> crates/pintaildb-core/src/planner/binder/listed_functions.tsv
 
-Writes listed_functions.tsv: the baseline's rows of pintaildb_functions() for the functions pintail binds but
+Writes listed_functions.tsv: DuckDB's rows of pintaildb_functions() for the functions pintail binds but
 whose rows its typed registry doesn't make (scalar functions bound by name, table functions, pragmas)."""
 import csv, io, subprocess, sys
 pintaildb, pintail, out = sys.argv[1:4]
@@ -56,7 +56,7 @@ with open(out, 'w') as f:
     for r in base:
         if (r['t'], r['n']) in known:
             f.write('\t'.join([r['t'], r['n'], r['r'], r['p'], r['pt'], r['s'], r['st']]) + '\n')
-    # PintailDB's own, which the baseline doesn't have
+    # PintailDB's own, which DuckDB doesn't have
     for t, n in OWN:
         f.write('\t'.join([t, n, '', '', '', '', '']) + '\n')
 from collections import Counter

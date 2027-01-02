@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/scaling.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/scaling.cpp @ rust-port-baseline
 
 //! Row counts by scale factor, and the number of sales per day.
 

@@ -1,4 +1,4 @@
-//! Ported in spirit from cpp-baseline/src/storage/table/row_group_collection.cpp (`next_row_id`) and
+//! Ported in spirit from duckdb/src/storage/table/row_group_collection.cpp (`next_row_id`) and
 //! row_group.cpp (`GetRowStart`) @ rust-port-baseline.
 //!
 //! A row keeps its id from when it comes until it goes, and ids aren't given out twice, so they

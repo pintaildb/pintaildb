@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/prepared-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/prepared-c.cpp @ rust-port-baseline
 
 //! Prepared statements (`PreparedStatementWrapper`) and extracted statements (`ExtractStatementsWrapper`).
 

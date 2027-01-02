@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/json/json_scan.cpp, json_reader.cpp and json_functions/read_json.cpp
+// Ported from duckdb/extension/json/json_scan.cpp, json_reader.cpp and json_functions/read_json.cpp
 // @ rust-port-baseline
 //
 //! `read_json` and its kin. A file is read whole, one thread scans it, and the columns come from

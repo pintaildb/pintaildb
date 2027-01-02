@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/extension/icu/datetime/calendar.cpp @ rust-port-baseline
+// Ported from duckdb/extension/icu/datetime/calendar.cpp @ rust-port-baseline
 
-//! Values of the baseline binary (`cpp-baseline-build/release/pintaildb`, `LOAD icu; SET TimeZone='UTC'; SET Calendar=...`),
+//! Values of the DuckDB binary (`duckdb-build/release/duckdb`, `LOAD icu; SET TimeZone='UTC'; SET Calendar=...`),
 //! generated once by querying it; the tests compare the port against them.
 
 #![allow(clippy::unreadable_literal)]
@@ -70,7 +70,7 @@ pub(super) struct Baseline {
     pub add: &'static [[i64; 5]],
     /// in America/New_York: (instant, the fields, then the truncations)
     pub new_york: &'static [(i64, [i64; 15])],
-    /// date_sub(part, a, b) for month, year, day, week, isoyear, era, hour; None where the baseline fails
+    /// date_sub(part, a, b) for month, year, day, week, isoyear, era, hour; None where DuckDB fails
     pub diff: &'static [(i64, i64, [Option<i64>; 7])],
 }
 

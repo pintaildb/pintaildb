@@ -1,9 +1,9 @@
-// Ported from cpp-baseline/src/function/cast/{time_casts,uuid_casts,blob_cast,string_cast}.cpp,
-// cpp-baseline/src/common/operator/cast_operators.cpp and cpp-baseline/src/common/types/blob.cpp
+// Ported from duckdb/src/function/cast/{time_casts,uuid_casts,blob_cast,string_cast}.cpp,
+// duckdb/src/common/operator/cast_operators.cpp and duckdb/src/common/types/blob.cpp
 // @ rust-port-baseline
 //
 //! Casts between the temporal types, and from VARCHAR to the temporal types, INTERVAL, UUID and
-//! BLOB. As in the C++ baseline, a pair of types without a case here is a cast that only NULL survives.
+//! BLOB. As in DuckDB, a pair of types without a case here is a cast that only NULL survives.
 
 use super::cast::{CastMode, conversion_error};
 use pintaildb_common::executor;
@@ -98,7 +98,7 @@ fn has_own_message(from: LogicalTypeId, to: LogicalTypeId) -> bool {
     }
 }
 
-/// Whether the C++ baseline has a cast from the timestamp type `from` to the temporal type `to`.
+/// Whether DuckDB has a cast from the timestamp type `from` to the temporal type `to`.
 fn timestamp_cast_exists(from: LogicalTypeId, to: LogicalTypeId) -> bool {
     use LogicalTypeId::*;
     let targets: &[LogicalTypeId] = match from {

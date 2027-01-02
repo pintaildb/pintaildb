@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/date.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/date.cpp @ rust-port-baseline
 
 //! Dates as dsdgen keeps them: a calendar date and its Julian day number.
 

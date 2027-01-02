@@ -1,4 +1,4 @@
-//! Reads the objects of the C++ baseline's file format that are described by its serialization specs: parsed
+//! Reads the objects of DuckDB's file format that are described by its serialization specs: parsed
 //! expressions, query nodes, table references, constraints and `CreateInfo`.
 //!
 //! `generated.rs` follows the specs field by field (`tools/generate_serialization.py`), `custom.rs`

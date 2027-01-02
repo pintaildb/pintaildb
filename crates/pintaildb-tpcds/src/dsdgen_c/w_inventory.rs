@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/w_inventory.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/w_inventory.cpp @ rust-port-baseline
 
 //! The `inventory` table: every item in every warehouse, once a week.
 

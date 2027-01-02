@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/src/common/enums/http_status_code.cpp (`HTTPUtil::GetStatusMessage`)
+// Ported from duckdb/src/common/enums/http_status_code.cpp (`HTTPUtil::GetStatusMessage`)
 // @ rust-port-baseline
 
-/// `HTTPUtil::GetStatusMessage`: the name of an HTTP status, as the C++ baseline's errors give it.
+/// `HTTPUtil::GetStatusMessage`: the name of an HTTP status, as DuckDB's errors give it.
 pub fn status_message(status: u16) -> &'static str {
     match status {
         100 => "Continue",

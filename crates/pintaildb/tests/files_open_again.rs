@@ -323,7 +323,7 @@ fn set_operations_come_back_from_every_storage_version() {
 }
 
 /// A copy of a file that 0.2.3 wrote without the sides of its set operations: `lost_sides.db` is of storage version
-/// v1.0.0 and all its own; `lost_sides_v140.db` is of v1.4.0 and by the C++ baseline, but for one INSERT.
+/// v1.0.0 and all its own; `lost_sides_v140.db` is of v1.4.0 and by DuckDB, but for one INSERT.
 fn lost_sides(name: &str, copy: &str) -> PathBuf {
     let file = path(copy);
     std::fs::copy(

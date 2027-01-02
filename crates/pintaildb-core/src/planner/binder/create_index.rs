@@ -1,5 +1,5 @@
-// Ported from the INDEX_ENTRY case of cpp-baseline/src/planner/binder/statement/bind_create.cpp and
-// cpp-baseline/src/planner/expression_binder/index_binder.cpp @ rust-port-baseline
+// Ported from the INDEX_ENTRY case of duckdb/src/planner/binder/statement/bind_create.cpp and
+// duckdb/src/planner/expression_binder/index_binder.cpp @ rust-port-baseline
 //
 //! Binds CREATE INDEX.
 

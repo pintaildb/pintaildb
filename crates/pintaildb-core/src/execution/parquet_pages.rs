@@ -1,4 +1,4 @@
-// What C++ refuses in the pages of a Parquet file (cpp-baseline/extension/parquet/column_reader.cpp,
+// What C++ refuses in the pages of a Parquet file (duckdb/extension/parquet/column_reader.cpp,
 // include/parquet_dbp_decoder.hpp and decoder/delta_byte_array_decoder.cpp), for the files the crate fails to read:
 // its own errors don't say which of these it ran into.
 

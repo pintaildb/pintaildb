@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/row_number_rewriter.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/row_number_rewriter.cpp @ rust-port-baseline
 //
 //! `RowNumberRewriter`: `row_number() OVER ()` straight over a scan of a table is the scan's
 //! `row_number` column, the place of each row among the rows of the table. The window goes, and

@@ -1,4 +1,4 @@
-// Ported from the semantics of cpp-baseline/extension/core_functions/aggregate/**/*.cpp
+// Ported from the semantics of duckdb/extension/core_functions/aggregate/**/*.cpp
 // @ rust-port-baseline
 //
 //! The aggregates that keep their rows. C++ has a state per aggregate, and sketches for the
@@ -1075,7 +1075,7 @@ fn histogram(rows: &[Value], ty: &LogicalType) -> Result<Value> {
     Value::new(ty.clone(), ValueData::List(entries))
 }
 
-// Ported from cpp-baseline/extension/core_functions/aggregate/nested/binned_histogram.cpp @ rust-port-baseline
+// Ported from duckdb/extension/core_functions/aggregate/nested/binned_histogram.cpp @ rust-port-baseline
 /// `HistogramBinFunction`: the counts per bin of the bins the first row gives, and of the values above all of them
 /// (or, `exact`, equal to none of them) under the key of the "other values" bucket.
 fn binned_histogram(rows: &[Value], ty: &LogicalType, exact: bool) -> Result<Value> {

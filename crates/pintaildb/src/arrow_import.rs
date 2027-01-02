@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/function/table/arrow.cpp (`ArrowTableFunction::GetArrowLogicalType`) and
-// cpp-baseline/src/function/table/arrow_conversion.cpp (`ArrowToPintailDB`) @ rust-port-baseline
+// Ported from duckdb/src/function/table/arrow.cpp (`ArrowTableFunction::GetArrowLogicalType`) and
+// duckdb/src/function/table/arrow_conversion.cpp (`ArrowToPintailDB`) @ rust-port-baseline
 //
 //! Arrow record batches as data chunks: what an Arrow stream a client sends (Flight SQL bulk ingest) is read as.
 //! Each column is copied into a typed vector, with the types C++ gives Arrow's: a timestamp with a time zone as

@@ -1,8 +1,8 @@
 // Ported from azure-ext/src/azure_extension.cpp (`LoadInternal`: the file systems and the settings) and
 // azure-ext/src/azure_filesystem.cpp (`AzureStorageFileSystem`, `AzureFileHandle`, `ParseAzureOptions`), at the
-// commit cpp-baseline/.github/config/extensions/azure.cmake pins @ rust-port-baseline
+// commit duckdb/.github/config/extensions/azure.cmake pins @ rust-port-baseline
 //
-//! The C++ baseline's azure extension, built in: [`AzureBlobFileSystem`] (`az://`, `azure://`) and
+//! DuckDB's azure extension, built in: [`AzureBlobFileSystem`] (`az://`, `azure://`) and
 //! [`AzureDfsFileSystem`] (`abfss://`, `abfs://`), on the Blob Storage and ADLS Gen2 REST APIs, sent through
 //! pintaildb-httpfs's HTTP client and signed here (Shared Key, SAS, or a bearer token of Microsoft Entra ID), in place
 //! of the Azure SDK. The `azure` secret type and its providers are in pintaildb-database (`secret/azure_secrets.rs`); the

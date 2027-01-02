@@ -1,5 +1,5 @@
-//! Expected strings are byte-exact output of the reference the C++ baseline CLI (1.5.6) run with
-//! `--batch --no-init` and `.highlight_errors on`, except where the baseline source differs
+//! Expected strings are byte-exact output of the reference DuckDB CLI (1.5.6) run with
+//! `--batch --no-init` and `.highlight_errors on`, except where the pinned DuckDB source differs
 //! (noted at the case).
 
 use super::*;
@@ -55,7 +55,7 @@ fn error_cases() -> Vec<(&'static str, &'static str, String)> {
         (
             "",
             "Catalog Error: Table with name nope does not exist!\nDid you mean \"pg_enum\"?\n\nLINE 1: select 1 /* c */ from nope;\n                              ^",
-            // 1.5.6 prints `1 /* c */ ` as one span; the baseline highlight tokenizer keeps the
+            // 1.5.6 prints `1 /* c */ ` as one span; the pinned DuckDB highlight tokenizer keeps the
             // comment as a token of its own
             "\x1b[1m\x1b[31mCatalog Error:\n\x1b[00m\x1b[31mTable with name nope does not exist!\nDid you mean \"\x1b[00m\x1b[1m\x1b[31mpg_enum\x1b[00m\x1b[31m\"?\n\n\x1b[00m\x1b[1m\x1b[31mLINE 1:\x1b[00m\x1b[31m \x1b[00m\x1b[1m\x1b[31mselect \x1b[00m\x1b[31m1 /* c */ \x1b[00m\x1b[1m\x1b[31mfrom \x1b[00m\x1b[1m\x1b[31mnope\x1b[00m\x1b[31m;\x1b[00m\x1b[31m\n                              ^\x1b[00m\n"
                 .replace("\x1b[31m1 /* c */ \x1b[00m", "\x1b[31m1 \x1b[00m\x1b[31m/* c */ \x1b[00m"),
@@ -111,7 +111,7 @@ fn unknown_color() {
 #[test]
 fn unknown_element_and_intensity() {
     let mut h = Highlighter::new();
-    // the baseline element list (1.5.6 lacks prompt_connect and the explain_* elements)
+    // the pinned DuckDB element list (1.5.6 lacks prompt_connect and the explain_* elements)
     assert_eq!(
         h.set_color("column_nameXX", "red", None),
         Err(HighlightError::Stderr(

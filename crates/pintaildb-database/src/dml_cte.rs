@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/planner/binder/query_node/bind_cte_node.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/binder/query_node/bind_cte_node.cpp @ rust-port-baseline
 //
 //! INSERT, UPDATE, DELETE, MERGE and COPY as the bodies of the CTEs of a top-level query. C++
 //! materializes each of them, and its pipeline dependencies run them to completion one after the

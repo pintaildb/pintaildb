@@ -2129,7 +2129,7 @@ stays the same.
   its own part of a row group, where one decoded the whole group and kept it for the others. The parts start where the
   segments of the longest strings do, so that their dictionaries are not decoded twice. Reading `ps_comment` of TPC-H
   SF1 at 8 threads peaks at 67 MiB instead of 201, and `DISTINCT ON (ps_partkey) *` of `partsupp` at 137 MiB instead of
-  240 (the C++ baseline: 132), as fast or faster.
+  240 (DuckDB: 132), as fast or faster.
 - `epoch_ms`, `epoch_us` and `epoch_ns` of dates and timestamps work on whole vectors instead of one value at a time, and
   text of the form `YYYY-MM-DD HH:MM:SS` casts to a timestamp without going through the parser of all forms.
 - Workers (experimental) run more of a query: where rows are gathered in one place in the middle of it, as for a
@@ -2246,12 +2246,12 @@ stays the same.
   Q17 20%).
 - ASOF joins run on all threads and compare typed keys. They kept the right side as single values, and looked up and
   wrote one row at a time behind a lock: they now sort the right side by key on all threads and look up a chunk of
-  left rows at once. 5 million trades against 5 million quotes took 37 times as long as the C++ baseline on an x86
-  machine; on an M1 Pro with 8 threads it now takes 0.33 s against the baseline's 0.93 s.
+  left rows at once. 5 million trades against 5 million quotes took 37 times as long as DuckDB on an x86
+  machine; on an M1 Pro with 8 threads it now takes 0.33 s against DuckDB's 0.93 s.
 - Joins on two inequalities (`p.t >= i.start AND p.t < i.stop`) compare integers instead of byte strings in their
-  index. 1 million points in 1 million intervals: 7.7 times the C++ baseline's time before, on the x86 machine;
+  index. 1 million points in 1 million intervals: 7.7 times DuckDB's time before, on the x86 machine;
   1.2 times now, on the M1 Pro with 8 threads.
-- Three joins that ran far behind the C++ baseline now plan as it does. A LATERAL subquery that reads columns of the
+- Three joins that ran far behind DuckDB now plan as it does. A LATERAL subquery that reads columns of the
   left side runs once for all their distinct values, as a duplicate eliminated join, instead of once per combination
   (a top-3 per outer row over 20M rows: 109 s to under 0.2 s). A subquery in an aggregate's argument, its FILTER or
   ORDER BY, or in GROUP BY is planned as a join under the aggregate, as one in the select list or WHERE already was
@@ -2272,12 +2272,12 @@ stays the same.
   it reads, such as a string key that is only joined on, and VARCHAR keys go into the join's hash table without
   copies on the way. 20 million rows joined to 5 million on an 18-byte key take 10-20% fewer CPU cycles.
 - A GROUP BY whose groups are nearly all different (ids, URLs) skips looking rows up in each thread's table once
-  a fill of it put together fewer than 5% of its rows, as the C++ baseline does: the rows go to the merge as they
+  a fill of it put together fewer than 5% of its rows, as DuckDB does: the rows go to the merge as they
   are, which puts them together anyway, and lookups are tried again after another million rows. With 3 threads or
   more. 100 million distinct ids on an M1 Pro: 4.4 s → 3.3 s; 20 million: 0.27 s → 0.23 s; TPC-H unchanged. Rows that come in the order of their group are left alone: they were never looked up, and stay in runs
   that are put together without a hash.
 - A GROUP BY with more groups than a thread's table holds, whose groups come back after they left it, grows the
-  table, as the C++ baseline does: a rough count of the distinct groups it gave out shows when a larger table, within
+  table, as DuckDB does: a rough count of the distinct groups it gave out shows when a larger table, within
   the thread's part of the memory limit, saves more than it costs. With 3 threads or more. 100 million rows in a
   million groups on an M1 Pro: 1.05 s → 0.37 s, and system time 1.7 s → 0.2 s, as fewer rows reach the merge.
 - A grouped aggregate on several threads copies its sums less. A thread's table whose groups pass 8,192 gives
@@ -2353,7 +2353,7 @@ stays the same.
 - `length` of strings counts the bytes that begin a character, eight at a time, as C++'s `Length` does, without
   checking each string for UTF-8 again; and the Parquet scan checks PLAIN strings for UTF-8 in runs that end only at
   a string of 128 bytes or more, where a page with one such string was checked a string at a time. On a Parquet file
-  of ClickBench's `SearchPhrase` (8 threads), CPU: `sum(length(...))` 2.15 → 1.4 s (the C++ baseline: 2.0 s),
+  of ClickBench's `SearchPhrase` (8 threads), CPU: `sum(length(...))` 2.15 → 1.4 s (DuckDB: 2.0 s),
   `count(*) WHERE SearchPhrase = 'zzz'` 0.82 → 0.56 s (0.86 s).
 - `round`, `floor`, `ceil` and `trunc` of a DOUBLE, and `round_even` and `trunc` to a number of digits, work on the
   column's numbers rather than a value at a time. A sum of `round(trip_distance)` over 47 M taxi trips went from
@@ -2363,8 +2363,8 @@ stays the same.
   `date_diff('second', pickup, dropoff)` over 47 M taxi trips went from 1.98 s to 0.55 s on a loaded machine.
 - A `strlen` or `octet_length` the Parquet scan reads in place of a column's strings reads only the lengths before
   each value and of each dictionary entry, as C++'s `ByteArrayLengthColumnReader` does, without copying the strings
-  or checking them for UTF-8. ClickBench's `sum(strlen(SearchPhrase))` (16 threads): 2.0 → 0.95 s of CPU, as the
-  C++ baseline takes.
+  or checking them for UTF-8. ClickBench's `sum(strlen(SearchPhrase))` (16 threads): 2.0 → 0.95 s of CPU, as
+  DuckDB takes.
 - On Linux, the shell sets glibc's malloc to grow and trim each thread's heap 32 MiB at a time, and to map blocks of
   their own from 32 MiB. With glibc's defaults, a query gave the free tops of its threads' heaps back to the system
   and the next one faulted their pages in again: TPC-H SF1 Q18 at 8 threads took about 20,000 page faults per run,
@@ -2375,7 +2375,7 @@ stays the same.
   time; `length`, `strlen` and `octet_length` read the strings as they lie, rather than as a value for each row; and
   a `strlen` the scan reads in place of the strings no longer makes a value for each row. On ClickBench's
   `SearchPhrase` (100 million rows, 16 threads), CPU per query: `sum(length(...))` 6.3 → 3.0 s, `sum(strlen(...))`
-  7.5 → 2.0 s, and `count(*) WHERE SearchPhrase = 'zzz'` 2.4 → 2.0 s, as the C++ baseline takes.
+  7.5 → 2.0 s, and `count(*) WHERE SearchPhrase = 'zzz'` 2.4 → 2.0 s, as DuckDB takes.
 - The parts of a TIMESTAMP (`year`, `month`, `hour`, `dayofweek`, `date_part('…', ts)`, `extract`, …) and
   `date_trunc('…', ts)` with a constant part are worked out on the column's numbers, the part's name read once per
   chunk, rather than a value at a time. A GROUP BY of `date_trunc('month', ts)` over 189 M rows went from 3.1 s to
@@ -2402,8 +2402,8 @@ stays the same.
   faster, with a tenth less CPU.
 - A function whose arguments are all constant in a chunk, such as `parse_filename(filename)` on a file scan, runs
   once per chunk and gives a constant, instead of once per row (not for `random`, `uuid` and other volatile ones).
-  Counting the rows of each of 50 NYC taxi files by `parse_filename(filename)` took 9.4 s and now takes 1.8 s (the C++
-  baseline: 54 ms; most of the rest is the GROUP BY of a key that is constant in each chunk).
+  Counting the rows of each of 50 NYC taxi files by `parse_filename(filename)` took 9.4 s and now takes 1.8 s (DuckDB
+  : 54 ms; most of the rest is the GROUP BY of a key that is constant in each chunk).
 - A GROUP BY of many groups on several threads keeps the rows of each thread's groups in the partition of their
   hash from the second time its table fills, where they stay until the merge reads them, rather than copying every
   group out of the table each time it fills; memory accounting no longer sums every block of a growing table with
@@ -2531,7 +2531,7 @@ stays the same.
   rather than one row at a time through the grouped path. `SELECT sum(v), sum(d) FROM t` on a loaded table of 30M
   rows went from 163 ms to 55 ms on 1 thread (DuckDB 2.0.1: 46 ms), and from 42 ms to 16 ms on 8 threads (15 ms).
 - A `GROUP BY` of integer groups of few values (up to 65,536 combinations, as statistics give them) keeps the states
-  of each thread in an array by the value, as the C++ baseline's perfect hash aggregate does, rather than in a table
+  of each thread in an array by the value, as DuckDB's perfect hash aggregate does, rather than in a table
   of groups it looks each row up in. The rows of each group are counted once, and `count(*)` and the counts of `sum`
   and `avg` over values that are never NULL come from those counts. `SELECT k, sum(v), avg(d), count(*) ... GROUP BY k`
   on a loaded table of 30M rows (1,000 groups) went from 148 ms to 98 ms on 1 thread (DuckDB 2.0.1: 146–150 ms), and
@@ -2633,7 +2633,7 @@ stays the same.
   to 110 ms and 68 MB; over 100,000 groups 1.5 s to 330 ms. Of rows that tie for the least or greatest value, a
   grouped one may now give any, as 2.0.1 does.
 - `arg_min` and `arg_max` (and their `_null` and `_nulls_last` forms) of integers, DECIMALs, dates, times and
-  timestamps by such a value keep each group's row as two numbers, as the C++ baseline does, rather than as a value
+  timestamps by such a value keep each group's row as two numbers, as DuckDB does, rather than as a value
   and a sort key behind a pointer. TPC-H SF1, 8 threads: two of them over orders in 100,000 groups 310 ms and 541 MB
   to 50 ms and 210 MB; over lineitem in 1.5 million groups 460 ms and 467 MB to 30 ms and 214 MB.
 - `arg_min` and `arg_max` (and their `_null` and `_nulls_last` forms) of a VARCHAR or BLOB by an integer, DECIMAL,
@@ -2674,17 +2674,17 @@ stays the same.
   with "index out of bounds", while another connection of the same process added many rows to that table, as an `INSERT`
   of 200,000 rows does. A transaction that began just then could see the same. Each query now sees all rows of such a
   statement or none. The files are not affected, unless what such a query gave was written to them.
-- **Wrong results:** in database files that were written with a storage version before 2.0, such as those of the C++
-  baseline's 1.x releases, filters missed the rows with the smallest text of a column: `WHERE day = 'Friday'` found
+- **Wrong results:** in database files that were written with a storage version before 2.0, such as those of DuckDB's
+  1.x releases, filters missed the rows with the smallest text of a column: `WHERE day = 'Friday'` found
   nothing where `Friday` is the first of the names. `<=`, `<>`, `>`, `IN`, joins and `CASE WHEN` with that text were
   wrong too. **`DELETE` and `UPDATE` with such filters left out rows**, so they may have to be run again. `min` and
   `max` of texts longer than 8 bytes gave a cut-off text. Releases 0.1.0 to 0.1.3 are affected, once a file is opened
   again or after a `CHECKPOINT`; tables in memory, and those written with storage version 2.0 from the start, are not
   affected. Until you update, `SET disabled_optimizers = 'statistics_propagation'` avoids the wrong results.
 - **Wrong statistics in files:** a file can be raised from such an older storage version to 2.0 or newer by attaching it
-  with `STORAGE_VERSION`, in PintailDB or the C++ baseline. When releases 0.1.0 to 0.1.3 then added rows to a table from
-  before that and wrote a checkpoint, they could write a wrong smallest text into its statistics, with which the C++
-  baseline misses the same rows. The rows themselves are intact, and files that were never raised are not affected. To
+  with `STORAGE_VERSION`, in PintailDB or DuckDB. When releases 0.1.0 to 0.1.3 then added rows to a table from
+  before that and wrote a checkpoint, they could write a wrong smallest text into its statistics, with which DuckDB
+  misses the same rows. The rows themselves are intact, and files that were never raised are not affected. To
   put such a file right: update to this release, which reads it correctly; open it and run `CHECKPOINT`, which writes
   the statistics again; then run again any `DELETE` or `UPDATE` that may have missed rows. Don't write to it with an
   older release after that. Without updating, `COPY FROM DATABASE` into a new file gives one with the right statistics.
@@ -2796,7 +2796,7 @@ stays the same.
   the scheme byte set and nothing else. For about one file in four such a signature verified, and with
   `allow_unsigned_extensions` on the file loaded as unsigned instead of being refused as corrupt.
 - A perfect hash aggregate gives its groups in the order of their values again, the first group column first and
-  NULL before the other values, as the C++ baseline does. Since it kept its states by slot, the last group column
+  NULL before the other values, as DuckDB does. Since it kept its states by slot, the last group column
   ordered them, so a query with no `ORDER BY` could list its rows in another order: `GROUP BY k, x` gave the groups
   by `x`, and a correlated subquery could put the NULL row first.
 
@@ -3102,7 +3102,7 @@ on it, Frames.
 
 ### C API
 
-- `pintaildb.h` is now generated from PintailDB's own C API code (with cbindgen), not from the C++ baseline's header,
+- `pintaildb.h` is now generated from PintailDB's own C API code (with cbindgen), not from DuckDB's header,
   and is in the repository at `crates/pintaildb-capi/include/pintaildb.h`, so a build from source has it too. The
   functions, types and values are the same. The header has fewer comments than before, and no longer has the
   `PINTAILDB_API_VERSION_*` and `PINTAILDB_C_API` macros or the loadable-extension structs.
@@ -3191,7 +3191,7 @@ on it, Frames.
 
 ## 0.1.0
 
-The first release of PintailDB, a port of the C++ baseline to Rust. It follows the C++ baseline commit `d4eea3f208d`
+The first release of PintailDB, a port of DuckDB to Rust. It follows the DuckDB commit `d4eea3f208d`
 (see [`docs/UPSTREAM_SYNC.md`](docs/UPSTREAM_SYNC.md)) and is measured against that commit's test
 suite.
 
@@ -3199,26 +3199,26 @@ suite.
 
 - The project is PintailDB. While it was being ported it was called duckrs; the crates are now
   `pintaildb-*`, the shell is `pintaildb` and the C library is `libpintaildb_capi`. The C API keeps
-  the C++ baseline's `pintaildb_*` functions and `pintaildb.h`.
+  DuckDB's `pintaildb_*` functions and `pintaildb.h`.
 
 ### SQL
 
-- 5,666 of the 6,090 test files that run pass (**93.0%**; 6,367 in all, 277 skipped), against the C++ baseline's test suite at commit `d4eea3f208d`. The v1 target was 90%. The phase gates are met: `test/parquet` at 87.4% of its files (gate 80%), `test/sql/cte` at 84.5%.
-- The C++ baseline's PEG parser runs the C++ baseline's own grammar: 99.99% of the statements the corpus expects to
-  parse are accepted, and every one that parses also transforms and renders back like the C++ baseline's
+- 5,666 of the 6,090 test files that run pass (**93.0%**; 6,367 in all, 277 skipped), against DuckDB's test suite at commit `d4eea3f208d`. The v1 target was 90%. The phase gates are met: `test/parquet` at 87.4% of its files (gate 80%), `test/sql/cte` at 84.5%.
+- DuckDB's PEG parser runs DuckDB's own grammar: 99.99% of the statements the corpus expects to
+  parse are accepted, and every one that parses also transforms and renders back like DuckDB's
   `ToString`.
-- The binder, the logical planner, the C++ baseline's optimizer rules (filter pushdown, join order,
+- The binder, the logical planner, DuckDB's optimizer rules (filter pushdown, join order,
   statistics propagation, common subplans, CTE inlining, ...) and a vectorized executor with
   hash joins, hash aggregation (with a perfect hash for small integer groups), window functions,
   sorting and out-of-core spilling to the temporary directory.
-- The C++ baseline's database file format and write-ahead log: files written by the C++ baseline can be read, and
+- DuckDB's database file format and write-ahead log: files written by DuckDB can be read, and
   checkpoints, compression (including ZSTD, ALP, Roaring and dictionary) and recovery follow C++.
   Corrupt files are reported as C++ reports them. A database file open for writing is locked, so
-  another process can't open it at the same time ("Could not set lock on file"), as in the C++ baseline.
-- Parquet, CSV (with the C++ baseline's sniffer) and JSON reading and writing.
+  another process can't open it at the same time ("Could not set lock on file"), as in DuckDB.
+- Parquet, CSV (with DuckDB's sniffer) and JSON reading and writing.
 - TPC-H and TPC-DS: `dbgen` / `dsdgen` (as `CALL` and in a FROM clause), `PRAGMA tpch(n)` /
   `PRAGMA tpcds(n)`, and their queries and answers. TPC-H at scale factor 10 ran at 0.58× of
-  the C++ baseline's time in the last measurement.
+  DuckDB's time in the last measurement.
 
 ### Extensions
 
@@ -3228,16 +3228,16 @@ suite.
 
 ### Interfaces
 
-- The `pintaildb` shell, ported from the C++ baseline's CLI (dot commands, output modes, highlighting).
+- The `pintaildb` shell, ported from DuckDB's CLI (dot commands, output modes, highlighting).
 - `pintaildb notebook`: a notebook in the browser, served on this machine. SQL and Markdown cells,
   results that scroll through millions of rows, charts, plans, export to CSV, Parquet or JSON
   lines, and notebooks saved as `.pnb` files. See [`docs/NOTEBOOK.md`](docs/NOTEBOOK.md).
 - The Rust API (`pintaildb::Database`, `Connection`, prepared statements, appenders, user-defined
   scalar, aggregate and table functions, replacement scans).
-- The C++ baseline's C API (`pintaildb.h`, v1): all 548 functions, including prepared statements, appenders
+- DuckDB's C API (`pintaildb.h`, v1): all 548 functions, including prepared statements, appenders
   (also over a query), data chunks and vectors, Arrow, user-defined functions, casts, types, copy
   functions, config options, profiling, logging, the instance cache, the catalog and threading.
-  167 of the 179 test cases of the C++ baseline's C API tests pass.
+  167 of the 179 test cases of DuckDB's C API tests pass.
 
 ### Not in 0.1.0
 

@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/storage/compression/bitpacking.cpp and
-// cpp-baseline/src/include/pintaildb/common/bitpacking.hpp @ rust-port-baseline
+// Ported from duckdb/src/storage/compression/bitpacking.cpp and
+// duckdb/src/include/duckdb/common/bitpacking.hpp @ rust-port-baseline
 //
 //! `BitpackingState`: groups of 2048 values, each stored as a constant, a constant delta, packed
 //! deltas or packed differences to a frame of reference, as C++ decides it. The same decisions give

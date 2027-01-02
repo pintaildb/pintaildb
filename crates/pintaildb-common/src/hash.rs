@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/src/common/types/hash.cpp and common/vector_operations/vector_hash.cpp
+// Ported from duckdb/src/common/types/hash.cpp and common/vector_operations/vector_hash.cpp
 // @ rust-port-baseline
 //
-// Hash values must match the C++ baseline bit for bit: they decide hash-table and partition placement,
+// Hash values must match DuckDB bit for bit: they decide hash-table and partition placement,
 // and `hash()` exposes them to SQL.
 
 use crate::types::{Interval, ListEntry, LogicalType, PhysicalType, TimeTz};
@@ -75,7 +75,7 @@ pub fn combine_hash_scalar(a: u64, b: u64) -> u64 {
     a ^ b
 }
 
-/// The C++ baseline's `Hash<T>` for a stored value.
+/// DuckDB's `Hash<T>` for a stored value.
 pub trait HashValue: Copy {
     fn hash_value(self) -> u64;
 }
@@ -449,7 +449,7 @@ mod tests {
         }
     }
 
-    /// Expected values come from `SELECT hash(x)` in the C++ baseline.
+    /// Expected values come from `SELECT hash(x)` in DuckDB.
     #[test]
     fn scalar_hashes_match_pintaildb() {
         assert_eq!(42i32.hash_value(), 7_199_933_130_570_745_587);
@@ -492,7 +492,7 @@ mod tests {
             [7_199_933_130_570_745_587, NULL_HASH, 7_199_933_130_570_745_587]
         );
 
-        // hash(42::INTEGER, 'hello') in the C++ baseline.
+        // hash(42::INTEGER, 'hello') in DuckDB.
         let mut combined = Vector::constant(&Value::integer(42));
         combined = hash_vector(&combined, 1).unwrap();
         combine_hash(&mut combined, &Vector::constant(&Value::varchar("hello")), 1).unwrap();

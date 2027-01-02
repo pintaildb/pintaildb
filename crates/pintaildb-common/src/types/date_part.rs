@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/enums/date_part_specifier.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/enums/date_part_specifier.cpp @ rust-port-baseline
 
 /// A date/time component, as named in `date_part`, `extract` and interval literals
 /// (`DatePartSpecifier`).

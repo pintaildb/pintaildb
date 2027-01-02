@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/empty_result_pullup.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/empty_result_pullup.cpp @ rust-port-baseline
 //
 //! `EmptyResultPullup`: an operator over an input without rows has no rows either, so far as that
 //! holds for the operator.

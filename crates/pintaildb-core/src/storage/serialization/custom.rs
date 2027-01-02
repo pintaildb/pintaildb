@@ -1,4 +1,4 @@
-//! Ported from cpp-baseline/src/parser/qualified_name.cpp and cpp-baseline/src/parser/expression/
+//! Ported from duckdb/src/parser/qualified_name.cpp and duckdb/src/parser/expression/
 //! {cast,function,lambda,window}_expression.cpp @ rust-port-baseline.
 //!
 //! The classes that are marked `custom_implementation` in the specs, as they read fields of older

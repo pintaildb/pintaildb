@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/storage/temporary_memory_manager.cpp and
-// cpp-baseline/src/include/pintaildb/storage/temporary_memory_manager.hpp @ rust-port-baseline
+// Ported from duckdb/src/storage/temporary_memory_manager.cpp and
+// duckdb/src/include/duckdb/storage/temporary_memory_manager.hpp @ rust-port-baseline
 //
 //! How much of `memory_limit` each operator that can spill may keep in memory, among all those that
 //! run at once in the instance, of all its connections. An operator registers a

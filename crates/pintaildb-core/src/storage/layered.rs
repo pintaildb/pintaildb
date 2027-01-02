@@ -1,4 +1,4 @@
-// Ported from the per-column parts of cpp-baseline/src/storage/table/row_group.cpp (`RowGroup::AddColumn`,
+// Ported from the per-column parts of duckdb/src/storage/table/row_group.cpp (`RowGroup::AddColumn`,
 // `RemoveColumn`, `AlterType`, `ColumnData::Update`) @ rust-port-baseline
 //
 //! A table whose columns are each either one of another source, read when something needs it, or

@@ -1,8 +1,8 @@
-// Ported from cpp-baseline-httpfs/src/http/httpfs.cpp and cpp-baseline-httpfs/src/http/http_request.cpp (`HTTPFileSystem`,
-// `HTTPFileHandle`), and cpp-baseline-httpfs/src/http/http_settings.cpp, at the commit ../cpp-baseline pins
+// Ported from duckdb-httpfs/src/http/httpfs.cpp and duckdb-httpfs/src/http/http_request.cpp (`HTTPFileSystem`,
+// `HTTPFileHandle`), and duckdb-httpfs/src/http/http_settings.cpp, at the commit DuckDB pins
 // (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
 //
-//! The remote file systems of PintailDB (docs/OBJECT_STORAGE_DESIGN.md §4.2), a port of the C++ baseline's `httpfs` extension:
+//! The remote file systems of PintailDB (docs/OBJECT_STORAGE_DESIGN.md §4.2), a port of DuckDB's `httpfs` extension:
 //! [`HttpFileSystem`] here, and [`s3::S3FileSystem`] (`s3://`, `gs://`, `r2://`, ...) in `s3`; S3 files can also be
 //! written (uploads), HTTP files only read.
 //!

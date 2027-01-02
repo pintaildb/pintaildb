@@ -1,8 +1,8 @@
-// Ported from cpp-baseline/extension/icu/datetime/calendar.cpp @ rust-port-baseline
+// Ported from duckdb/extension/icu/datetime/calendar.cpp @ rust-port-baseline
 
-//! The calendars against the baseline binary: the SQL functions of the ICU extension are replayed on the port the
+//! The calendars against the DuckDB binary: the SQL functions of the ICU extension are replayed on the port the
 //! way icu-datepart.cpp, icu-datetrunc.cpp, icu-dateadd.cpp and icu-datesub.cpp drive the C++ calendars, and the
-//! results compared with what the baseline returned for the same queries ([`super::baseline`]).
+//! results compared with what DuckDB returned for the same queries ([`super::baseline`]).
 
 use super::Field::*;
 use super::baseline::{BASELINES, Baseline, INSTANTS};

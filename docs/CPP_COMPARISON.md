@@ -1,6 +1,6 @@
-# PintailDB compared with C++ baseline, module by module
+# PintailDB compared with DuckDB, module by module
 
-Written on 2026-12-02, comparing `duckrs` at `02023cc` with `../cpp-baseline` at `d4eea3f208d`.
+Written on 2026-12-02, comparing `duckrs` at `02023cc` with `../duckdb-pinned` at `d4eea3f208d`.
 
 The comparison was made from file headers, struct definitions and a few direct diffs (the grammar
 file, the TPC queries and answers, the function names of `pintaildb.h`, the shell's dot-command table).
@@ -13,7 +13,7 @@ Rows are ordered from closest to C++ to furthest.
 |---|---|---|---|---|
 | tpch | Very close | File-by-file dbgen; queries and answers byte-identical | Yields chunks instead of appending to tables; text pool built up front | Answers for SF 10 and 100 not embedded |
 | tpcds | Very close | File-by-file dsdgen; queries and answers byte-identical | One context struct in place of C globals | Byte-for-byte test covers SF 0.01 only |
-| parser | Very close | Reads the C++ baseline's own grammar file; same packrat matching; same `ToString` | Recursive matcher on large-stack threads; transformer finds parts by rule name | Vendored grammar is 21 lines behind `../cpp-baseline`; no autocomplete |
+| parser | Very close | Reads DuckDB's own grammar file; same packrat matching; same `ToString` | Recursive matcher on large-stack threads; transformer finds parts by rule name | Vendored grammar is 21 lines behind `../duckdb-pinned`; no autocomplete |
 | common | Close | `string_t`, vectors, hashes, serializer, sort keys and float printing match bit for bit | LIST/ARRAY kept in a side store in the row format; sort is by key bytes; collections are in memory only | No Arrow or ADBC in this crate; no spilling of collections |
 | capi | Close | Every function name found in `pintaildb.h` v1 is exported | Pending results and client-run tasks are shims; results are materialized | v2 API and extension API not ported |
 | cli | Close | Options, output modes, 67 of 72 dot commands, highlighting | `rustyline` instead of linenoise; renderers return text | No autocomplete, pager or manual; several commands are no-ops |

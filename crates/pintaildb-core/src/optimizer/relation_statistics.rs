@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/relation_statistics/{relation_statistics,relation_statistics_helper,
+// Ported from duckdb/src/optimizer/relation_statistics/{relation_statistics,relation_statistics_helper,
 // relation_statistics_operator,relation_statistics_scan}.cpp @ rust-port-baseline
 //
 //! `RelationStats`: what the join order optimizer and the cardinality estimates know of the rows of

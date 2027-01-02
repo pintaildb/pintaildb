@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/parallel/scan_read_ahead.cpp, cpp-baseline/src/parallel/task_executor.cpp (the async
-// scheduler's part) and cpp-baseline/src/common/serializer/async_memory_governor.cpp @ rust-port-baseline
+// Ported from duckdb/src/parallel/scan_read_ahead.cpp, duckdb/src/parallel/task_executor.cpp (the async
+// scheduler's part) and duckdb/src/common/serializer/async_memory_governor.cpp @ rust-port-baseline
 //
 //! Read-ahead of a scan (`ScanReadAhead`): the scan claims jobs ahead of decoding them, a row group of a file each,
 //! and their reads run on the async threads (`async_threads`) while the scan decodes the jobs before them. How far

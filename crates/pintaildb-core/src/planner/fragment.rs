@@ -13,7 +13,7 @@
 //! exchanges) and the values [`none`] and [`scalar`] refuse (user-defined functions and aggregates, a function bound
 //! to client state such as the search path, a LIMIT that failed to evaluate).
 //!
-//! [`json_serialize_plan`'s format](crate::storage::serialization::plan) is a different one: the C++ baseline's,
+//! [`json_serialize_plan`'s format](crate::storage::serialization::plan) is a different one: DuckDB's,
 //! which leaves out much of what a PintailDB plan holds and is not read back.
 
 use crate::catalog::TableCatalogEntry;

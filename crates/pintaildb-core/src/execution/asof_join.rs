@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/execution/operator/join/physical_asof_join.cpp @ rust-port-baseline
+// Ported from duckdb/src/execution/operator/join/physical_asof_join.cpp @ rust-port-baseline
 //
 //! `PhysicalAsOfJoin`: each left row meets the closest right row with equal keys on the right side of the inequality.
 //!

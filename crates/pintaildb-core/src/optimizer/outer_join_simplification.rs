@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/outer_join_simplification.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/outer_join_simplification.cpp @ rust-port-baseline
 //
 //! `OuterJoinSimplification`: an outer join whose NULL-extended rows something above removes is
 //! an inner (or one-sided) join, and a LEFT join that only its unmatched rows pass, through an

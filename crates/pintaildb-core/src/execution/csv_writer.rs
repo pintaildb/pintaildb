@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/csv_writer.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/csv_writer.cpp @ rust-port-baseline
 //
 //! The text of rows in a CSV file, from the typed data of their columns.
 

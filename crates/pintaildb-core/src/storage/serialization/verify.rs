@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/parser/{parsed_expression,tableref,query_node}.cpp (`VerifyDeserialized`),
-// cpp-baseline/src/parser/parsed_data/sample_options.cpp (`Verify`) and the checks of
-// cpp-baseline/src/parser/expression/{cast,function}_expression.cpp @ rust-port-baseline
+// Ported from duckdb/src/parser/{parsed_expression,tableref,query_node}.cpp (`VerifyDeserialized`),
+// duckdb/src/parser/parsed_data/sample_options.cpp (`Verify`) and the checks of
+// duckdb/src/parser/expression/{cast,function}_expression.cpp @ rust-port-baseline
 //
 //! What C++ checks of a statement it deserialized before it uses it: no missing children, and
 //! no values that the parser couldn't have made.

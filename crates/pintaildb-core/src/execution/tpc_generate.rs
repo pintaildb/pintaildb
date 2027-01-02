@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/extension/tpch/tpch_extension.cpp (DbgenFunction), DBGenWrapper::CreateTPCHSchema of
-// cpp-baseline/extension/tpch/dbgen/dbgen.cpp, cpp-baseline/extension/tpcds/tpcds_extension.cpp (DsdgenFunction) and
-// DSDGenWrapper::CreateTPCDSSchema of cpp-baseline/extension/tpcds/dsdgen/dsdgen.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpch/tpch_extension.cpp (DbgenFunction), DBGenWrapper::CreateTPCHSchema of
+// duckdb/extension/tpch/dbgen/dbgen.cpp, duckdb/extension/tpcds/tpcds_extension.cpp (DsdgenFunction) and
+// DSDGenWrapper::CreateTPCDSSchema of duckdb/extension/tpcds/dsdgen/dsdgen.cpp @ rust-port-baseline
 //
 //! `dbgen(...)` and `dsdgen(...)` in a FROM clause: when the scan runs, it creates the benchmark's tables and
 //! appends the generated rows to them, and gives no rows itself. (`CALL dbgen(...)` runs in the client.)

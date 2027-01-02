@@ -45,7 +45,7 @@ Evidence:
   (2020 prices), against $5 on Athena. A badly chosen instance type costs more than 4× the optimum;
   network-rich c5n was never more than 1.26× off. Small instances lose their burst network bandwidth after
   about 45 minutes (Durner et al., PVLDB 2023).
-- **Scale up first.** The C++ baseline's external hash aggregation ran a 50 GB group-by on a 16 GB laptop
+- **Scale up first.** DuckDB's external hash aggregation ran a 50 GB group-by on a 16 GB laptop
   1.1–31× slower than on a 64-core server, and Spark on that server was slower than the laptop on the worst
   query (264 s vs 603 s). Many published distributed systems never beat one good thread (McSherry et al.,
   "COST", HotOS 2015).
@@ -107,7 +107,7 @@ Rules:
 
 1. **Single mode pays nothing.** No exchanges, no serialization, no extra copies without a cluster.
    Exchanges inside a node stay the in-process pipeline machinery, never a loopback network exchange.
-   TPC-H timings against the C++ baseline must not change.
+   TPC-H timings against DuckDB must not change.
 2. **Small queries stay single** in cluster mode (§1.1).
 3. **No process-wide state in the engine.** Workers and tests run several engine instances in one
    process; function registry, buffer pool and settings belong to an instance. Known cases to fix:
@@ -143,7 +143,7 @@ carry no serialization code, and workers resolve functions against their own reg
   footers and statistics, the bytes CSV sniffing read) is not written: a worker finds its own, and verification gives
   the plan read back those of the plan it replaces, so it reads the files no more often; an unchecked operator
   that statistics chose by name; rows that operators share (a materialized CTE and its references, a delim join
-  and its gets) by an id in the fragment. Aggregates are plain data and are written whole. The C++ baseline's
+  and its gets) by an id in the fragment. Aggregates are plain data and are written whole. DuckDB's
   format of `storage/serialization/plan.rs` (what `json_serialize_plan` writes) was planned first, but it drops
   much of a PintailDB plan (file reader options, column selections, the optimizer's choices) and has no reader;
   it stays for `json_serialize_plan`. What has no form yet fails the write with an error that names it: writes and DDL, subquery and sequence expressions, parameters, runtime join filters, user-defined
@@ -187,7 +187,7 @@ carry no serialization code, and workers resolve functions against their own reg
   and checked once fragments can hold what extensions add.
 - Acceptance: round-trip verification of every optimized plan before execution, and the whole SQL logic corpus
   passing with it on. It is the variable `PINTAILDB_VERIFY_FRAGMENTS` (and `sqllogictest --verify-fragments`), not
-  a setting, so that `duckdb_settings()` stays as the C++ baseline's: each plan, once its column bindings are
+  a setting, so that `duckdb_settings()` stays as DuckDB's: each plan, once its column bindings are
   resolved, is written, read back, written again to the same bytes, and the plan read back is what runs. A plan
   the format can't hold yet runs as it is and is counted (`--verify-fragments-log`).
 
@@ -401,7 +401,7 @@ We already have zone maps, the page index and local min/max and Bloom join filte
   PVLDB 2016). Filters are on by default; a `network_gbps` setting drops filters with estimated selectivity
   above about 0.8 on fast links.
 - **Predicate transfer** next: forward and backward Bloom passes over the whole join graph (Yang et al.,
-  CIDR 2024: 3.3× over Bloom join on average, up to 61×; Robust Predicate Transfer, built on the C++ baseline: about
+  CIDR 2024: 3.3× over Bloom join on average, up to 61×; Robust Predicate Transfer, built on DuckDB: about
   1.5× geomean and join order within 1.6×, single node). The distributed version reports 3× and 2.7× less
   data exchanged *(unverified)*. Filters travel as small control messages through the multiplexer (§5.3).
 - Building and merging filters stays in typed kernels (hot paths work on typed vector data, not per-row `Value`).
@@ -524,7 +524,7 @@ early. A sink/source pair in `execution/`:
 ### 5.2 Pausable pipelines (prerequisite)
 
 A full output buffer must pause the producing pipeline, not block a worker thread; otherwise a few slow
-receivers stall the whole morsel pool. MotherDuck had to make the C++ baseline's pipelines pausable for exactly this.
+receivers stall the whole morsel pool. MotherDuck had to make DuckDB's pipelines pausable for exactly this.
 Built in phase 406, in a simpler form than a "sink blocked, reschedule later" result: a sink can ask a
 parallel worker to stop at the end of its morsel (`pause_local`); the worker's local state is kept, and the
 workers resume once `wait_resume` says the exchange has room. No pool thread waits. Serial sinks block their
@@ -925,7 +925,7 @@ Meta's Prestissimo migration report suggests correctness tooling takes as much w
      two-phase, tiny memory limits, exchange buffers small enough to exercise backpressure. Most
      distributed bugs hide in paths ordinary plans never choose.
 
-  Results must match. MotherDuck reused the C++ baseline's test suite the same way, with a fake network in one
+  Results must match. MotherDuck reused DuckDB's test suite the same way, with a fake network in one
   process. This runs in the normal test suite, before any networking exists.
 
   Built so far (phases 409, 651 and 657): mode 3 as
@@ -1091,7 +1091,7 @@ Cost, I/O and storage:
 - McSherry et al., "Scalability! But at what COST?", HotOS 2015:
   https://www.usenix.org/system/files/conference/hotos15/hotos15-paper-mcsherry.pdf
 - Kuiper et al., "Robust External Hash Aggregation in the Solid State Age", ICDE 2024 (external
-  aggregation in the C++ baseline)
+  aggregation in DuckDB)
 
 Network and shuffle:
 
@@ -1265,7 +1265,7 @@ frames instead cost 8% and sent five of the 163 frames compressed.
 pool its full size, so nothing ran short of room in the pool itself. `PINTAILDB_FORCE_MEMORY_LIMIT=SIZE` now sets the
 default of `memory_limit` (a test's own `SET memory_limit` still wins), and `sqllogictest --force-memory-limit SIZE`
 runs the corpus with it (`forced_memory_limit_differences.txt`). On its own, at 32 MiB two files failed and at
-16 MiB six, each with an out-of-memory error that the C++ baseline also gives at that limit, or a cache count that
+16 MiB six, each with an out-of-memory error that DuckDB also gives at that limit, or a cache count that
 depends on the cache, which lives in the pool, keeping its blocks; mode 3 uses 16 MiB. With forced exchanges and
 spill as well it found a bug: a hash join build of fewer than 32,768 rows (`MIN_SPILL_ROWS`) never spilled, so when
 the pool had no room for it, the join failed with an out-of-memory error. Exchanges split builds into such small

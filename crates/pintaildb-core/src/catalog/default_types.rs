@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/catalog/default/default_types.cpp @ rust-port-baseline
+// Ported from duckdb/src/catalog/default/default_types.cpp @ rust-port-baseline
 //
 //! The built-in types of the system catalog (`BUILTIN_TYPES`), with the signatures of the
 //! constructors that take their modifiers, as `pintaildb_types()` lists them.

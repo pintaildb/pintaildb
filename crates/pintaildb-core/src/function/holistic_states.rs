@@ -1,5 +1,5 @@
 // Ported from the `STATE_TYPE`s, `Operation`s, `Combine`s and `Finalize`s of
-// cpp-baseline/extension/core_functions/aggregate/distributive/{bool,product}.cpp,
+// duckdb/extension/core_functions/aggregate/distributive/{bool,product}.cpp,
 // include/core_functions/aggregate/algebraic/{stddev,covar,corr}.hpp,
 // include/core_functions/aggregate/sum_helpers.hpp and aggregate/algebraic/avg.cpp @ rust-port-baseline
 //
@@ -735,7 +735,7 @@ fn normalized_time_tz(bits: i64) -> i128 {
     i128::from(utc.rem_euclid(pintaildb_common::types::Interval::MICROS_PER_DAY))
 }
 
-/// The key `value` compares by, if `key` is the one that version 2.0.1 of the C++ baseline gives a VARIANT, or the
+/// The key `value` compares by, if `key` is the one that version 2.0.1 of DuckDB gives a VARIANT, or the
 /// VARIANTs in a nested value: the two do not compare with each other.
 fn current_key(value: &Value, key: &Value) -> Option<Value> {
     use pintaildb_common::sort_key::{variant_comparator_key, variant_comparator_key_2_0_1};

@@ -1,4 +1,4 @@
-//! `DatabaseFilePathManager` (cpp-baseline/src/main/database_file_path_manager.cpp @ rust-port-baseline): the database
+//! `DatabaseFilePathManager` (duckdb/src/main/database_file_path_manager.cpp @ rust-port-baseline): the database
 //! files this process has open, so that none is open twice.
 //!
 //! Two databases on one file would each keep their own catalog, free blocks and log, and the one to write its

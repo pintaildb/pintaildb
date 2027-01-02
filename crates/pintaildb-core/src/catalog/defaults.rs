@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/catalog/default/default_{views,functions,table_functions}.cpp
+// Ported from duckdb/src/catalog/default/default_{views,functions,table_functions}.cpp
 // @ rust-port-baseline
 //
 //! The entries of the system catalog that are SQL: the views of `information_schema`,

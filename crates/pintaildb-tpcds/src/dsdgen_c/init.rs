@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/init.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/init.cpp @ rust-port-baseline
 
 //! `InitConstants`: the "already initialized" flags of the generator's functions. The C code keeps
 //! them in thread-locals and clears them with `InitConstants::Reset`; here a fresh [`Ctx`] starts

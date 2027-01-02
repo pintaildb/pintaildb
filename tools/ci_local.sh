@@ -3,8 +3,8 @@
 # when CI should pass. It runs every step even when one fails, and ends with a list of what failed.
 #
 # Usage: tools/ci_local.sh [--baseline DIR] [--miri] [--no-corpus] [--no-notebook]
-#   --baseline DIR  the C++ baseline checkout whose test/ the corpus runs (default ../cpp-baseline); it should be at
-#                   CPP_BASELINE of ci.yml
+#   --baseline DIR  the DuckDB checkout whose test/ the corpus runs (default ../duckdb-pinned); it should be at
+#                   DUCKDB_BASELINE of ci.yml
 #   --miri          also run Miri on pintaildb-common, as CI does (an hour or more)
 #   --no-corpus     skip the sqllogictest corpus and the parser corpus (about 15 minutes)
 #   --no-notebook   skip the notebook's end-to-end tests in a browser
@@ -14,7 +14,7 @@
 set -u
 cd "$(dirname "$0")/.."
 
-baseline=../cpp-baseline
+baseline=../duckdb-pinned
 miri=0
 corpus=1
 notebook=1
@@ -44,7 +44,7 @@ step() {
     fi
 }
 
-want=$(sed -n 's/^  CPP_BASELINE: *//p' .github/workflows/ci.yml)
+want=$(sed -n 's/^  DUCKDB_BASELINE: *//p' .github/workflows/ci.yml)
 have=$(git -C "$baseline" rev-parse HEAD 2>/dev/null || echo none)
 if [ "$corpus" = 1 ] && [ "$have" != "$want" ]; then
     echo "warning: $baseline is at $have, CI runs the corpus of $want" >&2

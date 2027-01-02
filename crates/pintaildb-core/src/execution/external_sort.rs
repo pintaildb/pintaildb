@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/sort/{sort,sorted_run_merger}.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/sort/{sort,sorted_run_merger}.cpp @ rust-port-baseline
 //
 //! The rows of an ORDER BY. Each thread gathers its own ([`LocalRows`]), as long as [`OperatorMemory`] gives them
 //! room; when it does not, the thread sorts those it has into a run that goes to a temporary file. At the end the rows

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/filter_pullup.cpp and cpp-baseline/src/optimizer/pullup/
+// Ported from duckdb/src/optimizer/filter_pullup.cpp and duckdb/src/optimizer/pullup/
 // {pullup_both_side,pullup_filter,pullup_from_left,pullup_projection,pullup_set_operation}.cpp
 // @ rust-port-baseline
 //

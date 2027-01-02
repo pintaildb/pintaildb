@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/function/table/table_scan.cpp (`TableScanInitGlobal`, `TryScanIndex`) and
-// cpp-baseline/src/execution/index/art/art.cpp (`TryInitializeScan`) @ rust-port-baseline
+// Ported from duckdb/src/function/table/table_scan.cpp (`TableScanInitGlobal`, `TryScanIndex`) and
+// duckdb/src/execution/index/art/art.cpp (`TryInitializeScan`) @ rust-port-baseline
 //
 //! Whether an ART can answer the filters of a scan. C++ decides this when the scan starts, by trying:
 //! it finds a key on the one column with filters, and gives up if more rows match than are worth

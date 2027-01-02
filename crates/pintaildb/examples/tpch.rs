@@ -1,4 +1,4 @@
-//! Runs the 22 TPC-H queries and compares them with the C++ baseline's answers.
+//! Runs the 22 TPC-H queries and compares them with DuckDB's answers.
 //!
 //! ```text
 //! cargo run --release -p pintaildb --example tpch -- <dir with .tbl files> <extension/tpch/dbgen> <sf> [query numbers]

@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/common/string_util.cpp (SimilarityRating, TopNStrings,
-// CandidatesMessage) and cpp-baseline/third_party/jaro_winkler @ rust-port-baseline
+// Ported from duckdb/src/common/string_util.cpp (SimilarityRating, TopNStrings,
+// CandidatesMessage) and duckdb/third_party/jaro_winkler @ rust-port-baseline
 //
 //! String helpers for error messages: ranking the names a misspelled one may have meant.
 
@@ -39,7 +39,7 @@ fn jaro_similarity(a: &[u8], b: &[u8]) -> f64 {
     (m / a.len() as f64 + m / b.len() as f64 + (m - transpositions as f64) / m) / 3.0
 }
 
-/// The text in lower case, one character for each as in the C++ baseline: `str::to_lowercase` gives two for `İ`, and
+/// The text in lower case, one character for each as in DuckDB: `str::to_lowercase` gives two for `İ`, and
 /// another sigma at the end of a word.
 pub fn lower(text: &str) -> String {
     if text.is_ascii() {
@@ -48,7 +48,7 @@ pub fn lower(text: &str) -> String {
     text.chars().map(lower_char).collect()
 }
 
-/// The text in upper case, one character for each as in the C++ baseline.
+/// The text in upper case, one character for each as in DuckDB.
 pub fn upper(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_uppercase();

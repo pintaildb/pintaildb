@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/secret/secret.cpp and cpp-baseline/src/include/pintaildb/main/secret/secret.hpp
+// Ported from duckdb/src/main/secret/secret.cpp and duckdb/src/include/duckdb/main/secret/secret.hpp
 // @ rust-port-baseline
 //
 //! A secret: its scope, type, provider and name, and the key-value map of a `KeyValueSecret`, with
@@ -202,7 +202,7 @@ impl KeyValueSecret {
     fn read_secret_map(&mut self, d: &mut BinaryDeserializer<'_>) -> Result<()> {
         d.read_object(201, "secret_map", |d| {
             let ty: LogicalType = d.read_property(100, "type")?;
-            // before the C++ baseline 1.1.3, secrets declared VARCHAR values even when storing other types
+            // before DuckDB 1.1.3, secrets declared VARCHAR values even when storing other types
             let key_is_varchar = ty
                 .child_type()
                 .and_then(|entry| entry.struct_children().first())
@@ -216,7 +216,7 @@ impl KeyValueSecret {
             }
             let entries = d.read_object(102, "value", |d| {
                 d.read_list(100, "children", |d| {
-                    // before the C++ baseline 1.2.0, entries carried their own types
+                    // before DuckDB 1.2.0, entries carried their own types
                     d.read_object_value(|d| {
                         skip_own_type(d)?;
                         let is_null: bool = d.read_property(101, "is_null")?;
@@ -264,7 +264,7 @@ impl KeyValueSecret {
     }
 }
 
-/// Skips the type an entry of a nested value written before the C++ baseline 1.2.0 carries.
+/// Skips the type an entry of a nested value written before DuckDB 1.2.0 carries.
 fn skip_own_type(d: &mut BinaryDeserializer<'_>) -> Result<()> {
     if d.has_property(100)? {
         let _: LogicalType = d.read_property(100, "type")?;

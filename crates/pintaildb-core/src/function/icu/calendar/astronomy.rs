@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/datetime/astronomy.cpp and include/astronomy.hpp @ rust-port-baseline
+// Ported from duckdb/extension/icu/datetime/astronomy.cpp and include/astronomy.hpp @ rust-port-baseline
 
 //! `Astronomer`: the positions of the sun and the moon at an instant, which the lunisolar calendars use to decide
 //! where their months and years start. The formulas are the ones from Duffett-Smith's Practical Astronomy, which is

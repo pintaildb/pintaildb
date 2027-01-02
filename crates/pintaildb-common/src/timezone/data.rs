@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/datetime/tz_loader.cpp and include/tz_data.hpp @ rust-port-baseline
+// Ported from duckdb/extension/icu/datetime/tz_loader.cpp and include/tz_data.hpp @ rust-port-baseline
 
 //! The time zone database of the ICU extension: the block that `scripts/generate_tz_data.py` writes (IANA release
 //! 2026f), compressed with zstd, read once into tables the first time a zone is needed.

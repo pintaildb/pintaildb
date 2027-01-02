@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpch/dbgen/rng64.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpch/dbgen/rng64.cpp @ rust-port-baseline
 //
 // Copyright owned by the Transaction Processing Performance Council; see LICENSE in this crate.
 //

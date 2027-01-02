@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/optimizer/aggregate_function_rewriter.cpp and
-// cpp-baseline/src/planner/expression_nullability.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/aggregate_function_rewriter.cpp and
+// duckdb/src/planner/expression_nullability.cpp @ rust-port-baseline
 //
 //! `AggregateFunctionRewriter`: aggregates that are cheaper as others, with a projection above the
 //! aggregate that computes what the original gave:
@@ -10,7 +10,7 @@
 //!
 //! Before those, the direct rewrites of the aggregate functions themselves (`TryDirectAggregateRewrite`):
 //! `first`, `last` and `any_value` with an ORDER BY as `arg_min_null`, `arg_max_null` and `arg_min` of a sort key
-//! (`RewriteOrderedFirst` of cpp-baseline/src/function/aggregate/distributive/first_last_any.cpp).
+//! (`RewriteOrderedFirst` of duckdb/src/function/aggregate/distributive/first_last_any.cpp).
 
 use super::common_subplan::{max_table_index, visit_bindings};
 use crate::execution::expression_executor::try_evaluate_scalar;

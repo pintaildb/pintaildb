@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/planner/expression_binder/bind_lambda.cpp and
-// cpp-baseline/src/function/lambda_functions.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/expression_binder/bind_lambda.cpp and
+// duckdb/src/function/lambda_functions.cpp @ rust-port-baseline
 //
 //! `list_transform`, `list_filter` and `list_reduce`. The lambda's body binds with its parameters
 //! ahead of the columns in scope. What else it reads becomes a capture, an argument the

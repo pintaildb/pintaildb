@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/box_renderer.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/box_renderer.cpp @ rust-port-baseline
 //
 //! The box renderer (`BoxRenderer`): a result as a table drawn with box characters, the shell's
 //! default "duckbox" mode.

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/collation/collation_collator.cpp and include/collation_collator.hpp
+// Ported from duckdb/extension/icu/collation/collation_collator.cpp and include/collation_collator.hpp
 // @ rust-port-baseline
 
 //! `Collator`: the sort key of a string under a collation, whose bytes compare the way the collation orders the

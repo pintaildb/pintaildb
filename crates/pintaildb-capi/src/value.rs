@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/pintaildb_value-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/duckdb_value-c.cpp @ rust-port-baseline
 
 //! `pintaildb_value`: a handle to a `Value`.
 

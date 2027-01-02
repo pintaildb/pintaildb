@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/tools/shell/shell_renderer.cpp @ rust-port-baseline
+// Ported from duckdb/tools/shell/shell_renderer.cpp @ rust-port-baseline
 //
 //! The shell's output modes other than duckbox: each draws a result from its values cast to text.
 

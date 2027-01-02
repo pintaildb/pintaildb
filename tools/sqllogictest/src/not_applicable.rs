@@ -1,4 +1,4 @@
-//! Test files of the C++ baseline that do not apply to PintailDB. They are reported as skipped, with the reason,
+//! Test files of DuckDB that do not apply to PintailDB. They are reported as skipped, with the reason,
 //! and left out of the pass rate. Only for PintailDB: the reference engine runs them.
 
 /// Load the test extensions the C++ build makes (the extension files under `{BUILD_DIRECTORY}/test/extension`). PintailDB
@@ -32,7 +32,7 @@ const CPP_TEST_EXTENSIONS: &[&str] = &[
     "test/sql/extensions/quack_peeling.test",
 ];
 
-/// Test the C++ baseline's `INSTALL`, extension directories and `CREATE EXTENSION REPOSITORY`. PintailDB's
+/// Test DuckDB's `INSTALL`, extension directories and `CREATE EXTENSION REPOSITORY`. PintailDB's
 /// extension system is its own (decided 2026-12-08); its repository is item 49e of `docs/REMAINING_WORK.md`.
 const CPP_EXTENSION_REPOSITORIES: &[&str] = &[
     "test/extension/install_extension.test",
@@ -57,12 +57,12 @@ const BUILT_IN_EXTENSIONS: &[&str] = &[
     "test/sql/secrets/secret_autoloading_errors.test",
 ];
 
-/// Why the test file `path` (relative to the baseline checkout) does not apply to PintailDB, if it does not.
+/// Why the test file `path` (relative to the DuckDB checkout) does not apply to PintailDB, if it does not.
 pub fn reason(path: &str) -> Option<&'static str> {
     if CPP_TEST_EXTENSIONS.contains(&path) {
         Some("loads a test extension of the C++ build")
     } else if CPP_EXTENSION_REPOSITORIES.contains(&path) {
-        Some("tests the C++ baseline's extension repositories")
+        Some("tests DuckDB's extension repositories")
     } else if BUILT_IN_EXTENSIONS.contains(&path) {
         Some("expects an extension PintailDB builds in to be missing")
     } else {

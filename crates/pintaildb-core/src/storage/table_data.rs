@@ -1,4 +1,4 @@
-//! Ported from cpp-baseline/src/storage/table/column_data.cpp, column_segment.cpp and data_pointer.cpp
+//! Ported from duckdb/src/storage/table/column_data.cpp, column_segment.cpp and data_pointer.cpp
 //! @ rust-port-baseline.
 //!
 //! Turns the row groups of a table in a file into chunks.

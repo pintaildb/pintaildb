@@ -1,5 +1,5 @@
-// Ported from `ColumnData::Scan` and `ColumnScanState` of cpp-baseline/src/storage/table/column_data.cpp, and the
-// `ScanPartial` / `Skip` functions of the compressions it reads (cpp-baseline/src/storage/compression/) @ rust-port-baseline
+// Ported from `ColumnData::Scan` and `ColumnScanState` of duckdb/src/storage/table/column_data.cpp, and the
+// `ScanPartial` / `Skip` functions of the compressions it reads (duckdb/src/storage/compression/) @ rust-port-baseline
 //
 //! A column of a row group read a vector at a time. The reader keeps where it is: the segment it is in, that
 //! segment's pinned block and what was read of it once (a DICT_FSST dictionary's lengths and symbol table), and

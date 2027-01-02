@@ -1,7 +1,7 @@
 // Ported from azure-ext/src/azure_storage_account_client.cpp (`ConnectToBlobStorageAccount`,
 // `ConnectToDfsStorageAccount`, `GetBlobStorageAccountClient*`, `GetDfsStorageAccountClient*`,
 // `GetTransportOptions`, `ConnectionStringMatchStorageAccountName`, `AccountUrl`) and the Azure SDK's
-// `_internal::ParseConnectionString`, at the commit cpp-baseline/.github/config/extensions/azure.cmake pins
+// `_internal::ParseConnectionString`, at the commit duckdb/.github/config/extensions/azure.cmake pins
 // @ rust-port-baseline
 //
 //! Where a path's requests go and what signs them: the best `azure` secret for the path and its provider, else the

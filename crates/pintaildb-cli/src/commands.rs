@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/tools/shell/shell_metadata_command.cpp @ rust-port-baseline
+// Ported from duckdb/tools/shell/shell_metadata_command.cpp @ rust-port-baseline
 //
 //! The dot commands (`MetadataCommand`): `.mode`, `.headers`, `.read`, `.import`, ...
 

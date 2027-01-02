@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/storage/external_file_cache/external_file_cache.cpp, `CachingFileHandle::Read`,
-// `GetFileHandle`, `CountCachedBlocks` and `IsCached` of cpp-baseline/src/storage/external_file_cache/caching_file_system.cpp
-// and `LocalFileSystem::Stats` (`VersionTagFromMetadata`) of cpp-baseline/src/common/local_file_system.cpp
+// Ported from duckdb/src/storage/external_file_cache/external_file_cache.cpp, `CachingFileHandle::Read`,
+// `GetFileHandle`, `CountCachedBlocks` and `IsCached` of duckdb/src/storage/external_file_cache/caching_file_system.cpp
+// and `LocalFileSystem::Stats` (`VersionTagFromMetadata`) of duckdb/src/common/local_file_system.cpp
 // @ rust-port-baseline
 //
 //! The external file cache of a database instance: the bytes of the files it reads (Parquet), kept in blocks by

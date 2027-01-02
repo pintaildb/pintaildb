@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/function/window/window_segment_tree.cpp (`WindowSegmentTreePart`) @ rust-port-baseline;
+// Ported from duckdb/src/function/window/window_segment_tree.cpp (`WindowSegmentTreePart`) @ rust-port-baseline;
 // the other structures answer what the merge sort trees of C++ (window_merge_sort_tree.cpp, window_index_tree.cpp,
 // window_distinct_aggregator.cpp) do
 //

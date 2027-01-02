@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/core_functions/scalar/math/numeric.cpp @ rust-port-baseline
+// Ported from duckdb/extension/core_functions/scalar/math/numeric.cpp @ rust-port-baseline
 //
 //! The math functions. They run row by row; the vectorized loops come with Phase 13.
 

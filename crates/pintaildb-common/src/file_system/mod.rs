@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/include/pintaildb/common/file_system.hpp, cpp-baseline/src/common/file_system.cpp,
-// cpp-baseline/src/include/pintaildb/common/file_opener.hpp and cpp-baseline/src/common/virtual_file_system.cpp
+// Ported from duckdb/src/include/duckdb/common/file_system.hpp, duckdb/src/common/file_system.cpp,
+// duckdb/src/include/duckdb/common/file_opener.hpp and duckdb/src/common/virtual_file_system.cpp
 // @ rust-port-baseline
 //
 //! The file systems of a database instance (docs/OBJECT_STORAGE_DESIGN.md §4.1): [`FileSystem`] and its open

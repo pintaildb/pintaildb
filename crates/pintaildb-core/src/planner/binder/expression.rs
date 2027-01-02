@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/src/planner/binder/expression/bind_{columnref,comparison,conjunction,
-// constant,cast,function,operator}_expression.cpp, cpp-baseline/src/parser/literal.cpp
-// (NumberToValue), cpp-baseline/src/function/scalar/comparison/comparison.cpp (ComparisonBind) and
-// cpp-baseline/src/catalog/default/default_types.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/binder/expression/bind_{columnref,comparison,conjunction,
+// constant,cast,function,operator}_expression.cpp, duckdb/src/parser/literal.cpp
+// (NumberToValue), duckdb/src/function/scalar/comparison/comparison.cpp (ComparisonBind) and
+// duckdb/src/catalog/default/default_types.cpp @ rust-port-baseline
 //
 //! Binding parsed expressions into [`BoundExpr`]s.
 
@@ -2807,7 +2807,7 @@ impl Binder<'_> {
                 {
                     return self.bind_parse_log_message(function);
                 }
-                // Ported from cpp-baseline/extension/core_functions/scalar/generic/type_functions.cpp @ rust-port-baseline
+                // Ported from duckdb/extension/core_functions/scalar/generic/type_functions.cpp @ rust-port-baseline
                 // `get_type(x)`: the type of `x`, as a TYPE
                 if function.name.name.eq_ignore_ascii_case("get_type")
                     && builtin_qualification(&function.name.qualification, &function.name.name)
@@ -4990,7 +4990,7 @@ fn switch_varchar_comparison(ty: &LogicalType) -> bool {
     )
 }
 
-// Ported from cpp-baseline/src/function/scalar/system/parse_log_message.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/scalar/system/parse_log_message.cpp @ rust-port-baseline
 impl Binder<'_> {
     /// `parse_pintaildb_log_message(log_type, message)`: the message of a structured log type as its
     /// STRUCT (a cast of its text), and of the others as `{'message': ...}`.
@@ -5037,7 +5037,7 @@ impl Binder<'_> {
 }
 
 // Ported from `WriteLogResolveTypes` and `WriteLogBind` of
-// cpp-baseline/src/function/scalar/system/write_log.cpp @ rust-port-baseline
+// duckdb/src/function/scalar/system/write_log.cpp @ rust-port-baseline
 impl Binder<'_> {
     /// `write_log(message, [level := ..., log_type := ..., scope := ..., disable_logging := ...,
     /// return_value := ...])`: logs the message, and gives `return_value` or NULL.

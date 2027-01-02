@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/parquet/parquet_page_index.cpp and the page index parts of parquet_reader.cpp
+// Ported from duckdb/extension/parquet/parquet_page_index.cpp and the page index parts of parquet_reader.cpp
 // (`ParquetReader::PreparePageIndex`) and column_reader.cpp (`VerifyPageAgainstOffsetIndex`)
 // @ rust-port-baseline
 //
@@ -322,7 +322,7 @@ fn page_zones(
         };
         match (bound(min), bound(max)) {
             (Some(min), Some(max)) => {
-                // NaN is left out of the bounds of floats, and is larger than any other value to the C++ baseline
+                // NaN is left out of the bounds of floats, and is larger than any other value to DuckDB
                 let max = if float && can_have_nan {
                     match try_cast_value(&Value::varchar("nan"), ty) {
                         Some(nan) => nan,

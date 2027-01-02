@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/result-c.cpp, stream-c.cpp, value-c.cpp and cast/*.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/result-c.cpp, stream-c.cpp, value-c.cpp and cast/*.cpp @ rust-port-baseline
 
 //! `pintaildb_result`: the result of a query (`PintailDBResultData`), the deprecated column arrays it materializes on
 //! demand, the `pintaildb_value_*` accessors that read them, and its data chunks.

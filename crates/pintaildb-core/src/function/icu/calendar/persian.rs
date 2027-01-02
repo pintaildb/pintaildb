@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/datetime/persian.cpp and include/persian.hpp @ rust-port-baseline
+// Ported from duckdb/extension/icu/datetime/persian.cpp and include/persian.hpp @ rust-port-baseline
 
 //! The Persian (Solar Hijri) calendar (`PersianCalendar`) and the Indian national (Saka) calendar
 //! (`IndianCalendar`).

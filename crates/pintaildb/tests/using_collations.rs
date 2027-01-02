@@ -37,7 +37,7 @@ fn rows(connection: &mut Connection, sql: &str) -> String {
 #[test]
 fn joins_compare_by_the_collation() {
     let mut c = connect();
-    // the results are those of the C++ baseline
+    // the results are those of DuckDB
     let queries = [
         ("SELECT count(*) FROM b x JOIN b y USING (k)", "10"),
         (

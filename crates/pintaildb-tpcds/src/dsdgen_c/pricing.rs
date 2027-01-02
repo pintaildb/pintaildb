@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/pricing.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/pricing.cpp @ rust-port-baseline
 
 //! The prices, discounts, taxes and refunds of a sale or return line.
 

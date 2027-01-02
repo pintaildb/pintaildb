@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Can the ART of pintail read what the C++ baseline wrote.
+"""Can the ART of pintail read what DuckDB wrote.
 
 Needs the reference engine: cargo build --release -p sqllogictest --features reference
 

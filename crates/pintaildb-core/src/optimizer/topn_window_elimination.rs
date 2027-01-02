@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/topn_window_elimination.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/topn_window_elimination.cpp @ rust-port-baseline
 //
 //! `TopNWindowElimination` (`TOP_N_WINDOW_ELIMINATION`): the first `k` rows of each partition by
 //! `row_number()` are a grouped `arg_min`/`arg_max` of `k` values. `row_number() OVER (PARTITION BY

@@ -1,5 +1,5 @@
-// Ported from the C++ baseline's aws extension: src/create_aws_legacy_function_stubs.cpp, at the commit
-// ../cpp-baseline pins in .github/config/extensions/aws.cmake.
+// Ported from DuckDB's aws extension: src/create_aws_legacy_function_stubs.cpp, at the commit
+// DuckDB pins in .github/config/extensions/aws.cmake.
 //
 //! `load_aws_credentials`, which the extension no longer has: calling it says to create a `credential_chain` secret.
 

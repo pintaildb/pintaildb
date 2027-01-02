@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/function/table/read_pintaildb.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/table/read_duckdb.cpp @ rust-port-baseline
 //
 //! `read_pintaildb`: a table of each of the database files a pattern names, attached read-only and hidden for
 //! the statement, read as the union of their scans.

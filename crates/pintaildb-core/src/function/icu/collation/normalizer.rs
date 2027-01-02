@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/collation/collation_normalizer.cpp @ rust-port-baseline
+// Ported from duckdb/extension/icu/collation/collation_normalizer.cpp @ rust-port-baseline
 
 //! `Normalizer`: UTF-8 into code points, and the canonical decomposition a collation compares by.
 

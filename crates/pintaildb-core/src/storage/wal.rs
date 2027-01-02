@@ -1,4 +1,4 @@
-//! Ported from cpp-baseline/src/storage/wal_replay.cpp and the `Deserialize` of cpp-baseline/src/common/types/
+//! Ported from duckdb/src/storage/wal_replay.cpp and the `Deserialize` of duckdb/src/common/types/
 //! {data_chunk,vector}.cpp @ rust-port-baseline.
 //!
 //! Reads the write-ahead log of a database file and applies what was committed. Files are only

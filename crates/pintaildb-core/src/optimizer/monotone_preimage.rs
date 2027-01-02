@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/rule/monotone_preimage.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/rule/monotone_preimage.cpp @ rust-port-baseline
 //
 //! `MonotonePreimageRule`: `f(col) OP c` for a monotone unary `f` is a range on `col`, found by
 //! bisection over the column's domain: `year(dt) = 2020` is `dt >= '2020-01-01' AND dt <= '2020-12-31'`.

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/materialized_aggregate_reuse.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/materialized_aggregate_reuse.cpp @ rust-port-baseline
 //
 //! `AggregateReuseOptimizer::TryReuseMaterializedAggregate`: an aggregate grouped by a key, over
 //! joins whose rows a SEMI join keeps to the keys of a materialized CTE, where that CTE joins the

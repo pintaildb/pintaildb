@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/main/capi/v1/cast_function-c.cpp and the `pintaildb_register_logical_type` of
-// cpp-baseline/src/main/capi/v1/logical_types-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/cast_function-c.cpp and the `pintaildb_register_logical_type` of
+// duckdb/src/main/capi/v1/logical_types-c.cpp @ rust-port-baseline
 
 //! User-defined casts (`pintaildb_cast_function`) and custom types (`pintaildb_register_logical_type`).
 //!

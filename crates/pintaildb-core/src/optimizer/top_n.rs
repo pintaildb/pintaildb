@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/limit_pushdown.cpp and cpp-baseline/src/optimizer/topn_optimizer.cpp
+// Ported from duckdb/src/optimizer/limit_pushdown.cpp and duckdb/src/optimizer/topn_optimizer.cpp
 // @ rust-port-baseline
 //
 //! A small LIMIT goes below projections, so that they only compute what comes out, and a LIMIT over

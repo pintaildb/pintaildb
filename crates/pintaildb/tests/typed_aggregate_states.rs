@@ -20,7 +20,7 @@ const TABLE: &str = "CREATE TABLE t AS SELECT i, i % 5 AS few, i % 20000 AS many
              1009) * 0.13 END::DOUBLE AS y, CASE WHEN i % 13 <> 0 THEN i * 104729 - 5000000 END AS n \
              FROM range(100000) r(i)";
 
-/// The results are those of the C++ baseline.
+/// The results are those of DuckDB.
 #[test]
 fn results_are_those_of_the_baseline() {
     let db = Database::open_in_memory().unwrap();

@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/function/table/system/external_resource_types.cpp,
-// cpp-baseline/src/function/table/system/external_resources.cpp and
-// cpp-baseline/src/function/table/system/create_external_resource.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/table/system/external_resource_types.cpp,
+// duckdb/src/function/table/system/external_resources.cpp and
+// duckdb/src/function/table/system/create_external_resource.cpp @ rust-port-baseline
 //
 //! The external resource table functions. What they read and write (the type registry and the resource
 //! manager of the instance) and the callbacks they run on an internal connection are the client's; the

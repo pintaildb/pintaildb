@@ -1,5 +1,5 @@
-//! Ported from cpp-baseline/src/storage/single_file_block_manager.cpp and
-//! cpp-baseline/src/include/pintaildb/storage/storage_info.hpp @ rust-port-baseline.
+//! Ported from duckdb/src/storage/single_file_block_manager.cpp and
+//! duckdb/src/include/duckdb/storage/storage_info.hpp @ rust-port-baseline.
 //!
 //! A database file is three 4 KiB headers (one main header, then two database headers, of which
 //! the one with the higher iteration is the current one) followed by blocks. Each header and block
@@ -664,7 +664,7 @@ impl SingleFileBlockManager {
         crate::logging::log_file_system_to(self.logger.as_ref(), &self.path.to_string_lossy(), op, bytes);
     }
 
-    /// `CreateNewDatabase`: a file with no blocks in `version`, which the C++ baseline can open too, encrypted as `encryption`
+    /// `CreateNewDatabase`: a file with no blocks in `version`, which DuckDB can open too, encrypted as `encryption`
     /// asks (with GCM unless it names a cipher).
     pub fn create(
         path: &Path,

@@ -1,4 +1,4 @@
-//! The C++ baseline's C API symbols that the sqllogictest `reference` engine
+//! DuckDB's C API symbols that the sqllogictest `reference` engine
 //! (`tools/sqllogictest/src/engine.rs`) calls, under the names that file uses.
 //!
 //! The library linked by `libduckdb-sys` exports them with DuckDB's own names, which the rename

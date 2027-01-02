@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/test/sqlite/sqllogic_test_runner.cpp, sqllogic_command.cpp and
+// Ported from duckdb/test/sqlite/sqllogic_test_runner.cpp, sqllogic_command.cpp and
 // result_helper.cpp (CheckQueryResult / CheckStatementResult) @ rust-port-baseline.
 
 use crate::compare::{self, convert_result, hash_values, sort_values, values_equal};
@@ -30,7 +30,7 @@ fn execution_time_limit(con: &mut dyn Connection) -> Option<Duration> {
 /// Settings shared by every file in a run.
 #[derive(Debug, Clone)]
 pub struct RunConfig {
-    /// The C++ baseline checkout; tests run with this as the working directory.
+    /// The DuckDB checkout; tests run with this as the working directory.
     pub root: PathBuf,
     /// Parent directory for per-file `{TEST_DIR}` scratch directories.
     pub scratch: PathBuf,
@@ -248,7 +248,7 @@ impl Shared {
                 Some(reason) => self.stop_with(reason),
                 None => self.record_failure(Failure::new(location, format!("Query unexpectedly failed:\n{error}"))),
             },
-            // a test that expects a query to run past `max_execution_time` assumes it is slow (the C++ baseline reads
+            // a test that expects a query to run past `max_execution_time` assumes it is slow (DuckDB reads
             // the clock every 256 checks): one that finished in about the limit had nothing to stop it, while one
             // that ran on for long without being stopped is a failure
             (ExpectedResult::Error(expected), None)

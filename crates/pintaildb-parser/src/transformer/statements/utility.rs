@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/parser/peg/transformer/{transform_generic_copy_option,transform_copy,
+// Ported from duckdb/src/parser/peg/transformer/{transform_generic_copy_option,transform_copy,
 // transform_export,transform_attach,transform_analyze,transform_vacuum,transform_load}.cpp
 // @ rust-port-baseline
 //

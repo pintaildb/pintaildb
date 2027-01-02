@@ -137,7 +137,7 @@ def test_pandas_huge_many_rows_and_partly_fetched(con):
 
 
 def test_pandas_decimals_are_doubles(con):
-    # as the C++ baseline gives them: a column of `decimal.Decimal` objects takes far longer to make than the query
+    # as DuckDB gives them: a column of `decimal.Decimal` objects takes far longer to make than the query
     pytest.importorskip("pandas")
     query = (
         "SELECT * FROM (VALUES (1, 1.50::DECIMAL(4,2), -7::DECIMAL(38,0), 12345678.123::DECIMAL(18,3)), "

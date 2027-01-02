@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/include/pintaildb.h @ rust-port-baseline
+// Ported from duckdb/src/include/duckdb.h @ rust-port-baseline
 
 //! The types of `pintaildb.h`, laid out as the header lays them out. `tests/layout.rs` checks the sizes and field
 //! offsets against the header itself.
@@ -157,7 +157,7 @@ pub type pintaildb_cast_mode = u32;
 pub const PINTAILDB_CAST_NORMAL: pintaildb_cast_mode = 0;
 pub const PINTAILDB_CAST_TRY: pintaildb_cast_mode = 1;
 
-/// `pintaildb_string_t`: the C++ baseline's 16-byte string, the layout of `pintaildb_common::types::StringT`.
+/// `pintaildb_string_t`: DuckDB's 16-byte string, the layout of `pintaildb_common::types::StringT`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct pintaildb_string_t {

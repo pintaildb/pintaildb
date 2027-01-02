@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/core_functions/aggregate/holistic/lttb.cpp @ rust-port-baseline
+// Ported from duckdb/extension/core_functions/aggregate/holistic/lttb.cpp @ rust-port-baseline
 
 //! `lttb(x, y, n)`: Largest Triangle Three Buckets, which reduces a line of points to `n` of them that keep its shape.
 //! The points are kept as they come, numbers of the width of their columns, and picked when the state is finalized.

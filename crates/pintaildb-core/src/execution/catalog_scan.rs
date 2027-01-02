@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/function/table/system/system_catalog_scanner.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/table/system/system_catalog_scanner.cpp @ rust-port-baseline
 //
 //! The scan of `pintaildb_tables()`, `pintaildb_views()` and `pintaildb_columns()` with the filters on their identity
 //! columns (`SystemCatalogScanner`). Their rows are computed while binding, so what the filters prune here is rows;

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/helper-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/helper-c.cpp @ rust-port-baseline
 
 //! The small helpers of the library, and the conversions between pintail's enums and those of `pintaildb.h`.
 

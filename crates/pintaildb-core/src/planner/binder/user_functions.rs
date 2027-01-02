@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/function/function_binder.cpp (`BindScalarFunction`, `VerifyNamedArgumentsAccepted`,
-// `PlaceOption`, `BindTableFunction`) and cpp-baseline/src/planner/binder/tableref/bind_table_function.cpp, as they bind
-// the functions of cpp-baseline/src/main/capi/v1/{scalar_function,table_function}-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/function_binder.cpp (`BindScalarFunction`, `VerifyNamedArgumentsAccepted`,
+// `PlaceOption`, `BindTableFunction`) and duckdb/src/planner/binder/tableref/bind_table_function.cpp, as they bind
+// the functions of duckdb/src/main/capi/v1/{scalar_function,table_function}-c.cpp @ rust-port-baseline
 //
 //! Binding calls of the functions a client registered ([`crate::function::udf`]).
 

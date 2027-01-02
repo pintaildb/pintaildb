@@ -1,5 +1,5 @@
 // Ported from extension/core_functions/scalar/string/printf.cpp and
-// third_party/fmt/include/fmt/{format.h,printf.h} (fmt 6.1.2 as the C++ baseline bundles it) @ rust-port-baseline
+// third_party/fmt/include/fmt/{format.h,printf.h} (fmt 6.1.2 as DuckDB bundles it) @ rust-port-baseline
 
 //! `format` and `printf`, which are `pintaildb_fmt::vformat` and `pintaildb_fmt::vsprintf`.
 //!
@@ -350,7 +350,7 @@ fn write_double(out: &mut Vec<u8>, specs: &Specs, value: f64) -> Result<()> {
         None => format_hex_float(abs_value, precision, upper, specs.alt),
         Some(format) => {
             let precision = precision.or((specs.kind != 0).then_some(6));
-            // The C++ baseline: formatting is not interruptible and is linear in the precision.
+            // DuckDB: formatting is not interruptible and is linear in the precision.
             if let Some(precision) = precision.filter(|p| *p > 1_000_000) {
                 return Err(invalid_input(format!(
                     "Precision of {precision} is too large, the maximum is 1000000"

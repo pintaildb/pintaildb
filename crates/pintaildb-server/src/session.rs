@@ -160,7 +160,7 @@ impl StreamSlot {
 }
 
 impl Open {
-    /// Closes the result of a query that still streams, so a new statement can have the connection: as in the C++ baseline,
+    /// Closes the result of a query that still streams, so a new statement can have the connection: as in DuckDB,
     /// a connection's new query ends its open result. Its query stops at its next row (sending it fails), and its
     /// portal answers a later `Execute` with an error.
     async fn close_stream(&self) {

@@ -1,4 +1,4 @@
-//! The encoder against the C++ baseline's (C++ main `b7012bb2ec9`): each case is the length and FNV-1a hash
+//! The encoder against DuckDB's (C++ main `b7012bb2ec9`): each case is the length and FNV-1a hash
 //! of what the C++ `DeflateCompressor` gives for the input, one-shot (`Compress`) or streamed (`Write` in 256 KiB
 //! pieces, then `Finish`, as `GZipStreamWrapper` does).
 

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/collation/collation_loader.cpp and include/collation_data.hpp @ rust-port-baseline
+// Ported from duckdb/extension/icu/collation/collation_loader.cpp and include/collation_data.hpp @ rust-port-baseline
 
 //! The collation tables: the units of `collation_data.bin`, each compressed with zstd against one shared
 //! dictionary, read into tables the first time a collation needs them.

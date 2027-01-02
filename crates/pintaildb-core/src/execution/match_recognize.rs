@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/function/window/match_recognize_matcher.cpp and the semantics of
-// cpp-baseline/src/function/window/window_match_recognize.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/window/match_recognize_matcher.cpp and the semantics of
+// duckdb/src/function/window/window_match_recognize.cpp @ rust-port-baseline
 //
 //! MATCH_RECOGNIZE. C++ plans it as a window function that reports the matches each row takes part in,
 //! unnests them and computes the measures with window aggregates over the match frames. Here one

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/rule/or_range_merge.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/rule/or_range_merge.cpp @ rust-port-baseline
 //
 //! `OrRangeMergeRule`: ranges with constant bounds on the same expression that an OR joins merge
 //! into one range where they overlap, touch, or are adjacent integers:

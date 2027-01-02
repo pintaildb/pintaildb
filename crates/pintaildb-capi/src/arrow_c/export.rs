@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/src/common/arrow/arrow_converter.cpp (SetArrowFormat), arrow_appender.cpp and
+// Ported from duckdb/src/common/arrow/arrow_converter.cpp (SetArrowFormat), arrow_appender.cpp and
 // arrow_type_extension.cpp @ rust-port-baseline
 
-//! The C++ baseline types and data chunks as Arrow (`ArrowConverter::ToArrowSchema` / `ToArrowArray`).
+//! DuckDB types and data chunks as Arrow (`ArrowConverter::ToArrowSchema` / `ToArrowArray`).
 //!
 //! The arrays are built with arrow-rs a whole vector at a time, from the typed values of the (flattened) vector, and
 //! handed to C through `arrow::ffi`, whose release callbacks free them. The type of each column follows C++'s
@@ -39,7 +39,7 @@ fn canonical(name: &str) -> HashMap<String, String> {
     ])
 }
 
-/// `ArrowSchemaMetadata::NonCanonicalType`: `arrow.opaque` of the C++ baseline's `type_name`.
+/// `ArrowSchemaMetadata::NonCanonicalType`: `arrow.opaque` of DuckDB's `type_name`.
 fn opaque(type_name: &str) -> HashMap<String, String> {
     HashMap::from([
         (EXTENSION_NAME.to_string(), "arrow.opaque".to_string()),
@@ -321,7 +321,7 @@ fn list_array<O: OffsetSizeTrait>(
     Ok(Arc::new(list))
 }
 
-/// A list view keeps the C++ baseline's entries as they are: an offset and a size per row.
+/// A list view keeps DuckDB's entries as they are: an offset and a size per row.
 fn list_view_array<O: OffsetSizeTrait>(
     vector: &Vector,
     count: usize,

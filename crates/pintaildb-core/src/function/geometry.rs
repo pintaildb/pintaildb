@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/function/cast/geo_casts.cpp, `TryCastToGeometry` of
-// cpp-baseline/src/common/operator/cast_operators.cpp and
-// cpp-baseline/src/function/scalar/geometry/geometry_functions.cpp @ rust-port-baseline
+// Ported from duckdb/src/function/cast/geo_casts.cpp, `TryCastToGeometry` of
+// duckdb/src/common/operator/cast_operators.cpp and
+// duckdb/src/function/scalar/geometry/geometry_functions.cpp @ rust-port-baseline
 //
 //! Casts from and to GEOMETRY, and the `ST_` functions of the core.
 

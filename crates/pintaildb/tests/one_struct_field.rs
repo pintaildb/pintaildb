@@ -198,7 +198,7 @@ fn fields_in_older_files() {
     compare("older", "v1.0.0", true, false);
 }
 
-/// NULL texts in a file that the C++ baseline wrote: the texts of a segment have an entry for the NULLs, and nothing else
+/// NULL texts in a file that DuckDB wrote: the texts of a segment have an entry for the NULLs, and nothing else
 /// in the file says which rows those are.
 #[test]
 fn null_texts_in_a_file_of_the_baseline() {

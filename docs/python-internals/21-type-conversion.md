@@ -213,7 +213,7 @@ A TIMESTAMP WITH TIME ZONE is stored as a UTC instant. On fetch, `ResultSet::fet
 [`PyTypes::in_zone` in pytypes.rs](../../crates/pintaildb-python/src/pytypes.rs) with the `TimeZone` saved in
 Step 3. It builds a `zoneinfo.ZoneInfo` for that name, and
 [`timestamp` in convert.rs](../../crates/pintaildb-python/src/convert.rs) makes a UTC `datetime` and moves it to
-that zone with `astimezone`. This is what the C++ baseline does.
+that zone with `astimezone`. This is what DuckDB does.
 
 ```python
 >>> con.execute("SET TimeZone = 'UTC'")

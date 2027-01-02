@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/include/pintaildb/common/types/string_type.hpp and string_heap.cpp
+// Ported from duckdb/src/include/duckdb/common/types/string_type.hpp and string_heap.cpp
 // @ rust-port-baseline
 
 use parking_lot::Mutex;
@@ -37,7 +37,7 @@ impl Pointer {
 // what reads a string's bytes as words relies on it, also where pointers have 4 bytes
 const _: () = assert!(size_of::<StringT>() == 16 && align_of::<StringT>() == 8);
 
-/// `string_t`: the C++ baseline's 16-byte string. Bytes 0..4 hold the length and bytes 4..8 the first
+/// `string_t`: DuckDB's 16-byte string. Bytes 0..4 hold the length and bytes 4..8 the first
 /// four bytes of the string. Strings of up to 12 bytes continue inline in bytes 8..16; longer
 /// strings store a pointer there to bytes owned elsewhere, usually a [`StringHeap`] held by
 /// the vector the string lives in.

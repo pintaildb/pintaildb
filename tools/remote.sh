@@ -10,7 +10,7 @@
 #
 # Usage: tools/remote.sh [--with DIR]... [--fetch PATH]... [--local] [--] COMMAND [ARG]...
 #        tools/remote.sh --status | --clean | --clean-all
-#   --with DIR    also copy DIR, a folder next to this checkout, such as ../cpp-baseline for the corpus
+#   --with DIR    also copy DIR, a folder next to this checkout, such as ../duckdb-pinned for the corpus
 #   --fetch PATH  after the command, copy PATH (relative to the checkout, such as target/ci-local) back here
 #   --local       run here, whatever the build machine
 #   --status      say which machine a command would run on, and what is kept there
@@ -20,7 +20,7 @@
 # Examples:
 #   tools/remote.sh cargo test -p pintaildb-core
 #   tools/remote.sh cargo clippy --workspace --all-targets -- -D warnings
-#   tools/remote.sh --with ../cpp-baseline --fetch target/ci-local tools/ci_local.sh --no-notebook
+#   tools/remote.sh --with ../duckdb-pinned --fetch target/ci-local tools/ci_local.sh --no-notebook
 #
 # Settings, from the environment or from ~/.config/pintaildb/remote (lines of NAME=value):
 #   PINTAILDB_REMOTE      the build machine, as ssh takes it (user@host or a Host of ~/.ssh/config); empty: run here
@@ -339,7 +339,7 @@ case "$min_mem$mem_wait$slots$slot_wait" in
     *[!0-9]*) say "PINTAILDB_REMOTE_MIN_FREE_MEM_GB, _MEM_WAIT, _SLOTS and _SLOT_WAIT take whole numbers"; exit 2 ;;
 esac
 
-# The copies, as lines of name, tab and folder; a folder keeps the name it has here (../cpp-baseline stays cpp-baseline,
+# The copies, as lines of name, tab and folder; a folder keeps the name it has here (../duckdb-pinned stays duckdb-pinned,
 # even as a link), so relative paths still work. They are locked in the order of their names, the same for every
 # command, so that no two commands each wait for a copy the other holds.
 copies="$name"$'\t'"$root"

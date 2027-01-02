@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/file_system.cpp and cpp-baseline/src/common/local_file_system.cpp
+// Ported from duckdb/src/common/file_system.cpp and duckdb/src/common/local_file_system.cpp
 // @ rust-port-baseline
 //
 //! Globbing and whole-file and ranged reads, through the file system of the statement's database
@@ -1114,7 +1114,7 @@ impl FileAccess {
 
 /// `OpenerFileSystem::VerifyCanAccessExtension`: what ends with `.pintaildb_extension`, or has a
 /// `.pintaildb_extension.` part, is written only by INSTALL. The file name is matched without case, as
-/// the C++ baseline does: macOS and Windows file systems ignore case by default.
+/// DuckDB does: macOS and Windows file systems ignore case by default.
 pub fn verify_not_extension(path: &str) -> pintaildb_common::Result<()> {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
     if name.ends_with(".pintaildb_extension") || name.contains(".pintaildb_extension.") {

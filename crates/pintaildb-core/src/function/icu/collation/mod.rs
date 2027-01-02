@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/collation @ rust-port-baseline
+// Ported from duckdb/extension/icu/collation @ rust-port-baseline
 //
 //! The ICU extension's collations: its own Unicode Collation Algorithm with the CLDR tailorings of 140 locales
 //! (CLDR release 48, UCD 17.0.0), carried as data and not taken from the ICU library.
@@ -26,7 +26,7 @@ mod tests {
 
     #[test]
     fn sort_keys_match_the_baseline() {
-        // from `SELECT icu_sort_key(text, collation)` in the baseline
+        // from `SELECT icu_sort_key(text, collation)` in DuckDB
         let cases = [
             ("Göthe", "de", "37475139330144960701DC09"),
             ("Goethe", "de", "374733513933010A01DC09"),

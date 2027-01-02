@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/icu/icu-timezone.cpp (ICUFromNaiveTimestamp, ICUToNaiveTimestamp, ICUToTimeTZ),
+// Ported from duckdb/extension/icu/icu-timezone.cpp (ICUFromNaiveTimestamp, ICUToNaiveTimestamp, ICUToTimeTZ),
 // icu-makedate.cpp (ICUMakeDate::CastToDate) and icu-strptime.cpp (ICUStrptime::BindCastFromVarchar)
 // @ rust-port-baseline
 

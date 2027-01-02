@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Has the C++ baseline read a file that pintail wrote, and answer as pintail does.
+"""Has DuckDB read a file that pintail wrote, and answer as pintail does.
 
 Needs the reference engine: cargo build --release -p sqllogictest --features reference
 
@@ -42,7 +42,7 @@ print(result.stderr[-1000:])
 if result.returncode != 0:
     sys.exit(result.returncode)
 
-# The C++ baseline frees and reuses blocks by what the file says of them, which reading doesn't exercise
+# DuckDB frees and reuses blocks by what the file says of them, which reading doesn't exercise
 (scratch / "test/writes.test").write_text(f"""statement ok
 ATTACH '{target}' AS written
 
@@ -102,7 +102,7 @@ print(result.stdout[-4000:])
 if result.returncode != 0:
     sys.exit(result.returncode)
 
-# a file and a log: what the database holds is only there if the C++ baseline replays the log
+# a file and a log: what the database holds is only there if DuckDB replays the log
 logged = scratch / "logged.db"
 subprocess.run(
     ["cargo", "test", "-q", "-p", "pintaildb", "--test", "write_database_file", "a_log_brings_back"],
@@ -168,7 +168,7 @@ print(result.stdout[-4000:])
 if result.returncode != 0:
     sys.exit(result.returncode)
 
-# ids: the C++ baseline reads rows with gaps by the ids they have here, and replays a log that names them
+# ids: DuckDB reads rows with gaps by the ids they have here, and replays a log that names them
 gaps = scratch / "gaps.db"
 subprocess.run(
     ["cargo", "test", "-q", "-p", "pintaildb", "--test", "row_ids", "gaps_for_pintaildb"],
@@ -228,7 +228,7 @@ print(result.stdout[-4000:])
 if result.returncode != 0:
     sys.exit(result.returncode)
 
-# keys and indexes: the C++ baseline finds every key in the ART that pintail wrote, and goes on changing them
+# keys and indexes: DuckDB finds every key in the ART that pintail wrote, and goes on changing them
 keyed = scratch / "keyed.db"
 logged_keys = scratch / "keyed_log.db"
 subprocess.run(
@@ -496,7 +496,7 @@ SELECT count(*) FROM uncompressed.t a JOIN {force}.t b USING (i) WHERE a.d::VARC
 # which has to be there before the first comparison
 test = test.replace(f"ATTACH '{floats}/uncompressed.db' AS uncompressed (READ_ONLY)", "SELECT 1", 1)
 test = f"statement ok\nATTACH '{floats}/uncompressed.db' AS uncompressed (READ_ONLY)\n\n" + test
-# strings through FSST, against the same strings as the C++ baseline makes them: nothing here comes from pintail
+# strings through FSST, against the same strings as DuckDB makes them: nothing here comes from pintail
 test += f"""statement ok
 ATTACH '{floats}/strings.db' AS strings (READ_ONLY)
 

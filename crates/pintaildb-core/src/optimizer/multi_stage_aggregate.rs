@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/optimizer/multi_stage_aggregate_rewriter.cpp and
-// cpp-baseline/extension/core_functions/aggregate/holistic/mode.cpp, nested/histogram.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/multi_stage_aggregate_rewriter.cpp and
+// duckdb/extension/core_functions/aggregate/holistic/mode.cpp, nested/histogram.cpp @ rust-port-baseline
 //
 //! `MultiStageAggregateRewriter`: a GROUP BY whose aggregates need more than one aggregate stage becomes branches,
 //! each a plan of its own that gives the groups and some of the aggregates, joined on the groups (`IS NOT DISTINCT

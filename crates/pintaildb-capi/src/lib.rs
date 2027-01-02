@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/main/capi/v1 @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1 @ rust-port-baseline
 
-//! The C++ baseline's C API (`pintaildb.h`, v1) over pintail.
+//! DuckDB's C API (`pintaildb.h`, v1) over pintail.
 //!
 //! Every function has the name and the signature `pintaildb.h` gives it, so a C program built against the header
 //! links with `libpintaildb_capi` as it would with `libpintaildb`. The types of the header are in [`types`]; the

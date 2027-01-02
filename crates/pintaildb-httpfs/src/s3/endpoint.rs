@@ -1,5 +1,5 @@
-// Ported from cpp-baseline-httpfs/src/s3/s3_endpoint.cpp and cpp-baseline-httpfs/src/include/s3/s3_endpoint.hpp, at the commit
-// ../cpp-baseline pins (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
+// Ported from duckdb-httpfs/src/s3/s3_endpoint.cpp and duckdb-httpfs/src/include/s3/s3_endpoint.hpp, at the commit
+// DuckDB pins (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
 //
 //! `NormalizedS3Endpoint`: an S3 endpoint as `s3_endpoint` or a secret's `ENDPOINT` gives it (`host`, `host:port`,
 //! `http(s)://host:port/base/path`, `[ipv6]:port`), parsed and checked once, so that routing and signing agree.

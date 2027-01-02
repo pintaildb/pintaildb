@@ -1,6 +1,6 @@
-//! The pintail SQL parser: a port of the C++ baseline's PEG parser (`cpp-baseline/src/parser/peg`).
+//! The pintail SQL parser: a port of DuckDB's PEG parser (`duckdb/src/parser/peg`).
 //!
-//! It tokenizes SQL, then matches the C++ baseline's own grammar (vendored from the baseline commit in
+//! It tokenizes SQL, then matches DuckDB's own grammar (vendored from DuckDB commit in
 //! `grammar/`) to produce a parse tree, which the transformer turns into the AST ([`ast`]).
 //! The transformer covers SELECT statements so far.
 

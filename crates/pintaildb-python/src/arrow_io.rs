@@ -109,7 +109,7 @@ pub fn data_frame<'py>(
 }
 
 /// The schema of a result's pandas frame, if some of its columns would be Python objects in pandas: those whose
-/// types the C++ baseline gives pandas otherwise (`NumpyResultConversion`), HUGEINT, UHUGEINT and DECIMAL as doubles
+/// types DuckDB gives pandas otherwise (`NumpyResultConversion`), HUGEINT, UHUGEINT and DECIMAL as doubles
 /// and DATE as `datetime64[us]`. NumPy has no 128-bit integer and no decimal, so pyarrow makes a `decimal.Decimal` of
 /// each such value (and a `datetime.date` of each date), which takes far longer than the query. The type doesn't
 /// depend on the values, so a query gives the same dtype whatever its rows are; integers beyond 2^53 and decimals of
@@ -247,7 +247,7 @@ impl ScanState {
         self.query(name, "Frame", connection.get(), sql, objects)
     }
 
-    /// A relation read by name, as the C++ baseline reads one (`PythonRelationRef`): its query, bound in place of the
+    /// A relation read by name, as DuckDB reads one (`PythonRelationRef`): its query, bound in place of the
     /// name, where the names of the objects it read when it was made stand for those objects. Not through its rows,
     /// which would run it on its connection, which may be the one binding now, and so wait for itself. Only on a
     /// connection to the relation's database: its names mean nothing in another one.

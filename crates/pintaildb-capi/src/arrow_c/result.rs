@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/arrow-c.cpp (pintaildb_query_arrow and the deprecated pintaildb_arrow functions)
+// Ported from duckdb/src/main/capi/v1/arrow-c.cpp (pintaildb_query_arrow and the deprecated pintaildb_arrow functions)
 // @ rust-port-baseline
 
 //! `pintaildb_arrow`: a query's result read as Arrow arrays (`ArrowResultWrapper`).
@@ -266,7 +266,7 @@ pub unsafe extern "C" fn pintaildb_query_arrow_error(result: pintaildb_arrow) ->
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pintaildb_destroy_arrow(result: *mut pintaildb_arrow) {
-    // SAFETY: C passes an Arrow result the C++ baseline made.
+    // SAFETY: C passes an Arrow result DuckDB made.
     drop(unsafe { ffi::take(result) });
 }
 

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/w_datetbl.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/w_datetbl.cpp @ rust-port-baseline
 
 //! The `date_dim` table: one row per day from 1900-01-01.
 

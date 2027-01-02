@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/common/types/bignum.cpp and cpp-baseline/src/function/cast/bignum_casts.cpp
+// Ported from duckdb/src/common/types/bignum.cpp and duckdb/src/function/cast/bignum_casts.cpp
 // @ rust-port-baseline
 //
 //! BIGNUM values: a 3-byte header with the sign and the number of data bytes, then the magnitude,

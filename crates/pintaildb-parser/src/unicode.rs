@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/parser/parser.cpp (Parser::StripUnicodeSpaces) @ rust-port-baseline
+// Ported from duckdb/src/parser/parser.cpp (Parser::StripUnicodeSpaces) @ rust-port-baseline
 
 /// Replaces Unicode space characters outside quotes, dollar-quoted strings and `--` comments
 /// with the same number of ASCII spaces, so byte offsets stay aligned with the input. Returns

@@ -1,4 +1,4 @@
-// Ported from the C++ baseline's avro extension @ 4d95356, src/avro_copy.cpp and src/field_ids.cpp, with the schema text as avro-c
+// Ported from DuckDB's avro extension @ 4d95356, src/avro_copy.cpp and src/field_ids.cpp, with the schema text as avro-c
 // (third_party/avro-c @ aad036b, lang/c/src/schema.c `avro_schema_to_json`) writes it into the file.
 
 //! COPY ... TO with FORMAT avro: an object container of the rows, one block per chunk.

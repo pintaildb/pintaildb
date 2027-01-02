@@ -1,4 +1,4 @@
-//! Renders generated chunks in the pipe-delimited `.tbl` format of the C++ baseline's dbgen (`extension/tpch/dbgen`).
+//! Renders generated chunks in the pipe-delimited `.tbl` format of DuckDB's dbgen (`extension/tpch/dbgen`).
 
 use pintaildb_common::types::{Date, LogicalTypeId};
 use pintaildb_common::vector::DataChunk;

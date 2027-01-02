@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/execution/index/fixed_size_allocator.cpp and fixed_size_buffer.cpp
+// Ported from duckdb/src/execution/index/fixed_size_allocator.cpp and fixed_size_buffer.cpp
 // @ rust-port-baseline
 //
 //! `FixedSizeAllocator`: buffers the size of a block, each a bitmask followed by segments of one

@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 
-/// The files of `known_passing.txt` that download, relative to the C++ baseline checkout.
+/// The files of `known_passing.txt` that download, relative to the DuckDB checkout.
 const FILES: &[&str] = &[
     "test/sql/attach/remote_file_concurrently.test",
     "test/sql/copy/csv/unquoted_escape/human_eval.test",

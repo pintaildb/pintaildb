@@ -1,4 +1,4 @@
-//! Ported from cpp-baseline/src/storage/checkpoint_manager.cpp, metadata/metadata_writer.cpp,
+//! Ported from duckdb/src/storage/checkpoint_manager.cpp, metadata/metadata_writer.cpp,
 //! single_file_block_manager.cpp (`WriteHeader`), table/column_checkpoint_state.cpp and
 //! compression/{numeric_constant,string_uncompressed,validity_uncompressed}.cpp @ rust-port-baseline.
 //!
@@ -1211,7 +1211,7 @@ pub(super) fn stored_column(column: &crate::catalog::LogicalColumn<'_>) -> Resul
 }
 
 /// The tag of a table that may use a type, before the name of the type. An older version had not said in which schema
-/// the type is. A dependency would be certain, and one without a schema keeps the C++ baseline from opening the file.
+/// the type is. A dependency would be certain, and one without a schema keeps DuckDB from opening the file.
 pub(super) const UNCLEAR_TYPE_TAG: &str = "pintaildb_unclear_type:";
 
 /// `types` is the catalog that has the user types of the columns, where their dependencies are wanted.
@@ -1314,7 +1314,7 @@ pub(super) fn table_info(
         kind,
     );
     info.comment = table.comment.lock().clone().map(Value::varchar);
-    // `LogicalDependencyList`: the user types its columns name. The C++ baseline opens no file with one it doesn't find
+    // `LogicalDependencyList`: the user types its columns name. DuckDB opens no file with one it doesn't find
     let used = table.type_dependencies.lock();
     let unclear = types.map(|types| types.unclear_types(&used)).unwrap_or_default();
     let tag = |name: String| (format!("{UNCLEAR_TYPE_TAG}{name}"), String::new());
@@ -1465,7 +1465,7 @@ struct Writer<'a> {
     pub(super) memory_statistics: HashMap<(String, String), Vec<Vec<u8>>>,
     /// The trees of indexes that were copied, for the next checkpoint once the header is written.
     copied_trees: Vec<super::index_data::CopiedTree>,
-    /// How many segments each block holds, which the C++ baseline has to know to free them one by one.
+    /// How many segments each block holds, which DuckDB has to know to free them one by one.
     segments_in_block: HashMap<u64, u32>,
     /// The block that segments go into now, with how much of it they fill.
     /// `PartialBlockManager::partially_filled_blocks`: blocks segments still go into, by the room they have left
@@ -3072,7 +3072,7 @@ impl<'a> Writer<'a> {
         })
     }
 
-    /// `VariantColumnData::Checkpoint`: its validity, and the STRUCT the C++ baseline stores its values as, with the
+    /// `VariantColumnData::Checkpoint`: its validity, and the STRUCT DuckDB stores its values as, with the
     /// values that have a common shape in a shredded part next to it when the row group is large enough.
     fn write_variant(&mut self, parts: &[Part]) -> Result<ColumnOut> {
         use pintaildb_common::variant::{VariantNode, shredding};

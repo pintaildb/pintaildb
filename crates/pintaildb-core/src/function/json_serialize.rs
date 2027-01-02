@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/json/json_functions/json_serialize_sql.cpp @ rust-port-baseline
+// Ported from duckdb/extension/json/json_functions/json_serialize_sql.cpp @ rust-port-baseline
 //
 //! `json_serialize_sql`, `json_deserialize_sql` and what `json_execute_serialized_sql` reads: the parsed
 //! SELECT statements of SQL as JSON, by the serializer of the file format in its JSON mode, and back.

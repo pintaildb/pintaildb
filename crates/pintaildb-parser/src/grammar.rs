@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/parser/peg/peg_parser.cpp (grammar text parser) and
+// Ported from duckdb/src/parser/peg/peg_parser.cpp (grammar text parser) and
 // compiled_grammar.cpp / matcher_factory.cpp (rule compilation and terminal overrides)
 // @ rust-port-baseline
 
@@ -6,7 +6,7 @@ use crate::keywords::IdentifierKind;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-/// The C++ baseline's combined grammar (all `.gram` files plus keyword-list rules).
+/// DuckDB's combined grammar (all `.gram` files plus keyword-list rules).
 const INLINED_GRAMMAR: &str = include_str!("../grammar/inlined_grammar.gram");
 
 /// A parsed grammar expression (`PEGExpression`).
@@ -103,7 +103,7 @@ impl ExprParser<'_> {
             });
         }
         if self.is_op(b'!') {
-            // Negative lookahead is parsed but ignored, as in the C++ baseline.
+            // Negative lookahead is parsed but ignored, as in DuckDB.
             self.pos += 1;
             return self.primary();
         }
@@ -383,7 +383,7 @@ pub struct Grammar {
     pub memoized: Vec<bool>,
 }
 
-/// The rules the C++ baseline packrat-memoizes (`AddPackratMemoizedRule`), and those that more than one alternative
+/// The rules DuckDB packrat-memoizes (`AddPackratMemoizedRule`), and those that more than one alternative
 /// tries at the same place and that nest: without them the time doubles with each level. Memoizing every rule costs
 /// more than the backtracking it saves.
 const MEMOIZED_RULES: &[&str] = &[
@@ -400,7 +400,7 @@ const MEMOIZED_RULES: &[&str] = &[
 ];
 
 impl Grammar {
-    /// The built-in the C++ baseline grammar, compiled once.
+    /// The built-in DuckDB grammar, compiled once.
     pub fn pintaildb() -> &'static Grammar {
         static GRAMMAR: OnceLock<Grammar> = OnceLock::new();
         GRAMMAR.get_or_init(|| Grammar::compile(INLINED_GRAMMAR).expect("the built-in grammar is valid"))

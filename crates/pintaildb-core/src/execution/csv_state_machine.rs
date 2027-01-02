@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/execution/operator/csv_scanner/state_machine/csv_state_machine_cache.cpp,
+// Ported from duckdb/src/execution/operator/csv_scanner/state_machine/csv_state_machine_cache.cpp,
 // scanner/base_scanner, scanner/column_count_scanner.cpp, scanner/skip_scanner.cpp and
 // scanner/string_value_scanner.cpp @ rust-port-baseline
 //

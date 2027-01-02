@@ -1,7 +1,7 @@
-// Ported from cpp-baseline/src/optimizer/optimizer.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/optimizer.cpp @ rust-port-baseline
 //
 //! The optimizer: passes that rewrite a logical plan into one with the same result. Each pass can
-//! be turned off with `disabled_optimizers`, under the C++ baseline's name for it, and all of them with
+//! be turned off with `disabled_optimizers`, under DuckDB's name for it, and all of them with
 //! `PRAGMA disable_optimizer`.
 //!
 //! Plans reach the optimizer before `resolve_column_bindings`. A subquery has a plan of its own,
@@ -369,7 +369,7 @@ impl OptimizerOptions {
     }
 }
 
-/// `Optimizer::Optimize`, in the C++ baseline's order of these passes.
+/// `Optimizer::Optimize`, in DuckDB's order of these passes.
 pub fn optimize(plan: LogicalOperator, options: OptimizerOptions) -> LogicalOperator {
     optimize_timed(plan, options, &mut Vec::new())
 }

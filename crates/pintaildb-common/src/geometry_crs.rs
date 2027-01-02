@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/common/types/geometry_crs.cpp and
-// cpp-baseline/src/catalog/default/default_coordinate_systems.cpp @ rust-port-baseline
+// Ported from duckdb/src/common/types/geometry_crs.cpp and
+// duckdb/src/catalog/default/default_coordinate_systems.cpp @ rust-port-baseline
 //
 //! The coordinate reference system of a `GEOMETRY(crs)` type (`CoordinateReferenceSystem`).
 

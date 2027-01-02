@@ -1,5 +1,5 @@
-//! Full-text search for PintailDB: a port of the C++ baseline's fts extension
-//! (its repository @ 2266e67, with the patches the C++ baseline applies to
+//! Full-text search for PintailDB: a port of DuckDB's fts extension
+//! (its repository @ 2266e67, with the patches DuckDB applies to
 //! it: `src/fts_extension.cpp`, `fts_indexing.cpp`, `fts_index_builder.cpp`, `fts_index_maintenance.cpp`,
 //! `fts_index_common.cpp`, `fts_sql_template.cpp`, `fts_unicode_classifier.cpp`, and the SQL of `src/sql`).
 //!

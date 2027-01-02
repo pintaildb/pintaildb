@@ -1,6 +1,6 @@
-// Ported from cpp-baseline/src/planner/binder/statement/bind_alter.cpp, the ALTER side of
-// cpp-baseline/src/catalog/catalog_entry/duck_table_entry.cpp and of
-// cpp-baseline/src/catalog/dependency_manager.cpp @ rust-port-baseline
+// Ported from duckdb/src/planner/binder/statement/bind_alter.cpp, the ALTER side of
+// duckdb/src/catalog/catalog_entry/duck_table_entry.cpp and of
+// duckdb/src/catalog/dependency_manager.cpp @ rust-port-baseline
 //
 //! ALTER. Table entries don't change: each ALTER builds the entry that replaces the old one, with
 //! an expression per column that says what becomes of the rows. That keeps the old entry intact

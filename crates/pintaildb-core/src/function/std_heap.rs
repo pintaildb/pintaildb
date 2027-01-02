@@ -1,5 +1,5 @@
 //! `std::push_heap`, `std::pop_heap` and `std::sort_heap` as libc++ (LLVM >= 15, the Apple
-//! toolchain) implements them. The C++ baseline's top-N aggregates keep their rows in such a heap, so the
+//! toolchain) implements them. DuckDB's top-N aggregates keep their rows in such a heap, so the
 //! order in which equal keys come out of `min(x, n)` or `arg_max(x, by, n)` is the heap's.
 //! `less(a, b)` is the heap's `Compare`: the element for which no other is `less` sits at the top.
 
@@ -70,7 +70,7 @@ pub(crate) fn sort_heap<T: Copy>(heap: &mut [T], less: &impl Fn(&T, &T) -> bool)
     }
 }
 
-/// The C++ baseline's `UnaryAggregateHeap` / `BinaryAggregateHeap` over the indexes `0..count`: the
+/// DuckDB's `UnaryAggregateHeap` / `BinaryAggregateHeap` over the indexes `0..count`: the
 /// indexes of the `capacity` greatest by `less` (each new one replaces the top only when
 /// `less(new, top)`), in the order `SortedSlots` reads them.
 pub(crate) fn top_n(count: usize, capacity: usize, less: impl Fn(&usize, &usize) -> bool) -> Vec<usize> {

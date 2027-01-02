@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/parquet/include/{parquet_rle_bp_encoder,parquet_dbp_encoder,parquet_dlba_encoder,
+// Ported from duckdb/extension/parquet/include/{parquet_rle_bp_encoder,parquet_dbp_encoder,parquet_dlba_encoder,
 // parquet_bss_encoder}.hpp, decode_utils.hpp and the BloomFilter of parquet_statistics.cpp, and the Thrift compact
 // protocol that the generated parquet_types.cpp writes with @ rust-port-baseline
 //

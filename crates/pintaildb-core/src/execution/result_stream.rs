@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/buffered_data/ (`BufferedData`, `BatchedBufferedData`) @ rust-port-baseline
+// Ported from duckdb/src/main/buffered_data/ (`BufferedData`, `BatchedBufferedData`) @ rust-port-baseline
 //
 //! A query result that goes to its reader while the query runs (`StreamQueryResult`), instead of being gathered
 //! first. C++ pauses its tasks once the buffer of a stream is full; pintail's executor can't pause, so the result

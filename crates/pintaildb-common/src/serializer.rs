@@ -1,8 +1,8 @@
-// Ported from cpp-baseline/src/common/serializer/{binary_serializer,binary_deserializer}.cpp,
+// Ported from duckdb/src/common/serializer/{binary_serializer,binary_deserializer}.cpp,
 // include/pintaildb/common/serializer/{serializer,deserializer,encoding_util}.hpp, and the
-// generated cpp-baseline/src/storage/serialization/serialize_types.cpp @ rust-port-baseline
+// generated duckdb/src/storage/serialization/serialize_types.cpp @ rust-port-baseline
 //
-// The C++ baseline's binary format, used for the WAL, checkpoints and plan caches:
+// DuckDB's binary format, used for the WAL, checkpoints and plan caches:
 // - an object is a sequence of properties ended by the field id 0xFFFF;
 // - a property is a little-endian u16 field id followed by its value;
 // - integers are LEB128 varints (signed ones sign-extended), floats raw little-endian, bools one
@@ -22,7 +22,7 @@ pub use crate::storage_version::StorageVersion;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SerializationOptions {
-    /// Write properties even when they equal their default (the C++ baseline's JSON output does).
+    /// Write properties even when they equal their default (DuckDB's JSON output does).
     pub serialize_default_values: bool,
     pub target: StorageVersion,
 }

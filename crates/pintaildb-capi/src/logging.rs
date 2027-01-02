@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/logging-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/logging-c.cpp @ rust-port-baseline
 
 //! Log storages a client writes (`pintaildb_log_storage`): each log entry of the database goes to its callback once
 //! `SET logging_storage` selects it.

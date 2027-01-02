@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/parquet/parquet_extension.cpp @ rust-port-baseline
+// Ported from duckdb/extension/parquet/parquet_extension.cpp @ rust-port-baseline
 //
 //! `read_parquet` and COPY with FORMAT PARQUET.
 

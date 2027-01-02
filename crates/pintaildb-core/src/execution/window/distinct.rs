@@ -1,5 +1,5 @@
-// cpp-baseline/src/function/window/window_distinct_aggregator.cpp and
-// cpp-baseline/src/include/duckdb/execution/merge_sort_tree.hpp (`AggregateLowerBound`) @ rust-port-baseline
+// duckdb/src/function/window/window_distinct_aggregator.cpp and
+// duckdb/src/include/duckdb/execution/merge_sort_tree.hpp (`AggregateLowerBound`) @ rust-port-baseline
 //
 //! What finds the distinct values of frames: where each value is the time before and the next time ([`Occurrences`]),
 //! their sum in frames that slide ([`Sliding`]), and a fold of them in any frame ([`DistinctTree`]).

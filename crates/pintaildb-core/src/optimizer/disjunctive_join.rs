@@ -1,5 +1,5 @@
-// Ported from cpp-baseline/src/optimizer/disjunctive_join_rewriter.cpp and
-// cpp-baseline/src/planner/logical_operator_repeatability.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/disjunctive_join_rewriter.cpp and
+// duckdb/src/planner/logical_operator_repeatability.cpp @ rust-port-baseline
 //
 //! `DisjunctiveJoinRewriter`: a join on an OR of equalities between its sides (`a = x OR b = y`)
 //! becomes a hash join for each equality, over materialized CTEs of the two sides. The matches of

@@ -36,27 +36,27 @@ pintaildb-extension-abi.workspace = true
 
 [features]
 default = ["httpfs", "excel", "aws", "azure", "encodings", "inet", "avro", "iceberg", "sqlite", "fts", "ml"]
-# the http(s):// file system (the C++ baseline's httpfs extension, built in)
+# the http(s):// file system (DuckDB's httpfs extension, built in)
 httpfs = ["dep:pintaildb-httpfs"]
-# read_xlsx (the C++ baseline's excel extension, built in)
+# read_xlsx (DuckDB's excel extension, built in)
 excel = ["dep:pintaildb-excel"]
-# the credential_chain secret provider and load_aws_credentials (the C++ baseline's aws extension, built in)
+# the credential_chain secret provider and load_aws_credentials (DuckDB's aws extension, built in)
 aws = ["httpfs", "dep:pintaildb-aws"]
-# the az://, azure:// and abfss:// file systems and the azure secret (the C++ baseline's azure extension, built in)
+# the az://, azure:// and abfss:// file systems and the azure secret (DuckDB's azure extension, built in)
 azure = ["dep:pintaildb-azure"]
-# read_csv(encoding := ...) in Shift-JIS, GBK, the Windows code pages and the rest of ICU's tables (the C++ baseline's
+# read_csv(encoding := ...) in Shift-JIS, GBK, the Windows code pages and the rest of ICU's tables (DuckDB's
 # encodings extension, built in)
 encodings = ["dep:pintaildb-encodings"]
-# the INET type and html_escape/html_unescape (the C++ baseline's inet extension, built in)
+# the INET type and html_escape/html_unescape (DuckDB's inet extension, built in)
 inet = ["dep:pintaildb-inet"]
-# read_avro and COPY TO avro (the C++ baseline's avro extension, built in)
+# read_avro and COPY TO avro (DuckDB's avro extension, built in)
 avro = ["dep:pintaildb-avro"]
-# iceberg_scan and the Iceberg metadata functions (the C++ baseline's iceberg extension, built in); reads its
+# iceberg_scan and the Iceberg metadata functions (DuckDB's iceberg extension, built in); reads its
 # manifests with avro
 iceberg = ["avro", "dep:pintaildb-iceberg"]
 # sqlite_scan, and SQLite database files opened and attached
 sqlite = ["dep:pintaildb-sqlite"]
-# stem, create_fts_index, drop_fts_index and match_bm25 (the C++ baseline's fts extension, built in)
+# stem, create_fts_index, drop_fts_index and match_bm25 (DuckDB's fts extension, built in)
 fts = ["dep:pintaildb-fts"]
 # linear_regression, ridge_regression and linear_predict
 ml = ["dep:pintaildb-ml"]

@@ -1,4 +1,4 @@
-// Ported in spirit from cpp-baseline/src/optimizer/build_probe_side_optimizer.cpp @ rust-port-baseline
+// Ported in spirit from duckdb/src/optimizer/build_probe_side_optimizer.cpp @ rust-port-baseline
 //
 //! `BuildProbeSideOptimizer`, for SEMI and ANTI joins: a hash join builds its right side, so one
 //! whose right side is the larger becomes a RIGHT SEMI or RIGHT ANTI join with the sides swapped,

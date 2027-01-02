@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/skip_days.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/skip_days.cpp @ rust-port-baseline
 
 //! The sale date of the first row of a fact table (or of this child's part of it).
 

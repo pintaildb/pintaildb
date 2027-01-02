@@ -1,4 +1,4 @@
-//! `approx_count_distinct` gives the baseline's estimates, whatever the type, the groups, the number of threads and the
+//! `approx_count_distinct` gives DuckDB's estimates, whatever the type, the groups, the number of threads and the
 //! way its sketches come together.
 
 use pintaildb::{Connection, Database};
@@ -19,7 +19,7 @@ const TABLE: &str = "CREATE TABLE t AS SELECT i, i % 7 AS g, i // 40 AS few, \
     CASE WHEN i % 11 = 0 THEN NULL ELSE 'text number ' || (i % 3000) END AS s, \
     ['AIR', 'RAIL', 'SHIP', 'TRUCK AND MORE'][i % 4 + 1] AS d FROM range(50000) t(i)";
 
-/// The results are those of the C++ baseline.
+/// The results are those of DuckDB.
 #[test]
 fn estimates_are_those_of_the_baseline() {
     let db = Database::open_in_memory().unwrap();

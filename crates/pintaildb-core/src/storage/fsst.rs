@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/third_party/fsst/libfsst.cpp and libfsst.hpp @ rust-port-baseline
+// Ported from duckdb/third_party/fsst/libfsst.cpp and libfsst.hpp @ rust-port-baseline
 //
 //! FSST: a table of up to 255 symbols of up to 8 bytes, each replaced by a one byte code; a byte the table
 //! doesn't cover is escaped, taking two. This is libfsst's `pintaildb_fsst_create` (the sample, the five rounds of

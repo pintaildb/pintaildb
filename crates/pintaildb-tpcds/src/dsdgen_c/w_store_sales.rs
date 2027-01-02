@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/extension/tpcds/dsdgen/dsdgen-c/w_store_sales.cpp @ rust-port-baseline
+// Ported from duckdb/extension/tpcds/dsdgen/dsdgen-c/w_store_sales.cpp @ rust-port-baseline
 
 //! The `store_sales` table, which also makes the `store_returns` rows.
 

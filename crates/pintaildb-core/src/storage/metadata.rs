@@ -1,4 +1,4 @@
-//! Ported from cpp-baseline/src/storage/metadata/metadata_reader.cpp and metadata_manager.cpp
+//! Ported from duckdb/src/storage/metadata/metadata_reader.cpp and metadata_manager.cpp
 //! @ rust-port-baseline.
 //!
 //! Metadata lives in chains of sub-blocks: 64 to a block, each starting with a pointer to the next.
@@ -189,7 +189,7 @@ pub fn load_free_list(buffer: &BufferManager) -> Result<()> {
         let block = u64::from_le_bytes(take(&mut data)?);
         multi_use_blocks.insert(block, u32::from_le_bytes(take(&mut data)?));
     }
-    // a file of the C++ baseline before v0.9 has no list of metadata blocks
+    // a file of DuckDB before v0.9 has no list of metadata blocks
     let mut metadata_blocks = std::collections::BTreeMap::new();
     if let Ok(count) = take::<8>(&mut data) {
         for _ in 0..u64::from_le_bytes(count) {

@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/main/capi/v1/catalog-c.cpp @ rust-port-baseline
+// Ported from duckdb/src/main/capi/v1/catalog-c.cpp @ rust-port-baseline
 
 //! The catalogs a client context sees (`pintaildb_catalog`) and their entries (`pintaildb_catalog_entry`).
 
@@ -13,7 +13,7 @@ use std::ffi::{CString, c_char};
 pub struct CatalogWrapper {
     name: String,
     database: pintaildb::WeakDatabase,
-    /// `Catalog::GetCatalogType`: pintail's catalogs are the C++ baseline's own
+    /// `Catalog::GetCatalogType`: pintail's catalogs are DuckDB's own
     catalog_type: CString,
 }
 

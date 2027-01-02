@@ -1,10 +1,10 @@
-// Ported from cpp-baseline/src/main/config.cpp (option lookup, ResolveOrder, ResolveNullOrder),
-// cpp-baseline/src/main/settings/custom_settings.cpp (DefaultNullOrderSetting, DefaultOrderSetting),
-// cpp-baseline/src/execution/operator/helper/physical_{set,reset}.cpp and
-// cpp-baseline/src/catalog/catalog.cpp (UnrecognizedConfigurationError) @ rust-port-baseline
+// Ported from duckdb/src/main/config.cpp (option lookup, ResolveOrder, ResolveNullOrder),
+// duckdb/src/main/settings/custom_settings.cpp (DefaultNullOrderSetting, DefaultOrderSetting),
+// duckdb/src/execution/operator/helper/physical_{set,reset}.cpp and
+// duckdb/src/catalog/catalog.cpp (UnrecognizedConfigurationError) @ rust-port-baseline
 //
 //! Configuration options (`SET`, `RESET`, `PRAGMA x = y`). The settings themselves are generated
-//! from the C++ baseline's `settings.json` ([`super::settings_table`]); values live per database (global)
+//! from DuckDB's `settings.json` ([`super::settings_table`]); values live per database (global)
 //! and per connection (session), and a session value wins.
 //!
 //! Most settings tune performance, storage, extensions or logging, which pintail either does

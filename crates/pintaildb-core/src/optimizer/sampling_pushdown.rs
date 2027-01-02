@@ -1,4 +1,4 @@
-// Ported from cpp-baseline/src/optimizer/sampling_pushdown.cpp @ rust-port-baseline
+// Ported from duckdb/src/optimizer/sampling_pushdown.cpp @ rust-port-baseline
 //
 //! `SamplingPushdown`: a SYSTEM sample of a table scan without filters is taken by the scan, which
 //! skips whole vectors. A sample of a number of rows keeps rows at the rate of that number to

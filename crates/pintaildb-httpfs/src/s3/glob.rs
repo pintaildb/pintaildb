@@ -1,5 +1,5 @@
-// Ported from cpp-baseline-httpfs/src/s3/s3_list.cpp (`S3GlobResult`, `Match`, `AWSListObjectV2::AppendFileList`), at
-// the commit ../cpp-baseline pins (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
+// Ported from duckdb-httpfs/src/s3/s3_list.cpp (`S3GlobResult`, `Match`, `AWSListObjectV2::AppendFileList`), at
+// the commit DuckDB pins (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
 //
 //! `S3GlobResult`: the objects a glob names, found by listing. A glob starts with a flat listing of the keys under
 //! the part before its first wildcard. If that takes more than one page and its keys sit in few directories, it lists

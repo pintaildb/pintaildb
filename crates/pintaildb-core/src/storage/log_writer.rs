@@ -1,4 +1,4 @@
-//! Ported from cpp-baseline/src/storage/write_ahead_log.cpp and the `Serialize` of cpp-baseline/src/common/types/
+//! Ported from duckdb/src/storage/write_ahead_log.cpp and the `Serialize` of duckdb/src/common/types/
 //! {data_chunk,vector}.cpp @ rust-port-baseline.
 //!
 //! Makes commits durable. The engine has no undo log, so a commit looks at how the catalog differs
@@ -1036,7 +1036,7 @@ impl WriteAheadLog {
                 records.drop_entry(wal_type::DROP_SEQUENCE, original);
             }
         }
-        // the C++ baseline drops no type that another is made of
+        // DuckDB drops no type that another is made of
         let types: Vec<_> = self.durable.types.iter().collect();
         let used = types.iter().map(|(k, (_, (.., uses)))| (&k.0, &k.1, uses.as_ref()));
         for position in used_first(&used.collect::<Vec<_>>()).into_iter().rev() {
