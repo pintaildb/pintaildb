@@ -6,7 +6,8 @@
 
 - **Dropping a column of a table without rows, or changing its type, no longer makes the database file unreadable.** When such a
   table had been saved before, the next save, also the one on closing, wrote a file that nothing could open, with all tables in
-  it. Versions up to 0.4.4 do this. Files broken this way open again now, with all their rows.
+  it. Versions up to 0.4.4 do this. Files broken this way open again now, with all their rows
+  ([#578](https://github.com/pintaildb/pintaildb/pull/578)).
 - **`INSERT ... ON CONFLICT DO UPDATE` and `INSERT OR REPLACE` no longer lose rows that have the same key as an earlier row of the
   same statement.** Only the first row of each key counted, without an error: 1000 rows that each add 1 to a counter added 1. Now
   they are applied in the order of the input. The new values are also no longer calculated for rows that the `WHERE` leaves out,
