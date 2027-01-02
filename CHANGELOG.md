@@ -179,6 +179,10 @@
 - In an open transaction, `pintaildb_tables()`, `pintaildb_columns()` and the other lists show what the transaction changed in any
   attached database. Until now they did so only for the database in use
   ([#526](https://github.com/pintaildb/pintaildb/pull/526)).
+- Long texts that `min`, `max`, `first`, `any_value`, `arg_min` and `arg_max` keep for each group count for `memory_limit`, so such
+  queries go to files instead of taking many times the limit. Where `temp_directory` is empty, a query that passed a low limit
+  before can now end with `Out of Memory`
+  ([#514](https://github.com/pintaildb/pintaildb/pull/514)).
 
 ## 0.4.4
 

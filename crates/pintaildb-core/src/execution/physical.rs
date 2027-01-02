@@ -5369,6 +5369,10 @@ pub struct PhysicalAggregate {
     /// whether the state of a thread went into `state` (one that spilled), so that `state` has more
     /// than what pipelines on one thread sank
     merged_locals: AtomicBool,
+    /// whether a state left its slots, as the limit gave it no more ([`Self::leave_slots`]): those of other threads have
+    /// to be groups as well then, to be put together with its, and no state starts with slots any more, such as that of
+    /// the rows of a file
+    slots_left: AtomicBool,
     /// of an aggregate that goes by the order of its rows ([`Self::merges_in_order`]), the states of the morsels that
     /// are done
     morsels: Mutex<super::morsel_order::MorselRuns<AggregateSinkState>>,
@@ -6157,7 +6161,7 @@ fn piece_states(
             }
         } else {
             for (piece, list) in pieces.iter_mut().zip(states.partition(&to, counts)) {
-                bytes += list.listed_bytes().unwrap_or(0);
+                bytes += list.listed_bytes().unwrap_or(0) + list.kept_value_bytes();
                 piece.states.push(PieceStates::Own(list));
             }
         }
@@ -6319,7 +6323,8 @@ impl PartData {
                     None => {
                         bytes += states.listed_bytes().unwrap_or(0)
                             + groups * unlisted(aggregate, &states)
-                            + crate::function::aggregates::AggregateFunction::user_bytes(&states);
+                            + crate::function::aggregates::AggregateFunction::user_bytes(&states)
+                            + states.kept_value_bytes();
                         PieceStates::Own(states)
                     }
                 }
@@ -6404,8 +6409,19 @@ impl FoldingRows {
     }
 }
 
-/// How much the states that keep a row per value are counted to take before it is looked up what they do take.
+/// How much the states that keep less than their rows are counted to take before it is looked up what they do take.
 const RECOUNT_BYTES: usize = 1 << 20;
+
+/// The same for each group, about as much as its state takes besides.
+const RECOUNT_GROUP_BYTES: usize = 64;
+
+/// After how many rows for each group it is looked up in any case, as what is counted is an estimate.
+const RECOUNT_GROUP_ROWS: usize = 4;
+
+/// How many rows there are at least between two looks that the bytes don't ask for: while the groups grow in number,
+/// and while they don't.
+const RECOUNT_ROWS: usize = 4 * STANDARD_VECTOR_SIZE;
+const RECOUNT_ROWS_OF_SAME: usize = 16 * STANDARD_VECTOR_SIZE;
 
 /// How far the input of an aggregate is, as one thread knows it when it takes a morsel of it.
 #[derive(Debug, Clone, Copy)]
@@ -6435,14 +6451,18 @@ impl Morsels {
     }
 }
 
-/// What the states that keep a row per value ([`crate::function::aggregates::AggregateFunction::condenses`]) were counted
-/// to take, by the rows they saw, since what they do take was last looked up.
+/// What the states that keep less than their rows ([`crate::function::aggregates::AggregateFunction::is_recounted`])
+/// were counted to take, by the rows they saw, since what they do take was last looked up.
 #[derive(Debug, Default)]
 struct CondensedRows {
     groups: usize,
     bytes: usize,
     /// at how many `bytes` to look again
     look_at: usize,
+    /// the rows since the last look
+    rows: usize,
+    /// the groups at the last look
+    groups_then: usize,
 }
 
 /// The condition and the column of an aggregate of `CASE WHEN condition THEN column END`, where it is the aggregate of
@@ -6478,6 +6498,20 @@ struct AggregateInput {
     distinct: Option<DistinctInput>,
     /// with ORDER BY, the sort key of each row
     order_keys: Option<SortKeys>,
+    /// [`Self::kept_bytes`], once asked for
+    kept: std::sync::OnceLock<usize>,
+}
+
+impl AggregateInput {
+    /// [`crate::function::aggregates::AggregateFunction::kept_bytes`] of `aggregate` for the input's `rows` rows, which
+    /// two counts ask for.
+    fn kept_bytes(&self, aggregate: &BoundAggregate, rows: usize) -> usize {
+        *self.kept.get_or_init(|| {
+            self.input.as_ref().map_or(0, |input| {
+                aggregate.function.kept_bytes(input, self.filtered.as_deref(), rows)
+            })
+        })
+    }
 }
 
 /// How many rows of strings or nested values [`DistinctInput::keep_new`] makes the keys of at once: a key is a copy of
@@ -6573,6 +6607,7 @@ impl PhysicalAggregate {
             state: Mutex::new(state),
             locals: Mutex::default(),
             merged_locals: AtomicBool::new(false),
+            slots_left: AtomicBool::new(false),
             morsels: Mutex::default(),
             digests: Vec::new(),
             ordered: None,
@@ -6752,22 +6787,17 @@ impl PhysicalAggregate {
             if let Some(keys) = &input.order_keys {
                 bytes += Self::ordered_bytes(vector, filtered, rows, !self.groups.is_empty())
                     + key_bytes(taken, |row| &keys[filtered.map_or(row, |rows| rows[row])]);
-            } else if let Some(vector) = vector
-                && !aggregate.distinct
-            {
-                bytes += aggregate.function.kept_bytes(vector, filtered, rows);
+            } else if !aggregate.distinct {
+                bytes += input.kept_bytes(aggregate, rows);
             }
         }
         bytes
     }
 
-    /// Takes off what `state` was counted to take for states that keep a row per value, not one per row, once that has
-    /// doubled. The bytes of the last chunk, whose inputs are `inputs`, are not part of `state.bytes` yet.
+    /// Corrects what `state` was counted to take for states that keep less than their rows, once that has grown by a
+    /// quarter and some more. The bytes of the last chunk, whose inputs are `inputs`, are not part of `state.bytes` yet.
     fn recount_condensed(&self, state: &mut AggregateSinkState, inputs: &[AggregateInput], rows: usize) {
-        let condenses = |aggregate: &BoundAggregate| {
-            aggregate.function.condenses() && !aggregate.distinct && aggregate.order_by.is_empty()
-        };
-        if !self.aggregates.iter().any(condenses) {
+        if !self.aggregates.iter().any(Self::is_recounted) {
             return;
         }
         let groups = state.states.first().map_or(1, StateList::len);
@@ -6776,27 +6806,73 @@ impl PhysicalAggregate {
             state.condensed = CondensedRows::default();
         }
         state.condensed.groups = groups;
-        let of = || {
-            self.aggregates
-                .iter()
-                .enumerate()
-                .filter(|(_, aggregate)| condenses(aggregate))
-        };
-        for (i, aggregate) in of() {
-            if let Some(vector) = &inputs[i].input {
-                let filtered = inputs[i].filtered.as_deref();
-                state.condensed.bytes += aggregate.function.kept_bytes(vector, filtered, rows);
-            }
+        for (input, aggregate) in inputs
+            .iter()
+            .zip(&self.aggregates)
+            .filter(|(_, a)| Self::is_recounted(a))
+        {
+            state.condensed.bytes += input.kept_bytes(aggregate, rows);
         }
-        if state.condensed.bytes < state.condensed.look_at.max(RECOUNT_BYTES) {
+        state.condensed.rows += rows;
+        // (looking at the states of many groups takes longer than counting the rows of a chunk)
+        let group_bytes = groups * RECOUNT_GROUP_BYTES;
+        let CondensedRows {
+            bytes,
+            look_at,
+            rows: seen,
+            groups_then,
+            ..
+        } = state.condensed;
+        let enough_rows = match groups < groups_then + groups_then / 2 {
+            true => RECOUNT_ROWS_OF_SAME.max(groups * RECOUNT_GROUP_ROWS),
+            false => RECOUNT_ROWS,
+        };
+        if bytes < look_at.max(RECOUNT_BYTES).max(group_bytes) && seen < enough_rows {
             return;
         }
-        let taken: usize = of()
-            .map(|(i, _)| crate::function::aggregates::AggregateFunction::condensed_bytes(&state.states[i]))
+        self.correct_condensed(state);
+    }
+
+    /// Whether what its states take is counted by the rows they see, and corrected from time to time.
+    fn is_recounted(aggregate: &BoundAggregate) -> bool {
+        let input = aggregate.children.first();
+        !aggregate.distinct
+            && aggregate.order_by.is_empty()
+            && input.is_some_and(|input| aggregate.function.is_recounted(&input.return_type))
+    }
+
+    /// Counts for the states of `state` that are counted by their rows what they do take.
+    fn correct_condensed(&self, state: &mut AggregateSinkState) {
+        let groups = state.states.first().map_or(1, StateList::len);
+        (state.condensed.rows, state.condensed.groups_then) = (0, groups);
+        let recounted = state.states.iter().zip(&self.aggregates);
+        let taken: usize = recounted
+            .filter(|(_, aggregate)| Self::is_recounted(aggregate))
+            .map(|(states, _)| crate::function::aggregates::AggregateFunction::condensed_bytes(states))
             .sum();
         let counted = std::mem::replace(&mut state.condensed.bytes, taken);
-        state.condensed.look_at = taken * 2;
-        state.bytes = state.bytes.saturating_sub(counted.saturating_sub(taken));
+        // (soon enough that a query isn't refused memory for much that its states don't have)
+        state.condensed.look_at = taken + (taken / 4).max(groups * RECOUNT_GROUP_BYTES) + RECOUNT_BYTES;
+        state.bytes = (state.bytes + taken).saturating_sub(counted);
+    }
+
+    /// Of two states of no groups that became one, which keeps one value of theirs each, counts what it takes, and gives
+    /// back what was taken from the limit for more: states of many morsels would add up otherwise.
+    fn correct_merged(&self, state: &mut AggregateSinkState, counted: usize) {
+        if !self.groups.is_empty() || !self.aggregates.iter().any(Self::is_recounted) {
+            return;
+        }
+        state.condensed.bytes += counted;
+        self.correct_condensed(state);
+        let more = state.reserved.saturating_sub(state.bytes);
+        state.reserved -= more;
+        match &self.spill {
+            Some(spill) => {
+                spill.reserved.fetch_sub(more, Ordering::Relaxed);
+                spill.memory.release(more);
+            }
+            None => temporary::current().release(MemoryTag::HashTable, more),
+        }
     }
 
     /// What `rows` rows add to those that states of `state` have yet to fold.
@@ -7020,6 +7096,7 @@ impl PhysicalAggregate {
             Some(spill) => match spill.memory.try_grow_ahead(more, ahead) {
                 Some(taken) => taken,
                 None if may_spill => {
+                    self.leave_slots(state)?;
                     state.full = true;
                     return Ok(());
                 }
@@ -7600,7 +7677,7 @@ impl PhysicalAggregate {
             return Ok(false);
         }
         if state.slots.is_none() && state.is_fresh() {
-            if !self.slots_chosen(ranges, set, vectors, count) {
+            if self.slots_left.load(Ordering::Acquire) || !self.slots_chosen(ranges, set, vectors, count) {
                 return Ok(false);
             }
             self.start_slots(ranges, state)?;
@@ -7701,7 +7778,11 @@ impl PhysicalAggregate {
             return Ok(RowGroups::ungrouped(count));
         }
         if let Some(ranges) = self.slot_ranges().or_else(|| self.dense_ranges(state)) {
-            if state.slots.is_none() && state.is_fresh() && self.slots_chosen(ranges, set, vectors, count) {
+            if state.slots.is_none()
+                && state.is_fresh()
+                && !self.slots_left.load(Ordering::Acquire)
+                && self.slots_chosen(ranges, set, vectors, count)
+            {
                 self.start_slots(ranges, state)?;
             }
             if let Some(slots) = &mut state.slots {
@@ -8547,6 +8628,7 @@ impl PhysicalAggregate {
                 input: Some(execute(column, chunk)?),
                 distinct: None,
                 order_keys: None,
+                kept: Default::default(),
             });
         }
         let filtered = aggregate
@@ -8601,6 +8683,7 @@ impl PhysicalAggregate {
             input,
             distinct,
             order_keys,
+            kept: Default::default(),
         })
     }
 
@@ -8916,9 +8999,13 @@ impl PhysicalOperator for PhysicalAggregate {
             return Ok(());
         }
         if local.len() == 1 && local[0].slots.is_some() {
-            let local = local.pop().expect("one state");
             let mut states = self.state.lock();
-            return self.combine_slots(&mut states[0], local);
+            if !self.slots_left.load(Ordering::Acquire) {
+                let local = local.pop().expect("one state");
+                return self.combine_slots(&mut states[0], local);
+            }
+            drop(states);
+            self.leave_slots(&mut local[0])?;
         }
         // once a thread wrote states to files, those of the others follow, each written by its thread
         if let Some(spill) = &self.spill
@@ -9661,6 +9748,31 @@ impl PhysicalAggregate {
         self.charge_states(state, false)
     }
 
+    /// The groups of a state by slot of the perfect hash, where it has any, in a table instead. Slots are for states that
+    /// stay small; once the limit gives no more, the rows of new groups go to files, and a table says which are new.
+    fn leave_slots(&self, state: &mut AggregateSinkState) -> Result<()> {
+        if state.slots.is_none() || self.slot_ranges().is_none() {
+            return Ok(());
+        }
+        self.slots_left.store(true, Ordering::Release);
+        self.finish_slots(state)?;
+        let types = state.group_values.types().to_vec();
+        let values = std::mem::replace(&mut state.group_values, ColumnDataCollection::new(types.clone()));
+        let values: Vec<DataChunk> = values.chunks().cloned().collect();
+        let mut hashes = Vec::with_capacity(state.group_count);
+        for chunk in &values {
+            hashes.extend(GroupTable::hash(chunk)?);
+        }
+        let mut hashed = AggregateSinkState::new(types, &self.aggregates);
+        let states = std::mem::take(&mut state.states);
+        self.absorb_values(&mut hashed, &values, &hashes, states, None)?;
+        (state.table, state.states, state.group_count) = (hashed.table, hashed.states, hashed.group_count);
+        state.condensed.groups = state.group_count;
+        state.table_bytes = state.table.as_ref().map_or(0, GroupTable::size_in_bytes);
+        state.bytes += state.table_bytes;
+        Ok(())
+    }
+
     /// The states by slot of a thread, `local`, put together with those of `state` (`PerfectHashAggregate::Combine`).
     fn combine_slots(&self, state: &mut AggregateSinkState, local: AggregateSinkState) -> Result<()> {
         let Some(slots) = &mut state.slots else {
@@ -10094,10 +10206,20 @@ impl PhysicalAggregate {
 
     /// [`PhysicalOperator::finalize`] with the states the aggregate has itself, one for each grouping set.
     fn finish_states(&self, states: &mut [AggregateSinkState]) -> Result<()> {
+        let mut locals = std::mem::take(&mut *self.locals.lock());
+        if self.slots_left.load(Ordering::Acquire) && states[0].slots.is_some() {
+            // the slots of threads that were done before another left its own: like the groups of one more thread
+            let types = states[0].group_values.types().to_vec();
+            let mut state = std::mem::replace(&mut states[0], AggregateSinkState::new(types, &self.aggregates));
+            self.leave_slots(&mut state)?;
+            self.flush_table(&mut state, false)?;
+            Self::hand_over_rows(&mut state);
+            state.table = None;
+            locals.push(state);
+        }
         for state in states.iter_mut() {
             self.finish_slots(state)?;
         }
-        let mut locals = std::mem::take(&mut *self.locals.lock());
         let shared = self.shared.lock().take();
         if let Some(shared) = shared
             && let Some(output) = self.finish_shared(shared, states, &mut locals)?
@@ -11616,6 +11738,7 @@ impl PhysicalAggregate {
         // what the groups hold of the limit goes with them
         state.bytes += std::mem::take(&mut local.bytes);
         state.reserved += std::mem::take(&mut local.reserved);
+        let counted = local.condensed.bytes;
         // a table whose rows are in partitions gives its groups to its pieces, and the rows with them
         if local.table.as_ref().is_some_and(GroupTable::has_partitions) {
             self.flush_table(&mut local, false)?;
@@ -11715,6 +11838,7 @@ impl PhysicalAggregate {
                 *slot = combine_states(kind, current, source)?;
             }
         }
+        self.correct_merged(state, counted);
         Ok(())
     }
 

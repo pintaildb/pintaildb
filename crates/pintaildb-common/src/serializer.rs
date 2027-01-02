@@ -198,6 +198,11 @@ impl BinarySerializer {
         }
     }
 
+    /// Makes room for about `bytes` more bytes, which are then not copied as the buffer grows.
+    pub fn reserve(&mut self, bytes: usize) {
+        self.buf.reserve(bytes);
+    }
+
     /// Serializes `value` as a top-level object.
     pub fn serialize<T: Serialize + ?Sized>(value: &T, options: SerializationOptions) -> Vec<u8> {
         let mut s = Self::new(options);

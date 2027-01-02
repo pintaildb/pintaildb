@@ -28,7 +28,7 @@ use crate::catalog::{
 };
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::serializer::{BinarySerializer, SerializationOptions, Serialize, StorageVersion};
-use pintaildb_common::types::{ListEntry, LogicalType, LogicalTypeId, PhysicalType, StringT};
+use pintaildb_common::types::{ListEntry, LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use std::collections::{BTreeMap, BTreeSet};
@@ -249,6 +249,28 @@ fn write_validity(s: &mut BinarySerializer, vector: &Vector, count: usize) -> bo
     has_mask
 }
 
+/// The texts of the first `count` rows one after the other, `total` bytes, as they are written for a slice of them.
+struct JoinedTexts<'a> {
+    vector: &'a Vector,
+    count: usize,
+    total: usize,
+}
+
+impl Serialize for JoinedTexts<'_> {
+    fn write_value(&self, s: &mut BinarySerializer) {
+        if s.is_json() {
+            let mut bytes = Vec::with_capacity(self.total);
+            self.vector.each_str(self.count, |_, string| {
+                bytes.extend_from_slice(string.unwrap_or_default())
+            });
+            return s.write_bytes(&bytes);
+        }
+        s.write_varint_unsigned(self.total as u64);
+        self.vector
+            .each_str(self.count, |_, string| s.write_raw(string.unwrap_or_default()));
+    }
+}
+
 /// `Vector::Serialize`, of a flat vector, as v2.0.0 has it.
 fn write_vector(s: &mut BinarySerializer, vector: &Vector, ty: &LogicalType, count: usize) -> Result<()> {
     // `Vector::Serialize` of a GEOMETRY: its format, then the WKB as a list of blobs
@@ -287,22 +309,17 @@ fn write_vector(s: &mut BinarySerializer, vector: &Vector, ty: &LogicalType, cou
     write_validity(s, vector, count);
     match ty.physical_type() {
         PhysicalType::Varchar => {
-            let data = vector.data::<StringT>();
             let mut lengths = Vec::with_capacity(count * 4);
-            let mut bytes = Vec::new();
-            for (row, string) in data.iter().enumerate().take(count) {
-                let string: &[u8] = if vector.is_valid(row) {
-                    // SAFETY: the row is valid, so its string lives in the heap of the vector
-                    unsafe { string.as_bytes() }
-                } else {
-                    &[]
-                };
-                lengths.extend_from_slice(&(string.len() as u32).to_le_bytes());
-                bytes.extend_from_slice(string);
-            }
-            s.write_property(107, "byte_data_length", &(bytes.len() as u64));
+            let mut total = 0;
+            vector.each_str(count, |_, string| {
+                let length = string.map_or(0, <[u8]>::len);
+                lengths.extend_from_slice(&(length as u32).to_le_bytes());
+                total += length;
+            });
+            s.reserve(lengths.len() + total + 64);
+            s.write_property(107, "byte_data_length", &(total as u64));
             s.write_property(108, "length_data", lengths.as_slice());
-            s.write_property(109, "byte_data", bytes.as_slice());
+            s.write_property(109, "byte_data", &JoinedTexts { vector, count, total });
         }
         PhysicalType::Struct => {
             let fields = ty.struct_children();
@@ -1415,4 +1432,55 @@ fn alters_since(table: &Arc<TableCatalogEntry>, durable: &Arc<TableCatalogEntry>
         .iter()
         .position(|alter| std::ptr::eq(alter.from.as_ptr(), Arc::as_ptr(durable)))?;
     Some(alters[from..].iter().map(|alter| alter.info.clone()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a flat vector of texts is written as: its lengths, then one slice of all their bytes.
+    fn written_as_a_slice(s: &mut BinarySerializer, vector: &Vector, count: usize) {
+        write_validity(s, vector, count);
+        let (mut lengths, mut bytes) = (Vec::new(), Vec::new());
+        for row in 0..count {
+            let text = vector.str_at(row).unwrap_or_default();
+            lengths.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(text);
+        }
+        s.write_property(107, "byte_data_length", &(bytes.len() as u64));
+        s.write_property(108, "length_data", lengths.as_slice());
+        s.write_property(109, "byte_data", bytes.as_slice());
+    }
+
+    #[test]
+    fn texts_are_written_as_one_slice() {
+        let long = "ö".repeat(3000);
+        let columns: [&[Option<&str>]; 7] = [
+            &[],
+            &[Some("")],
+            &[None, None, None],
+            &[Some("a"), None, Some("")],
+            &[Some("twelve bytes"), Some("thirteen byte")],
+            &[Some(&long), None, Some("short"), Some(&long)],
+            &[Some(""), Some(""), None],
+        ];
+        for texts in columns {
+            for ty in [LogicalType::VARCHAR, LogicalType::BLOB] {
+                let mut vector = Vector::new(ty.clone(), texts.len().max(1));
+                for (row, text) in texts.iter().enumerate() {
+                    match text {
+                        Some(text) => vector.set_str(row, text.as_bytes()),
+                        None => vector.set_null(row, true),
+                    }
+                }
+                let (mut new, mut expected) = (
+                    BinarySerializer::new(SerializationOptions::default()),
+                    BinarySerializer::new(SerializationOptions::default()),
+                );
+                write_vector(&mut new, &vector, &ty, texts.len()).unwrap();
+                written_as_a_slice(&mut expected, &vector, texts.len());
+                assert_eq!(new.into_bytes(), expected.into_bytes(), "{ty} {}", texts.len());
+            }
+        }
+    }
 }
