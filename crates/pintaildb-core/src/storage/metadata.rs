@@ -5,7 +5,7 @@
 //! C++ reads such a chain as a stream. `BinaryDeserializer` reads from a slice, so here a chain is
 //! read into memory first, without those pointers, and a position in it is found by the sub-block.
 
-use super::block_manager::{INVALID_BLOCK, corrupt};
+use super::block_manager::{INVALID_BLOCK, SingleFileBlockManager, corrupt};
 use super::buffer_manager::BufferManager;
 use pintaildb_common::Result;
 use pintaildb_common::serializer::{BinaryDeserializer, BinarySerializer, Deserialize, Serialize};
@@ -209,9 +209,57 @@ pub fn load_free_list(buffer: &BufferManager) -> Result<()> {
     Ok(())
 }
 
+/// Of the blocks in `free`, those that a chain of metadata in use goes on to. Mostly it only names one that it went on to
+/// before, and needs nothing there; which it is would take reading the metadata itself. What can't be read is left out.
+pub(super) fn free_blocks_gone_on_to(blocks: &SingleFileBlockManager, free: &BTreeSet<u64>) -> BTreeSet<u64> {
+    let mut found = BTreeSet::new();
+    if free.is_empty() {
+        return found;
+    }
+    let size = metadata_block_size(blocks.block_size());
+    // the place that each place of a block goes on to
+    let read = |block: u64| -> Vec<u64> {
+        let data = blocks.read_metadata_block(block).unwrap_or_default();
+        let places = data.chunks_exact(size).take(METADATA_BLOCK_COUNT as usize);
+        places
+            .filter_map(|place| place.first_chunk().copied().map(u64::from_le_bytes))
+            .collect()
+    };
+    let listed = blocks.metadata_blocks();
+    let mut following: HashMap<u64, Vec<u64>> = listed.keys().map(|&block| (block, read(block))).collect();
+    // all that places in use go on to, and then what the free ones among those do
+    let mut left: Vec<u64> = Vec::new();
+    for (block, free_places) in &listed {
+        let places = following[block].iter().enumerate();
+        left.extend(
+            places
+                .filter(|(at, _)| free_places >> at & 1 == 0)
+                .map(|(_, &next)| next),
+        );
+    }
+    let mut seen = HashSet::new();
+    while let Some(next) = left.pop() {
+        let pointer = MetaBlockPointer::new(next, 0);
+        let (block, at) = (pointer.block_id(), pointer.block_index());
+        let in_free_block = free.contains(&block);
+        let is_free = in_free_block
+            || listed
+                .get(&block)
+                .is_some_and(|free| free.checked_shr(at as u32).unwrap_or(0) & 1 == 1);
+        if at >= METADATA_BLOCK_COUNT || !is_free || !seen.insert(next) {
+            continue;
+        }
+        if in_free_block {
+            found.insert(block);
+        }
+        let places = following.entry(block).or_insert_with(|| read(block));
+        left.extend(places.get(at as usize));
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::block_manager::SingleFileBlockManager;
     use super::super::buffer_pool::BufferPool;
     use super::*;
     use pintaildb_common::serializer::StorageVersion;
@@ -294,6 +342,30 @@ mod tests {
             assert_eq!(taken(&read, &buffer, 9, payload), [9], "{order:?}");
             assert_eq!(taken(&read, &buffer, 1, 2 * payload), [1, 2], "{order:?}");
         }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Of two free blocks, the one that metadata in use goes on to, through a free place of a block in use.
+    #[test]
+    fn free_blocks_that_metadata_goes_on_to_are_found() {
+        let (path, buffer) = file("gone-on", &[(1, Some(2)), (2, None), (7, None)], &[2]);
+        let blocks = buffer.block_manager();
+        let size = metadata_block_size(blocks.block_size());
+        let free = BTreeSet::from([1, 2]);
+        assert_eq!(free_blocks_gone_on_to(blocks, &free), BTreeSet::new());
+        let mut data = blocks.read_block(0).unwrap();
+        data[2 * size..][..NEXT_POINTER_SIZE].copy_from_slice(&(2 | disk_pointer(5)).to_le_bytes());
+        blocks.write_block(0, &data).unwrap();
+        // a free block can hold anything: here the place goes on to itself
+        data.fill(0);
+        data[5 * size..][..NEXT_POINTER_SIZE].copy_from_slice(&(2 | disk_pointer(5)).to_le_bytes());
+        blocks.write_block(1, &data).unwrap();
+        blocks.write_block(2, &data).unwrap();
+        assert_eq!(free_blocks_gone_on_to(blocks, &free), BTreeSet::from([2]));
+        // and it is not handed out, neither ahead of a commit nor to a checkpoint
+        blocks.set_free_list(free, HashMap::new());
+        assert_eq!(blocks.allocate_ahead().block, 1);
+        assert_eq!(blocks.allocate_ahead().block, 3);
         std::fs::remove_file(path).unwrap();
     }
 }
