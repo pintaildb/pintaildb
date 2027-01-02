@@ -4,6 +4,8 @@
 
 ### New features
 
+- At the shell's prompt, all lines of a statement can be changed until it runs: Up and Down move between them. Further lines no
+  longer start with `‣` ([#535](https://github.com/pintaildb/pintaildb/pull/535)).
 - SQLite databases can be read: `ATTACH 'app.db' (TYPE sqlite)`, `pintaildb app.db`, or `sqlite_scan('app.db', 'users')` for one
   table. They are never written ([#450](https://github.com/pintaildb/pintaildb/pull/450)).
 - The shell no longer writes commands that carry a password or a key, such as `CREATE SECRET`, to its history file. What is in
