@@ -239,7 +239,7 @@ pub(super) fn try_execute(op: &LogicalOperator) -> Option<LogicalOperator> {
             materialized: false,
             table_index: *aggregate_index,
             types,
-            expressions: vec![row],
+            expressions: vec![row].into(),
             catalog_scan: None,
             call: None,
             pruned: None,

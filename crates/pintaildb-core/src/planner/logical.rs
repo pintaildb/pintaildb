@@ -231,7 +231,7 @@ pub enum LogicalOperatorKind {
     ExpressionGet {
         table_index: usize,
         types: Vec<LogicalType>,
-        expressions: Vec<Vec<BoundExpr>>,
+        expressions: Rows,
         /// the table function whose rows these are, computed while binding (`pintaildb_types()`), which
         /// EXPLAIN names the scan after as C++'s `PhysicalTableScan` does
         function: Option<String>,
@@ -1203,6 +1203,7 @@ impl LogicalOperator {
             LogicalOperatorKind::Window { windows, .. } => {
                 windows.iter_mut().flat_map(BoundWindow::expressions_mut).collect()
             }
+            LogicalOperatorKind::ExpressionGet { expressions, .. } if expressions.is_constant() => Vec::new(),
             LogicalOperatorKind::ExpressionGet { expressions, .. } => expressions.iter_mut().flatten().collect(),
             // the join conditions read one child each, see `resolve_column_bindings`
             LogicalOperatorKind::Join { predicate, .. } | LogicalOperatorKind::DelimJoin { predicate, .. } => {
@@ -1274,6 +1275,7 @@ impl LogicalOperator {
                 }))
                 .collect(),
             LogicalOperatorKind::Window { windows, .. } => windows.iter().flat_map(BoundWindow::expressions).collect(),
+            LogicalOperatorKind::ExpressionGet { expressions, .. } if expressions.is_constant() => Vec::new(),
             LogicalOperatorKind::ExpressionGet { expressions, .. } => expressions.iter().flatten().collect(),
             // the join conditions read one child each, see `resolve_column_bindings`
             LogicalOperatorKind::Join { predicate, .. } | LogicalOperatorKind::DelimJoin { predicate, .. } => {
@@ -1284,11 +1286,123 @@ impl LogicalOperator {
     }
 }
 
+/// The rows of an `ExpressionGet`. Copies of a plan share them, and rows known to be constants, as those of the system
+/// tables are, are no expressions a pass has to look at: there can be a row per column of every table.
+#[derive(Clone, Default)]
+pub struct Rows {
+    rows: Arc<Vec<Vec<BoundExpr>>>,
+    constant: bool,
+}
+
+impl Rows {
+    /// Rows of constants.
+    pub fn of_constants(rows: Vec<Vec<Value>>) -> Self {
+        Self {
+            rows: Arc::new(
+                rows.into_iter()
+                    .map(|row| row.into_iter().map(BoundExpr::constant).collect())
+                    .collect(),
+            ),
+            constant: true,
+        }
+    }
+
+    /// Whether the rows were made as constants ([`Self::of_constants`]) and not changed since.
+    pub fn is_constant(&self) -> bool {
+        self.constant
+    }
+
+    /// The rows with only the columns `read`.
+    pub fn with_columns(&self, read: &[usize]) -> Self {
+        Self {
+            rows: Arc::new(
+                self.rows
+                    .iter()
+                    .map(|row| read.iter().map(|&column| row[column].clone()).collect())
+                    .collect(),
+            ),
+            constant: self.constant,
+        }
+    }
+
+    /// Whether both are the same constants, as their texts would be the same; false where that is not known.
+    pub fn same_constants(&self, other: &Self) -> bool {
+        use crate::planner::expression::BoundExprKind;
+        use pintaildb_common::value::ValueData as D;
+        let same = |a: &BoundExpr, b: &BoundExpr| {
+            let (BoundExprKind::Constant(x), BoundExprKind::Constant(y)) = (&a.kind, &b.kind) else {
+                return false;
+            };
+            a.return_type == b.return_type
+                && a.alias == b.alias
+                && x.logical_type() == y.logical_type()
+                && match (x.data(), y.data()) {
+                    // 0.0 and -0.0 are equal, and NaN is not equal to itself
+                    (D::Float(x), D::Float(y)) => x.to_bits() == y.to_bits(),
+                    (D::Double(x), D::Double(y)) => x.to_bits() == y.to_bits(),
+                    (D::List(_) | D::Struct(_), D::List(_) | D::Struct(_)) => format!("{x:?}") == format!("{y:?}"),
+                    (x, y) => x == y,
+                }
+        };
+        self.constant
+            && other.constant
+            && (Arc::ptr_eq(&self.rows, &other.rows)
+                || self.rows.len() == other.rows.len()
+                    && self
+                        .rows
+                        .iter()
+                        .zip(other.rows.iter())
+                        .all(|(a, b)| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))))
+    }
+}
+
+impl From<Vec<Vec<BoundExpr>>> for Rows {
+    fn from(rows: Vec<Vec<BoundExpr>>) -> Self {
+        Self {
+            rows: Arc::new(rows),
+            constant: false,
+        }
+    }
+}
+
+impl std::ops::Deref for Rows {
+    type Target = Vec<Vec<BoundExpr>>;
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+/// Rows that are written to may no longer be constants.
+impl std::ops::DerefMut for Rows {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.constant = false;
+        Arc::make_mut(&mut self.rows)
+    }
+}
+
+impl std::fmt::Debug for Rows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.rows.fmt(f)
+    }
+}
+
+impl serde::Serialize for Rows {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.rows.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Rows {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<Vec<BoundExpr>>::deserialize(deserializer).map(Self::from)
+    }
+}
+
 /// The rows of an `ExpressionGet` before unread columns were dropped, and the columns kept of them.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PrunedRows {
     pub types: Vec<LogicalType>,
-    pub expressions: Vec<Vec<BoundExpr>>,
+    pub expressions: Rows,
     pub kept: Vec<usize>,
 }
 
@@ -1339,7 +1453,54 @@ pub struct CatalogScanSchema {
 pub struct CatalogScan {
     pub columns: CatalogScanColumns,
     /// every schema of every database, as `Catalog::GetAllSchemas` orders them
-    pub schemas: Vec<CatalogScanSchema>,
+    pub schemas: Arc<Vec<CatalogScanSchema>>,
     /// conditions on one identity column each, on the bindings of the scan's columns
     pub filters: Vec<BoundExpr>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(values: &[&[Value]]) -> Rows {
+        Rows::of_constants(values.iter().map(|row| row.to_vec()).collect())
+    }
+
+    #[test]
+    fn rows_of_constants_compare_by_value() {
+        let of = |value: Value| rows(&[&[Value::integer(1), value]]);
+        for value in [
+            Value::varchar("a"),
+            Value::null(LogicalType::VARCHAR),
+            Value::double(f64::NAN),
+            Value::double(0.0),
+            Value::list(LogicalType::DOUBLE, vec![Value::double(f64::NAN)]).unwrap(),
+        ] {
+            assert!(of(value.clone()).same_constants(&of(value.clone())), "{value:?}");
+        }
+        for (a, b) in [
+            (Value::varchar("a"), Value::varchar("b")),
+            (Value::double(0.0), Value::double(-0.0)),
+            (Value::integer(1), Value::bigint(1)),
+            (Value::null(LogicalType::VARCHAR), Value::null(LogicalType::INTEGER)),
+            (
+                Value::list(LogicalType::DOUBLE, vec![Value::double(0.0)]).unwrap(),
+                Value::list(LogicalType::DOUBLE, vec![Value::double(-0.0)]).unwrap(),
+            ),
+        ] {
+            assert!(!of(a.clone()).same_constants(&of(b.clone())), "{a:?} {b:?}");
+        }
+        assert!(!rows(&[&[Value::integer(1)]]).same_constants(&rows(&[])));
+    }
+
+    #[test]
+    fn rows_stay_constants_until_they_are_written_to() {
+        let all = rows(&[&[Value::integer(1), Value::integer(2)]]);
+        let some = all.with_columns(&[1]);
+        assert!(some.is_constant() && some.same_constants(&rows(&[&[Value::integer(2)]])));
+        let mut changed = all.clone();
+        changed[0].pop();
+        assert!(!changed.is_constant() && !changed.same_constants(&all));
+        assert_eq!((all.is_constant(), all[0].len(), changed[0].len()), (true, 2, 1));
+    }
 }

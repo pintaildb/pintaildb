@@ -1311,6 +1311,8 @@ pub struct Binder<'a> {
     foreign_databases: Vec<read_pintaildb::ForeignDatabase>,
     /// the tables and views (schema and name) that what is bound reads, for the dependencies of a view
     read_entries: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// the rows of the system tables this statement listed so far
+    listed_rows: Arc<std::sync::Mutex<show::ListedRowsByTable>>,
     /// the user types of this catalog that binding types found, by name: those a table's columns name are entries
     /// it depends on (`SetCatalogLookupCallback` of `BindCreateTableInfo`)
     used_types: Arc<std::sync::Mutex<Vec<UsedType>>>,
@@ -1476,6 +1478,7 @@ impl<'a> Binder<'a> {
             foreign_databases: Vec::new(),
             read_entries: Arc::default(),
             used_types: Arc::default(),
+            listed_rows: Arc::default(),
             read_macros: Arc::default(),
             system_table_function: false,
             system_macro_depth: 0,
@@ -1606,6 +1609,7 @@ impl<'a> Binder<'a> {
         binder.foreign_databases = self.foreign_databases.clone();
         binder.read_entries = self.read_entries.clone();
         binder.used_types = self.used_types.clone();
+        binder.listed_rows = self.listed_rows.clone();
         binder.read_macros = self.read_macros.clone();
         binder.system_macro_depth = self.system_macro_depth;
         binder.table_function_name = self.table_function_name.clone();
