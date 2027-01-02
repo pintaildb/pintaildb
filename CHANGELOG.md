@@ -127,10 +127,10 @@
   open again. Most such files open now, with the dropped table still in them
   ([#538](https://github.com/pintaildb/pintaildb/pull/538)).
 - **`EXPORT DATABASE` and `COPY FROM DATABASE` include the triggers**, which they left out without a word. The triggers do not run
-  for the rows that are copied or imported ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
+  for the rows that are copied or imported ([#571](https://github.com/pintaildb/pintaildb/pull/571)).
 - **`COPY` with `PARTITION_BY` no longer loses rows where two values differ only in upper and lower case**, as `a` and `A`. Most Macs
   and Windows take their folders for the same one, so one file replaced the other. The second folder is now named by the codes of its
-  letters, as `k=%41`, which reads as `A`. Nothing changes in cloud storage ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
+  letters, as `k=%41`, which reads as `A`. Nothing changes in cloud storage ([#571](https://github.com/pintaildb/pintaildb/pull/571)).
 - A foreign key holds between transactions: when one deletes a row while another adds a row that refers to it, the second to
   commit now fails. Both went through before, and the new row referred to nothing
   ([#547](https://github.com/pintaildb/pintaildb/pull/547)).
