@@ -4,6 +4,10 @@
 
 ### Fixes
 
+- **Large joins no longer leave out rows on more than 4 threads.** Without an error, inner, right and semi joins could lose rows
+  that match, where the key is an `INTEGER`, `BIGINT` or `DATE` with values far apart and the smaller side has more than about
+  262,000 rows. Database files aren't damaged, but tables filled by such a join since 0.1.4 can lack rows, and `UPDATE ... FROM`
+  and `DELETE ... USING` can have missed some ([#566](https://github.com/pintaildb/pintaildb/pull/566)).
 - **A database no longer breaks when one transaction drops a table while another adds a foreign key to it.** The second to commit
   now fails with an error that names both tables. Before, every statement after that could fail until a restart, or the file did not
   open again. Most such files open now, with the dropped table still in them
