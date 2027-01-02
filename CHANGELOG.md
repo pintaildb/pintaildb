@@ -136,7 +136,7 @@
   ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
 - **Numbers in a JSON column keep all their digits.** `COPY ... TO` a JSON file, `to_json`, `json_extract` and the other JSON
   functions rounded numbers with more than about 16 digits, without an error: `12345678901234.56789` became
-  `12345678901234.568` ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
+  `12345678901234.568` ([#573](https://github.com/pintaildb/pintaildb/pull/573)).
 - Views with `PIVOT` or a recursive CTE no longer keep the name of the database they were made in, so they also work when the file is
   attached under another name ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
 - `nextval` is refused in a read-only transaction, except for temporary sequences
