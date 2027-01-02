@@ -13,16 +13,17 @@ pintaildb
 ```
 
 ```text
-v0.4.2 (pintaildb)
+v0.4.4 (pintaildb)
 Enter ".help" for usage hints.
 ```
 
 In a terminal with colors, a picture of a pintail comes first. To leave it out, put `.startup_text version` (only the
 version) or `.startup_text none` (nothing) into the file `.pintaildbrc` in your home folder.
-Version 0.4.2 doesn't have this yet; it comes with a later version.
+Version 0.4.4 doesn't have this yet; it comes with a later version.
 
 Type a statement and end it with a semicolon. A statement can span several lines: the shell runs it when you press
-Enter after the semicolon. Type `.quit` or `.exit`, or press Ctrl+D on an empty line, to leave.
+Enter after the semicolon, and until then you can [change all of its lines](#statements-of-several-lines).
+Type `.quit` or `.exit`, or press Ctrl+D on an empty line, to leave.
 Without the dot, `exit` and `help` only show which command to use. In an unfinished statement dot commands do not work: end it
 with `;`, or drop it with Ctrl+C.
 
@@ -227,16 +228,18 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 | `.import FILE TABLE` | load a CSV, JSON or Parquet file into TABLE, creating it if needed |
 | `.dump ?TABLE?` | print the database (or a table) as SQL |
 | `.summary TABLE\|FILE` | show each column's type, share of NULLs, minimum and maximum |
-| `.files PATTERN` | show in which columns the files matching PATTERN differ |
+| `.files PATTERN` | list the files matching PATTERN and the columns in which they differ |
 
 ### Scripts and the system
 
 | Command | What it does |
 |---|---|
 | `.read FILE` | run the commands in FILE |
+| `.save NAME`, `.run NAME` | keep the last statement under a name, and run it again (see [Saved queries](#saved-queries)) |
 | `.print TEXT` | print TEXT |
 | `.echo on\|off` | print each command before it runs |
 | `.bail on\|off` | stop at the first error |
+| `.log FILE\|off` | write a line to FILE for each statement (see [Log what runs](#log-what-runs-log)) |
 | `.cd DIRECTORY` | change the working directory |
 | `.shell CMD ARGS...`, `.system CMD ARGS...` | run a command in the system shell |
 | `.safe_mode` | turn on safe mode |
@@ -256,10 +259,10 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 | `.highlight_colors COMPONENT COLOR` | the color of one element (keywords, strings, ...) |
 | `.display_colors` | show the colors you can use and their names |
 
-`.help` also lists commands that the shell accepts but that do nothing yet, or that print "unsupported in the current
-version of the CLI": `.auto_format`, `.binary`, `.connect_command`, `.log`, `.manual`, `.maxbytes`, `.maxcellwidth`,
-`.multiline`, `.progress_bar`, `.read_line_version`, `.render_errors`, `.serve_command`, `.singleline`, `.ui_command`
-and `.web`.
+The shell also accepts these commands, which do nothing yet, so that scripts with them run: `.auto_format`, `.binary`,
+`.maxbytes`, `.maxcellwidth`, `.progress_bar`, `.read_line_version` and `.render_errors`. At the prompt they say that they have no
+effect. `.connect_command`, `.manual`, `.multiline`, `.serve_command`, `.singleline`, `.ui_command` and `.web` fail with
+"unsupported in the current version of the CLI". `.help` and Tab name none of them; in version 0.4.4 they still do.
 
 ### Long results: `.pager`
 
@@ -280,7 +283,7 @@ shortened to 40 rows, so it is printed as always; `.last` shows all of it in the
 Without a command set here, the shell runs what `PINTAILDB_PAGER` or `PAGER` names, or `less -SRX`. On Windows, and where
 `less` is not installed, there is no default: results are printed until you set one. Scripts, pipes, `-c` and `-safe` never use
 a pager.
-Version 0.4.2 doesn't have this yet; it comes with a later version.
+Version 0.4.4 doesn't have this yet; it comes with a later version.
 
 ### The prompt: `.prompt`
 
@@ -288,18 +291,18 @@ The prompt shows the database you work in, `memory` when no file is open, with i
 means that a transaction is open (`BEGIN` without `COMMIT` yet), a `!` that it failed and needs `ROLLBACK`:
 
 ```text,no-check
-memory D ATTACH 'shop.db'; USE shop;
-shop D BEGIN;
-shop* D COMMIT;
-shop D 
+memory> ATTACH 'shop.db'; USE shop;
+shop> BEGIN;
+shop*> COMMIT;
+shop> 
 ```
 
 A file's database has the file's name, without folder and ending. One you `ATTACH` appears only once `USE` makes it the current
-one; until then the prompt stays as it was. `memory` means that nothing is saved. Version 0.4.2 always shows `D`; this comes with a
+one; until then the prompt stays as it was. `memory` means that nothing is saved. Version 0.4.4 always shows `D`; this comes with a
 later version.
 
-`.prompt MAIN CONTINUE` sets other texts, the second one for the further lines of a statement. Put it in `~/.pintaildbrc` to keep
-it. `.prompt 'D '` gives the short prompt of version 0.4.2 and before, and `.prompt` alone shows the texts in use. Parts of the
+`.prompt MAIN CONTINUE` sets other texts. The second one shows only where a statement gets higher than the window. Put it in
+`~/.pintaildbrc` to keep it. `.prompt 'D '` gives the short prompt of version 0.4.4 and before, and `.prompt` alone shows the texts in use. Parts of the
 first text in brackets are filled in each time:
 
 | Part | What it shows |
@@ -315,7 +318,7 @@ first text in brackets are filled in each time:
 Write `\{` for a bracket itself. For example, a prompt with the time:
 
 ```text,no-check
-.prompt "{sql:SELECT strftime(now(), '%H:%M')} {setting:current_database} D "
+.prompt "{sql:SELECT strftime(now(), '%H:%M')} {setting:current_database}> "
 ```
 
 ### Load a file into a table
@@ -362,14 +365,19 @@ CREATE TABLE cities(
 `.summary` takes a table, a file or a pattern of files, and reads Parquet files by column name. It is a short form of
 `SUMMARIZE`.
 
-`.files` helps when reading several files fails because their columns differ. It counts the matching files and lists
-each column that is missing from some of them or has more than one type, with the first and last file of each:
+`.files` lists the files that match a pattern, the first 20 by name, and says whether they have the same columns. That helps when
+reading several files fails because their columns differ: each column that is missing from some of them or has more than one type
+is shown, with the first and last file of each:
 
 ```text
 .files 'trips/*.parquet'
 ```
 
 For Parquet files it then prints the `read_parquet(..., union_by_name = true)` query that reads them together.
+
+`.files *.db` lists database files. One with a single table is compared by the columns of that table. One with several is listed
+with their names and not compared; `.open` it and use `.tables` to see what is inside. Version 0.4.4 gives only the number of
+files, and stops at a database with several tables.
 
 ## Output modes
 
@@ -475,13 +483,13 @@ After each statement you type at the prompt, the shell prints how many rows it g
 time to show the result:
 
 ```text,no-check
-memory D INSERT INTO items FROM range(5);
+memory> INSERT INTO items FROM range(5);
 5 rows inserted in 3 ms
 ```
 
 Only a terminal gets this line, not a file, a pipe, `-c` or `.read`. In modes such as `csv` or `json` it follows only statements
 that give no rows, so you can copy a result as it is. `.status off` turns it off.
-Version 0.4.2 doesn't have this yet; it comes with a later version.
+Version 0.4.4 doesn't have this yet; it comes with a later version.
 
 `.timer on` prints the time each statement took: the wall-clock time (`real`) and the CPU time of the process
 (`user`, `sys`), in seconds. `.timer on DIGITS` sets how many decimals the real time has (default 3).
@@ -554,6 +562,49 @@ result in a text editor (from `PINTAILDB_EDITOR`, `EDITOR` or `VISUAL`; `vi` whe
 `.excel`) opens it as CSV in your spreadsheet program. `--bom` puts a UTF-8 byte-order mark at the start of the
 file.
 
+## Log what runs: `.log`
+
+`.log statements.log` writes a line for each SQL statement that runs from then on: when it started (in UTC), how long it took,
+the statement, and `ok` or the error. The file is written on at its end. `.log stdout` and `.log stderr` write to the terminal
+instead, and `.log off` stops it.
+
+```text
+2027-01-01 16:20:12.5 UTC | 0.012 s | SELECT count(*) FROM orders; | ok
+2027-01-01 16:20:15.1 UTC | 0.001 s | FROM ordrs; | error: Catalog Error: Table with name ordrs does not exist!
+```
+
+A statement that carries a password or a key, such as `CREATE SECRET`, is not written out, as far as the shell recognizes it (see
+[Editing, history and keys](#editing-history-and-keys)). In version 0.4.4, `.log` does nothing.
+
+## SQL that only the shell has
+
+The name of a table or view alone runs as a query for all of it, also with its schema and database:
+
+```sql
+CREATE TABLE ducks AS SELECT * FROM (VALUES ('pintail'), ('teal')) v(name);
+ducks;
+```
+
+`getenv('NAME')` gives the environment variable `NAME`, or an empty text if it is not set:
+
+```bash,run
+REGION=north pintaildb -csv -c "SELECT getenv('REGION') AS region"
+```
+
+```text
+region
+north
+```
+
+It is refused in safe mode and with `enable_external_access` off. `shell_history()` is a table of what you typed at the prompt,
+with the columns `id`, the number that `.history` shows, and `sql`. In a script it is empty.
+
+```sql,no-run
+SELECT id, sql FROM shell_history() WHERE sql ILIKE '%orders%';
+```
+
+Version 0.4.4 has none of these three.
+
 ## The init file
 
 When the shell starts, it first runs `~/.pintaildbrc`, if the file exists. Put the dot commands and SQL you want in
@@ -577,8 +628,8 @@ exits.
 ## Safe mode
 
 `-safe` or `.safe_mode` turns on safe mode, for running SQL you don't trust. The shell then refuses `.open`,
-`.read`, `.import`, `.output`, `.once`, `.excel`, `.cd` and `.log`, and SQL can't read or write files. Safe mode can't
-be turned off in the session.
+`.read`, `.import`, `.output`, `.once`, `.excel`, `.cd`, `.save`, `.run` and `.log`, and SQL can't read or write files or call
+`getenv`. Safe mode can't be turned off in the session.
 
 ```bash,run
 pintaildb -safe -c "SELECT * FROM 'cities.csv'"
@@ -598,28 +649,40 @@ A command that carries a password or a key is not written to that file: `CREATE 
 `password`, `token` or `secret_access_key`, or an address like `postgres://user:password@host`. Up and `.history` still have it
 until you leave the shell. A command that only mentions such a word, such as `SELECT password_hash FROM users`, is saved. The
 shell can't recognize every secret, for example one in the `VALUES` of an `INSERT`, and what is already in the file stays there
-until you delete it. Version 0.4.2 saves every command; this comes with a later version.
+until you delete it. Version 0.4.4 saves every command; this comes with a later version.
 
 `.history` lists them with numbers, and `.history 10` only the last ten. `.edit` opens the statement you are typing, or else the
 last one, in a text editor, and `.edit 12` opens number 12 of that list; `\e` is short for `.edit`. Save and close the editor, and
 the text is back at the prompt: change it further, or press Enter to run it. If the editor ends with an error (`:cq` in vi), the
 statement stays as it was. The editor is the one that `PINTAILDB_EDITOR`, `EDITOR` or `VISUAL` names, with its options, such as
 `code --wait`; `vi` when none is set.
-Version 0.4.2 has neither command yet and keeps 100 commands; this comes with a later version.
+Version 0.4.4 has neither command yet and keeps 100 commands; this comes with a later version.
 
 Ctrl+C stops the query or dot command that is running, and the shell goes on with your data in place. If the work does not
 stop, pressing Ctrl+C three times quits the shell. In a script, or with `-c` or `-f`, Ctrl+C ends the program.
 In version 0.4.1 and before, Ctrl+C ends the shell.
 
+### Statements of several lines
+
+Enter adds a line while the statement is not finished. Up and Down move between its lines, so you can correct the first line
+without typing the rest again; from the first line, Up goes on to the history, and Down comes back. Once the statement ends with a
+semicolon, Enter runs it, whichever line the cursor is on. Ctrl+X adds a line to a finished statement. Ctrl+U clears the line the
+cursor is on, and Ctrl+C drops the whole statement.
+
+When a statement gets nearly as high as the window, the lines so far stay as they are and it goes on below them; `.edit` opens
+all of it.
+In version 0.4.4, each line is fixed once you press Enter; this comes with a later version.
+
+### Keys
+
 `.help shortcuts` lists the keys:
 
 | Keys | What they do |
 |---|---|
-| Enter, Ctrl+J | submit the input |
+| Enter, Ctrl+J, Ctrl+G | submit the input, or add a line to an unfinished statement |
 | Ctrl+C | cancel the input, or stop the query that is running |
 | Ctrl+D | exit (on an empty line); otherwise delete the character under the cursor |
-| Ctrl+G | submit the input (in multi-line input) |
-| Ctrl+X | insert a newline |
+| Ctrl+X | insert a newline, also in a finished statement |
 | Ctrl+L | clear the screen |
 | Ctrl+Z | suspend the shell |
 | Tab | complete |
@@ -635,11 +698,34 @@ In version 0.4.1 and before, Ctrl+C ends the shell.
 | Alt+T | swap the word with the one before |
 | Alt+C, Alt+L, Alt+U | capitalize, lowercase or uppercase the next word |
 | Alt+\\ | remove the spaces around the cursor |
-| Ctrl+P / Up, Ctrl+N / Down | the previous or next command in the history |
+| Up, Down | move between the lines of a statement, then through the history |
+| Ctrl+P, Ctrl+N | the previous or next command in the history |
 | Ctrl+R, Ctrl+S | search the history backward or forward |
 | Ctrl+Up, Ctrl+Down | the first or last command in the history |
 | Right, End | take over the grey suggestion (at the end of the input) |
 | Alt+Right, Alt+F | take over one word of the grey suggestion |
+
+### Saved queries
+
+`.save NAME` keeps the last statement you typed, and `.run NAME` runs it again, also in a later session and on another database:
+
+```text,no-check
+shop> SELECT count(*) AS items FROM items;
+shop> .save item_count
+Saved item_count: SELECT count(*) AS items FROM items;
+shop> .run item_count
+```
+
+`.run` alone lists the saved queries, and Tab completes their names. `.save --replace NAME` overwrites one, and
+`.save --delete NAME` deletes it. A name has letters, digits, `_` and `-`; capitals make no difference.
+
+`.run` also works in a script or from the command line: `pintaildb shop.db -c ".run item_count"`. `.save` works only at the
+prompt.
+
+Each query is a file of its own, such as `item_count.sql`, in the folder `.pintaildb_queries` in your home folder (set
+`PINTAILDB_QUERIES` to use another one), so you can change it in an editor or copy it to another machine. A statement that
+carries a password or a key is not saved; as with the history, the shell can't recognize every secret.
+Version 0.4.4 doesn't have this yet; it comes with a later version.
 
 ### Suggestions from the history
 
@@ -650,7 +736,7 @@ password, token or access key, or have an address with a password (`postgres://u
 
 `.render_completion off` turns the suggestions off; put it in `~/.pintaildbrc` to keep them off. They need color, so they are
 off as well with `.highlight off` or `NO_COLOR`.
-Version 0.4.2 doesn't have this yet, nor the hints for `exit` and `help` without the dot; both come with a later version.
+Version 0.4.4 doesn't have this yet, nor the hints for `exit` and `help` without the dot; both come with a later version.
 
 ### Completion
 
@@ -660,7 +746,7 @@ completes keywords, table and column names, functions, and file names inside quo
 second Tab lists them, each with its type or with what it is:
 
 ```text,no-check
-D SELECT * FROM items WHERE 
+memory> SELECT * FROM items WHERE 
 id      integer       "name"  varchar       price   decimal(6,2)
 ```
 
@@ -668,7 +754,7 @@ Your own columns and tables come first. Once the query names its tables, only th
 typed yet, functions are left out: type the first letters to see them. Names that only resemble what you typed are offered
 when none starts with it.
 
-Version 0.4.2 lists more, in alphabetical order; this comes with a later version.
+Version 0.4.4 lists more, in alphabetical order; this comes with a later version.
 
 The shell also completes:
 

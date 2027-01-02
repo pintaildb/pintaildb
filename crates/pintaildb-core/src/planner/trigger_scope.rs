@@ -39,8 +39,30 @@ pub struct TriggerScope {
     pub row: Option<RowScope>,
 }
 
+/// The rows of its table that an `INSERT ... ON CONFLICT DO UPDATE` changed, each once, as they were before it and as
+/// they are after it: the transition tables of the UPDATE triggers it sets off. Only the stored columns.
+#[derive(Debug, Default)]
+pub struct UpdatedRows {
+    pub before: Mutex<Option<ColumnDataCollection>>,
+    pub after: Mutex<Option<ColumnDataCollection>>,
+}
+
 thread_local! {
     static SCOPE: RefCell<Option<Arc<TriggerScope>>> = const { RefCell::new(None) };
+    static UPDATED: RefCell<Option<Arc<UpdatedRows>>> = const { RefCell::new(None) };
+}
+
+/// Runs `statement`, an upsert, which puts the rows it changes into `rows`.
+pub fn with_updated_rows<T>(rows: Option<Arc<UpdatedRows>>, statement: impl FnOnce() -> T) -> T {
+    let previous = UPDATED.with(|u| std::mem::replace(&mut *u.borrow_mut(), rows));
+    let result = statement();
+    UPDATED.with(|u| *u.borrow_mut() = previous);
+    result
+}
+
+/// Where the upsert that is bound now puts the rows it changes, if a trigger reads them.
+pub fn current_updated_rows() -> Option<Arc<UpdatedRows>> {
+    UPDATED.with(|u| u.borrow().clone())
 }
 
 /// Runs `body` with `scope` as what the statements it binds see.

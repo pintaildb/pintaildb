@@ -3794,7 +3794,7 @@ impl Binder<'_> {
                         materialized: false,
                         table_index,
                         types,
-                        expressions,
+                        expressions: expressions.into(),
                         catalog_scan: None,
                         call: None,
                         pruned: None,
@@ -4086,6 +4086,14 @@ impl Binder<'_> {
         let mut bound = stack::with_text(view.text_length(), self.options.parser.max_expression_depth, || {
             binder.bind_select_statement(&view.query)
         })?;
+        // (all transactions share the view, and one may see tables that are not committed)
+        let seen_by_all = match &found_in {
+            Some((catalog, _)) => !catalog.is_of_transaction(),
+            None => !self.catalog.is_of_transaction(),
+        };
+        if seen_by_all {
+            view.update_columns(&bound.names, &bound.types);
+        }
         self.next_table_index = binder.next_table_index;
         if view.secure {
             // the boundary that keeps the optimizer out of the view
@@ -4971,7 +4979,7 @@ impl Binder<'_> {
                         LogicalOperatorKind::ExpressionGet {
                             table_index,
                             types,
-                            expressions,
+                            expressions: expressions.into(),
                             function: None,
                             volatile: false,
                             materialized: false,

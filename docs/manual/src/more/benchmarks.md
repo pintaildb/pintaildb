@@ -203,9 +203,14 @@ for q in $(seq 1 22); do
 done
 ```
 
-The timings of PintailDB on TPC-H at scale factors 1 and 10 are in the
-[Performance section](https://github.com/pintaildb/pintaildb#performance) of the project's README, measured
-this way.
+## Results
+
+PintailDB and DuckDB on the 22 queries of TPC-H, at scale factor 10:
+
+<!-- benchmark chart -->
+
+How each number was measured, and the results at scale factor 1, are in the
+[Performance section](https://github.com/pintaildb/pintaildb#performance) of the project's README.
 
 ## About the TPC material
 

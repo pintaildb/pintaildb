@@ -185,7 +185,7 @@ impl Binder<'_> {
                 materialized: false,
                 table_index,
                 types,
-                expressions,
+                expressions: expressions.into(),
                 catalog_scan: None,
                 call: None,
                 pruned: None,

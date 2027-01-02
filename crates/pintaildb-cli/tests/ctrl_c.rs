@@ -102,9 +102,8 @@ fn ctrl_c_at_the_prompt_drops_what_was_typed() {
     // the line editor reads the key itself
     terminal.wait_for_prompt();
     terminal.keys.write_all(b"\x03").unwrap();
-    terminal.enter("SELECT 'dropped',");
     terminal.wait_for_prompt();
-    terminal.keys.write_all(b"1\x03").unwrap();
+    terminal.keys.write_all(b"SELECT 'dropped',\r1\x03").unwrap();
     terminal.enter("SELECT 4000 + 711;");
     terminal.wait_for("4711");
     terminal.quit();

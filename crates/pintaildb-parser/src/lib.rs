@@ -256,6 +256,42 @@ fn parse_statements(sql: &str, options: &ParserOptions) -> Result<ParsedStatemen
     Ok((text, tokens, statements, starts))
 }
 
+/// Whether a statement of `sql` has a parameter written with a question mark, `?` or `?1`
+/// (`SQLStatement::has_anonymous_parameters`). A `?` in the pattern of MATCH_RECOGNIZE is none. SQL that doesn't parse
+/// has no parameters.
+pub fn has_question_mark_parameter(sql: &str, options: &ParserOptions) -> bool {
+    // only SQL with such a token, which is rare, is parsed for it
+    let marked = tokenizer::tokenize(sql).is_ok_and(|tokens| {
+        tokens
+            .iter()
+            .any(|token| token.token_type == TokenType::Operator && token.text == "?")
+    });
+    if !marked {
+        return false;
+    }
+    let sql = sql.to_string();
+    let options = options.clone();
+    pool::run(move || {
+        let Ok((_, trees)) = parse_on_this_thread_with(&sql, &options) else {
+            return false;
+        };
+        let grammar = Grammar::pintaildb();
+        let parameters = ["AnonymousParameter", "QuestionMarkNumberedParameter"].map(|name| grammar.rule(name));
+        let mut nodes: Vec<&ParseNode> = trees.iter().map(Arc::as_ref).collect();
+        while let Some(node) = nodes.pop() {
+            match node {
+                ParseNode::Terminal { .. } | ParseNode::Optional(None) => {}
+                ParseNode::List(children) | ParseNode::Repeat(children) => nodes.extend(children),
+                ParseNode::Choice { child, .. } | ParseNode::Optional(Some(child)) => nodes.push(child),
+                ParseNode::Rule { rule, .. } if parameters.contains(&Some(*rule)) => return true,
+                ParseNode::Rule { child, .. } => nodes.push(child),
+            }
+        }
+        false
+    })
+    .unwrap_or(false)
+}
+
 /// Where `check_peg_parser` stopped: the token it got to and the text of every token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecognizeFailure {

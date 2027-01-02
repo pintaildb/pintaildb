@@ -1223,7 +1223,7 @@ impl Transformer<'_> {
                 Some(list) => self.texts(list, "ColId"),
                 None => Vec::new(),
             },
-            schema: name.qualification.last().cloned().unwrap_or_default(),
+            schema: name.qualification,
             table: name.name,
         })
     }

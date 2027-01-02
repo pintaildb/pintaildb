@@ -60,7 +60,8 @@ The results are the same as on the CPU. Sums and averages of `DOUBLE` columns al
 round them differently. A query's first run uses the GPU only if
 it is large enough to make up for starting it, and `memory_limit` is at least 1 GB; others get it from about their third
 run on. The shell starts the GPU in the background when you open a database file of 256 MB or more at its prompt, so that
-your first query need not wait for it. `EXPLAIN` shows `Gpu Scan Aggregate` where the GPU is used. To turn it off:
+your first query need not wait for it. In version 0.4.4 and before, no query uses the GPU before about its third run.
+`EXPLAIN` shows `Gpu Scan Aggregate` where the GPU is used. To turn it off:
 
 ```sql
 SET gpu = 'off';

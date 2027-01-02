@@ -12,9 +12,10 @@ use super::table_functions::parse_select;
 use super::{Binder, ShowBehavior, binder_error};
 use crate::catalog::{SchemaCatalogEntry, SegmentInfo, TEMP_SCHEMA, TableCatalogEntry, TableConstraint, TableOrView};
 use crate::execution::expression_executor::evaluate_scalar;
-use crate::planner::expression::{BoundExpr, BoundExprKind, ColumnBinding};
+use crate::planner::expression::{BoundExprKind, ColumnBinding};
 use crate::planner::logical::{
     COLUMN_IDENTIFIER_ROW_ID, CatalogScan, CatalogScanColumns, CatalogScanSchema, LogicalOperator, LogicalOperatorKind,
+    Rows,
 };
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::Value;
@@ -435,6 +436,29 @@ type SystemRows = (Vec<(&'static str, LogicalType)>, Vec<Vec<Value>>);
 /// Column names, column types and rows of a system table.
 pub(super) type SystemTableRows = (Vec<String>, Vec<LogicalType>, Vec<Vec<Value>>);
 
+/// The names, types and rows of a system table, and what a scan of it knows of the catalog.
+#[derive(Clone)]
+pub(super) struct ListedRows {
+    names: Vec<String>,
+    types: Vec<LogicalType>,
+    rows: Rows,
+    scan: Option<Box<CatalogScan>>,
+}
+
+/// By the number of the catalog, the table, and the database and schema names are looked up in.
+pub(super) type ListedRowsByTable =
+    std::collections::HashMap<(u64, String, Option<String>, Option<String>), ListedRows>;
+
+/// The system tables whose rows come from the catalog alone, which one statement lists once.
+const LISTED_ONCE: [&str; 6] = [
+    "pintaildb_columns",
+    "pintaildb_constraints",
+    "pintaildb_indexes",
+    "pintaildb_schemas",
+    "pintaildb_tables",
+    "pintaildb_views",
+];
+
 struct ListedSchema {
     database: String,
     database_oid: i64,
@@ -463,6 +487,18 @@ impl Binder<'_> {
         types: Vec<LogicalType>,
         rows: Vec<Vec<Value>>,
     ) -> Result<LogicalOperator> {
+        self.bind_shared_rows(table_ref, default_alias, names, types, Rows::of_constants(rows))
+    }
+
+    /// [`Self::bind_rows`] of rows that other scans have too.
+    fn bind_shared_rows(
+        &mut self,
+        table_ref: &TableRef,
+        default_alias: &str,
+        names: Vec<String>,
+        types: Vec<LogicalType>,
+        expressions: Rows,
+    ) -> Result<LogicalOperator> {
         let alias = if table_ref.alias.is_empty() {
             default_alias.to_string()
         } else {
@@ -482,10 +518,6 @@ impl Binder<'_> {
             virtual_columns: Vec::new(),
             generated: Vec::new(),
         });
-        let expressions = rows
-            .into_iter()
-            .map(|row| row.into_iter().map(BoundExpr::constant).collect())
-            .collect();
         Ok(LogicalOperator::new(
             LogicalOperatorKind::ExpressionGet {
                 function: None,
@@ -591,12 +623,16 @@ impl Binder<'_> {
         listed: &ListedEntry,
         view: &crate::catalog::ViewCatalogEntry,
     ) -> Result<(Vec<String>, Vec<LogicalType>)> {
-        let current = self
-            .session
-            .as_ref()
-            .map_or_else(|| self.catalog.name.clone(), |session| session.database.clone());
-        let other = !listed.database.eq_ignore_ascii_case(&current) && !listed.database.eq_ignore_ascii_case("temp");
+        let current = self.database().unwrap_or(&self.catalog.name);
+        let other = !listed.database.eq_ignore_ascii_case(current) && !listed.database.eq_ignore_ascii_case("temp");
         self.only_listing(|binder| binder.view_columns_in(other.then_some(listed.database.as_str()), view))
+    }
+
+    /// The names of the columns of `view`, which is in `database`, whichever database is the current one.
+    pub fn names_of_view(&mut self, database: &str, view: &crate::catalog::ViewCatalogEntry) -> Result<Vec<String>> {
+        // (a temporary view is in no database)
+        let database = (view.schema != crate::catalog::TEMP_SCHEMA).then_some(database);
+        Ok(self.only_listing(|binder| binder.view_columns_in(database, view))?.0)
     }
 
     /// Runs `bind`, which only gives the columns of a view: a sequence that the view calls does not advance.
@@ -776,10 +812,7 @@ impl Binder<'_> {
             return self.bind_describe_query(table_ref, query);
         }
         if show.show_type == ShowType::ShowFrom {
-            let current = self
-                .session
-                .as_ref()
-                .map_or_else(|| self.catalog.name.clone(), |session| session.database.clone());
+            let current = self.database().unwrap_or(&self.catalog.name).to_string();
             let (mut catalog, mut schema) = (show.catalog.clone(), show.schema.clone());
             if schema.is_empty() {
                 std::mem::swap(&mut catalog, &mut schema);
@@ -795,9 +828,7 @@ impl Binder<'_> {
                     return binder.catalog.get_schema(schema).is_some();
                 }
                 let mut found = false;
-                binder
-                    .catalog
-                    .with_database(database, &mut |c| found = c.get_schema(schema).is_some());
+                binder.with_listed_database(database, &mut |c| found = c.get_schema(schema).is_some());
                 found
             };
             let not_found = |database: &str, schema: &str| {
@@ -1280,6 +1311,16 @@ impl Binder<'_> {
         })
     }
 
+    /// `use_it` with the catalog of another database called `name`, if there is one: as the open transaction sees it, if
+    /// that has started on it, or else as it was committed.
+    fn with_listed_database(&self, name: &str, use_it: &mut dyn FnMut(&crate::catalog::Catalog)) {
+        let session = self.session.as_ref();
+        match session.and_then(|session| (session.transaction_catalog)(name)) {
+            Some(catalog) => use_it(&catalog),
+            None => self.catalog.with_database(name, use_it),
+        }
+    }
+
     /// `Catalog::GetAllSchemas`: the schemas of all databases, by database and then name, with
     /// the oids of both. The temporary schema is `main` of the database `temp`.
     fn listed_schemas(&self) -> Vec<ListedSchema> {
@@ -1303,19 +1344,19 @@ impl Binder<'_> {
         if databases.is_empty() {
             add(&self.catalog.name, 1, self.catalog, true);
         }
-        // the catalog this binds against is that of the database statements run in, whose name only
-        // the session knows
-        let current = self
-            .session
-            .as_ref()
-            .map_or_else(|| self.catalog.name.clone(), |session| session.database.clone());
+        // the catalog this binds against is that of the database statements run in or, in a view of another, of the
+        // view's. The temporary schema is that of the statement
+        let own = self.database().unwrap_or(&self.catalog.name);
+        let statement = self.session.as_ref().map_or(own, |session| session.database.as_str());
         for (index, database) in databases.iter().enumerate() {
             let oid = if index == 0 { 1 } else { index as i64 + 3 };
-            if database.name.eq_ignore_ascii_case(&current) {
-                add(&database.name, oid, self.catalog, true);
+            let in_statement = database.name.eq_ignore_ascii_case(statement);
+            if database.name.eq_ignore_ascii_case(own) {
+                add(&database.name, oid, self.catalog, in_statement);
             } else {
-                self.catalog
-                    .with_database(&database.name, &mut |catalog| add(&database.name, oid, catalog, false));
+                self.with_listed_database(&database.name, &mut |catalog| {
+                    add(&database.name, oid, catalog, in_statement);
+                });
             }
         }
         // the schemas of the system catalog, which `pintaildb_databases()` lists with oid 2
@@ -1867,9 +1908,47 @@ impl Binder<'_> {
 
     /// `pintaildb_databases()` and the like.
     pub(super) fn bind_system_table(&mut self, table_ref: &TableRef, name: &str) -> Result<LogicalOperator> {
-        let (names, types, rows) = self.system_table_rows(name)?;
-        let scan = self.catalog_scan(name, &names, &types);
-        let mut op = self.bind_rows(table_ref, &name.to_lowercase(), names, types, rows)?;
+        let lower = name.to_lowercase();
+        // one statement can read a table many times, as the views of `pg_catalog` do
+        let key = LISTED_ONCE.contains(&lower.as_str()).then(|| {
+            (
+                self.catalog.number,
+                lower.clone(),
+                self.view_database.clone(),
+                self.search_schema.clone(),
+            )
+        });
+        let known = key.as_ref().and_then(|key| {
+            self.listed_rows
+                .lock()
+                .expect("no panic while listing")
+                .get(key)
+                .cloned()
+        });
+        let listed = match known {
+            Some(listed) => listed,
+            None => {
+                let (names, types, rows) = self.system_table_rows(name)?;
+                let listed = ListedRows {
+                    scan: self.catalog_scan(name, &names, &types),
+                    rows: Rows::of_constants(rows),
+                    names,
+                    types,
+                };
+                if let Some(key) = key {
+                    let mut all = self.listed_rows.lock().expect("no panic while listing");
+                    all.insert(key, listed.clone());
+                }
+                listed
+            }
+        };
+        let ListedRows {
+            names,
+            types,
+            rows,
+            scan,
+        } = listed;
+        let mut op = self.bind_shared_rows(table_ref, &lower, names, types, rows)?;
         if let LogicalOperatorKind::ExpressionGet { catalog_scan, .. } = &mut op.kind {
             *catalog_scan = scan;
         }
@@ -1938,7 +2017,7 @@ impl Binder<'_> {
             .collect();
         Some(Box::new(CatalogScan {
             columns,
-            schemas,
+            schemas: std::sync::Arc::new(schemas),
             filters: Vec::new(),
         }))
     }
