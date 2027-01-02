@@ -3988,6 +3988,7 @@ impl ClientContext {
                     .collect()
             })
             .unwrap_or_default();
+        let (listed_db, listed_catalogs) = (self.home.clone(), transaction_catalogs.clone());
         // (what only binds, without running, keeps nothing)
         let is_running = || pintaildb_core::execution::interrupt::state().is_active();
         // an attached database by name, and its catalog if the transaction has started on it, as the transaction sees it
@@ -4212,6 +4213,17 @@ impl ClientContext {
                     None if is_other => others.catalog_of(&database, connection, wait),
                     None => database.catalog.clone(),
                 })
+            }),
+            transaction_catalog: Box::new(move |name: &str| {
+                let committed = if name.eq_ignore_ascii_case(&listed_db.name) && !listed_db.is_detached() {
+                    listed_db.catalog.clone()
+                } else {
+                    listed_db.attached.read().get(&name.to_lowercase())?.catalog.clone()
+                };
+                let (_, seen) = listed_catalogs
+                    .iter()
+                    .find(|(catalog, _)| Arc::ptr_eq(catalog, &committed))?;
+                Some(seen.clone())
             }),
         })
     }
