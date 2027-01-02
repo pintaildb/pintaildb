@@ -83,6 +83,9 @@ pub(super) struct StoredGroup {
     pub(super) per_column: bool,
     /// where its deletes are (`RowVersionManager::storage_pointers`)
     pub(super) deletes_pointers: Vec<MetaBlockPointer>,
+    /// A column takes a sub-block that the file says is free: up to 0.4.3 a checkpoint could list too few for a column
+    /// it kept. The rows are all there until something is written to that sub-block, so they have to be written again.
+    pub(super) takes_free_blocks: bool,
 }
 
 /// `PersistentColumnData`.
@@ -1012,6 +1015,16 @@ impl DiskTable {
         (self.table.table_pointer, &self.table.table_blocks)
     }
 
+    /// Whether the list of row groups takes a sub-block that the file says is free ([`StoredGroup::takes_free_blocks`]).
+    pub(super) fn list_takes_free_blocks(&self) -> bool {
+        self.any_free(self.table.table_blocks.iter())
+    }
+
+    fn any_free<'a>(&self, mut sub_blocks: impl Iterator<Item = &'a u64>) -> bool {
+        let blocks = self.buffer.block_manager();
+        sub_blocks.any(|&block| blocks.is_free_sub_block(MetaBlockPointer::new(block, 0)))
+    }
+
     /// Whether the statistics of the table had a bound that was made safe on reading it ([`super::statistics`]).
     pub(super) fn repaired_statistics(&self) -> bool {
         let mut columns = self.table.column_statistics.iter().flatten();
@@ -1052,9 +1065,10 @@ impl DiskTable {
                     .collect(),
             );
         }
+        let takes_free_blocks = self.any_free(column_blocks.iter().flatten());
         // `RowGroupCollection::Checkpoint` verifies that what the file says of them is so
         #[cfg(debug_assertions)]
-        if row_group.per_column {
+        if row_group.per_column && !takes_free_blocks {
             let listed: Vec<(u64, Vec<u64>)> = column_blocks
                 .iter()
                 .enumerate()
@@ -1071,6 +1085,7 @@ impl DiskTable {
             column_blocks,
             per_column: row_group.per_column,
             deletes_pointers: row_group.deletes_pointers.clone(),
+            takes_free_blocks,
         })
     }
 
