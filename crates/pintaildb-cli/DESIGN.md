@@ -73,6 +73,10 @@ result".
 `.last` draws the last result again without those limits. The last result is also kept for SQL: a replacement scan
 on the connection makes the table name `_` read it.
 
+**A table name alone is a query.** `src/table_name.rs` looks at a line before the engine parses it, since a parse error ends an
+open transaction. A statement that is only a name, and no statement by itself as `COMMIT` is, gets `FROM ` in front. If there is no
+such table but the parser takes the name for a misspelled statement, the shell shows the parser's error.
+
 **An unfinished statement stays in the line editor.** `EditorHelper`'s `validate` decides what Enter does: `goes_on` in
 `src/multiline.rs` says whether the input is an unfinished statement, which gets another line, or something for the shell (a
 finished statement, a dot command, `.edit`, `exit` without the dot). rustyline draws no prompt before the further lines and can't
@@ -135,6 +139,8 @@ Every source and test file.
 |---|---|
 | `tests/command_help.rs` | Runs the binary and checks `.help` and the help a dot command prints after a bad option. |
 | `tests/excel_output.rs` | Runs the binary and checks that `.excel` and `.once -e` write the next result to a temporary file and open it. |
+| `tests/shell_sql.rs` | Runs the binary with a table name alone as a statement, `getenv`, and `.log`. |
+| `tests/shell_history.rs` | Queries `shell_history()` at a prompt on a pseudo-terminal. |
 | `tests/without_effect.rs` | Types dot commands that do nothing yet on a pseudo-terminal, where they say so. |
 | `tests/saved_queries.rs` | Saves, runs, lists and deletes a query on a pseudo-terminal, and runs it from a script. |
 | `tests/multiline.rs` | Types statements of several lines on a pseudo-terminal: changing an earlier line, the history, a paste, one higher than the window. |

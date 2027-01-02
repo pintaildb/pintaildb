@@ -340,7 +340,9 @@ const COMMANDS: &[Command] = &[
         "?N?",
         "Show the command history with syntax highlighting",
         0,
-        Some("If N is given, only the last N entries are shown.\n.edit N opens entry N in an editor."),
+        Some(
+            "If N is given, only the last N entries are shown.\n.edit N opens entry N in an editor.\nshell_history() gives the entries to a query.",
+        ),
     ),
     cmd(
         "import",
@@ -403,15 +405,15 @@ const COMMANDS: &[Command] = &[
         0,
         Some("Mode: all|footer|off"),
     ),
-    without_effect(cmd(
+    cmd(
         "log",
         2,
         Some(toggle_log),
         "FILE|off",
-        "Turn logging on or off.  FILE can be stderr/stdout",
+        "Log each statement to FILE, or turn that off.  FILE can be stderr/stdout",
         0,
-        Some(""),
-    )),
+        Some("A line says when the statement started, how long it took, what it was and how it ended."),
+    ),
     without_effect(cmd(
         "manual",
         2,
@@ -2007,13 +2009,22 @@ fn set_output_excel(shell: &mut Shell, args: &[String]) -> CommandResult {
     set_output_file(shell, args, OutputCommand::Excel)
 }
 
-/// `ToggleLog`: the log goes nowhere yet; only the checks are ported.
-fn toggle_log(shell: &mut Shell, _: &[String]) -> CommandResult {
+/// `ToggleLog`: where each statement and how it ended is written to, or `off`.
+fn toggle_log(shell: &mut Shell, args: &[String]) -> CommandResult {
     if shell.safe_mode {
         shell.eprint(".log cannot be used in -safe mode\n");
         return CommandResult::Fail;
     }
-    CommandResult::Success
+    match crate::statement_log::StatementLog::open(&args[1]) {
+        Ok(log) => {
+            shell.log = log;
+            CommandResult::Success
+        }
+        Err(error) => {
+            shell.eprint(&format!("Error: cannot open \"{}\": {error}\n", args[1]));
+            CommandResult::Fail
+        }
+    }
 }
 
 /// `SetPager`.
@@ -2132,6 +2143,7 @@ fn enable_safe_mode(shell: &mut Shell, _: &[String]) -> CommandResult {
     let conn = shell.conn();
     let _ = conn.query("SET enable_external_access=false");
     let _ = conn.query("SET lock_configuration=true");
+    shell.note_settings();
     CommandResult::Success
 }
 

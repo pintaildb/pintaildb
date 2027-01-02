@@ -23,11 +23,10 @@ fn run(input: &str, no_color: bool) -> String {
 }
 
 /// The commands that the shell knows but that do nothing yet. One that is made to work goes from here.
-const WITHOUT_EFFECT: [&str; 15] = [
+const WITHOUT_EFFECT: [&str; 14] = [
     "auto_format",
     "binary",
     "connect_command",
-    "log",
     "manual",
     "maxbytes",
     "maxcellwidth",
@@ -44,7 +43,10 @@ const WITHOUT_EFFECT: [&str; 15] = [
 #[test]
 fn a_script_with_a_command_without_effect_runs() {
     assert_eq!(
-        run(".binary on\n.log stderr\n.progress_bar --clear\n.print done\n", true),
+        run(
+            ".binary on\n.render_errors on\n.progress_bar --clear\n.print done\n",
+            true
+        ),
         "done\n"
     );
     // not with .help --all either

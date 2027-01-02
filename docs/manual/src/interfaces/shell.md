@@ -239,6 +239,7 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 | `.print TEXT` | print TEXT |
 | `.echo on\|off` | print each command before it runs |
 | `.bail on\|off` | stop at the first error |
+| `.log FILE\|off` | write a line to FILE for each statement (see [Log what runs](#log-what-runs-log)) |
 | `.cd DIRECTORY` | change the working directory |
 | `.shell CMD ARGS...`, `.system CMD ARGS...` | run a command in the system shell |
 | `.safe_mode` | turn on safe mode |
@@ -258,7 +259,7 @@ A line that starts with a dot is a command to the shell, not SQL. It takes no se
 | `.highlight_colors COMPONENT COLOR` | the color of one element (keywords, strings, ...) |
 | `.display_colors` | show the colors you can use and their names |
 
-The shell also accepts these commands, which do nothing yet, so that scripts with them run: `.auto_format`, `.binary`, `.log`,
+The shell also accepts these commands, which do nothing yet, so that scripts with them run: `.auto_format`, `.binary`,
 `.maxbytes`, `.maxcellwidth`, `.progress_bar`, `.read_line_version` and `.render_errors`. At the prompt they say that they have no
 effect. `.connect_command`, `.manual`, `.multiline`, `.serve_command`, `.singleline`, `.ui_command` and `.web` fail with
 "unsupported in the current version of the CLI". `.help` and Tab name none of them; in version 0.4.3 they still do.
@@ -556,6 +557,49 @@ result in a text editor (from `PINTAILDB_EDITOR`, `EDITOR` or `VISUAL`; `vi` whe
 `.excel`) opens it as CSV in your spreadsheet program. `--bom` puts a UTF-8 byte-order mark at the start of the
 file.
 
+## Log what runs: `.log`
+
+`.log statements.log` writes a line for each SQL statement that runs from then on: when it started (in UTC), how long it took,
+the statement, and `ok` or the error. The file is written on at its end. `.log stdout` and `.log stderr` write to the terminal
+instead, and `.log off` stops it.
+
+```text
+2027-01-01 16:20:12.5 UTC | 0.012 s | SELECT count(*) FROM orders; | ok
+2027-01-01 16:20:15.1 UTC | 0.001 s | FROM ordrs; | error: Catalog Error: Table with name ordrs does not exist!
+```
+
+A statement that carries a password or a key, such as `CREATE SECRET`, is not written out, as far as the shell recognizes it (see
+[Editing, history and keys](#editing-history-and-keys)). In version 0.4.3, `.log` does nothing.
+
+## SQL that only the shell has
+
+The name of a table or view alone runs as a query for all of it, also with its schema and database:
+
+```sql
+CREATE TABLE ducks AS SELECT * FROM (VALUES ('pintail'), ('teal')) v(name);
+ducks;
+```
+
+`getenv('NAME')` gives the environment variable `NAME`, or an empty text if it is not set:
+
+```bash,run
+REGION=north pintaildb -csv -c "SELECT getenv('REGION') AS region"
+```
+
+```text
+region
+north
+```
+
+It is refused in safe mode and with `enable_external_access` off. `shell_history()` is a table of what you typed at the prompt,
+with the columns `id`, the number that `.history` shows, and `sql`. In a script it is empty.
+
+```sql,no-run
+SELECT id, sql FROM shell_history() WHERE sql ILIKE '%orders%';
+```
+
+Version 0.4.3 has none of these three.
+
 ## The init file
 
 When the shell starts, it first runs `~/.pintaildbrc`, if the file exists. Put the dot commands and SQL you want in
@@ -579,8 +623,8 @@ exits.
 ## Safe mode
 
 `-safe` or `.safe_mode` turns on safe mode, for running SQL you don't trust. The shell then refuses `.open`,
-`.read`, `.import`, `.output`, `.once`, `.excel`, `.cd`, `.save`, `.run` and `.log`, and SQL can't read or write files. Safe mode can't
-be turned off in the session.
+`.read`, `.import`, `.output`, `.once`, `.excel`, `.cd`, `.save`, `.run` and `.log`, and SQL can't read or write files or call
+`getenv`. Safe mode can't be turned off in the session.
 
 ```bash,run
 pintaildb -safe -c "SELECT * FROM 'cities.csv'"

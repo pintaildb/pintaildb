@@ -8,6 +8,7 @@ mod completion;
 mod context_completion;
 mod edit;
 mod file_columns;
+mod functions;
 mod highlight;
 mod hints;
 mod interrupt;
@@ -20,8 +21,10 @@ mod saved;
 mod secrets;
 mod shortcuts;
 mod startup;
+mod statement_log;
 mod status;
 mod table_metadata;
+mod table_name;
 mod words;
 
 use pintaildb::{Connection, Database, Error, QueryResult};
@@ -166,6 +169,10 @@ pub struct Shell {
     typed: bool,
     /// what was typed at the prompt, for `.history`; `None` in a script
     pub history: Option<Vec<String>>,
+    /// what `getenv` and `shell_history` read
+    functions: functions::Shared,
+    /// `.log`
+    pub log: statement_log::StatementLog,
     /// `timerDigits`: the decimals of the real time
     pub timer_digits: usize,
     /// the files `.read` is reading, innermost last
@@ -298,6 +305,8 @@ impl Shell {
             status: true,
             typed: false,
             history: None,
+            functions: functions::Shared::default(),
+            log: statement_log::StatementLog::Off,
             timer_digits: 3,
             active_read_files: Vec::new(),
             count_changes: false,
@@ -459,6 +468,7 @@ impl Shell {
             let _ = conn.query("SET enable_external_access=false");
             let _ = conn.query("SET lock_configuration=true");
         }
+        self.functions.register(&mut conn)?;
         self.conn = Some(conn);
         self.db = Some(db);
         Ok(())
@@ -632,23 +642,28 @@ impl Shell {
     /// [`Self::execute_sql`], with whether the shell exits after it (`exits`): nothing reads the result of the last
     /// statement again then.
     fn execute_sql_then(&mut self, sql: &str, exits: bool) -> bool {
-        // parsed once, as the engine parses: the statements run as parsed here
         let mut settings = self.conn().parser_settings();
+        // before the engine parses, as a parse error ends an open transaction
+        let queries = table_name::queries(sql, &settings);
+        let sql = queries.as_ref().map_or(sql, |queries| &queries.sql);
+        // parsed once, as the engine parses: the statements run as parsed here
         let mut statements: VecDeque<(Statement, String)> = match self.conn().parse_with_text(sql) {
             Ok(statements) => statements.into(),
             Err(error) => {
                 let message = format_error(&error, sql);
+                self.log_statement(sql, Duration::ZERO, Some(&message));
                 self.print_error(&message);
                 return false;
             }
         };
         while let Some((statement, text)) = statements.pop_front() {
             let text = text.trim_start();
+            let table_name = queries.as_ref().and_then(|queries| queries.name_of(text));
             if self.echo {
                 let shown = if text.is_empty() { sql } else { text };
                 self.print(&format!("{shown}\n"));
             }
-            if !self.execute_statement(statement, text, exits && statements.is_empty()) {
+            if !self.execute_statement(statement, text, table_name, exits && statements.is_empty()) {
                 return false;
             }
             // a statement that changed how SQL parses (`SET integer_division = true; SELECT 1 / 2`) has the rest
@@ -660,6 +675,7 @@ impl Shell {
                     Ok(statements) => statements.into(),
                     Err(error) => {
                         let message = format_error(&error, &rest);
+                        self.log_statement(&rest, Duration::ZERO, Some(&message));
                         self.print_error(&message);
                         return false;
                     }
@@ -683,9 +699,17 @@ impl Shell {
         (keep <= pintaildb_common::STANDARD_VECTOR_SIZE).then_some(keep)
     }
 
+    /// What the shell's own functions need to know of the settings.
+    fn note_settings(&self) {
+        if let Some(conn) = &self.conn {
+            self.functions.note_settings(conn);
+        }
+    }
+
     /// `ShellState::ExecuteStatement`. With `exits`, it is the last one the shell runs, and only the rows it shows are
-    /// kept: C++ keeps them all, for `.last` and `_`, which can't follow.
-    fn execute_statement(&mut self, statement: Statement, text: &str, exits: bool) -> bool {
+    /// kept: C++ keeps them all, for `.last` and `_`, which can't follow. `table_name` is what was typed for it, if that
+    /// was only the name of a table.
+    fn execute_statement(&mut self, statement: Statement, text: &str, table_name: Option<&str>, exits: bool) -> bool {
         if !matches!(statement, Statement::Prepare { .. })
             && pintaildb_parser::has_question_mark_parameter(text, &self.conn().parser_settings())
         {
@@ -696,6 +720,8 @@ impl Shell {
             return false;
         }
         let ends = if exits { self.shown_ends(&statement) } else { None };
+        // a command of the shell can have changed them too, such as `.safe_mode`
+        self.note_settings();
         // the shell reads the statement again to draw its result
         let start = Instant::now();
         let result = self.interrupts.statement().and_then(|handle| {
@@ -705,11 +731,19 @@ impl Shell {
             })
         });
         let elapsed = start.elapsed();
+        self.note_settings();
         let statement = &statement;
         let result = match result {
-            Ok(result) => result,
+            Ok(result) => {
+                self.log_statement(text, elapsed, None);
+                result
+            }
             Err(error) => {
-                let message = format_error(&error, text);
+                let message = table_name
+                    .filter(|_| error.kind == pintaildb::ErrorKind::Catalog)
+                    .and_then(|name| misspelled_statement(name, &self.conn().parser_settings()))
+                    .unwrap_or_else(|| format_error(&error, text));
+                self.log_statement(text, elapsed, Some(&message));
                 self.print_error(&message);
                 return false;
             }
@@ -772,6 +806,18 @@ impl Shell {
             _ => {}
         }
         true
+    }
+
+    /// `.log`: what ran and how it ended. A log that can't be written is closed, with a message.
+    fn log_statement(&mut self, text: &str, elapsed: Duration, error: Option<&str>) {
+        if !self.log.is_on() {
+            return;
+        }
+        self.flush();
+        if let Err(problem) = self.log.write(text, elapsed, error) {
+            self.log = statement_log::StatementLog::Off;
+            self.eprint(&format!("The log is off, as it can't be written: {problem}\n"));
+        }
     }
 
     /// The line after a statement typed at the prompt; `.timer on` prints its own.
@@ -980,6 +1026,9 @@ impl Shell {
             }
             if sql[prior..].contains(';') && sql_is_complete(&sql) {
                 input.add_history(&sql);
+                if interactive {
+                    self.functions.set_history(input.history());
+                }
                 self.typed = interactive;
                 errors += self.run_one_sql_line(&sql);
                 self.typed = false;
@@ -1667,6 +1716,14 @@ fn sql_is_complete(sql: &str) -> bool {
         i += 1;
     }
     terminated
+}
+
+/// What is wrong with `name`, which is no table, if it looks like a misspelled statement: `COMIT;`.
+fn misspelled_statement(name: &str, options: &pintaildb_parser::ParserOptions) -> Option<String> {
+    let sql = format!("{name};");
+    let error = pintaildb_parser::parse_ast_with(&sql, options).err()?;
+    let message = format_error(&error, &sql);
+    message.contains("Did you mean").then_some(message)
 }
 
 /// `ErrorData::Message`: the client added the line the error is at already (`ClientContext::ProcessError`).
