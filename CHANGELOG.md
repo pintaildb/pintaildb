@@ -5,7 +5,7 @@
 ### New features
 
 - In the shell, `.save NAME` keeps the last statement, and `.run NAME` runs it again, also in a later session. `.run` lists the
-  saved queries.
+  saved queries ([#542](https://github.com/pintaildb/pintaildb/pull/542)).
 - At the shell's prompt, all lines of a statement can be changed until it runs: Up and Down move between them. Further lines no
   longer start with `‣` ([#535](https://github.com/pintaildb/pintaildb/pull/535)).
 - SQLite databases can be read: `ATTACH 'app.db' (TYPE sqlite)`, `pintaildb app.db`, or `sqlite_scan('app.db', 'users')` for one
@@ -37,6 +37,8 @@
   ([#344](https://github.com/pintaildb/pintaildb/pull/344)).
 - The website's blog has an article on how a Parquet file is read: what the reader skips, how it decodes the rest, and how to write
   files that are fast to query ([#402](https://github.com/pintaildb/pintaildb/pull/402)).
+- The website's blog has a guide to large and messy Parquet files, from the first look at a folder to a clean-up job that can run
+  every night ([#545](https://github.com/pintaildb/pintaildb/pull/545)).
 - In the notebook, the legend of a chart works from the keyboard and for screen readers: Tab reaches each series, and Enter or
   Space hides it or shows it again ([#478](https://github.com/pintaildb/pintaildb/pull/478)).
 - In the shell, the name of a table alone runs as a query: `orders;`. `getenv('NAME')` reads an environment variable, and
@@ -44,7 +46,7 @@
 - The shell's `.log FILE` writes a line for each statement, with its time and how it ended; it did nothing until now. Statements
   that carry a password or a key are not written out.
 - In the shell, `.help` and Tab no longer name the commands that do nothing yet, such as `.binary`. They are still accepted, and
-  at the prompt they say that they have no effect.
+  at the prompt they say that they have no effect ([#549](https://github.com/pintaildb/pintaildb/pull/549)).
 - Metabase works with `pintaildb-server`: it finds the tables, views, columns, keys and comments, and its query builder answers
   questions, those about days relative to today included. Until now only questions written in SQL worked
   ([#517](https://github.com/pintaildb/pintaildb/pull/517)).
@@ -110,6 +112,24 @@
 
 ### Fixes
 
+- **A database no longer breaks when one transaction drops a table while another adds a foreign key to it.** The second to commit
+  now fails with an error that names both tables. Before, every statement after that could fail until a restart, or the file did not
+  open again. Most such files open now, with the dropped table still in them
+  ([#538](https://github.com/pintaildb/pintaildb/pull/538)).
+- A foreign key holds between transactions: when one deletes a row while another adds a row that refers to it, the second to
+  commit now fails. Both went through before, and the new row referred to nothing
+  ([#547](https://github.com/pintaildb/pintaildb/pull/547)).
+- What a table or a trigger uses, such as a macro, a sequence or another table, can no longer be dropped by a transaction that overlaps
+  with the one creating it: the second commit fails. A macro that a table uses can only be dropped with `CASCADE`
+  ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
+- A foreign key in a nested schema refers to the table of its own schema. Exports of older versions with such keys can be imported
+  ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
+- Views with `PIVOT` or a recursive CTE no longer keep the name of the database they were made in, so they also work when the file is
+  attached under another name ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
+- `nextval` is refused in a read-only transaction, except for temporary sequences
+  ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
+- `ALTER TABLE ... ALTER ... TYPE ... USING` can read a field of a lambda parameter, and `DROP NOT NULL` of a generated column is no
+  longer an error ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
 - A checkpoint no longer writes over metadata of a table that is still needed. After updates, appends and checkpoints over time,
   one column of a row group could not be read any more, which mostly showed in tables with wide `STRUCT` columns. Seen in
   0.2.10, 0.3.6 and 0.4.3. A file in which this was about to happen is put right by the next checkpoint that writes to it; what
@@ -123,6 +143,12 @@
   ([#513](https://github.com/pintaildb/pintaildb/pull/513)).
 - The shell no longer refuses a `MATCH_RECOGNIZE` whose pattern has a `?`, such as `PATTERN (a? b)`. It took the `?` for a
   parameter ([#505](https://github.com/pintaildb/pintaildb/pull/505)).
+- Views that list tables, columns or schemas, and live in attached databases, give the right list when one query reads views of several
+  databases. Until now one database could be listed twice, under the name of another that was missing
+  ([#526](https://github.com/pintaildb/pintaildb/pull/526)).
+- In an open transaction, `pintaildb_tables()`, `pintaildb_columns()` and the other lists show what the transaction changed in any
+  attached database. Until now they did so only for the database in use
+  ([#526](https://github.com/pintaildb/pintaildb/pull/526)).
 
 ## 0.4.3
 

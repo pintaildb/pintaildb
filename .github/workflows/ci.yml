@@ -133,7 +133,7 @@ jobs:
             "$PWD/target/release/sqllogictest" -j 2 --baseline-root cpp-baseline --allow-failures --isolate --timeout 60 \
             --known-passing tools/sqllogictest/known_passing.txt \
             --status-out STATUS.md
-      - name: Run the slow files with several connections at once (each must pass)
+      - name: Run the slow files with several connections at once or differing Parquet files (each must pass)
         run: |
           sudo systemd-run --scope --quiet -p MemoryMax=12G -p MemorySwapMax=0 -p OOMPolicy=continue \
             --uid="$(id -u)" --gid="$(id -g)" --same-dir --setenv=HOME="$HOME" \

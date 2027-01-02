@@ -1,5 +1,6 @@
 # Slow test files (`.test_slow`, relative to the C++ baseline checkout) that must pass: those in which several
-# connections work at once, also while a checkpoint runs, fails or is cut short. A plain run leaves out every slow file,
+# connections work at once, also while a checkpoint runs, fails or is cut short, and quick ones on Parquet files with
+# different columns. A plain run leaves out every slow file,
 # so CI and tools/ci_local.sh run these in a step of their own:
 #   ./target/release/sqllogictest -j 2 --isolate --known-passing tools/sqllogictest/known_passing_slow.txt \
 #       $(grep -v '^#' tools/sqllogictest/known_passing_slow.txt)
@@ -11,6 +12,8 @@ test/sql/attach/attach_concurrent_detach_mix.test_slow
 test/sql/catalog/dependencies/test_concurrent_rename.test_slow
 test/sql/catalog/table/test_concurrent_constraints.test_slow
 test/sql/catalog/table/test_table_drop_concurrent.test_slow
+test/sql/copy/parquet/parquet_union_by_name.test_slow
+test/sql/copy/parquet/tpch_parquet_schema_evolution.test_slow
 test/sql/index/art/constraints/test_art_concurrent_loop.test_slow
 test/sql/parallelism/interquery/concurrent_append_index_join.test_slow
 test/sql/parallelism/interquery/concurrent_append_metadata_queries.test_slow
