@@ -1,4 +1,5 @@
 import { highlight, latestVersion } from '$lib/server/content.js';
+import { benchmarkChart } from '$lib/server/benchmark.js';
 
 const QUERY = `CALL dbgen(sf = 0.1);   -- generate the TPC-H tables
 
@@ -34,6 +35,7 @@ export function load() {
 		version: latestVersion(),
 		query: highlight(QUERY, 'sql'),
 		result: RESULT,
+		chart: benchmarkChart(),
 		install: Object.entries(INSTALL).map(([id, i]) => ({ id, label: i.label, html: highlight(i.code, i.lang), code: i.code }))
 	};
 }
