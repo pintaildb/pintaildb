@@ -892,6 +892,9 @@ pub struct SessionValues {
     /// statement has ended. This can wait for who writes to that database, so it is for tables that are read, and not for
     /// looking up a name.
     pub catalog_to_read: AttachedCatalogLookup,
+    /// the same catalog as the open transaction sees it, with what it changed, if it has started on that database. This
+    /// is for lists of what there is: unlike the two above, it doesn't count as a use of the database.
+    pub transaction_catalog: AttachedCatalogLookup,
     /// `pintaildb_prepared_statements()`: the connection's prepared statements
     pub prepared_statements: Vec<PreparedStatementRow>,
     /// `pintaildb_connection_count()`
@@ -921,7 +924,7 @@ pub struct PreparedStatementRow {
 /// [`SessionValues::database_file_owner`] and [`SessionValues::open_database_below`].
 pub type DatabaseFileLookup<T> = Box<dyn Fn(&std::path::Path) -> Option<T> + Send + Sync>;
 
-/// [`SessionValues::attached_catalog`] and [`SessionValues::catalog_to_read`].
+/// [`SessionValues::attached_catalog`], [`SessionValues::catalog_to_read`] and [`SessionValues::transaction_catalog`].
 pub type AttachedCatalogLookup = Box<dyn Fn(&str) -> Option<Arc<crate::catalog::Catalog>> + Send + Sync>;
 
 /// The rows of an `Appender`, for `__internal_appender_chunks`.

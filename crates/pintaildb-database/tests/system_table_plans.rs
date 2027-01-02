@@ -287,3 +287,65 @@ fn show_in_views_of_several_databases_looks_in_the_right_one() {
         }
     }
 }
+
+#[test]
+fn lists_show_what_the_transaction_changed_in_any_database() {
+    let database = DatabaseInstance::new();
+    let mut context = ClientContext::new(database.clone());
+    for name in ["one", "two"] {
+        context
+            .query(&format!(
+                "ATTACH ':memory:' AS {name}; CREATE TABLE {name}.t (i INTEGER)"
+            ))
+            .unwrap();
+    }
+    let list = |function: &str, column: &str| {
+        format!(
+            "SELECT string_agg(database_name || '.' || {column}, ' ' ORDER BY database_name || '.' || {column}) AS l FROM {function}() WHERE NOT internal"
+        )
+    };
+    let (tables, schemas) = (
+        list("pintaildb_tables", "table_name"),
+        list("pintaildb_schemas", "schema_name"),
+    );
+    let columns =
+        "SELECT string_agg(database_name || '.' || column_name, ' ' ORDER BY database_name || '.' || column_name) AS l
+                   FROM pintaildb_columns() WHERE NOT internal AND table_name <> 'v'";
+    context.query(&format!("CREATE VIEW two.v AS {tables}")).unwrap();
+    context.query(&format!("PREPARE p AS {tables}")).unwrap();
+    let mut other = ClientContext::new(database);
+    let all = [tables.as_str(), "SELECT l FROM two.v", "EXECUTE p"];
+    let check = |context: &mut ClientContext, in_one: &str| {
+        for sql in all {
+            assert_eq!(rows(context, sql), [[format!("{in_one} two.t")]], "{sql}");
+        }
+    };
+    context
+        .query("BEGIN; CREATE SCHEMA one.s; CREATE TABLE one.s.x (j INTEGER); ALTER TABLE one.t ADD COLUMN k INTEGER")
+        .unwrap();
+    check(&mut context, "one.t one.x");
+    assert_eq!(rows(&mut context, columns), [["one.i one.j one.k two.i"]]);
+    assert_eq!(rows(&mut context, &schemas), [["one.s"]]);
+    assert_eq!(rows(&mut context, "SELECT name FROM (SHOW TABLES FROM one.s)"), [["x"]]);
+    // nobody else sees it before the commit
+    for sql in [tables.as_str(), "SELECT l FROM two.v"] {
+        assert_eq!(rows(&mut other, sql), [["one.t two.t"]], "{sql}");
+    }
+    assert_eq!(rows(&mut other, columns), [["one.i two.i"]]);
+    // the temporary tables are still there once
+    context.query("CREATE TEMP TABLE p1 (i INTEGER)").unwrap();
+    assert_eq!(
+        rows(&mut context, "SELECT l FROM two.v"),
+        [["one.t one.x temp.p1 two.t"]]
+    );
+    context.query("ROLLBACK").unwrap();
+    check(&mut context, "one.t");
+    context
+        .query("BEGIN; DROP TABLE one.t; CREATE TABLE one.y (i INTEGER)")
+        .unwrap();
+    check(&mut context, "one.y");
+    assert_eq!(rows(&mut other, &tables), [["one.t two.t"]]);
+    context.query("COMMIT").unwrap();
+    check(&mut context, "one.y");
+    assert_eq!(rows(&mut other, &tables), [["one.y two.t"]]);
+}

@@ -108,6 +108,8 @@
 - Views that list tables, columns or schemas, and live in attached databases, give the right list when one query reads views of several
   databases. Until now one database could be listed twice, under the name of another that was missing
   ([#526](https://github.com/pintaildb/pintaildb/pull/526)).
+- In an open transaction, `pintaildb_tables()`, `pintaildb_columns()` and the other lists show what the transaction changed in any
+  attached database. Until now they did so only for the database in use.
 
 ## 0.4.3
 
