@@ -69,6 +69,9 @@
 
 ### Performance
 
+- `GROUP BY` with one or two aggregates, and `COUNT(DISTINCT ...)`, take about half the time again, and much less memory, where
+  some values come often and new ones keep coming, as in logs with many different texts. They had been slower since 0.1.5
+  ([#558](https://github.com/pintaildb/pintaildb/pull/558)).
 - Queries on the system tables, such as `pintaildb_columns()` and those that SQL tools send to `pintaildb-server`, plan much faster
   in databases with many tables. With 1,000 tables, a typical set of such queries takes about a seventh of the time
   ([#524](https://github.com/pintaildb/pintaildb/pull/524)).
@@ -116,6 +119,10 @@
 
 ### Fixes
 
+- **Large joins no longer leave out rows on more than 4 threads.** Without an error, inner, right and semi joins could lose rows
+  that match, where the key is an `INTEGER`, `BIGINT` or `DATE` with values far apart and the smaller side has more than about
+  262,000 rows. Database files aren't damaged, but tables filled by such a join since 0.1.4 can lack rows, and `UPDATE ... FROM`
+  and `DELETE ... USING` can have missed some ([#566](https://github.com/pintaildb/pintaildb/pull/566)).
 - **`INSERT ... ON CONFLICT DO UPDATE` and `INSERT OR REPLACE` no longer lose rows that have the same key as an earlier row of the
   same statement.** Only the first row of each key counted, without an error: 1000 rows that each add 1 to a counter added 1. Now
   they are applied in the order of the input. The new values are also no longer calculated for rows that the `WHERE` leaves out,
