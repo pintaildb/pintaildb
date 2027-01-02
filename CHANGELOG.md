@@ -35,6 +35,8 @@
   ([#344](https://github.com/pintaildb/pintaildb/pull/344)).
 - The website's blog has an article on how a Parquet file is read: what the reader skips, how it decodes the rest, and how to write
   files that are fast to query ([#402](https://github.com/pintaildb/pintaildb/pull/402)).
+- The website's blog has a guide to large and messy Parquet files, from the first look at a folder to a clean-up job that can run
+  every night ([#PRNUM](https://github.com/pintaildb/pintaildb/pull/PRNUM)).
 - In the notebook, the legend of a chart works from the keyboard and for screen readers: Tab reaches each series, and Enter or
   Space hides it or shows it again ([#478](https://github.com/pintaildb/pintaildb/pull/478)).
 - Metabase works with `pintaildb-server`: it finds the tables, views, columns, keys and comments, and its query builder answers
