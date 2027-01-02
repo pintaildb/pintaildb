@@ -4,6 +4,8 @@
 
 ### New features
 
+- At the shell's prompt, all lines of a statement can be changed until it runs: Up and Down move between them. Further lines no
+  longer start with `‣` ([#535](https://github.com/pintaildb/pintaildb/pull/535)).
 - SQLite databases can be read: `ATTACH 'app.db' (TYPE sqlite)`, `pintaildb app.db`, or `sqlite_scan('app.db', 'users')` for one
   table. They are never written ([#450](https://github.com/pintaildb/pintaildb/pull/450)).
 - The shell no longer writes commands that carry a password or a key, such as `CREATE SECRET`, to its history file. What is in
@@ -33,6 +35,8 @@
   ([#344](https://github.com/pintaildb/pintaildb/pull/344)).
 - The website's blog has an article on how a Parquet file is read: what the reader skips, how it decodes the rest, and how to write
   files that are fast to query ([#402](https://github.com/pintaildb/pintaildb/pull/402)).
+- The website's blog has a guide to large and messy Parquet files, from the first look at a folder to a clean-up job that can run
+  every night ([#545](https://github.com/pintaildb/pintaildb/pull/545)).
 - In the notebook, the legend of a chart works from the keyboard and for screen readers: Tab reaches each series, and Enter or
   Space hides it or shows it again ([#478](https://github.com/pintaildb/pintaildb/pull/478)).
 - Metabase works with `pintaildb-server`: it finds the tables, views, columns, keys and comments, and its query builder answers
@@ -131,6 +135,12 @@
   ([#513](https://github.com/pintaildb/pintaildb/pull/513)).
 - The shell no longer refuses a `MATCH_RECOGNIZE` whose pattern has a `?`, such as `PATTERN (a? b)`. It took the `?` for a
   parameter ([#505](https://github.com/pintaildb/pintaildb/pull/505)).
+- Views that list tables, columns or schemas, and live in attached databases, give the right list when one query reads views of several
+  databases. Until now one database could be listed twice, under the name of another that was missing
+  ([#526](https://github.com/pintaildb/pintaildb/pull/526)).
+- In an open transaction, `pintaildb_tables()`, `pintaildb_columns()` and the other lists show what the transaction changed in any
+  attached database. Until now they did so only for the database in use
+  ([#526](https://github.com/pintaildb/pintaildb/pull/526)).
 
 ## 0.4.3
 
