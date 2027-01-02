@@ -196,3 +196,54 @@ fn views_of_several_databases_list_each_database_once() {
     drop(context);
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+#[test]
+fn views_list_databases_with_equal_names_and_a_read_only_one() {
+    let folder = std::env::temp_dir().join(format!("pintaildb_equal_names_{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = |name: &str| folder.join(format!("{name}.db")).display().to_string();
+    // the same schemas, tables and views in each; only the columns tell them apart
+    for (name, columns) in [
+        ("one", "a INTEGER"),
+        ("two", "a INTEGER, b INTEGER"),
+        ("three", "a INTEGER, b INTEGER, c INTEGER"),
+    ] {
+        let mut context = ClientContext::new(DatabaseInstance::new());
+        context
+            .query(&format!(
+                "ATTACH '{}' AS f; USE f; CREATE SCHEMA s; CREATE TABLE s.t ({columns})",
+                file(name)
+            ))
+            .unwrap();
+        context
+            .query("CREATE VIEW s.v AS SELECT string_agg(database_name || '.' || schema_name || '.' || table_name || column_count, ' ' ORDER BY database_name) AS l FROM pintaildb_tables()")
+            .unwrap();
+    }
+    let mut context = ClientContext::new(DatabaseInstance::new());
+    let check = |context: &mut ClientContext, names: &[&str], expected: &str| {
+        for first in names {
+            for second in names {
+                let sql = format!("SELECT x.l, y.l FROM {first}.s.v x, {second}.s.v y");
+                assert_eq!(rows(context, &sql), [[expected, expected]], "{sql}");
+            }
+        }
+        let all: Vec<String> = names.iter().map(|name| format!("SELECT l FROM {name}.s.v")).collect();
+        let sql = all.join(" UNION ALL ");
+        assert_eq!(rows(context, &sql), vec![[expected]; names.len()], "{sql}");
+    };
+    context.query(&format!("ATTACH '{}' AS one", file("one"))).unwrap();
+    context
+        .query(&format!("ATTACH '{}' AS two (READ_ONLY)", file("two")))
+        .unwrap();
+    check(&mut context, &["one", "two"], "one.s.t1 two.s.t2");
+    context.query(&format!("ATTACH '{}' AS three", file("three"))).unwrap();
+    let three = "one.s.t1 three.s.t3 two.s.t2";
+    check(&mut context, &["one", "two", "three"], three);
+    // whichever of them is in use
+    for name in ["two", "three"] {
+        context.query(&format!("USE {name}")).unwrap();
+        check(&mut context, &["one", "two", "three"], three);
+    }
+    drop(context);
+    let _ = std::fs::remove_dir_all(&folder);
+}
