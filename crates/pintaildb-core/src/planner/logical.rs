@@ -666,6 +666,9 @@ pub struct OnConflict {
     /// per target, if one of its columns has a collation, the key of a row of the table as the join of
     /// `GenerateMergeInto` compares it: its columns, collated
     pub collated_keys: Vec<Option<Vec<BoundExpr>>>,
+    /// where the rows that DO UPDATE changes go, for the triggers that read them
+    #[serde(with = "crate::planner::fragment::none")]
+    pub updated_rows: Option<std::sync::Arc<crate::planner::trigger_scope::UpdatedRows>>,
 }
 
 /// A comparison between the two sides of a join (`JoinCondition`): `left comparison right`.

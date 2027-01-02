@@ -109,6 +109,12 @@ pub fn upsert(
     updates.sort_unstable();
     let positions = || updates.iter().map(|(position, _)| *position);
 
+    if let Some(rows) = &action.updated_rows {
+        let (before, after) = changed_rows_of(&storage, &updated);
+        *rows.before.lock() = Some(before);
+        *rows.after.lock() = Some(after);
+    }
+
     let mut new_rows = ColumnDataCollection::new(types.clone());
     let mut results: Vec<(InputRow, Vec<Value>)> = Vec::new();
     for (batch, rows) in split.inserts.chunks(STANDARD_VECTOR_SIZE).enumerate() {
@@ -220,6 +226,43 @@ pub fn upsert(
         }
     }
     Ok((inserted + changed_rows, output))
+}
+
+/// The rows of the table that `updated` changes, in the order of the input: as they are in `storage`, and as they will be.
+fn changed_rows_of(storage: &ColumnDataCollection, updated: &Updated) -> (ColumnDataCollection, ColumnDataCollection) {
+    let types = storage.types();
+    let mut changed: Vec<(usize, &Version)> = updated
+        .latest
+        .iter()
+        .filter_map(|(target, version)| match target {
+            Target::Stored(position) => Some((*position, version)),
+            Target::New(_) => None,
+        })
+        .collect();
+    changed.sort_by_key(|(_, version)| version.input);
+    let stored: Vec<&DataChunk> = storage.chunks().collect();
+    let mut before = ColumnDataCollection::new(types.to_vec());
+    let mut after = ColumnDataCollection::new(types.to_vec());
+    for batch in changed.chunks(STANDARD_VECTOR_SIZE) {
+        let append = |rows: &mut ColumnDataCollection, contents: Vec<(&DataChunk, usize)>| {
+            let mut chunk = DataChunk::with_capacity(types, batch.len());
+            copy_rows(contents.into_iter(), &mut chunk, 0);
+            chunk.set_len(batch.len());
+            rows.append(&chunk);
+        };
+        let old = batch
+            .iter()
+            .map(|(position, _)| (stored[position / STANDARD_VECTOR_SIZE], position % STANDARD_VECTOR_SIZE));
+        append(&mut before, old.collect());
+        let new = batch.iter().map(|(_, version)| {
+            (
+                updated.rows.chunk(version.row / STANDARD_VECTOR_SIZE),
+                version.row % STANDARD_VECTOR_SIZE,
+            )
+        });
+        append(&mut after, new.collect());
+    }
+    (before, after)
 }
 
 fn verify_updated(table: &TableCatalogEntry, chunk: &DataChunk) -> Result<()> {
