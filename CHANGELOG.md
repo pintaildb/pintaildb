@@ -103,7 +103,7 @@
 - **A database no longer breaks when one transaction drops a table while another adds a foreign key to it.** The second to commit
   now fails with an error that names both tables. Before, every statement after that could fail until a restart, or the file did not
   open again. Most such files open now, with the dropped table still in them
-  ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
+  ([#538](https://github.com/pintaildb/pintaildb/pull/538)).
 - What a table or a trigger uses, such as a macro, a sequence or another table, can no longer be dropped by a transaction that overlaps
   with the one creating it: the second commit fails. A macro that a table uses can only be dropped with `CASCADE`
   ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
