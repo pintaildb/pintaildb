@@ -20,7 +20,7 @@ use super::serialization::generated::{self as g};
 use super::serialization::not_ported;
 use super::table_data::{self, DiskTable, PersistentRowGroup, fill_vector, fixed_width};
 use super::unverified::LogRead;
-use crate::catalog::{Catalog, OnCreateConflict, RowIds, SequenceData, TableCatalogEntry};
+use crate::catalog::{Catalog, OnCreateConflict, RowIds, SequenceData, TableCatalogEntry, TableOrView};
 use crate::planner::binder::Binder;
 use crate::planner::logical::LogicalOperatorKind;
 use pintaildb_common::column_data::ColumnDataCollection;
@@ -1430,6 +1430,13 @@ impl<'a> Replay<'a> {
         let entry = self.catalog.schema_for(Some(schema))?;
         let dropped = match kind {
             DropKind::Table => {
+                // older versions let a transaction drop a table while another one committed a foreign key to it.
+                // Both are in the log then, and the table stays, for the file to open
+                if let Some(TableOrView::Table(table)) = entry.get_entry(name)
+                    && entry.is_referenced(&table)
+                {
+                    return Ok(());
+                }
                 let table_key = key(&(schema.clone(), name.clone()));
                 self.tables.remove(&table_key);
                 self.disk.remove(&table_key);
