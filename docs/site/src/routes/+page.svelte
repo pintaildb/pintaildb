@@ -115,6 +115,17 @@
 		</div>
 	</section>
 
+	<section class="speed">
+		<div class="section-inner">
+			<h2>Measured against DuckDB</h2>
+			<p class="section-lead">
+				The 22 queries of TPC-H, a standard benchmark for analytics.
+				<a href="{base}/more/benchmarks/">Run them yourself</a>: the data and the queries are built in.
+			</p>
+			{@html data.chart}
+		</div>
+	</section>
+
 	<section class="features">
 		<div class="section-inner">
 			<h2>Built for analysis</h2>
@@ -132,17 +143,6 @@
 					</div>
 				{/each}
 			</div>
-		</div>
-	</section>
-
-	<section class="speed">
-		<div class="section-inner">
-			<h2>Measured against DuckDB</h2>
-			<p class="section-lead">
-				The 22 queries of TPC-H, a standard benchmark for analytics.
-				<a href="{base}/more/benchmarks/">Run them yourself</a>: the data and the queries are built in.
-			</p>
-			{@html data.chart}
 		</div>
 	</section>
 
@@ -382,7 +382,7 @@
 		padding: 0 1.5rem;
 	}
 	.features {
-		padding: 5rem 0 3rem;
+		padding: 3rem 0;
 	}
 	h2 {
 		margin: 0 0 0.5rem;
@@ -428,7 +428,7 @@
 		line-height: 1.55;
 	}
 	.speed {
-		padding: 2rem 0 3rem;
+		padding: 5rem 0 2rem;
 	}
 	.paths {
 		padding: 2rem 0 5rem;
