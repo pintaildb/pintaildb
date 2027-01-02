@@ -412,21 +412,12 @@ fn visit(op: &mut LogicalOperator, by_position: bool, used: &mut HashSet<ColumnB
                 }
             }
             if read.is_empty() {
-                for row in expressions.iter_mut() {
-                    *row = vec![BoundExpr::constant(Value::null(
-                        pintaildb_common::types::LogicalType::SQLNULL,
-                    ))];
-                }
+                let null = Value::null(pintaildb_common::types::LogicalType::SQLNULL);
+                *expressions = crate::planner::logical::Rows::of_constants(vec![vec![null]; expressions.len()]);
                 *types = vec![pintaildb_common::types::LogicalType::SQLNULL];
                 return;
             }
-            for row in expressions.iter_mut() {
-                let mut old = std::mem::take(row).into_iter().map(Some).collect::<Vec<_>>();
-                *row = read
-                    .iter()
-                    .map(|&column| old[column].take().expect("each once"))
-                    .collect();
-            }
+            *expressions = expressions.with_columns(&read);
             *types = read.iter().map(|&column| types[column].clone()).collect();
         });
     }

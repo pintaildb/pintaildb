@@ -4,8 +4,10 @@
 # PintailDB
 
 [![CI](https://github.com/pintaildb/pintaildb/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pintaildb/pintaildb/actions/workflows/ci.yml)
+![Rust](https://img.shields.io/badge/Rust-000000?logo=rust)
 [![crates.io version](https://img.shields.io/crates/v/pintaildb.svg)](https://crates.io/crates/pintaildb)
 [![Crates.io](https://img.shields.io/crates/d/pintaildb.svg)](https://crates.io/crates/pintaildb)
+![Python](https://img.shields.io/badge/Python-100001?logo=python)
 [![PyPI version](https://img.shields.io/pypi/v/pintaildb.svg)](https://pypi.org/project/pintaildb/)
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/pintaildb?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/pintaildb)
 [![Docker image version](https://img.shields.io/docker/v/pintaildb/pintaildb-server.svg?label=docker)](https://hub.docker.com/r/pintaildb/pintaildb-server)

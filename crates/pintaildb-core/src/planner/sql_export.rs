@@ -1089,7 +1089,7 @@ impl Exporter<'_> {
                 }
                 let scope = Scope::default();
                 let mut rows = Vec::new();
-                for row in expressions {
+                for row in expressions.iter() {
                     let mut values = Vec::new();
                     for (e, ty) in row.iter().zip(types) {
                         let mut value = self.expr(&scope, e)?;

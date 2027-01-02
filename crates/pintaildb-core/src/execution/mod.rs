@@ -1126,7 +1126,7 @@ fn physical_of(
             let expressions = if scan.filters.is_empty() {
                 expressions
             } else {
-                catalog_scan::apply(&scan, &expressions).0
+                catalog_scan::apply(&scan, &expressions).0.into()
             };
             Box::new(PhysicalExpressionScan { types, expressions })
         }
