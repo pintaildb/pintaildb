@@ -95,6 +95,8 @@
   if its `ON` or its source also limits the key, as in `ON t.k = s.k AND t.k >= 20`. All versions tried since 0.2.2 have this.
   `SELECT k, count(*) FROM t GROUP BY k HAVING count(*) > 1` finds rows that are there twice
   ([#513](https://github.com/pintaildb/pintaildb/pull/513)).
+- The shell no longer refuses a `MATCH_RECOGNIZE` whose pattern has a `?`, such as `PATTERN (a? b)`. It took the `?` for a
+  parameter ([#505](https://github.com/pintaildb/pintaildb/pull/505)).
 
 ## 0.4.3
 
