@@ -95,6 +95,8 @@
   updates it ([#330](https://github.com/pintaildb/pintaildb/pull/330)).
 - The manual has a page on `MATCH_RECOGNIZE`, which finds runs of rows that follow a pattern, such as a price that falls and then
   rises ([#488](https://github.com/pintaildb/pintaildb/pull/488)).
+- The website shows a chart of the benchmark results, on the home page and the manual's Benchmarks page
+  ([#530](https://github.com/pintaildb/pintaildb/pull/530)).
 
 ### Fixes
 
