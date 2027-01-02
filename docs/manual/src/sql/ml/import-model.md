@@ -53,3 +53,5 @@ WHERE name = 'churn';
 - If training stopped early, `save_model` writes only the rounds up to the best one.
 - Linear trees (`linear_tree`), `zero_as_missing`, `reg_sqrt`, and the objectives `multiclassova` and `cross_entropy_lambda`
   are not supported.
+
+Version 0.4.4 reads only files of XGBoost; those of LightGBM come with a later version.
