@@ -1025,7 +1025,8 @@ pub fn constraint(stored: g::Constraint) -> Result<Option<ast::Constraint>> {
         K::ForeignKeyConstraint(c) => ast::Constraint::ForeignKey {
             fk_columns: c.fk_columns,
             pk_columns: c.pk_columns,
-            schema: c.schema,
+            // only the last name of its path is there, and it is always the one of the table
+            schema: Vec::new(),
             table: c.table,
         },
     }))
