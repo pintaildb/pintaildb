@@ -225,35 +225,40 @@ fn a_comment_keeps_an_owner_that_is_new() {
     }
 }
 
-/// A table that is dropped takes its sequence along, and a comment doesn't bring either back.
+/// A table that is dropped takes its sequence along. That and a comment on the sequence don't go together: the second of
+/// the two is refused, so a comment doesn't bring a dropped owner back.
 #[test]
 fn a_comment_brings_no_dropped_owner_back() {
-    for comment_first in [false, true] {
-        let database = Database::open_in_memory().unwrap();
-        let (mut one, mut other) = (database.connect().unwrap(), database.connect().unwrap());
-        run(
-            &mut one,
-            &[
-                "CREATE SEQUENCE s",
-                "CREATE TABLE a (i INTEGER)",
-                "ALTER SEQUENCE s OWNED BY a",
-                "BEGIN",
-                "DROP TABLE a",
-            ],
-        );
-        run(&mut other, &["BEGIN", "COMMENT ON SEQUENCE s IS 'x'"]);
-        let (first, second) = if comment_first {
-            (&mut other, &mut one)
-        } else {
-            (&mut one, &mut other)
-        };
-        run(first, &["COMMIT"]);
-        assert!(second.query("COMMIT").is_err(), "comment first: {comment_first}");
-        // the one that committed stays whole: the sequence with its comment and its owner, or neither of the two
-        assert_eq!(count(&mut one), if comment_first { "1" } else { "0" });
-        if comment_first {
-            run(&mut one, &["DROP TABLE a"]);
-            assert_eq!(count(&mut one), "0");
+    let (drop, comment) = ("DROP TABLE a", "COMMENT ON SEQUENCE s IS 'x'");
+    for (first, second, left) in [(drop, comment, "0"), (comment, drop, "1")] {
+        for committed in [false, true] {
+            let database = Database::open_in_memory().unwrap();
+            let (mut one, mut other) = (database.connect().unwrap(), database.connect().unwrap());
+            run(
+                &mut one,
+                &[
+                    "CREATE SEQUENCE s",
+                    "CREATE TABLE a (i INTEGER)",
+                    "ALTER SEQUENCE s OWNED BY a",
+                    "BEGIN",
+                ],
+            );
+            // (the other transaction starts before the first one commits)
+            run(&mut other, &["BEGIN", "SELECT count(*) FROM a"]);
+            run(&mut one, &[first]);
+            if committed {
+                run(&mut one, &["COMMIT"]);
+            }
+            let case = format!("{first}; {second}, committed between: {committed}");
+            assert!(other.query(second).is_err() || other.query("COMMIT").is_err(), "{case}");
+            if !committed {
+                run(&mut one, &["COMMIT"]);
+            }
+            assert_eq!(count(&mut one), left, "{case}");
+            if left == "1" {
+                run(&mut one, &[drop]);
+                assert_eq!(count(&mut one), "0", "{case}");
+            }
         }
     }
 }
