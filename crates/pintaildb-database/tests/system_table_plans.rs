@@ -1,0 +1,126 @@
+//! Queries that read a system table more than once list it once, and share what they compute from it.
+
+use pintaildb_database::{ClientContext, DatabaseInstance};
+
+fn rows(context: &mut ClientContext, sql: &str) -> Vec<Vec<String>> {
+    let result = context.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    (0..result.row_count())
+        .map(|row| {
+            (0..result.column_count())
+                .map(|column| result.value(column, row).try_to_string().unwrap())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_system_table_read_several_times_has_the_same_rows_each_time() {
+    let mut context = ClientContext::new(DatabaseInstance::new());
+    context
+        .query("CREATE SCHEMA s; CREATE TABLE a (i INTEGER PRIMARY KEY, j VARCHAR); CREATE TABLE s.b (k DOUBLE); CREATE VIEW v AS FROM a")
+        .unwrap();
+    // each reads other columns of it, with other filters
+    let sql = "SELECT t.table_name, c.column_name, (SELECT count(*) FROM pintaildb_columns() d WHERE d.table_oid = t.table_oid)
+               FROM pintaildb_tables() t JOIN pintaildb_columns() c ON c.table_oid = t.table_oid
+               WHERE t.table_name IN (SELECT table_name FROM pintaildb_tables() WHERE schema_name IN ('main', 's'))
+               ORDER BY ALL";
+    assert_eq!(
+        rows(&mut context, sql),
+        [["a", "i", "2"], ["a", "j", "2"], ["b", "k", "1"]]
+    );
+    // the next statement sees what changed, also in one batch
+    context
+        .query("ALTER TABLE s.b ADD COLUMN l INTEGER; DROP VIEW v; DROP TABLE a")
+        .unwrap();
+    assert_eq!(rows(&mut context, sql), [["b", "k", "2"], ["b", "l", "2"]]);
+    context.query("PREPARE p AS SELECT table_name FROM pintaildb_tables() UNION SELECT table_name FROM pintaildb_tables() ORDER BY 1").unwrap();
+    assert_eq!(rows(&mut context, "EXECUTE p"), [["b"]]);
+    context.query("CREATE TABLE c (i INTEGER)").unwrap();
+    assert_eq!(rows(&mut context, "EXECUTE p"), [["b"], ["c"]]);
+}
+
+#[test]
+fn equal_parts_over_system_tables_run_once() {
+    let mut context = ClientContext::new(DatabaseInstance::new());
+    context
+        .query("CREATE TABLE a (i INTEGER); CREATE TABLE b (i INTEGER)")
+        .unwrap();
+    let mut plan = |left: usize, right: usize| {
+        let part = |columns: usize| {
+            format!(
+                "SELECT schema_name, count(*) n FROM pintaildb_tables() WHERE column_count > {columns} GROUP BY ALL"
+            )
+        };
+        let sql = format!(
+            "EXPLAIN SELECT * FROM ({}) x JOIN ({}) y ON x.n = y.n",
+            part(left),
+            part(right)
+        );
+        rows(&mut context, &sql).concat().concat()
+    };
+    assert!(plan(0, 0).contains("CTE"), "{}", plan(0, 0));
+    assert!(!plan(0, 1).contains("CTE"), "{}", plan(0, 1));
+}
+
+#[test]
+fn a_statement_that_changes_the_catalog_lists_what_was_there_before_it() {
+    let mut context = ClientContext::new(DatabaseInstance::new());
+    let tables = "SELECT string_agg(table_name, ' ' ORDER BY table_name) FROM pintaildb_tables()";
+    context.query("CREATE TABLE a (i INTEGER)").unwrap();
+    context
+        .query("CREATE TABLE b AS SELECT x.table_name, y.column_count FROM pintaildb_tables() x JOIN pintaildb_tables() y USING (table_oid)")
+        .unwrap();
+    assert_eq!(rows(&mut context, "FROM b"), [["a", "1"]]);
+    context
+        .query("CREATE TEMP TABLE c AS SELECT count(*) n FROM pintaildb_tables() x, pintaildb_tables() y")
+        .unwrap();
+    assert_eq!(rows(&mut context, "FROM c"), [["4"]]);
+    assert_eq!(rows(&mut context, tables), [["a b c"]]);
+    // the body of a macro is bound again by each statement
+    context
+        .query(&format!("CREATE TEMP MACRO listed() AS ({tables})"))
+        .unwrap();
+    assert_eq!(rows(&mut context, "SELECT listed(), listed()"), [["a b c", "a b c"]]);
+    context
+        .query("BEGIN; CREATE TABLE d AS SELECT listed() AS l; DROP TABLE a")
+        .unwrap();
+    assert_eq!(rows(&mut context, "SELECT l, listed() FROM d"), [["a b c", "b c d"]]);
+    context.query("ROLLBACK").unwrap();
+    assert_eq!(rows(&mut context, "SELECT listed(), listed()"), [["a b c", "a b c"]]);
+}
+
+#[test]
+fn the_catalogs_of_one_statement_are_listed_apart() {
+    let folder = std::env::temp_dir().join(format!("pintaildb_system_table_plans_{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = |name: &str| folder.join(format!("{name}.db")).display().to_string();
+    for (name, tables) in [("one", 1), ("two", 2), ("three", 3)] {
+        let mut context = ClientContext::new(DatabaseInstance::new());
+        context.query(&format!("ATTACH '{}' AS f; USE f", file(name))).unwrap();
+        for table in 0..tables {
+            context
+                .query(&format!("CREATE TABLE {name}_{table} (i INTEGER)"))
+                .unwrap();
+        }
+        context
+            .query(&format!("CREATE VIEW v AS SELECT string_agg(table_name, ' ' ORDER BY table_name) AS l FROM pintaildb_tables() WHERE database_name = '{name}'"))
+            .unwrap();
+    }
+    let mut context = ClientContext::new(DatabaseInstance::new());
+    let names = ["one", "two", "three"];
+    for name in names {
+        context.query(&format!("ATTACH '{}' AS {name}", file(name))).unwrap();
+    }
+    let read = |name: &str| format!("SELECT '{name}', l FROM {name}.v");
+    let apart = names.map(|name| rows(&mut context, &read(name)).concat());
+    assert_eq!(apart[2], ["three", "three_0 three_1 three_2"]);
+    let together = [names, names]
+        .concat()
+        .into_iter()
+        .map(read)
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    assert_eq!(rows(&mut context, &together), [apart.clone(), apart].concat());
+    drop(context);
+    let _ = std::fs::remove_dir_all(&folder);
+}

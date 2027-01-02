@@ -81,7 +81,7 @@ pub fn apply(scan: &CatalogScan, rows: &[Vec<BoundExpr>]) -> (Vec<Vec<BoundExpr>
     let mut schemas: Vec<&CatalogScanSchema> = Vec::new();
     if schema_level {
         let mut databases: Vec<(&str, i64)> = Vec::new();
-        for schema in &scan.schemas {
+        for schema in scan.schemas.iter() {
             if !databases.contains(&(schema.database.as_str(), schema.database_oid)) {
                 databases.push((schema.database.as_str(), schema.database_oid));
             }
@@ -106,7 +106,7 @@ pub fn apply(scan: &CatalogScan, rows: &[Vec<BoundExpr>]) -> (Vec<Vec<BoundExpr>
             }
         }
     } else {
-        schemas.extend(&scan.schemas);
+        schemas.extend(scan.schemas.iter());
     }
 
     // `GetSchemaEntries`: the default scan of a schema applies the entry filters itself, so it returns only those

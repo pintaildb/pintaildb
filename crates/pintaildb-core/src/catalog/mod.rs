@@ -3734,6 +3734,11 @@ impl SchemaCatalogEntry {
     }
 }
 
+fn next_catalog_number() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A lineage for a table that is new, which is its oid too (`DatabaseManager::NextOid`, whose first is 20000): the
 /// object id that an ALTER keeps.
 fn next_lineage() -> u64 {
@@ -3745,6 +3750,9 @@ fn next_lineage() -> u64 {
 #[derive(Debug)]
 pub struct Catalog {
     pub name: String,
+    /// Which catalog of the process this is. No other ever has the number, whereas one can be made at the address of
+    /// one that is gone.
+    pub(crate) number: u64,
     schemas: RwLock<BTreeMap<String, Arc<SchemaCatalogEntry>>>,
     database_list: RwLock<Option<std::sync::Weak<dyn DatabaseList>>>,
     versions: Mutex<CatalogVersions>,
@@ -4103,6 +4111,7 @@ impl Catalog {
             ahead: AheadSlot::default(),
             default_table: RwLock::new(None),
             rejects_pairs: Arc::default(),
+            number: next_catalog_number(),
             skipped_rows: Mutex::new(None),
             unverified: Mutex::new(None),
         };

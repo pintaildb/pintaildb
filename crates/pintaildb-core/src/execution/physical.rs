@@ -3112,7 +3112,7 @@ impl PhysicalOperator for PhysicalUserTableScan {
 #[derive(Debug)]
 pub struct PhysicalExpressionScan {
     pub types: Vec<LogicalType>,
-    pub expressions: Vec<Vec<BoundExpr>>,
+    pub expressions: crate::planner::logical::Rows,
 }
 
 impl PhysicalOperator for PhysicalExpressionScan {
