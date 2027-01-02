@@ -1529,7 +1529,7 @@ impl<'a> Binder<'a> {
         query: &ast::SelectStatement,
         aliases: &[String],
         schema: &str,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<(Vec<(String, String)>, crate::catalog::ViewColumns)> {
         // a DML or COPY body would run each time the view is read
         for (_, cte) in &query.node.cte_map.0 {
             match cte.query.kind {
@@ -1549,14 +1549,17 @@ impl<'a> Binder<'a> {
         self.search_schema = Some(schema.to_string());
         self.defining = true;
         let bound = self.bind_select_statement(query)?;
-        let columns = bound.names.len();
+        let columns = crate::catalog::ViewColumns {
+            names: bound.names.clone(),
+            types: bound.types.clone(),
+        };
         stack::with_levels(self.levels_below(), || drop(bound));
-        if aliases.len() > columns {
+        if aliases.len() > columns.names.len() {
             return Err(binder_error("More VIEW aliases than columns in query result"));
         }
         let mut read = self.read_entries.lock().expect("not poisoned").clone();
         read.dedup();
-        Ok(read)
+        Ok((read, columns))
     }
 
     /// That what is bound reads the table or view `name` of `schema`.

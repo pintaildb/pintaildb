@@ -1342,11 +1342,17 @@ impl<'a> Replay<'a> {
                 comment,
                 column_comments,
                 secure,
+                columns,
             } => {
                 let schema = self.catalog.schema_for(Some(&schema))?;
                 schema.create_view(&name, *query, aliases, OnCreateConflict::Error, Vec::new(), secure)?;
                 if comment.is_some() || !column_comments.is_empty() {
                     schema.set_view_comments(&name, comment, column_comments);
+                }
+                if let (Some(columns), Some(crate::catalog::TableOrView::View(view))) =
+                    (columns, schema.get_entry(&name))
+                {
+                    view.update_columns(&columns.names, &columns.types);
                 }
             }
             StoredEntry::Macro {

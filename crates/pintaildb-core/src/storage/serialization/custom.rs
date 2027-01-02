@@ -4,6 +4,7 @@
 //! The classes that are marked `custom_implementation` in the specs, as they read fields of older
 //! versions that the specs don't list.
 
+use super::convert;
 use super::generated::enums::{lambda_syntax_type, window_boundary, window_exclude_mode};
 use super::generated::{
     CommonTableExpressionMap, FunctionArgument, OrderByNode, ParsedExpression, QueryNode, QueryNodeKind,
@@ -63,8 +64,19 @@ impl CastExpression {
 
     pub fn write_members(&self, s: &mut BinarySerializer) {
         s.write_property_with_default(200, "child", &self.child);
+        // versions before v2.0.0 read the target as a type and know nothing of an expression
+        let older_type = match (&self.cast_type, &self.type_expr) {
+            _ if s.should_serialize(StorageVersion::V2_0_0) => None,
+            (None, Some(expression)) => convert::type_for_older_versions(expression),
+            (stored, _) => stored.clone(),
+        };
+        if let Some(ty) = &older_type {
+            s.write_property(201, "cast_type", ty);
+        }
         s.write_property_with_default(202, "try_cast", &self.try_cast);
-        s.write_property_with_default(203, "type_expr", &self.type_expr);
+        if older_type.is_none() {
+            s.write_property_with_default(203, "type_expr", &self.type_expr);
+        }
     }
 }
 
@@ -301,5 +313,49 @@ impl SetOperationNode {
                 .collect();
         }
         nodes.pop().flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::serialization::{generated::ParsedExpressionKind, to_stored};
+    use pintaildb_common::serializer::SerializationOptions;
+
+    /// The CAST to `target` as a file of `version` has it.
+    fn cast(target: &str, version: StorageVersion) -> CastExpression {
+        let parsed = pintaildb_parser::parse_expression(&format!("CAST(x AS {target})")).unwrap();
+        let mut s = BinarySerializer::new(SerializationOptions {
+            target: version,
+            ..Default::default()
+        });
+        to_stored::expression(&parsed).unwrap().write_value(&mut s);
+        let bytes = s.into_bytes();
+        let read = ParsedExpression::read_value(&mut BinaryDeserializer::new(&bytes)).unwrap();
+        match read.kind {
+            ParsedExpressionKind::CastExpression(cast) => cast,
+            other => panic!("not a cast: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn older_versions_get_the_target_of_a_cast_as_a_type() {
+        for (target, expected) in [
+            ("DECIMAL(10,2)", "DECIMAL(10,2)"),
+            ("FLOAT[3]", "FLOAT[3]"),
+            ("ENUM('a', 'it''s')", "ENUM('a', 'it''s')"),
+            ("mood", "mood"),
+            ("mood[]", "mood[]"),
+            ("STRUCT(a mood, b INTEGER)", "STRUCT(a mood, b INTEGER)"),
+            ("s2.\"odd \"\"ty.pe\"", "s2.\"odd \"\"ty.pe\""),
+        ] {
+            for version in [StorageVersion::V1_0_0, StorageVersion::V1_2_0, StorageVersion::V1_5_0] {
+                let read = cast(target, version);
+                assert_eq!(read.cast_type.unwrap().to_string(), expected);
+                assert!(read.type_expr.is_none());
+            }
+            let read = cast(target, StorageVersion::V2_0_0);
+            assert!(read.cast_type.is_none() && read.type_expr.is_some());
+        }
     }
 }
