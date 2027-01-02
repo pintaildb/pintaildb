@@ -1490,6 +1490,87 @@ async fn sigterm_stops_the_server_binary_cleanly() {
     assert_eq!(rows_in_file(&file, "SELECT answer FROM kept"), ["42"]);
 }
 
+/// Sessions are in UTC on a computer whose own zone is another, in files opened read-only as well, and with the
+/// settings locked. What a client sets or says at its start is what `SHOW` gives back.
+#[tokio::test]
+async fn sessions_are_in_utc_whatever_the_zone_of_the_computer() {
+    let dir = TempDir::new("time-zone");
+    let file = dir.0.join("sales.db");
+    {
+        let database = pintaildb::Database::open(&file, false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query("CREATE TABLE seen AS SELECT to_timestamp(1772407800) AS ts") // 2026-03-01 23:30 UTC
+            .unwrap();
+    }
+    for (read_only, external_access) in [(true, false), (false, false), (false, true)] {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let (salt, salted) = hash_password(PASSWORD);
+        let config = format!(
+            "listen = \"127.0.0.1:{port}\"\nplaintext = true\nexternal_access = {external_access}\n\
+             [[databases]]\nname = \"sales\"\npath = {:?}\nread_only = {read_only}\n\
+             [[users]]\nname = \"alice\"\nsalt = \"{}\"\nsalted_password = \"{}\"\ndatabases = [\"sales\"]\n",
+            file.display().to_string(),
+            to_hex(&salt),
+            to_hex(&salted)
+        );
+        let config_path = dir.0.join("server.toml");
+        std::fs::write(&config_path, config).unwrap();
+        let _server = tokio::process::Command::new(env!("CARGO_BIN_EXE_pintaildb-server"))
+            .args(["serve", "--config"])
+            .arg(&config_path)
+            .env("TZ", "Asia/Kolkata")
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let address: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let started = Instant::now();
+        let client = loop {
+            match connect_as(address, "alice", PASSWORD, "sales").await {
+                Ok(client) => break client,
+                Err(_) if started.elapsed() < Duration::from_secs(20) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("the server did not start: {error}"),
+            }
+        };
+        let times = "SELECT ts, ts::VARCHAR, ts::DATE, ts::TIMESTAMP, date_trunc('day', ts)::VARCHAR, hour(ts), \
+                     now()::VARCHAR LIKE '%+00', current_date = now()::DATE FROM seen";
+        let expected = [[
+            "2026-03-01 23:30:00+00",
+            "2026-03-01 23:30:00+00",
+            "2026-03-01",
+            "2026-03-01 23:30:00",
+            "2026-03-01 00:00:00+00",
+            "23",
+            "t",
+            "t",
+        ]
+        .map(|value| Some(value.to_string()))];
+        assert_eq!(simple_rows(&client, times).await, expected, "read_only {read_only}");
+        client.batch_execute("SET TimeZone = 'Asia/Tokyo'").await.unwrap();
+        assert_eq!(
+            simple_rows(&client, "SHOW TimeZone").await,
+            [[Some("Asia/Tokyo".to_string())]]
+        );
+        assert_eq!(simple_rows(&client, times).await, expected);
+        // a zone set for the whole database is used, where the settings are not locked
+        let set = client.batch_execute("SET GLOBAL TimeZone = 'Asia/Kolkata'").await;
+        assert_eq!(set.is_ok(), external_access, "{set:?}");
+        if external_access {
+            assert_eq!(
+                simple_rows(&client, "SELECT ts::DATE FROM seen").await,
+                [[Some("2026-03-02".to_string())]]
+            );
+        }
+    }
+}
+
 /// A binary NUMERIC as its unscaled value and scale, decoded here apart from the server's encoder.
 #[derive(Debug, PartialEq)]
 struct Numeric(i128, i16);
@@ -1704,7 +1785,281 @@ fn failed<T>(protocol: &str, query: &str, error: tokio_postgres::Error) -> T {
     panic!("{protocol}: {query}\n{message}")
 }
 
-/// The catalog queries of psql, pgjdbc, SQLAlchemy and DBeaver (`tests/catalog_queries.sql`) run, and are described
+/// What Metabase's sync reads about tables, columns and foreign keys, by the queries it sends.
+#[tokio::test]
+async fn metabase_learns_tables_columns_and_keys() {
+    let address = start().await;
+    let client = connect(address).await;
+    client
+        .batch_execute(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, placed TIMESTAMP, \"Ship to\" VARCHAR NOT NULL, \
+             total DECIMAL(10,2), tags VARCHAR[]); \
+             COMMENT ON TABLE orders IS 'One row per order'; COMMENT ON COLUMN orders.total IS 'With tax'; \
+             INSERT INTO orders SELECT range, NULL, 'x', 1, NULL FROM range(7); \
+             CREATE TABLE items (product VARCHAR, order_id INTEGER REFERENCES orders(id)); \
+             CREATE VIEW big AS SELECT total FROM orders; \
+             CREATE SCHEMA hr; CREATE TABLE hr.orders (x DOUBLE); COMMENT ON COLUMN hr.orders.x IS 'Another'",
+        )
+        .await
+        .unwrap();
+    let queries =
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/catalog_queries.sql")).unwrap();
+    let query = |name: &str| {
+        let title = format!("-- Metabase: {name}\n");
+        let block = queries
+            .split("\n-- next\n")
+            .find_map(|block| block.strip_prefix(&title));
+        block.unwrap().replace("IN ('main')", "IN ('main', 'hr')")
+    };
+    // the named columns of a result, NULL as "-"
+    let read = |name: &'static str, columns: &'static [usize]| {
+        let (client, query) = (&client, query(name));
+        async move {
+            simple_rows(client, &query)
+                .await
+                .into_iter()
+                .map(|row| {
+                    columns
+                        .iter()
+                        .map(|&c| row[c].clone().unwrap_or("-".into()))
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        read("tables", &[0, 1, 2, 3, 4]).await,
+        [
+            "hr|orders|TABLE|-|-",
+            "main|items|TABLE|-|-",
+            "main|orders|TABLE|One row per order|7",
+            "main|big|VIEW|-|-",
+        ]
+    );
+    // schema, table, column, type, whether it is the primary key, comment, whether a value is required
+    assert_eq!(
+        read("fields", &[3, 4, 0, 1, 5, 6, 7]).await,
+        [
+            "hr|orders|x|float8|f|Another|f",
+            "main|big|total|numeric|f|-|f",
+            "main|items|product|varchar|f|-|f",
+            "main|items|order_id|int4|f|-|f",
+            "main|orders|id|int4|t|-|t",
+            "main|orders|placed|timestamp|f|-|f",
+            "main|orders|Ship to|varchar|f|-|t",
+            "main|orders|total|numeric|f|With tax|f",
+            "main|orders|tags|list|f|-|f",
+        ]
+    );
+    assert_eq!(
+        read("foreign keys", &[0, 1, 2, 3, 4, 5]).await,
+        ["main|items|order_id|main|orders|id"]
+    );
+    let privileges = read("privileges", &[1, 2, 4]).await;
+    assert!(privileges.contains(&"main|big|t".to_string()), "{privileges:?}");
+}
+
+/// With another database attached that has tables of the same names, Metabase reads the tables, comments and keys of
+/// the one it is connected to.
+#[tokio::test]
+async fn metabase_reads_the_database_it_is_connected_to() {
+    let mut config = test_config();
+    config.external_access = true;
+    let client = connect(start_with(config).await).await;
+    client
+        .batch_execute(
+            "ATTACH ':memory:' AS other; CREATE TABLE other.main.orders (a INTEGER, b INTEGER PRIMARY KEY); \
+             CREATE TABLE other.main.items (x INTEGER, y INTEGER REFERENCES orders(b)); \
+             COMMENT ON TABLE other.main.orders IS 'wrong'; COMMENT ON COLUMN other.main.orders.b IS 'wrong'; \
+             INSERT INTO other.main.orders SELECT 1, range FROM range(9); \
+             CREATE TABLE orders (id INTEGER PRIMARY KEY, total DOUBLE); \
+             CREATE TABLE items (order_id INTEGER REFERENCES orders(id)); \
+             COMMENT ON TABLE orders IS 'right'; COMMENT ON COLUMN orders.total IS 'right'; \
+             INSERT INTO orders VALUES (1, 2)",
+        )
+        .await
+        .unwrap();
+    let queries =
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/catalog_queries.sql")).unwrap();
+    let query = |name: &str| {
+        let title = format!("-- Metabase: {name}\n");
+        let block = queries
+            .split("\n-- next\n")
+            .find_map(|block| block.strip_prefix(&title));
+        block.unwrap().to_string()
+    };
+    let some = |s: &str| Some(s.to_string());
+    assert_eq!(
+        simple_rows(&client, &query("tables")).await,
+        [
+            [some("main"), some("items"), some("TABLE"), None, None],
+            [some("main"), some("orders"), some("TABLE"), some("right"), some("1")],
+        ]
+    );
+    assert_eq!(
+        simple_rows(&client, &query("foreign keys")).await,
+        [["main", "items", "order_id", "main", "orders", "id"].map(some)]
+    );
+    // information_schema.columns has the columns of both, so those of the other table come too
+    let fields: Vec<_> = (simple_rows(&client, &query("fields")).await.into_iter())
+        .filter(|row| matches!(row[0].as_deref(), Some("id" | "total" | "order_id")))
+        .collect();
+    let comments: Vec<_> = fields
+        .iter()
+        .filter_map(|row| Some((row[0].clone()?, row[6].clone()?)))
+        .collect();
+    assert_eq!(comments, [("total".to_string(), "right".to_string())]);
+}
+
+/// What the Postgres JDBC driver reads about keys, indexes, types and functions, by the queries it sends.
+#[tokio::test]
+async fn jdbc_learns_keys_indexes_types_and_functions() {
+    let client = connect(start().await).await;
+    client
+        .batch_execute(
+            "CREATE TABLE orders (city VARCHAR, \"Order no\" INTEGER, year INTEGER, tags VARCHAR[], code VARCHAR UNIQUE, \
+             PRIMARY KEY (year, \"Order no\")); CREATE INDEX by_city ON orders (city, year); \
+             CREATE TABLE items (no INTEGER, y INTEGER, FOREIGN KEY (y, no) REFERENCES orders(year, \"Order no\"))",
+        )
+        .await
+        .unwrap();
+    let queries =
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/catalog_queries.sql")).unwrap();
+    // the named columns of a result, NULL as "-"
+    let read = |name: &'static str, columns: &'static [usize]| {
+        let title = format!("-- JDBC: {name}\n");
+        let query = (queries
+            .split("\n-- next\n")
+            .find_map(|block| block.strip_prefix(&title)))
+        .unwrap();
+        let client = &client;
+        async move {
+            let rows = simple_rows(client, query).await;
+            (rows.into_iter())
+                .map(|row| {
+                    columns
+                        .iter()
+                        .map(|&c| row[c].clone().unwrap_or("-".into()))
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    // column, its place in the key, the key's name
+    assert_eq!(
+        read("primary keys", &[3, 4, 5]).await,
+        [
+            "year|1|orders_year_order no_pkey",
+            "Order no|2|orders_year_order no_pkey"
+        ]
+    );
+    // whether it repeats, the index's name, the column's place in it, the column
+    assert_eq!(
+        read("indexes", &[3, 5, 7, 8]).await,
+        [
+            "f|orders_code_key|1|code",
+            "f|orders_year_order no_pkey|1|year",
+            "f|orders_year_order no_pkey|2|Order no",
+            "t|by_city|1|city",
+            "t|by_city|2|year",
+        ]
+    );
+    assert_eq!(read("row identifier", &[0]).await, ["Order no", "year"]);
+    let types = read("types", &[0, 1]).await;
+    for known in ["int4|23", "varchar|1043", "text|25", "name|19"] {
+        assert_eq!(types.iter().filter(|t| *t == known).count(), 1, "{known} in {types:?}");
+    }
+    assert!(
+        read("functions", &[1, 2])
+            .await
+            .contains(&"pg_catalog|substring".to_string())
+    );
+    assert!(
+        read("function columns", &[2, 4])
+            .await
+            .contains(&"substring|1043 20".to_string())
+    );
+    let rows = |sql: &'static str| simple_rows(&client, sql);
+    let some = |s: &str| Some(s.to_string());
+    assert_eq!(
+        rows("SELECT conname, conkey::VARCHAR, confkey::VARCHAR, confrelid = 'orders'::regclass FROM pg_constraint WHERE contype = 'f'").await,
+        [[some("items_y_no_year_order no_fkey"), some("[2, 1]"), some("[3, 2]"), some("t")]]
+    );
+    // a column whose type Postgres doesn't have is listed too
+    assert_eq!(
+        rows("SELECT t.typname FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid WHERE a.attname = 'tags'")
+            .await,
+        [[some("list")]]
+    );
+    assert_eq!(
+        rows("SELECT current_setting('server_version_num')::INT >= 160000, (SELECT setting FROM pg_catalog.pg_settings WHERE name = 'max_index_keys')").await,
+        [[some("t"), some("32")]]
+    );
+    client
+        .batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .await
+        .unwrap();
+    for (refused, why) in [
+        ("ISOLATION LEVEL SERIALIZABLE", "the strongest is REPEATABLE READ"),
+        ("READ ONLY", "BEGIN TRANSACTION READ ONLY"),
+    ] {
+        let set = format!("SET SESSION CHARACTERISTICS AS TRANSACTION {refused}");
+        let error = client.batch_execute(&set).await.unwrap_err();
+        let message = error.as_db_error().unwrap().message();
+        assert!(message.contains(why), "{message}");
+    }
+}
+
+/// The SQL of Metabase's query builder: dates by day, week and month, and the days before today.
+#[tokio::test]
+async fn questions_of_metabase_s_query_builder_run() {
+    let address = start().await;
+    let client = connect(address).await;
+    client
+        .batch_execute(
+            "CREATE TABLE orders (placed TIMESTAMP, seen TIMESTAMPTZ, amount DECIMAL(10,2)); INSERT INTO orders VALUES \
+             ('2026-03-01 10:00', '2026-03-01 23:30+00', 10), ('2026-03-09 11:00', '2026-03-10 00:30+00', 20), \
+             (now()::TIMESTAMP - INTERVAL 1 DAY, now() - INTERVAL 1 DAY, 30)",
+        )
+        .await
+        .unwrap();
+    let rows = |sql: &'static str| simple_rows(&client, sql);
+    let some = |s: &str| Some(s.to_string());
+    assert_eq!(
+        rows(
+            r#"SELECT CAST(DATE_TRUNC('month', "main"."orders"."placed") AS date) AS "placed", AVG("main"."orders"."amount") AS "avg"
+            FROM "main"."orders" WHERE "main"."orders"."placed" < date '2026-04-01'
+            GROUP BY CAST(DATE_TRUNC('month', "main"."orders"."placed") AS date) ORDER BY 1"#
+        )
+        .await,
+        [[some("2026-03-01"), some("15.0")]]
+    );
+    assert_eq!(
+        rows(
+            r#"SELECT CAST("main"."orders"."seen" AS date) AS "seen", COUNT(*) AS "count" FROM "main"."orders"
+            WHERE "main"."orders"."placed" < date '2026-04-01' GROUP BY CAST("main"."orders"."seen" AS date) ORDER BY 1"#
+        )
+        .await,
+        [[some("2026-03-01"), some("1")], [some("2026-03-10"), some("1")]]
+    );
+    assert_eq!(
+        rows(
+            r#"SELECT SUM("main"."orders"."amount") FROM "main"."orders"
+            WHERE ("main"."orders"."placed" >= CAST((NOW() + INTERVAL '-30 day') AS date)) AND ("main"."orders"."placed" < CAST((NOW() + INTERVAL '1 day') AS date))"#
+        )
+        .await,
+        [[some("30.00")]]
+    );
+    // the zone is UTC, whatever that of the computer
+    assert_eq!(
+        rows("SELECT (TIMESTAMPTZ '2026-03-01 23:30+00')::VARCHAR, TIMESTAMPTZ '2026-03-01 23:30+00' AT TIME ZONE 'Asia/Kolkata'").await,
+        [[some("2026-03-01 23:30:00+00"), some("2026-03-02 05:00:00")]]
+    );
+}
+
+/// The catalog queries of psql, pgjdbc, SQLAlchemy, DBeaver and Metabase (`tests/catalog_queries.sql`) run, and are described
 /// by the extended protocol; and they say what Postgres would about the tables they look at.
 #[tokio::test]
 async fn catalog_queries_of_postgres_clients_run() {

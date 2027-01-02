@@ -35,6 +35,16 @@
   files that are fast to query ([#402](https://github.com/pintaildb/pintaildb/pull/402)).
 - In the notebook, the legend of a chart works from the keyboard and for screen readers: Tab reaches each series, and Enter or
   Space hides it or shows it again ([#478](https://github.com/pintaildb/pintaildb/pull/478)).
+- Metabase works with `pintaildb-server`: it finds the tables, views, columns, keys and comments, and its query builder answers
+  questions, those about days relative to today included. Until now only questions written in SQL worked
+  ([#517](https://github.com/pintaildb/pintaildb/pull/517)).
+- In `pintaildb-server`, named time zones work without `LOAD icu`, as in `now() AT TIME ZONE 'Asia/Kolkata'`, and TIMESTAMPTZ can
+  be cast to DATE. Times are in UTC, also where a client runs `LOAD icu` itself: until now that switched the whole database to
+  the time zone of the server's computer ([#517](https://github.com/pintaildb/pintaildb/pull/517)).
+- SQL tools that connect to `pintaildb-server` with the Postgres JDBC driver, such as DBeaver, see primary and foreign keys, indexes,
+  types and functions, and columns of types Postgres doesn't have, such as lists. `current_setting('server_version_num')` works,
+  and so does choosing a transaction isolation level up to REPEATABLE READ
+  ([#517](https://github.com/pintaildb/pintaildb/pull/517)).
 
 ### Performance
 
