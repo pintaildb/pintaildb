@@ -699,6 +699,13 @@ impl Shell {
         (keep <= pintaildb_common::STANDARD_VECTOR_SIZE).then_some(keep)
     }
 
+    /// What the shell's own functions need to know of the settings.
+    fn note_settings(&self) {
+        if let Some(conn) = &self.conn {
+            self.functions.note_settings(conn);
+        }
+    }
+
     /// `ShellState::ExecuteStatement`. With `exits`, it is the last one the shell runs, and only the rows it shows are
     /// kept: C++ keeps them all, for `.last` and `_`, which can't follow. `table_name` is what was typed for it, if that
     /// was only the name of a table.
@@ -713,6 +720,8 @@ impl Shell {
             return false;
         }
         let ends = if exits { self.shown_ends(&statement) } else { None };
+        // a command of the shell can have changed them too, such as `.safe_mode`
+        self.note_settings();
         // the shell reads the statement again to draw its result
         let start = Instant::now();
         let result = self.interrupts.statement().and_then(|handle| {
@@ -722,9 +731,7 @@ impl Shell {
             })
         });
         let elapsed = start.elapsed();
-        if let Some(conn) = &self.conn {
-            self.functions.note_settings(conn);
-        }
+        self.note_settings();
         let statement = &statement;
         let result = match result {
             Ok(result) => {

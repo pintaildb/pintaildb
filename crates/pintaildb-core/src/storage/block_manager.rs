@@ -387,6 +387,8 @@ pub struct SingleFileBlockManager {
     failing: AtomicBool,
     /// see [`Self::leave_room`]
     room: AtomicUsize,
+    /// see [`Self::keep_needed_blocks`]
+    needed_kept: std::sync::Once,
 }
 
 thread_local! {
@@ -648,6 +650,7 @@ impl SingleFileBlockManager {
             steps: Steps::default(),
             failing: AtomicBool::new(false),
             room: AtomicUsize::new(usize::MAX),
+            needed_kept: std::sync::Once::new(),
         };
         blocks.find_copies(size);
         if !read_only {
@@ -864,6 +867,7 @@ impl SingleFileBlockManager {
 
     /// `GetFreeBlockId`: the lowest free block, or one past the others, taken ahead of a commit.
     pub(super) fn allocate_ahead(&self) -> TakenAhead {
+        self.keep_needed_blocks();
         let mut state = self.state.lock();
         state.release();
         let block = state.take();
@@ -903,6 +907,7 @@ impl SingleFileBlockManager {
     /// the ones that are still needed there, while one that a log names from now on stays taken past the checkpoint.
     /// Without `reuse` it takes none that are free now.
     pub(super) fn begin_checkpoint(&self, reuse: bool) -> CheckpointBlocks<'_> {
+        self.keep_needed_blocks();
         let mut state = self.state.lock();
         state.release();
         state.ahead.retain(|_, ahead| !ahead.logged);
@@ -912,6 +917,17 @@ impl SingleFileBlockManager {
             taken: Vec::new(),
             writes_header: false,
         }
+    }
+
+    /// Before the first block is handed out: in a file of up to 0.4.3, metadata that is needed can be in a block that
+    /// the file says is free. Nobody gets such a block until the next checkpoint, which writes that metadata again and
+    /// finds out anew what is free.
+    fn keep_needed_blocks(&self) {
+        self.needed_kept.call_once(|| {
+            let free = self.free_list().into_iter().collect();
+            let needed = super::metadata::free_blocks_gone_on_to(self, &free);
+            self.state.lock().free_list.retain(|block| !needed.contains(block));
+        });
     }
 
     /// The metadata blocks and the free sub-blocks of each, as a mask.

@@ -45,7 +45,8 @@ impl Shared {
         })
     }
 
-    /// Takes over the setting that `getenv` depends on; after each statement, as any may change it.
+    /// Takes over the setting that `getenv` depends on; before and after each statement, as any may change it, and a
+    /// command of the shell too.
     pub fn note_settings(&self, conn: &Connection) {
         let closed = conn.setting("enable_external_access") == Some(Value::boolean(false));
         self.closed.store(closed, Ordering::Relaxed);

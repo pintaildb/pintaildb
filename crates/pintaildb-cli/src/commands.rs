@@ -2015,7 +2015,7 @@ fn set_output_excel(shell: &mut Shell, args: &[String]) -> CommandResult {
     set_output_file(shell, args, OutputCommand::Excel)
 }
 
-/// `ToggleLog`: the log goes nowhere yet; only the checks are ported.
+/// `ToggleLog`: where each statement and how it ended is written to, or `off`.
 fn toggle_log(shell: &mut Shell, args: &[String]) -> CommandResult {
     if shell.safe_mode {
         shell.eprint(".log cannot be used in -safe mode\n");
@@ -2149,6 +2149,7 @@ fn enable_safe_mode(shell: &mut Shell, _: &[String]) -> CommandResult {
     let conn = shell.conn();
     let _ = conn.query("SET enable_external_access=false");
     let _ = conn.query("SET lock_configuration=true");
+    shell.note_settings();
     CommandResult::Success
 }
 
