@@ -10,7 +10,7 @@ use pintaildb_common::types::{Date, ListEntry, LogicalTypeId, PhysicalType, Time
 use pintaildb_common::vector::{DataChunk, UnifiedFormat, Vector};
 
 use super::csv::CsvWriteOptions;
-use crate::function::json::{Json, is_json_type, parse, write_real};
+use crate::function::json::{Json, is_json_type, parse_exact, write_real};
 
 /// The DECIMALs of more digits than a DOUBLE holds are written as they are, the others as DOUBLEs.
 const MAX_REAL_DECIMAL_WIDTH: u8 = 15;
@@ -230,7 +230,7 @@ impl<'a> Column<'a> {
             Kind::Text => append_text(out, data.str_at(row)),
             Kind::Json => {
                 let text = String::from_utf8_lossy(data.str_at(row));
-                match parse(&text) {
+                match parse_exact(&text) {
                     Ok(value) => out.extend_from_slice(value.text().as_bytes()),
                     Err(_) => out.extend_from_slice(text.as_bytes()),
                 }

@@ -24,11 +24,22 @@ pub struct ParseError {
     pub message: &'static str,
 }
 
+/// What the parser makes of a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Numbers {
+    /// 64 bits or a double; its text where neither holds it
+    Double,
+    /// as `Double`, but its text where a double would round it
+    Exact,
+    /// its text
+    Raw,
+}
+
 struct Parser<'a> {
     text: &'a [u8],
     at: usize,
     /// `YYJSON_READ_NUMBER_AS_RAW`: every number kept as its text
-    numbers_as_raw: bool,
+    numbers: Numbers,
 }
 
 impl Parser<'_> {
@@ -309,7 +320,7 @@ impl Parser<'_> {
             }
         }
         let text = std::str::from_utf8(&self.text[start..self.at]).unwrap_or_default();
-        if self.numbers_as_raw {
+        if self.numbers == Numbers::Raw {
             return Ok(Json::Raw(text.to_string()));
         }
         // `YYJSON_READ_BIGNUM_AS_RAW`: an integer too big for 64 bits, or a real too big for a
@@ -325,10 +336,75 @@ impl Parser<'_> {
             return Ok(Json::Raw(text.to_string()));
         }
         match text.parse::<f64>() {
-            Ok(value) if value.is_finite() => Ok(Json::Real(value)),
+            Ok(value) if value.is_finite() && (self.numbers != Numbers::Exact || keeps_digits(text, value)) => {
+                Ok(Json::Real(value))
+            }
             _ => Ok(Json::Raw(text.to_string())),
         }
     }
+}
+
+/// Whether `value` is what the JSON number `text` says, as far as its digits go: the shortest text of `value` has the same
+/// digits and the same exponent.
+fn keeps_digits(text: &str, value: f64) -> bool {
+    use std::fmt::Write;
+
+    /// The shortest text of a double, such as `-2.2250738585072014e-308`.
+    struct Shortest([u8; 32], usize);
+    impl Write for Shortest {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            let end = self.1 + text.len();
+            self.0
+                .get_mut(self.1..end)
+                .ok_or(std::fmt::Error)?
+                .copy_from_slice(text.as_bytes());
+            self.1 = end;
+            Ok(())
+        }
+    }
+    /// The digits without the zeros around them, maybe with the point between them, and the power of ten of the first one.
+    fn parts(text: &str) -> Option<(&str, i64)> {
+        let (number, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+        let number = number.trim_start_matches('-');
+        let digits = number.trim_start_matches(['0', '.']);
+        if digits.is_empty() {
+            return Some((digits, 0));
+        }
+        let whole = number.find('.').unwrap_or(number.len());
+        let zeros = number[..number.len() - digits.len()]
+            .bytes()
+            .filter(|c| *c == b'0')
+            .count();
+        let first = i64::try_from(whole).ok()? - i64::try_from(zeros).ok()?;
+        Some((
+            digits.trim_end_matches(['0', '.']),
+            exponent.parse::<i64>().ok()?.checked_add(first)?,
+        ))
+    }
+    // a double keeps any 15 digits
+    if text.len() <= 16 && value.abs() >= f64::MIN_POSITIVE {
+        return true;
+    }
+    let Some((digits, exponent)) = parts(text) else {
+        return false;
+    };
+    // its shortest text has 17 digits at most
+    if digits.len() > 18 {
+        return false;
+    }
+    let mut shortest = Shortest([0; 32], 0);
+    if write!(shortest, "{value:e}").is_err() {
+        return false;
+    }
+    let shortest = std::str::from_utf8(&shortest.0[..shortest.1]).ok().and_then(parts);
+    let only_digits = |text: &str| -> [u8; 18] {
+        let mut out = [0; 18];
+        for (out, digit) in out.iter_mut().zip(text.bytes().filter(|c| *c != b'.')) {
+            *out = digit;
+        }
+        out
+    };
+    shortest.is_some_and(|(other, power)| power == exponent && only_digits(digits) == only_digits(other))
 }
 
 /// `yyjson_read` of one value, with nothing after it but space.
@@ -336,14 +412,23 @@ pub fn parse(text: &str) -> std::result::Result<Json, ParseError> {
     parse_with(text, false)
 }
 
+/// `parse`, but a number that a double would round is kept as its text, so that it can be written as it was.
+pub fn parse_exact(text: &str) -> std::result::Result<Json, ParseError> {
+    parse_all(text, Numbers::Exact)
+}
+
 /// `parse`, with `numbers_as_raw` every number kept as its text.
 pub fn parse_with(text: &str, numbers_as_raw: bool) -> std::result::Result<Json, ParseError> {
-    let (value, end) = parse_prefix_with(text.as_bytes(), 0, numbers_as_raw)?;
+    parse_all(text, if numbers_as_raw { Numbers::Raw } else { Numbers::Double })
+}
+
+fn parse_all(text: &str, numbers: Numbers) -> std::result::Result<Json, ParseError> {
     let mut parser = Parser {
         text: text.as_bytes(),
-        at: end,
-        numbers_as_raw: false,
+        at: 0,
+        numbers,
     };
+    let value = parser.value()?;
     parser.skip_space();
     if parser.at != text.len() {
         return parser.fail("unexpected content after document");
@@ -366,7 +451,7 @@ pub fn parse_prefix_with(
     let mut parser = Parser {
         text,
         at: start,
-        numbers_as_raw,
+        numbers: if numbers_as_raw { Numbers::Raw } else { Numbers::Double },
     };
     let value = parser.value()?;
     Ok((value, parser.at))
@@ -687,6 +772,13 @@ impl Clone for Json {
     }
 }
 
+/// The double that a number kept as its text stands for; `None` for a whole number, which is compared exactly.
+fn raw_real(text: &str) -> Option<f64> {
+    text.parse()
+        .ok()
+        .filter(|real: &f64| text.contains(['.', 'e', 'E']) && real.is_finite())
+}
+
 /// Equality without recursion.
 impl PartialEq for Json {
     fn eq(&self, other: &Self) -> bool {
@@ -699,6 +791,10 @@ impl PartialEq for Json {
                 (Json::Int(x), Json::Int(y)) if x == y => {}
                 (Json::Real(x), Json::Real(y)) if x == y => {}
                 (Json::Raw(x), Json::Raw(y)) | (Json::Str(x), Json::Str(y)) if x == y => {}
+                // spelled differently, as `1.50e-400` and `15e-401`, or `0.1` and `0.10000000000000000555`
+                (Json::Raw(x), Json::Raw(y)) if raw_real(x).is_some_and(|x| raw_real(y) == Some(x)) => {}
+                (Json::Real(real), Json::Raw(text)) | (Json::Raw(text), Json::Real(real))
+                    if raw_real(text) == Some(*real) => {}
                 (Json::Array(x), Json::Array(y)) if x.len() == y.len() => stack.extend(x.iter().zip(y)),
                 (Json::Object(x), Json::Object(y)) if x.len() == y.len() => {
                     for ((kx, vx), (ky, vy)) in x.iter().zip(y) {
