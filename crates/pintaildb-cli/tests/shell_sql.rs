@@ -75,6 +75,7 @@ fn getenv_is_refused_without_external_access() {
     let refused = "Permission Error: getenv is disabled through configuration";
     for (arguments, commands) in [
         (vec!["-safe"], vec!["SELECT getenv('SHELL_SQL_TEST');"]),
+        (vec![], vec![".safe_mode", "SELECT getenv('SHELL_SQL_TEST');"]),
         (
             vec![],
             vec![
