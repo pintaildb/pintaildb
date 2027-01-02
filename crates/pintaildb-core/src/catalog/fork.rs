@@ -290,6 +290,15 @@ impl TableCatalogEntry {
         })
     }
 
+    /// Whether the columns at `columns` are as in `before`, the same table as it was: what a foreign key to them needs.
+    fn keeps_columns(&self, before: &Self, columns: &[usize]) -> bool {
+        columns.iter().all(|column| {
+            let was = &before.columns[*column];
+            let now = self.columns.get(*column);
+            now.is_some_and(|now| now.name.eq_ignore_ascii_case(&was.name) && now.ty == was.ty)
+        })
+    }
+
     /// The keys of the table this one is a fork of, when they are those of this table too.
     pub(crate) fn inherited_keys(&self, rows: usize) -> Option<Vec<super::UniqueKeys>> {
         let origin = self.origin.as_ref()?;
@@ -455,6 +464,52 @@ fn same_table_entry(old: &TableOrView, new: &TableOrView) -> bool {
         }
         _ => false,
     }
+}
+
+/// A table of `tables` that wasn't in `saved` as it is, with a foreign key to one of `saved` that `others` no longer have
+/// so: the two, and what became of the second. Both sides started from `saved`.
+fn lost_parent<'a>(
+    saved: &'a BTreeMap<String, TableOrView>,
+    tables: &'a BTreeMap<String, TableOrView>,
+    others: &BTreeMap<String, TableOrView>,
+) -> Option<(&'a str, &'a str, &'static str)> {
+    for (name, entry) in tables {
+        let TableOrView::Table(child) = entry else { continue };
+        if saved.get(name).is_some_and(|old| same_table_entry(old, entry)) {
+            continue;
+        }
+        for constraint in &child.constraints {
+            // (one that references itself goes as a whole)
+            let TableConstraint::ForeignKey(ForeignKey {
+                referenced: Some(parent),
+                referenced_columns,
+                ..
+            }) = constraint
+            else {
+                continue;
+            };
+            // (one that isn't among them is as new as its child)
+            let parent = key(&parent.name);
+            let Some(old) = saved.get(&parent) else { continue };
+            let TableOrView::Table(before) = old else { continue };
+            let same = |entry: &TableOrView| matches!(entry, TableOrView::Table(t) if t.lineage == before.lineage);
+            let kept = others.get(&parent).is_some_and(|now| match now {
+                _ if same_table_entry(old, now) => true,
+                TableOrView::Table(table) => same(now) && table.keeps_columns(before, referenced_columns),
+                TableOrView::View(_) => false,
+            });
+            if !kept {
+                // one that was renamed is there under another name
+                let how = if others.values().any(same) {
+                    "altered"
+                } else {
+                    "dropped"
+                };
+                return Some((&child.name, &before.name, how));
+            }
+        }
+    }
+    None
 }
 
 fn map_changes<V>(
@@ -1019,6 +1074,7 @@ impl Fork {
         let entries = self.changed_entries();
         let changed: HashSet<&str> = entries.iter().map(|entry| entry.key.as_str()).collect();
         self.check_drops(&entries)?;
+        self.check_referenced_tables(&entries)?;
         let owners = self.sequence_owners()?;
         // the DEFERRED keys among the rows as the transaction leaves them, also of the tables it
         // created or altered; `prepare_table` checks the rows of others with them
@@ -1222,6 +1278,44 @@ impl Fork {
             }
         }
         Ok(found)
+    }
+
+    /// `AlterFKInfo` between transactions: a table that a new foreign key refers to is still there, whichever of the two
+    /// another transaction committed.
+    fn check_referenced_tables(&self, changes: &[ChangedEntry]) -> Result<()> {
+        // each looks at all tables: only a commit that adds something can add a foreign key, and only one that takes or
+        // changes something can take the table of another
+        let adds = changes.iter().any(|entry| !entry.dropped);
+        let takes = changes.iter().any(|entry| !entry.created);
+        if !adds && !takes {
+            return Ok(());
+        }
+        let own = self.catalog.schemas.read();
+        let live = self.database.schema_map();
+        // (the temporary tables are those of one session, and a foreign key stays in its schema)
+        for saved in self.base.iter().filter(|saved| saved.schema.key() != TEMP_SCHEMA) {
+            let name = saved.schema.key();
+            let (Some(own), Some(live)) = (own.get(&name), live.get(&name)) else {
+                continue;
+            };
+            let (own, live) = (own.tables.read(), live.tables.read());
+            let message = if adds && let Some((child, parent, how)) = lost_parent(&saved.tables, &own, &live) {
+                format!(
+                    "Failed to commit: The foreign key of table \"{child}\" refers to table \"{parent}\", but another \
+                     transaction has {how} this table"
+                )
+            } else if takes && let Some((child, parent, how)) = lost_parent(&saved.tables, &live, &own) {
+                let action = if how == "dropped" { "DROP" } else { "ALTER" };
+                format!(
+                    "Failed to commit: Could not commit {action} of table \"{parent}\" because another transaction has \
+                     committed table \"{child}\", which has a foreign key to it"
+                )
+            } else {
+                continue;
+            };
+            return Err(Error::new(ErrorKind::Transaction, message));
+        }
+        Ok(())
     }
 
     /// What was created, dropped or altered goes to the database.
