@@ -112,6 +112,7 @@ pub fn default_view_entries() -> &'static [Arc<ViewCatalogEntry>] {
                     column_comments: Vec::new(),
                     secure: false,
                     text_length: Default::default(),
+                    columns: Arc::default(),
                 }))
             })
             .collect();

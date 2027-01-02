@@ -41,6 +41,27 @@ pub(super) fn of_copied_index(statement: &Statement, error: Error) -> Error {
     }
 }
 
+/// Versions up to v0.3.0 exported a foreign key of a table of `one.two` with `REFERENCES two.pk`, only the last schema of
+/// the path. A table can only refer to one of its own schema, so that is the one meant, also beside a schema `two`.
+fn refer_to_own_schema(statement: &mut Statement) {
+    let Statement::CreateTable(info) = statement else {
+        return;
+    };
+    let own = &info.name.qualification;
+    for constraint in &mut info.constraints {
+        if let ast::Constraint::ForeignKey { schema: path, .. } = constraint
+            && !path.is_empty()
+            && own.len() > path.len()
+            && own[own.len() - path.len()..]
+                .iter()
+                .zip(path.iter())
+                .all(|(own, name)| own.eq_ignore_ascii_case(name))
+        {
+            path.clone_from(own);
+        }
+    }
+}
+
 /// `SanitizeExportIdentifier`: lower case letters, the rest underscores.
 fn sanitize(name: &str) -> String {
     name.chars()
@@ -640,6 +661,7 @@ impl ClientContext {
         let schema = read("schema.sql")?;
         let load = read("load.sql")?;
         let mut statements = pintaildb_parser::parse_ast(&schema)?;
+        statements.iter_mut().for_each(refer_to_own_schema);
         for statement in pintaildb_parser::parse_ast(&load)? {
             let Statement::Copy(mut copy) = statement else {
                 return Err(Error::new(
