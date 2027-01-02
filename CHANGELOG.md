@@ -105,6 +105,8 @@
   ([#513](https://github.com/pintaildb/pintaildb/pull/513)).
 - The shell no longer refuses a `MATCH_RECOGNIZE` whose pattern has a `?`, such as `PATTERN (a? b)`. It took the `?` for a
   parameter ([#505](https://github.com/pintaildb/pintaildb/pull/505)).
+- Views that list tables, columns or schemas, and live in attached databases, give the right list when one query reads views of several
+  databases. Until now one database could be listed twice, under the name of another that was missing.
 
 ## 0.4.3
 
