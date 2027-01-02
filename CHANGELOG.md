@@ -119,6 +119,10 @@
 
 ### Fixes
 
+- **Dropping a column of a table without rows, or changing its type, no longer makes the database file unreadable.** When such a
+  table had been saved before, the next save, also the one on closing, wrote a file that nothing could open, with all tables in
+  it. Versions up to 0.4.4 do this. Files broken this way open again now, with all their rows
+  ([#578](https://github.com/pintaildb/pintaildb/pull/578)).
 - **Large joins no longer leave out rows on more than 4 threads.** Without an error, inner, right and semi joins could lose rows
   that match, where the key is an `INTEGER`, `BIGINT` or `DATE` with values far apart and the smaller side has more than about
   262,000 rows. Database files aren't damaged, but tables filled by such a join since 0.1.4 can lack rows, and `UPDATE ... FROM`
