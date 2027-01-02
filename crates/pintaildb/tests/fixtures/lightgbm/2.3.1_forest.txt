@@ -1,0 +1,208 @@
+tree
+version=v3
+num_class=1
+num_tree_per_iteration=1
+label_index=0
+max_feature_idx=2
+objective=regression
+average_output
+feature_names=Column_0 Column_1 Column_2
+feature_infos=[-1.972967861064973:7.9799400093565858] [-1.9861665000100086:7.9927799392217107] [-1.9945403510300435:7.9980857811696531]
+tree_sizes=596 629 610 595
+
+Tree=0
+num_leaves=6
+num_cat=0
+split_feature=0 0 0 1 0
+split_gain=8777.92 1225.87 939.839 584.276 203.739
+threshold=4.4804673461566322 6.9622622471730669 2.6171565406040904 2.8138904229579009 5.3424157821966052
+decision_type=2 2 2 8 2
+left_child=2 4 3 -1 -2
+right_child=1 -3 -4 -5 -6
+leaf_value=4.9313743935028729 16.670549906923853 26.72042755720792 13.108039259454785 9.2750186184793719 20.525626221207474
+leaf_weight=60 29 27 34 64 26
+leaf_count=60 29 27 34 64 26
+internal_value=0 8.05741 -4.69423 -5.97134 5.34836
+internal_weight=0 82 158 124 55
+internal_count=240 82 158 124 55
+shrinkage=1
+
+
+Tree=1
+num_leaves=6
+num_cat=0
+split_feature=0 0 0 1 1
+split_gain=9490.24 1298.22 884.816 554.356 251.9
+threshold=4.8989664263448898 2.9567459974294312 6.7434394184989479 3.1227181662723376 4.3502937659590115
+decision_type=2 2 2 10 10
+left_child=1 3 -2 -1 -4
+right_child=2 -3 4 -5 -6
+leaf_value=5.5135011078054852 19.616010404229165 13.460415872458531 23.899348444342614 9.9050967403802481 29.603480524420739
+leaf_weight=74 42 46 16.000000000000004 47 14.999999999999998
+leaf_count=74 42 46 16 47 15
+internal_value=0 -4.20616 9.46245 -5.92526 13.5148
+internal_weight=0 167 73 121 31
+internal_count=240 167 73 121 31
+shrinkage=1
+
+
+Tree=2
+num_leaves=6
+num_cat=0
+split_feature=0 0 0 1 1
+split_gain=8986.18 1312.28 839.32 585.921 216.649
+threshold=4.8989664263448898 2.9567459974294312 6.7937812302752869 2.302592119424006 3.1227181662723376
+decision_type=2 2 2 8 8
+left_child=1 3 -2 -1 -4
+right_child=2 -3 4 -5 -6
+leaf_value=4.6906338606969182 19.642935493106538 13.98814915261808 24.063120634661004 9.2238121168812128 29.486160537050317
+leaf_weight=46 47 42 17 75 13.000000000000002
+leaf_count=46 47 42 17 75 13
+internal_value=0 -3.97246 9.13607 -5.64414 13.2685
+internal_weight=0 163 77 121 30
+internal_count=240 163 77 121 30
+shrinkage=1
+
+
+Tree=3
+num_leaves=6
+num_cat=0
+split_feature=0 0 0 1 1
+split_gain=10243.7 1520.21 663.861 587.566 232.726
+threshold=5.2051341290112036 2.8923809454261491 7.233056877239358 3.1227181662723376 1.5183255693789885
+decision_type=2 2 2 8 8
+left_child=1 3 -2 -1 -3
+right_child=2 4 -4 -5 -6
+leaf_value=5.3048378959859637 21.703529848945447 11.120913866427211 28.677375978827477 9.5115184913529092 15.698499992109578
+leaf_weight=69 39 18 21 64 29
+leaf_count=69 39 18 21 64 29
+internal_value=0 -4.0879 10.9998 -5.81549 0.80079
+internal_weight=0 180 60 133 47
+internal_count=240 180 60 133 47
+shrinkage=1
+
+
+end of trees
+
+feature importances:
+Column_0=13
+Column_1=7
+
+parameters:
+[boosting: rf]
+[objective: regression]
+[metric: l2]
+[tree_learner: serial]
+[device_type: cpu]
+[data: ]
+[valid: ]
+[num_iterations: 100]
+[learning_rate: 0.1]
+[num_leaves: 6]
+[num_threads: 1]
+[max_depth: -1]
+[min_data_in_leaf: 5]
+[min_sum_hessian_in_leaf: 0.001]
+[bagging_fraction: 0.6]
+[pos_bagging_fraction: 1]
+[neg_bagging_fraction: 1]
+[bagging_freq: 1]
+[bagging_seed: 18467]
+[feature_fraction: 1]
+[feature_fraction_bynode: 1]
+[feature_fraction_seed: 26500]
+[early_stopping_round: 0]
+[first_metric_only: 0]
+[max_delta_step: 0]
+[lambda_l1: 0]
+[lambda_l2: 0]
+[min_gain_to_split: 0]
+[drop_rate: 0.1]
+[max_drop: 50]
+[skip_drop: 0.5]
+[xgboost_dart_mode: 0]
+[uniform_drop: 0]
+[drop_seed: 6334]
+[top_rate: 0.2]
+[other_rate: 0.1]
+[min_data_per_group: 100]
+[max_cat_threshold: 32]
+[cat_l2: 10]
+[cat_smooth: 10]
+[max_cat_to_onehot: 4]
+[top_k: 20]
+[monotone_constraints: ]
+[feature_contri: ]
+[forcedsplits_filename: ]
+[forcedbins_filename: ]
+[refit_decay_rate: 0.9]
+[cegb_tradeoff: 1]
+[cegb_penalty_split: 0]
+[cegb_penalty_feature_lazy: ]
+[cegb_penalty_feature_coupled: ]
+[verbosity: -1]
+[max_bin: 255]
+[max_bin_by_feature: ]
+[min_data_in_bin: 3]
+[bin_construct_sample_cnt: 200000]
+[histogram_pool_size: -1]
+[data_random_seed: 41]
+[output_model: LightGBM_model.txt]
+[snapshot_freq: -1]
+[input_model: ]
+[output_result: LightGBM_predict_result.txt]
+[initscore_filename: ]
+[valid_data_initscores: ]
+[pre_partition: 0]
+[enable_bundle: 1]
+[max_conflict_rate: 0]
+[is_enable_sparse: 1]
+[sparse_threshold: 0.8]
+[use_missing: 1]
+[zero_as_missing: 0]
+[two_round: 0]
+[save_binary: 0]
+[header: 0]
+[label_column: ]
+[weight_column: ]
+[group_column: ]
+[ignore_column: ]
+[categorical_feature: ]
+[predict_raw_score: 0]
+[predict_leaf_index: 0]
+[predict_contrib: 0]
+[num_iteration_predict: -1]
+[pred_early_stop: 0]
+[pred_early_stop_freq: 10]
+[pred_early_stop_margin: 10]
+[convert_model_language: ]
+[convert_model: gbdt_prediction.cpp]
+[num_class: 1]
+[is_unbalance: 0]
+[scale_pos_weight: 1]
+[sigmoid: 1]
+[boost_from_average: 1]
+[reg_sqrt: 0]
+[alpha: 0.9]
+[fair_c: 1]
+[poisson_max_delta_step: 0.7]
+[tweedie_variance_power: 1.5]
+[max_position: 20]
+[lambdamart_norm: 1]
+[label_gain: ]
+[metric_freq: 1]
+[is_provide_training_metric: 0]
+[eval_at: ]
+[multi_error_top_k: 1]
+[num_machines: 1]
+[local_listen_port: 12400]
+[time_out: 120]
+[machine_list_filename: ]
+[machines: ]
+[gpu_platform_id: -1]
+[gpu_device_id: -1]
+[gpu_use_dp: 0]
+
+end of parameters
+
+pandas_categorical:null

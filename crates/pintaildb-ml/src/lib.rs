@@ -15,7 +15,7 @@
 //!   `_regression` for numbers, and `_predict` and `_proba` to use them,
 //! - `gradient_boosting(label, x)`, an aggregate that gives trees that each correct those before, with the same forms,
 //! - `kmeans(x, k)`, an aggregate that puts the rows into k groups, and `kmeans_predict(model, x)`,
-//! - `import_model(content)`, the model in a file of XGBoost, with `predict`, `predict_class` and `predict_proba` to use it,
+//! - `import_model(content)`, the model in a file of XGBoost or LightGBM, with `predict`, `predict_class` and `predict_proba` to use it,
 //! - `pca(x, k)`, an aggregate that gives the directions in which the rows vary most, and `pca_transform(model, x)`,
 //! - `fit_scaler(x)` and `scale(scaler, x)`, which bring inputs to the same size,
 //! - `r2_score` and `roc_auc`, aggregates that judge predictions,
@@ -38,6 +38,7 @@ mod imported;
 mod kmeans;
 mod label;
 mod lda;
+mod lightgbm;
 mod linear;
 mod logistic;
 mod macros;

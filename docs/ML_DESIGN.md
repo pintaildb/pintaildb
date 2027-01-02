@@ -481,6 +481,7 @@ src/pca.rs         pca, pca_transform
 src/bayes.rs       naive_bayes, naive_bayes_predict, naive_bayes_proba
 src/imported.rs    import_model, predict, predict_class, predict_proba
 src/xgboost.rs     the models that XGBoost saves
+src/lightgbm.rs    the models that LightGBM saves
 src/document.rs    JSON and UBJSON
 src/lda.rs         lda, lda_predict, lda_proba, lda_transform
 src/logistic.rs    logistic_regression, logistic_predict, logistic_proba
@@ -558,7 +559,7 @@ samples of 7. 9 needs the trees of 8.
 ## 11. Models from elsewhere
 
 Agreed on 2026-12-27. `import_model(content)` turns a file of another library into a model, a value as all others here. XGBoost
-is first; LightGBM, splits by category, and the trees and linear models of ONNX follow (§8). Neural networks are not planned, as
+is first, then LightGBM; splits by category, and the trees and linear models of ONNX follow (§8). Neural networks are not planned, as
 they need a whole runtime. What can't be reproduced is an error when importing, never a prediction that is a little wrong.
 
 - **Files** come from `read_blob`, which has the rules for access and reads S3 and HTTP. `import_model` opens nothing and finds
@@ -580,5 +581,11 @@ they need a whole runtime. What can't be reproduced is an error when importing, 
 - **Early stopping:** the rounds after the best one are left out, as XGBoost's scikit-learn classes do.
 - **Fields that the reader doesn't know** are an error, as they may change the predictions: XGBoost 3.4 saves a `dart` booster under the
   name `gbtree`, with the weights of its trees in one more field.
+- **LightGBM** compares DOUBLEs with `x <= t` and adds them up in the order of the trees, as `predict` does, so scores are the same to the
+  last bit. Its formats `v2` to `v4` (versions 2.1 to 4.7) differ only in fields that no prediction needs. Each split says what counts as
+  missing: NaN, or nothing if training had no missing value there, and then NaN is 0. The third kind, zeros (`zero_as_missing`), sends
+  values around 0 another way than the threshold says and is refused. A random forest gives the mean of its rounds, and `binary`
+  multiplies the score with its `sigmoid` before the link: the import puts both into the leaves. `multiclassova` has probabilities
+  that don't add up to 1, for which there is no link.
 - **Untrusted files:** every index is checked, each node must be reached once, nesting and lengths have limits, and `predict` checks
   again, as a STRUCT can be made by hand.
