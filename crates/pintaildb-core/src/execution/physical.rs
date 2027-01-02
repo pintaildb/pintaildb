@@ -14221,7 +14221,7 @@ mod tests {
         assert_eq!(steady(&of_one, 0.9), [true; 4], "{of_one:?}");
         // half of the rows of 2000 groups, and each of the others in two rows one after the other
         let logs = samples(&|row| {
-            if random(row) % 2 == 0 {
+            if random(row).is_multiple_of(2) {
                 random(row + (1 << 40)) % 2000
             } else {
                 2000 + row / 4
