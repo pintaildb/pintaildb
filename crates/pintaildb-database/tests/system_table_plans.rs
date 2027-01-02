@@ -124,3 +124,75 @@ fn the_catalogs_of_one_statement_are_listed_apart() {
     drop(context);
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+#[test]
+fn views_of_several_databases_list_each_database_once() {
+    let folder = std::env::temp_dir().join(format!("pintaildb_view_lists_{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut context = ClientContext::new(DatabaseInstance::new());
+    let names = ["one", "two", "three"];
+    for name in names {
+        let file = folder.join(format!("{name}.db")).display().to_string();
+        context.query(&format!("ATTACH '{file}' AS {name}")).unwrap();
+        context
+            .query(&format!("CREATE TABLE {name}.t_{name} (c_{name} INTEGER)"))
+            .unwrap();
+        for (view, column, list) in [
+            ("tables", "database_name || '.' || table_name", "pintaildb_tables()"),
+            (
+                "columns",
+                "database_name || '.' || column_name",
+                "pintaildb_columns() WHERE column_name LIKE 'c_%'",
+            ),
+            (
+                "schemas",
+                "database_name || '.' || schema_name",
+                "pintaildb_schemas() WHERE NOT internal",
+            ),
+            (
+                "views",
+                "database_name || '.' || view_name || column_count",
+                "pintaildb_views() WHERE NOT internal AND view_name = 'tables'",
+            ),
+            ("shown", "name", "(SHOW TABLES FROM two)"),
+        ] {
+            context
+                .query(&format!(
+                    "CREATE VIEW {name}.{view} AS SELECT string_agg({column}, ' ' ORDER BY {column}) AS l FROM {list}"
+                ))
+                .unwrap();
+        }
+    }
+    context
+        .query("CREATE TABLE m (c_m INTEGER); CREATE TEMP TABLE p (c_p INTEGER)")
+        .unwrap();
+    let mut check = |view: &str, expected: &str| {
+        for list in [vec!["one"], vec!["one", "two"], vec!["three", "one", "two"]] {
+            let parts: Vec<String> = list.iter().map(|name| format!("SELECT l FROM {name}.{view}")).collect();
+            let sql = parts.join(" UNION ALL ");
+            assert_eq!(rows(&mut context, &sql), vec![[expected]; list.len()], "{sql}");
+            // next to a table of the connection's own database
+            let sql = format!("SELECT l FROM ({sql}) LEFT JOIN m ON true");
+            assert_eq!(rows(&mut context, &sql), vec![[expected]; list.len()], "{sql}");
+        }
+        context.query("BEGIN; CREATE TABLE n (c_n INTEGER)").unwrap();
+        let sql = format!("SELECT x.l, y.l FROM one.{view} x, two.{view} y LEFT JOIN n ON true");
+        let found = rows(&mut context, &sql).concat();
+        context.query("ROLLBACK").unwrap();
+        found
+    };
+    let tables = "memory.m one.t_one temp.p three.t_three two.t_two";
+    let changed = "memory.m memory.n one.t_one temp.p three.t_three two.t_two";
+    assert_eq!(check("tables", tables), [changed, changed]);
+    let columns = "memory.c_m one.c_one temp.c_p three.c_three two.c_two";
+    let changed = "memory.c_m memory.c_n one.c_one temp.c_p three.c_three two.c_two";
+    assert_eq!(check("columns", columns), [changed, changed]);
+    let schemas = "memory.main one.main three.main two.main";
+    assert_eq!(check("schemas", schemas), [schemas, schemas]);
+    let views = "one.tables1 three.tables1 two.tables1";
+    assert_eq!(check("views", views), [views, views]);
+    let shown = "columns schemas shown t_two tables views";
+    assert_eq!(check("shown", shown), [shown, shown]);
+    drop(context);
+    let _ = std::fs::remove_dir_all(&folder);
+}

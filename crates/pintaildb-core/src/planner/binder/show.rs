@@ -623,11 +623,8 @@ impl Binder<'_> {
         listed: &ListedEntry,
         view: &crate::catalog::ViewCatalogEntry,
     ) -> Result<(Vec<String>, Vec<LogicalType>)> {
-        let current = self
-            .session
-            .as_ref()
-            .map_or_else(|| self.catalog.name.clone(), |session| session.database.clone());
-        let other = !listed.database.eq_ignore_ascii_case(&current) && !listed.database.eq_ignore_ascii_case("temp");
+        let current = self.database().unwrap_or(&self.catalog.name);
+        let other = !listed.database.eq_ignore_ascii_case(current) && !listed.database.eq_ignore_ascii_case("temp");
         self.only_listing(|binder| binder.view_columns_in(other.then_some(listed.database.as_str()), view))
     }
 
@@ -808,10 +805,7 @@ impl Binder<'_> {
             return self.bind_describe_query(table_ref, query);
         }
         if show.show_type == ShowType::ShowFrom {
-            let current = self
-                .session
-                .as_ref()
-                .map_or_else(|| self.catalog.name.clone(), |session| session.database.clone());
+            let current = self.database().unwrap_or(&self.catalog.name).to_string();
             let (mut catalog, mut schema) = (show.catalog.clone(), show.schema.clone());
             if schema.is_empty() {
                 std::mem::swap(&mut catalog, &mut schema);
@@ -1335,16 +1329,21 @@ impl Binder<'_> {
         if databases.is_empty() {
             add(&self.catalog.name, 1, self.catalog, true);
         }
-        // the catalog this binds against is that of the database statements run in, whose name only
-        // the session knows
-        let current = self
+        // the catalog this binds against is that of the database statements run in or, in a view of another, of the
+        // view's. The temporary schema is that of the statement
+        let own = self.database().unwrap_or(&self.catalog.name);
+        let statement = self
             .session
             .as_ref()
-            .map_or_else(|| self.catalog.name.clone(), |session| session.database.clone());
+            .filter(|session| !session.database.eq_ignore_ascii_case(own));
         for (index, database) in databases.iter().enumerate() {
             let oid = if index == 0 { 1 } else { index as i64 + 3 };
-            if database.name.eq_ignore_ascii_case(&current) {
-                add(&database.name, oid, self.catalog, true);
+            let in_statement = statement.filter(|session| session.database.eq_ignore_ascii_case(&database.name));
+            if database.name.eq_ignore_ascii_case(own) {
+                add(&database.name, oid, self.catalog, statement.is_none());
+            } else if let Some(catalog) = in_statement.and_then(|session| (session.attached_catalog)(&database.name)) {
+                // with what the transaction changed in it
+                add(&database.name, oid, &catalog, true);
             } else {
                 self.catalog
                     .with_database(&database.name, &mut |catalog| add(&database.name, oid, catalog, false));
