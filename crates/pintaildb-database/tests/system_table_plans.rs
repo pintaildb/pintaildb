@@ -360,4 +360,12 @@ fn lists_show_what_the_transaction_changed_in_any_database() {
     context.query("COMMIT").unwrap();
     check(&mut context, "one.y");
     assert_eq!(rows(&mut other, &tables), [["one.y two.t"]]);
+    // a database it only read stays as it was then, for the lists as for what can be read
+    context.query("BEGIN").unwrap();
+    assert_eq!(rows(&mut context, "SELECT count(*) FROM here, one.y"), [["0"]]);
+    other.query("CREATE TABLE one.z (i INTEGER)").unwrap();
+    check(&mut context, "one.y");
+    assert!(context.query("SELECT count(*) FROM here, one.z").is_err());
+    context.query("ROLLBACK").unwrap();
+    check(&mut context, "one.y one.z");
 }
