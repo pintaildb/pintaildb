@@ -16,7 +16,7 @@ use pintaildb_core::catalog::{
     DEFAULT_SCHEMA, TableCatalogEntry, TriggerCatalogEntry, TriggerEvent, TriggerForEach, TriggerTiming,
 };
 use pintaildb_core::planner::statement_names::{body_statement, referenced_names};
-use pintaildb_core::planner::trigger_scope::{self, RowScope, TransitionTable, TriggerScope};
+use pintaildb_core::planner::trigger_scope::{self, RowScope, TransitionTable, TriggerScope, UpdatedRows};
 use pintaildb_parser::ast::{QueryNode, QueryNodeKind, TableRef, TableRefKind};
 use std::sync::atomic::Ordering as AtomicOrdering2;
 
@@ -25,8 +25,10 @@ pub(super) struct TriggerTarget {
     pub schema: Arc<pintaildb_core::catalog::SchemaCatalogEntry>,
     pub table: Arc<TableCatalogEntry>,
     pub event: TriggerEvent,
-    /// UPDATE: the columns it sets
+    /// UPDATE: the columns it sets; also of an INSERT, in the rows that conflict
     pub set_columns: Vec<String>,
+    /// whether it is an INSERT that can update rows, which sets off the triggers for both
+    pub upserts: bool,
     /// what the statement calls the table
     pub alias: String,
 }
@@ -39,6 +41,12 @@ fn binder_error(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Binder, message)
 }
 
+/// Whether `insert` has an ON CONFLICT DO UPDATE, or is an INSERT OR REPLACE.
+fn updates_conflicts(insert: &pintaildb_parser::ast::InsertStatement) -> bool {
+    let action = insert.on_conflict.as_ref().map(|conflict| conflict.action);
+    action.is_some_and(|action| action != pintaildb_parser::ast::OnConflictAction::Nothing)
+}
+
 /// The table a body writes and the events it causes there: (qualification, name, events).
 fn body_target(action: &QueryNode) -> Option<(Vec<String>, String, Vec<TriggerEvent>)> {
     let base = |table: &TableRef| match &table.kind {
@@ -49,7 +57,11 @@ fn body_target(action: &QueryNode) -> Option<(Vec<String>, String, Vec<TriggerEv
         QueryNodeKind::Insert(insert) => Some((
             insert.table.qualification.clone(),
             insert.table.name.clone(),
-            vec![TriggerEvent::Insert],
+            if updates_conflicts(insert) {
+                vec![TriggerEvent::Insert, TriggerEvent::Update]
+            } else {
+                vec![TriggerEvent::Insert]
+            },
         )),
         QueryNodeKind::Update(update) => base(&update.table).map(|(q, n)| (q, n, vec![TriggerEvent::Update])),
         QueryNodeKind::Delete(delete) => base(&delete.table).map(|(q, n)| (q, n, vec![TriggerEvent::Delete])),
@@ -62,6 +74,11 @@ fn body_target(action: &QueryNode) -> Option<(Vec<String>, String, Vec<TriggerEv
         }),
         _ => None,
     }
+}
+
+/// Whether `trigger` reads the rows that an UPDATE changed.
+fn reads_updated_rows(trigger: &TriggerCatalogEntry) -> bool {
+    trigger.event == TriggerEvent::Update && !(trigger.referencing_new.is_empty() && trigger.referencing_old.is_empty())
 }
 
 /// The columns `columns` of `result`, named `names`.
@@ -188,11 +205,23 @@ impl ClientContext {
         let TableOrView::Table(table) = schema.get_entry(&name.name)? else {
             return None;
         };
+        let (set_columns, upserts) = match statement {
+            Statement::Insert(insert) if updates_conflicts(insert) => {
+                let set_info = insert.on_conflict.as_ref().and_then(|c| c.set_info.as_ref());
+                let replaced = || {
+                    let columns = pintaildb_core::planner::binder::replaced_columns(insert, &table);
+                    columns.into_iter().map(|c| table.columns[c].name.clone()).collect()
+                };
+                (set_info.map_or_else(replaced, |set| set.columns.clone()), true)
+            }
+            _ => (set_columns, false),
+        };
         Some(TriggerTarget {
             schema,
             table,
             event,
             set_columns,
+            upserts,
             alias,
         })
     }
@@ -219,14 +248,14 @@ impl ClientContext {
             return Ok(None);
         }
         let fires = |trigger: &TriggerCatalogEntry| {
-            trigger.event == target.event
+            (trigger.event == target.event || (target.upserts && trigger.event == TriggerEvent::Update))
                 && (trigger.columns.is_empty()
                     || trigger
                         .columns
                         .iter()
                         .any(|c| target.set_columns.iter().any(|s| s.eq_ignore_ascii_case(c))))
         };
-        let triggers: Vec<Arc<TriggerCatalogEntry>> = target
+        let mut triggers: Vec<Arc<TriggerCatalogEntry>> = target
             .schema
             .triggers_on(&target.table.name)
             .into_iter()
@@ -235,6 +264,8 @@ impl ClientContext {
         if triggers.is_empty() {
             return Ok(None);
         }
+        // around an upsert, as in PostgreSQL: BEFORE INSERT, BEFORE UPDATE, AFTER UPDATE, AFTER INSERT
+        triggers.sort_by_key(|t| (t.event == TriggerEvent::Update) == (t.timing == TriggerTiming::Before));
         let row_triggers: Vec<_> = triggers
             .iter()
             .filter(|t| t.for_each == TriggerForEach::Row && t.timing == TriggerTiming::After)
@@ -289,14 +320,10 @@ impl ClientContext {
                 ));
             }
         }
-        if let Statement::Insert(insert) = statement
-            && insert
-                .on_conflict
-                .as_ref()
-                .is_some_and(|c| c.action != pintaildb_parser::ast::OnConflictAction::Nothing)
-            && triggers
-                .iter()
-                .any(|t| t.timing == TriggerTiming::After && !t.referencing_new.is_empty())
+        if target.upserts
+            && triggers.iter().any(|t| {
+                t.event == TriggerEvent::Insert && t.timing == TriggerTiming::After && !t.referencing_new.is_empty()
+            })
         {
             return Err(not_implemented(
                 "ON CONFLICT DO UPDATE is not yet supported with REFERENCING NEW TABLE AS triggers",
@@ -338,7 +365,12 @@ impl ClientContext {
         for trigger in statement_triggers(TriggerTiming::Before) {
             self.run_body(trigger, None)?;
         }
-        let after: Vec<_> = triggers.iter().filter(|t| t.timing == TriggerTiming::After).collect();
+        // (what an upsert updates comes from itself, for the triggers of UPDATE)
+        let updated = (target.upserts && triggers.iter().any(|t| reads_updated_rows(t))).then(Default::default);
+        let after: Vec<_> = triggers
+            .iter()
+            .filter(|t| t.timing == TriggerTiming::After && t.event == target.event)
+            .collect();
         let row_rows = after.iter().any(|t| t.for_each == TriggerForEach::Row);
         let wants_new = row_rows || after.iter().any(|t| !t.referencing_new.is_empty());
         let wants_old = row_rows || after.iter().any(|t| !t.referencing_old.is_empty());
@@ -396,10 +428,11 @@ impl ClientContext {
                 result,
                 Some(rows),
                 old_update,
+                None,
                 true,
             );
         }
-        let result = self.run_statement(&base)?;
+        let result = trigger_scope::with_updated_rows(updated.clone(), || self.run_statement(&base))?;
         let (result, rows) = if captures {
             let total = result.names.len();
             let user = total - stored;
@@ -411,7 +444,15 @@ impl ClientContext {
             (result, None)
         };
         self.after_base(
-            statement, target, triggers, returning, result, rows, old_update, captures,
+            statement,
+            target,
+            triggers,
+            returning,
+            result,
+            rows,
+            old_update,
+            updated.as_deref(),
+            captures,
         )
     }
 
@@ -426,6 +467,7 @@ impl ClientContext {
         result: MaterializedQueryResult,
         rows: Option<MaterializedQueryResult>,
         old_update: Option<MaterializedQueryResult>,
+        updated: Option<&UpdatedRows>,
         captures: bool,
     ) -> Result<MaterializedQueryResult> {
         let statement_triggers = |timing| {
@@ -438,11 +480,23 @@ impl ClientContext {
             TriggerEvent::Insert | TriggerEvent::Update => (rows, old_update),
             TriggerEvent::Delete => (None, rows),
         };
+        let (updated_old, updated_new) = match updated {
+            Some(updated) => (
+                Some(self.updated_rows(target, updated.before.lock().take())?),
+                Some(self.updated_rows(target, updated.after.lock().take())?),
+            ),
+            None => (None, None),
+        };
         for trigger in statement_triggers(TriggerTiming::After) {
+            let (new_rows, old_rows) = if trigger.event == target.event {
+                (&new_rows, &old_rows)
+            } else {
+                (&updated_new, &updated_old)
+            };
             let mut scope = TriggerScope::default();
             for (alias, rows) in [
-                (&trigger.referencing_new, &new_rows),
-                (&trigger.referencing_old, &old_rows),
+                (&trigger.referencing_new, new_rows),
+                (&trigger.referencing_old, old_rows),
             ] {
                 if alias.is_empty() {
                     continue;
@@ -502,6 +556,22 @@ impl ClientContext {
             });
         }
         Ok(result)
+    }
+
+    /// Rows of the table that an upsert updated, with the generated columns; none if it had no row to look at.
+    fn updated_rows(
+        &mut self,
+        target: &TriggerTarget,
+        rows: Option<ColumnDataCollection>,
+    ) -> Result<MaterializedQueryResult> {
+        let types = target.table.types();
+        let stored = MaterializedQueryResult {
+            memory: None,
+            names: target.table.columns.iter().map(|c| c.name.clone()).collect(),
+            collection: rows.unwrap_or_else(|| ColumnDataCollection::new(types.clone())).into(),
+            types,
+        };
+        self.logical_rows(&target.table, stored)
     }
 
     fn count_rows(&mut self, target: &TriggerTarget) -> Result<u64> {

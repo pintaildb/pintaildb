@@ -113,6 +113,9 @@
   they are applied in the order of the input. The new values are also no longer calculated for rows that the `WHERE` leaves out,
   and upserts that update many rows take about half the time
   ([#550](https://github.com/pintaildb/pintaildb/pull/550)).
+- `INSERT ... ON CONFLICT DO UPDATE` and `INSERT OR REPLACE` now set off the `UPDATE` triggers of the table too. Before, rows were
+  updated without them, so a trigger that logs changes missed these
+  ([#PR](https://github.com/pintaildb/pintaildb/pull/PR)).
 - **A database no longer breaks when one transaction drops a table while another adds a foreign key to it.** The second to commit
   now fails with an error that names both tables. Before, every statement after that could fail until a restart, or the file did not
   open again. Most such files open now, with the dropped table still in them

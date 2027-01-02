@@ -48,6 +48,7 @@ mod merge;
 mod on_conflict;
 mod parquet;
 mod pivot;
+pub use on_conflict::replaced_columns;
 pub use pivot::has_subquery;
 pub mod read_pintaildb;
 mod search_path;

@@ -59,6 +59,9 @@ statement;
 | `FOR EACH ROW` | once for each row that changes, see [below](#for-each-row) |
 | `statement` | one `INSERT`, `UPDATE`, `DELETE` or `MERGE INTO`, which can start with `WITH` |
 
+An `INSERT` with `ON CONFLICT DO UPDATE`, and an `INSERT OR REPLACE`, set off the triggers for `INSERT` and those for
+`UPDATE`, whether or not a row conflicts. The triggers for `UPDATE` see the rows that were updated, each once.
+
 A trigger belongs to its table. Two tables can have triggers of the same name, but one table can't, even for different
 kinds of changes.
 
@@ -280,7 +283,8 @@ These give an error, most of them already at `CREATE TRIGGER`:
 - **Loops:** a trigger can't write to its own table, neither directly nor through the triggers of other tables.
 - **`MERGE INTO` a table with triggers.** A trigger's own statement can be a `MERGE INTO`, if the table it writes has none.
 - **Other databases:** a trigger can only use tables of the database that its table is in.
-- **`ON CONFLICT DO UPDATE`** into a table that has a trigger with `NEW TABLE AS`.
+- **`ON CONFLICT DO UPDATE`** and `INSERT OR REPLACE` into a table that has an `AFTER INSERT` trigger with
+  `NEW TABLE AS`. In an `AFTER UPDATE` trigger it works.
 - **`BEFORE` triggers** can't read the rows that are about to change.
 - **Older files:** a database file written for a storage version before 2.0 can't hold triggers. See
   [Storage versions](../storage/file.md#storage-versions).
