@@ -53,7 +53,6 @@ fn unify_kind(leaf: &Leaf) -> UnifyKind {
             Convert::U32 | Convert::U64 => UnifyKind::Unsigned,
             Convert::TimestampSec => UnifyKind::TimestampSec,
             Convert::TimeTz => UnifyKind::TimeTz,
-            Convert::Double => UnifyKind::Double,
             Convert::F32 => UnifyKind::Float,
             Convert::F64 => UnifyKind::Double,
             Convert::Bytes | Convert::Text => match leaf.schema.ty.id() {
@@ -62,7 +61,7 @@ fn unify_kind(leaf: &Leaf) -> UnifyKind {
                 _ => UnifyKind::Null,
             },
             Convert::Uuid => UnifyKind::Uuid,
-            Convert::Int96 { .. } | Convert::Interval => UnifyKind::Null,
+            Convert::Int96 { .. } | Convert::Interval | Convert::Wide => UnifyKind::Null,
         },
     }
 }

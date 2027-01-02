@@ -143,6 +143,8 @@ pub enum StoredEntry {
         comment: Option<String>,
         column_comments: Vec<(String, String)>,
         secure: bool,
+        /// the columns of its query, if the file says them
+        columns: Option<crate::catalog::ViewColumns>,
     },
     Macro {
         schema: String,
@@ -300,9 +302,20 @@ pub fn read_catalog(buffer: &BufferManager) -> Result<StoredCatalog> {
         catalog.entries.push(match entry {
             Pending::Done(entry) => entry,
             Pending::Table(mut table, pointer) => {
-                (table.row_groups, table.column_statistics, table.table_blocks) =
-                    read_row_groups(buffer, &mut chains, pointer, &table.columns)?;
-                table.table_pointer = pointer;
+                // (what can't be read from the disk, or has a wrong checksum, is an error in any case)
+                chains.at(buffer, pointer)?;
+                let read = read_row_groups(buffer, &mut chains, pointer, &table.columns);
+                // Versions up to 0.4.4 kept, on a checkpoint, the list of a table without rows as it was when an ALTER had
+                // changed its columns, and what the list says of those before can't be read. Without rows, there is
+                // nothing in it that is needed: the next checkpoint writes another.
+                let of_other_columns = match &read {
+                    Ok((groups, statistics, _)) => groups.is_empty() && statistics.len() != table.columns.len(),
+                    Err(_) => true,
+                };
+                if table.total_rows > 0 || !of_other_columns {
+                    (table.row_groups, table.column_statistics, table.table_blocks) = read?;
+                    table.table_pointer = pointer;
+                }
                 StoredEntry::Table(table)
             }
         });
@@ -498,16 +511,24 @@ pub(super) fn convert_entry(info: g::CreateInfo, stand_ins: bool) -> Result<Conv
             StoredEntry::Index(Box::new(convert::create_index(&schema, stored)?), comment, None)
         }
         g::CreateInfoKind::CreateViewInfo(stored) => {
-            // `CreateViewInfo`: by name, or (before v1.5.0) in the order of the names
+            // (versions before v0.10 stored the names as the aliases)
+            let names = match stored.names.is_empty() {
+                true => stored.aliases.clone(),
+                false => stored.names,
+            };
+            // `CreateViewInfo`: by name, or (before v1.5.0) in the order of the names. The names are those of the query;
+            // here a comment has the name that the view shows (`ViewCatalogEntry::ResolveColumnName`)
+            let shown = |at: usize| stored.aliases.get(at).unwrap_or(&names[at]).clone();
             let mut column_comments = Vec::new();
             for (name, comment) in stored.column_comments_map {
                 if let Some(comment) = text(Some(comment))? {
-                    column_comments.push((name, comment));
+                    let at = names.iter().position(|n| n.eq_ignore_ascii_case(&name));
+                    column_comments.push((at.map_or(name, shown), comment));
                 }
             }
-            for (name, comment) in stored.names.iter().zip(stored.column_comments) {
+            for (at, comment) in stored.column_comments.into_iter().enumerate().take(names.len()) {
                 if let Some(comment) = text(Some(comment))? {
-                    column_comments.push((name.clone(), comment));
+                    column_comments.push((shown(at), comment));
                 }
             }
             let (query, aliases) = match convert::select_statement(stored.query) {
@@ -525,6 +546,12 @@ pub(super) fn convert_entry(info: g::CreateInfo, stand_ins: bool) -> Result<Conv
                 comment: entry_comment,
                 column_comments,
                 secure: stored.security_type == Some(g::enums::view_security_type::SECURE_VIEW),
+                columns: (!names.is_empty() && names.len() == stored.types.len()).then_some(
+                    crate::catalog::ViewColumns {
+                        names,
+                        types: stored.types,
+                    },
+                ),
             }
         }
         g::CreateInfoKind::CreateMacroInfo(stored) => {

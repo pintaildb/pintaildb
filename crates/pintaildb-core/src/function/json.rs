@@ -34,7 +34,7 @@ pub fn is_json_type(ty: &LogicalType) -> bool {
 pub use pintaildb_common::json::*;
 
 fn parsed(text: &str) -> Result<Json> {
-    parse(text).map_err(|e| invalid(parse_error_text(text, &e)))
+    parse_exact(text).map_err(|e| invalid(parse_error_text(text, &e)))
 }
 
 /// `JSONPathElement`
@@ -396,9 +396,8 @@ where
     }
     let ty = value.logical_type();
     if is_json_type(ty) {
-        return Ok(
-            parse(&value.try_to_string()?).unwrap_or_else(|_| Json::Raw(value.try_to_string().unwrap_or_default()))
-        );
+        return Ok(parse_exact(&value.try_to_string()?)
+            .unwrap_or_else(|_| Json::Raw(value.try_to_string().unwrap_or_default())));
     }
     if let (LogicalTypeId::Variant, ValueData::Bytes(bytes)) = (ty.id(), value.data()) {
         return variant_node_to_json(&pintaildb_common::variant::VariantNode::decode(bytes)?);

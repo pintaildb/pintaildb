@@ -48,6 +48,10 @@ pub fn command_arguments(conn: Option<&mut Connection>, line: &str) -> Vec<Compl
     // options (`--csv`) are not counted
     let typed = &rest[..rest.len() - word.len()];
     let before = typed.split_whitespace().filter(|word| !word.starts_with('-')).count();
+    if matches!(command, "run" | "save") && before == 0 {
+        let names = crate::saved::folder().map_or_else(Vec::new, |folder| crate::saved::names(&folder));
+        return named(names, word, word_start);
+    }
     let Some(argument) = argument(command, before) else {
         return Vec::new();
     };

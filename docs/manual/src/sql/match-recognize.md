@@ -99,13 +99,9 @@ after `MATCH_RECOGNIZE` filters the matches. Without `ORDER BY`, the order of th
 | `{- a -}` | as `a`, but `ALL ROWS PER MATCH` leaves these rows out |
 
 Repetitions take as many rows as they can. With another `?` behind them (`a*?`, `a+?`, `a{2,4}?`), they take as few as they
-can.
-
-In the shell, a pattern with a `?` has to be run with `PREPARE` and `EXECUTE` for now, as the shell takes the `?` for a
-[parameter](other.md#prepare-execute-and-deallocate). For `a?`, you can also write `a{0,1}`:
+can. Here each match takes two days, the fewest that fit:
 
 ```sql
-PREPARE two_days AS
 SELECT *
 FROM prices MATCH_RECOGNIZE (
     PARTITION BY symbol
@@ -114,7 +110,6 @@ FROM prices MATCH_RECOGNIZE (
     PATTERN (any_day{2,4}?)
     DEFINE any_day AS true
 );
-EXECUTE two_days;
 ```
 
 ```text

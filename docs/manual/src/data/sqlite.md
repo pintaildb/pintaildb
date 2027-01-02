@@ -3,7 +3,7 @@
 PintailDB reads SQLite database files directly, without a copy and without SQLite installed. You can query
 their tables, join them with your own, and load them into a PintailDB database. It never writes to them.
 
-Version 0.4.3 doesn't have this yet; it comes with a later version.
+Version 0.4.4 doesn't have this yet; it comes with a later version.
 
 The examples use a small SQLite file, made with Python:
 

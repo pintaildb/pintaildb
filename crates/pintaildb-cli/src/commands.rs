@@ -25,6 +25,8 @@ struct Command {
     /// the option list `.help` prints under the command; `None` (`nullptr`) hides the command
     /// from `.help`
     extra_description: Option<&'static str>,
+    /// whether it does anything; the others are only accepted, and neither `.help` nor Tab names them
+    works: bool,
 }
 
 const fn cmd(
@@ -44,6 +46,15 @@ const fn cmd(
         description,
         match_size,
         extra_description,
+        works: true,
+    }
+}
+
+/// A command that the shell knows but that does nothing yet.
+const fn without_effect(command: Command) -> Command {
+    Command {
+        works: false,
+        ..command
     }
 }
 
@@ -62,7 +73,7 @@ const COMMANDS: &[Command] = &[
         0,
         Some(""),
     ),
-    cmd(
+    without_effect(cmd(
         "auto_format",
         2,
         Some(unsupported),
@@ -70,7 +81,7 @@ const COMMANDS: &[Command] = &[
         "Automatically format SQL before execution.  Default OFF",
         3,
         Some(""),
-    ),
+    )),
     cmd(
         "bail",
         2,
@@ -80,7 +91,7 @@ const COMMANDS: &[Command] = &[
         3,
         Some(""),
     ),
-    cmd(
+    without_effect(cmd(
         "binary",
         2,
         Some(unsupported),
@@ -88,7 +99,7 @@ const COMMANDS: &[Command] = &[
         "Turn binary output on or off.  Default OFF",
         3,
         Some(""),
-    ),
+    )),
     cmd(
         "cd",
         2,
@@ -116,7 +127,7 @@ const COMMANDS: &[Command] = &[
         0,
         Some(""),
     ),
-    cmd(
+    without_effect(cmd(
         "connect_command",
         0,
         None,
@@ -124,7 +135,7 @@ const COMMANDS: &[Command] = &[
         "Set the command executed by -connect",
         0,
         Some("Placeholders of the form {parameter|default} are replaced by the -host/-port/-token arguments"),
-    ),
+    )),
     cmd(
         "comment",
         2,
@@ -255,7 +266,7 @@ const COMMANDS: &[Command] = &[
         2,
         Some(show_files),
         "PATTERN",
-        "List how the files matching PATTERN differ in their columns",
+        "List the files matching PATTERN and how their columns differ",
         0,
         Some(""),
     ),
@@ -329,7 +340,9 @@ const COMMANDS: &[Command] = &[
         "?N?",
         "Show the command history with syntax highlighting",
         0,
-        Some("If N is given, only the last N entries are shown.\n.edit N opens entry N in an editor."),
+        Some(
+            "If N is given, only the last N entries are shown.\n.edit N opens entry N in an editor.\nshell_history() gives the entries to a query.",
+        ),
     ),
     cmd(
         "import",
@@ -397,11 +410,11 @@ const COMMANDS: &[Command] = &[
         2,
         Some(toggle_log),
         "FILE|off",
-        "Turn logging on or off.  FILE can be stderr/stdout",
+        "Log each statement to FILE, or turn that off.  FILE can be stderr/stdout",
         0,
-        Some(""),
+        Some("A line says when the statement started, how long it took, what it was and how it ended."),
     ),
-    cmd(
+    without_effect(cmd(
         "manual",
         2,
         None,
@@ -412,8 +425,8 @@ const COMMANDS: &[Command] = &[
             "Displays the signatures, descriptions and examples of all overloads of FUNCTION.\n",
             "FUNCTION may be qualified: [database.][schema.]function."
         )),
-    ),
-    cmd(
+    )),
+    without_effect(cmd(
         "maxbytes",
         0,
         Some(unsupported),
@@ -421,8 +434,8 @@ const COMMANDS: &[Command] = &[
         "Sets the maximum number of bytes of rows for display (0 = all). Only for markdown mode in -agent mode.",
         0,
         Some(""),
-    ),
-    cmd(
+    )),
+    without_effect(cmd(
         "maxcellwidth",
         0,
         Some(unsupported),
@@ -430,7 +443,7 @@ const COMMANDS: &[Command] = &[
         "Sets the maximum number of characters per cell (0 = all). Only for markdown mode in -agent mode.",
         0,
         Some(""),
-    ),
+    )),
     cmd(
         "maxrows",
         0,
@@ -469,7 +482,7 @@ const COMMANDS: &[Command] = &[
             "elements\n\ttrash\tNo output"
         )),
     ),
-    cmd(
+    without_effect(cmd(
         "multiline",
         1,
         None,
@@ -477,7 +490,7 @@ const COMMANDS: &[Command] = &[
         "Sets the render mode to multi-line",
         0,
         Some(""),
-    ),
+    )),
     cmd(
         "nullvalue",
         2,
@@ -546,7 +559,7 @@ const COMMANDS: &[Command] = &[
         3,
         Some(""),
     ),
-    cmd(
+    without_effect(cmd(
         "progress_bar",
         0,
         Some(unsupported),
@@ -554,7 +567,7 @@ const COMMANDS: &[Command] = &[
         "Configure the progress bar display",
         0,
         Some("OPTIONS:\n\t--add [COMPONENT]\tAdd a component to the progress bar\n\t--clear\tClear all components"),
-    ),
+    )),
     cmd(
         "prompt",
         0,
@@ -578,7 +591,7 @@ const COMMANDS: &[Command] = &[
         3,
         Some(""),
     ),
-    cmd(
+    without_effect(cmd(
         "read_line_version",
         2,
         Some(unsupported),
@@ -586,7 +599,7 @@ const COMMANDS: &[Command] = &[
         "Sets the library used for processing interactive input",
         0,
         Some(""),
-    ),
+    )),
     cmd(
         "render_completion",
         2,
@@ -596,7 +609,7 @@ const COMMANDS: &[Command] = &[
         0,
         Some(""),
     ),
-    cmd(
+    without_effect(cmd(
         "render_errors",
         2,
         Some(unsupported),
@@ -604,13 +617,22 @@ const COMMANDS: &[Command] = &[
         "Toggle rendering of errors in the shell on/off",
         0,
         Some(""),
-    ),
+    )),
     cmd(
         "rows",
         1,
         Some(set_rows),
         "",
         "Row-wise rendering of query results (default)",
+        0,
+        Some(""),
+    ),
+    cmd(
+        "run",
+        0,
+        Some(crate::saved::run),
+        "?NAME?",
+        "Run the query saved as NAME, or list the saved queries",
         0,
         Some(""),
     ),
@@ -624,6 +646,18 @@ const COMMANDS: &[Command] = &[
         Some(""),
     ),
     cmd(
+        "save",
+        0,
+        Some(crate::saved::save),
+        "?OPTIONS? NAME",
+        "Save the last statement as NAME, for .run",
+        0,
+        Some(concat!(
+            "Options:\n\t--replace\tOverwrite the query that has this name\n\t--delete\tDelete it\n",
+            "The queries are files in ~/.pintaildb_queries, or in the folder that\nPINTAILDB_QUERIES names."
+        )),
+    ),
+    cmd(
         "separator",
         0,
         Some(set_separator),
@@ -632,7 +666,7 @@ const COMMANDS: &[Command] = &[
         0,
         Some(""),
     ),
-    cmd(
+    without_effect(cmd(
         "serve_command",
         0,
         None,
@@ -640,7 +674,7 @@ const COMMANDS: &[Command] = &[
         "Set the command executed by -serve",
         0,
         Some("Placeholders of the form {parameter|default} are replaced by the -host/-port/-token arguments"),
-    ),
+    )),
     cmd(
         "schema",
         0,
@@ -672,7 +706,7 @@ const COMMANDS: &[Command] = &[
         0,
         Some(""),
     ),
-    cmd(
+    without_effect(cmd(
         "singleline",
         1,
         None,
@@ -680,7 +714,7 @@ const COMMANDS: &[Command] = &[
         "Sets the render mode to single-line",
         0,
         Some(""),
-    ),
+    )),
     cmd(
         "startup_text",
         2,
@@ -744,9 +778,17 @@ const COMMANDS: &[Command] = &[
         0,
         Some(""),
     ),
-    cmd("ui_command", 0, None, "[command]", "Set the UI command", 0, Some("")),
+    without_effect(cmd(
+        "ui_command",
+        0,
+        None,
+        "[command]",
+        "Set the UI command",
+        0,
+        Some(""),
+    )),
     cmd("version", 1, Some(show_version), "", "Show the version", 0, Some("")),
-    cmd(
+    without_effect(cmd(
         "web",
         1,
         None,
@@ -754,7 +796,7 @@ const COMMANDS: &[Command] = &[
         "Open the last query profile (EXPLAIN ANALYZE) in a web browser",
         0,
         Some(""),
-    ),
+    )),
     cmd(
         "width",
         0,
@@ -855,6 +897,7 @@ fn split_arguments(line: &str) -> Vec<String> {
 pub fn metadata_completions(line: &str) -> Vec<String> {
     COMMANDS
         .iter()
+        .filter(|command| command.works)
         .map(|command| format!(".{}", command.name))
         .filter(|name| name.starts_with(line))
         .collect()
@@ -875,7 +918,8 @@ fn find_command(name: &str) -> Result<&'static Command, String> {
         }
         return Ok(command);
     }
-    let names: Vec<String> = COMMANDS.iter().map(|c| format!(".{}", c.name)).collect();
+    let working = COMMANDS.iter().filter(|command| command.works);
+    let names: Vec<String> = working.map(|command| format!(".{}", command.name)).collect();
     let candidates = pintaildb_common::string_util::candidates_error_message(&names, name, "Did you mean");
     Err(format!(
         "Unknown Command Error: Unrecognized command '{name}'\n{candidates}\nRun '.help' for more information."
@@ -906,6 +950,10 @@ pub fn do_meta_command(shell: &mut Shell, line: &str) -> MetaOutcome {
                 }
                 Some(run) if command.argument_count == 0 || command.argument_count == args.len() => {
                     result = run(shell, &args);
+                    // (a script goes on without a word, as it may be made for another version)
+                    if !command.works && result == CommandResult::Success && shell.history.is_some() {
+                        shell.eprint(&format!(".{} has no effect in this version\n", command.name));
+                    }
                 }
                 Some(_) => {}
             }
@@ -1322,7 +1370,7 @@ fn show_help(shell: &mut Shell, args: &[String]) -> CommandResult {
 
 /// `ShouldPrintCommand`.
 fn should_print_command(command: &Command, glob_pattern: &str) -> bool {
-    if command.extra_description.is_none() || command.description.contains("DEPRECATED") {
+    if !command.works || command.extra_description.is_none() || command.description.contains("DEPRECATED") {
         return false;
     }
     glob_pattern.is_empty()
@@ -1586,7 +1634,8 @@ fn show_summary(shell: &mut Shell, args: &[String]) -> CommandResult {
     }
 }
 
-/// `.files PATTERN`: how many files there are, and each column that not all of them have with the same type.
+/// `.files PATTERN`: the files there are, and each column that not all of them have with the same type. A file whose
+/// columns can't be told is listed with the reason.
 fn show_files(shell: &mut Shell, args: &[String]) -> CommandResult {
     let pattern = &args[1];
     let mut first_column = |query: String| -> Result<Vec<(String, String)>, String> {
@@ -1608,41 +1657,46 @@ fn show_files(shell: &mut Shell, args: &[String]) -> CommandResult {
     let listed = first_column(format!(
         "SELECT file FROM glob({}) ORDER BY file",
         quoted_string(pattern)
-    ))
-    .and_then(|files| {
-        let paths: Vec<String> = files.into_iter().map(|(path, _)| path).collect();
-        let columns = paths
-            .iter()
-            .map(|path| first_column(format!("DESCRIBE FROM {}", quoted_string(path))))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((paths, columns))
-    });
-    let (paths, columns) = match listed {
-        Ok(listed) => listed,
+    ));
+    let files: Vec<String> = match listed {
+        Ok(files) => files.into_iter().map(|(path, _)| path).collect(),
         Err(error) => {
             shell.print_error(&error);
             return CommandResult::Fail;
         }
     };
-    if paths.is_empty() {
+    if files.is_empty() {
         shell.print_error(&format!("No files match '{pattern}'"));
         return CommandResult::Fail;
     }
-    let count = if paths.len() == 1 {
-        "1 file".to_string()
+    let read: Vec<Result<Vec<(String, String)>, String>> = files
+        .iter()
+        .map(|path| first_column(format!("DESCRIBE FROM {}", quoted_string(path))))
+        .collect();
+    if shell.interrupts.is_stopped() {
+        return CommandResult::Fail;
+    }
+    shell.print(&file_columns::listing(&files, &read));
+    // (a database with several tables is as it should be)
+    let outcome = if read
+        .iter()
+        .filter_map(|columns| columns.as_ref().err())
+        .any(|error| file_columns::tables_of(error).is_none())
+    {
+        CommandResult::Fail
     } else {
-        format!("{} files", paths.len())
+        CommandResult::Success
     };
+    let all_read = read.iter().all(Result::is_ok);
+    let (paths, columns): (Vec<String>, Vec<_>) = files
+        .into_iter()
+        .zip(read)
+        .filter_map(|(path, columns)| Some((path, columns.ok()?)))
+        .unzip();
     let differences = file_columns::differences(&columns);
     if differences.is_empty() {
-        let same = match columns[0].len() {
-            1 => "1 column".to_string(),
-            columns => format!("{columns} columns"),
-        };
-        shell.print(&format!("{count}, all with the same {same}\n"));
-        return CommandResult::Success;
+        return outcome;
     }
-    shell.print(&format!("{count}\n"));
     let folder = file_columns::shared_folder(&paths);
     let rows: Vec<String> = differences
         .iter()
@@ -1664,13 +1718,13 @@ fn show_files(shell: &mut Shell, args: &[String]) -> CommandResult {
     if !shell.execute_sql(&query) {
         return CommandResult::Fail;
     }
-    if pattern.to_ascii_lowercase().ends_with(".parquet") {
+    if all_read && pattern.to_ascii_lowercase().ends_with(".parquet") {
         shell.print(&format!(
             "To read them together: FROM read_parquet({}, union_by_name = true);\n",
             quoted_string(pattern)
         ));
     }
-    CommandResult::Success
+    outcome
 }
 
 /// Prints the first column of each row of `query`.
@@ -1961,13 +2015,22 @@ fn set_output_excel(shell: &mut Shell, args: &[String]) -> CommandResult {
     set_output_file(shell, args, OutputCommand::Excel)
 }
 
-/// `ToggleLog`: the log goes nowhere yet; only the checks are ported.
-fn toggle_log(shell: &mut Shell, _: &[String]) -> CommandResult {
+/// `ToggleLog`: where each statement and how it ended is written to, or `off`.
+fn toggle_log(shell: &mut Shell, args: &[String]) -> CommandResult {
     if shell.safe_mode {
         shell.eprint(".log cannot be used in -safe mode\n");
         return CommandResult::Fail;
     }
-    CommandResult::Success
+    match crate::statement_log::StatementLog::open(&args[1]) {
+        Ok(log) => {
+            shell.log = log;
+            CommandResult::Success
+        }
+        Err(error) => {
+            shell.eprint(&format!("Error: cannot open \"{}\": {error}\n", args[1]));
+            CommandResult::Fail
+        }
+    }
 }
 
 /// `SetPager`.
@@ -2086,6 +2149,7 @@ fn enable_safe_mode(shell: &mut Shell, _: &[String]) -> CommandResult {
     let conn = shell.conn();
     let _ = conn.query("SET enable_external_access=false");
     let _ = conn.query("SET lock_configuration=true");
+    shell.note_settings();
     CommandResult::Success
 }
 

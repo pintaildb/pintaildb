@@ -286,7 +286,7 @@ impl Binder<'_> {
                     materialized: false,
                     table_index,
                     types: vec![LogicalType::INTEGER],
-                    expressions: vec![vec![BoundExpr::constant(Value::integer(42))]],
+                    expressions: vec![vec![BoundExpr::constant(Value::integer(42))]].into(),
                     catalog_scan: None,
                     call: None,
                     pruned: None,

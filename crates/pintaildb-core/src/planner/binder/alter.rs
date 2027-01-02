@@ -421,7 +421,11 @@ impl Binder<'_> {
         });
         let mut error = None;
         visit_expr_mut(&mut expression.clone(), &mut |e: &mut Expr| match &e.kind {
-            ExprKind::ColumnRef(names) if names.len() == 1 && lambda_parameters.contains(&names[0].to_lowercase()) => {}
+            // (or a field of one)
+            ExprKind::ColumnRef(names)
+                if names
+                    .first()
+                    .is_some_and(|name| lambda_parameters.contains(&name.to_lowercase())) => {}
             ExprKind::Subquery { .. } => {
                 error.get_or_insert_with(|| "cannot use subquery in alter statement".to_string());
             }
@@ -738,20 +742,23 @@ impl Binder<'_> {
                         "Dropping a NOT NULL constraint on a nested field is not yet supported",
                     ));
                 }
-                let index = column_index(&table, &path[0])?;
-                let in_primary_key = table.constraints.iter().any(
-                    |c| matches!(c, TableConstraint::Unique { columns, primary_key: true, .. } if columns.contains(&index)),
-                );
-                if in_primary_key {
-                    return Err(catalog_error(format!(
-                        "column {} is in a primary key",
-                        sql_quoted_identifier(&path[0])
-                    )));
+                // (a generated column has no such constraint)
+                if !table.is_generated(&path[0]) {
+                    let index = column_index(&table, &path[0])?;
+                    let in_primary_key = table.constraints.iter().any(
+                        |c| matches!(c, TableConstraint::Unique { columns, primary_key: true, .. } if columns.contains(&index)),
+                    );
+                    if in_primary_key {
+                        return Err(catalog_error(format!(
+                            "column {} is in a primary key",
+                            sql_quoted_identifier(&path[0])
+                        )));
+                    }
+                    alter.columns[index].not_null = false;
+                    alter
+                        .constraints
+                        .retain(|c| !matches!(c, TableConstraint::NotNull(i) if *i == index));
                 }
-                alter.columns[index].not_null = false;
-                alter
-                    .constraints
-                    .retain(|c| !matches!(c, TableConstraint::NotNull(i) if *i == index));
             }
             AlterKind::AddConstraint(constraint) => {
                 if let Constraint::Unique { check_mode, .. } = constraint

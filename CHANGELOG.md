@@ -4,6 +4,12 @@
 
 ### New features
 
+- `import_model` also reads the models that LightGBM saves as text, and `predict`, `predict_class` and `predict_proba` give what
+  LightGBM gives ([#575](https://github.com/pintaildb/pintaildb/pull/575)).
+- In the shell, `.save NAME` keeps the last statement, and `.run NAME` runs it again, also in a later session. `.run` lists the
+  saved queries ([#542](https://github.com/pintaildb/pintaildb/pull/542)).
+- At the shell's prompt, all lines of a statement can be changed until it runs: Up and Down move between them. Further lines no
+  longer start with `‣` ([#535](https://github.com/pintaildb/pintaildb/pull/535)).
 - SQLite databases can be read: `ATTACH 'app.db' (TYPE sqlite)`, `pintaildb app.db`, or `sqlite_scan('app.db', 'users')` for one
   table. They are never written ([#450](https://github.com/pintaildb/pintaildb/pull/450)).
 - The shell no longer writes commands that carry a password or a key, such as `CREATE SECRET`, to its history file. What is in
@@ -33,11 +39,42 @@
   ([#344](https://github.com/pintaildb/pintaildb/pull/344)).
 - The website's blog has an article on how a Parquet file is read: what the reader skips, how it decodes the rest, and how to write
   files that are fast to query ([#402](https://github.com/pintaildb/pintaildb/pull/402)).
+- The website's blog has a guide to large and messy Parquet files, from the first look at a folder to a clean-up job that can run
+  every night ([#545](https://github.com/pintaildb/pintaildb/pull/545)).
 - In the notebook, the legend of a chart works from the keyboard and for screen readers: Tab reaches each series, and Enter or
   Space hides it or shows it again ([#478](https://github.com/pintaildb/pintaildb/pull/478)).
+- In the shell, the name of a table alone runs as a query: `orders;`. `getenv('NAME')` reads an environment variable, and
+  `shell_history()` gives what you typed to a query ([#554](https://github.com/pintaildb/pintaildb/pull/554)).
+- The shell's `.log FILE` writes a line for each statement, with its time and how it ended; it did nothing until now. Statements
+  that carry a password or a key are not written out ([#554](https://github.com/pintaildb/pintaildb/pull/554)).
+- In the shell, `.help` and Tab no longer name the commands that do nothing yet, such as `.binary`. They are still accepted, and
+  at the prompt they say that they have no effect ([#549](https://github.com/pintaildb/pintaildb/pull/549)).
+- The shell's `.files PATTERN` names the files it finds, also database files with several tables and files that can't be read,
+  which stopped it until now ([#560](https://github.com/pintaildb/pintaildb/pull/560)).
+- Metabase works with `pintaildb-server`: it finds the tables, views, columns, keys and comments, and its query builder answers
+  questions, those about days relative to today included. Until now only questions written in SQL worked
+  ([#517](https://github.com/pintaildb/pintaildb/pull/517)).
+- In `pintaildb-server`, named time zones work without `LOAD icu`, as in `now() AT TIME ZONE 'Asia/Kolkata'`, and TIMESTAMPTZ can
+  be cast to DATE. Times are in UTC, also where a client runs `LOAD icu` itself: until now that switched the whole database to
+  the time zone of the server's computer ([#517](https://github.com/pintaildb/pintaildb/pull/517)).
+- SQL tools that connect to `pintaildb-server` with the Postgres JDBC driver, such as DBeaver, see primary and foreign keys, indexes,
+  types and functions, and columns of types Postgres doesn't have, such as lists. `current_setting('server_version_num')` works,
+  and so does choosing a transaction isolation level up to REPEATABLE READ
+  ([#517](https://github.com/pintaildb/pintaildb/pull/517)).
+- Grafana's query builder works with `pintaildb-server`: it lists the tables and columns. Until now only panels written in SQL worked
+  ([#521](https://github.com/pintaildb/pintaildb/pull/521)).
+- In `pintaildb-server`, `information_schema` lists only the database in use and the session's temporary tables, as in Postgres, so that
+  tools no longer mix up tables of the same name in attached databases. `SHOW ALL TABLES` still lists the tables of all
+  ([#521](https://github.com/pintaildb/pintaildb/pull/521)).
 
 ### Performance
 
+- `GROUP BY` with one or two aggregates, and `COUNT(DISTINCT ...)`, take about half the time again, and much less memory, where
+  some values come often and new ones keep coming, as in logs with many different texts. They had been slower since 0.1.5
+  ([#558](https://github.com/pintaildb/pintaildb/pull/558)).
+- Queries on the system tables, such as `pintaildb_columns()` and those that SQL tools send to `pintaildb-server`, plan much faster
+  in databases with many tables. With 1,000 tables, a typical set of such queries takes about a seventh of the time
+  ([#524](https://github.com/pintaildb/pintaildb/pull/524)).
 - On Macs with Apple silicon, the shell starts the GPU in the background when you open a database file of 256 MB or more at its
   prompt, so your first large query doesn't wait for it: TPC-H Q1 at scale factor 10 takes 75 ms instead of 117 with 8 threads
   ([#343](https://github.com/pintaildb/pintaildb/pull/343)).
@@ -77,13 +114,88 @@
   updates it ([#330](https://github.com/pintaildb/pintaildb/pull/330)).
 - The manual has a page on `MATCH_RECOGNIZE`, which finds runs of rows that follow a pattern, such as a price that falls and then
   rises ([#488](https://github.com/pintaildb/pintaildb/pull/488)).
+- The website shows a chart of the benchmark results, on the home page and the manual's Benchmarks page
+  ([#530](https://github.com/pintaildb/pintaildb/pull/530)).
 
 ### Fixes
 
+- **Dropping a column of a table without rows, or changing its type, no longer makes the database file unreadable.** When such a
+  table had been saved before, the next save, also the one on closing, wrote a file that nothing could open, with all tables in
+  it. Versions up to 0.4.4 do this. Files broken this way open again now, with all their rows
+  ([#578](https://github.com/pintaildb/pintaildb/pull/578)).
+- **Large joins no longer leave out rows on more than 4 threads.** Without an error, inner, right and semi joins could lose rows
+  that match, where the key is an `INTEGER`, `BIGINT` or `DATE` with values far apart and the smaller side has more than about
+  262,000 rows. Database files aren't damaged, but tables filled by such a join since 0.1.4 can lack rows, and `UPDATE ... FROM`
+  and `DELETE ... USING` can have missed some ([#566](https://github.com/pintaildb/pintaildb/pull/566)).
+- **`INSERT ... ON CONFLICT DO UPDATE` and `INSERT OR REPLACE` no longer lose rows that have the same key as an earlier row of the
+  same statement.** Only the first row of each key counted, without an error: 1000 rows that each add 1 to a counter added 1. Now
+  they are applied in the order of the input. The new values are also no longer calculated for rows that the `WHERE` leaves out,
+  and upserts that update many rows take about half the time. If rows of the statement share a key, a `SET` that changes the key
+  is now an error ([#550](https://github.com/pintaildb/pintaildb/pull/550)).
+- `INSERT ... ON CONFLICT DO UPDATE` and `INSERT OR REPLACE` now set off the `UPDATE` triggers of the table too. Before, rows were
+  updated without them, so a trigger that logs changes missed these
+  ([#559](https://github.com/pintaildb/pintaildb/pull/559)).
+- **A database no longer breaks when one transaction drops a table while another adds a foreign key to it.** The second to commit
+  now fails with an error that names both tables. Before, every statement after that could fail until a restart, or the file did not
+  open again. Most such files open now, with the dropped table still in them
+  ([#538](https://github.com/pintaildb/pintaildb/pull/538)).
+- **`EXPORT DATABASE` and `COPY FROM DATABASE` include the triggers**, which they left out without a word. The triggers do not run
+  for the rows that are copied or imported ([#571](https://github.com/pintaildb/pintaildb/pull/571)).
+- **`COPY` with `PARTITION_BY` no longer loses rows where two values differ only in upper and lower case**, as `a` and `A`. Most Macs
+  and Windows take their folders for the same one, so one file replaced the other. The second folder is now named by the codes of its
+  letters, as `k=%41`, which reads as `A`. Nothing changes in cloud storage ([#571](https://github.com/pintaildb/pintaildb/pull/571)).
+- A foreign key holds between transactions: when one deletes a row while another adds a row that refers to it, the second to
+  commit now fails. Both went through before, and the new row referred to nothing
+  ([#547](https://github.com/pintaildb/pintaildb/pull/547)).
+- What a table or a trigger uses, such as a macro, a sequence or another table, can no longer be dropped by a transaction that overlaps
+  with the one creating it: the second commit fails. A macro that a table uses can only be dropped with `CASCADE`
+  ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
+- A foreign key in a nested schema refers to the table of its own schema. Exports of older versions with such keys can be imported
+  ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
+- **Numbers in a JSON column keep all their digits.** `COPY ... TO` a JSON file, `to_json`, `json_extract` and the other JSON
+  functions rounded numbers with more than about 16 digits, without an error: `12345678901234.56789` became
+  `12345678901234.568` ([#573](https://github.com/pintaildb/pintaildb/pull/573)).
+- Views with `PIVOT` or a recursive CTE no longer keep the name of the database they were made in, so they also work when the file is
+  attached under another name ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
+- `nextval` is refused in a read-only transaction, except for temporary sequences
+  ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
+- **HUGEINT and UHUGEINT keep all their digits in Parquet files**, and so do the IPv6 addresses of INET. They were written as DOUBLE,
+  which rounds them after about 15 digits, without an error. Other programs now see a DECIMAL(38, 0) where they saw a DOUBLE, also
+  for a `sum` of integers, and 16 bytes if a value has more digits; a cast to DOUBLE in the `COPY` keeps the old form
+  ([#576](https://github.com/pintaildb/pintaildb/pull/576)).
+- `ALTER TABLE ... ALTER ... TYPE ... USING` can read a field of a lambda parameter, and `DROP NOT NULL` of a generated column is no
+  longer an error ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
+- The shell no longer refuses a `MATCH_RECOGNIZE` whose pattern has a `?`, such as `PATTERN (a? b)`. It took the `?` for a
+  parameter ([#505](https://github.com/pintaildb/pintaildb/pull/505)).
+- **CSV files that `COPY ... TO` wrote are read back with the values they had.** Without options, `COPY ... FROM` took a value in
+  single quotes for a quoted one and left out the quotes, and could miss that the file uses double quotes, so that empty texts were
+  loaded as the two characters `""`. `COPY ... TO` now puts such values in double quotes, and in a file of one column also those with
+  a `;`, a `|` or a tab ([#572](https://github.com/pintaildb/pintaildb/pull/572)).
+- `read_csv` no longer leaves out the lines of a file with one column when only its last line has a `;`, a `|` or a tab
+  ([#572](https://github.com/pintaildb/pintaildb/pull/572)).
+- Views that list tables, columns or schemas, and live in attached databases, give the right list when one query reads views of several
+  databases. Until now one database could be listed twice, under the name of another that was missing
+  ([#526](https://github.com/pintaildb/pintaildb/pull/526)).
+- In an open transaction, `pintaildb_tables()`, `pintaildb_columns()` and the other lists show what the transaction changed in any
+  attached database. Until now they did so only for the database in use
+  ([#526](https://github.com/pintaildb/pintaildb/pull/526)).
 - Long texts that `min`, `max`, `first`, `any_value`, `arg_min` and `arg_max` keep for each group count for `memory_limit`, so such
   queries go to files instead of taking many times the limit. Where `temp_directory` is empty, a query that passed a low limit
   before can now end with `Out of Memory`
   ([#514](https://github.com/pintaildb/pintaildb/pull/514)).
+
+## 0.4.4
+
+This release fixes two faults that can lose data or hide rows, so please update soon. The format of database files stays the same.
+
+### Fixes
+
+- A checkpoint no longer writes over metadata of a table that is still needed. After updates, appends and checkpoints over time,
+  one column of a row group could not be read any more, which mostly showed in tables with wide `STRUCT` columns. Seen in
+  0.2.10, 0.3.6 and 0.4.3. A file in which this was about to happen is put right by the next checkpoint that writes to it; what
+  was already written over does not come back, but the other columns and rows of such a table can still be read and copied to a
+  new one. Until you can update, `SET experimental_metadata_reuse = false` before each save avoids it
+  ([#528](https://github.com/pintaildb/pintaildb/pull/528)).
 - Queries no longer miss rows that a `MERGE` added. After a `MERGE` that only added rows, filters, `min`, `max`, `UPDATE` and
   `DELETE` could skip the new rows. In a table without a key, the same `MERGE` run again could add the same rows a second time,
   if its `ON` or its source also limits the key, as in `ON t.k = s.k AND t.k >= 20`. All versions tried since 0.2.2 have this.
@@ -397,6 +509,24 @@ This release fixes two faults that could give wrong rows or lose a change, so pl
   back, and give it back to the system afterwards ([#221](https://github.com/pintaildb/pintaildb/pull/221)).
 - **Joining every row with one large value:** a query such as `FROM houses, models`, where the model is large (a random forest, say),
   no longer copies it for every 2048 rows ([#230](https://github.com/pintaildb/pintaildb/pull/230)).
+
+## 0.3.7
+
+This release fixes two faults that can lose data or hide rows, so please update soon. The format of database files stays the same.
+
+### Fixes
+
+- A checkpoint no longer writes over metadata of a table that is still needed. After updates, appends and checkpoints over time,
+  one column of a row group could not be read any more, which mostly showed in tables with wide `STRUCT` columns. Seen in
+  0.2.10, 0.3.6 and 0.4.3. A file in which this was about to happen is put right by the next checkpoint that writes to it; what
+  was already written over does not come back, but the other columns and rows of such a table can still be read and copied to a
+  new one. Until you can update, `SET experimental_metadata_reuse = false` before each save avoids it
+  ([#528](https://github.com/pintaildb/pintaildb/pull/528)).
+- Queries no longer miss rows that a `MERGE` added. After a `MERGE` that only added rows, filters, `min`, `max`, `UPDATE` and
+  `DELETE` could skip the new rows. In a table without a key, the same `MERGE` run again could add the same rows a second time,
+  if its `ON` or its source also limits the key, as in `ON t.k = s.k AND t.k >= 20`. All versions tried since 0.2.2 have this.
+  `SELECT k, count(*) FROM t GROUP BY k HAVING count(*) > 1` finds rows that are there twice
+  ([#513](https://github.com/pintaildb/pintaildb/pull/513)).
 
 ## 0.3.6
 

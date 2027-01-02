@@ -690,7 +690,7 @@ impl Binder<'_> {
                 materialized: false,
                 table_index,
                 types,
-                expressions,
+                expressions: expressions.into(),
                 catalog_scan: None,
                 call: Some(Box::new(("test_all_types".to_string(), named))),
                 pruned: None,

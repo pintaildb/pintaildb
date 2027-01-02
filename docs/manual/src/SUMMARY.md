@@ -65,7 +65,7 @@
   - [Decision trees](sql/ml/decision-tree.md)
   - [Random forests](sql/ml/random-forest.md)
   - [Gradient boosting](sql/ml/gradient-boosting.md)
-  - [Models from XGBoost](sql/ml/import-model.md)
+  - [Models from XGBoost and LightGBM](sql/ml/import-model.md)
   - [k-means clustering](sql/ml/kmeans.md)
   - [Principal component analysis](sql/ml/pca.md)
   - [Preparing inputs](sql/ml/preparation.md)

@@ -40,7 +40,7 @@ use pintaildb_common::value::Value;
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_core::catalog::{
     Catalog, DEFAULT_CATALOG, Fork, IndexCatalogEntry, OnCreateConflict, SchemaCatalogEntry, SequenceData, SessionTemp,
-    TEMP_SCHEMA, TableOrView, macro_type_name, missing_entry,
+    TEMP_SCHEMA, TableDependent, TableOrView, macro_type_name, missing_entry, table_dependents,
 };
 use pintaildb_core::catalog::{DatabaseList, DatabaseListing};
 use pintaildb_core::execution::alter::{execute_alter, execute_create_index};
@@ -54,7 +54,9 @@ use pintaildb_core::optimizer::{OptimizerOptions, optimize};
 use pintaildb_core::planner::binder::{
     BindOptions, Binder, DefaultNullOrder, ParameterValues, bind_constant_expression, schema_of,
 };
-use pintaildb_core::planner::binder::{SessionValues, ShowBehavior, enum_type_from, is_builtin_type};
+use pintaildb_core::planner::binder::{
+    SessionValues, ShowBehavior, enum_type_from, is_builtin_type, is_system_function,
+};
 use pintaildb_core::planner::column_binding_resolver::resolve_column_bindings;
 use pintaildb_core::planner::statement_names::for_each_table_name;
 use pintaildb_core::stack;
@@ -2348,6 +2350,16 @@ fn cast_type_name(e: &Expr) -> Option<&QualifiedName> {
     }
 }
 
+fn read_only_transaction() -> Error {
+    Error::new(
+        ErrorKind::Transaction,
+        format!(
+            "Cannot write to database {} - transaction is launched in read-only mode",
+            sql_quoted_identifier(DEFAULT_CATALOG)
+        ),
+    )
+}
+
 /// `RemotePushdownOptimizer::StripCatalogName`: `database` taken off the names of `query` that start with it.
 fn strip_view_catalog(query: &mut pintaildb_parser::ast::SelectStatement, database: &str, catalog: &Catalog) {
     // (a schema of the same name is what the name is, not the database)
@@ -2877,6 +2889,8 @@ pub struct ClientContext {
     metric_bounds: Vec<(&'static str, std::time::Instant, std::time::Instant)>,
     /// the rows of an `Appender` that is flushing
     appended: Option<pintaildb_core::planner::binder::AppendedRows>,
+    /// while COPY FROM DATABASE copies rows, for which no trigger runs
+    triggers_off: bool,
     /// the name the statement an appender flushes with reads its rows under (`BaseAppender::ParseStatement`'s CTE)
     appended_name: Option<String>,
     /// `DBConfig::replacement_scans` of this connection
@@ -3311,6 +3325,7 @@ impl ClientContext {
             parse_span: None,
             metric_bounds: Vec::new(),
             appended: None,
+            triggers_off: false,
             appended_name: None,
             replacement_scans: Default::default(),
             connection_secrets: Arc::default(),
@@ -3976,6 +3991,7 @@ impl ClientContext {
                     .collect()
             })
             .unwrap_or_default();
+        let (listed_db, listed_catalogs) = (self.home.clone(), transaction_catalogs.clone());
         // (what only binds, without running, keeps nothing)
         let is_running = || pintaildb_core::execution::interrupt::state().is_active();
         // an attached database by name, and its catalog if the transaction has started on it, as the transaction sees it
@@ -4200,6 +4216,17 @@ impl ClientContext {
                     None if is_other => others.catalog_of(&database, connection, wait),
                     None => database.catalog.clone(),
                 })
+            }),
+            transaction_catalog: Box::new(move |name: &str| {
+                let committed = if name.eq_ignore_ascii_case(&listed_db.name) && !listed_db.is_detached() {
+                    listed_db.catalog.clone()
+                } else {
+                    listed_db.attached.read().get(&name.to_lowercase())?.catalog.clone()
+                };
+                let (_, seen) = listed_catalogs
+                    .iter()
+                    .find(|(catalog, _)| Arc::ptr_eq(catalog, &committed))?;
+                Some(seen.clone())
             }),
         })
     }
@@ -5555,7 +5582,7 @@ impl ClientContext {
                     for at in order {
                         let writing = databases[at].statements.write();
                         let valid = self.check_valid(&databases[at]);
-                        if let Err(error) = valid.and_then(|()| transaction.forks[at].1.commit()) {
+                        if let Err(error) = valid.and_then(|()| transaction.forks[at].1.commit(is_system_function)) {
                             drop(writing);
                             self.end_transaction(transaction);
                             return Err(error);
@@ -6095,10 +6122,18 @@ impl ClientContext {
             return Vec::new();
         };
         let attached = self.home.attached.read();
+        let read_only = self
+            .transaction
+            .as_ref()
+            .is_some_and(|transaction| transaction.read_only);
+        let refusal = |database: &DatabaseInstance| {
+            let refusal = database.write_refusal(statement_type);
+            refusal.or_else(|| read_only.then(read_only_transaction))
+        };
         [&self.home, &self.db]
             .into_iter()
             .chain(attached.values())
-            .filter_map(|database| Some((database.name.clone(), database.write_refusal(statement_type)?)))
+            .filter_map(|database| Some((database.name.clone(), refusal(database)?)))
             .collect()
     }
 
@@ -6584,13 +6619,7 @@ impl ClientContext {
         if write {
             match &mut self.transaction {
                 Some(transaction) if transaction.read_only && writes_database => {
-                    return Err(Error::new(
-                        ErrorKind::Transaction,
-                        format!(
-                            "Cannot write to database {} - transaction is launched in read-only mode",
-                            sql_quoted_identifier(DEFAULT_CATALOG)
-                        ),
-                    ));
+                    return Err(read_only_transaction());
                 }
                 Some(transaction) => {
                     let forks = transaction.forks.iter_mut().map(|(_, fork)| fork);
@@ -8215,13 +8244,7 @@ impl ClientContext {
         let catalog = self.catalog();
         let mut binder = Binder::with_options(&catalog, self.bind_options());
         binder.session = Some(self.session_values());
-        let bound = binder.bind(&Statement::Select(view.query.clone()))?;
-        let mut names = bound.names;
-        stack::with_levels(binder.levels_below(), || drop(bound.plan));
-        for (name, alias) in names.iter_mut().zip(&view.aliases) {
-            name.clone_from(alias);
-        }
-        Ok(names)
+        binder.names_of_view(&self.db.name, view)
     }
 
     /// `EXPLAIN (SQL)` (`LogicalExplain::CreateSQLResult`).
@@ -10384,10 +10407,12 @@ impl ClientContext {
         let exists = matches!(schema.get_entry(&info.name.name), Some(TableOrView::View(_)));
         let skip_binding = *defer_binding || (on_conflict == OnCreateConflict::Ignore && exists);
         let mut dependencies = Vec::new();
+        let mut columns = None;
         if !skip_binding {
             let mut binder = Binder::with_options(&catalog, self.bind_options());
             binder.session = Some(self.session_values());
-            let read = binder.bind_create_view(query, aliases, &schema.ident())?;
+            let (read, bound) = binder.bind_create_view(query, aliases, &schema.ident())?;
+            columns = Some(bound);
             if with_dependencies {
                 dependencies = read;
             }
@@ -10419,7 +10444,11 @@ impl ClientContext {
             on_conflict,
             dependencies,
             *secure,
-        )
+        )?;
+        if let (Some(columns), Some(TableOrView::View(view))) = (columns, schema.get_entry(&info.name.name)) {
+            view.update_columns(&columns.names, &columns.types);
+        }
+        Ok(())
     }
 
     /// `CREATE MACRO` (`Binder::BindCreateFunctionInfo` + `DuckSchemaEntry::CreateFunction`).
@@ -10468,7 +10497,7 @@ impl ClientContext {
         if on_create_conflict(info.on_conflict) == OnCreateConflict::Replace {
             macro_is_free(&schema, &info.name.name)?;
             if !*table_macro && schema.get_macro(&info.name.name, false).is_some() {
-                let tables = table_dependents(&catalog, &schema.ident(), &info.name.name);
+                let tables = table_dependents(&catalog, &schema.ident(), &info.name.name, is_system_function);
                 if !tables.is_empty() {
                     return Err(macro_in_use(&info.name.name, macro_type_name(false), &tables, &[]));
                 }
@@ -15501,7 +15530,7 @@ fn drop_macro_dependents(
     // `ExtractDependencies`: a table depends on the scalar macros its expressions call, also through other macros
     let mut tables = Vec::new();
     if kind == Some(false) {
-        tables = table_dependents(catalog, schema, name);
+        tables = table_dependents(catalog, schema, name, is_system_function);
     }
     if dependents.is_empty() && tables.is_empty() {
         return Ok(());
@@ -15549,158 +15578,6 @@ fn macro_in_use(
     }
     message += "Use DROP...CASCADE to drop all dependents.";
     Error::new(ErrorKind::Dependency, message)
-}
-
-/// A table that calls a macro.
-struct TableDependent {
-    schema: Arc<SchemaCatalogEntry>,
-    table: String,
-    /// whether no other macro can be meant, so that CASCADE may drop the table
-    certain: bool,
-}
-
-/// A scalar macro that is dropped, or one that calls it.
-struct CalledMacro {
-    schema: String,
-    name: String,
-    /// as in `TableDependent`
-    certain: bool,
-}
-
-/// Whether `call`, in an expression of an entry of `owner`, calls one of `macros`, and if so whether that is certain: the
-/// expression has only the name as it was written.
-fn calls_macro(
-    catalog: &Catalog,
-    owner: &SchemaCatalogEntry,
-    call: &pintaildb_parser::ast::QualifiedName,
-    macros: &[CalledMacro],
-) -> Option<bool> {
-    use pintaildb_core::catalog::{DEFAULT_SCHEMA, TEMP_SCHEMA};
-    if !macros.iter().any(|called| called.name.eq_ignore_ascii_case(&call.name)) {
-        return None;
-    }
-    let one_of = |schema: &str| {
-        macros
-            .iter()
-            .find(|called| called.schema.eq_ignore_ascii_case(schema) && called.name.eq_ignore_ascii_case(&call.name))
-            .map(|called| called.certain)
-    };
-    let written: Vec<&String> = call.qualification.iter().filter(|q| !q.is_empty()).collect();
-    if let Some(last) = written.last() {
-        // `database.macro` is in `main`
-        let in_main = written.len() == 1 && catalog.get_schema(last).is_none();
-        // (three parts can name another database)
-        let certain = written.len() == 1 || written[0].eq_ignore_ascii_case(&catalog.name);
-        return one_of(if in_main { DEFAULT_SCHEMA } else { last }).map(|called| called && certain);
-    }
-    let own = owner.ident();
-    let with_name: Vec<String> = catalog
-        .schemas()
-        .iter()
-        .filter(|schema| schema.get_macro(&call.name, false).is_some_and(|entry| !entry.internal))
-        .map(|schema| schema.ident())
-        // what stays depends on nothing temporary
-        .filter(|schema| own.eq_ignore_ascii_case(TEMP_SCHEMA) || !schema.eq_ignore_ascii_case(TEMP_SCHEMA))
-        .collect();
-    let only = with_name.len() == 1;
-    // the schema of the entry comes first, then `main`, and the built-in functions before the other schemas, one of
-    // which was on the search path when the entry was created
-    let nearest = [own.as_str(), DEFAULT_SCHEMA]
-        .into_iter()
-        .find(|schema| with_name.iter().any(|with| with.eq_ignore_ascii_case(schema)));
-    match nearest {
-        Some(schema) => one_of(schema).map(|called| called && only),
-        None if pintaildb_core::planner::binder::is_system_function(&call.name) => None,
-        None => with_name
-            .iter()
-            .find_map(|schema| one_of(schema))
-            .map(|called| called && only),
-    }
-}
-
-/// [`calls_macro`] for all calls in `expressions`: certain if one of them is.
-fn call_macros(
-    catalog: &Catalog,
-    owner: &SchemaCatalogEntry,
-    expressions: &mut [Expr],
-    macros: &[CalledMacro],
-) -> Option<bool> {
-    let mut certain = None;
-    for expression in expressions {
-        pintaildb_parser::transformer::visit_expr_mut(expression, &mut |e: &mut Expr| {
-            if let pintaildb_parser::ast::ExprKind::Function(function) = &e.kind
-                && let Some(sure) = calls_macro(catalog, owner, &function.name, macros)
-            {
-                certain = Some(sure || certain == Some(true));
-            }
-        });
-    }
-    certain
-}
-
-/// The tables of `catalog` whose generated columns, defaults or checks call the scalar macro `name` of `schema`, or
-/// another one that calls it.
-fn table_dependents(catalog: &Catalog, schema: &str, name: &str) -> Vec<TableDependent> {
-    let mut macros = vec![CalledMacro {
-        schema: schema.to_string(),
-        name: name.to_string(),
-        certain: true,
-    }];
-    loop {
-        let before = macros.len();
-        for owner in catalog.schemas() {
-            for entry in owner.macro_entries(false) {
-                let schema = owner.ident();
-                let known = |called: &CalledMacro| {
-                    called.schema.eq_ignore_ascii_case(&schema) && called.name.eq_ignore_ascii_case(&entry.name)
-                };
-                if entry.internal || macros.iter().any(known) {
-                    continue;
-                }
-                let mut bodies: Vec<Expr> = (entry.macros.iter())
-                    .filter_map(|m| match &m.body {
-                        pintaildb_parser::ast::MacroBody::Scalar(body) => Some((**body).clone()),
-                        _ => None,
-                    })
-                    .collect();
-                if let Some(certain) = call_macros(catalog, &owner, &mut bodies, &macros) {
-                    macros.push(CalledMacro {
-                        schema,
-                        name: entry.name.clone(),
-                        certain,
-                    });
-                }
-            }
-        }
-        if macros.len() == before {
-            break;
-        }
-    }
-    let mut found = Vec::new();
-    for owner in catalog.schemas() {
-        for entry in owner.tables_and_views() {
-            let pintaildb_core::catalog::TableOrView::Table(table) = entry else {
-                continue;
-            };
-            let mut expressions: Vec<Expr> = table.generated.iter().map(|column| column.expr.clone()).collect();
-            for constraint in &table.constraints {
-                if let pintaildb_core::catalog::TableConstraint::Check { parsed, .. } = constraint {
-                    expressions.push((**parsed).clone());
-                }
-            }
-            for text in table.columns.iter().filter_map(|column| column.default_text.as_deref()) {
-                expressions.extend(pintaildb_parser::parse_expression(text));
-            }
-            if let Some(certain) = call_macros(catalog, &owner, &mut expressions, &macros) {
-                found.push(TableDependent {
-                    schema: owner.clone(),
-                    table: table.name.clone(),
-                    certain,
-                });
-            }
-        }
-    }
-    found
 }
 
 /// `DependencyManager::AlterObject`: an entry that views read changes only in ways that keep what they read.

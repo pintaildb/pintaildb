@@ -179,6 +179,9 @@ impl CsvWriteOptions {
         for byte in single.into_iter().chain([self.delimiter.first().copied()]).flatten() {
             special[usize::from(byte)] = true;
         }
+        for &byte in self.other_delimiters(columns.len()) {
+            special[usize::from(byte)] = true;
+        }
         // whether a number may have to be quoted
         let check_plain = PLAIN_BYTES.iter().any(|&byte| special[usize::from(byte)])
             || self
@@ -271,10 +274,12 @@ impl CsvWriteOptions {
                 Cow::Owned(repaired) => Cow::Owned(repaired.into_bytes()),
             }
         };
-        let quoted =
-            force || *bytes == *self.null_str.as_bytes() || bytes.iter().any(|&byte| special[usize::from(byte)]);
+        let quoted = force
+            || *bytes == *self.null_str.as_bytes()
+            || bytes.iter().any(|&byte| special[usize::from(byte)])
+            || self.looks_single_quoted(&bytes);
         if quoted {
-            self.write_value(out, &bytes, force);
+            self.write_value(out, &bytes, true);
         } else {
             out.extend_from_slice(&bytes);
         }

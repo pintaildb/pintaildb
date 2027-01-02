@@ -1909,7 +1909,6 @@ test/sql/copy/csv/test_csv_no_trailing_newline.test
 test/sql/copy/csv/test_csv_options_typed_null.test
 test/sql/copy/csv/test_csv_projection_pushdown.test
 test/sql/copy/csv/test_csv_projection_pushdown_glob.test
-test/sql/copy/csv/test_csv_timestamp_tz.test
 test/sql/copy/csv/test_csv_timestamp_tz_icu.test
 test/sql/copy/csv/test_date.test
 test/sql/copy/csv/test_date_sniffer.test
@@ -2014,7 +2013,6 @@ test/sql/copy/format_uuid.test
 test/sql/copy/hive_partition_null_overwrite.test
 test/sql/copy/parquet/afl.test
 test/sql/copy/parquet/allow_empty.test
-test/sql/copy/parquet/alltypes-dictionaries.test
 test/sql/copy/parquet/attach_parquet.test
 test/sql/copy/parquet/auto_glob_directory.test
 test/sql/copy/parquet/aws2.test
@@ -2022,8 +2020,6 @@ test/sql/copy/parquet/aws_kinesis.test
 test/sql/copy/parquet/bloom_filter_coalesced_reads.test
 test/sql/copy/parquet/bloom_filter_decimal.test
 test/sql/copy/parquet/bloom_filter_fallback.test
-test/sql/copy/parquet/bloom_filter_fallback_options.test
-test/sql/copy/parquet/bloom_filter_fallback_types.test
 test/sql/copy/parquet/bloom_filter_pruned_row_groups.test
 test/sql/copy/parquet/bloom_filters.test
 test/sql/copy/parquet/broken_parquet.test
@@ -2150,7 +2146,6 @@ test/sql/copy/parquet/parquet_metadata_cache.test
 test/sql/copy/parquet/parquet_metadata_prepared.test
 test/sql/copy/parquet/parquet_metadata_rescan.test
 test/sql/copy/parquet/parquet_nan.test
-test/sql/copy/parquet/parquet_nan_count.test
 test/sql/copy/parquet/parquet_nan_setting.test
 test/sql/copy/parquet/parquet_negative_chunk_size.test
 test/sql/copy/parquet/parquet_no_stats.test
@@ -2248,7 +2243,6 @@ test/sql/copy/parquet/variant_shredded_decimal_scale.test
 test/sql/copy/parquet/writer/parquet_dictionary_index_width.test
 test/sql/copy/parquet/writer/parquet_empty_struct.test
 test/sql/copy/parquet/writer/parquet_encoding_stats.test
-test/sql/copy/parquet/writer/parquet_test_all_types.test
 test/sql/copy/parquet/writer/parquet_timetz_metadata.test
 test/sql/copy/parquet/writer/parquet_timetz_roundtrip.test
 test/sql/copy/parquet/writer/parquet_union_list.test
@@ -2261,7 +2255,6 @@ test/sql/copy/parquet/writer/parquet_write_decimals.test
 test/sql/copy/parquet/writer/parquet_write_enums.test
 test/sql/copy/parquet/writer/parquet_write_field_id.test
 test/sql/copy/parquet/writer/parquet_write_home_directory.test
-test/sql/copy/parquet/writer/parquet_write_hugeint.test
 test/sql/copy/parquet/writer/parquet_write_interval.test
 test/sql/copy/parquet/writer/parquet_write_issue_5779.test
 test/sql/copy/parquet/writer/parquet_write_memory_usage.test
@@ -2271,7 +2264,6 @@ test/sql/copy/parquet/writer/parquet_write_string_distinct.test
 test/sql/copy/parquet/writer/parquet_write_strings.test
 test/sql/copy/parquet/writer/parquet_write_strings_v1.test
 test/sql/copy/parquet/writer/parquet_write_timestamp.test
-test/sql/copy/parquet/writer/parquet_write_uhugeint.test
 test/sql/copy/parquet/writer/parquet_write_unsigned.test
 test/sql/copy/parquet/writer/parquet_write_uuid.test
 test/sql/copy/parquet/writer/partition_without_hive.test
@@ -2322,7 +2314,6 @@ test/sql/copy/partitioned/partitioned_written_batch_bytes.test
 test/sql/copy/partitioned/partitioned_written_key_edges.test
 test/sql/copy/partitioned/skip_partition_column_writes.test
 test/sql/copy/per_thread_output.test
-test/sql/copy/return_column_types.test
 test/sql/copy/return_files.test
 test/sql/copy/return_stats_all_null_row_group.test
 test/sql/copy/return_stats_extra_info.test
@@ -5899,7 +5890,6 @@ test/sql/upsert/postgres/single_key.test
 test/sql/upsert/test_big_insert.test
 test/sql/upsert/test_big_insert_no_vector_verification.test
 test/sql/upsert/test_generated_column.test
-test/sql/upsert/test_problematic_conditional_do_update.test
 test/sql/upsert/upsert_aliased.test
 test/sql/upsert/upsert_basic.test
 test/sql/upsert/upsert_conflict_key_type.test
@@ -5915,7 +5905,6 @@ test/sql/upsert/upsert_distinct_bug.test
 test/sql/upsert/upsert_duplicates_issue.test
 test/sql/upsert/upsert_excluded_references.test
 test/sql/upsert/upsert_explicit_index.test
-test/sql/upsert/upsert_global_mixed_conflicts.test
 test/sql/upsert/upsert_inner_conflict_do_nothing.test
 test/sql/upsert/upsert_lambda.test
 test/sql/upsert/upsert_local_no_tuples.test

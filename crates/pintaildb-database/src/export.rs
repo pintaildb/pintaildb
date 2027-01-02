@@ -41,6 +41,27 @@ pub(super) fn of_copied_index(statement: &Statement, error: Error) -> Error {
     }
 }
 
+/// Versions up to v0.3.0 exported a foreign key of a table of `one.two` with `REFERENCES two.pk`, only the last schema of
+/// the path. A table can only refer to one of its own schema, so that is the one meant, also beside a schema `two`.
+fn refer_to_own_schema(statement: &mut Statement) {
+    let Statement::CreateTable(info) = statement else {
+        return;
+    };
+    let own = &info.name.qualification;
+    for constraint in &mut info.constraints {
+        if let ast::Constraint::ForeignKey { schema: path, .. } = constraint
+            && !path.is_empty()
+            && own.len() > path.len()
+            && own[own.len() - path.len()..]
+                .iter()
+                .zip(path.iter())
+                .all(|(own, name)| own.eq_ignore_ascii_case(name))
+        {
+            path.clone_from(own);
+        }
+    }
+}
+
 /// `SanitizeExportIdentifier`: lower case letters, the rest underscores.
 fn sanitize(name: &str) -> String {
     name.chars()
@@ -231,6 +252,7 @@ fn schema_statements(
     let mut macros = Vec::new();
     let mut views = Vec::new();
     let mut indexes = Vec::new();
+    let mut triggers = Vec::new();
     for schema in &schemas {
         if !schema.name.eq_ignore_ascii_case(DEFAULT_SCHEMA) {
             let mut path = schema.path.clone();
@@ -288,6 +310,14 @@ fn schema_statements(
                 ));
             }
         }
+        for trigger in schema.trigger_entries() {
+            let mut trigger = (*trigger).clone();
+            // without the name of this database, which the statement may have given
+            let table = qualified(schema, &trigger.table);
+            trigger.table_written = table.qualification;
+            trigger.table_written.push(table.name);
+            triggers.push(trigger.to_sql());
+        }
         for entry in schema.tables_and_views() {
             match entry {
                 pintaildb_core::catalog::TableOrView::View(view) => views.push(view.to_sql()),
@@ -328,6 +358,8 @@ fn schema_statements(
     statements.extend(order_macros(late));
     statements.extend(views);
     statements.extend(indexes);
+    // what their bodies use is there by now
+    statements.extend(triggers);
     Ok(statements)
 }
 
@@ -518,7 +550,10 @@ impl ClientContext {
         })?;
         let previous = std::mem::replace(&mut self.db, source.clone());
         self.start_on_database();
+        // the rows are copied as they are: what the triggers did for them is among them
+        let fired = std::mem::replace(&mut self.triggers_off, true);
         let result = self.copy_database_from(&target, schema_only);
+        self.triggers_off = fired;
         self.db = previous;
         result
     }
@@ -626,7 +661,7 @@ impl ClientContext {
     }
 
     /// `PragmaImportDatabase`: the statements of `schema.sql`, then the COPY statements of `load.sql` on the
-    /// files next to it.
+    /// files next to it. The triggers are created last: what they did for the rows is in the files.
     pub(super) fn import_statements(&self, directory: &str) -> Result<Vec<Statement>> {
         let access = self.file_access();
         let read = |name: &str| -> Result<String> {
@@ -639,7 +674,10 @@ impl ClientContext {
         };
         let schema = read("schema.sql")?;
         let load = read("load.sql")?;
-        let mut statements = pintaildb_parser::parse_ast(&schema)?;
+        let (triggers, mut statements): (Vec<_>, Vec<_>) = pintaildb_parser::parse_ast(&schema)?
+            .into_iter()
+            .partition(|s| matches!(s, Statement::Create(info) if matches!(info.kind, CreateKind::Trigger { .. })));
+        statements.iter_mut().for_each(refer_to_own_schema);
         for statement in pintaildb_parser::parse_ast(&load)? {
             let Statement::Copy(mut copy) = statement else {
                 return Err(Error::new(
@@ -656,6 +694,7 @@ impl ClientContext {
             copy.file_path = join_path(directory, &name);
             statements.push(Statement::Copy(copy));
         }
+        statements.extend(triggers);
         // they run as one, in one transaction, which a transaction statement would end or take over
         if statements.len() > 1
             && let Some(statement) = statements.iter().find(|s| matches!(s, Statement::Transaction { .. }))

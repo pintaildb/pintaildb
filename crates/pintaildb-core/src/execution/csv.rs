@@ -2883,6 +2883,7 @@ impl CsvWriteOptions {
     /// `CSVWriter::RequiresQuotes`.
     fn requires_quotes(&self, text: &[u8]) -> bool {
         text == self.null_str.as_bytes()
+            || self.looks_single_quoted(text)
             || text.iter().any(|&c| {
                 c == b'\n'
                     || c == b'\r'
@@ -2890,6 +2891,22 @@ impl CsvWriteOptions {
                     || Some(c) == self.quote
                     || Some(c) == self.comment
             })
+    }
+
+    /// Whether `text` starts as a value in single quotes does. A reader that finds no other quotes in the file would take
+    /// them for those of the file, and leave them out of the value.
+    pub(super) fn looks_single_quoted(&self, text: &[u8]) -> bool {
+        self.quote == Some(b'"') && text.iter().find(|c| **c != b' ') == Some(&b'\'')
+    }
+
+    /// The bytes that a file of one column is also quoted for: nothing else in it says what its delimiter is, and a reader
+    /// would take the lines without one of these for notes above the data.
+    pub(super) fn other_delimiters(&self, columns: usize) -> &'static [u8] {
+        if columns == 1 && self.quote.is_some() {
+            b",|;\t"
+        } else {
+            b""
+        }
     }
 
     /// `CSVWriter::WriteQuotedString`.
@@ -2926,8 +2943,11 @@ impl CsvWriteOptions {
             if i > 0 {
                 out.extend_from_slice(&self.delimiter);
             }
-            let force = self.force_quote.get(column).copied().unwrap_or(false);
-            self.write_value(out, names[column].as_bytes(), force);
+            let name = names[column].as_bytes();
+            let others = self.other_delimiters(columns.len());
+            let force =
+                self.force_quote.get(column).copied().unwrap_or(false) || name.iter().any(|c| others.contains(c));
+            self.write_value(out, name, force);
         }
         out.extend_from_slice(self.new_line.as_bytes());
     }
