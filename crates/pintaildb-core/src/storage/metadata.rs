@@ -362,6 +362,21 @@ mod tests {
         blocks.write_block(1, &data).unwrap();
         blocks.write_block(2, &data).unwrap();
         assert_eq!(free_blocks_gone_on_to(blocks, &free), BTreeSet::from([2]));
+        // rows that the block was given to since can look like a place that there is not: past the places of a block, in
+        // a block that the file doesn't have, in one that isn't free, or in one that can't be read
+        for next in [
+            u64::MAX - 1,
+            1 | disk_pointer(64),
+            99 | disk_pointer(3),
+            7,
+            3 | disk_pointer(5),
+        ] {
+            data[5 * size..][..NEXT_POINTER_SIZE].copy_from_slice(&next.to_le_bytes());
+            blocks.write_block(2, &data).unwrap();
+            let free = BTreeSet::from([1, 2, 3]);
+            let found = free_blocks_gone_on_to(blocks, &free);
+            assert!(found.contains(&2) && !found.contains(&1), "{next}: {found:?}");
+        }
         // and it is not handed out, neither ahead of a commit nor to a checkpoint
         blocks.set_free_list(free, HashMap::new());
         assert_eq!(blocks.allocate_ahead().block, 1);
