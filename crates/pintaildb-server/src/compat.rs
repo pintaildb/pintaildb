@@ -33,6 +33,9 @@ CREATE OR REPLACE TEMP MACRO pg_get_expr(expression, relation) AS pg_catalog.pg_
     (expression, relation, pretty) AS pg_catalog.pg_get_expr(expression, relation);
 CREATE OR REPLACE TEMP MACRO quote_ident(ident) AS
     CASE WHEN regexp_full_match(ident, '[a-z_][a-z0-9_$]*') THEN ident ELSE '"' || replace(ident, '"', '""') || '"' END;
+CREATE OR REPLACE TEMP MACRO parse_ident(ident) AS
+    list_transform(regexp_extract_all(ident, '"(?:[^"]|"")*"|[^."]+'), lambda pintail_x:
+        CASE WHEN pintail_x LIKE '"%' THEN replace(pintail_x[2:-2], '""', '"') ELSE lower(trim(pintail_x)) END);
 CREATE OR REPLACE TEMP MACRO pintail_indexes() AS TABLE
     SELECT index_oid AS oid, table_oid, schema_oid, index_name, is_unique, is_primary, expressions::VARCHAR[] AS parts,
         NULL::INTEGER[] AS positions, sql
@@ -54,7 +57,9 @@ CREATE OR REPLACE TEMP MACRO pg_get_indexdef(idx_oid) AS
             FROM pintail_indexes() pintail_i WHERE pintail_i.oid = idx_oid);
 CREATE OR REPLACE TEMP MACRO pg_regclass(rel_name) AS
     coalesce(TRY_CAST(rel_name AS BIGINT), (SELECT c.oid FROM pg_catalog.pg_class c
-        WHERE c.relname = trim(regexp_extract(rel_name, '([^.]+)$', 1), '"') LIMIT 1));
+        WHERE c.relname = trim(regexp_extract(rel_name, '([^.]+)$', 1), '"')
+        -- that of the connected database, where an attached one has the name too
+        ORDER BY c.relnamespace IN (SELECT n.oid FROM pg_catalog.pg_namespace n) DESC LIMIT 1));
 CREATE OR REPLACE TEMP MACRO pg_regclass_in_schema(rel_name) AS
     (SELECT min(pintail_r.oid) FROM (
             SELECT database_name, schema_name, table_name, table_oid AS oid FROM pintaildb_tables()
@@ -274,7 +279,14 @@ CREATE OR REPLACE TEMP MACRO pg_stat_user_tables() AS TABLE
     FROM pintaildb_tables() t WHERE NOT t.internal AND t.database_name = pg_catalog.current_database();
 CREATE OR REPLACE TEMP MACRO information_schema_columns() AS TABLE
     SELECT * REPLACE ('pg_catalog' AS udt_schema, pg_column_type(data_type) AS udt_name, 'NO' AS is_identity)
-    FROM information_schema.columns;
+    FROM information_schema.columns WHERE table_catalog IN (pg_catalog.current_database(), 'temp', 'system');
+CREATE OR REPLACE TEMP MACRO information_schema_postgres_columns() AS TABLE
+    SELECT * REPLACE (CASE udt_name WHEN 'bool' THEN 'boolean' WHEN 'int2' THEN 'smallint' WHEN 'int4' THEN 'integer'
+        WHEN 'int8' THEN 'bigint' WHEN 'float4' THEN 'real' WHEN 'float8' THEN 'double precision'
+        WHEN 'varchar' THEN 'character varying' WHEN 'time' THEN 'time without time zone'
+        WHEN 'timestamp' THEN 'timestamp without time zone' WHEN 'timestamptz' THEN 'timestamp with time zone'
+        ELSE udt_name END AS data_type)
+    FROM information_schema_columns();
 CREATE OR REPLACE TEMP MACRO pg_stat_activity() AS TABLE
     SELECT NULL::BIGINT AS datid, NULL::VARCHAR AS datname, NULL::INTEGER AS pid, NULL::VARCHAR AS usename,
         NULL::VARCHAR AS application_name, NULL::VARCHAR AS state, NULL::VARCHAR AS query
@@ -297,6 +309,21 @@ const TABLES: &[&str] = &[
     "pg_description",
     "pg_stat_activity",
     "pg_stat_user_tables",
+];
+
+/// The views of `information_schema` besides `columns`, each with its column that names the database. PintailDB lists every
+/// attached database there, and Postgres only the connected one: its clients don't look at that column, and would take
+/// two tables of the same name for one. The session's temporary tables are in the database `temp`.
+const INFORMATION_SCHEMA: &[(&str, &str)] = &[
+    ("check_constraints", "constraint_catalog"),
+    ("constraint_column_usage", "table_catalog"),
+    ("constraint_table_usage", "table_catalog"),
+    ("key_column_usage", "table_catalog"),
+    ("referential_constraints", "constraint_catalog"),
+    ("schemata", "catalog_name"),
+    ("table_constraints", "table_catalog"),
+    ("tables", "table_catalog"),
+    ("views", "table_catalog"),
 ];
 
 /// The catalog tables PintailDB has nothing for, with their Postgres columns: each is an empty table macro, so the
@@ -712,11 +739,25 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token], settings: &Settings) -> Cow
     };
     // a view keeps its text, and must work where the TEMP macros are not
     let keeps_text = lower(0) == "create";
-    // the AS of each CAST(format(...) AS regclass), which goes with its type
-    let mut casts: Vec<usize> = Vec::new();
-    // (start, end, replacement) in `statement`, in order
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    let span = |from: usize, to: usize| (tokens[significant[from]].start, tokens[significant[to]].end);
+    // Whether token `at` starts an item of a FROM clause: looking back past the other items, the clause is FROM.
+    let in_from = |at: usize| {
+        let mut depth = 0;
+        (0..at).rev().find_map(|j| {
+            match lower(j).as_str() {
+                ")" => depth += 1,
+                "(" if depth == 0 => return Some(false),
+                "(" => depth -= 1,
+                "from" | "join" if depth == 0 => return Some(true),
+                "select" | "on" | "where" | "by" | "having" | "limit" | "values" | "set" | "returning"
+                    if depth == 0 =>
+                {
+                    return Some(false);
+                }
+                _ => {}
+            }
+            None
+        }) == Some(true)
+    };
     // the ")" of the "(" at `open`
     let closing = |open: usize| {
         let mut depth = 0;
@@ -725,9 +766,57 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token], settings: &Settings) -> Cow
             depth == 0
         })
     };
+    // The alias of the function at `at`, as in `FROM string_to_array(...) AS s`, with the ")" before it
+    let function_alias = |at: usize| {
+        let close = closing(at + 1)?;
+        let alias = if lower(close + 1) == "as" { close + 2 } else { close + 1 };
+        let named = text(alias).starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '"');
+        (named && !CLAUSE_WORDS.contains(&lower(alias).as_str()) && text(alias + 1) != "(").then_some((close, alias))
+    };
+    // string_to_array in FROM, which only Postgres has: there, the alias of a function is its column too
+    let arrays_in_from = (0..significant.len()).any(|k| {
+        lower(k) == "string_to_array"
+            && text(k + 1) == "("
+            && in_from(k)
+            && text(k - 1) != "."
+            && function_alias(k).is_some()
+    });
+    // what goes behind a token further on
+    let mut behind: HashMap<usize, String> = HashMap::new();
+    // parse_ident, which only Postgres has, comes with Postgres' names of types
+    let postgres_types = (0..significant.len()).any(|k| lower(k) == "parse_ident" && text(k + 1) == "(");
+    // the AS of each CAST(format(...) AS regclass), which goes with its type
+    let mut casts: Vec<usize> = Vec::new();
+    // (start, end, replacement) in `statement`, in order
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let span = |from: usize, to: usize| (tokens[significant[from]].start, tokens[significant[to]].end);
     let mut k = 0;
     while k < significant.len() {
         let word = lower(k);
+        if let Some(added) = behind.remove(&k) {
+            let (_, end) = span(k, k);
+            edits.push((end, end, added));
+            k += 1;
+            continue;
+        }
+        // FROM generate_series(1, 2) AS i, string_to_array(x, ',') s
+        // → FROM generate_series(1, 2) AS i(i), (SELECT string_to_array(x, ',')) s(s)
+        if arrays_in_from
+            && matches!(word.as_str(), "string_to_array" | "generate_series")
+            && text(k - 1) != "."
+            && text(k + 1) == "("
+            && in_from(k)
+            && let Some((close, alias)) = function_alias(k)
+        {
+            if word == "string_to_array" {
+                let (start, _) = span(k, k);
+                edits.push((start, start, "(SELECT ".into()));
+                behind.insert(close, ")".into());
+            }
+            behind.insert(alias, format!("({})", text(alias)));
+            k += 1;
+            continue;
+        }
         // ::pg_catalog.text → ::text; ::regclass → ::BIGINT (an OID is a number here)
         if word == ":" && text(k + 1) == ":" {
             // 'orders'::regclass and 'int4'::regtype are looked up by name; 'array_in'::regproc has no OID here
@@ -787,6 +876,10 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token], settings: &Settings) -> Cow
                 // the engine has a time zone of its own
                 Some(default) if name != "timezone" => {
                     Some(quote_literal(settings.0.get(&name).map_or(default, String::as_str)))
+                }
+                // empty where nobody set it; Postgres names its default
+                _ if name == "search_path" => {
+                    Some("coalesce(nullif(current_setting('search_path'), ''), current_schema())".into())
                 }
                 _ if missing_ok && lower(setting_at + 4) == "true" => Some(format!(
                     "(SELECT min(value) FROM pintaildb_settings() WHERE lower(name) = {})",
@@ -925,14 +1018,25 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token], settings: &Settings) -> Cow
             k += 1;
             continue;
         }
-        // information_schema.columns → information_schema_columns(), which also names the Postgres types
-        let columns = in_information_schema && !keeps_text && !after_dot && ident(k + 2) == "columns";
-        let (name_at, name, function) = if columns {
-            (k + 2, "columns".to_string(), "information_schema_columns".to_string())
-        } else {
-            (name_at, name.clone(), name)
+        // information_schema.tables → information_schema_tables(), and columns, which also names the Postgres types
+        let view = (in_information_schema && !keeps_text && !after_dot).then(|| ident(k + 2));
+        let view = view.filter(|view| view == "columns" || INFORMATION_SCHEMA.iter().any(|(known, _)| known == view));
+        let of_information_schema = view.is_some();
+        let (name_at, name, function) = match view {
+            Some(view) if view == "columns" && postgres_types => {
+                (k + 2, view, "information_schema_postgres_columns".to_string())
+            }
+            Some(view) => {
+                let function = format!("information_schema_{view}");
+                (k + 2, view, function)
+            }
+            None => (name_at, name.clone(), name),
         };
-        if !after_dot && (columns || is_table(&name)) && text(name_at + 1) != "(" && text(name_at + 1) != "." {
+        if !after_dot
+            && (of_information_schema || is_table(&name))
+            && text(name_at + 1) != "("
+            && text(name_at + 1) != "."
+        {
             // a table, where a FROM or JOIN names one
             let previous = if from > 0 { lower(from - 1) } else { String::new() };
             // after a comma, a quoted name alone is rather a column of the client's
@@ -956,6 +1060,7 @@ fn rewrite<'a>(statement: &'a str, tokens: &[Token], settings: &Settings) -> Cow
         }
         k += 1;
     }
+    debug_assert!(behind.is_empty(), "not written: {behind:?} in {statement}");
     if edits.is_empty() {
         return Cow::Borrowed(statement);
     }
@@ -1109,6 +1214,12 @@ pub fn setup(database: &str) -> String {
                 .collect::<Vec<_>>()
                 .join(", "),
         );
+    for (view, database) in INFORMATION_SCHEMA {
+        sql.push_str(&format!(
+            "CREATE OR REPLACE TEMP MACRO information_schema_{view}() AS TABLE SELECT * FROM information_schema.{view} \
+             WHERE {database} IN (pg_catalog.current_database(), 'temp', 'system');\n"
+        ));
+    }
     for (name, columns) in EMPTY_TABLES {
         let columns: Vec<String> = columns
             .split(", ")
@@ -1195,13 +1306,63 @@ mod tests {
             sql("CREATE VIEW v AS SELECT CAST(format('%I.%I', a, b) AS regclass)"),
             "CREATE VIEW v AS SELECT CAST(format('%I.%I', a, b) AS BIGINT)"
         );
+        assert_eq!(
+            sql(r#"SELECT t.table_name FROM "information_schema"."tables" t JOIN information_schema.schemata ON true"#),
+            "SELECT t.table_name FROM information_schema_tables() t JOIN information_schema_schemata() AS schemata ON true"
+        );
         for unchanged in [
             r#"SELECT "PG_CLASS" FROM "PG_CLASS""#,
-            "SELECT * FROM information_schema.tables",
+            "SELECT * FROM information_schema.character_sets",
+            "CREATE VIEW v AS SELECT * FROM information_schema.tables",
             "CREATE VIEW v AS SELECT format('%s', column_name) FROM information_schema.columns",
         ] {
             assert_eq!(sql(unchanged), unchanged);
         }
+    }
+
+    #[test]
+    fn functions_in_from_name_their_column_by_their_alias() {
+        assert_eq!(
+            sql("SELECT s[i] FROM generate_series(1, 2) as i, string_to_array('a,b', ',') s WHERE true"),
+            "SELECT s[i] FROM generate_series(1, 2) as i(i), (SELECT string_to_array('a,b', ',')) s(s) WHERE true"
+        );
+        // what is rewritten inside the brackets doesn't swallow the one that closes them
+        for (argument, rewritten) in [
+            (
+                "current_setting('search_path')",
+                "coalesce(nullif(current_setting('search_path'), ''), current_schema())",
+            ),
+            ("current_setting('server_version_num')", "'160000'"),
+            ("x::pg_catalog.text", "x::text"),
+            ("'t'::regclass", "pg_regclass('t')"),
+            ("pg_catalog.pg_get_userbyid(10)", "pg_get_userbyid(10)"),
+            (
+                "(SELECT max(relname) FROM pg_class)",
+                "(SELECT max(relname) FROM pg_class() AS pg_class)",
+            ),
+        ] {
+            assert_eq!(
+                sql(&format!("SELECT s[1] FROM string_to_array({argument}, ',') s")),
+                format!("SELECT s[1] FROM (SELECT string_to_array({rewritten}, ',')) s(s)")
+            );
+            assert_eq!(
+                sql(&format!("SELECT s[1] FROM string_to_array(',', {argument}) AS s, t")),
+                format!("SELECT s[1] FROM (SELECT string_to_array(',', {rewritten})) AS s(s), t")
+            );
+        }
+        for unchanged in [
+            "SELECT s FROM main.string_to_array('a', ',') s",
+            "SELECT generate_series FROM generate_series(1, 2) AS i",
+            "SELECT 1, string_to_array('a,b', ',') s FROM t",
+            "SELECT * FROM t JOIN u ON t.a = u.a WHERE x IN (1, 2) ORDER BY 1, string_to_array(b, ',') s",
+            "SELECT * FROM string_to_array('a', ',') AS s(x)",
+        ] {
+            assert_eq!(sql(unchanged), unchanged);
+        }
+        assert_eq!(
+            sql("SELECT data_type FROM information_schema.columns WHERE table_name = (parse_ident('a.b'))[2]"),
+            "SELECT data_type FROM information_schema_postgres_columns() AS columns WHERE table_name = (parse_ident('a.b'))[2]"
+        );
     }
 
     #[test]

@@ -1901,10 +1901,9 @@ async fn metabase_reads_the_database_it_is_connected_to() {
         simple_rows(&client, &query("foreign keys")).await,
         [["main", "items", "order_id", "main", "orders", "id"].map(some)]
     );
-    // information_schema.columns has the columns of both, so those of the other table come too
-    let fields: Vec<_> = (simple_rows(&client, &query("fields")).await.into_iter())
-        .filter(|row| matches!(row[0].as_deref(), Some("id" | "total" | "order_id")))
-        .collect();
+    let fields = simple_rows(&client, &query("fields")).await;
+    let names: Vec<_> = fields.iter().map(|row| row[0].clone().unwrap()).collect();
+    assert_eq!(names, ["order_id", "id", "total"]);
     let comments: Vec<_> = fields
         .iter()
         .filter_map(|row| Some((row[0].clone()?, row[6].clone()?)))
@@ -2010,6 +2009,123 @@ async fn jdbc_learns_keys_indexes_types_and_functions() {
         let message = error.as_db_error().unwrap().message();
         assert!(message.contains(why), "{message}");
     }
+}
+
+/// What Grafana's query builder lists: the tables, with the schema of those outside the search path, and the columns of
+/// one, with the type names of Postgres, by which it chooses its filters.
+#[tokio::test]
+async fn grafana_s_query_builder_lists_tables_and_columns() {
+    let client = connect(start().await).await;
+    client
+        .batch_execute(
+            "CREATE TABLE orders (at_time TIMESTAMP, \"Ship to\" VARCHAR, total DECIMAL(10,2), n INTEGER, paid BOOLEAN); \
+             CREATE TABLE \"Old orders\" (x DOUBLE); CREATE SCHEMA hr; CREATE TABLE hr.staff (born DATE, orders BIGINT); \
+             CREATE VIEW big AS SELECT * FROM orders",
+        )
+        .await
+        .unwrap();
+    let queries =
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/catalog_queries.sql")).unwrap();
+    let query = |name: &str| {
+        let title = format!("-- Grafana: {name}\n");
+        let block = queries
+            .split("\n-- next\n")
+            .find_map(|block| block.strip_prefix(&title));
+        block.unwrap().to_string()
+    };
+    let read = |query: String| {
+        let client = &client;
+        async move {
+            let rows = simple_rows(client, &query).await;
+            (rows.into_iter())
+                .map(|row| {
+                    row.into_iter()
+                        .map(|value| value.unwrap())
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        read(query("tables")).await,
+        ["\"Old orders\"", "big", "orders", "hr.staff"]
+    );
+    let orders = [
+        "at_time|timestamp without time zone",
+        "\"Ship to\"|character varying",
+        "total|numeric",
+        "n|integer",
+        "paid|boolean",
+    ];
+    assert_eq!(read(query("columns")).await, orders);
+    let of = |table: &str| query("columns").replace("'orders'", &format!("'{table}'"));
+    assert_eq!(read(of("hr.staff")).await, ["born|date", "orders|bigint"]);
+    assert_eq!(read(of("\"Old orders\"")).await, ["x|double precision"]);
+    client.batch_execute("SET search_path = 'hr'").await.unwrap();
+    assert_eq!(
+        read(query("tables")).await,
+        ["staff", "main.\"Old orders\"", "main.big", "main.orders"]
+    );
+}
+
+/// `information_schema` has the database a client is connected to and its temporary tables, not the other attached ones.
+#[tokio::test]
+async fn information_schema_has_the_connected_database() {
+    let mut config = test_config();
+    config.external_access = true;
+    let client = connect(start_with(config).await).await;
+    client
+        .batch_execute(
+            "ATTACH ':memory:' AS other; CREATE SCHEMA other.hr; \
+             CREATE TABLE other.main.orders (b INTEGER PRIMARY KEY, CHECK (b > 0)); CREATE VIEW other.main.v AS SELECT 1; \
+             CREATE TABLE other.main.items (y INTEGER REFERENCES orders(b)); \
+             CREATE TABLE orders (id INTEGER); CREATE TEMP TABLE mine (t INTEGER)",
+        )
+        .await
+        .unwrap();
+    let count = |sql: &'static str| {
+        let client = &client;
+        async move {
+            simple_rows(client, &format!("SELECT count(*) FROM {sql}")).await[0][0]
+                .clone()
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        count("information_schema.tables WHERE table_name IN ('orders', 'items', 'v')").await,
+        "1"
+    );
+    assert_eq!(
+        count("information_schema.columns WHERE table_name IN ('orders', 'items', 'v')").await,
+        "1"
+    );
+    assert_eq!(count("information_schema.tables WHERE table_name = 'mine'").await, "1");
+    assert_eq!(count("information_schema.schemata WHERE schema_name = 'hr'").await, "0");
+    assert_eq!(count("information_schema.views WHERE table_name = 'v'").await, "0");
+    for view in [
+        "table_constraints",
+        "key_column_usage",
+        "constraint_column_usage",
+        "constraint_table_usage",
+        "check_constraints",
+        "referential_constraints",
+    ] {
+        let rows = simple_rows(&client, &format!("SELECT count(*) FROM information_schema.{view}")).await;
+        assert_eq!(rows[0][0].as_deref(), Some("0"), "{view}");
+    }
+    // a name alone is that of the connected database's table
+    assert_eq!(
+        count("pg_attribute WHERE attrelid = 'orders'::regclass AND attname = 'id'").await,
+        "1"
+    );
+    // another one is listed once it is the one in use
+    client.batch_execute("USE other").await.unwrap();
+    assert_eq!(
+        count("information_schema.columns WHERE table_name IN ('orders', 'items')").await,
+        "2"
+    );
+    assert_eq!(count("information_schema.key_column_usage").await, "2");
 }
 
 /// The SQL of Metabase's query builder: dates by day, week and month, and the days before today.

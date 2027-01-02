@@ -5,12 +5,12 @@ Dashboards and graphical SQL tools connect to [`pintaildb-server`](server.md) as
 
 These were tried:
 
-| Tool | Works | Doesn't work yet |
-|---|---|---|
-| [Grafana](#grafana) 13.0 | Panels and variables written in SQL, with the time filter of the dashboard | The query builder's list of tables |
-| [Metabase](#metabase) 0.66 | The query builder, and questions written in SQL, with variables | |
-| [DBeaver](#dbeaver) 26.2 | The connection, and the queries it sends for tables, views, columns, keys and data | |
-| [psql](#psql) 18 | Queries, `\dt`, `\d` | |
+| Tool | Works |
+|---|---|
+| [Grafana](#grafana) 13.0 | The query builder, and panels and variables written in SQL, with the time filter of the dashboard |
+| [Metabase](#metabase) 0.66 | The query builder, and questions written in SQL, with variables |
+| [DBeaver](#dbeaver) 26.2 | The connection, and the queries it sends for tables, views, columns, keys and data |
+| [psql](#psql) 18 | Queries, `\dt`, `\d` |
 
 A tool opens the server's databases, not a file: it can't read a `.db` file by itself. To use a file you have, put it in the
 server's `data_dir`, or name it in a [`[[databases]]`](server.md#listening-databases-and-file-access) entry. While the server has
@@ -70,8 +70,8 @@ FROM range(700);
 3. Set **TLS/SSL Mode** as above, and leave **TimescaleDB** off.
 4. Choose **Save & test**. It should say "Database Connection OK".
 
-In a panel, switch the query from **Builder** to **Code**, as the builder can't list the tables yet. Grafana's macros work. This
-draws a line for each city:
+In a panel, choose the table and its columns in the **Builder**, or switch to **Code** and write SQL. Grafana's macros work there.
+This draws a line for each city:
 
 ```sql,no-run
 SELECT $__timeGroupAlias(ordered_at, '1d'),
@@ -158,7 +158,7 @@ psql "host=127.0.0.1 port=5432 user=pintaildb dbname=sales sslmode=disable"
 | The connection is refused | The server isn't running, or listens on another port or only on `127.0.0.1` (`listen`) |
 | An error about SSL or TLS | The tool and the server don't agree: see the TLS line [above](#what-to-enter) |
 | The password is wrong, though it is right | The user may not exist on this server: each is a [`[[users]]`](server.md#users) entry |
-| The list of tables is empty | The name of the database is misspelled, or the tool is one of those in the table at the top |
+| The list of tables is empty | The name of the database is misspelled |
 | `schema "public" does not exist` | Write `main.orders`, or only `orders` |
 | A function or a piece of syntax is unknown | The query is in the dialect of Postgres; see [The SQL dialect](../sql/README.md) |
 | Queries wait, then fail after 30 seconds | More queries than `max_running_queries` run at once; see [Limits](server.md#limits) |
