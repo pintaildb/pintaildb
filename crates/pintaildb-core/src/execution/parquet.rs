@@ -6268,6 +6268,8 @@ pub fn append_rows(pieces: &mut Vec<DataChunk>, chunk: &DataChunk, rows: &[u32])
 pub struct OutputFiles<W> {
     pub open: HashMap<String, W>,
     pub offsets: HashMap<String, usize>,
+    /// the folder of each partition, where it is not the one of its name ([`partition_folder`])
+    folders: HashMap<String, String>,
     pub created: usize,
     /// the paths of the files, in the order they were created
     pub paths: Vec<String>,
@@ -6280,11 +6282,54 @@ impl<W> Default for OutputFiles<W> {
         Self {
             open: HashMap::new(),
             offsets: HashMap::new(),
+            folders: HashMap::new(),
             created: 0,
             paths: Vec::new(),
             opened: Vec::new(),
         }
     }
+}
+
+/// The folder for the partition `directory` of `target`, which it creates. Many file systems of Macs and Windows take
+/// `k=a` and `k=A` for the same folder, where the files of one partition would replace those of the other, and all rows
+/// would read as `a`. The value of the second one is then written as the codes of its bytes, `k=%41`, which reads as `A`.
+fn partition_folder(target: &str, directory: &str) -> Result<String> {
+    let parts = directory.strip_prefix(target).and_then(|rest| rest.strip_prefix('/'));
+    let Some(parts) = parts.filter(|_| !pintaildb_common::file_system::is_remote(target)) else {
+        super::file_system::create_directory_all(directory)?;
+        return Ok(directory.to_string());
+    };
+    let mut folder = target.to_string();
+    for part in parts.split('/') {
+        let path = format!("{folder}/{part}");
+        super::file_system::create_directory_all(&path)?;
+        folder = match name_on_disk(&path).filter(|name| name != part) {
+            None => path,
+            Some(name) => match part.split_once('=') {
+                Some((key, value)) => {
+                    let codes: String = super::csv::hive_unescape(value)
+                        .bytes()
+                        .map(|byte| format!("%{byte:02X}"))
+                        .collect();
+                    let path = format!("{folder}/{key}={codes}");
+                    super::file_system::create_directory_all(&path)?;
+                    path
+                }
+                // PARTITION_PATH gives any names: the folder is shared, and its files are numbered on
+                None => format!("{folder}/{name}"),
+            },
+        };
+    }
+    Ok(folder)
+}
+
+/// The name of the folder `path` as the file system has it; `None` for a link, and where it can't tell.
+fn name_on_disk(path: &str) -> Option<String> {
+    if std::fs::symlink_metadata(path).ok()?.is_symlink() {
+        return None;
+    }
+    let path = std::fs::canonicalize(path).ok()?;
+    Some(path.file_name()?.to_str()?.to_string())
 }
 
 /// How many partitions are written at a time once all rows are there. Whatever `partitioned_write_max_open_files` says,
@@ -6334,7 +6379,12 @@ impl<W> OutputFiles<W> {
         match (partitioning, rotation) {
             (Some(partitioning), _) => {
                 let (directory, offset_key) = if partitioning.hive_file_pattern {
-                    (directory, directory)
+                    if !self.folders.contains_key(directory) {
+                        self.folders
+                            .insert(directory.to_string(), partition_folder(target, directory)?);
+                    }
+                    let folder = self.folders[directory].as_str();
+                    (folder, folder)
                 } else {
                     (target, "")
                 };

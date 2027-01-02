@@ -133,6 +133,11 @@
   now fails with an error that names both tables. Before, every statement after that could fail until a restart, or the file did not
   open again. Most such files open now, with the dropped table still in them
   ([#538](https://github.com/pintaildb/pintaildb/pull/538)).
+- **`EXPORT DATABASE` and `COPY FROM DATABASE` include the triggers**, which they left out without a word. The triggers do not run
+  for the rows that are copied or imported ([#571](https://github.com/pintaildb/pintaildb/pull/571)).
+- **`COPY` with `PARTITION_BY` no longer loses rows where two values differ only in upper and lower case**, as `a` and `A`. Most Macs
+  and Windows take their folders for the same one, so one file replaced the other. The second folder is now named by the codes of its
+  letters, as `k=%41`, which reads as `A`. Nothing changes in cloud storage ([#571](https://github.com/pintaildb/pintaildb/pull/571)).
 - A foreign key holds between transactions: when one deletes a row while another adds a row that refers to it, the second to
   commit now fails. Both went through before, and the new row referred to nothing
   ([#547](https://github.com/pintaildb/pintaildb/pull/547)).
@@ -149,6 +154,12 @@
   longer an error ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
 - The shell no longer refuses a `MATCH_RECOGNIZE` whose pattern has a `?`, such as `PATTERN (a? b)`. It took the `?` for a
   parameter ([#505](https://github.com/pintaildb/pintaildb/pull/505)).
+- **CSV files that `COPY ... TO` wrote are read back with the values they had.** Without options, `COPY ... FROM` took a value in
+  single quotes for a quoted one and left out the quotes, and could miss that the file uses double quotes, so that empty texts were
+  loaded as the two characters `""`. `COPY ... TO` now puts such values in double quotes, and in a file of one column also those with
+  a `;`, a `|` or a tab ([#572](https://github.com/pintaildb/pintaildb/pull/572)).
+- `read_csv` no longer leaves out the lines of a file with one column when only its last line has a `;`, a `|` or a tab
+  ([#572](https://github.com/pintaildb/pintaildb/pull/572)).
 - Views that list tables, columns or schemas, and live in attached databases, give the right list when one query reads views of several
   databases. Until now one database could be listed twice, under the name of another that was missing
   ([#526](https://github.com/pintaildb/pintaildb/pull/526)).

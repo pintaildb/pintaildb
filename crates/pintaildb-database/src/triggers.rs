@@ -229,6 +229,9 @@ impl ClientContext {
     /// `Binder::TryExpandTriggers` and `TryExpandRowTriggers`: `statement` with the triggers of its
     /// table around it, or `None` if it has none to run.
     pub(super) fn run_with_triggers(&mut self, statement: &Statement) -> Result<Option<MaterializedQueryResult>> {
+        if self.triggers_off {
+            return Ok(None);
+        }
         if let Statement::Merge(merge) = statement
             && let TableRefKind::BaseTable { name, .. } = &merge.target.kind
             && let Some(schema) = table_schema(&self.catalog(), &name.qualification, &name.name)

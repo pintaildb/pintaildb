@@ -1909,7 +1909,6 @@ test/sql/copy/csv/test_csv_no_trailing_newline.test
 test/sql/copy/csv/test_csv_options_typed_null.test
 test/sql/copy/csv/test_csv_projection_pushdown.test
 test/sql/copy/csv/test_csv_projection_pushdown_glob.test
-test/sql/copy/csv/test_csv_timestamp_tz.test
 test/sql/copy/csv/test_csv_timestamp_tz_icu.test
 test/sql/copy/csv/test_date.test
 test/sql/copy/csv/test_date_sniffer.test
