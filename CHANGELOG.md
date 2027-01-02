@@ -4,6 +4,8 @@
 
 ### New features
 
+- In the shell, `.save NAME` keeps the last statement, and `.run NAME` runs it again, also in a later session. `.run` lists the
+  saved queries ([#542](https://github.com/pintaildb/pintaildb/pull/542)).
 - At the shell's prompt, all lines of a statement can be changed until it runs: Up and Down move between them. Further lines no
   longer start with `‣` ([#535](https://github.com/pintaildb/pintaildb/pull/535)).
 - SQLite databases can be read: `ATTACH 'app.db' (TYPE sqlite)`, `pintaildb app.db`, or `sqlite_scan('app.db', 'users')` for one

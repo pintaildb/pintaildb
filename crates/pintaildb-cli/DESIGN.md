@@ -120,6 +120,7 @@ Every source and test file.
 | `src/box_renderer.rs` | The default box table: `render` lays out a result with box characters, `BoxRendererConfig` holds the row and width limits, columns and rows that don't fit are elided, and `try_format_large_number` writes a large number in words ("1.23 million"). |
 | `src/box_renderer/json.rs` | `format_value`: pretty-prints a nested or JSON value over several lines when its column is too narrow for it. |
 | `src/box_renderer/tests.rs` | Tests of the box renderer's output for many result shapes and width limits. |
+| `src/saved.rs` | `.save` and `.run`: statements kept as files `NAME.sql` in the user's folder, which is readable only by them. |
 | `src/multiline.rs` | What Enter does to a statement of several lines: `goes_on`, and `Window::has_room` for the height of the input. |
 | `src/shortcuts.rs` | Keyboard shortcuts: `SHELL_SHORTCUTS` is the table `.help shortcuts` prints, and `bind_shortcuts` binds the same keys in rustyline. |
 | `src/table_metadata.rs` | `render_table_metadata`: draws a box per table (columns, types, constraints, estimated rows) grouped by database and schema, packed side by side, from `TableInfo`s and a `MetadataConfig`; used by `.tables`, `.databases` and `DESCRIBE`. |
@@ -134,5 +135,6 @@ Every source and test file.
 |---|---|
 | `tests/command_help.rs` | Runs the binary and checks `.help` and the help a dot command prints after a bad option. |
 | `tests/excel_output.rs` | Runs the binary and checks that `.excel` and `.once -e` write the next result to a temporary file and open it. |
+| `tests/saved_queries.rs` | Saves, runs, lists and deletes a query on a pseudo-terminal, and runs it from a script. |
 | `tests/multiline.rs` | Types statements of several lines on a pseudo-terminal: changing an earlier line, the history, a paste, one higher than the window. |
 | `tests/parameters.rs` | Runs the binary and checks that a statement with a `?` parameter is refused, and one with a `?` in a MATCH_RECOGNIZE pattern is not. |
