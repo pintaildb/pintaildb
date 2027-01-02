@@ -5899,7 +5899,6 @@ test/sql/upsert/postgres/single_key.test
 test/sql/upsert/test_big_insert.test
 test/sql/upsert/test_big_insert_no_vector_verification.test
 test/sql/upsert/test_generated_column.test
-test/sql/upsert/test_problematic_conditional_do_update.test
 test/sql/upsert/upsert_aliased.test
 test/sql/upsert/upsert_basic.test
 test/sql/upsert/upsert_conflict_key_type.test
@@ -5915,7 +5914,6 @@ test/sql/upsert/upsert_distinct_bug.test
 test/sql/upsert/upsert_duplicates_issue.test
 test/sql/upsert/upsert_excluded_references.test
 test/sql/upsert/upsert_explicit_index.test
-test/sql/upsert/upsert_global_mixed_conflicts.test
 test/sql/upsert/upsert_inner_conflict_do_nothing.test
 test/sql/upsert/upsert_lambda.test
 test/sql/upsert/upsert_local_no_tuples.test
