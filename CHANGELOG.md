@@ -37,6 +37,8 @@
   ([#344](https://github.com/pintaildb/pintaildb/pull/344)).
 - The website's blog has an article on how a Parquet file is read: what the reader skips, how it decodes the rest, and how to write
   files that are fast to query ([#402](https://github.com/pintaildb/pintaildb/pull/402)).
+- The website's blog has a guide to large and messy Parquet files, from the first look at a folder to a clean-up job that can run
+  every night ([#545](https://github.com/pintaildb/pintaildb/pull/545)).
 - In the notebook, the legend of a chart works from the keyboard and for screen readers: Tab reaches each series, and Enter or
   Space hides it or shows it again ([#478](https://github.com/pintaildb/pintaildb/pull/478)).
 - In the shell, `.help` and Tab no longer name the commands that do nothing yet, such as `.binary`. They are still accepted, and
@@ -106,6 +108,10 @@
 
 ### Fixes
 
+- **A database no longer breaks when one transaction drops a table while another adds a foreign key to it.** The second to commit
+  now fails with an error that names both tables. Before, every statement after that could fail until a restart, or the file did not
+  open again. Most such files open now, with the dropped table still in them
+  ([#538](https://github.com/pintaildb/pintaildb/pull/538)).
 - What a table or a trigger uses, such as a macro, a sequence or another table, can no longer be dropped by a transaction that overlaps
   with the one creating it: the second commit fails. A macro that a table uses can only be dropped with `CASCADE`
   ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
