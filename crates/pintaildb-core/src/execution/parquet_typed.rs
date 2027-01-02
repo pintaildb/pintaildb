@@ -159,6 +159,28 @@ pub(super) fn typed_vector(array: &dyn Array, ty: &LogicalType, count: usize) ->
         DataType::Decimal32(..) if id == LogicalTypeId::Decimal => unscaled!(adt::Decimal32Type),
         DataType::Decimal64(..) if id == LogicalTypeId::Decimal => unscaled!(adt::Decimal64Type),
         DataType::Decimal128(..) if id == LogicalTypeId::Decimal => unscaled!(adt::Decimal128Type),
+        // a HUGEINT, as the writer stores it ([`super::parquet_writer::WIDE_KEY`])
+        DataType::Decimal128(..) if matches!(id, LogicalTypeId::HugeInt | LogicalTypeId::UHugeInt) => {
+            let values = &array.as_primitive::<adt::Decimal128Type>().values()[..count];
+            // no UHUGEINT: `array_value` says so
+            if id == LogicalTypeId::UHugeInt && (0..count).any(|row| values[row] < 0 && array.is_valid(row)) {
+                return None;
+            }
+            match id {
+                LogicalTypeId::HugeInt => Vector::from_fn::<i128>(ty.clone(), count, |row| values[row]),
+                _ => Vector::from_fn::<u128>(ty.clone(), count, |row| values[row] as u128),
+            }
+        }
+        DataType::FixedSizeBinary(16) if matches!(id, LogicalTypeId::HugeInt | LogicalTypeId::UHugeInt) => {
+            let array = array.as_fixed_size_binary();
+            let bytes = |row: usize| -> [u8; 16] { array.value(row).try_into().unwrap_or_default() };
+            match id {
+                LogicalTypeId::HugeInt => {
+                    Vector::from_fn::<i128>(ty.clone(), count, |row| i128::from_be_bytes(bytes(row)))
+                }
+                _ => Vector::from_fn::<u128>(ty.clone(), count, |row| u128::from_be_bytes(bytes(row))),
+            }
+        }
         // a string read as bytes (to repair what is not UTF-8) stays with `array_value`, and so does a column with
         // a string that is not UTF-8, for its error: the reader does not check every encoding
         DataType::Utf8 if id == LogicalTypeId::Varchar => {

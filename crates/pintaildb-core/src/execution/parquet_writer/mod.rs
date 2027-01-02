@@ -31,6 +31,7 @@ use encoding::{
     BssEncoder, DbpEncoder, DlbaEncoder, RleBpEncoder, Thrift, bit_width_of_count, bit_width_of_max, ttype, xxhash64,
 };
 use pintaildb_common::geometry::GeometryStats;
+use pintaildb_common::json::Json;
 use pintaildb_common::types::{Interval, LogicalType, LogicalTypeId, TimeTz};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::DataChunk;
@@ -314,8 +315,8 @@ enum Convert {
     },
     /// `ParquetTimeTZOperator`: the time in UTC
     TimeTz,
-    /// `ParquetHugeintOperator`
-    Double,
+    /// HUGEINT and UHUGEINT as [`WIDE_BYTES`] bytes
+    Wide,
     F32,
     F64,
     Bytes,
@@ -332,9 +333,9 @@ impl Convert {
             Convert::I64 | Convert::U64 | Convert::TimestampSec | Convert::TimeTz => physical::INT64,
             Convert::Int96 { .. } => physical::INT96,
             Convert::F32 => physical::FLOAT,
-            Convert::F64 | Convert::Double => physical::DOUBLE,
+            Convert::F64 => physical::DOUBLE,
             Convert::Bytes | Convert::Text => physical::BYTE_ARRAY,
-            Convert::Uuid | Convert::Interval => physical::FIXED_LEN_BYTE_ARRAY,
+            Convert::Uuid | Convert::Interval | Convert::Wide => physical::FIXED_LEN_BYTE_ARRAY,
         }
     }
 
@@ -355,9 +356,9 @@ impl Convert {
                 };
                 Target::I64(timetz_utc(bits))
             }
-            Convert::Double => Target::F64(match value.data() {
-                ValueData::UInt128(v) => *v as f64,
-                _ => int() as f64,
+            Convert::Wide => Target::Fixed(match value.data() {
+                ValueData::UInt128(v) => v.to_be_bytes().to_vec(),
+                _ => int().to_be_bytes().to_vec(),
             }),
             Convert::F32 => Target::F32(match value.data() {
                 ValueData::Float(v) => *v,
@@ -384,6 +385,27 @@ impl Convert {
             }
         })
     }
+}
+
+/// How many bytes a HUGEINT and a UHUGEINT take in a file: big-endian two's complement, as in a DECIMAL.
+pub const WIDE_BYTES: usize = 16;
+/// The digits that a DECIMAL of so many bytes can have; other programs take no more.
+pub const WIDE_DIGITS: i32 = 38;
+/// The entry of a file's metadata that names its columns of these types: a JSON list with a list for each, of the type
+/// and the parts of its path, as `[["HUGEINT","s","a"]]`. The schema has them as a DECIMAL(38, 0), or as bytes
+/// without an annotation where a value has more digits.
+pub const WIDE_KEY: &str = "pintaildb.wide_integers";
+
+/// What the footer says of the HUGEINTs and UHUGEINTs of a file.
+struct WideLeaves<'a> {
+    /// by leaf, whether a value has too many digits for a DECIMAL
+    beyond: &'a [bool],
+    /// the leaf that comes next
+    next: usize,
+    /// in an INET: its address is no number for other programs, and has too many digits for most of IPv6
+    address: bool,
+    /// the type and the path of each
+    named: Vec<Json>,
 }
 
 /// `ParquetTimestampSOperator`: the microseconds of a TIMESTAMP_S.
@@ -1062,7 +1084,6 @@ impl Leaf {
                     | Convert::U64
                     | Convert::TimestampSec
                     | Convert::Int96 { .. }
-                    | Convert::Double
                     | Convert::F32
                     | Convert::F64
                     | Convert::Bytes
@@ -1499,7 +1520,7 @@ fn create_node(
             stats: signed,
         },
         T::HugeInt | T::UHugeInt => LeafKind::Standard {
-            convert: Convert::Double,
+            convert: Convert::Wide,
             stats: StatsKind::Empty,
         },
         T::Float => LeafKind::Standard {
@@ -1645,7 +1666,7 @@ impl SchemaElement {
 }
 
 /// `ParquetWriter::SetSchemaProperties`.
-fn leaf_schema_element(leaf: &Leaf, options: &WriterOptions) -> SchemaElement {
+fn leaf_schema_element(leaf: &Leaf, options: &WriterOptions, wide: &mut WideLeaves<'_>) -> SchemaElement {
     use LogicalTypeId as T;
     let ty = &leaf.schema.ty;
     let mut element = SchemaElement {
@@ -1693,6 +1714,23 @@ fn leaf_schema_element(leaf: &Leaf, options: &WriterOptions) -> SchemaElement {
             element.type_length = Some(12);
             element.converted = Some(converted::INTERVAL);
         }
+        T::HugeInt | T::UHugeInt => {
+            element.type_length = Some(WIDE_BYTES as i32);
+            if !(wide.address || wide.beyond.get(wide.next).copied().unwrap_or(false)) {
+                element.converted = Some(converted::DECIMAL);
+                element.precision = Some(WIDE_DIGITS);
+                element.scale = Some(0);
+                element.logical = Some(LogicalAnnotation::Decimal {
+                    scale: 0,
+                    precision: WIDE_DIGITS,
+                });
+            }
+            let name = if ty.id() == T::HugeInt { "HUGEINT" } else { "UHUGEINT" };
+            let path = leaf.path.iter().cloned();
+            wide.named.push(Json::Array(
+                std::iter::once(name.to_string()).chain(path).map(Json::Str).collect(),
+            ));
+        }
         T::Uuid => {
             element.type_length = Some(16);
             element.logical = Some(LogicalAnnotation::Uuid);
@@ -1721,10 +1759,16 @@ fn leaf_schema_element(leaf: &Leaf, options: &WriterOptions) -> SchemaElement {
 }
 
 /// `FinalizeSchema` of a column and the columns in it; returns the number of leaves.
-fn finalize_schema(node: &Node, schemas: &mut Vec<SchemaElement>, options: &WriterOptions) -> usize {
+fn finalize_schema(
+    node: &Node,
+    schemas: &mut Vec<SchemaElement>,
+    options: &WriterOptions,
+    wide: &mut WideLeaves<'_>,
+) -> usize {
     match node {
         Node::Leaf(leaf) => {
-            schemas.push(leaf_schema_element(leaf, options));
+            schemas.push(leaf_schema_element(leaf, options, wide));
+            wide.next += 1;
             1
         }
         Node::Struct { schema, children, .. } => {
@@ -1736,10 +1780,13 @@ fn finalize_schema(node: &Node, schemas: &mut Vec<SchemaElement>, options: &Writ
                 logical: schema.variant.then_some(LogicalAnnotation::Variant),
                 ..Default::default()
             });
-            children
+            let address = std::mem::replace(&mut wide.address, schema.ty.alias() == Some("INET"));
+            let leaves = children
                 .iter()
-                .map(|child| finalize_schema(child, schemas, options))
-                .sum()
+                .map(|child| finalize_schema(child, schemas, options, wide))
+                .sum();
+            wide.address = address;
+            leaves
         }
         Node::List { schema, child, map, .. } => {
             schemas.push(SchemaElement {
@@ -1758,7 +1805,7 @@ fn finalize_schema(node: &Node, schemas: &mut Vec<SchemaElement>, options: &Writ
                     ..Default::default()
                 });
             }
-            finalize_schema(child, schemas, options)
+            finalize_schema(child, schemas, options, wide)
         }
         Node::Array { schema, child, .. } => {
             schemas.push(SchemaElement {
@@ -1775,7 +1822,7 @@ fn finalize_schema(node: &Node, schemas: &mut Vec<SchemaElement>, options: &Writ
                 num_children: Some(1),
                 ..Default::default()
             });
-            finalize_schema(child, schemas, options)
+            finalize_schema(child, schemas, options, wide)
         }
     }
 }
@@ -2019,6 +2066,8 @@ pub struct Layout {
 /// A row group that is ready to be written.
 pub struct EncodedRowGroup {
     states: Vec<State>,
+    /// by leaf, whether it has a HUGEINT or UHUGEINT of too many digits for a DECIMAL
+    beyond_decimal: Vec<bool>,
     rows: usize,
 }
 
@@ -2078,6 +2127,8 @@ pub struct ParquetFileWriter {
     bloom_memory: Arc<BloomMemory>,
     page_indexes: Vec<PageIndexEntry>,
     num_rows: i64,
+    /// [`EncodedRowGroup::beyond_decimal`] of all row groups
+    beyond_decimal: Vec<bool>,
     stats: Option<StatsAccumulator>,
     /// `geoparquet_data`: the GeoParquet metadata of the GEOMETRY columns written
     geoparquet: Option<GeoParquetFileMetadata>,
@@ -2136,10 +2187,11 @@ impl Layout {
             .collect();
         if options.bloom_filters {
             for node in &mut nodes {
-                // `SupportsBloomFilterFallback`: not of INT96, nor of GEOMETRY
+                // `SupportsBloomFilterFallback`: not of INT96, nor of GEOMETRY; nor of HUGEINT, as readers differ in what
+                // they hash of a DECIMAL of 16 bytes, and would skip rows
                 if let Node::Leaf(leaf) = node
                     && matches!(leaf.kind, LeafKind::Standard { convert, stats }
-                        if !matches!(convert, Convert::Int96 { .. }) && stats != StatsKind::Geo)
+                        if !matches!(convert, Convert::Int96 { .. } | Convert::Wide) && stats != StatsKind::Geo)
                 {
                     leaf.bloom_fallback = true;
                 }
@@ -2187,6 +2239,7 @@ impl Layout {
         let blooms = &mut Blooms { memory, flush };
         let mut leaf_index = 0;
         let mut states = Vec::with_capacity(self.nodes.len());
+        let mut beyond_decimal = Vec::new();
         for (index, node) in self.nodes.iter().enumerate() {
             super::interrupt::check()?;
             let mut input = Input::new(node);
@@ -2199,6 +2252,7 @@ impl Layout {
                     }
                 }
             }
+            input.beyond_decimal(node, &mut beyond_decimal);
             // the vectors of the column, as ColumnDataCollection hands them out
             let vectors = || {
                 (0..count)
@@ -2220,7 +2274,11 @@ impl Layout {
             prepare_write(node, &mut state, options)?;
             states.push(state);
         }
-        Ok(EncodedRowGroup { states, rows: count })
+        Ok(EncodedRowGroup {
+            states,
+            beyond_decimal,
+            rows: count,
+        })
     }
 
     fn initialize_state(&self, node: &Node, rows: usize, leaf_index: &mut usize) -> State {
@@ -2316,6 +2374,7 @@ impl ParquetFileWriter {
             row_groups: Vec::new(),
             blooms: Vec::new(),
             bloom_memory,
+            beyond_decimal: Vec::new(),
             page_indexes: Vec::new(),
             num_rows: 0,
             stats,
@@ -2359,9 +2418,17 @@ impl ParquetFileWriter {
 
     /// `FlushRowGroup`.
     pub fn write_row_group(&mut self, row_group: EncodedRowGroup) -> Result<()> {
-        let EncodedRowGroup { states, rows } = row_group;
+        let EncodedRowGroup {
+            states,
+            beyond_decimal,
+            rows,
+        } = row_group;
         if rows == 0 {
             return Ok(());
+        }
+        self.beyond_decimal.resize(beyond_decimal.len(), false);
+        for (file, group) in self.beyond_decimal.iter_mut().zip(beyond_decimal) {
+            *file |= group;
         }
         let layout = Arc::clone(&self.layout);
         let file_offset = self.written as i64;
@@ -2751,12 +2818,30 @@ impl ParquetFileWriter {
             num_children: Some(self.layout.nodes.len() as i32),
             ..Default::default()
         }];
+        let mut wide = WideLeaves {
+            beyond: &self.beyond_decimal,
+            next: 0,
+            address: false,
+            named: Vec::new(),
+        };
         let leaves: usize = self
             .layout
             .nodes
             .iter()
-            .map(|node| finalize_schema(node, &mut schemas, &self.layout.options))
+            .map(|node| finalize_schema(node, &mut schemas, &self.layout.options, &mut wide))
             .sum();
+        let mut key_values: Vec<(&str, &[u8])> = self
+            .layout
+            .options
+            .key_values
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_slice()))
+            .collect();
+        let named = (!wide.named.is_empty()).then(|| Json::Array(wide.named).text());
+        if let Some(named) = &named {
+            key_values.retain(|(key, _)| *key != WIDE_KEY);
+            key_values.push((WIDE_KEY, named.as_bytes()));
+        }
         let codec = self.layout.options.codec.thrift();
         let mut t = Thrift::new();
         t.begin();
@@ -2790,9 +2875,9 @@ impl ParquetFileWriter {
                 t.i64(6, row_group.total_compressed_size);
             });
         }
-        if !self.layout.options.key_values.is_empty() {
-            t.list(5, ttype::STRUCT, self.layout.options.key_values.len());
-            for (key, value) in &self.layout.options.key_values {
+        if !key_values.is_empty() {
+            t.list(5, ttype::STRUCT, key_values.len());
+            for (key, value) in key_values {
                 t.element_struct(|t| {
                     t.binary(1, key.as_bytes());
                     t.binary(2, value);
@@ -3929,7 +4014,8 @@ fn flush_dictionary(leaf: &Leaf, state: &mut LeafState, options: &WriterOptions)
         LeafKind::Standard { convert, .. } => {
             let dictionary = state.dictionary.as_ref().expect("a dictionary");
             count = dictionary.len;
-            if options.bloom_filters {
+            // none of HUGEINT, as in `Layout::new`
+            if options.bloom_filters && !matches!(convert, Convert::Wide) {
                 state.bloom =
                     BloomFilter::create(count as u64 * leaf.bloom_entries_per_value(), options.bloom_filter_fpp);
             }

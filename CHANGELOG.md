@@ -152,6 +152,10 @@
   attached under another name ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
 - `nextval` is refused in a read-only transaction, except for temporary sequences
   ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
+- **HUGEINT and UHUGEINT keep all their digits in Parquet files**, and so do the IPv6 addresses of INET. They were written as DOUBLE,
+  which rounds them after about 15 digits, without an error. Other programs now see a DECIMAL(38, 0) where they saw a DOUBLE, also
+  for a `sum` of integers, and 16 bytes if a value has more digits; a cast to DOUBLE in the `COPY` keeps the old form
+  ([#576](https://github.com/pintaildb/pintaildb/pull/576)).
 - `ALTER TABLE ... ALTER ... TYPE ... USING` can read a field of a lambda parameter, and `DROP NOT NULL` of a generated column is no
   longer an error ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
 - The shell no longer refuses a `MATCH_RECOGNIZE` whose pattern has a `?`, such as `PATTERN (a? b)`. It took the `?` for a

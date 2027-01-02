@@ -1061,6 +1061,124 @@ enum Special {
     Geometry(String),
     /// strings annotated JSON (`ConvertedType::JSON`): a leaf, or a list of them (`true`)
     Json(bool),
+    /// a column with HUGEINTs in it, which the schema has as DECIMALs or bytes: for each of its leaves in order, whether
+    /// it is a HUGEINT or a UHUGEINT
+    Wide(Vec<Option<LogicalTypeId>>),
+}
+
+/// The HUGEINTs and UHUGEINTs of a file by their path, as its metadata names them
+/// ([`crate::execution::parquet_writer::WIDE_KEY`]).
+fn named_wide_integers(metadata: &ParquetMetaData) -> HashMap<Vec<String>, LogicalTypeId> {
+    use pintaildb_common::json::{Json, parse};
+    let entry = metadata
+        .file_metadata()
+        .key_value_metadata()
+        .and_then(|kvs| {
+            kvs.iter()
+                .find(|kv| kv.key == crate::execution::parquet_writer::WIDE_KEY)
+        })
+        .and_then(|kv| parse(kv.value.as_deref()?).ok());
+    let Some(Json::Array(columns)) = &entry else {
+        return HashMap::new();
+    };
+    let named = |column: &Json| {
+        let Json::Array(parts) = column else { return None };
+        let parts = parts.iter().map(|part| match part {
+            Json::Str(part) => Some(part.clone()),
+            _ => None,
+        });
+        let mut parts = parts.collect::<Option<Vec<_>>>()?.into_iter();
+        let id = match parts.next()?.as_str() {
+            "HUGEINT" => LogicalTypeId::HugeInt,
+            "UHUGEINT" => LogicalTypeId::UHugeInt,
+            _ => return None,
+        };
+        Some((parts.collect(), id))
+    };
+    columns.iter().filter_map(named).collect()
+}
+
+/// Whether the leaf `field` is stored as the writer stores a HUGEINT: another program may have kept the metadata and
+/// changed the column.
+fn stored_as_wide_integer(field: &parquet::schema::types::Type) -> bool {
+    use crate::execution::parquet_writer::{WIDE_BYTES, WIDE_DIGITS};
+    use parquet::basic::{ConvertedType, LogicalType as L};
+    let parquet::schema::types::Type::PrimitiveType {
+        basic_info,
+        physical_type: parquet::basic::Type::FIXED_LEN_BYTE_ARRAY,
+        type_length,
+        scale,
+        precision,
+    } = field
+    else {
+        return false;
+    };
+    usize::try_from(*type_length) == Ok(WIDE_BYTES)
+        && match (basic_info.logical_type_ref(), basic_info.converted_type()) {
+            (None, ConvertedType::NONE) => true,
+            (None | Some(L::Decimal(_)), ConvertedType::DECIMAL) => *scale == 0 && *precision == WIDE_DIGITS,
+            _ => false,
+        }
+}
+
+/// [`Special::Wide`] of a column with one of `named` in it, otherwise [`Special::None`].
+fn wide_or_none(field: &parquet::schema::types::Type, named: &HashMap<Vec<String>, LogicalTypeId>) -> Special {
+    fn leaves(
+        field: &parquet::schema::types::Type,
+        path: &mut Vec<String>,
+        named: &HashMap<Vec<String>, LogicalTypeId>,
+        out: &mut Vec<Option<LogicalTypeId>>,
+    ) {
+        path.push(field.name().to_string());
+        if field.is_primitive() {
+            out.push(
+                named
+                    .get(path.as_slice())
+                    .copied()
+                    .filter(|_| stored_as_wide_integer(field)),
+            );
+        } else {
+            for child in field.get_fields() {
+                leaves(child, path, named, out);
+            }
+        }
+        path.pop();
+    }
+    if named.is_empty() {
+        return Special::None;
+    }
+    let mut wide = Vec::new();
+    leaves(field, &mut Vec::new(), named, &mut wide);
+    if wide.iter().any(Option::is_some) {
+        Special::Wide(wide)
+    } else {
+        Special::None
+    }
+}
+
+/// `ty` with the leaves that `wide` names as the type it names. The leaves of both are in the same order.
+fn with_wide_integers(ty: LogicalType, wide: &mut impl Iterator<Item = Option<LogicalTypeId>>) -> LogicalType {
+    let children = |ty: &LogicalType, wide: &mut _| -> Vec<(String, LogicalType)> {
+        ty.struct_children()
+            .iter()
+            .map(|(name, child)| (name.clone(), with_wide_integers(child.clone(), &mut *wide)))
+            .collect()
+    };
+    match ty.id() {
+        LogicalTypeId::List => match ty.child_type() {
+            Some(child) => LogicalType::list(with_wide_integers(child.clone(), &mut *wide)),
+            None => ty,
+        },
+        LogicalTypeId::Map => match ty.child_type().map(|entry| children(entry, wide)).as_deref() {
+            Some([(_, key), (_, value)]) => LogicalType::map(key.clone(), value.clone()),
+            _ => ty,
+        },
+        LogicalTypeId::Struct => LogicalType::struct_type(children(&ty, wide)),
+        _ => match wide.next().flatten() {
+            Some(id) => LogicalType::new(id),
+            None => ty,
+        },
+    }
 }
 
 /// Whether the leaf `field` holds strings annotated JSON.
@@ -1110,6 +1228,7 @@ fn special_columns(builder: &ParquetRecordBatchReaderBuilder<PrefetchFile>, geop
         Some(geo) => crate::execution::parquet_writer::geoparquet::try_read(geo)?,
         None => None,
     };
+    let wide = named_wide_integers(builder.metadata());
     Ok(builder
         .parquet_schema()
         .root_schema()
@@ -1122,7 +1241,7 @@ fn special_columns(builder: &ParquetRecordBatchReaderBuilder<PrefetchFile>, geop
             if !field.is_primitive() {
                 return match field.get_basic_info().logical_type_ref() {
                     Some(L::Variant(_)) => Special::Variant,
-                    _ => Special::None,
+                    _ => wide_or_none(field, &wide),
                 };
             }
             if is_json_leaf(field) {
@@ -1152,7 +1271,7 @@ fn special_columns(builder: &ParquetRecordBatchReaderBuilder<PrefetchFile>, geop
             match field.get_basic_info().logical_type_ref() {
                 Some(L::Time(time)) if time.is_adjusted_to_u_t_c => Special::TimeUtc,
                 Some(L::Unknown) => Special::Null,
-                _ => Special::None,
+                _ => wide_or_none(field, &wide),
             }
         })
         .collect())
@@ -1195,7 +1314,11 @@ fn column_type(
             ]),
         });
     }
-    logical_type(field, binary_as_string)
+    let ty = logical_type(field, binary_as_string)?;
+    Ok(match special.get(index) {
+        Some(Special::Wide(wide)) => with_wide_integers(ty, &mut wide.iter().copied()),
+        _ => ty,
+    })
 }
 
 /// The type the values of top-level column `index` are decoded as: its [`column_type`], with the strings of a JSON
@@ -1296,6 +1419,15 @@ fn utf8(bytes: &[u8]) -> Result<Value> {
         Utf8Validation::Replace => Ok(Value::varchar(super::csv::make_valid(bytes, '?'))),
         Utf8Validation::Ignore => Ok(Value::varchar(super::csv::remove_invalid(bytes))),
     }
+}
+
+/// The HUGEINT or UHUGEINT of these 128 bits.
+fn wide_value(bits: i128, ty: &LogicalType) -> Result<Value> {
+    let data = match ty.id() {
+        LogicalTypeId::UHugeInt => ValueData::UInt128(bits as u128),
+        _ => ValueData::Int128(bits),
+    };
+    Value::new(ty.clone(), data)
 }
 
 fn binary_value(bytes: &[u8], ty: &LogicalType) -> Result<Value> {
@@ -1416,6 +1548,10 @@ fn array_value(array: &dyn Array, row: usize, ty: &LogicalType) -> Result<Value>
         DataType::Binary => binary_value(array.as_binary::<i32>().value(row), ty)?,
         DataType::LargeBinary => binary_value(array.as_binary::<i64>().value(row), ty)?,
         DataType::BinaryView => binary_value(array.as_binary_view().value(row), ty)?,
+        DataType::FixedSizeBinary(16) if matches!(ty.id(), LogicalTypeId::HugeInt | LogicalTypeId::UHugeInt) => {
+            let bytes = array.as_fixed_size_binary().value(row).try_into().unwrap_or_default();
+            wide_value(i128::from_be_bytes(bytes), ty)?
+        }
         DataType::FixedSizeBinary(_) => binary_value(array.as_fixed_size_binary().value(row), ty)?,
         DataType::Date32 => Value::date(Date(array.as_primitive::<adt::Date32Type>().value(row))),
         DataType::Date64 => {
@@ -1481,6 +1617,16 @@ fn array_value(array: &dyn Array, row: usize, ty: &LogicalType) -> Result<Value>
         }
         DataType::Decimal64(..) => {
             decimal_value(i128::from(array.as_primitive::<adt::Decimal64Type>().value(row)), ty)?
+        }
+        DataType::Decimal128(..) if matches!(ty.id(), LogicalTypeId::HugeInt | LogicalTypeId::UHugeInt) => {
+            let value = array.as_primitive::<adt::Decimal128Type>().value(row);
+            // another program may have changed the column and kept the metadata
+            if value < 0 && ty.id() == LogicalTypeId::UHugeInt {
+                return Err(invalid(format!(
+                    "The value {value} in a Parquet file is negative, but the file names its column as UHUGEINT"
+                )));
+            }
+            wide_value(value, ty)?
         }
         DataType::Decimal128(..) => decimal_value(array.as_primitive::<adt::Decimal128Type>().value(row), ty)?,
         DataType::Decimal256(_, scale) => {
