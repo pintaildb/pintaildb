@@ -176,6 +176,10 @@ SELECT * FROM items WHERE id = 3;
 └───────┴─────────┴───────────────┴───────┘
 ```
 
+When several rows of one `INSERT` have the same key, they are applied one after the other, in the order of the
+input. With `qty = qty + EXCLUDED.qty` each of them adds its amount, and with `price = EXCLUDED.price` the last
+one wins. `RETURNING` gives such a row once, as it is at the end.
+
 The list of conflict columns can be left out when the table has a primary key. A `WHERE` after the `SET`
 list updates only the rows that meet it; the others are left as they are:
 

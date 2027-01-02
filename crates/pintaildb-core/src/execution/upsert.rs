@@ -2,26 +2,84 @@
 // and the semantics of the MERGE INTO that
 // cpp-baseline/src/planner/binder/statement/bind_insert.cpp generates @ rust-port-baseline
 //
-//! INSERT ... ON CONFLICT. Rows with the same key in the input count once, the first of them;
-//! each of the others then updates the row it conflicts with, or goes in as a new row.
+//! INSERT ... ON CONFLICT. The rows of the input count in their order: each updates the row it conflicts with, which
+//! can be one that the same statement added or updated before, or goes in as a new row. (DuckDB keeps one row of
+//! each key and drops the others, with the changes they would make.)
 
 use super::art::key::ArtKey;
 use super::constraints::{self, current_keys, index_of, keys_of};
 use super::expression_executor::execute;
 use super::physical::check_buffered;
 use crate::catalog::{TableCatalogEntry, TableKey};
+use crate::planner::expression::BoundExprKind;
 use crate::planner::logical::OnConflict;
 use pintaildb_common::column_data::ColumnDataCollection;
-use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{DataChunk, SelectionVector};
-use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
-use std::collections::{HashMap, HashSet};
+use pintaildb_common::value::Value;
+use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy};
+use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Where a row of the input is: its chunk and its row in there.
 type InputRow = (usize, usize);
-/// A row that conflicts: the position of the row of the table, then its chunk and row.
-type MatchedRow = (usize, usize, usize);
+
+/// A row that DO UPDATE changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Target {
+    /// a row of the table, by its position
+    Stored(usize),
+    /// a row that this statement adds, by its place among them
+    New(usize),
+}
+
+/// What each row of the input does.
+struct SplitInput {
+    /// the rows that conflict, in the order of the input, each with the row it updates; none with DO NOTHING
+    conflicts: Vec<(Target, InputRow)>,
+    inserts: Vec<InputRow>,
+    /// whether a row can be updated more than once, or updated after it was added
+    repeated: bool,
+}
+
+/// The new contents of the rows that DO UPDATE changed.
+struct Updated {
+    /// each version of them
+    rows: ColumnDataCollection,
+    /// the newest one of each row
+    latest: Vec<(Target, Version)>,
+    /// where each row is in `latest`, if one can be there twice
+    places: Option<HashMap<Target, usize>>,
+}
+
+/// Where the newest contents of a row are in [`Updated::rows`], and the first row of the input that changed it.
+struct Version {
+    row: usize,
+    input: InputRow,
+}
+
+impl Updated {
+    fn find(&self, target: Target) -> Option<(&DataChunk, usize)> {
+        let place = *self.places.as_ref()?.get(&target)?;
+        Some(self.version(self.latest[place].1.row))
+    }
+
+    /// The version at `row` of `rows`, as its chunk and its row in there.
+    fn version(&self, row: usize) -> (&DataChunk, usize) {
+        (self.rows.chunk(row / STANDARD_VECTOR_SIZE), row % STANDARD_VECTOR_SIZE)
+    }
+
+    /// `row` of `rows` is now what `target` holds, by the row `input`.
+    fn set(&mut self, target: Target, input: InputRow, row: usize) {
+        if let Some(places) = &mut self.places {
+            let place = *places.entry(target).or_insert(self.latest.len());
+            if let Some((_, version)) = self.latest.get_mut(place) {
+                version.row = row;
+                return;
+            }
+        }
+        self.latest.push((target, Version { row, input }));
+    }
+}
 
 /// Runs the INSERT of `input`. Returns the rows it changed, and with `returning` those rows.
 pub fn upsert(
@@ -32,39 +90,45 @@ pub fn upsert(
 ) -> Result<(u64, ColumnDataCollection)> {
     let mut storage = table.write_storage()?;
     let input_chunks: Vec<&DataChunk> = input.chunks().collect();
-    let (matched, inserts) = split_input(table, action, &storage, &input_chunks)?;
+    let split = split_input(table, action, &storage, &input_chunks)?;
 
     let types = table.types();
     let row_of = |chunk: &DataChunk, row: usize| -> Vec<Value> {
         (0..types.len()).map(|c| chunk.column(c).get_value(row)).collect()
     };
-    let updates = if action.do_update {
-        updated_rows(table, action, &storage, &input_chunks, &matched)?
-    } else {
-        HashMap::new()
-    };
+    let updated = updated_rows(table, action, &storage, &input_chunks, &split)?;
+    // the rows of the table that change, by their positions, each with the place of its new contents in `updated.rows`
+    let mut updates: Vec<(usize, usize)> = updated
+        .latest
+        .iter()
+        .filter_map(|(target, version)| match target {
+            Target::Stored(position) => Some((*position, version.row)),
+            Target::New(_) => None,
+        })
+        .collect();
+    updates.sort_unstable();
+    let positions = || updates.iter().map(|(position, _)| *position);
 
     let mut new_rows = ColumnDataCollection::new(types.clone());
     let mut results: Vec<(InputRow, Vec<Value>)> = Vec::new();
-    for (chunk, rows) in group_by_chunk(&inserts) {
-        let count = rows.len();
-        let mut part = input_chunks[chunk].clone();
-        part.slice(
-            &SelectionVector::from_vec(rows.iter().map(|r| *r as u32).collect()),
-            count,
-        );
+    for (batch, rows) in split.inserts.chunks(STANDARD_VECTOR_SIZE).enumerate() {
+        let mut part = DataChunk::with_capacity(&types, rows.len());
+        let contents = rows.iter().enumerate().map(|(index, (chunk, row))| {
+            updated
+                .find(Target::New(batch * STANDARD_VECTOR_SIZE + index))
+                .unwrap_or((input_chunks[*chunk], *row))
+        });
+        copy_rows(contents, &mut part, 0);
+        part.set_len(rows.len());
         new_rows.append(&part);
         if returning {
-            results.extend(
-                rows.iter()
-                    .map(|row| ((chunk, *row), row_of(input_chunks[chunk], *row))),
-            );
+            results.extend(rows.iter().enumerate().map(|(row, input)| (*input, row_of(&part, row))));
         }
     }
     let inserted = new_rows.len() as u64;
-    let updated = updates.len() as u64;
+    let changed_rows = updates.len() as u64;
     let moves_rows = table.update_moves_rows(&action.set_columns);
-    table.claim_rows(updates.keys().copied(), storage.len(), !moves_rows)?;
+    table.claim_rows(positions(), storage.len(), !moves_rows)?;
     if updates.is_empty() {
         let first_new_row = storage.len();
         for chunk in new_rows.chunks() {
@@ -77,41 +141,45 @@ pub fn upsert(
     } else {
         let mut rewritten = ColumnDataCollection::new(types.clone());
         let mut changed = ColumnDataCollection::new(types.clone());
-        let mut updated_chunk = DataChunk::new(&types);
-        let mut moved = ColumnDataCollection::new(types.clone());
+        for batch in updates.chunks(STANDARD_VECTOR_SIZE) {
+            let mut chunk = DataChunk::with_capacity(&types, batch.len());
+            copy_rows(batch.iter().map(|(_, row)| updated.version(*row)), &mut chunk, 0);
+            chunk.set_len(batch.len());
+            verify_updated(table, &chunk)?;
+            changed.append(&chunk);
+        }
+        let mut rest = &updates[..];
         for (index, chunk) in storage.chunks().enumerate() {
             let first_row = index * STANDARD_VECTOR_SIZE;
-            if !(0..chunk.len()).any(|row| updates.contains_key(&(first_row + row))) {
+            let (here, after) =
+                rest.split_at(rest.partition_point(|(position, _)| *position < first_row + chunk.len()));
+            rest = after;
+            if here.is_empty() {
                 rewritten.append(chunk);
                 continue;
             }
-            let mut output = DataChunk::new(&types);
-            for row in 0..chunk.len() {
-                match updates.get(&(first_row + row)) {
-                    Some(values) => {
-                        if !moves_rows {
-                            output.append_row(values)?;
-                        }
-                        updated_chunk.append_row(values)?;
-                        if updated_chunk.len() == STANDARD_VECTOR_SIZE {
-                            verify_updated(table, &updated_chunk)?;
-                            changed.append(&updated_chunk);
-                            moved.append(&updated_chunk);
-                            updated_chunk = DataChunk::new(&types);
-                        }
-                    }
-                    None => output.append_row(&row_of(chunk, row))?,
-                }
+            // the rows as they were, then the new contents of those that change, and of both the ones that stay
+            let count = chunk.len();
+            let mut both = DataChunk::with_capacity(&types, count + here.len());
+            copy_rows((0..count).map(|row| (chunk, row)), &mut both, 0);
+            copy_rows_at(here.iter().map(|(_, row)| updated.version(*row)), &mut both, 0, count);
+            both.set_len(count + here.len());
+            let mut rows: Vec<u32> = (0..count as u32).collect();
+            for (index, (position, _)) in here.iter().enumerate() {
+                rows[position - first_row] = (count + index) as u32;
             }
-            rewritten.append(&output);
-        }
-        if !updated_chunk.is_empty() {
-            verify_updated(table, &updated_chunk)?;
-            changed.append(&updated_chunk);
-            moved.append(&updated_chunk);
+            if moves_rows {
+                rows.retain(|row| (*row as usize) < count);
+            }
+            if !rows.is_empty() {
+                let count = rows.len();
+                both.slice(&SelectionVector::from_vec(rows), count);
+                both.flatten();
+                rewritten.append(&both);
+            }
         }
         if moves_rows {
-            for chunk in moved.chunks() {
+            for chunk in changed.chunks() {
                 rewritten.append(chunk);
             }
         }
@@ -125,22 +193,21 @@ pub fn upsert(
         let count = storage.len();
         *storage = rewritten;
         if moves_rows {
-            let mut removed: Vec<usize> = updates.keys().copied().collect();
-            removed.sort_unstable();
+            let removed: Vec<usize> = positions().collect();
             table.rows_moved(&removed, count);
         } else {
-            table.rows_updated_in_place(updates.keys().copied(), &action.set_columns);
+            table.rows_updated_in_place(positions(), &action.set_columns);
             // a commit that writes the log takes its lock first, and then the rows
             drop(storage);
-            table.rows_updated(updates.keys().copied(), &action.set_columns, count);
+            table.rows_updated(positions(), &action.set_columns, count);
         }
     }
 
     let mut output = ColumnDataCollection::new(types.clone());
     if returning {
-        for (position, _, input_row) in matched.iter().map(|(p, c, r)| (p, c, (*c, *r))) {
-            if let Some(values) = updates.get(position) {
-                results.push((input_row, values.clone()));
+        for (target, version) in &updated.latest {
+            if let Target::Stored(_) = target {
+                results.push((version.input, updated.rows.row(version.row)));
             }
         }
         results.sort_by_key(|(input_row, _)| *input_row);
@@ -152,7 +219,7 @@ pub fn upsert(
             output.append(&chunk);
         }
     }
-    Ok((inserted + updated, output))
+    Ok((inserted + changed_rows, output))
 }
 
 fn verify_updated(table: &TableCatalogEntry, chunk: &DataChunk) -> Result<()> {
@@ -160,26 +227,51 @@ fn verify_updated(table: &TableCatalogEntry, chunk: &DataChunk) -> Result<()> {
     constraints::verify_checks(table, chunk)
 }
 
-/// The rows of the input by chunk, the order of `rows` being that of the input.
-fn group_by_chunk(rows: &[InputRow]) -> Vec<(usize, Vec<usize>)> {
-    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
-    for (chunk, row) in rows {
-        match groups.last_mut() {
-            Some((last, rows)) if last == chunk => rows.push(*row),
-            _ => groups.push((*chunk, vec![*row])),
-        }
-    }
-    groups
+/// Copies `rows`, each a chunk and a row in it, to the columns of `out` from `first_column` on.
+fn copy_rows<'a>(rows: impl Iterator<Item = (&'a DataChunk, usize)>, out: &mut DataChunk, first_column: usize) {
+    copy_rows_at(rows, out, first_column, 0);
 }
 
-/// Which rows of the input conflict with a row of the table (its position, then where in the
-/// input), and which don't. Later rows with the key of an earlier one are in neither.
+/// As [`copy_rows`], to the rows of `out` from `at` on.
+fn copy_rows_at<'a>(
+    rows: impl Iterator<Item = (&'a DataChunk, usize)>,
+    out: &mut DataChunk,
+    first_column: usize,
+    mut at: usize,
+) {
+    let mut copy = |chunk: &DataChunk, rows: Vec<u32>, at: usize| {
+        let count = rows.len();
+        let rows = SelectionVector::from_vec(rows);
+        for (index, column) in chunk.columns().iter().enumerate() {
+            out.column_mut(first_column + index)
+                .copy_from(column, &rows, count, at, StringCopy::Deep);
+        }
+    };
+    let mut run: Option<(&DataChunk, Vec<u32>)> = None;
+    for (chunk, row) in rows {
+        match &mut run {
+            Some((last, rows)) if std::ptr::eq(*last, chunk) => rows.push(row as u32),
+            _ => {
+                if let Some((chunk, rows)) = run.replace((chunk, vec![row as u32])) {
+                    let count = rows.len();
+                    copy(chunk, rows, at);
+                    at += count;
+                }
+            }
+        }
+    }
+    if let Some((chunk, rows)) = run {
+        copy(chunk, rows, at);
+    }
+}
+
+/// Which rows of the input conflict with a row of the table or with an earlier row of the input, and which don't.
 fn split_input(
     table: &TableCatalogEntry,
     action: &OnConflict,
     rows: &ColumnDataCollection,
     input: &[&DataChunk],
-) -> Result<(Vec<MatchedRow>, Vec<InputRow>)> {
+) -> Result<SplitInput> {
     let keys = current_keys(table, rows)?;
     let keys = keys.as_ref().expect("current_keys built them");
     let indexes: Vec<usize> = action.targets.iter().map(|columns| index_of(table, columns)).collect();
@@ -206,9 +298,12 @@ fn split_input(
                 .transpose()
         })
         .collect::<Result<_>>()?;
-    let mut seen = vec![HashSet::<ArtKey>::new(); targets.len()];
-    let mut matched = Vec::new();
-    let mut inserts = Vec::new();
+    let mut seen = vec![HashMap::<ArtKey, Target>::new(); targets.len()];
+    let mut split = SplitInput {
+        conflicts: Vec::new(),
+        inserts: Vec::new(),
+        repeated: false,
+    };
     for (index, chunk) in input.iter().enumerate() {
         let chunk_keys = targets
             .iter()
@@ -229,74 +324,170 @@ fn split_input(
             let repeated = row_keys
                 .iter()
                 .zip(&seen)
-                .any(|(key, seen)| key.is_some_and(|k| seen.contains(k)));
-            if repeated {
+                .find_map(|(key, seen)| seen.get((*key)?).copied());
+            if let Some(target) = repeated {
+                if action.do_update {
+                    split.conflicts.push((target, (index, row)));
+                    split.repeated = true;
+                }
                 continue;
             }
             let mut position = None;
-            for (t, (key, seen)) in row_keys.iter().zip(&mut seen).enumerate() {
-                if let Some(key) = key {
-                    if position.is_none() {
-                        position = match &collated[t] {
-                            Some(positions) => positions.get(key.as_bytes()).copied(),
-                            None => keys[indexes[t]].get(key)?,
-                        };
-                    }
-                    seen.insert((*key).clone());
+            for (t, key) in row_keys.iter().enumerate() {
+                if let (Some(key), None) = (key, position) {
+                    position = match &collated[t] {
+                        Some(positions) => positions.get(key.as_bytes()).copied(),
+                        None => keys[indexes[t]].get(key)?,
+                    };
                 }
             }
-            match position {
-                Some(position) => matched.push((position, index, row)),
-                None => inserts.push((index, row)),
+            let target = match position {
+                Some(position) => {
+                    let target = Target::Stored(position);
+                    if action.do_update {
+                        split.conflicts.push((target, (index, row)));
+                    }
+                    target
+                }
+                None => {
+                    split.inserts.push((index, row));
+                    Target::New(split.inserts.len() - 1)
+                }
+            };
+            for (key, seen) in row_keys.iter().zip(&mut seen) {
+                if let Some(key) = key {
+                    seen.insert((*key).clone(), target);
+                }
             }
         }
     }
-    Ok((matched, inserts))
+    Ok(split)
 }
 
-/// The new contents of the rows that DO UPDATE changes, by position. The expressions read the
-/// row of the table followed by the input row.
+/// The new contents of the rows that DO UPDATE changes. The expressions read the row of the table, as the rows of the
+/// input before this one left it, followed by the input row.
 fn updated_rows(
     table: &TableCatalogEntry,
     action: &OnConflict,
     rows: &ColumnDataCollection,
     input: &[&DataChunk],
-    matched: &[MatchedRow],
-) -> Result<HashMap<usize, Vec<Value>>> {
-    let column_count = table.columns.len();
-    let mut types = table.types();
-    types.extend(table.types());
+    split: &SplitInput,
+) -> Result<Updated> {
+    let types = table.types();
+    let column_count = types.len();
+    let mut updated = Updated {
+        rows: ColumnDataCollection::new(types.clone()),
+        latest: Vec::new(),
+        places: split.repeated.then(HashMap::new),
+    };
+    if split.conflicts.is_empty() {
+        return Ok(updated);
+    }
+    let both: Vec<_> = types.iter().chain(&types).cloned().collect();
     let stored: Vec<&DataChunk> = rows.chunks().collect();
-    let mut updates = HashMap::with_capacity(matched.len());
-    for batch in matched.chunks(STANDARD_VECTOR_SIZE) {
-        let mut chunk = DataChunk::new(&types);
-        for (position, input_chunk, input_row) in batch {
-            let row = position % STANDARD_VECTOR_SIZE;
-            let existing = stored[position / STANDARD_VECTOR_SIZE];
-            let mut values: Vec<Value> = (0..column_count).map(|c| existing.column(c).get_value(row)).collect();
-            values.extend((0..column_count).map(|c| input[*input_chunk].column(c).get_value(*input_row)));
-            chunk.append_row(&values)?;
-        }
-        let condition = action.condition.as_ref().map(|c| execute(c, &chunk)).transpose()?;
-        let sets = action
-            .set_expressions
-            .iter()
-            .map(|e| execute(e, &chunk))
-            .collect::<Result<Vec<_>>>()?;
-        for (row, (position, ..)) in batch.iter().enumerate() {
-            if let Some(condition) = &condition
-                && !matches!(condition.get_value(row).data(), ValueData::Bool(true))
-            {
-                continue;
+    let check_keys = split.repeated && action.set_columns.iter().any(|c| action.targets[0].contains(c));
+    for round in rounds(action, split, column_count) {
+        for batch in round.chunks(STANDARD_VECTOR_SIZE) {
+            let mut chunk = DataChunk::with_capacity(&both, batch.len());
+            let current = batch.iter().map(|index| {
+                let (target, _) = split.conflicts[*index];
+                updated.find(target).unwrap_or_else(|| match target {
+                    Target::Stored(position) => {
+                        (stored[position / STANDARD_VECTOR_SIZE], position % STANDARD_VECTOR_SIZE)
+                    }
+                    Target::New(index) => {
+                        let (chunk, row) = split.inserts[index];
+                        (input[chunk], row)
+                    }
+                })
+            });
+            copy_rows(current, &mut chunk, 0);
+            let excluded = batch.iter().map(|index| {
+                let (_, (chunk, row)) = split.conflicts[*index];
+                (input[chunk], row)
+            });
+            copy_rows(excluded, &mut chunk, column_count);
+            chunk.set_len(batch.len());
+            let mut changes: Vec<usize> = batch.to_vec();
+            if let Some(condition) = &action.condition {
+                // (before the new values, as they may fail on the rows it leaves out)
+                let condition = execute(condition, &chunk)?.to_unified(chunk.len());
+                let met: Vec<u32> = (0..chunk.len())
+                    .filter(|row| condition.is_valid(*row) && condition.data::<bool>()[condition.sel.get(*row)])
+                    .map(|row| row as u32)
+                    .collect();
+                if met.is_empty() {
+                    continue;
+                }
+                changes = met.iter().map(|row| batch[*row as usize]).collect();
+                chunk.slice(&SelectionVector::from_vec(met), changes.len());
+                chunk.flatten();
             }
-            let mut values: Vec<Value> = (0..column_count).map(|c| chunk.column(c).get_value(row)).collect();
-            for (set, column) in sets.iter().zip(&action.set_columns) {
-                values[*column] = set.get_value(row);
+            let sets = action
+                .set_expressions
+                .iter()
+                .map(|e| execute(e, &chunk))
+                .collect::<Result<Vec<_>>>()?;
+            let mut columns = chunk.into_columns();
+            let excluded = DataChunk::from_columns(columns.split_off(column_count), changes.len());
+            for (set, column) in sets.into_iter().zip(&action.set_columns) {
+                columns[*column] = set;
             }
-            updates.insert(*position, values);
+            let output = DataChunk::from_columns(columns, changes.len());
+            if check_keys && target_keys(table, action, &output)? != target_keys(table, action, &excluded)? {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "ON CONFLICT DO UPDATE cannot change the columns of the conflict target when several rows of the \
+                     INSERT have the same key",
+                ));
+            }
+            let first_row = updated.rows.len();
+            updated.rows.append(&output);
+            for (row, index) in changes.into_iter().enumerate() {
+                let (target, input) = split.conflicts[index];
+                updated.set(target, input, first_row + row);
+            }
         }
     }
-    Ok(updates)
+    Ok(updated)
+}
+
+/// The conflicts, by their places in [`SplitInput::conflicts`], in groups that can be updated at once: one group unless
+/// an update reads what an earlier one of the same row changed.
+fn rounds(action: &OnConflict, split: &SplitInput, column_count: usize) -> Vec<Vec<usize>> {
+    let mut reads_changes = false;
+    for expression in action.set_expressions.iter().chain(&action.condition) {
+        expression.walk(&mut |e| {
+            if let BoundExprKind::Reference(column) = e.kind {
+                reads_changes |= column < column_count && action.set_columns.contains(&column);
+            }
+        });
+    }
+    if !split.repeated || !reads_changes {
+        return vec![(0..split.conflicts.len()).collect()];
+    }
+    let mut rounds: Vec<Vec<usize>> = Vec::new();
+    let mut updates: HashMap<Target, usize> = HashMap::new();
+    for (index, (target, _)) in split.conflicts.iter().enumerate() {
+        let round = updates.entry(*target).or_default();
+        if *round == rounds.len() {
+            rounds.push(Vec::new());
+        }
+        rounds[*round].push(index);
+        *round += 1;
+    }
+    rounds
+}
+
+/// The keys of the conflict target of DO UPDATE, as [`split_input`] compares them.
+fn target_keys(table: &TableCatalogEntry, action: &OnConflict, chunk: &DataChunk) -> Result<Vec<Option<ArtKey>>> {
+    match &action.collated_keys[0] {
+        Some(exprs) => Ok(collated_keys(exprs, chunk)?
+            .into_iter()
+            .map(|key| key.map(ArtKey::from_bytes))
+            .collect()),
+        None => keys_of(&table.keys()[index_of(table, &action.targets[0])], chunk),
+    }
 }
 
 /// The collated keys of the rows of `chunk`, a row of the table: none for a row with a NULL among them.
