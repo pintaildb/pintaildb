@@ -11,7 +11,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/pintaildb.svg)](https://pypi.org/project/pintaildb/)
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/pintaildb?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/pintaildb)
 [![Docker image version](https://img.shields.io/docker/v/pintaildb/pintaildb-server.svg?label=docker)](https://hub.docker.com/r/pintaildb/pintaildb-server)
-
+[![Socket Badge](https://badge.socket.dev/pypi/package/pintaildb/0.4.4?artifact_id=tar-gz)](https://badge.socket.dev/pypi/package/pintaildb/0.4.4?artifact_id=tar-gz)
 
 **[Website](https://pintaildb.github.io/pintaildb/)** |
 **[GitHub](https://github.com/pintaildb/pintaildb)** |
