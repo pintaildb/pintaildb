@@ -5,7 +5,7 @@
 ### New features
 
 - `import_model` also reads the models that LightGBM saves as text, and `predict`, `predict_class` and `predict_proba` give what
-  LightGBM gives.
+  LightGBM gives ([#575](https://github.com/pintaildb/pintaildb/pull/575)).
 - In the shell, `.save NAME` keeps the last statement, and `.run NAME` runs it again, also in a later session. `.run` lists the
   saved queries ([#542](https://github.com/pintaildb/pintaildb/pull/542)).
 - At the shell's prompt, all lines of a statement can be changed until it runs: Up and Down move between them. Further lines no
