@@ -16,6 +16,10 @@
 - A foreign key holds between transactions: when one deletes a row while another adds a row that refers to it, the second to
   commit now fails. Both went through before, and the new row referred to nothing
   ([#547](https://github.com/pintaildb/pintaildb/pull/547)).
+- **Large joins no longer leave out rows on more than 4 threads.** Without an error, inner, right and semi joins could lose rows
+  that match, where the key is an `INTEGER`, `BIGINT` or `DATE` with values far apart and the smaller side has more than about
+  262,000 rows. Database files aren't damaged, but tables filled by such a join since 0.1.4 can lack rows, and `UPDATE ... FROM`
+  and `DELETE ... USING` can have missed some ([#566](https://github.com/pintaildb/pintaildb/pull/566)).
 
 ## 0.4.4
 
