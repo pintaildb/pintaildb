@@ -149,27 +149,12 @@ pintaildb-server, or run SQL of people you don't trust with that setting off. Th
 - In the shell, Ctrl+C stops the query or dot command that is running, and the shell goes on. It ended the whole shell, and a
   database in memory with it. Commands are also saved to the history as they start, not only when the shell is left
   ([#346](https://github.com/pintaildb/pintaildb/pull/346)).
-- DuckDB 1.0 and 1.2 can read large tables with list, array or map columns that PintailDB writes to files of storage versions 1.0
-  and 1.2. They stopped with `Could not find node in column segment tree!` if the table had more than 122,880 rows. No rows were
-  lost, and a file written before is readable for them once its table is copied to a new one.
 - With a low `memory_limit` and several threads, a query no longer ends with `Out of Memory` when another thread is faster to
   take the memory that cached blocks of a file made free ([#345](https://github.com/pintaildb/pintaildb/pull/345)).
 - A database file of DuckDB 1.5 could be changed only once and was read-only after that ("This database can only be read"), if a view,
   macro, generated column, `DEFAULT` or `CHECK` in it casts to an `ENUM` with its values, such as `x::ENUM('a', 'b')`, or, in a file
   with storage version v1.5.0, to an array of fixed size, such as `x::FLOAT[3]`. No rows were lost: opening the file with this version
   repairs it ([#375](https://github.com/pintaildb/pintaildb/pull/375)).
-- A database file with an older storage version (`v1.0.0` to `v1.5.0`) can be opened by DuckDB 1.5 again after a change, also if a
-  view, macro, index, generated column, `DEFAULT` or `CHECK` in it has a cast. Before, DuckDB 1.5 gave `Failed to deserialize: field
-  id mismatch`; saving such a file once with this version, for example with an insert and `CHECKPOINT`, makes it readable there again.
-- In a database file with storage version `v1.0.0` or `v1.2.0`, views work in DuckDB 1.0 to 1.4 again after a change (before:
-  `Contents of view were altered: types don't match!`), and comments on the columns of views are no longer lost. DuckDB 1.0 can
-  also open such a file again if a view or macro in it has a `*`. To repair the views of a file that an earlier version saved,
-  query each view once, outside a transaction, with this version, then save the file; lost comments don't come back.
-- Comments on columns that `CREATE VIEW v(a, b)` gives another name are the same in PintailDB and DuckDB, in files of all
-  storage versions. Before, one didn't show those of the other, or showed them on another column if the view swaps two names. In
-  a file of an earlier version, query the view once, outside a transaction, and save the file, so that DuckDB shows them too.
-- `COMMENT ON COLUMN` works for a view in an attached database that isn't the current one. Since 0.3.0 it gave an error such as
-  `Table with name t does not exist!`.
 
 ## 0.4.1
 
