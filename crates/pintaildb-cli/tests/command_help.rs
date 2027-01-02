@@ -22,6 +22,38 @@ fn run(input: &str, no_color: bool) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+/// The commands that the shell knows but that do nothing yet. One that is made to work goes from here.
+const WITHOUT_EFFECT: [&str; 15] = [
+    "auto_format",
+    "binary",
+    "connect_command",
+    "log",
+    "manual",
+    "maxbytes",
+    "maxcellwidth",
+    "multiline",
+    "progress_bar",
+    "read_line_version",
+    "render_errors",
+    "serve_command",
+    "singleline",
+    "ui_command",
+    "web",
+];
+
+#[test]
+fn a_script_with_a_command_without_effect_runs() {
+    assert_eq!(
+        run(".binary on\n.log stderr\n.progress_bar --clear\n.print done\n", true),
+        "done\n"
+    );
+    // not with .help --all either
+    let help = run(".help --all\n", true);
+    for name in WITHOUT_EFFECT {
+        assert!(!help.contains(&format!("\n.{name} ")), "{name}: {help}");
+    }
+}
+
 #[test]
 fn help_piped_has_no_colors() {
     assert_eq!(
@@ -69,6 +101,10 @@ fn help_without_a_pattern_lists_every_command_once() {
     assert!(help.starts_with(".about     "), "{help}");
     // deprecated commands and those without help text (.indices) are left out
     assert!(!help.contains(".indices") && !help.contains(".keyword"), "{help}");
+    // and those that do nothing yet
+    for name in WITHOUT_EFFECT {
+        assert!(!help.contains(&format!("\n.{name} ")), "{name}: {help}");
+    }
     assert!(
         help.ends_with(
             "\nRun .help --all for extended information\nRun .help shortcuts for keyboard shortcuts\n\

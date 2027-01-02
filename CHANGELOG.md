@@ -41,6 +41,8 @@
   every night ([#545](https://github.com/pintaildb/pintaildb/pull/545)).
 - In the notebook, the legend of a chart works from the keyboard and for screen readers: Tab reaches each series, and Enter or
   Space hides it or shows it again ([#478](https://github.com/pintaildb/pintaildb/pull/478)).
+- In the shell, `.help` and Tab no longer name the commands that do nothing yet, such as `.binary`. They are still accepted, and
+  at the prompt they say that they have no effect ([#549](https://github.com/pintaildb/pintaildb/pull/549)).
 - Metabase works with `pintaildb-server`: it finds the tables, views, columns, keys and comments, and its query builder answers
   questions, those about days relative to today included. Until now only questions written in SQL worked
   ([#517](https://github.com/pintaildb/pintaildb/pull/517)).
