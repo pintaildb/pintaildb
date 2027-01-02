@@ -638,6 +638,7 @@ Each SQL type is written as the matching Parquet type, and read back as the same
 | BIGINT | INT64 |
 | FLOAT, DOUBLE | FLOAT, DOUBLE |
 | DECIMAL | INT32, INT64 or fixed-length bytes, with the decimal annotation |
+| HUGEINT, UHUGEINT | 16 bytes of fixed length, with the annotation DECIMAL(38, 0) if no value has more digits |
 | VARCHAR | BYTE_ARRAY (UTF8) |
 | BLOB | BYTE_ARRAY |
 | DATE | INT32 (DATE) |
@@ -648,7 +649,13 @@ Each SQL type is written as the matching Parquet type, and read back as the same
 | UUID | 16-byte fixed-length (UUID) |
 | LIST, STRUCT, MAP | Parquet LIST, group, MAP |
 
-Some types have no Parquet equivalent and are written as another type: HUGEINT and UHUGEINT as DOUBLE, and ENUM
-as VARCHAR. Reading converts the other way too: a file's INT96 timestamps are read as TIMESTAMP.
+Some types have no Parquet equivalent and are written as another type, such as ENUM as VARCHAR.
+
+HUGEINT, which is also the type of a `sum` of integers, and UHUGEINT are read back as what they were, with all their
+digits. Other programs read them as DECIMAL(38, 0). If a value of the column has more than 38 digits, they get 16
+bytes for each value instead, and so they do for the address of an INET. For a program that needs a DOUBLE, cast the
+column: `COPY (SELECT sum(x)::DOUBLE AS total FROM t) TO 'total.parquet'`.
+
+Reading converts the other way too: a file's INT96 timestamps are read as TIMESTAMP.
 
 See [Data types](../sql/types/index.html) for the SQL types.
