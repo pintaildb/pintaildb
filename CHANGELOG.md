@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixes
+
+- **A database no longer breaks when one transaction drops a table while another adds a foreign key to it.** The second to commit
+  now fails with an error that names both tables. Before, every statement after that could fail until a restart, or the file did not
+  open again. Most such files open now, with the dropped table still in them
+  ([#538](https://github.com/pintaildb/pintaildb/pull/538)).
+
 ## 0.4.4
 
 This release fixes two faults that can lose data or hide rows, so please update soon. The format of database files stays the same.
