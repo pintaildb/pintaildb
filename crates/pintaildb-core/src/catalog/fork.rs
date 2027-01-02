@@ -291,6 +291,35 @@ impl TableCatalogEntry {
         })
     }
 
+    /// The table of the database that this one of a transaction came from, if it isn't one that the transaction made.
+    fn table_of_database(&self) -> Option<&Arc<Self>> {
+        let origin = self.origin.as_ref().map(|origin| &origin.table);
+        origin.or(self.rows_from.as_ref().map(|from| &from.table))
+    }
+
+    /// Whether rows that the table had at `start` are gone: deleted, or with another key and so another id.
+    fn lost_rows_since(&self, start: u64) -> bool {
+        let changed: Vec<u64> = {
+            let versions = self.versions.lock();
+            let since = versions.changed.iter().filter(|(_, at)| **at > start);
+            since.map(|(id, _)| *id).collect()
+        };
+        if changed.is_empty() {
+            return false;
+        }
+        let ids = self.row_ids(self.row_count());
+        changed.iter().any(|id| ids.position(*id).is_none())
+    }
+
+    /// Where the columns of `of` at `columns` are in this table, by their names.
+    fn same_columns(&self, of: &Self, columns: &[usize]) -> Option<Vec<usize>> {
+        let position = |column: &usize| {
+            let name = &of.columns[*column].name;
+            self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))
+        };
+        columns.iter().map(position).collect()
+    }
+
     /// Whether the columns at `columns` are as in `before`, the same table as it was: what a foreign key to them needs.
     fn keeps_columns(&self, before: &Self, columns: &[usize]) -> bool {
         columns.iter().all(|column| {
@@ -1111,7 +1140,8 @@ impl Fork {
             // committed, those keys are like any other
             *table.local_keys_from.lock() = None;
         }
-        // first what can fail, for a commit to do all or nothing
+        // first what can fail, for a commit to do all or nothing. This before the rest, as it can read tables into memory
+        self.check_foreign_keys(&changed)?;
         let mut prepared = Vec::new();
         for table in &self.tables {
             let Some(origin) = &table.origin else { continue };
@@ -1219,6 +1249,156 @@ impl Fork {
         for PreparedTable { fork, change } in prepared {
             let origin = fork.origin.as_ref().expect("only tables of the database get here");
             origin.apply(&fork, change.expect("only changes get here"), now)?;
+        }
+        Ok(())
+    }
+
+    /// The foreign keys between rows of this transaction and those that others committed since it started. Its statements
+    /// checked them against what it sees, and so did those of the others. `changed` are the entries it changed.
+    fn check_foreign_keys(&self, changed: &HashSet<&str>) -> Result<()> {
+        for (schema_name, schema) in self.catalog.schemas.read().iter() {
+            if self.shares_temp && schema_name == TEMP_SCHEMA {
+                continue;
+            }
+            let Some(live) = self.database.get_schema(schema_name) else {
+                continue;
+            };
+            let tables = schema.tables.read();
+            for (name, entry) in tables.iter() {
+                let TableOrView::Table(table) = entry else { continue };
+                let written = match &table.origin {
+                    Some(_) => table.statistics.lock().version != 0,
+                    None => changed.contains(format!("{schema_name}.{name}").as_str()),
+                };
+                if written {
+                    self.check_new_references(table, &tables, &live)?;
+                    self.check_deleted_keys(table, &tables)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// That the rows this transaction added to `table`, one of `tables`, still find what they reference. `live` is the
+    /// schema as the database has it.
+    fn check_new_references(
+        &self,
+        table: &Arc<TableCatalogEntry>,
+        tables: &BTreeMap<String, TableOrView>,
+        live: &SchemaCatalogEntry,
+    ) -> Result<()> {
+        for constraint in &table.constraints {
+            let TableConstraint::ForeignKey(foreign) = constraint else {
+                continue;
+            };
+            let parent_name = foreign.referenced.as_ref().map_or(&table.name, |parent| &parent.name);
+            let Some(TableOrView::Table(parent)) = tables.get(&key(parent_name)) else {
+                continue;
+            };
+            // one that this transaction made has no rows of others
+            let Some(before) = parent.table_of_database() else {
+                continue;
+            };
+            let Some(TableOrView::Table(current)) = live.get_entry(&before.name) else {
+                return Err(gone_table(&before.name, "dropped"));
+            };
+            if Arc::ptr_eq(&current, before) && !before.lost_rows_since(self.start) {
+                continue;
+            }
+            let Some(columns) = current.same_columns(parent, &foreign.referenced_columns) else {
+                return Err(gone_table(&before.name, "altered"));
+            };
+            // an update of what a row references gives it a new id
+            let ids = table.row_ids(table.row_count());
+            let own = |position: usize| table.origin.is_none() || ids.id(position) >= MAX_ROW_ID;
+            let mut missing = constraints::keys_where(&*table.rows()?, &foreign.columns, own)?;
+            constraints::remove_keys_of(&mut missing, &*current.rows()?, &columns, |_| true)?;
+            let parent_ids = parent.row_ids(parent.row_count());
+            constraints::remove_keys_of(
+                &mut missing,
+                &*parent.rows()?,
+                &foreign.referenced_columns,
+                |position| parent.origin.is_none() || parent_ids.id(position) >= MAX_ROW_ID,
+            )?;
+            constraints::check_none_missing(
+                &missing,
+                &*table.rows()?,
+                &foreign.columns,
+                parent,
+                &foreign.referenced_columns,
+                own,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// That nothing others added since references a row of `table`, one of `tables`, that this transaction took away.
+    fn check_deleted_keys(&self, table: &Arc<TableCatalogEntry>, tables: &BTreeMap<String, TableOrView>) -> Result<()> {
+        let Some(before) = table.table_of_database() else {
+            return Ok(());
+        };
+        // by id, or `None` where an ALTER gave the rows others
+        let gone: Option<HashSet<u64>> = table.origin.as_ref().map(|origin| {
+            let left = table.row_ids(table.row_count());
+            let claimed = origin.claimed.lock();
+            claimed
+                .iter()
+                .filter(|id| left.position(**id).is_none())
+                .copied()
+                .collect()
+        });
+        if gone.as_ref().is_some_and(HashSet::is_empty) {
+            return Ok(());
+        }
+        let mut children: Vec<_> = before.referenced_by.lock().iter().filter_map(Weak::upgrade).collect();
+        // (a table with two foreign keys is there twice)
+        children.sort_by_key(Arc::as_ptr);
+        children.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        children.push(before.clone());
+        for child in &children {
+            let to_itself = Arc::ptr_eq(child, before);
+            let copy = self.tables.iter().find_map(|copy| {
+                let origin = copy.origin.as_ref()?;
+                Arc::ptr_eq(&origin.table, child).then_some((copy, origin))
+            });
+            let mut claimed = HashSet::new();
+            if let Some((copy, origin)) = copy {
+                // one that it altered or dropped can't have changed since: `commit` finds that
+                let kept = matches!(tables.get(&key(&copy.name)), Some(TableOrView::Table(t)) if Arc::ptr_eq(t, copy));
+                if !kept || child.statistics.lock().version == origin.version {
+                    continue;
+                }
+                claimed.clone_from(&origin.claimed.lock());
+            }
+            for constraint in &child.constraints {
+                let TableConstraint::ForeignKey(foreign) = constraint else {
+                    continue;
+                };
+                let references = match &foreign.referenced {
+                    Some(parent) => !to_itself && parent.name.eq_ignore_ascii_case(&before.name),
+                    None => to_itself,
+                };
+                if !references {
+                    continue;
+                }
+                let Some(columns) = table.same_columns(before, &foreign.referenced_columns) else {
+                    continue;
+                };
+                let before_ids = before.row_ids(before.row_count());
+                let was_deleted =
+                    |position: usize| gone.as_ref().is_none_or(|gone| gone.contains(&before_ids.id(position)));
+                let mut missing = constraints::keys_where(&*before.rows()?, &foreign.referenced_columns, was_deleted)?;
+                constraints::remove_keys_of(&mut missing, &*table.rows()?, &columns, |_| true)?;
+                let child_ids = child.row_ids(child.row_count());
+                constraints::check_none_missing(
+                    &missing,
+                    &*child.rows()?,
+                    &foreign.columns,
+                    before,
+                    &foreign.referenced_columns,
+                    |position| !claimed.contains(&child_ids.id(position)),
+                )?;
+            }
         }
         Ok(())
     }
@@ -1429,7 +1609,7 @@ impl Fork {
 
     /// Who owns which sequence isn't written anywhere and conflicts with nothing until the commit, where the rules of
     /// `ALTER SEQUENCE ... OWNED BY` are checked with what others committed. Gives the sequences whose owner this
-    /// transaction changed, with their schemas.
+    /// transaction changed, or others did since it started, with the owner they have after the commit, and their schemas.
     fn check_owners(&self) -> Result<Vec<(String, Arc<SequenceCatalogEntry>)>> {
         let mut changed = Vec::new();
         for (saved, own, live) in self.shared_schemas() {
@@ -1459,12 +1639,17 @@ impl Fork {
                 })
             };
             for sequence in own_sequences.values() {
-                let Some((kind, owner)) = &sequence.owner else { continue };
                 let before = same_as(&saved_by_id, sequence);
-                if before.as_ref().is_some_and(|before| before.owner == sequence.owner) {
+                let current = same_as(&live_by_id, sequence);
+                if let Some(before) = before.as_ref().filter(|before| before.owner == sequence.owner) {
+                    // what the transaction did change, such as the comment, replaces the whole entry: the owner that
+                    // others gave it meanwhile stays
+                    if let Some(current) = current.filter(|current| current.owner != before.owner) {
+                        changed.push((saved.schema.key(), current));
+                    }
                     continue;
                 }
-                let current = same_as(&live_by_id, sequence);
+                let Some((kind, owner)) = &sequence.owner else { continue };
                 if let Some(before) = &before {
                     let Some(current) = &current else {
                         let again = live_sequences.contains_key(&key(&sequence.name));

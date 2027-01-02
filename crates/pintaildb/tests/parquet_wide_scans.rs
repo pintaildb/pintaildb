@@ -135,3 +135,59 @@ fn a_hive_partition_that_is_a_column_of_the_files_reads_as_its_path() {
         [["286", "1995"]]
     );
 }
+
+#[test]
+fn a_few_of_thousands_of_columns_are_read_by_name() {
+    const COLUMNS: usize = 3000;
+    let db = Database::open_in_memory().unwrap();
+    let mut conn = db.connect().unwrap();
+    let dir = Dir(std::env::temp_dir().join(format!("pintaildb_thousands_of_columns_{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    // column k of row i is i + k; the second file has the columns in the opposite order, and one more
+    let list = |columns: &mut dyn Iterator<Item = usize>| {
+        columns
+            .map(|k| format!("i + {k} AS c{k}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let first = list(&mut (0..COLUMNS));
+    let second = list(&mut (0..=COLUMNS).rev());
+    for (name, columns, range) in [("a", first, "0, 100"), ("b", second, "100, 200")] {
+        conn.query(&format!(
+            "COPY (SELECT {columns} FROM range({range}) r(i)) TO '{}' (ROW_GROUP_SIZE 50)",
+            dir.0.join(format!("{name}.parquet")).display()
+        ))
+        .unwrap();
+    }
+    let scan = format!("read_parquet('{}/*.parquet')", dir.0.display());
+    let by_name = format!("read_parquet('{}/*.parquet', union_by_name = true)", dir.0.display());
+    for (scan, columns) in [(&scan, COLUMNS), (&by_name, COLUMNS + 1)] {
+        assert_eq!(
+            rows(
+                &mut conn,
+                &format!("SELECT count(*) FROM (DESCRIBE SELECT * FROM {scan})")
+            ),
+            [[columns.to_string()]]
+        );
+        assert_eq!(
+            rows(
+                &mut conn,
+                &format!("SELECT count(*), sum(c0), min(c1500), max(c2999) FROM {scan}")
+            ),
+            [["200", "19900", "1500", "3198"]]
+        );
+        assert_eq!(
+            rows(&mut conn, &format!("SELECT c7, c2998 FROM {scan} WHERE c1234 = 1384")),
+            [["157", "3148"]]
+        );
+    }
+    // the column that only the second file has
+    assert_eq!(
+        rows(
+            &mut conn,
+            &format!("SELECT count(*), count(c3000), min(c3000) FROM {by_name}")
+        ),
+        [["200", "100", "3100"]]
+    );
+}
