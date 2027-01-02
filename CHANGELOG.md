@@ -4,6 +4,8 @@
 
 ### New features
 
+- `import_model` also reads the models that LightGBM saves as text, and `predict`, `predict_class` and `predict_proba` give what
+  LightGBM gives ([#575](https://github.com/pintaildb/pintaildb/pull/575)).
 - In the shell, `.save NAME` keeps the last statement, and `.run NAME` runs it again, also in a later session. `.run` lists the
   saved queries ([#542](https://github.com/pintaildb/pintaildb/pull/542)).
 - At the shell's prompt, all lines of a statement can be changed until it runs: Up and Down move between them. Further lines no
@@ -117,6 +119,10 @@
 
 ### Fixes
 
+- **Dropping a column of a table without rows, or changing its type, no longer makes the database file unreadable.** When such a
+  table had been saved before, the next save, also the one on closing, wrote a file that nothing could open, with all tables in
+  it. Versions up to 0.4.4 do this. Files broken this way open again now, with all their rows
+  ([#578](https://github.com/pintaildb/pintaildb/pull/578)).
 - **Large joins no longer leave out rows on more than 4 threads.** Without an error, inner, right and semi joins could lose rows
   that match, where the key is an `INTEGER`, `BIGINT` or `DATE` with values far apart and the smaller side has more than about
   262,000 rows. Database files aren't damaged, but tables filled by such a join since 0.1.4 can lack rows, and `UPDATE ... FROM`
@@ -150,6 +156,10 @@
   attached under another name ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
 - `nextval` is refused in a read-only transaction, except for temporary sequences
   ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
+- **HUGEINT and UHUGEINT keep all their digits in Parquet files**, and so do the IPv6 addresses of INET. They were written as DOUBLE,
+  which rounds them after about 15 digits, without an error. Other programs now see a DECIMAL(38, 0) where they saw a DOUBLE, also
+  for a `sum` of integers, and 16 bytes if a value has more digits; a cast to DOUBLE in the `COPY` keeps the old form
+  ([#576](https://github.com/pintaildb/pintaildb/pull/576)).
 - `ALTER TABLE ... ALTER ... TYPE ... USING` can read a field of a lambda parameter, and `DROP NOT NULL` of a generated column is no
   longer an error ([#536](https://github.com/pintaildb/pintaildb/pull/536)).
 - The shell no longer refuses a `MATCH_RECOGNIZE` whose pattern has a `?`, such as `PATTERN (a? b)`. It took the `?` for a

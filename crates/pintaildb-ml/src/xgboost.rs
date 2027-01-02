@@ -3,14 +3,10 @@
 use pintaildb_common::Result;
 
 use crate::document::{Node, read};
-use crate::imported::{Link, Model, NodeOfTree, tree_of};
+use crate::imported::{Link, MAX_CLASSES, MAX_TREES, Model, NodeOfTree, tree_of};
 use crate::moments::MAX_INPUTS;
 use crate::rows::invalid;
 
-/// The most classes of a model.
-const MAX_CLASSES: usize = 1000;
-/// The most trees of a model.
-const MAX_TREES: usize = 100_000;
 /// What a tree has for each node that no prediction needs.
 const NOT_NEEDED: [&str; 4] = ["base_weights", "loss_changes", "parents", "sum_hessian"];
 
@@ -64,6 +60,12 @@ fn objective(name: &str) -> Result<Objective> {
 /// The model in a file of XGBoost.
 pub fn import(content: &[u8]) -> Result<Model> {
     let document = read(content, &NOT_NEEDED)?;
+    if document.get("tree_info").is_some() {
+        return Err(invalid(
+            "import_model: this is what 'dump_model' of LightGBM gives; save the model with save_model('model.txt')"
+                .to_string(),
+        ));
+    }
     let learner = document.get("learner").ok_or_else(|| damaged("it has no 'learner'"))?;
     let booster = learner
         .get("gradient_booster")

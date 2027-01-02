@@ -1,5 +1,6 @@
 //! Summaries, `STATUS.md` generation, and the known-passing regression gate.
 
+use crate::downloads::NO_INTERNET;
 use crate::runner::{FileReport, Outcome};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -118,11 +119,21 @@ pub fn passing_list(reports: &[FileReport]) -> String {
     out
 }
 
-/// Files listed as known-passing that did not pass in this run.
+/// The files left out because there was no internet: a run with any of them is not a complete one.
+pub fn without_internet(reports: &[FileReport]) -> Vec<&str> {
+    let left_out = |r: &&FileReport| matches!(&r.outcome, Outcome::Skip(reason) if reason.starts_with(NO_INTERNET));
+    reports.iter().filter(left_out).map(|r| r.path.as_str()).collect()
+}
+
+/// Files listed as known-passing that did not pass in this run, but for those left out as there was no internet.
 pub fn regressions<'a>(known_passing: &'a str, reports: &[FileReport]) -> Vec<&'a str> {
     let passing: BTreeSet<&str> = reports
         .iter()
-        .filter(|r| r.outcome == Outcome::Pass)
+        .filter(|r| match &r.outcome {
+            Outcome::Pass => true,
+            Outcome::Skip(reason) => reason.starts_with(NO_INTERNET),
+            _ => false,
+        })
         .map(|r| r.path.as_str())
         .collect();
     let ran: BTreeSet<&str> = reports.iter().map(|r| r.path.as_str()).collect();
@@ -180,11 +191,19 @@ mod tests {
             report("test/sql/select/b.test", Outcome::Skip("require x".into())),
             report("test/sql/join/c.test", Outcome::Error("boom".into())),
             report(NETWORK_DEPENDENT[0], Outcome::Pass),
+            report(
+                "test/sql/attach/d.test",
+                Outcome::Skip(format!("{NO_INTERNET}: IO Error")),
+            ),
         ];
         let md = status_markdown("pintail", "abc", &reports);
         assert!(md.contains("| `test/sql/select` | 2 | 1 | 0 | 1 | 0 | 100.0 |"));
-        let known = "test/sql/select/a.test\ntest/sql/join/c.test\ntest/sql/other.test\n";
+        let known = "test/sql/select/a.test\ntest/sql/join/c.test\ntest/sql/other.test\ntest/sql/attach/d.test\n";
         assert_eq!(regressions(known, &reports), ["test/sql/join/c.test"]);
+        assert_eq!(without_internet(&reports), ["test/sql/attach/d.test"]);
+        // any other reason to leave a listed file out is a regression
+        let skipped = regressions("test/sql/select/b.test\n", &reports);
+        assert_eq!(skipped, ["test/sql/select/b.test"]);
         let list = passing_list(&reports);
         assert!(list.ends_with("\ntest/sql/select/a.test\n"));
         assert!(!list.contains(NETWORK_DEPENDENT[0]));

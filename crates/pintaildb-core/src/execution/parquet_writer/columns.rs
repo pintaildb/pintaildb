@@ -5,13 +5,16 @@
 use std::ops::Range;
 
 use pintaildb_common::hash::{HashValue, hash_bytes};
-use pintaildb_common::types::{Interval, ListEntry, NativeType, PhysicalType};
+use pintaildb_common::types::{Interval, ListEntry, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{UnifiedFormat, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result};
 
 use super::encoding::{xxhash64, xxhash64_u32, xxhash64_u64};
-use super::{Convert, Leaf, LeafKind, Node, Target, int96_bytes, interval_bytes, io_error, timestamp_sec, timetz_utc};
+use super::{
+    Convert, Leaf, LeafKind, Node, Target, WIDE_BYTES, WIDE_DIGITS, int96_bytes, interval_bytes, io_error,
+    timestamp_sec, timetz_utc,
+};
 
 /// A value of a leaf, as the file holds it.
 pub(super) trait Item: Copy {
@@ -385,10 +388,10 @@ impl Targets {
                 Convert::I64 | Convert::TimestampSec | Convert::TimeTz => Targets::I64(Vec::new()),
                 Convert::U64 => Targets::U64(Vec::new()),
                 Convert::F32 => Targets::F32(Vec::new()),
-                Convert::F64 | Convert::Double => Targets::F64(Vec::new()),
+                Convert::F64 => Targets::F64(Vec::new()),
                 Convert::Bytes | Convert::Text => Targets::Bytes(Texts::default()),
                 Convert::Int96 { .. } | Convert::Interval => fixed(12),
-                Convert::Uuid => fixed(16),
+                Convert::Uuid | Convert::Wide => fixed(16),
             },
         }
     }
@@ -532,6 +535,39 @@ impl Input {
                 offsets: vec![0],
                 child: Box::new(Input::new(child)),
             },
+        }
+    }
+
+    /// By leaf of `node`, whether it has a HUGEINT or UHUGEINT of more digits than [`WIDE_DIGITS`].
+    pub fn beyond_decimal(&self, node: &Node, out: &mut Vec<bool>) {
+        const END: u128 = 10u128.pow(WIDE_DIGITS as u32);
+        match (self, node) {
+            (Input::Leaf(input), Node::Leaf(leaf)) => out.push(match (&input.values, &leaf.kind) {
+                (
+                    Targets::Fixed(values),
+                    LeafKind::Standard {
+                        convert: Convert::Wide, ..
+                    },
+                ) => {
+                    let signed = leaf.schema.ty.id() == LogicalTypeId::HugeInt;
+                    // those of NULLs are zeros
+                    let (values, _) = values.data.as_chunks::<WIDE_BYTES>();
+                    values.iter().any(|bytes| match signed {
+                        true => i128::from_be_bytes(*bytes).unsigned_abs() >= END,
+                        false => u128::from_be_bytes(*bytes) >= END,
+                    })
+                }
+                _ => false,
+            }),
+            (Input::Struct { children, .. }, Node::Struct { children: nodes, .. }) => {
+                for (child, node) in children.iter().zip(nodes) {
+                    child.beyond_decimal(node, out);
+                }
+            }
+            (Input::List { child, .. }, Node::List { child: node, .. } | Node::Array { child: node, .. }) => {
+                child.beyond_decimal(node, out);
+            }
+            _ => unreachable!("the input of a column is made by its node"),
         }
     }
 
@@ -771,8 +807,6 @@ impl LeafInput {
             (Targets::U64(out), P::UInt64) => extend::<u64, _>(out, validity, unified, rows, |v| v),
             (Targets::F32(out), P::Float) => extend::<f32, _>(out, validity, unified, rows, |v| v),
             (Targets::F64(out), P::Double) => extend::<f64, _>(out, validity, unified, rows, |v| v),
-            (Targets::F64(out), P::Int128) => extend::<i128, _>(out, validity, unified, rows, |v| v as f64),
-            (Targets::F64(out), P::UInt128) => extend::<u128, _>(out, validity, unified, rows, |v| v as f64),
             (Targets::I64(out), P::Int64) if convert == Some(Convert::TimestampSec) => {
                 return extend_each::<i64, _>(
                     out,
@@ -801,6 +835,32 @@ impl LeafInput {
                     validity.push(row.is_some());
                     out.add(row.map_or(&[][..], |row| unified.str_at(row)));
                 }
+            }
+            (Targets::Fixed(out), P::Int128) if matches!(convert, Some(Convert::Wide)) => {
+                return extend_each::<i128, _>(
+                    out,
+                    validity,
+                    unified,
+                    rows,
+                    |out, value| {
+                        out.add(&value.to_be_bytes());
+                        Ok(())
+                    },
+                    null_fixed,
+                );
+            }
+            (Targets::Fixed(out), P::UInt128) => {
+                return extend_each::<u128, _>(
+                    out,
+                    validity,
+                    unified,
+                    rows,
+                    |out, value| {
+                        out.add(&value.to_be_bytes());
+                        Ok(())
+                    },
+                    null_fixed,
+                );
             }
             (Targets::Fixed(out), P::Int128) => {
                 return extend_each::<i128, _>(

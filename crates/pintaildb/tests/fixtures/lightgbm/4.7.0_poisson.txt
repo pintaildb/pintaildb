@@ -1,0 +1,219 @@
+tree
+version=v4
+num_class=1
+num_tree_per_iteration=1
+label_index=0
+max_feature_idx=2
+objective=poisson
+feature_names=Column_0 Column_1 Column_2
+feature_infos=[-1.972967861064973:7.9799400093565858] [-1.9861665000100086:7.9927799392217107] [-1.9945403510300435:7.9980857811696531]
+tree_sizes=733 761 767 767
+
+Tree=0
+num_leaves=6
+num_cat=0
+split_feature=0 0 0 1 1
+split_gain=616.988 74.1719 53.4423 37.8792 13.9667
+threshold=4.8989664263448898 2.7920521878466191 6.9622622471730669 3.1227181662723376 3.9844372550844258
+decision_type=2 2 2 8 10
+left_child=1 3 -2 -1 -4
+right_child=2 -3 4 -5 -6
+leaf_value=2.5456495363832401 2.6014534514852663 2.5768957736017155 2.6178692938931105 2.5623597479270268 2.6382475588704937
+leaf_weight=2726.4056072235107 1905.8369293212891 1905.8369293212891 714.6888484954834 2699.9356498718262 635.27897644042969
+leaf_count=103 72 72 27 102 24
+internal_value=2.57601 2.55992 2.61224 2.55396 2.62746
+internal_weight=10588 7332.18 3255.8 5426.34 1349.97
+internal_count=400 277 123 205 51
+is_linear=0
+shrinkage=1
+
+
+Tree=1
+num_leaves=6
+num_cat=0
+split_feature=0 0 1 0 1
+split_gain=548.624 64.7137 52.1328 20.6169 18.7591
+threshold=4.1671812810068412 6.7434394184989479 3.7171299373208608 2.6171565406040904 2.5678932629701139
+decision_type=2 2 8 2 10
+left_child=2 4 -1 -4 -2
+right_child=1 -3 3 -5 -6
+leaf_value=-0.025551196956438232 0.012057602206478708 0.045215370031653497 -0.012500630585528406 0.0067041744134469644 0.030466993991198305
+leaf_weight=3646.2702178955078 1455.0146102905273 1584.2255458831787 2271.6639747619629 741.43294715881348 893.38377952575684
+leaf_count=141 54 57 87 28 33
+internal_value=-1.8793e-05 0.029597 -0.0175081 -0.0077749 0.019061
+internal_weight=10592 3932.62 6659.37 3013.1 2348.4
+internal_count=400 144 256 115 87
+is_linear=0
+shrinkage=0.1
+
+
+Tree=2
+num_leaves=6
+num_cat=0
+split_feature=0 0 1 0 0
+split_gain=489.272 53.4128 49.7212 19.6875 17.5547
+threshold=4.1671812810068412 6.6006600512420768 3.5084652135883903 2.270987239266463 2.4114969527970862
+decision_type=2 2 8 2 2
+left_child=2 -2 4 -4 -1
+right_child=1 -3 3 -5 -6
+leaf_value=-0.029173186787214457 0.01688938511932522 0.039969379596201941 -0.012849187352378003 0.0047106841224658462 -0.012423320233067362
+leaf_weight=2631.585391998291 2227.776309967041 1823.4109020233154 2190.5327091217041 901.14058494567871 820.88919830322266
+leaf_count=105 81 63 85 34 32
+internal_value=-3.44589e-05 0.0272775 -0.0169421 -0.00773095 -0.0251906
+internal_weight=10595.3 4051.19 6544.15 3091.67 3452.47
+internal_count=400 144 256 119 137
+is_linear=0
+shrinkage=0.1
+
+
+Tree=3
+num_leaves=6
+num_cat=0
+split_feature=0 1 0 0 1
+split_gain=437.2 47.4532 45.7934 20.0039 18.4107
+threshold=4.1671812810068412 2.8138904229579009 6.0407861357025467 2.6171565406040904 3.9844372550844258
+decision_type=2 8 2 2 10
+left_child=1 -1 -2 -3 -4
+right_child=2 3 4 -5 -6
+leaf_value=-0.02565934576000925 0.011854591641779903 -0.012600597608292692 0.026730826995430158 0.0054232528199751814 0.044098264091953117
+leaf_weight=2970.3800659179688 1589.2205352783203 2663.3014221191406 1579.4337368011475 800.95718765258789 994.83487892150879
+leaf_count=121 57 105 54 30 33
+internal_value=-4.75352e-05 -0.0163853 0.0252023 -0.00843338 0.0334425
+internal_weight=10598.1 6434.64 4163.49 3464.26 2574.27
+internal_count=400 256 144 135 87
+is_linear=0
+shrinkage=0.1
+
+
+end of trees
+
+feature_importances:
+Column_0=13
+Column_1=7
+
+parameters:
+[boosting: gbdt]
+[objective: poisson]
+[metric: poisson]
+[tree_learner: serial]
+[device_type: cpu]
+[data_sample_strategy: bagging]
+[data: ]
+[valid: ]
+[num_iterations: 4]
+[learning_rate: 0.1]
+[num_leaves: 6]
+[num_threads: 1]
+[seed: 1]
+[deterministic: 1]
+[force_col_wise: 0]
+[force_row_wise: 0]
+[histogram_pool_size: -1]
+[max_depth: -1]
+[min_data_in_leaf: 5]
+[min_sum_hessian_in_leaf: 0.001]
+[bagging_fraction: 1]
+[pos_bagging_fraction: 1]
+[neg_bagging_fraction: 1]
+[bagging_freq: 0]
+[bagging_seed: 18467]
+[bagging_by_query: 0]
+[feature_fraction: 1]
+[feature_fraction_bynode: 1]
+[feature_fraction_seed: 26500]
+[extra_trees: 0]
+[extra_seed: 15724]
+[early_stopping_round: 0]
+[early_stopping_min_delta: 0]
+[first_metric_only: 0]
+[max_delta_step: 0]
+[lambda_l1: 0]
+[lambda_l2: 0]
+[linear_lambda: 0]
+[min_gain_to_split: 0]
+[drop_rate: 0.1]
+[max_drop: 50]
+[skip_drop: 0.5]
+[xgboost_dart_mode: 0]
+[uniform_drop: 0]
+[drop_seed: 6334]
+[top_rate: 0.2]
+[other_rate: 0.1]
+[min_data_per_group: 100]
+[max_cat_threshold: 32]
+[cat_l2: 10]
+[cat_smooth: 10]
+[max_cat_to_onehot: 4]
+[top_k: 20]
+[monotone_constraints: ]
+[monotone_constraints_method: basic]
+[monotone_penalty: 0]
+[feature_contri: ]
+[forcedsplits_filename: ]
+[refit_decay_rate: 0.9]
+[cegb_tradeoff: 1]
+[cegb_penalty_split: 0]
+[cegb_penalty_feature_lazy: ]
+[cegb_penalty_feature_coupled: ]
+[path_smooth: 0]
+[interaction_constraints: ]
+[verbosity: -1]
+[saved_feature_importance_type: 0]
+[use_quantized_grad: 0]
+[num_grad_quant_bins: 4]
+[quant_train_renew_leaf: 0]
+[stochastic_rounding: 1]
+[linear_tree: 0]
+[max_bin: 255]
+[max_bin_by_feature: ]
+[min_data_in_bin: 3]
+[bin_construct_sample_cnt: 200000]
+[data_random_seed: 41]
+[is_enable_sparse: 1]
+[enable_bundle: 1]
+[use_missing: 1]
+[zero_as_missing: 0]
+[feature_pre_filter: 1]
+[pre_partition: 0]
+[two_round: 0]
+[header: 0]
+[label_column: ]
+[weight_column: ]
+[group_column: ]
+[ignore_column: ]
+[categorical_feature: ]
+[forcedbins_filename: ]
+[precise_float_parser: 0]
+[parser_config_file: ]
+[objective_seed: 19169]
+[num_class: 1]
+[is_unbalance: 0]
+[scale_pos_weight: 1]
+[sigmoid: 1]
+[boost_from_average: 1]
+[reg_sqrt: 0]
+[alpha: 0.9]
+[fair_c: 1]
+[poisson_max_delta_step: 0.7]
+[tweedie_variance_power: 1.5]
+[lambdarank_truncation_level: 30]
+[lambdarank_norm: 1]
+[label_gain: ]
+[lambdarank_position_bias_regularization: 0]
+[eval_at: ]
+[multi_error_top_k: 1]
+[auc_mu_weights: ]
+[num_machines: 1]
+[local_listen_port: 12400]
+[time_out: 120]
+[machine_list_filename: ]
+[machines: ]
+[gpu_platform_id: -1]
+[gpu_device_id: -1]
+[gpu_device_id_list: ]
+[gpu_use_dp: 0]
+[num_gpu: 1]
+
+end of parameters
+
+pandas_categorical:null

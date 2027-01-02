@@ -125,8 +125,8 @@ struct Args {
     #[arg(long, default_value_t = 300)]
     timeout: u64,
 
-    /// Seconds to wait before a file that downloads (`src/downloads.rs`) and ran out of time is tried once more, at the
-    /// end of the run.
+    /// Seconds to wait before a file that downloads (`src/downloads.rs`) and ran out of time or was refused is tried once
+    /// more, at the end of the run.
     #[arg(long, default_value_t = 60)]
     retry_pause: u64,
 
@@ -402,6 +402,14 @@ fn main() -> ExitCode {
         "{} statements executed, {} passed",
         totals.executed, totals.passed_statements
     );
+    let left_out = report::without_internet(&reports);
+    if !left_out.is_empty() {
+        println!(
+            "NOT COMPLETE: {} files that download were left out, as there is no internet: {}",
+            left_out.len(),
+            left_out.join(", ")
+        );
+    }
 
     let write = |path: &PathBuf, contents: String| {
         if let Err(e) = std::fs::write(path, contents) {
@@ -669,20 +677,34 @@ fn run_isolated(args: &Args, root: &std::path::Path, file: &str, index: usize) -
     }
 }
 
-/// Runs the files that download and ran out of time once more, after a pause, and says how that went.
+/// Runs the files that download and ran out of time or were refused once more, after a pause, and says how that went.
+/// Without the internet they are left out instead.
 fn try_downloads_again(args: &Args, root: &std::path::Path, files: &[String], reports: &mut [FileReport]) {
-    let mut paused = false;
+    let mut has_internet = None;
     for report in reports {
-        let Outcome::Error(first) = &report.outcome else {
+        let (Outcome::Error(first) | Outcome::Fail { message: first, .. }) = &report.outcome else {
             continue;
         };
         if !downloads::is_tried_again(&report.path, first) {
             continue;
         }
-        if !paused {
-            println!("\nA download ran out of time: trying again in {}s", args.retry_pause);
-            std::thread::sleep(Duration::from_secs(args.retry_pause));
-            paused = true;
+        let first = first.clone();
+        if !*has_internet.get_or_insert_with(|| {
+            let has_internet = downloads::has_internet();
+            if has_internet {
+                println!("\nA download failed: trying again in {}s", args.retry_pause);
+                std::thread::sleep(Duration::from_secs(args.retry_pause));
+            }
+            has_internet
+        }) {
+            println!(
+                "\nLEFT OUT {}: {}\n{}",
+                report.path,
+                downloads::NO_INTERNET,
+                indent(&first)
+            );
+            report.outcome = Outcome::Skip(format!("{}: {first}", downloads::NO_INTERNET));
+            continue;
         }
         let index = files
             .iter()
@@ -695,12 +717,8 @@ fn try_downloads_again(args: &Args, root: &std::path::Path, files: &[String], re
             Outcome::Skip(message) => ("skipped", format!("\n{}", indent(message))),
             Outcome::Error(message) => ("error", format!("\n{}", indent(message))),
         };
-        println!(
-            "RETRY {}: {} {}s, tried again: {label}{detail}",
-            report.path,
-            downloads::TIMED_OUT,
-            args.timeout
-        );
+        let first = first.split(';').next().unwrap_or_default();
+        println!("RETRY {}: {first}, tried again: {label}{detail}", report.path);
         second.duration += report.duration;
         *report = second;
     }
