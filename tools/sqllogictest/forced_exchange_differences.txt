@@ -28,3 +28,6 @@ test/sql/pragma/profiling/test_profiling_bytes_scanned_json.test
 # counts the reads of a Parquet file's bloom filters in the FileSystem log, where one is expected: each of the three
 # parts of the split scan reads those of its own row groups
 test/sql/copy/parquet/bloom_filter_coalesced_reads.test
+# reads a table with memory_limit at 4 MB: the copies of the split scan hold a block for each of their threads at the same
+# time, which is sometimes more than that ("failed to pin block", in about 3% of runs; none without exchanges)
+test/sql/table_function/duckdb_eviction_queues.test

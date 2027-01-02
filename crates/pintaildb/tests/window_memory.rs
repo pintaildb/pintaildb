@@ -49,8 +49,8 @@ fn the_rows_of_a_window_count_while_they_leave() {
         let least = ROWS * 24;
         let fits = match limit {
             "4GB" => (least..3 * least).contains(&most) && in_files == 0,
-            // the rows are in files, but for those that are worked on
-            _ => (1..=5_000_000).contains(&most) && in_files >= ROWS * 8,
+            // the rows are in files, but for those that are worked on, which may be none when the memory is looked at
+            _ => most <= 5_000_000 && in_files >= ROWS * 8,
         };
         assert!(fits, "{threads} threads, {limit}: {most} bytes, {in_files} in files");
         assert_eq!(held(&mut other), 0, "{threads} threads, {limit}");
