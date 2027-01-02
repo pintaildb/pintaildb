@@ -1373,7 +1373,7 @@ impl Fork {
 
     /// Who owns which sequence isn't written anywhere and conflicts with nothing until the commit, where the rules of
     /// `ALTER SEQUENCE ... OWNED BY` are checked with what others committed. Gives the sequences whose owner this
-    /// transaction changed, with their schemas.
+    /// transaction changed, or others did since it started, with the owner they have after the commit, and their schemas.
     fn check_owners(&self) -> Result<Vec<(String, Arc<SequenceCatalogEntry>)>> {
         let mut changed = Vec::new();
         for (saved, own, live) in self.shared_schemas() {
@@ -1403,12 +1403,17 @@ impl Fork {
                 })
             };
             for sequence in own_sequences.values() {
-                let Some((kind, owner)) = &sequence.owner else { continue };
                 let before = same_as(&saved_by_id, sequence);
-                if before.as_ref().is_some_and(|before| before.owner == sequence.owner) {
+                let current = same_as(&live_by_id, sequence);
+                if let Some(before) = before.as_ref().filter(|before| before.owner == sequence.owner) {
+                    // what the transaction did change, such as the comment, replaces the whole entry: the owner that
+                    // others gave it meanwhile stays
+                    if let Some(current) = current.filter(|current| current.owner != before.owner) {
+                        changed.push((saved.schema.key(), current));
+                    }
                     continue;
                 }
-                let current = same_as(&live_by_id, sequence);
+                let Some((kind, owner)) = &sequence.owner else { continue };
                 if let Some(before) = &before {
                     let Some(current) = &current else {
                         let again = live_sequences.contains_key(&key(&sequence.name));

@@ -181,3 +181,79 @@ fn the_owner_that_was_committed_first_stays() {
     run(&mut one, &["DROP TABLE a"]);
     assert_eq!(count(&mut one), "0");
 }
+
+/// A comment replaces the entry of the sequence. That keeps the owner that it got since the transaction started, whichever
+/// of the two commits first.
+#[test]
+fn a_comment_keeps_an_owner_that_is_new() {
+    let comment = ["BEGIN", "COMMENT ON SEQUENCE s IS 'x'"];
+    for renamed in [false, true] {
+        for comment_first in [false, true] {
+            let database = Database::open_in_memory().unwrap();
+            let (mut one, mut other) = (database.connect().unwrap(), database.connect().unwrap());
+            run(&mut one, &["CREATE SEQUENCE s", "CREATE TABLE a (i INTEGER)"]);
+            let (change, table) = if renamed {
+                run(&mut one, &["ALTER SEQUENCE s OWNED BY a"]);
+                ("ALTER TABLE a RENAME TO c", "c")
+            } else {
+                ("ALTER SEQUENCE s OWNED BY a", "a")
+            };
+            if comment_first {
+                run(&mut one, &["BEGIN", change]);
+                run(&mut other, &comment);
+                run(&mut other, &["COMMIT"]);
+                run(&mut one, &["COMMIT"]);
+            } else {
+                run(&mut other, &comment);
+                run(&mut one, &[change]);
+                run(&mut other, &["COMMIT"]);
+            }
+            let case = format!("{change}, comment first: {comment_first}");
+            assert_eq!(
+                value(&mut one, "SELECT comment FROM pintaildb_sequences()"),
+                "x",
+                "{case}"
+            );
+            if renamed {
+                // a new table with the old name of the owner has nothing to do with it
+                run(&mut one, &["CREATE TABLE a (i INTEGER)", "DROP TABLE a"]);
+                assert_eq!(next(&mut one, "s"), "1", "{case}");
+            }
+            run(&mut one, &[&format!("DROP TABLE {table}")]);
+            assert_eq!(count(&mut one), "0", "{case}");
+        }
+    }
+}
+
+/// A table that is dropped takes its sequence along, and a comment doesn't bring either back.
+#[test]
+fn a_comment_brings_no_dropped_owner_back() {
+    for comment_first in [false, true] {
+        let database = Database::open_in_memory().unwrap();
+        let (mut one, mut other) = (database.connect().unwrap(), database.connect().unwrap());
+        run(
+            &mut one,
+            &[
+                "CREATE SEQUENCE s",
+                "CREATE TABLE a (i INTEGER)",
+                "ALTER SEQUENCE s OWNED BY a",
+                "BEGIN",
+                "DROP TABLE a",
+            ],
+        );
+        run(&mut other, &["BEGIN", "COMMENT ON SEQUENCE s IS 'x'"]);
+        let (first, second) = if comment_first {
+            (&mut other, &mut one)
+        } else {
+            (&mut one, &mut other)
+        };
+        run(first, &["COMMIT"]);
+        assert!(second.query("COMMIT").is_err(), "comment first: {comment_first}");
+        // the one that committed stays whole: the sequence with its comment and its owner, or neither of the two
+        assert_eq!(count(&mut one), if comment_first { "1" } else { "0" });
+        if comment_first {
+            run(&mut one, &["DROP TABLE a"]);
+            assert_eq!(count(&mut one), "0");
+        }
+    }
+}
