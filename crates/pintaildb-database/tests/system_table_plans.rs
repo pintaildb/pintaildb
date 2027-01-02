@@ -135,7 +135,9 @@ fn views_of_several_databases_list_each_database_once() {
         let file = folder.join(format!("{name}.db")).display().to_string();
         context.query(&format!("ATTACH '{file}' AS {name}")).unwrap();
         context
-            .query(&format!("CREATE TABLE {name}.t_{name} (c_{name} INTEGER)"))
+            .query(&format!(
+                "CREATE TABLE {name}.t_{name} (c_{name} INTEGER); CREATE SCHEMA {name}.s_{name}"
+            ))
             .unwrap();
         for (view, column, list) in [
             ("tables", "database_name || '.' || table_name", "pintaildb_tables()"),
@@ -154,7 +156,6 @@ fn views_of_several_databases_list_each_database_once() {
                 "database_name || '.' || view_name || column_count",
                 "pintaildb_views() WHERE NOT internal AND view_name = 'tables'",
             ),
-            ("shown", "name", "(SHOW TABLES FROM two)"),
         ] {
             context
                 .query(&format!(
@@ -187,12 +188,10 @@ fn views_of_several_databases_list_each_database_once() {
     let columns = "memory.c_m one.c_one temp.c_p three.c_three two.c_two";
     let changed = "memory.c_m memory.c_n one.c_one temp.c_p three.c_three two.c_two";
     assert_eq!(check("columns", columns), [changed, changed]);
-    let schemas = "memory.main one.main three.main two.main";
+    let schemas = "one.s_one three.s_three two.s_two";
     assert_eq!(check("schemas", schemas), [schemas, schemas]);
     let views = "one.tables1 three.tables1 two.tables1";
     assert_eq!(check("views", views), [views, views]);
-    let shown = "columns schemas shown t_two tables views";
-    assert_eq!(check("shown", shown), [shown, shown]);
     drop(context);
     let _ = std::fs::remove_dir_all(&folder);
 }
@@ -246,4 +245,45 @@ fn views_list_databases_with_equal_names_and_a_read_only_one() {
     }
     drop(context);
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn show_in_views_of_several_databases_looks_in_the_right_one() {
+    let mut context = ClientContext::new(DatabaseInstance::new());
+    for name in ["one", "two"] {
+        context
+            .query(&format!("ATTACH ':memory:' AS {name}; CREATE SCHEMA {name}.s_{name}"))
+            .unwrap();
+        context
+            .query(&format!("CREATE TABLE {name}.s_{name}.t_{name} (i INTEGER)"))
+            .unwrap();
+    }
+    for (name, other) in [("one", "two"), ("two", "one")] {
+        for (view, from) in [
+            ("own", format!("s_{name}")),
+            ("other", other.to_string()),
+            ("nested", format!("{other}.s_{other}")),
+        ] {
+            context
+                .query(&format!(
+                    "CREATE VIEW {name}.{view} AS SELECT string_agg(name, ' ' ORDER BY name) AS l FROM (SHOW TABLES FROM {from})"
+                ))
+                .unwrap();
+        }
+    }
+    let expected = [
+        ("one.own", "t_one"),
+        ("two.own", "t_two"),
+        ("one.other", "nested other own t_two"),
+        ("two.other", "nested other own t_one"),
+        ("one.nested", "t_two"),
+        ("two.nested", "t_one"),
+    ];
+    for (x, in_x) in expected {
+        assert_eq!(rows(&mut context, &format!("SELECT l FROM {x}")), [[in_x]], "{x}");
+        for (y, in_y) in expected {
+            let sql = format!("SELECT x.l, y.l FROM {x} x, {y} y");
+            assert_eq!(rows(&mut context, &sql), [[in_x, in_y]], "{sql}");
+        }
+    }
 }
