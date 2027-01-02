@@ -506,6 +506,83 @@ fn append_keys(
     Ok(())
 }
 
+/// The keys in `columns` of the rows at the positions that `wanted` takes.
+pub(crate) fn keys_where(
+    rows: &ColumnDataCollection,
+    columns: &[usize],
+    wanted: impl Fn(usize) -> bool,
+) -> Result<HashSet<Vec<u8>>> {
+    let mut keys = HashSet::new();
+    let mut first = 0;
+    for chunk in rows.chunks() {
+        if (first..first + chunk.len()).any(&wanted) {
+            let found = row_keys(chunk, columns)?.into_iter().enumerate();
+            keys.extend(found.filter_map(|(row, key)| key.filter(|_| wanted(first + row))));
+        }
+        first += chunk.len();
+    }
+    Ok(keys)
+}
+
+/// Takes those out of `keys` that a row has in `columns`, of the rows at the positions that `wanted` takes.
+pub(crate) fn remove_keys_of(
+    keys: &mut HashSet<Vec<u8>>,
+    rows: &ColumnDataCollection,
+    columns: &[usize],
+    wanted: impl Fn(usize) -> bool,
+) -> Result<()> {
+    let mut first = 0;
+    for chunk in rows.chunks() {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if (first..first + chunk.len()).any(&wanted) {
+            for (row, key) in row_keys(chunk, columns)?.into_iter().enumerate() {
+                if let Some(key) = key
+                    && wanted(first + row)
+                {
+                    keys.remove(&key);
+                }
+            }
+        }
+        first += chunk.len();
+    }
+    Ok(())
+}
+
+/// What a commit says if a row of `rows`, at a position that `wanted` takes, has one of `missing` in `columns`: another
+/// transaction took away the row it references. `names` are the columns of `parent` that it references.
+pub(crate) fn check_none_missing(
+    missing: &HashSet<Vec<u8>>,
+    rows: &ColumnDataCollection,
+    columns: &[usize],
+    parent: &TableCatalogEntry,
+    names: &[usize],
+    wanted: impl Fn(usize) -> bool,
+) -> Result<()> {
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut first = 0;
+    for chunk in rows.chunks() {
+        for (row, key) in row_keys(chunk, columns)?.into_iter().enumerate() {
+            if key.is_some_and(|key| missing.contains(&key)) && wanted(first + row) {
+                let name = key_name(parent, chunk, columns, names, row)?;
+                return Err(Error::new(
+                    ErrorKind::Transaction,
+                    format!(
+                        "Failed to commit: Violates foreign key constraint because key \"{name}\" of table \"{}\" was \
+                         deleted in one transaction and referenced in another",
+                        parent.name
+                    ),
+                ));
+            }
+        }
+        first += chunk.len();
+    }
+    Ok(())
+}
+
 /// A foreign key to a table, the table that has it, and the keys of its rows.
 type ReferencingKeys = (Arc<TableCatalogEntry>, ForeignKey, HashSet<Vec<u8>>);
 
