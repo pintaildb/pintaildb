@@ -75,7 +75,8 @@ INSERT INTO orders (order_id, customer_id, amount) VALUES (10, 1, -5);
 Constraint Error: CHECK constraint failed on table "orders" with expression CHECK((amount > 0))
 ```
 
-A row that other rows refer to through a foreign key cannot be deleted while they do.
+A row that other rows refer to through a foreign key cannot be deleted while they do. If one transaction drops a
+table while another creates a table that refers to it, the second to commit fails.
 
 ### Table constraints
 
