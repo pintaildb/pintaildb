@@ -3758,6 +3758,17 @@ impl<'a> Writer<'a> {
                 (pointer, blocks.to_vec(), crate::catalog::TableSource::group_count(disk))
             })
             .filter(|(pointer, _, _)| pointer.is_valid());
+        // the list says what columns the table has, and without row groups none of them says that it has others now
+        let same_columns = self.in_file.as_ref().zip(disk).is_some_and(|(table, disk)| {
+            use super::layered::Layer;
+            disk.column_count() == types.len()
+                && table.layers().iter().enumerate().all(|(at, layer)| {
+                    let (Layer::Base(from) | Layer::Memory { from: Some(from), .. }) = layer else {
+                        return false;
+                    };
+                    *from == at && disk.column_type(at) == Some(&types[at])
+                })
+        });
         let mut all_whole = existing.is_some();
         for group in plan_groups(&ids, size, self.vacuum_tasks, dense, keep_ids) {
             let start = std::time::Instant::now();
@@ -3817,6 +3828,7 @@ impl<'a> Writer<'a> {
         if let Some((pointer, blocks, groups)) = existing
             && all_whole
             && groups == row_groups.len()
+            && (groups > 0 || same_columns)
         {
             self.keep_sub_blocks(&blocks)?;
             return Ok((pointer, stored_rows, next_row_id));
