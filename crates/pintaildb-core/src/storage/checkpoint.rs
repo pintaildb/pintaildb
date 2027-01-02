@@ -302,9 +302,20 @@ pub fn read_catalog(buffer: &BufferManager) -> Result<StoredCatalog> {
         catalog.entries.push(match entry {
             Pending::Done(entry) => entry,
             Pending::Table(mut table, pointer) => {
-                (table.row_groups, table.column_statistics, table.table_blocks) =
-                    read_row_groups(buffer, &mut chains, pointer, &table.columns)?;
-                table.table_pointer = pointer;
+                // (what can't be read from the disk, or has a wrong checksum, is an error in any case)
+                chains.at(buffer, pointer)?;
+                let read = read_row_groups(buffer, &mut chains, pointer, &table.columns);
+                // Versions up to 0.4.4 kept, on a checkpoint, the list of a table without rows as it was when an ALTER had
+                // changed its columns, and what the list says of those before can't be read. Without rows, there is
+                // nothing in it that is needed: the next checkpoint writes another.
+                let of_other_columns = match &read {
+                    Ok((groups, statistics, _)) => groups.is_empty() && statistics.len() != table.columns.len(),
+                    Err(_) => true,
+                };
+                if table.total_rows > 0 || !of_other_columns {
+                    (table.row_groups, table.column_statistics, table.table_blocks) = read?;
+                    table.table_pointer = pointer;
+                }
                 StoredEntry::Table(table)
             }
         });
