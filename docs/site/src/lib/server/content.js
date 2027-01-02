@@ -7,6 +7,7 @@ import path from 'node:path';
 import MarkdownIt from 'markdown-it';
 import { createHighlighter } from 'shiki';
 import { base } from '$app/paths';
+import { benchmarkChart } from './benchmark.js';
 
 const SOURCE = path.resolve(process.cwd(), '../manual/src');
 const ROOT = path.resolve(process.cwd(), '../..');
@@ -167,6 +168,9 @@ function included(file) {
 		.replace(/\]\((?![a-z]+:|#)([^)]+)\)/gi, `](${REPOSITORY}/blob/main/$1)`);
 }
 
+/** The line of a page where the chart of the benchmark results goes. */
+const CHART = '<!-- benchmark chart -->';
+
 /** The newest released version: the first section of the changelog that has a number. */
 export function latestVersion() {
 	const version = fs.readFileSync(path.join(ROOT, 'CHANGELOG.md'), 'utf8').match(/^## (\d+\.\d+\.\d+)$/m)?.[1];
@@ -181,7 +185,7 @@ export function page(route) {
 	const include = text.match(INCLUDE)?.[1];
 	const source = text.replace(INCLUDE, (_, name) => included(name));
 	const toc = [];
-	const html = markdown(file, toc).render(source);
+	const html = markdown(file, toc).render(source).replace(CHART, () => benchmarkChart());
 	const title = source.match(/^#\s+(.+)$/m)?.[1] ?? summary.order.find((p) => p.route === route)?.title ?? 'PintailDB';
 	const index = summary.order.findIndex((p) => p.route === route);
 	const neighbour = (p) => (p ? { title: p.title, route: p.route } : null);

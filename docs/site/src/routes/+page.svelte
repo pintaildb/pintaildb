@@ -135,6 +135,17 @@
 		</div>
 	</section>
 
+	<section class="speed">
+		<div class="section-inner">
+			<h2>Measured against DuckDB</h2>
+			<p class="section-lead">
+				The 22 queries of TPC-H, a standard benchmark for analytics.
+				<a href="{base}/more/benchmarks/">Run them yourself</a>: the data and the queries are built in.
+			</p>
+			{@html data.chart}
+		</div>
+	</section>
+
 	<section class="paths">
 		<div class="section-inner">
 			<h2>Find your way</h2>
@@ -415,6 +426,9 @@
 		color: var(--text-muted);
 		font-size: 0.94rem;
 		line-height: 1.55;
+	}
+	.speed {
+		padding: 2rem 0 3rem;
 	}
 	.paths {
 		padding: 2rem 0 5rem;

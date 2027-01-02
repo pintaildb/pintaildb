@@ -355,3 +355,115 @@ pre {
 .prose sup {
 	line-height: 0;
 }
+
+/* ---------------------------------------------------------------------------------------------------------
+   The chart of the benchmark results (lib/server/benchmark.js), on the home page and in the manual
+   --------------------------------------------------------------------------------------------------------- */
+
+.bench {
+	container-type: inline-size;
+	margin: 1.25rem 0 1.6rem;
+	font-size: 0.86rem;
+	font-variant-numeric: tabular-nums;
+}
+.bench-sizes {
+	display: grid;
+	gap: 2rem 2.5rem;
+}
+@container (min-width: 760px) {
+	.bench-sizes {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+}
+.bench table {
+	width: 100%;
+	border-collapse: collapse;
+	font-size: inherit;
+	line-height: 1.5;
+}
+.bench caption {
+	padding-bottom: 0.4rem;
+	text-align: left;
+	font-size: 1rem;
+	font-weight: 650;
+}
+.bench :is(th, td) {
+	padding: 0.14rem 0 0.14rem 0.75rem;
+	border: 0;
+	background: none;
+	text-align: right;
+	vertical-align: middle;
+	white-space: nowrap;
+}
+.prose .bench tr + tr td {
+	border-top: 0;
+}
+.bench :is(th, td):first-child {
+	padding-left: 0;
+	text-align: left;
+}
+.bench th {
+	font-weight: 600;
+}
+.bench thead th {
+	padding-bottom: 0.35rem;
+	font-size: 0.78rem;
+	font-weight: 550;
+	color: var(--text-muted);
+}
+.bench :is(th, td):nth-child(2) {
+	width: 100%;
+}
+.bench-track,
+.bench-bar {
+	display: block;
+	height: 10px;
+	border-radius: 2px;
+}
+.bench-track {
+	background: var(--border-strong);
+}
+.bench-track + .bench-track {
+	margin-top: 3px;
+}
+.bench-bar {
+	background: var(--brand);
+}
+.bench-bar.bench-gpu {
+	background: var(--accent);
+}
+.bench .bench-speed {
+	font-weight: 650;
+}
+.bench .bench-total > * {
+	padding-top: 0.5rem;
+	font-weight: 700;
+}
+.bench-with-gpu {
+	margin-top: 2rem;
+}
+.bench-with-gpu tbody :is(th, td) {
+	padding-block: 0.4rem;
+}
+.bench p {
+	margin: 0;
+	color: var(--text-muted);
+}
+.bench .bench-key {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.3rem 1.25rem;
+	margin-bottom: 1.25rem;
+}
+.bench-key span {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.45rem;
+}
+.bench-key i {
+	width: 18px;
+}
+.bench .bench-note {
+	margin-top: 0.9rem;
+	font-size: 0.82rem;
+}
